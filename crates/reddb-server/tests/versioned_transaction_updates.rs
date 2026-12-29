@@ -1,8 +1,3 @@
-//! `UPDATE` of nodes and edges and `CONFIG` writes inside a transaction, on
-//! collections that keep old versions. A rollback, or a process that dies
-//! before the `COMMIT`, leaves the old values. A process that dies after the
-//! `COMMIT` keeps the new ones. Without old versions both stay refused.
-
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -115,7 +110,6 @@ fn verify(rt: &RedDBRuntime, end: &str, when: &str) {
 
 fn child(path: &Path, primary: bool) -> ! {
     let rt = open(path, primary);
-    // The committed transaction comes last: nothing is written after it.
     for (number, end) in ENDS.into_iter().enumerate() {
         set_current_connection_id(8100 + number as u64);
         change(&rt, end);

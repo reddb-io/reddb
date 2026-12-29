@@ -1,14 +1,3 @@
-//! Handshake state machine + auth method dispatch.
-//!
-//! Hello / HelloAck payloads are JSON for the initial cut. CBOR
-//! migration tracked as a follow-up — JSON keeps the v2 wire
-//! debuggable from a hex dump. The payload contract lives in
-//! `reddb-wire`; this module keeps server auth policy and validation.
-//!
-//! Auth methods supported in v2.1:
-//!   - `bearer`     — token in AuthResponse, validated against AuthStore
-//!   - `anonymous`  — only when AuthStore is disabled; no challenge
-
 use crate::auth::store::AuthStore;
 use crate::auth::Role;
 use crate::serde_json::{self, Value as JsonValue};
@@ -16,32 +5,18 @@ use reddb_wire::redwire::handshake::{
     base64_std, base64_std_decode, build_scram_auth_ok_payload, parse_auth_response_bearer_token,
 };
 
-/// Outcome of `validate_auth_response`.
 #[derive(Debug, Clone)]
 pub enum AuthOutcome {
-    /// Auth succeeded; session id + role for downstream dispatch.
     Authenticated {
         username: String,
         role: Role,
         tenant: Option<String>,
         session_id: String,
     },
-    /// Auth refused; the message is operator-readable.
     Refused(String),
 }
 
-/// Server's policy for picking an auth method given the client's
-/// preferences. Strongest-first ordering — but when the server
-/// has no auth backend configured (`server_anon_ok = true`),
-/// `anonymous` wins over `bearer` because bearer validation
-/// would fail anyway. v2.1 supports bearer + anonymous; future
-/// versions prepend scram-sha-256, mtls, oauth-jwt to the
-/// priority list.
 pub fn pick_auth_method(client_methods: &[String], server_anon_ok: bool) -> Option<&'static str> {
-    // SCRAM (no-plaintext-on-the-wire) > OAuth-JWT (federated)
-    // > bearer (session token / API key) > anonymous.
-    // No-auth servers prefer anonymous so the handshake succeeds
-    // without an AuthStore lookup.
     let priority: &[&'static str] = if server_anon_ok {
         &["anonymous", "scram-sha-256", "oauth-jwt", "bearer"]
     } else {
@@ -59,7 +34,6 @@ pub fn pick_auth_method(client_methods: &[String], server_anon_ok: bool) -> Opti
     None
 }
 
-/// Validate the AuthResponse payload for the chosen method.
 pub fn validate_auth_response(
     method: &str,
     payload: &[u8],
@@ -67,8 +41,6 @@ pub fn validate_auth_response(
 ) -> AuthOutcome {
     match method {
         "anonymous" => {
-            // Only legitimate when auth is disabled. Caller already
-            // gated this in `pick_auth_method`; double-check here.
             if let Some(store) = auth_store {
                 if store.is_enabled() {
                     return AuthOutcome::Refused(
@@ -105,24 +77,15 @@ pub fn validate_auth_response(
              the 1-RTT validate_auth_response path doesn't apply"
                 .to_string(),
         ),
-        "oauth-jwt" => {
-            // The OAuthValidator handle is expected via the
-            // RedWireConfig.oauth slot — plumbing happens in
-            // session::handle_session. When called here without
-            // it (e.g. test paths that don't set the handle),
-            // the v2 handshake refuses cleanly.
-            AuthOutcome::Refused(
-                "oauth-jwt requires RedWireConfig.oauth to be set. Pass an \
+        "oauth-jwt" => AuthOutcome::Refused(
+            "oauth-jwt requires RedWireConfig.oauth to be set. Pass an \
                  OAuthValidator with the issuer + JWKS configured."
-                    .to_string(),
-            )
-        }
+                .to_string(),
+        ),
         other => AuthOutcome::Refused(format!("auth method '{other}' is not supported in v2.1")),
     }
 }
 
-/// Build the AuthOk payload the server sends after a successful
-/// auth.
 pub fn build_auth_ok(
     session_id: &str,
     username: &str,
@@ -138,9 +101,6 @@ pub fn build_auth_ok(
     )
 }
 
-/// Build the AuthOk payload for a successful SCRAM completion.
-/// Carries the server signature so the client can verify the
-/// server also knew the verifier.
 pub fn build_scram_auth_ok(
     session_id: &str,
     username: &str,
@@ -158,9 +118,6 @@ pub fn build_scram_auth_ok(
     )
 }
 
-/// Generate a 24-byte server nonce, base64-encoded. Cryptographic
-/// randomness sourced from the engine's existing `random_bytes`
-/// helper so SCRAM doesn't introduce a new RNG path.
 pub fn new_server_nonce() -> String {
     base64_std(&crate::auth::store::random_bytes(18))
 }
@@ -169,10 +126,6 @@ pub(crate) fn new_session_id_for_scram() -> String {
     new_session_id()
 }
 
-/// Parse a compact-serialized JWT into a `DecodedJwt`. RFC 7519
-/// shape: `<base64url(header)>.<base64url(payload)>.<base64url(signature)>`.
-/// The validator does the heavy lifting (signature, claims,
-/// expiry); this function just splits + decodes.
 pub fn parse_jwt(token: &str) -> Result<crate::auth::oauth::DecodedJwt, String> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
@@ -256,8 +209,6 @@ fn jwt_claims_from(v: &JsonValue) -> crate::auth::oauth::JwtClaims {
     claims
 }
 
-/// Validate a JWT through the supplied `OAuthValidator`. Returns
-/// `(username, role)` on success, or a refusal reason.
 pub fn validate_oauth_jwt(
     validator: &crate::auth::oauth::OAuthValidator,
     raw_token: &str,
@@ -265,9 +216,6 @@ pub fn validate_oauth_jwt(
     validate_oauth_jwt_full(validator, raw_token).map(|(_tenant, username, role)| (username, role))
 }
 
-/// Tenant-aware variant of [`validate_oauth_jwt`]. Returns
-/// `(tenant, username, role)` so the caller can mint a session pinned
-/// to the tenant carried by the configured `tenant_claim`.
 pub fn validate_oauth_jwt_full(
     validator: &crate::auth::oauth::OAuthValidator,
     raw_token: &str,
@@ -277,11 +225,6 @@ pub fn validate_oauth_jwt_full(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    // sub-claim mode: the JWT subject IS the RedDB username. Roles map
-    // from a `role` custom claim; tenant from the configured tenant
-    // claim (default "tenant"). The lookup closure mirrors the same
-    // claims so `map_to_existing_users=false` deployments still get a
-    // tenant-tagged identity.
     let identity = validator
         .validate(&token, now, |sub| {
             Some(crate::auth::User {
@@ -306,7 +249,6 @@ pub fn validate_oauth_jwt_full(
 }
 
 fn base64_url_decode(input: &str) -> Option<Vec<u8>> {
-    // base64url = '+' → '-', '/' → '_', stripped padding.
     let mut s = String::with_capacity(input.len() + 4);
     for ch in input.chars() {
         match ch {
@@ -321,9 +263,6 @@ fn base64_url_decode(input: &str) -> Option<Vec<u8>> {
     base64_std_decode(&s)
 }
 
-/// Generate a session id. Format: `rwsess-<unix_micros>-<rand>`.
-/// Not cryptographically random; the security boundary is the
-/// auth method, not session-id unguessability.
 fn new_session_id() -> String {
     let now_us = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -356,15 +295,12 @@ mod tests {
 
     #[test]
     fn pick_auth_prefers_anonymous_when_server_has_no_auth_store() {
-        // Without an auth store, bearer validation can't succeed.
-        // Picker should prefer anonymous so the handshake works.
         let pref = vec!["anonymous".to_string(), "bearer".to_string()];
         assert_eq!(pick_auth_method(&pref, true), Some("anonymous"));
     }
 
     #[test]
     fn pick_auth_picks_bearer_when_anonymous_blocked() {
-        // Server has auth enabled (no anonymous) — bearer wins.
         let pref = vec!["anonymous".to_string(), "bearer".to_string()];
         assert_eq!(pick_auth_method(&pref, false), Some("bearer"));
     }
@@ -395,9 +331,6 @@ mod tests {
 
     #[test]
     fn hello_ack_omits_topology_field_when_caller_passes_none() {
-        // Backwards-compat: callers that haven't picked up the
-        // advertiser yet pass `None` and the JSON envelope keeps
-        // the same shape as pre-#167.
         let bytes = build_hello_ack(1, "bearer", 0, None);
         let s = std::str::from_utf8(&bytes).unwrap();
         assert!(!s.contains("\"topology\""));
@@ -405,10 +338,6 @@ mod tests {
 
     #[test]
     fn hello_ack_embeds_topology_field_when_caller_passes_payload() {
-        // Issue #167: HelloAck builder inserts the canonical bytes
-        // base64-wrapped under JSON key `topology`. Round-trip via
-        // the wire decoder pins byte-for-byte equivalence with the
-        // canonical encoder (#166).
         let topo = reddb_wire::topology::Topology {
             epoch: 17,
             primary: reddb_wire::topology::Endpoint {
@@ -421,7 +350,6 @@ mod tests {
         let s = std::str::from_utf8(&bytes).unwrap();
         assert!(s.contains("\"topology\""), "missing topology key in {s}");
 
-        // Extract and round-trip the field through the wire decoder.
         let v: JsonValue = crate::serde_json::from_slice(&bytes).unwrap();
         let field = v
             .as_object()

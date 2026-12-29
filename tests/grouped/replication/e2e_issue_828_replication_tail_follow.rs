@@ -1,5 +1,3 @@
-//! Issue #828 — replica WAL tail-follow stream with await-data semantics.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -398,9 +396,6 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         ApplyOutcome::Applied
     );
 
-    // Simulate a process/connection loss after apply but before relay/cursor/ACK.
-    // The primary slot has not advanced, so reconnecting must replay the same
-    // record and the stateful applier must reject it as a duplicate no-op.
     let retried = first_binary_chunk(
         &mut client,
         binary_pull_request("replica_binary", &replica_key.key, slot_lsn, false),

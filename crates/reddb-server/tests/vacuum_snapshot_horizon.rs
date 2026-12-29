@@ -1,4 +1,3 @@
-//! A reader must retain versions hidden by writers active at snapshot capture.
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult};
 

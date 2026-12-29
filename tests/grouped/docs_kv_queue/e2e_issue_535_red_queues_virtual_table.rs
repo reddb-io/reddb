@@ -1,19 +1,3 @@
-//! Regression coverage for issue #535 — QueueLifecycle slice 8.
-//!
-//! Pins the `red.queues` virtual table contract and the `SHOW QUEUES`
-//! desugar repoint:
-//!
-//! 1. `red.queues` exposes queue-shaped columns
-//!    (`name, mode, depth, total_pending, oldest_pending_age,
-//!    dlq_target, attention, internal`) — no queue-irrelevant
-//!    `red.collections` columns leaking through.
-//! 2. `SHOW QUEUES` reads from `red.queues` and hides DLQ-target
-//!    queues by default; `SHOW QUEUES INCLUDING INTERNAL` surfaces
-//!    them.
-//! 3. `total_pending` rises when a message is delivered (read) and
-//!    `oldest_pending_age` becomes non-NULL — derived from
-//!    `red.queue.meta`, not the catalog descriptor's hot fields.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -98,10 +82,6 @@ fn red_queues_exposes_queue_shaped_columns() {
 
     let result = exec(&rt, "SELECT * FROM red.queues");
 
-    // The faithful-to-type rule from ADR-0020 / glossary:
-    // queue users only see queue-shaped columns. No `schema_mode`,
-    // `entities`, `vector_dimension`, etc. — those belong on
-    // `red.collections`.
     let expected: std::collections::HashSet<&str> = [
         "name",
         "mode",
@@ -121,20 +101,13 @@ fn red_queues_exposes_queue_shaped_columns() {
         "red.queues column set must match the slice 8 contract"
     );
 
-    // Work-mode queue surfaces WORK and the absent DLQ target as
-    // NULL — `name` matching keeps the assertion stable across
-    // any test-ordering surprises.
     let jobs = find_row(&result, &jobs_name).expect("jobs row should be present");
     assert_eq!(text(jobs, "mode"), "WORK");
     assert!(matches!(jobs.get("dlq_target"), Some(Value::Null)));
 
-    // Fanout-mode queue surfaces the upper-case mode literal so the
-    // user-facing `SHOW QUEUES` output is faithful to the
-    // `(WORK|FANOUT)` brief.
     let broadcasts = find_row(&result, &broadcasts_name).expect("broadcasts row");
     assert_eq!(text(broadcasts, "mode"), "FANOUT");
 
-    // `WITH DLQ failed_tasks` populates the dlq_target hot field.
     let tasks = find_row(&result, &tasks_name).expect("tasks row");
     assert_eq!(text(tasks, "dlq_target"), failed_tasks_name);
 }
@@ -151,8 +124,6 @@ fn show_queues_desugar_repointed_and_hides_internal_dlq() {
         &format!("CREATE QUEUE {tasks_name} WITH DLQ {failed_tasks_name} MAX_ATTEMPTS 2"),
     );
 
-    // SHOW QUEUES → red.queues, internal DLQ-target queues hidden
-    // by default.
     let visible = exec(&rt, "SHOW QUEUES");
     assert!(
         find_row(&visible, &tasks_name).is_some(),
@@ -165,7 +136,6 @@ fn show_queues_desugar_repointed_and_hides_internal_dlq() {
         rows(&visible)
     );
 
-    // INCLUDING INTERNAL surfaces the DLQ target.
     let with_internal = exec(&rt, "SHOW QUEUES INCLUDING INTERNAL");
     assert!(
         find_row(&with_internal, &tasks_name).is_some(),
@@ -192,7 +162,6 @@ fn total_pending_and_oldest_age_reflect_live_meta_state() {
         &format!("QUEUE GROUP CREATE {jobs_name} {workers_name}"),
     );
 
-    // Empty queue: total_pending = 0, oldest_pending_age NULL.
     let initial = exec(
         &rt,
         &format!("SELECT * FROM red.queues WHERE name = '{jobs_name}'"),
@@ -201,8 +170,6 @@ fn total_pending_and_oldest_age_reflect_live_meta_state() {
     assert_eq!(uint(row, "total_pending"), 0);
     assert!(matches!(row.get("oldest_pending_age"), Some(Value::Null)));
 
-    // Push + read marks a delivery pending in `red.queue.meta`,
-    // which the snapshot scans.
     exec(&rt, &format!("QUEUE PUSH {jobs_name} 'first-job'"));
     let read = exec(
         &rt,
@@ -237,8 +204,6 @@ fn total_pending_and_oldest_age_reflect_live_meta_state() {
 #[test]
 fn show_queues_response_uses_red_queues_column_set() {
     let _guard = red_queues_test_lock().lock().unwrap();
-    // Belt-and-braces: pin that `SHOW QUEUES` returns the
-    // queue-shaped column set, not the `red.collections` projection.
     let rt = runtime();
     let jobs_name = unique_ident("jobs");
     exec(&rt, &format!("CREATE QUEUE {jobs_name}"));
@@ -247,8 +212,6 @@ fn show_queues_response_uses_red_queues_column_set() {
     let cols: std::collections::HashSet<&str> =
         result.result.columns.iter().map(String::as_str).collect();
 
-    // Sentinel: presence of queue-only columns + absence of a
-    // characteristic red.collections-only column.
     assert!(cols.contains("mode"), "must include `mode`");
     assert!(cols.contains("depth"), "must include `depth`");
     assert!(cols.contains("dlq_target"), "must include `dlq_target`");
@@ -261,11 +224,7 @@ fn show_queues_response_uses_red_queues_column_set() {
         "`vector_dimension` is a red.collections column and must not leak"
     );
 
-    // Read a row through to exercise the snapshot path (vs only the
-    // declared schema).
     let jobs = find_row(&result, &jobs_name).expect("jobs row in SHOW QUEUES");
     assert_eq!(text(jobs, "mode"), "WORK");
-    // Drop unused warning suppression — message_id_of is reserved
-    // for follow-up scenarios.
     let _ = message_id_of;
 }

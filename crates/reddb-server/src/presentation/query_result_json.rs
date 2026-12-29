@@ -101,18 +101,12 @@ pub(crate) fn runtime_query_json(
     JsonValue::Object(object)
 }
 
-/// The shared ASK envelope, or `None` for other statements and for
-/// `ASK ... PLAN`, which has no answer and renders as an ordinary record.
 fn rendered_ask(result: &RuntimeQueryResult, records: &[UnifiedRecord]) -> Option<JsonValue> {
     (result.statement == "ask")
         .then(|| super::query_result::ask_json(records))
         .flatten()
 }
 
-/// Stream the canonical query response envelope directly to `out` without
-/// constructing intermediate `JsonValue` / `BTreeMap` trees for the envelope,
-/// descriptor, stats, or table rows. Emits byte-for-byte identical JSON to
-/// [`runtime_query_json`] followed by `write_compact_to`.
 pub(crate) fn write_runtime_query_json<W: std::fmt::Write + ?Sized>(
     result: &RuntimeQueryResult,
     entity_types: &Option<Vec<String>>,
@@ -164,9 +158,6 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
         capabilities,
     );
 
-    // Keys emitted in exact BTreeMap alphabetical order:
-    // [affected_rows], [bookmark], capability, descriptor, engine, mode,
-    // [notice], ok, query, record_count, result, selection, statement, [statement_type]
     out.write_str("{")?;
     let mut need_comma = false;
     let write_comma = |out: &mut W, need: &mut bool| -> std::fmt::Result {
@@ -268,9 +259,6 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
         _ => "mixed",
     };
 
-    // Alphabetical keys: columns, counts_by_kind, has_graph, has_metrics,
-    // has_queue, has_table, has_timeseries, has_vector, models_present,
-    // renderer_hints, result_kind
     out.write_str("{\"columns\":[")?;
     for (idx, name) in result.columns.iter().enumerate() {
         if idx > 0 {
@@ -361,7 +349,6 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
 ) -> std::fmt::Result {
     use reddb_types::serde_json::write_quoted_string;
 
-    // Alphabetical keys: columns, records, stats
     out.write_str("{\"columns\":[")?;
     for (idx, col) in result.columns.iter().enumerate() {
         if idx > 0 {
@@ -370,8 +357,6 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
         write_quoted_string(out, col)?;
     }
 
-    // Pre-sort and deduplicate column names once per query so each row
-    // serializes `values` in BTreeMap order without allocating a map.
     let mut sorted_columns: Vec<&str> = result.columns.iter().map(String::as_str).collect();
     sorted_columns.sort_unstable();
     sorted_columns.dedup();
@@ -407,8 +392,6 @@ fn write_query_stats_json<W: std::fmt::Write + ?Sized>(
         return query_stats_json(stats).write_compact_to(out);
     }
 
-    // Alphabetical keys: edges_scanned, exec_time_us, nodes_scanned,
-    // rows_scanned, segments_pruned, segments_scanned, segments_total
     out.write_str("{\"edges_scanned\":")?;
     write_u64(out, stats.edges_scanned)?;
     out.write_str(",\"exec_time_us\":")?;
@@ -437,7 +420,6 @@ fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
     let capabilities = capabilities.as_ref().filter(|value| !value.is_empty());
     let has_filter = entity_types.is_some() || capabilities.is_some();
 
-    // Alphabetical keys: [capabilities], [entity_types], scope
     out.write_str("{")?;
     let mut need_comma = false;
     if let Some(caps) = capabilities {
@@ -477,12 +459,6 @@ fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
     out.write_str("}")
 }
 
-/// #737 — additive query-result descriptor metadata.
-///
-/// Lets Red UI (and any other client) pick a stable renderer for the
-/// payload without probing rows. Strictly additive — every other
-/// field of the response is unchanged, so legacy clients keep working
-/// unmodified.
 pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord]) -> JsonValue {
     let mut rows = 0usize;
     let mut nodes = 0usize;
@@ -503,11 +479,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
     let has_table = rows > 0 || !result.columns.is_empty();
     let has_graph = nodes > 0 || edges > 0 || paths > 0;
     let has_vector = vector_matches > 0;
-    // The query endpoint doesn't return queue / timeseries / metrics
-    // result shapes today. Acceptance criterion #3 requires honest
-    // false flags here rather than "unknown" — the engine *does* know
-    // these shapes are absent because the result envelope has no
-    // carrier for them.
     let has_queue = false;
     let has_timeseries = false;
     let has_metrics = false;
@@ -531,8 +502,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
         _ => "mixed",
     };
 
-    // Renderer hints — first entry is the primary renderer, the
-    // remainder are fallback renderers the UI can offer as tabs.
     let renderer_hints: Vec<&'static str> = match result_kind {
         "empty" => vec!["empty"],
         "table" => vec!["table"],
@@ -604,16 +573,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
     JsonValue::Object(object)
 }
 
-/// Issue #805 / #750 — the descriptor frame emitted FIRST on the
-/// `/query/stream` transport. Builds on the additive #737
-/// [`descriptor_json`] (so the column/type/renderer metadata is
-/// identical to the non-streaming `/query` response a UI already
-/// knows) and adds a `schema_fingerprint`: a stable digest over the
-/// ordered `(name,type)` column pairs. The fingerprint lets a client
-/// detect when a resumed or re-issued stream's column shape diverges
-/// from what it initialised its renderer against, without diffing the
-/// whole column list. Computed from the already-inferred descriptor
-/// columns so it never re-scans records.
 pub(crate) fn stream_query_descriptor_json(
     result: &UnifiedResult,
     records: &[UnifiedRecord],
@@ -629,10 +588,6 @@ pub(crate) fn stream_query_descriptor_json(
     descriptor
 }
 
-/// Stable digest over the descriptor's ordered `(name,type)` column
-/// pairs. Order-sensitive on purpose — two queries projecting the same
-/// columns in a different order are different shapes for a column-bound
-/// renderer. Returns a 16-byte (32 hex char) SHA-256 prefix.
 fn schema_fingerprint(columns: Option<&JsonValue>) -> String {
     let mut material = String::new();
     if let Some(JsonValue::Array(entries)) = columns {
@@ -663,11 +618,6 @@ fn descriptor_columns_json(columns: &[String], records: &[UnifiedRecord]) -> Vec
         .collect()
 }
 
-/// First non-null value of `column` determines its descriptor type.
-/// `nullable=true` when at least one record has the column missing or
-/// `Value::Null`. If no record ever carries a non-null value for the
-/// column we return `("unknown", true)` — acceptance criterion #3
-/// requires a safe unknown rather than a guess.
 fn infer_column_type(column: &str, records: &[UnifiedRecord]) -> (&'static str, bool) {
     infer_values(records.iter().map(|record| record.get(column)))
 }
@@ -694,10 +644,6 @@ fn infer_values<'a>(
     }
 }
 
-/// Map a storage `Value` variant to a coarse JSON-renderer-friendly
-/// type tag. Stays intentionally small — UI rendering cares about
-/// "is this a number / string / object / vector / reference", not
-/// every internal subtype.
 fn coarse_type_for(value: &StorageValue) -> &'static str {
     match value {
         StorageValue::Null => "null",
@@ -1013,7 +959,6 @@ fn query_mode_capability_from_runtime_result(result: &RuntimeQueryResult) -> &'s
             if result.statement == "join" {
                 return "multi";
             }
-            // Only a read has a table source. The text of a write can be long.
             if matches!(result.statement_type, "insert" | "update" | "delete") {
                 return query_mode_capability(result.mode);
             }
@@ -1027,21 +972,14 @@ fn query_mode_capability_from_runtime_result(result: &RuntimeQueryResult) -> &'s
     }
 }
 
-/// Fast zero-allocation pre-filter before calling `parse_multi` to detect
-/// `QueryExpr::Join` or universal table sources (`any`, `_any`, `all`,
-/// `entity`, `universal`, `mixed`, `*`). Eliminates a redundant full SQL
-/// lex+parse on every ordinary `SELECT` over HTTP and RedWire.
 fn query_may_be_universal_or_join(query: &str) -> bool {
     let bytes = query.as_bytes();
     if bytes.len() < 4 {
         return false;
     }
-    // Any Join query contains ASCII case-insensitive `JOIN`.
     if crate::utils::contains_ascii_ci(bytes, b"join") {
         return true;
     }
-    // Check tokens immediately following an ASCII case-insensitive `FROM`
-    // keyword boundary.
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut i = 0usize;
     while i + 4 <= bytes.len() {
@@ -1057,7 +995,6 @@ fn query_may_be_universal_or_join(query: &str) -> bool {
                 break;
             }
             let first = bytes[j];
-            // Comment or parenthesized/subquery/quoted source: fall back to parser.
             if first == b'/' || first == b'-' || first == b'(' || first == b'"' || first == b'`' {
                 return true;
             }
@@ -1099,13 +1036,6 @@ pub(crate) use crate::query_payload_render::unified_record_json;
 
 #[cfg(test)]
 mod descriptor_tests {
-    //! #737 — contract tests for the additive query-result descriptor.
-    //!
-    //! These exercise `descriptor_json` directly against
-    //! `UnifiedResult` fixtures so the contract is pinned independent
-    //! of the SQL/Gremlin executor stack. The seven shapes the brief
-    //! calls out (table-only, document/JSON, graph, vector, queue,
-    //! timeseries-or-metrics, mixed multimodel) each get one test.
     use super::*;
     use crate::storage::query::unified::{
         GraphPath, MatchedEdge, MatchedNode, UnifiedRecord, UnifiedResult, VectorSearchResult,
@@ -1197,10 +1127,6 @@ mod descriptor_tests {
 
     #[test]
     fn descriptor_document_json_record_is_a_table_with_object_column() {
-        // Document/JSON-shaped responses ride the same UnifiedResult
-        // envelope as table responses (one record per document, with
-        // a `Json` payload column). The descriptor must still resolve
-        // them as `table` rather than guess at a "json" kind.
         let schema = arc_schema(&["id", "payload"]);
         let rec = UnifiedRecord::with_schema(
             schema,
@@ -1284,11 +1210,6 @@ mod descriptor_tests {
 
     #[test]
     fn descriptor_queue_shape_is_absent_from_query_envelope() {
-        // The `/query` endpoint can't carry queue payloads — the
-        // engine has no `queue_results` slot on UnifiedResult. The
-        // descriptor must report this as a known false rather than
-        // an unknown, so the UI can confidently hide queue-only
-        // renderers when reading query responses.
         let result = UnifiedResult::empty();
         let d = descriptor(&result);
         assert!(!as_bool(&d, "has_queue"));
@@ -1297,9 +1218,6 @@ mod descriptor_tests {
 
     #[test]
     fn descriptor_timeseries_metrics_shape_is_absent_from_query_envelope() {
-        // Same contract as the queue test: timeseries / metrics
-        // shapes have no query-envelope carrier, so they're known
-        // absent (not unknown).
         let schema = arc_schema(&["ts", "value"]);
         let rec = UnifiedRecord::with_schema(
             schema,
@@ -1312,9 +1230,6 @@ mod descriptor_tests {
         result.push(rec);
 
         let d = descriptor(&result);
-        // Even though the payload *looks like* timeseries, the
-        // query envelope's known-shape flag stays false: we
-        // didn't add a typed carrier for it in this slice.
         assert!(!as_bool(&d, "has_timeseries"));
         assert!(!as_bool(&d, "has_metrics"));
         assert_eq!(as_kind(&d), "table");
@@ -1362,15 +1277,11 @@ mod descriptor_tests {
             .get("renderer_hints")
             .and_then(JsonValue::as_array)
             .unwrap();
-        // mixed → at least 2 renderer hints offered to the UI
         assert!(hints.len() >= 2, "expected multiple hints, got {hints:?}");
     }
 
     #[test]
     fn descriptor_column_with_only_nulls_is_unknown_nullable() {
-        // Acceptance criterion #3: safe unknown when the engine
-        // can't determine the column type. We never observed a
-        // non-null value, so `type=unknown, nullable=true`.
         let schema = arc_schema(&["mystery"]);
         let rec = UnifiedRecord::with_schema(schema, vec![StorageValue::Null]);
         let mut result = UnifiedResult::with_columns(vec!["mystery".into()]);
@@ -1388,9 +1299,6 @@ mod descriptor_tests {
 
     #[test]
     fn descriptor_preserves_existing_query_response_shape() {
-        // Acceptance criterion #2: additive. The base envelope keys
-        // that pre-#737 clients rely on must all still be present,
-        // and `descriptor` is the only new top-level key.
         use crate::runtime::RuntimeQueryResult;
         use reddb_rql::modes::QueryMode;
 
@@ -1508,8 +1416,6 @@ mod descriptor_tests {
         use crate::runtime::RuntimeQueryResult;
         use reddb_rql::modes::QueryMode;
 
-        // Exercise rich scalar types, special JSON escapes, metadata fields,
-        // graph/vector fields, bookmarks, notices, affected_rows, and filters.
         let schema = arc_schema(&["z_text", "a_num", "m_float", "b_null", "rid"]);
         let mut rec1 = UnifiedRecord::with_schema(
             Arc::clone(&schema),
@@ -1577,7 +1483,6 @@ mod descriptor_tests {
             .expect("streamed JSON writes cleanly");
         assert_eq!(streamed, expected);
 
-        // Also test universal table source capability detection.
         let mut empty_any = runtime_result;
         empty_any.query = "SELECT * FROM any LIMIT 5".to_string();
         empty_any.affected_rows = 0;

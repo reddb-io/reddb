@@ -1,12 +1,8 @@
 use super::graph_tvf::is_graph_tvf_name;
 use super::*;
 
-/// Stands for the universal source while collecting. No collection can have
-/// this name, and it never leaves this module.
 const UNIVERSAL_SOURCE_MARK: &str = "\0universal";
 
-/// Stands for every collection in a result cache scope, for statements that do
-/// not name all they read, such as `MATCH`. No collection can have this name.
 pub(super) const ANY_COLLECTION: &str = "\0any";
 
 fn cache_scope_insert(scopes: &mut HashSet<String>, name: &str) {
@@ -21,7 +17,6 @@ fn cache_scope_insert(scopes: &mut HashSet<String>, name: &str) {
 }
 
 fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery) {
-    // The rows come with graph neighbors and cross-references.
     if query.expand.is_some() {
         scopes.insert(ANY_COLLECTION.to_string());
     }
@@ -34,11 +29,6 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
             collect_query_expr_result_cache_scopes(scopes, left);
             collect_query_expr_result_cache_scopes(scopes, right);
         }
-        // Graph-collection TVFs (e.g. `louvain(g)`) read the graph store
-        // read-only. The result is cached (issue #802), and any write
-        // invalidates it: the active graph spans every collection, not only
-        // the one named in the first argument, and what other functions read
-        // is not known here.
         Some(reddb_rql::ast::TableSource::Function { name, args, .. }) => {
             scopes.insert(ANY_COLLECTION.to_string());
             if is_graph_tvf_name(name) || name.eq_ignore_ascii_case("directed_path_edges") {
@@ -47,10 +37,6 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
                 }
             }
         }
-        // The inline-graph form reads ordinary tables/docs through its
-        // `nodes`/`edges` subqueries, so its result cache must be scoped to
-        // those source collections — mutating any of them invalidates the
-        // cached result (issue #799).
         Some(reddb_rql::ast::TableSource::InlineGraphFunction { nodes, edges, .. }) => {
             collect_query_expr_result_cache_scopes(scopes, nodes);
             collect_query_expr_result_cache_scopes(scopes, edges);
@@ -62,7 +48,6 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
         Some(
             reddb_rql::ast::TableSource::Values { .. } | reddb_rql::ast::TableSource::Unnest { .. },
         ) => {}
-        // `SELECT 1` parses to the universal source but reads nothing.
         None if super::query_exec::table_query_is_storage_free(query) => {}
         None => cache_scope_insert(scopes, &query.table),
     }
@@ -207,7 +192,6 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
             | SearchCommand::Index { collection, .. } => {
                 cache_scope_insert(scopes, collection.as_deref().unwrap_or(ANY_COLLECTION));
             }
-            // Follows references out of the collection it names.
             SearchCommand::Context { collection, .. } => {
                 scopes.insert(ANY_COLLECTION.to_string());
                 if let Some(collection) = collection.as_deref() {
@@ -232,7 +216,6 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
         QueryExpr::CopyFrom(cmd) => cache_scope_insert(scopes, &cmd.table),
         QueryExpr::CreateView(cmd) => {
             cache_scope_insert(scopes, &cmd.name);
-            // Invalidating the view should also invalidate its dependencies.
             collect_query_expr_result_cache_scopes(scopes, &cmd.query);
         }
         QueryExpr::DropView(cmd) => cache_scope_insert(scopes, &cmd.name),
@@ -318,12 +301,6 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
     }
 }
 
-/// Collect every concrete table reference inside a `QueryExpr`.
-///
-/// Used by view bookkeeping (dependency tracking for materialised
-/// invalidation) and any other rewriter that needs to know the base
-/// tables a query pulls from. Does not descend into projections/filters;
-/// only the `FROM` side.
 pub(crate) fn collect_table_refs(expr: &QueryExpr) -> Vec<String> {
     let mut scopes = HashSet::new();
     collect_query_expr_result_cache_scopes(&mut scopes, expr);
@@ -332,8 +309,6 @@ pub(crate) fn collect_table_refs(expr: &QueryExpr) -> Vec<String> {
     scopes.into_iter().collect()
 }
 
-/// Whether the plan of a statement would show numbers of rows that the caller
-/// can't read.
 pub(super) fn plan_counts_hidden_rows(runtime: &RedDBRuntime, expr: &QueryExpr) -> bool {
     let scopes = query_expr_result_cache_scopes(expr);
     if scopes.contains(ANY_COLLECTION) {
@@ -345,32 +320,25 @@ pub(super) fn plan_counts_hidden_rows(runtime: &RedDBRuntime, expr: &QueryExpr) 
         .any(|table| super::rls_injection::caller_reads_a_part(runtime, table))
 }
 
-/// Whether the statement reads the universal source (`FROM any`), directly,
-/// in a join or in a subquery.
 pub(super) fn reads_universal_source(expr: &QueryExpr) -> bool {
     let mut scopes = HashSet::new();
     collect_query_expr_result_cache_scopes(&mut scopes, expr);
     if scopes.contains(UNIVERSAL_SOURCE_MARK) {
         return true;
     }
-    // Predicates and projections are not cache scopes.
     let mut nested = Vec::new();
     super::authz::privilege::collect_nested_reads(expr, &mut nested);
     nested.iter().any(|table| is_universal_query_source(table))
 }
 
-/// Every collection whose writes can change the statement's result.
 pub(super) fn query_expr_result_cache_scopes(expr: &QueryExpr) -> HashSet<String> {
     let mut scopes = HashSet::new();
     collect_query_expr_result_cache_scopes(&mut scopes, expr);
-    // Subqueries in WHERE, HAVING, GROUP BY and ORDER BY.
     let mut nested = Vec::new();
     super::authz::privilege::collect_nested_reads(expr, &mut nested);
     for table in &nested {
         cache_scope_insert(&mut scopes, table);
     }
-    // What a statement without a scope reads is not known here, unless it is
-    // one such as `SELECT 1`.
     let reads_nothing = matches!(expr, QueryExpr::Table(query)
         if super::query_exec::table_query_is_storage_free(query));
     if scopes.remove(UNIVERSAL_SOURCE_MARK) || (scopes.is_empty() && !reads_nothing) {

@@ -1,4 +1,3 @@
-//! Physical relocation must not change an uncommitted update's durable preimage.
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::storage::EntityId;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
@@ -77,9 +76,6 @@ fn qualify_preimage(seal_before_update: bool) {
         .store()
         .get_collection("checkpoint_payload")
         .expect("collection");
-    // The trees the baseline retired are freed by the next publication, one
-    // checkpoint later: walk them here so that the reads counted below are
-    // those of the pre-image relocation.
     runtime
         .checkpoint()
         .expect("checkpoint that frees the baseline's trees");

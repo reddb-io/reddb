@@ -1,6 +1,3 @@
-//! Publishing a generation runs a checkpoint, so its thread needs a deeper
-//! stack than the platform default. An overflow aborts the whole server.
-
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::Ordering;
@@ -15,8 +12,6 @@ use reddb_server::storage::profile::StorageDeployPreset;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
 const CHILD: &str = "REDDB_GENERATION_STACK_TEST_CHILD";
-/// Default stack of the child's threads: less than a publication or a retention
-/// sweep needs, more than the threads that keep the default need.
 const DEFAULT_STACK_BYTES: usize = 512 * 1024;
 
 fn boot(dir: &Path, remote_key: &str) -> (RedDBRuntime, Option<LeaseBootPlan>) {
@@ -49,8 +44,6 @@ fn publish_and_restore(root: &Path) {
             .generations_published_total
             .load(Ordering::Relaxed)
     };
-    // The claim publishes the first generation on this thread. The next ones
-    // come from the generation thread.
     let target = published() + 2;
     let note = "n".repeat(1024);
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -83,7 +76,6 @@ fn publish_and_restore(root: &Path) {
 #[test]
 fn a_generation_does_not_depend_on_the_default_thread_stack() {
     if let Some(root) = std::env::var_os(CHILD) {
-        // The small default applies to the test's own thread too.
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(move || publish_and_restore(Path::new(&root)))
@@ -92,8 +84,6 @@ fn a_generation_does_not_depend_on_the_default_thread_stack() {
             .expect("publish and restore");
         return;
     }
-    // LocalBackend uses filesystem paths as object keys, and a key can't
-    // contain a Windows drive.
     let root = tempfile::tempdir_in(".").expect("root");
     let name = Path::new(root.path().file_name().expect("temporary directory"));
     let output = Command::new(std::env::current_exe().expect("test binary"))

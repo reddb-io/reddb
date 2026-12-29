@@ -1,42 +1,9 @@
-//! Continuous aggregates — incremental time-bucket materialisations.
-//!
-//! A continuous aggregate keeps the result of
-//!
-//! ```sql
-//! SELECT time_bucket('5m', ts) AS bucket,
-//!        <aggs...>
-//! FROM metrics
-//! GROUP BY bucket;
-//! ```
-//!
-//! materialised so dashboards never re-scan the parent chunks.
-//! Refresh is **incremental**: the daemon tracks
-//! `last_refreshed_bucket`, reads only rows whose bucket is ≥ that
-//! watermark, and appends / upserts the new buckets. Old buckets
-//! stay immutable — matches the contract users expect from
-//! Timescale's `continuous_aggregate` + `refresh_continuous_aggregate`.
-//!
-//! This module owns:
-//! * [`ContinuousAggregateSpec`] — declarative definition
-//!   (`CREATE CONTINUOUS AGGREGATE`)
-//! * [`ContinuousAggregateState`] — the materialised bucket map +
-//!   watermark
-//! * [`ContinuousAggregateEngine`] — in-memory registry + refresh
-//!   driver that accepts a source-scan callback
-//!
-//! Physical storage + SQL dispatch wire in during the sprint that
-//! follows (needs the `MaterializedViewCache` extension for the
-//! `TimeWindow` refresh policy); tests here pin the refresh
-//! arithmetic end-to-end.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use super::aggregation::AggregationType;
 use super::retention::parse_duration_ns;
 
-/// Column to aggregate + aggregation type. Matches the
-/// `AggregationType` surface the time-bucket code already uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContinuousAggregateColumn {
     pub alias: String,
@@ -47,24 +14,14 @@ pub struct ContinuousAggregateColumn {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContinuousAggregateSpec {
     pub name: String,
-    /// Source time-series / hypertable this aggregate reads from.
     pub source: String,
-    /// Size of the time bucket in nanoseconds.
     pub bucket_size_ns: u64,
-    /// Aggregated columns.
     pub columns: Vec<ContinuousAggregateColumn>,
-    /// Lag (ns) between now() and the newest bucket the refresh
-    /// daemon is willing to materialise. Matches Timescale's
-    /// `start_offset` — stops us from materialising a bucket whose
-    /// source rows are still landing.
     pub refresh_lag_ns: u64,
-    /// Maximum span (ns) a single refresh will materialise at once.
-    /// Timescale calls this `max_interval_per_job`.
     pub max_interval_per_job_ns: u64,
 }
 
 impl ContinuousAggregateSpec {
-    /// Convenience constructor from string durations.
     pub fn from_durations(
         name: impl Into<String>,
         source: impl Into<String>,
@@ -83,7 +40,6 @@ impl ContinuousAggregateSpec {
         })
     }
 
-    /// Align timestamp to bucket floor.
     pub fn bucket_start(&self, ts_ns: u64) -> u64 {
         (ts_ns / self.bucket_size_ns) * self.bucket_size_ns
     }
@@ -93,9 +49,6 @@ impl ContinuousAggregateSpec {
     }
 }
 
-/// Per-bucket aggregator state. Stores the intermediate state each
-/// aggregation type needs to combine additional rows when the
-/// refresh daemon picks up where it left off.
 #[derive(Debug, Clone)]
 pub struct BucketState {
     pub count: u64,
@@ -188,18 +141,10 @@ impl BucketState {
     }
 }
 
-/// Materialised bucket keyed by bucket-start timestamp.
 #[derive(Debug, Clone, Default)]
 pub struct ContinuousAggregateState {
-    /// Per-alias per-bucket state.
     buckets: BTreeMap<u64, HashMap<String, BucketState>>,
-    /// Every bucket < this watermark has been closed and materialised by the
-    /// forward watermark refresh. Starts at 0 and `initialized == false` so an
-    /// uninitialized aggregate can bootstrap cleanly from its earliest visible
-    /// source timestamp instead of stepping through empty historical windows.
     last_refreshed_bucket_ns: u64,
-    /// False until the first forward refresh or explicit window recompute
-    /// completes for this aggregate incarnation.
     initialized: bool,
 }
 
@@ -237,9 +182,6 @@ impl ContinuousAggregateState {
         self.buckets.extend(replacement);
     }
 
-    /// Lookup a single bucket's value for the given alias. Returns
-    /// `None` when the bucket has not been materialised yet or the
-    /// alias is unknown.
     pub fn query(&self, bucket_start_ns: u64, alias: &str, agg: AggregationType) -> Option<f64> {
         self.buckets
             .get(&bucket_start_ns)
@@ -247,24 +189,17 @@ impl ContinuousAggregateState {
             .map(|state| state.value(agg))
     }
 
-    /// List every materialised bucket in ascending order.
     pub fn buckets(&self) -> Vec<u64> {
         self.buckets.keys().copied().collect()
     }
 }
 
-/// A row emitted by the source-scan callback during refresh.
 #[derive(Debug, Clone)]
 pub struct RefreshPoint {
     pub ts_ns: u64,
-    /// `alias → value`. Allows one pass to feed every aggregate.
     pub values: HashMap<String, f64>,
 }
 
-/// Source-scan callback the engine uses to stream rows from the
-/// parent during refresh. Receiving the `[start, end)` window lets
-/// the callback restrict its scan — the core optimisation that
-/// makes refreshes incremental rather than full.
 pub type ContinuousAggregateSource = Arc<dyn Fn(&str, u64, u64) -> Vec<RefreshPoint> + Send + Sync>;
 
 #[derive(Clone)]
@@ -301,9 +236,6 @@ fn wait_inner<'a>(
     }
 }
 
-/// RAII guard ensuring an aggregate's `in_flight` slot is always released and
-/// waiting refresh callers are notified even if a source callback panics or
-/// returns an error.
 struct InFlightGuard<'a> {
     inner: &'a (Mutex<EngineInner>, Condvar),
     name: String,
@@ -354,7 +286,7 @@ fn fold_points_into_buckets(
     let mut absorbed = 0u64;
     for point in points {
         if point.ts_ns < window_start || point.ts_ns >= window_end {
-            continue; // callback may return out-of-window rows; ignore
+            continue;
         }
         absorbed += 1;
         let bucket_start = spec.bucket_start(point.ts_ns);
@@ -390,12 +322,6 @@ impl ContinuousAggregateEngine {
         }
     }
 
-    /// Register a continuous aggregate specification.
-    ///
-    /// Every registration assigns a fresh monotonic incarnation and resets
-    /// materialised state cleanly so re-registering an existing name with an
-    /// updated spec never retains stale buckets and any in-flight refresh from
-    /// an earlier incarnation is discarded.
     pub fn register(&self, mut spec: ContinuousAggregateSpec) {
         spec.bucket_size_ns = spec.bucket_size_ns.max(1);
         let (lock, cvar) = &*self.inner;
@@ -415,9 +341,6 @@ impl ContinuousAggregateEngine {
         cvar.notify_all();
     }
 
-    /// Drop a registered aggregate and its materialised state. Any in-flight
-    /// refresh for the dropped incarnation is discarded on completion without
-    /// resurrecting state.
     pub fn drop_aggregate(&self, name: &str) {
         let (lock, cvar) = &*self.inner;
         let mut guard = lock_inner(lock);
@@ -430,24 +353,16 @@ impl ContinuousAggregateEngine {
         guard.entries.values().map(|e| e.spec.clone()).collect()
     }
 
-    /// Look up a single aggregate specification without cloning every spec in
-    /// the registry.
     pub fn spec(&self, name: &str) -> Option<ContinuousAggregateSpec> {
         let guard = lock_inner(&self.inner.0);
         guard.entries.get(name).map(|e| e.spec.clone())
     }
 
-    /// Snapshot the full materialised state of an aggregate.
-    ///
-    /// Prefer [`Self::summary`] or [`Self::query_bucket`] on hot read paths to
-    /// avoid cloning the entire bucket history.
     pub fn state(&self, name: &str) -> Option<ContinuousAggregateState> {
         let guard = lock_inner(&self.inner.0);
         guard.entries.get(name).map(|e| e.state.clone())
     }
 
-    /// Read `(last_refreshed_bucket_ns, bucket_count)` without cloning the
-    /// materialised bucket map.
     pub fn summary(&self, name: &str) -> Option<(u64, usize)> {
         let guard = lock_inner(&self.inner.0);
         guard
@@ -456,9 +371,6 @@ impl ContinuousAggregateEngine {
             .map(|e| (e.state.last_refreshed_bucket_ns, e.state.buckets.len()))
     }
 
-    /// Query a single materialised bucket for `alias` using the aggregation
-    /// declared in the aggregate's current spec, under one lock acquisition
-    /// and without cloning any bucket history.
     pub fn query_bucket(&self, name: &str, bucket_start_ns: u64, alias: &str) -> Option<f64> {
         let guard = lock_inner(&self.inner.0);
         let entry = guard.entries.get(name)?;
@@ -471,24 +383,6 @@ impl ContinuousAggregateEngine {
         entry.state.query(bucket_start_ns, alias, agg)
     }
 
-    /// Forward watermark refresh for a single aggregate: consult `now_ns`,
-    /// compute the `[start, end)` window bounded by `refresh_lag_ns` and
-    /// `max_interval_per_job_ns`, execute `source` strictly outside the engine
-    /// lock under a per-aggregate single-in-flight guard, and fold returned
-    /// points into materialised buckets.
-    ///
-    /// Contract:
-    /// - Strictly forward-only over `[last_refreshed_bucket_ns, end_bucket)`.
-    ///   Closed historical buckets `< last_refreshed_bucket_ns` are not
-    ///   revisited by `refresh`; use [`Self::refresh_window`] to explicitly
-    ///   recompute historical buckets after late-arriving data.
-    /// - At most one refresh runs per aggregate incarnation at a time, so
-    ///   concurrent callers never double-count overlapping windows.
-    /// - If the aggregate is dropped or re-registered while `source` runs, the
-    ///   stale scan is discarded without resurrecting state.
-    /// - If `source` panics, the RAII in-flight guard releases cleanly and the
-    ///   watermark/buckets remain untouched (distinct from a legitimate empty
-    ///   scan, which advances the watermark).
     pub fn refresh(&self, name: &str, now_ns: u64, source: &ContinuousAggregateSource) -> u64 {
         let Ok(absorbed) = self.try_refresh_with_spec_bootstrap::<std::convert::Infallible, _, _>(
             name,
@@ -499,9 +393,6 @@ impl ContinuousAggregateEngine {
         absorbed
     }
 
-    /// Fallible forward watermark refresh. Returning `Err` from `source`
-    /// releases the per-aggregate in-flight guard and leaves watermark and
-    /// materialised buckets untouched.
     pub fn try_refresh<E, F>(&self, name: &str, now_ns: u64, source: F) -> Result<u64, E>
     where
         F: FnOnce(&str, u64, u64) -> Result<Vec<RefreshPoint>, E>,
@@ -514,14 +405,6 @@ impl ContinuousAggregateEngine {
         )
     }
 
-    /// Forward watermark refresh with an optional cold-start earliest-timestamp
-    /// bootstrap callback.
-    ///
-    /// When an aggregate has never been refreshed (`!initialized`), invoking
-    /// `earliest_ts` lets the engine align its initial `start_bucket` to the
-    /// earliest visible source timestamp instead of stepping through empty
-    /// intervals from epoch `0` (e.g., 1970..2026 under a `365d` job cap),
-    /// while never skipping real rows or violating `max_interval_per_job_ns`.
     pub fn refresh_with_bootstrap<B>(
         &self,
         name: &str,
@@ -541,10 +424,6 @@ impl ContinuousAggregateEngine {
         absorbed
     }
 
-    /// Spec-aware fallible forward refresh used by SQL `CA_REFRESH` so the
-    /// source scan always binds to the exact specification locked for the
-    /// current incarnation, with optional cold-start earliest-timestamp
-    /// bootstrapping.
     pub fn try_refresh_with_spec_bootstrap<E, B, F>(
         &self,
         name: &str,
@@ -608,10 +487,6 @@ impl ContinuousAggregateEngine {
             active: true,
         };
 
-        // Determine `[start_bucket, end_bucket)` off-lock. On an uninitialized
-        // aggregate with a bootstrap probe, align the first scan to the
-        // earliest visible source timestamp so real Unix-epoch data never
-        // wastes dozens of empty job intervals stepping from 1970.
         let mut max_span = spec.max_interval_per_job_ns;
         let mut start_bucket = captured_watermark;
         if lookback_ns > 0 {
@@ -641,7 +516,6 @@ impl ContinuousAggregateEngine {
                         }
                     }
                     Some(_) | None => {
-                        // Source has zero eligible rows in `[0, raw_end)`.
                         skip_empty_source_scan = true;
                     }
                 }
@@ -704,15 +578,6 @@ impl ContinuousAggregateEngine {
         Ok(Some(applied))
     }
 
-    /// Explicit late-data bucket recomputation: scans the aligned bucket range
-    /// covering `[start_ns, end_ns)` from `source` and atomically **replaces**
-    /// all materialised buckets inside that range without double-counting prior
-    /// bucket state.
-    ///
-    /// Buckets outside the aligned range stay untouched, buckets inside the
-    /// range that now have zero points are removed, and `last_refreshed_bucket_ns`
-    /// never moves backward (advancing only if the recomputed range extends past
-    /// the current watermark).
     pub fn refresh_window(
         &self,
         name: &str,
@@ -729,7 +594,6 @@ impl ContinuousAggregateEngine {
         absorbed
     }
 
-    /// Fallible spec-aware explicit late-data bucket replacement.
     pub fn try_refresh_window_with_spec<E, F>(
         &self,
         name: &str,
@@ -894,12 +758,9 @@ mod tests {
         let engine = ContinuousAggregateEngine::new();
         engine.register(spec());
 
-        // First batch lives in the first bucket (0..5m).
         let source1 = points(vec![(MINUTE, 10.0), (2 * MINUTE, 20.0)]);
         engine.refresh("five_min_load", 5 * MINUTE, &source1);
 
-        // Second batch appends to a new bucket (5m..10m) without
-        // reprocessing the first.
         let source2 = points(vec![(6 * MINUTE, 100.0), (7 * MINUTE, 50.0)]);
         engine.refresh("five_min_load", 10 * MINUTE, &source2);
 
@@ -925,9 +786,7 @@ mod tests {
             (5 * MINUTE, 3.0),
             (8 * MINUTE, 4.0),
         ]);
-        // now = 12m, lag = 10m ⇒ window ends at 12m - 10m = 2m → bucket 0.
         let absorbed = engine.refresh("five_min_load", 12 * MINUTE, &source);
-        // Points with ts in [0, 0) are all filtered.
         assert_eq!(absorbed, 0);
     }
 
@@ -965,9 +824,6 @@ mod tests {
         s.max_interval_per_job_ns = 5 * MINUTE;
         engine.register(s);
         let source = points(vec![(0, 1.0), (5 * MINUTE, 2.0), (10 * MINUTE, 3.0)]);
-        // Single refresh should only chew through 5 minutes of
-        // buckets (0..5m), leaving the 5m/10m buckets for the next
-        // cycle.
         engine.refresh("five_min_load", HOUR, &source);
         let state = engine.state("five_min_load").unwrap();
         assert_eq!(state.bucket_count(), 1);
@@ -1042,8 +898,6 @@ mod tests {
         let calls_cb = Arc::clone(&calls);
         let read: ContinuousAggregateSource = Arc::new(move |_, a, b| {
             calls_cb.fetch_add(1, Ordering::SeqCst);
-            // Hold briefly off-lock so the sibling thread definitely reaches
-            // the per-aggregate in-flight guard while this scan is running.
             std::thread::sleep(std::time::Duration::from_millis(25));
             let mut out = Vec::new();
             if a <= 5 && 5 < b {
@@ -1079,8 +933,6 @@ mod tests {
             (t1.join().unwrap(), t2.join().unwrap())
         });
 
-        // Exactly one caller scans [0, 120); the overlapping caller sees the
-        // updated watermark and absorbs 0. Total absorbed = 1, SUM = 10 (never 20).
         assert_eq!(a1 + a2, 1, "expected 1 total absorbed, got a1={a1} a2={a2}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(10.0));
@@ -1093,8 +945,6 @@ mod tests {
         );
         assert_eq!(engine.summary("p"), Some((120, 1)));
 
-        // Staggered concurrent calls (120 vs 180): the wider caller advances
-        // only [120, 180) without dropping or double-counting work.
         let b_stagger = Arc::new(Barrier::new(2));
         let (s1, s2) = std::thread::scope(|s| {
             let b1 = Arc::clone(&b_stagger);
@@ -1157,7 +1007,6 @@ mod tests {
         let engine = ContinuousAggregateEngine::new();
         engine.register(b77_sum_spec("p", "s_old", 60));
 
-        // Populate incarnation 1 first to also prove re-register resets old state.
         let seed_source: ContinuousAggregateSource = Arc::new(|_, _, _| {
             vec![RefreshPoint {
                 ts_ns: 5,
@@ -1182,7 +1031,6 @@ mod tests {
         let stale_absorbed = std::thread::scope(|s| {
             let worker = s.spawn(|| engine.refresh("p", 120, &slow_old_source));
             entered_rx.recv().unwrap();
-            // Re-register with a new source + bucket size while old refresh is in flight.
             engine.register(b77_sum_spec("p", "s_new", 120));
             assert_eq!(engine.summary("p"), Some((0, 0)));
             assert_eq!(engine.query_bucket("p", 0, "v"), None);
@@ -1199,7 +1047,6 @@ mod tests {
         assert_eq!(engine.spec("p").unwrap().bucket_size_ns, 120);
         assert_eq!(engine.query_bucket("p", 60, "v"), None);
 
-        // Fresh incarnation refreshes cleanly without being stuck in_flight.
         let new_source: ContinuousAggregateSource = Arc::new(|src, _, _| {
             assert_eq!(src, "s_new");
             vec![RefreshPoint {
@@ -1229,18 +1076,15 @@ mod tests {
         );
         assert!(!engine.state("p").unwrap().is_initialized());
 
-        // Fallible error also releases guard without advancing watermark.
         let err: Result<u64, &str> = engine.try_refresh("p", 120, |_, _, _| Err("io_error"));
         assert_eq!(err, Err("io_error"));
         assert_eq!(engine.summary("p"), Some((0, 0)));
 
-        // Contrast with a legitimate empty scan: advances watermark cleanly.
         let empty_source: ContinuousAggregateSource = Arc::new(|_, _, _| Vec::new());
         assert_eq!(engine.refresh("p", 60, &empty_source), 0);
         assert_eq!(engine.summary("p"), Some((60, 0)));
         assert!(engine.state("p").unwrap().is_initialized());
 
-        // Subsequent refresh succeeds (proving in_flight guard was released).
         let good_source: ContinuousAggregateSource = Arc::new(|_, start, end| {
             assert_eq!((start, end), (60, 120));
             vec![RefreshPoint {
@@ -1273,39 +1117,29 @@ mod tests {
                 .collect()
         });
 
-        // 1. Initial forward refresh closes bucket 0 with SUM = 10.
         assert_eq!(engine.refresh("p", 120, &source), 1);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(10.0));
         assert_eq!(engine.summary("p"), Some((120, 1)));
 
-        // 2. Late point (ts=15, x=7) arrives in closed bucket 0, plus new point
-        //    (ts=125, x=4) in bucket 120.
         {
             let mut guard = rows.lock().unwrap();
             guard.push((15, 7.0));
             guard.push((125, 4.0));
         }
 
-        // Forward-only refresh scans [120, 180): historical bucket 0 stays 10
-        // per contract; new bucket 120 becomes 4.
         assert_eq!(engine.refresh("p", 180, &source), 1);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(10.0));
         assert_eq!(engine.query_bucket("p", 120, "v"), Some(4.0));
         assert_eq!(engine.summary("p"), Some((180, 2)));
 
-        // 3. Explicit late-data recompute replaces bucket 0 atomically -> 17
-        //    (NOT 27!), leaves bucket 120 intact, and keeps watermark at 180.
         assert_eq!(engine.refresh_window("p", 0, 60, &source), 2);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(17.0));
         assert_eq!(engine.query_bucket("p", 120, "v"), Some(4.0));
         assert_eq!(engine.summary("p"), Some((180, 2)));
 
-        // 4. Repeating refresh_window is idempotent (still 17, never 34).
         assert_eq!(engine.refresh_window("p", 0, 60, &source), 2);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(17.0));
 
-        // 5. Recomputing a range whose source points were deleted removes the
-        //    stale bucket cleanly while keeping other buckets untouched.
         rows.lock().unwrap().retain(|(ts, _)| *ts >= 60);
         assert_eq!(engine.refresh_window("p", 0, 60, &source), 0);
         assert_eq!(engine.query_bucket("p", 0, "v"), None);

@@ -1,5 +1,3 @@
-//! One UPDATE gives no two of its rows the same unique key (B-1125).
-
 use super::*;
 use crate::RedDBOptions;
 
@@ -8,8 +6,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
     result.unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
-/// A table `t` with the rows 1, 2 and 3. Its columns `a` and `v` have the
-/// number of the row, unless `v` is generated.
 fn table(columns: &str, more: &[&str]) -> RedDBRuntime {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(&runtime, &format!("CREATE TABLE t ({columns})"));
@@ -59,7 +55,6 @@ fn one_update_gives_no_two_rows_the_same_unique_key() {
         (&generated_unique, &[], "UPDATE t SET a = 9"),
         (&generated_key, &[], "UPDATE t SET a = 9"),
         (GENERATED, &[index], "UPDATE t SET a = 9"),
-        // Against a row that the statement does not change.
         (GENERATED, &[index], "UPDATE t SET a = 2 WHERE id = 1"),
         ("id INT, a INT, v INT", &[index], "UPDATE t SET v = 9"),
         (
@@ -109,7 +104,6 @@ fn a_right_update_of_a_unique_column_is_not_refused() {
         (COLUMN, "UPDATE t SET v = v"),
         (COLUMN, "UPDATE t SET v = v + 10"),
         (COLUMN, "UPDATE t SET a = 9"),
-        // Only one of the two columns becomes the same.
         (pair, "UPDATE t SET v = 9"),
         (pair, "UPDATE t SET a = 9, v = NULL"),
     ];
@@ -119,8 +113,6 @@ fn a_right_update_of_a_unique_column_is_not_refused() {
     }
 }
 
-/// A row may be refused because another one has its new value until the end of
-/// the statement. Two rows never have the same value, and nothing is half done.
 #[test]
 fn rows_that_exchange_their_keys_keep_them_different() {
     for update in ["UPDATE t SET v = 4 - v", "UPDATE t SET v = v + 1"] {
@@ -135,7 +127,6 @@ fn rows_that_exchange_their_keys_keep_them_different() {
     }
 }
 
-/// `INSERT … ON CONFLICT DO UPDATE` changes its rows one after the other.
 #[test]
 fn an_upsert_of_several_rows_keeps_a_unique_column() {
     let runtime = table(COLUMN, &[]);
@@ -146,8 +137,6 @@ fn an_upsert_of_several_rows_keeps_a_unique_column() {
     assert_eq!(rows(&runtime), before);
 }
 
-/// The rows of a large UPDATE are stored in blocks. The first block must not
-/// be stored when a later one has a double value.
 #[test]
 fn a_refused_large_update_changes_no_row() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -178,7 +167,6 @@ fn a_refused_large_update_changes_no_row() {
     assert_eq!(moved(), Some(count.to_string()));
 }
 
-/// An older version could store the same value twice.
 #[test]
 fn rows_with_the_same_key_can_be_read_changed_and_repaired() {
     let directory = tempfile::tempdir().expect("directory");
@@ -189,7 +177,6 @@ fn rows_with_the_same_key_can_be_read_changed_and_repaired() {
     let runtime = open();
     run(&runtime, &format!("CREATE TABLE t ({COLUMN})"));
     run(&runtime, "INSERT INTO t (id, a, v) VALUES (1, 1, 1)");
-    // Below the rules: a second row with the same `v`.
     let store = runtime.db().store();
     let manager = store.get_collection("t").expect("t");
     let first = manager.query_all(|_| true).remove(0);

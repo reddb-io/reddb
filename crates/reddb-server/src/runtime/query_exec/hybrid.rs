@@ -1,11 +1,3 @@
-//! Hybrid search executor.
-//!
-//! Fuses vector similarity with text / filter predicates via the
-//! canonical hybrid plan. Split out of `query_exec.rs` so the vector
-//! and hybrid paths live next to each other.
-//!
-//! Uses `use super::*;` to inherit the parent executor's imports.
-
 use super::*;
 
 pub(crate) fn execute_runtime_hybrid_query(

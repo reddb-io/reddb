@@ -1,26 +1,10 @@
-//! Retention policy for time-series data — declarative specs, a
-//! registry that survives restart, and a background daemon that
-//! sweeps expired chunks without the operator having to script
-//! anything.
-//!
-//! Timescale parity note: the daemon mirrors Timescale's
-//! `add_retention_policy` / `show_retention_policies` surface — you
-//! tell the engine "keep last 90 days of `metrics`" and it does the
-//! rest. The daemon is cooperative: it polls, acquires the chunk
-//! lifecycle lock only when it has real work, and never blocks
-//! writes.
-
-/// Retention policy configuration
 #[derive(Debug, Clone)]
 pub struct RetentionPolicy {
-    /// Maximum age in nanoseconds. Data older than this is eligible for deletion.
     pub max_age_ns: u64,
-    /// Optional: only apply to a specific resolution tier
     pub resolution_tier: Option<String>,
 }
 
 impl RetentionPolicy {
-    /// Create a retention policy with a duration in seconds
     pub fn from_secs(secs: u64) -> Self {
         Self {
             max_age_ns: secs * 1_000_000_000,
@@ -28,38 +12,28 @@ impl RetentionPolicy {
         }
     }
 
-    /// Create a retention policy with a duration in days
     pub fn from_days(days: u64) -> Self {
         Self::from_secs(days * 86400)
     }
 
-    /// Check if a timestamp is expired given the current time
     pub fn is_expired(&self, timestamp_ns: u64, now_ns: u64) -> bool {
         now_ns.saturating_sub(timestamp_ns) > self.max_age_ns
     }
 
-    /// Get the cutoff timestamp (anything older should be deleted)
     pub fn cutoff_ns(&self, now_ns: u64) -> u64 {
         now_ns.saturating_sub(self.max_age_ns)
     }
 }
 
-/// Downsample policy definition
 #[derive(Debug, Clone)]
 pub struct DownsamplePolicy {
-    /// Source resolution label (e.g., "raw", "1m", "5m")
     pub source: String,
-    /// Target resolution label (e.g., "5m", "1h")
     pub target: String,
-    /// Aggregation function to use (e.g., "avg", "max")
     pub aggregation: String,
-    /// Target bucket size in nanoseconds
     pub bucket_ns: u64,
 }
 
 impl DownsamplePolicy {
-    /// Parse a policy string like "1h:5m:avg"
-    /// Format: target_resolution:source_resolution:aggregation
     pub fn parse(spec: &str) -> Option<Self> {
         let parts: Vec<&str> = spec.split(':').collect();
         if parts.len() < 2 {
@@ -83,17 +57,7 @@ impl DownsamplePolicy {
     }
 }
 
-/// Re-export shim: `parse_duration_ns` now lives in
-/// `reddb-io-types::duration` (ADR 0053). It depends only on `std`, so
-/// it was re-homed into the neutral keystone crate where the RQL parser
-/// front-end can reach it without a back-edge to the server engine.
-/// This re-export preserves every `crate::storage::timeseries::retention::parse_duration_ns`
-/// and `super::retention::parse_duration_ns` call-site unchanged.
 pub use reddb_types::duration::parse_duration_ns;
-
-// =============================================================================
-// Retention registry + daemon (Timescale-parity Track A3)
-// =============================================================================
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -101,16 +65,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Backend contract the daemon uses to discover collections and drop
-/// chunks. Decouples the daemon from the storage service: the
-/// registry receives the trait object at startup, tests supply a
-/// mock, production wires the real store.
 pub trait RetentionBackend: Send + Sync {
-    /// Enumerate the time-series collections this backend owns.
     fn time_series_collections(&self) -> Vec<String>;
 
-    /// Drop every chunk in `collection` whose max timestamp is at or
-    /// below `cutoff_ns`. Returns the number of chunks dropped.
     fn drop_chunks_older_than(&self, collection: &str, cutoff_ns: u64) -> u64;
 }
 
@@ -121,7 +78,6 @@ fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// Per-collection retention + daemon statistics.
 #[derive(Debug, Default, Clone)]
 pub struct RetentionStats {
     pub cycles: u64,
@@ -130,8 +86,6 @@ pub struct RetentionStats {
     pub last_sweep_unix_ns: u64,
 }
 
-/// Registry of `{collection → RetentionPolicy}` with a cooperative
-/// daemon that sweeps expired chunks on a configurable interval.
 #[derive(Clone)]
 pub struct RetentionRegistry {
     inner: Arc<Inner>,
@@ -174,7 +128,6 @@ impl RetentionRegistry {
         }
     }
 
-    /// Install / replace the policy for `collection`.
     pub fn set_policy(&self, collection: impl Into<String>, policy: RetentionPolicy) {
         let mut guard = match self.inner.policies.lock() {
             Ok(g) => g,
@@ -183,7 +136,6 @@ impl RetentionRegistry {
         guard.insert(collection.into(), policy);
     }
 
-    /// Drop the policy if any. Returns the removed policy.
     pub fn remove_policy(&self, collection: &str) -> Option<RetentionPolicy> {
         let mut guard = match self.inner.policies.lock() {
             Ok(g) => g,
@@ -223,9 +175,6 @@ impl RetentionRegistry {
         self.inner.interval_ms.store(ms.max(100), Ordering::SeqCst);
     }
 
-    /// Run one sweep cycle against `backend`. Returns the number of
-    /// chunks dropped in this cycle. Exposed for tests — the daemon
-    /// calls this in a loop.
     pub fn sweep_once(&self, backend: &dyn RetentionBackend) -> u64 {
         let now = now_ns();
         let policies: Vec<(String, RetentionPolicy)> = self.list_policies();
@@ -236,12 +185,12 @@ impl RetentionRegistry {
         let mut dropped_total = 0u64;
         for (collection, policy) in &policies {
             if !available.contains(collection) {
-                continue; // collection dropped since policy was set
+                continue;
             }
             evaluated += 1;
             let cutoff = policy.cutoff_ns(now);
             if cutoff == 0 {
-                continue; // unbounded retention, skip
+                continue;
             }
             let dropped = backend.drop_chunks_older_than(collection, cutoff);
             dropped_total += dropped;
@@ -258,10 +207,6 @@ impl RetentionRegistry {
         dropped_total
     }
 
-    /// Start a background thread that calls `sweep_once` on the
-    /// configured interval. Idempotent — a second call while running
-    /// is a no-op. The returned handle keeps the daemon alive; drop
-    /// it (or call `stop`) to wind down.
     pub fn start(&self, backend: Arc<dyn RetentionBackend>) -> RetentionDaemonHandle {
         if self
             .inner
@@ -301,10 +246,6 @@ impl RetentionRegistry {
     }
 }
 
-/// RAII-ish handle returned by `RetentionRegistry::start`. Dropping
-/// it stops the daemon and waits for the thread to exit. Call
-/// `detach` to let the daemon outlive the handle (tests prefer the
-/// default, which is deterministic shutdown).
 pub struct RetentionDaemonHandle {
     inner: Arc<Inner>,
     join: Option<thread::JoinHandle<()>>,
@@ -339,9 +280,9 @@ mod tests {
     #[test]
     fn test_retention_policy() {
         let policy = RetentionPolicy::from_days(30);
-        let now = 5_000_000_000_000_000u64; // ~58 days in ns
-        let old = now - 31 * 86_400_000_000_000; // 31 days ago
-        let recent = now - 1_000_000_000; // 1 second ago
+        let now = 5_000_000_000_000_000u64;
+        let old = now - 31 * 86_400_000_000_000;
+        let recent = now - 1_000_000_000;
 
         assert!(policy.is_expired(old, now));
         assert!(!policy.is_expired(recent, now));
@@ -367,15 +308,8 @@ mod tests {
         assert_eq!(policy.bucket_ns, 3_600_000_000_000);
     }
 
-    // =====================================================================
-    // Retention registry + daemon — Timescale-parity surface
-    // =====================================================================
-
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Test backend: records every `drop_chunks_older_than` call and
-    /// lets the test drive both the collection list and the drop
-    /// count it returns.
     struct MockBackend {
         collections: Mutex<Vec<String>>,
         drops: Mutex<Vec<(String, u64)>>,
@@ -488,10 +422,9 @@ mod tests {
         let backend = MockBackend::new(vec!["metrics"]);
         backend.set_drop_return(0);
         let handle = reg.start(backend.clone());
-        // Give it ~350ms to run at least 2 cycles (first fires immediately).
         std::thread::sleep(std::time::Duration::from_millis(350));
         assert!(reg.is_running());
-        drop(handle); // stops the daemon
+        drop(handle);
         assert!(!reg.is_running());
         let drops = backend.drops();
         assert!(
@@ -508,9 +441,7 @@ mod tests {
         let backend = MockBackend::new(vec![]);
         let h1 = reg.start(backend.clone());
         let h2 = reg.start(backend.clone());
-        // Second handle has no join — stopping it is cheap.
         h2.stop();
-        // First handle still owns the thread; dropping shuts down.
         drop(h1);
         assert!(!reg.is_running());
     }

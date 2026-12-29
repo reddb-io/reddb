@@ -1,19 +1,3 @@
-//! Live multi-node TCP E2E tests for Phase C (Sharded Multi-Writer Cluster):
-//! 1. 3-node concurrent multi-writer scaling across 6 hash-slot ranges (`RF=3`,
-//!    `CommitPolicy::Quorum` = 2-of-3 hot-mirror acks), transparent any-node
-//!    forwarding (`ForwardCoordinator`), zero-duplicate scatter-gather reads
-//!    (`ReadFanout`), and globally disjoint 16-bit-prefixed `EntityId`s.
-//! 2. `RoutingPolicy::redirect_only()` returning canonical HTTP `421` +
-//!    `X-RedDB-Moved` header AND RedWire `MessageKind::MovedRedirect` (`0x31`)
-//!    frames with exact `slot`, `range_id`, `owner_addr`, `ownership_epoch`,
-//!    and `catalog_version`.
-//! 3. Automatic per-range hot-mirror failover when a data node crashes:
-//!    Supervisor leader promotes dead node's ranges at `epoch = 2`, zero
-//!    committed `RF=3` rows lost, new writes succeed immediately, and a zombie
-//!    ex-owner's stale `epoch = 1` `ReplicateRangeBatch` is fenced (`fenced=true`).
-//! 4. Explicit `BEGIN` transaction spanning two writers rejected cleanly with
-//!    `WriteTransactionReject::CrossRange`.
-
 extern crate reddb_server as reddb;
 #[path = "../../../tests/support/prometheus.rs"]
 mod prometheus;
@@ -184,13 +168,7 @@ async fn boot_three_node_cluster_with_lease_and_auth(
             FailoverProfile::AGGRESSIVE,
         )
         .with_mode(SupervisorMode::ShardedCluster)
-        .with_timings(
-            40,  // heartbeat_interval_ms
-            360, // election_timeout_base_ms
-            80,  // election_timeout_jitter_ms
-            lease_window_ms,
-            lease_safety_margin_ms,
-        );
+        .with_timings(40, 360, 80, lease_window_ms, lease_safety_margin_ms);
         let sup_cfg = if auth_enabled {
             sup_cfg.with_shared_secret("b98-cluster-test-secret")
         } else {
@@ -281,8 +259,6 @@ async fn boot_three_node_cluster_with_lease_and_auth(
         });
     }
 
-    // Wait for all 3 nodes to establish heartbeat quorum AND receive an active
-    // cluster lease before tests begin firing multi-writer requests.
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if nodes.iter().any(|n| {
@@ -303,7 +279,6 @@ async fn boot_three_node_cluster_with_lease_and_auth(
     nodes
 }
 
-/// Find `count` integer keys owned by `target_node_id` in `collection`.
 fn keys_owned_by(
     coord: &LiveClusterCoordinator,
     collection: &str,
@@ -404,7 +379,6 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
     })
     .await
     .unwrap();
-    // Losing the other survivor must fence the promoted owner before storage.
     nodes.remove(1 - index).kill();
     let last = nodes.pop().unwrap();
     let deadline = Instant::now() + Duration::from_secs(6);
@@ -440,8 +414,6 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
         assert!(Instant::now() < deadline, "missing metrics ranges");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // All three requests target the same tenant and namespace, so at least two
-    // must forward. The first is larger than the SQL CDC poll window.
     for (index, node) in nodes.iter().enumerate() {
         let rt = node.runtime.clone();
         tokio::task::spawn_blocking(move || {
@@ -461,8 +433,6 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
             let (status, body) =
                 post_remote_write_with_headers(rt.clone(), "telemetry", &request, &headers);
             assert_eq!(status, 204, "ingress {index}: {body}");
-            // Each POST drops its own HTTP runtime. A cached forwarding
-            // channel must still reach the owner on the next request.
             let mut invalid = request;
             invalid.timeseries[0].samples = vec![sample(2.0, 1_704_067_300_000), sample(1.0, -1)];
             let (status, body) =
@@ -498,8 +468,6 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
     }
 }
 
-/// A server's part of an answer may be larger than 4 MiB. If it is larger than
-/// one message can be, the reader is told so at once, not that a server is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
     let dir = tempfile::tempdir().unwrap();
@@ -521,7 +489,6 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
     let blobs = keys_owned_by(&nodes[0].coordinator, "blobs", &nodes[1].node_id, 0, 49);
     tokio::task::spawn_blocking(move || {
         let first = &runtimes[0];
-        // About 6 MiB on every owner.
         let body = "x".repeat(12 * 1024);
         for start in (0..1500).step_by(50) {
             let rows: Vec<_> = (start..start + 50)
@@ -548,7 +515,6 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
             assert_eq!(ids("SELECT * FROM pages LIMIT 1000").len(), 1000);
         }
 
-        // Every character takes six bytes in an answer: 36 MiB from one owner.
         let body = "\u{1}".repeat(128 * 1024);
         for ids in blobs.chunks(7) {
             let rows: Vec<_> = ids.iter().map(|id| format!("({id}, '{body}')")).collect();
@@ -562,7 +528,6 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
         let waited = started.elapsed();
         assert!(refusal.contains("too large for one message"), "{refusal}");
         assert!(waited < Duration::from_secs(10), "{waited:?}");
-        // No server counts as lost after that.
         assert_eq!(read_count_star(first, "blobs"), 49);
         let answer = exec_sql(first, "SELECT id FROM blobs").unwrap();
         assert_eq!(answer.result.records.len(), 49);
@@ -590,8 +555,6 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
     }
 }
 
-/// The server that splits a batch writes new SQL for the others. A declared
-/// column whose name is a keyword must get its values there too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn split_inserts_write_to_a_declared_keyword_column() {
     let dir = tempfile::tempdir().unwrap();
@@ -615,7 +578,6 @@ async fn split_inserts_write_to_a_declared_keyword_column() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Keys of the other two servers only, so this one owns none of the rows.
     let mut keys = keys_owned_by(&nodes[0].coordinator, "logs", &nodes[1].node_id, 1, 2);
     keys.extend(keys_owned_by(
         &nodes[0].coordinator,
@@ -734,7 +696,6 @@ async fn former_owner_resumes_mirroring_after_each_range_transfer() {
         )
         .await
         .unwrap();
-        // Quorum alone can hide one former owner waiting on its own earlier writes.
         let deadline = Instant::now() + Duration::from_secs(3);
         for n in &nodes {
             while n.coordinator.local_range_applied_lsn("handoff", 1) < round as u64 + 1 {
@@ -831,8 +792,6 @@ async fn b103_send_sql(
         .expect("read SQL response")
 }
 
-/// The `id` of every row in the answer. `Query` replies with a summary only,
-/// so this sends the frame whose reply carries the rows.
 async fn b103_select_ids(
     stream: &mut tokio::net::TcpStream,
     correlation_id: u64,
@@ -1041,10 +1000,6 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     )
     .await;
     assert_eq!(tenant_allowed.kind, MessageKind::Result);
-    // The statement reaches the other node with the user's own identity,
-    // so that node applies the tenant and row policy checks. Without a shared
-    // secret the statement is refused before it leaves:
-    // `b118b_verified_forward_identity_preserves_rls_masking_and_fails_closed_unauth`.
     let [foreign, own, refused] = tenant_remote[..] else {
         panic!("three remote tenant keys expected");
     };
@@ -1089,7 +1044,6 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         String::from_utf8_lossy(&reply.payload)
     );
 
-    // Its own rows must show, or an empty answer would prove nothing.
     for (cid, filter, expected) in [
         (33, format!("WHERE id = {own}"), vec![own]),
         (34, format!("WHERE id = {foreign}"), vec![]),
@@ -1105,7 +1059,6 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         );
     }
 
-    // Changes to the other tenant's row may be refused or hit nothing.
     for (cid, sql) in [
         (
             38,
@@ -1184,7 +1137,6 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         );
     }
     assert_eq!(stored(&nodes[1], "b103_rls_events", rls_other), [Some(7)]);
-    // No policy allows SELECT, so no row shows, wherever it is stored.
     for (cid, filter) in [
         (43, format!("WHERE id = {rls_local}")),
         (44, format!("WHERE id = {rls_other}")),
@@ -1492,7 +1444,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
 
-    // 1. Create partitioned table on node-1 -> replicates DDL & 6 RF=3 ranges to all 3 nodes.
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1504,7 +1455,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
     .await
     .expect("join create");
 
-    // Verify every node materialized all 6 ranges covering 0..16,384.
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if nodes
@@ -1524,7 +1474,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         );
     }
 
-    // Verify GET /cluster/topology over live HTTP returns all 6 ranges + 3 peers.
     let (status, _hdrs, topo_body) =
         http_request(nodes[1].http_port, "GET", "/cluster/topology", None);
     assert_eq!(status, 200, "GET /cluster/topology failed: {topo_body}");
@@ -1532,7 +1481,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
     assert_eq!(topo_json["ranges"].as_array().unwrap().len(), 6);
     assert_eq!(topo_json["peers"].as_array().unwrap().len(), 3);
 
-    // Also verify gRPC GetClusterTopology RPC.
     let mut sup_client = RedDbSupervisorClient::connect(nodes[2].grpc_addr.clone())
         .await
         .expect("connect supervisor");
@@ -1545,8 +1493,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         .into_inner();
     assert_eq!(topo_rpc.ranges.len(), 6);
 
-    // 2. TRUE CONCURRENT MULTI-WRITER TEST: all 3 nodes simultaneously write
-    //    40 disjoint owned keys locally under CommitPolicy::Quorum (RF=3, 2/3 acks).
     let keys_n1 = keys_owned_by(&nodes[0].coordinator, "orders", "node-1", 1, 40);
     let keys_n2 = keys_owned_by(&nodes[0].coordinator, "orders", "node-2", 1, 40);
     let keys_n3 = keys_owned_by(&nodes[0].coordinator, "orders", "node-3", 1, 40);
@@ -1572,8 +1518,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         w.await.expect("writer join");
     }
 
-    // 3. ANY-NODE TRANSPARENT FORWARDING: write a node-2 key through node-1
-    //    and read a node-3 key through node-1!
     let extra_n2_key = keys_owned_by(&nodes[0].coordinator, "orders", "node-2", 50_000, 1)[0];
     let rt0 = nodes[0].runtime.clone();
     let sample_n3_key = keys_n3[0];
@@ -1616,9 +1560,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         "node-1 must have recorded >= 3 successful forwards"
     );
 
-    // 4. SCATTER-GATHER READ ZERO-DUPLICATE INVARIANT:
-    //    All 3 nodes must observe EXACTLY 121 rows (40 + 40 + 40 + 1) despite
-    //    every node storing RF=3 hot-mirror copies of remote ranges!
     for node in &nodes {
         let rt = node.runtime.clone();
         let node_id = node.node_id.clone();
@@ -1631,8 +1572,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         );
     }
 
-    // 5. REDIRECT-ONLY MODE -> HTTP 421 + X-RedDB-Moved, gRPC FailedPrecondition +
-    //    x-reddb-moved metadata, AND RedWire MessageKind::MovedRedirect (0x31)!
     nodes[0]
         .coordinator
         .set_routing_policy(RoutingPolicy::redirect_only());
@@ -1640,7 +1579,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
     let redirect_sql = format!("SELECT * FROM orders WHERE id = {n2_key}");
     let expected_owner_addr = format!("http://127.0.0.1:{}", nodes[1].http_port);
 
-    // 5a. HTTP 421 + X-RedDB-Moved header + JSON envelope
     let (status, headers, body) = http_request(
         nodes[0].http_port,
         "POST",
@@ -1657,7 +1595,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
     assert_eq!(moved_env["moved"]["owner_addr"], expected_owner_addr);
     let expected_slot = moved_env["moved"]["slot"].as_u64().expect("slot") as u16;
 
-    // 5b. gRPC FailedPrecondition + x-reddb-moved metadata
     let mut grpc_client = RedDbClient::connect(nodes[0].grpc_addr.clone())
         .await
         .expect("connect grpc RedDb");
@@ -1689,7 +1626,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         Some(u64::from(expected_slot))
     );
 
-    // 5c. RedWire binary TCP MessageKind::MovedRedirect (0x31) frame
     let rw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind redwire listener");
@@ -1729,7 +1665,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
             .expect("read hello_ack");
         assert_eq!(hello_ack.kind, reddb_wire::redwire::MessageKind::HelloAck);
 
-        // Send anonymous AuthResponse (`{}`) if server requests Auth, or read AuthOk.
         let auth_resp = reddb_wire::redwire::build_request_frame(
             2,
             reddb_wire::redwire::MessageKind::AuthResponse,
@@ -1809,7 +1744,6 @@ async fn collection_replication_factor_is_checked_at_placement_and_survives_spli
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // A lagging member still proposing the old default must not win a CREATE.
     let stale = serde_json::json!({
         "type": "EstablishCollection", "collection": "events",
         "shard_column": "id", "shard_key_mode": "hash",
@@ -1831,7 +1765,6 @@ async fn collection_replication_factor_is_checked_at_placement_and_survives_spli
     assert!(!reply.committed);
     assert!(reply.error.contains("replication_factor 2"), "{reply:?}");
 
-    // Create on another member. Only events overrides the cluster's RF=3.
     let rt = nodes[1].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for table in ["orders", "events"] {
@@ -1862,7 +1795,6 @@ async fn collection_replication_factor_is_checked_at_placement_and_survives_spli
             assert_eq!(range.placement().replication_factor(), rf);
             assert_eq!(range.hot_mirror_replicas().len() + 1, rf);
         }
-        // QUORUM can return before the last RF=3 mirror applies its batch.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let mut rows = 0;
@@ -1904,8 +1836,6 @@ async fn multiple_collections_share_owners_before_and_after_a_node_loss() {
             .await
             .expect("place four ranges per collection");
     }
-    // A committed placement can still be in flight to the third member.
-    // Require identical ranges, owners and epochs on every live node.
     async fn wait_for_owners(nodes: &[LiveClusterNode], expected: [usize; 3]) {
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
@@ -2009,7 +1939,6 @@ async fn compressed_third_replica_can_take_over_and_accept_quorum_writes() {
     tokio::task::spawn_blocking(move || rt.flush().unwrap())
         .await
         .unwrap();
-    // With both mirrors caught up and equally loaded, node-1 wins the tie.
     nodes.remove(1).kill();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !nodes.iter().all(|n| {
@@ -2072,7 +2001,6 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Write 30 rows owned by node-1, 30 by node-2, 30 by node-3 (total 90) under RF=3 Quorum!
     let keys_n1 = keys_owned_by(&nodes[0].coordinator, "accounts", "node-1", 1, 30);
     let keys_n2 = keys_owned_by(&nodes[0].coordinator, "accounts", "node-2", 1, 30);
     let keys_n3 = keys_owned_by(&nodes[0].coordinator, "accounts", "node-3", 1, 30);
@@ -2098,10 +2026,8 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
         .expect("join insert");
     }
 
-    // Wait briefly so all 3 hot-mirrors finish applying (2/3 already acked synchronously).
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // Identify which range node-2 owns before killing node-2.
     let n2_range_id = {
         let cat = nodes[0].coordinator.catalog_snapshot();
         let coll_id = CollectionId::new("accounts").unwrap();
@@ -2111,13 +2037,10 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
             .value()
     };
 
-    // HARD KILL node-2!
     let kill_started = Instant::now();
     let dead_node2 = nodes.remove(1);
     dead_node2.kill();
 
-    // Start both reads before the new catalog is available. Neither client
-    // retries. A partial scatter over the two surviving owners must not win.
     let key = keys_n2[0];
     let point_rt = nodes[0].runtime.clone();
     let point = tokio::task::spawn_blocking(move || {
@@ -2131,7 +2054,6 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
     let scan_rt = nodes[1].runtime.clone();
     let scan = tokio::task::spawn_blocking(move || read_count_star(&scan_rt, "accounts"));
 
-    // Wait for automatic per-range hot-mirror failover on surviving nodes (node-1 & node-3).
     let failover_deadline = Instant::now() + Duration::from_secs(6);
     let mut promoted_owner = String::new();
     let mut new_epoch = 0u64;
@@ -2156,7 +2078,6 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
         "[phase-c-e2e] node-2 range {n2_range_id} auto-failed over to {promoted_owner} at epoch={new_epoch} in {failover_ms} ms"
     );
 
-    // Wait for node-3 (now nodes[1]) to also observe epoch >= 2 via heartbeat.
     let sync_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < sync_deadline {
         let cat = nodes[1].coordinator.catalog_snapshot();
@@ -2170,8 +2091,6 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // 1. ZERO COMMITTED LOSS: verify EVERY single one of node-2's 30 rows is
-    //    readable through surviving node-1 AND total COUNT(*) == 90!
     let (found, total) = tokio::join!(point, scan);
     assert_eq!(found.expect("point task"), 1);
     assert_eq!(total.expect("scatter task"), 90);
@@ -2200,7 +2119,6 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
             "total cluster rows must be exact 90 after node-2 crash"
         );
 
-        // 2. Post-failover write to a key in node-2's former range succeeds immediately!
         let post_key = check_keys[0];
         exec_sql(
             &rt0,
@@ -2220,8 +2138,6 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
     .await
     .expect("join post-failover verification");
 
-    // 3. STALE-EPOCH FENCING: simulate zombie ex-owner node-2 sending a
-    //    ReplicateRangeBatch at stale epoch=1 to surviving node-3 -> MUST BE FENCED!
     let stale_record = ChangeRecord {
         term: 1,
         lsn: 9999,
@@ -2264,8 +2180,6 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
     }
 }
 
-/// `ON CONFLICT (email) DO UPDATE` runs where the new row belongs, but the row
-/// with that email can belong to another server (B-1202).
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn an_upsert_by_another_column_is_refused_and_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -2334,8 +2248,6 @@ async fn an_upsert_by_another_column_is_refused_and_changes_nothing() {
         };
         until_equal(&[(first[0], 1)]);
 
-        // Every server refuses it: the owner of the new row, the owner of the
-        // old one and the third. Also for a new email.
         for rt in &runtimes {
             for id in [first[0], first[1], second[0]] {
                 for sql in [
@@ -2387,12 +2299,10 @@ async fn an_upsert_by_another_column_is_refused_and_changes_nothing() {
         }
         until_equal(&[(first[0], 1)]);
 
-        // By the column that places the rows, from every server.
         for rt in &runtimes {
             exec_sql(rt, &upsert(first[0], "id")).unwrap();
         }
         until_equal(&[(first[0], 5)]);
-        // `DO NOTHING` is as before.
         exec_sql(
             &runtimes[2],
             &format!(
@@ -2434,8 +2344,6 @@ async fn cross_range_write_transaction_rejected_explicitly() {
 
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        // 1. Single-key explicit BEGIN write on a sharded collection fails
-        //    closed before mutating local or mirror state (`B-85`).
         exec_sql(&rt0, "BEGIN").expect("begin 1");
         let single_err = exec_sql(
             &rt0,
@@ -2447,7 +2355,6 @@ async fn cross_range_write_transaction_rejected_explicitly() {
             single_msg.contains("unsupported") && single_msg.contains("transaction"),
             "expected explicit unsupported cluster transaction error, got: {single_msg}"
         );
-        // Abort-only fence: COMMIT must be rejected until explicit ROLLBACK.
         let commit_err = exec_sql(&rt0, "COMMIT")
             .expect_err("COMMIT after rejected cluster transaction write must fail closed");
         assert!(
@@ -2459,8 +2366,6 @@ async fn cross_range_write_transaction_rejected_explicitly() {
         );
         exec_sql(&rt0, "ROLLBACK").expect("rollback 1");
 
-        // 2. Multi-row cross-writer write inside BEGIN preserves explicit
-        //    WriteTransactionReject::CrossRange rejection.
         exec_sql(&rt0, "BEGIN").expect("begin 2");
         let err = exec_sql(
             &rt0,
@@ -2474,7 +2379,6 @@ async fn cross_range_write_transaction_rejected_explicitly() {
         );
         exec_sql(&rt0, "ROLLBACK").expect("rollback 2");
 
-        // Zero uncommitted rows leaked to owner or mirrors.
         let count_res = exec_sql(&rt0, "SELECT COUNT(*) FROM ledger").expect("count ledger");
         let count = count_res.result.records[0]
             .get("count(*)")
@@ -2491,19 +2395,9 @@ async fn cross_range_write_transaction_rejected_explicitly() {
     }
 }
 
-/// Regression test for all 4 Phase C hot-path fixes:
-/// 1. `JoinSet::detach_all()` on `RF=3 QUORUM` must never abort the 2nd mirror RPC
-///    (every mirror converges to exact owner watermark with zero LSN gaps).
-/// 2. Ordered coalescing async shipper for `CommitPolicy::Local` (`ONE`) delivers
-///    burst writes in strict LSN order with zero Condvar timeouts or lost rows.
-/// 3. Concurrent writes to disjoint ranges of the same collection on the same node
-///    never cross-contaminate CDC range streams.
-/// 4. Lock-free `cached_control_plane_commit_index` serves queries without stale catalog.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // This checks replication across 240 durable writes with stable owners.
-    // Use the shipped lease profile, as in the range repair test.
     let profile = FailoverProfile::AGGRESSIVE;
     let nodes = boot_three_node_cluster_with_lease(
         dir.path(),
@@ -2537,7 +2431,6 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // 1. Concurrent QUORUM burst across all 3 nodes (120 rows across 12 ranges).
     let mut handles = Vec::new();
     for idx in 0..3 {
         let rt = nodes[idx].runtime.clone();
@@ -2556,7 +2449,6 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
         h.await.expect("join quorum burst");
     }
 
-    // 2. Concurrent ASYNC ONE (`CommitPolicy::Local`) burst across all 3 nodes (120 more rows).
     let mut one_handles = Vec::new();
     for idx in 0..3 {
         let rt = nodes[idx].runtime.clone();
@@ -2578,8 +2470,6 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
         h.await.expect("join one burst");
     }
 
-    // Wait for all 3 RF=3 nodes (including async 3rd mirror + ordered ONE shippers)
-    // to converge to exact local watermark equality across every one of the 12 ranges!
     let conv_deadline = Instant::now() + Duration::from_secs(5);
     let mut converged = false;
     while Instant::now() < conv_deadline {
@@ -2625,7 +2515,6 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
         "all 3 RF=3 nodes must converge to exact owner LSN watermarks (total=240) with zero LSN gaps"
     );
 
-    // Every node's scatter-gather COUNT(*) must equal exact 240!
     for node in &nodes {
         let rt = node.runtime.clone();
         let count = tokio::task::spawn_blocking(move || read_count_star(&rt, "events"))
@@ -2639,8 +2528,6 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
     }
 }
 
-/// Phase D regression test: parallel multi-owner batch ingest (60 rows across 12 ranges)
-/// uses `apply_fenced_batch` on hot-mirrors and converges all 3 RF=3 nodes cleanly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2668,7 +2555,6 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Single 60-row multi-owner INSERT spanning all 3 nodes and all 12 ranges!
     let values: Vec<String> = (1..=60i64)
         .map(|id| format!("({id}, {})", id * 11))
         .collect();
@@ -2686,7 +2572,6 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
     .expect("join batch");
     assert_eq!(affected, 60);
 
-    // Wait for all 3 RF=3 nodes to converge to exact 60 total applied LSNs!
     let conv_deadline = Instant::now() + Duration::from_secs(5);
     let mut converged = false;
     while Instant::now() < conv_deadline {
@@ -2740,7 +2625,6 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
         assert_eq!(count, 60, "expected exact 60 rows on {}", node.node_id);
     }
 
-    // A client lost the reply to a prefix and reconnected to another ingress.
     let retry = format!(
         "INSERT INTO bulk_items (id, val) VALUES {}, (61, 671), (62, 682) ON CONFLICT (id) DO NOTHING",
         values.join(",")
@@ -2757,8 +2641,6 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
         .expect("join retry");
         assert_eq!(affected, expected);
     }
-    // A subsequent retry must neither replay the old payload over an UPDATE
-    // nor try to resolve a physical MVCC successor as a logical row ID.
     let writer = nodes[0].runtime.clone();
     let replayer = nodes[2].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -2789,8 +2671,6 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
     })
     .await
     .expect("replay after update");
-    // Skipping a duplicate locally does not establish a quorum. Each retry
-    // must also have shipped the rows to another member under the range fence.
     let mut positions = std::collections::BTreeMap::<u64, Vec<u64>>::new();
     for node in &nodes {
         for w in node.coordinator.local_range_watermarks_proto() {
@@ -2824,10 +2704,6 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
     }
 }
 
-/// Phase D regression test: RedWire binary `Prepare` + `ExecutePrepared` routes
-/// through `LiveClusterCoordinator` (never bypassed by `direct_scan`), executes
-/// locally & remotely with `$1` parameters, and emits canonical `MessageKind::MovedRedirect`
-/// (`0x31`) when `RoutingPolicy::redirect_only()` is active.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2913,7 +2789,6 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
             .expect("auth ok");
         assert_eq!(auth_ok.kind, reddb_wire::redwire::MessageKind::AuthOk);
 
-        // Prepare INSERT ($1, $2) and SELECT ($1) on node-1!
         let prep_ins = reddb_wire::redwire::build_request_frame(
             10,
             reddb_wire::redwire::MessageKind::Prepare,
@@ -2956,7 +2831,6 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
             reddb_wire::redwire::MessageKind::PreparedOk
         );
 
-        // Execute prepared INSERT for BOTH local node-1 key AND remote node-2 key!
         for (corr, k, v) in [(20, k_n1, 111i64), (21, k_n2, 222i64)] {
             let exec_f = reddb_wire::redwire::build_request_frame(
                 corr,
@@ -2986,8 +2860,6 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
             );
         }
 
-        // Switch node-1 to redirect_only -> ExecutePrepared SELECT for node-2's key
-        // MUST NOT take direct_scan and MUST emit MessageKind::MovedRedirect (0x31)!
         nodes[0]
             .coordinator
             .set_routing_policy(RoutingPolicy::redirect_only());
@@ -3022,7 +2894,6 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
     }
     rw_task.abort();
 
-    // Confirm both rows (k_n1 + k_n2) were replicated cleanly across the cluster!
     let rt1 = nodes[1].runtime.clone();
     let count = tokio::task::spawn_blocking(move || read_count_star(&rt1, "prep_tbl"))
         .await
@@ -3034,7 +2905,6 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
     }
 }
 
-/// Helper: perform a RedWire v1 anonymous handshake on a live TCP stream.
 async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
     use tokio::io::AsyncWriteExt;
     let mut stream = tokio::net::TcpStream::connect(addr)
@@ -3081,10 +2951,6 @@ async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::Tc
     stream
 }
 
-/// Phase E Pillar 1: Cluster-aware zero-SQL-parse `BulkInsertBinary` and
-/// `BulkInsertPrevalidated` partition rows by shard key across all 3 owners
-/// (12 ranges), forward 1 binary batch per remote owner, write locally via
-/// columnar bulk, and converge all RF=3 hot-mirrors under `QUORUM`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3112,8 +2978,6 @@ async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Boot RedWire listener on node-1 and send mixed-owner BulkInsertBinary (120 rows)
-    // plus BulkInsertPrevalidated (60 rows).
     let rw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind redwire");
@@ -3204,7 +3068,6 @@ async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes
     }
     rw_task.abort();
 
-    // Every node must report exact COUNT(*) == 180 and point-read spot checks on all owners.
     for node in &nodes {
         let rt = node.runtime.clone();
         let node_id = node.node_id.clone();
@@ -3236,12 +3099,6 @@ async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes
     }
 }
 
-/// Phase E Pillar 2: Live online elastic scale-out (3 -> 4 nodes) without
-/// restarting nodes 1..3: `join_member` adds `node-4` to Supervisor quorum +
-/// DDL sync, `rebalance_cluster_online` auto-splits widest range (`3 -> 4`
-/// ranges), backfills data to `node-4`, commits atomic `epoch + 1` cutover,
-/// preserves 100% of rows with zero duplicates, routes post-rebalance writes
-/// to `node-4`, and emits `MOVED` from the deposed old owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3269,7 +3126,6 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Write 90 rows spanning all 3 initial ranges under RF=3 QUORUM.
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for k in 1..=90i64 {
@@ -3284,7 +3140,6 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
     .expect("join pre-scale inserts");
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // Dynamically boot a 4th node (`node-4`) without restarting nodes 1..3!
     let (grpc4_l, grpc4_port) = bind_free_tcp();
     let (http4_l, http4_port) = bind_free_tcp();
     let grpc4_addr = format!("http://127.0.0.1:{grpc4_port}");
@@ -3377,7 +3232,6 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
         _http_thread: http4_thread,
     });
 
-    // 1. Live online JOIN via leader (`node-1`): adds node-4 to Supervisor quorum + pushes DDL!
     let topo = nodes[0]
         .coordinator
         .join_member(peer4)
@@ -3385,8 +3239,6 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
         .expect("live join_member node-4");
     assert_eq!(topo.peers.len(), 4, "topology must include all 4 peers");
 
-    // 2. Live online REBALANCE: auto-splits 3 -> 4 ranges, backfills rows to node-4,
-    //    and commits atomic `epoch + 1` ownership cutover!
     let moved = nodes[0]
         .coordinator
         .rebalance_cluster_online(Some("scale_tbl"))
@@ -3401,7 +3253,6 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
         "node-4 must become owner of a rebalanced range: {moved:?}"
     );
 
-    // Wait for all 4 nodes to converge on the 4-range topology via heartbeats.
     let sync_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < sync_deadline {
         if nodes.iter().all(|n| {
@@ -3427,7 +3278,6 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
         );
     }
 
-    // 3. ZERO DATA LOSS + ZERO DUPLICATES: all 4 nodes see exact 90 rows and every row reads cleanly!
     for node in &nodes {
         let rt = node.runtime.clone();
         let node_id = node.node_id.clone();
@@ -3461,7 +3311,6 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
     .await
     .expect("join read-all via node-4");
 
-    // 4. Post-rebalance writes to keys now owned by `node-4` succeed & replicate to mirrors!
     let keys_n4 = keys_owned_by(&nodes[3].coordinator, "scale_tbl", "node-4", 10_000, 10);
     let rt0 = nodes[0].runtime.clone();
     let keys_write = keys_n4.clone();
@@ -3486,7 +3335,6 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
         "exact 100 rows after 10 post-rebalance writes"
     );
 
-    // 5. Redirect check: node-1 in redirect_only MUST emit MOVED pointing directly to node-4!
     nodes[0]
         .coordinator
         .set_routing_policy(RoutingPolicy::redirect_only());
@@ -3514,23 +3362,6 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
     }
 }
 
-/// Phase E Pillar 3: Distributed 2D Space x Time Hypertables & TimeSeries!
-/// Verifies:
-/// 1. `CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (host)`
-///    replicates schema + `HypertableSpec` + 6 RF=3 ranges across all 3 nodes.
-/// 2. Concurrent multi-writer writes at live timestamps across 3 hourly chunks
-///    via BOTH SQL `INSERT` and RedWire `BulkInsertBinary` keep `HypertableRegistry`
-///    chunk metadata synchronized across all 3 nodes (owners + hot-mirrors).
-/// 3. Filtered time-window `SELECT COUNT(*) FROM metrics WHERE ts >= h1 AND ts < h2`
-///    uses local chunk pruning with ZERO RF=3 mirror double-counting.
-/// 4. Local RDCC columnar chunk sealing (`seal_hypertable_chunks`) preserves exact
-///    query results.
-/// 5. Cluster-wide `SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', h1)` drops
-///    expired chunks across all 3 nodes.
-/// 6. Time-bucketed hypertable (`CREATE HYPERTABLE bucket_metrics ...`) routes
-///    single-chunk windows in 1 hop.
-/// 7. Hard-killing `node-2` auto-fails over ranges while preserving 100% of
-///    telemetry rows and chunk metadata!
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sealing_and_failover()
 {
@@ -3580,8 +3411,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
         );
     }
 
-    // Ingest 36 points in Hour 0 via SQL across all 3 nodes concurrently (12 hosts x 3 pts)
-    // and 72 points across Hours 1 & 2 via RedWire BulkInsertBinary!
     let mut sql_writers = Vec::new();
     for node_idx in 0..3 {
         let rt = nodes[node_idx].runtime.clone();
@@ -3606,7 +3435,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
         w.await.expect("join sql writers");
     }
 
-    // BulkInsertBinary 36 points in Hour 1 + 36 points in Hour 2 across all 12 hosts!
     let rw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind rw");
@@ -3658,7 +3486,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
     rw_task.abort();
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // 1. All 3 nodes must have 3 synchronized chunks (`h0`, `h1`, `h2`) on `metrics`!
     for n in &nodes {
         let chunks = n.runtime.db().hypertables().show_chunks("metrics");
         assert_eq!(
@@ -3670,8 +3497,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
         );
     }
 
-    // 2. Exact total COUNT(*) == 108 AND exact filtered time-window COUNT(*) == 36
-    //    (with local chunk pruning and ZERO RF=3 mirror duplication)!
     for n in &nodes {
         let rt = n.runtime.clone();
         let nid = n.node_id.clone();
@@ -3694,7 +3519,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
                 "filtered time-window COUNT(*) on {nid} must equal exact 36 (zero mirror double-counting)"
             );
 
-            // 1-hop host + time-window point query!
             let host_res = exec_sql(
                 &rt,
                 &format!(
@@ -3712,7 +3536,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
         .expect("join ht queries");
     }
 
-    // 3. Seal RDCC columnar chunks on all 3 nodes and re-verify exact query results!
     for n in &nodes {
         let rt = n.runtime.clone();
         tokio::task::spawn_blocking(move || {
@@ -3746,7 +3569,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
     .await
     .expect("join post-seal check");
 
-    // 4. Time-bucketed hypertable (`bucket_metrics`) single-chunk write & 1-hop read!
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for i in 0..6i64 {
@@ -3767,7 +3589,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
     .await
     .expect("join bucket_metrics");
 
-    // 5. Cluster-wide `HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', h1)` drops Hour 0 on ALL 3 nodes!
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -3789,7 +3610,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
         );
     }
 
-    // 6. Hard-kill `node-2` -> automatic hot-mirror failover preserves 100% of telemetry & chunks!
     let dead_n2 = nodes.remove(1);
     dead_n2.kill();
 
@@ -3835,11 +3655,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
     }
 }
 
-/// Phase F Pillar 3: Distributed two-phase partial-state metrics aggregations
-/// (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `ORDER BY`, `LIMIT`,
-/// `OFFSET`) over a 2D Space×Time Hypertable with RF=3 hot-mirrors.
-/// Proves zero mirror double-counting and exact weighted `AVG = SUM(sums)/SUM(counts)`
-/// (not naive average-of-averages!) across hosts with skewed point counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_limit() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3873,9 +3688,6 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Insert 10 customer databases with skewed point counts (db-0 has 1 pt/hr,
-    // db-9 has 10 pts/hr => total = 55 pts/hr × 3 hours = 165 pts!) so any
-    // naive average-of-averages or mirror double-count fails immediately.
     let mut expected_h1_cnt = 0i64;
     let mut expected_h1_reqs = 0i64;
     let mut expected_h1_cpu_sum = 0.0f64;
@@ -3936,13 +3748,11 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
 
     let expected_h1_avg = expected_h1_cpu_sum / (expected_h1_cnt as f64);
 
-    // Verify from EVERY cluster node (any-node scatter-gather + partial merge).
     for n in &nodes {
         let rt = n.runtime.clone();
         let nid = n.node_id.clone();
         let per_db_clone = per_db.clone();
         tokio::task::spawn_blocking(move || {
-            // 1. Global time-window multi-aggregate (with hypertable chunk pruning!).
             let global = exec_sql(
                 &rt,
                 &format!(
@@ -3987,7 +3797,6 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
             assert!((min_cpu - expected_h1_cpu_min).abs() < 1e-6);
             assert!((max_cpu - expected_h1_cpu_max).abs() < 1e-6);
 
-            // 2. Grouped dashboard query: GROUP BY db_id ORDER BY avg_cpu DESC LIMIT 4 OFFSET 1.
             let grouped = exec_sql(
                 &rt,
                 "SELECT db_id, COUNT(*) AS pts, SUM(reqs) AS total_reqs, \
@@ -4032,7 +3841,6 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
                 );
             }
 
-            // 3. Empty window returns standard SQL 1-row ungrouped result (cnt=0, avg=NULL).
             let empty_res = exec_sql(
                 &rt,
                 &format!(
@@ -4062,10 +3870,6 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
     }
 }
 
-/// Phase F Pillar 2A: One-call automatic elastic scale-out (`join_member_with_options(..., true)`),
-/// automatic eviction of unowned range rows when a node leaves a range's replica set,
-/// and 4-node node-kill chaos -> automatic under-replicated RF=3 self-healing onto
-/// the surviving 3 nodes with zero human intervention!
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -4107,7 +3911,6 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
     .expect("join inserts");
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    // Boot a fresh 4th node (`node-4`) and join with `auto_rebalance = true` (ONE call!).
     let (grpc4_l, grpc4_port) = bind_free_tcp();
     let (http4_l, http4_port) = bind_free_tcp();
     let grpc4_addr = format!("http://127.0.0.1:{grpc4_port}");
@@ -4200,7 +4003,6 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         _http_thread: http4_thread,
     });
 
-    // ONE call joins `node-4` AND automatically rebalances ranges across all 4 nodes!
     let topo = nodes[0]
         .coordinator
         .join_member_with_options(peer4, true)
@@ -4210,8 +4012,6 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         topo.ranges.iter().any(|r| r.owner_id == "node-4"),
         "node-4 must automatically own live ranges immediately after join"
     );
-    // Six RF=3 ranges give 18 physical copies. Moving just a primary
-    // leaves the fourth node with only one of them.
     let mut copies = Vec::new();
     for node in &nodes {
         let count = topo
@@ -4230,7 +4030,6 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         .expect("repeat rebalance")
         .is_empty());
 
-    // Wait for heartbeats to propagate UpdateRange to all 4 nodes (triggering eviction!).
     let evict_deadline = Instant::now() + Duration::from_secs(4);
     let mut total_evicted = 0u64;
     let mut physical_rows = 0;
@@ -4262,7 +4061,6 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         "nodes leaving a range's replica set after 3->4 rebalance must automatically evict unowned rows"
     );
 
-    // Verify all 96 rows remain 100% readable across all 4 nodes!
     for n in &nodes {
         let rt = n.runtime.clone();
         let nid = n.node_id.clone();
@@ -4275,9 +4073,6 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         );
     }
 
-    // Node-kill chaos test: hard-kill `node-2` in the 4-node cluster!
-    // Expect automatic failover AND automatic under-replicated RF=3 self-healing
-    // onto the 3 surviving healthy nodes {node-1, node-3, node-4}!
     let dead_n2 = nodes.remove(1);
     dead_n2.kill();
 
@@ -4310,7 +4105,6 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         "healed_ranges_total must reflect automatic under-replicated RF=3 repairs"
     );
 
-    // Write 24 MORE rows under RF=3 QUORUM on the healed 3-node survivor set!
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for k in 97..=120i64 {
@@ -4360,7 +4154,6 @@ impl GrpcOnlyNode {
         drop(self.coordinator);
         drop(self.supervisor);
         drop(self.runtime);
-        // Allow OS TCP listener & Windows file handle cleanup before re-binding.
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 }
@@ -4425,8 +4218,6 @@ async fn spawn_node(
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-    // Tonic spawns each accepted connection separately. Stopping just the
-    // listener leaves live channels holding the old runtime and database lock.
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let grpc_task = tokio::task::spawn_blocking(move || {
         let server = tokio::runtime::Builder::new_multi_thread()
@@ -4453,8 +4244,6 @@ async fn spawn_node(
     }
 }
 
-/// A spare member makes RF3 whole before the failed owner returns. Recovery
-/// still needs to redistribute the existing ranges after the outage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn restored_rf3_rebalances_after_displaced_member_returns() {
     check_return_balance(&["events"]).await;
@@ -4611,14 +4400,6 @@ async fn check_return_balance(tables: &'static [&'static str]) {
     }
 }
 
-/// Phase F Pillar 2B (Node Crash & Restart Chaos Test):
-/// 3-node RF=3 QUORUM cluster -> write 60 rows -> hard-kill `node-2` ->
-/// keep writing 40 NEW rows AND deleting 10 OLD rows while `node-2` is down ->
-/// RESTART `node-2` on its SAME `.rdb` file and SAME gRPC port ->
-/// automatic self-healing detects `node-2` is back, streams fenced binary range
-/// snapshots, eliminates the 10 deleted rows (zero resurrection!), catches up all
-/// 40 missed writes, restores RF=3 across ALL 6 ranges, and survives a subsequent
-/// kill of `node-3` with 0 data loss!
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -4637,7 +4418,6 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
         nodes.push(spawn_node(&id, gp, gl, db_path, peers.clone()).await);
     }
 
-    // Wait for initial supervisor leader & quorum.
     let boot_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < boot_deadline {
         if nodes.iter().any(|n| {
@@ -4670,7 +4450,6 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // 1. Insert 60 initial rows under RF=3 QUORUM.
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for k in 1..=60i64 {
@@ -4685,13 +4464,11 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
     .expect("join init inserts");
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    // 2. Hard-kill `node-2` (remembering its port & `.rdb` path for restart!).
     let killed_n2 = nodes.remove(1);
     let n2_port = killed_n2.grpc_port;
     let n2_db_path = killed_n2.db_path.clone();
     killed_n2.shutdown().await;
 
-    // Wait for automatic failover of `node-2`'s ranges to surviving hot-mirrors.
     let fo_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < fo_deadline {
         let topo = nodes[0].coordinator.build_topology_reply("events");
@@ -4701,7 +4478,6 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    // 3. While `node-2` is DEAD: insert 40 new rows (61..=100) AND delete 10 old rows (1..=10)!
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for k in 61..=100i64 {
@@ -4729,14 +4505,11 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
         "expected 60 + 40 - 10 = 90 rows while node-2 is dead"
     );
 
-    // 4. RESTART `node-2` on its SAME `.rdb` file and SAME gRPC port!
     let std_rebind = std::net::TcpListener::bind(("127.0.0.1", n2_port))
         .expect("rebind node-2 exact same grpc port");
     let restarted_n2 = spawn_node("node-2", n2_port, std_rebind, n2_db_path, peers.clone()).await;
     nodes.insert(1, restarted_n2);
 
-    // 5. Wait for automatic self-healing to restore RF=3 across ALL 6 ranges AND
-    //    catch `node-2`'s local physical storage up to exact 90 rows (zero resurrection!).
     let rejoin_deadline = Instant::now() + Duration::from_secs(10);
     let mut healed_exact = false;
     while Instant::now() < rejoin_deadline {
@@ -4757,8 +4530,6 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
                 cnt
             })
             .unwrap_or(0);
-        // With no spare peer, all three members can have every row while
-        // the returning peer is left serving zero primary ranges.
         let balanced = peers.iter().all(|peer| {
             topo.ranges
                 .iter()
@@ -4803,8 +4574,6 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
         last_topo.ranges
     );
 
-    // 6. Write 20 MORE rows AFTER rejoin -> live incremental binary replication
-    //    must flow seamlessly to `node-2` (total = 110 rows on every node!).
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for k in 101..=120i64 {
@@ -4819,8 +4588,6 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
     .expect("join post-rejoin inserts");
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    // 7. Kill `node-3` next! `node-1` + healed `node-2` must serve all 110 rows
-    //    with 0 data loss and 0 resurrected deletes!
     let killed_n3 = nodes.remove(2);
     killed_n3.shutdown().await;
 
@@ -4843,7 +4610,6 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
             110,
             "node-1 + healed node-2 must serve exact 110 rows after second failure (node-3 kill)"
         );
-        // Spot-check a deleted row (id=5) is GONE and a down-period row (id=88) + post-rejoin row (id=115) exist!
         let del_res = exec_sql(&rt_n2, "SELECT id FROM events WHERE id = 5").expect("read deleted");
         assert!(
             del_res.result.records.is_empty(),
@@ -4864,17 +4630,11 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
     }
 }
 
-/// Phase G E2E: Cold-tier Reed-Solomon `2+1` erasure-coded archive survival,
-/// silent on-disk shard bit-rot detection & parity healing, full node-loss
-/// reconstruction, storage-amplification verification (~1.5x vs 3.0x RF=3),
-/// and live `ArchivedRangeReplica` / `recover_archive_replica` ownership
-/// recovery on a 2D Space×Time Hypertable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
 
-    // 1. Create a 2D Space×Time Hypertable for multi-tenant metrics.
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -4897,7 +4657,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // 2. Ingest 180 metrics points across 30 database IDs (6 ranges).
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         let base_ts = 1_735_689_600_000_000_000i64;
@@ -4926,7 +4685,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         .expect("count before");
     assert_eq!(total_before, 180);
 
-    // Pick a non-empty range `R` to archive with Reed-Solomon `2+1`.
     let topo = nodes[0].coordinator.build_topology_reply("telemetry_cold");
     let mut chosen_range = None;
     for r in &topo.ranges {
@@ -4952,7 +4710,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     assert_eq!(manifest.data_shards, 2);
     assert_eq!(manifest.parity_shards, 1);
     assert_eq!(manifest.shard_nodes.len(), 3);
-    // All 3 shards must land on 3 distinct cluster data nodes.
     let distinct_nodes: std::collections::BTreeSet<&str> =
         manifest.shard_nodes.iter().map(String::as_str).collect();
     assert_eq!(
@@ -4961,7 +4718,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         "every erasure shard must live on a distinct node"
     );
 
-    // Verify cold storage overhead is ~1.5x (half of RF=3 3.0x!).
     let rf3_bytes = manifest.compressed_bytes_len * 3;
     let ratio = manifest.total_erasure_bytes as f64 / manifest.compressed_bytes_len.max(1) as f64;
     assert!(
@@ -4971,7 +4727,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         manifest.compressed_bytes_len
     );
 
-    // Verify every node persisted its own `RDES` shard file on disk and knows the manifest.
     let sync_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < sync_deadline {
         if nodes.iter().all(|n| {
@@ -5005,7 +4760,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         );
     }
 
-    // 3. Sub-scenario A — Silent on-disk bit-rot on data shard 0 + wiped range on owner!
     let shard0_node_id = manifest.shard_nodes[0].clone();
     let shard0_node = nodes
         .iter()
@@ -5017,10 +4771,9 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         .expect("shard0 path");
     let mut corrupt_bytes = std::fs::read(&shard0_path).expect("read shard0");
     let last_idx = corrupt_bytes.len() - 1;
-    corrupt_bytes[last_idx] ^= 0x5a; // Flip bits inside shard 0 payload on disk!
+    corrupt_bytes[last_idx] ^= 0x5a;
     std::fs::write(&shard0_path, &corrupt_bytes).expect("write bit-rotted shard0");
 
-    // Quarantine/wipe range `R` on its current owner to simulate local range corruption.
     let owner_node = nodes
         .iter()
         .find(|n| n.node_id == target_range.owner_id)
@@ -5041,8 +4794,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         "quarantining owner range R must drop cluster count by exact range rows"
     );
 
-    // Reconstruct from RS 2+1 archive: bit-rotted shard 0 must be rejected via CRC32
-    // and healed automatically using data shard 1 + parity shard 2!
     let bitrot_restore = nodes[0]
         .coordinator
         .restore_range_from_erasure_archive(
@@ -5070,9 +4821,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         "all 180 rows must be restored with zero loss"
     );
 
-    // 4. Sub-scenario B — Seal a fresh clean RS 2+1 archive, HARD-KILL the node holding
-    //    data shard 0, wipe range `R` on a surviving node, and recover via
-    //    `ArchivedRangeReplica` + `recover_archive_replica` ownership promotion!
     let fresh_manifest = nodes[0]
         .coordinator
         .seal_range_to_erasure_archive(
@@ -5092,7 +4840,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     let killed = nodes.remove(kill_pos);
     killed.kill();
 
-    // Wait for surviving 2 nodes to hold an active Supervisor leader.
     let leader_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < leader_deadline {
         if nodes.iter().any(|n| {
@@ -5117,9 +4864,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         .map(|r| r.ownership_epoch)
         .unwrap_or(1);
 
-    // Wipe range R locally on the surviving node, then reconstruct from the
-    // surviving 1 data shard + 1 parity shard (while shard-0 node is DEAD!)
-    // and promote `survivor_id` as authoritative owner via `recover_archive_replica`.
     let _ = nodes[survivor_idx]
         .coordinator
         .quarantine_local_range_rows("telemetry_cold", rid);
@@ -5149,8 +4893,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     );
     assert!(dr_outcome.is_zero_rpo);
 
-    // Wait for automatic hot-mirror failover to finish moving any OTHER ranges
-    // that were owned by the killed shard-0 node before counting all 180 rows.
     let fo_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < fo_deadline {
         let all_moved = nodes.iter().all(|n| {
@@ -5163,7 +4905,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
-    // Verify full 180-row parity across the surviving 2-node cluster!
     let rt_surv = nodes[survivor_idx].runtime.clone();
     let post_dr_count =
         tokio::task::spawn_blocking(move || read_count_star(&rt_surv, "telemetry_cold"))
@@ -5171,7 +4912,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
             .expect("post DR count");
     assert_eq!(post_dr_count, 180);
 
-    // Cleanly exercise `DeleteArchiveShard` retention GC across surviving nodes.
     let deleted_shards = nodes[survivor_idx]
         .coordinator
         .delete_erasure_archive(&fresh_manifest.archive_id)
@@ -5187,15 +4927,9 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     }
 }
 
-/// Phase G E2E: Physical single-range backup (`POST /cluster/range/backup`),
-/// isolated corrupt-range repair (`POST /cluster/range/restore`) leaving all
-/// other ranges and collections 100% untouched, watermark RPO guard enforcement,
-/// and HTTP erasure archive registration visible in `GET /cluster/topology`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // Range repair needs a stable owner throughout the 160 durable writes.
-    // Keep the short failover fixture for the tests that measure elections.
     let profile = FailoverProfile::AGGRESSIVE;
     let nodes = boot_three_node_cluster_with_lease(
         dir.path(),
@@ -5206,7 +4940,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
     )
     .await;
 
-    // 1. Create two independent collections: `metrics_a` (120 rows) and `metrics_b` (40 rows).
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -5261,7 +4994,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
     let http_port = nodes[0].http_port;
     let topo_a = nodes[0].coordinator.build_topology_reply("metrics_a");
 
-    // 2. Export a single non-empty range `R` of `metrics_a` via HTTP `POST /cluster/range/backup`.
     let backup_file = dir.path().join("range_backup_isolated.redarc");
     let mut backed_up_range = None;
     for r in &topo_a.ranges {
@@ -5292,8 +5024,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         "physical RDAR backup file must exist on disk"
     );
 
-    // 3. Write a post-backup sentinel row into `metrics_b` AND quarantine/corrupt
-    //    ONLY range `R` of `metrics_a` on its owner!
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -5326,7 +5056,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
     assert_eq!(cnt_a_damaged, 120 - range_rows as i64);
     assert_eq!(cnt_b_intact, 41);
 
-    // 4. Repair ONLY range `R` on its owner via HTTP `POST /cluster/range/restore`.
     let restore_body = serde_json::json!({
         "path": backup_file.to_string_lossy(),
         "target_node_id": target_range.owner_id,
@@ -5370,9 +5099,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         "isolated range repair must leave metrics_b and post-backup sentinel untouched"
     );
 
-    // 5. Watermark RPO guard: advance range `R` with new writes after the backup!
-    //    A non-forced restore MUST be refused (HTTP 400); a forced restore with
-    //    `force_with_rpo_evidence: true` must succeed and report exact `rpo_lsn > 0`!
     let mut keys_in_r = Vec::new();
     for id in 500..2000i64 {
         let slot = reddb_server::cluster::hash_shard_key_to_slot(id.to_string().as_bytes()).value();
@@ -5450,8 +5176,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         "forced restore must report RPO LSN gap >= 5: {force_resp}"
     );
 
-    // 6. Verify HTTP erasure mode (`POST /cluster/range/backup` mode="erasure")
-    //    and confirm the archive manifest appears in `GET /cluster/topology`.
     let ec_body = serde_json::json!({
         "collection": "metrics_a",
         "range_id": rid,
@@ -5493,20 +5217,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
     }
 }
 
-/// Phase H2: Self-driving cold-tier archival, retention GC, and hot-range auto-split!
-/// Proves end-to-end on a live 3-node RF=3 cluster:
-/// 1. `POST /cluster/tiering/policy` validates bad schemes (HTTP 400) and
-///    replicates valid policies durably through `FileControlPlaneLog` so every
-///    node exposes `"tiering_policies"` in `GET /cluster/topology`.
-/// 2. Ingesting 90 Hypertable rows across 3 initial ranges triggers automatic
-///    online hot-range splitting (`ranges > 3`, `auto_splits_total >= 1`) with
-///    zero row loss (`SELECT COUNT(*) == 90`).
-/// 3. Background `reconcile_cluster_health` automatically seals Reed-Solomon
-///    `2+1` cold-tier erasure archives (`~1.5x` storage overhead).
-/// 4. A second write wave after `seal_interval_ms` seals newer archive
-///    generations and automatically rotates/deletes expired archives so every
-///    `(collection, range_id)` retains at most `retain_archives_max` (= 1)
-///    archive across the cluster catalog and node disks, with exact count 120.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -5551,7 +5261,6 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
 
     let http_port = nodes[0].http_port;
 
-    // 1. Invalid Reed-Solomon scheme (0 parity shards with seal_interval_ms > 0) must fail closed (HTTP 400).
     let bad_policy = serde_json::json!({
         "collection": "telemetry_auto",
         "enabled": true,
@@ -5575,7 +5284,6 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         "invalid policy should return 400: {bad_resp}"
     );
 
-    // 2. Register valid automated tiering + hot-range auto-split policy via HTTP.
     let policy_body = serde_json::json!({
         "collection": "telemetry_auto",
         "enabled": true,
@@ -5599,7 +5307,6 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
     .expect("join set policy");
     assert_eq!(pol_status, 200, "set tiering policy failed: {pol_resp}");
 
-    // Confirm policy replicated to every node in the cluster.
     let repl_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < repl_deadline {
         if nodes.iter().all(|n| {
@@ -5623,7 +5330,6 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         );
     }
 
-    // 3. Wave 1: insert 90 rows across 30 hosts (~30 rows per initial range, >= auto_split_rows = 25).
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for h in 0..30i64 {
@@ -5643,8 +5349,6 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
     .await
     .expect("join wave 1");
 
-    // 4. Wait for background `reconcile_cluster_health` to automatically split
-    //    hot ranges (> 3 ranges) AND seal at least one cold-tier RS 2+1 archive.
     let auto_deadline = Instant::now() + Duration::from_secs(18);
     while Instant::now() < auto_deadline {
         let range_count = nodes[0]
@@ -5724,8 +5428,6 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         .map(|n| n.coordinator.auto_sealed_archives_total())
         .sum();
 
-    // 5. Wave 2 after `seal_interval_ms`: insert 30 more rows (total 120) and
-    //    verify newer archive generation + automatic retention GC (`<= 1` per range).
     tokio::time::sleep(Duration::from_millis(220)).await;
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -5925,7 +5627,6 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
         );
     };
 
-    // Every single cluster node must observe identical state across all 5 models.
     for (idx, node) in nodes.iter().enumerate() {
         let rt = node.runtime.clone();
         let label = format!("pre-failover node-{idx}");
@@ -5936,7 +5637,6 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
         .expect("join pre-failover check");
     }
 
-    // Kill node-0 and wait for surviving nodes to fail over and accept new mutations.
     let dead = nodes.remove(0);
     let dead_id = dead.node_id.clone();
     dead.kill();
@@ -5978,7 +5678,6 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // Mutate all 5 models while degraded (2-of-3 nodes alive) via surviving node-1.
     let rt1 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for q in [
@@ -6036,8 +5735,6 @@ async fn cluster_scatter_executes_tier_b_approx_aggregates_across_shards() {
     .await
     .expect("join seed");
 
-    // Query from every node (including non-primary scatter legs) and verify
-    // ungrouped + grouped Tier B approximate aggregates merge across shards.
     for (idx, node) in nodes.iter().enumerate() {
         let rt = node.runtime.clone();
         tokio::task::spawn_blocking(move || {
@@ -6110,8 +5807,6 @@ async fn cluster_singleflight_coalesces_hot_key_reads_without_stale_reads() {
     .await
     .expect("join seed");
 
-    // Fire 24 concurrent readers on every node (covering both local owner and
-    // forwarded non-owner ingress paths) and verify exact results + coalescing.
     for round in 0..3usize {
         let expected = 100 + (round as i64) * 50;
         if round > 0 {
@@ -6164,7 +5859,6 @@ async fn cluster_singleflight_coalesces_hot_key_reads_without_stale_reads() {
     }
 }
 
-/// A PostgreSQL client that sends plain statements, as `psql` does.
 struct PlainPg(TcpStream);
 
 impl PlainPg {
@@ -6211,7 +5905,6 @@ impl PlainPg {
         (head[0], body)
     }
 
-    /// The command tag, or the error. `rows` go out if the server asks for them.
     fn copy(&mut self, sql: &str, rows: &str) -> Result<String, String> {
         self.send(b'Q', format!("{sql}\0").as_bytes());
         let mut answer = Err("no answer".to_string());
@@ -6239,8 +5932,6 @@ impl PlainPg {
         self.copy(sql, "")
     }
 
-    /// The first column of every row, for a statement with integer parameters
-    /// that is prepared as drivers do it.
     fn prepared(&mut self, sql: &str, values: &[i64]) -> Result<Vec<String>, String> {
         let count = (values.len() as u16).to_be_bytes();
         let mut parse = format!(" {sql} ").into_bytes();
@@ -6295,7 +5986,6 @@ async fn serve_postgres(runtime: &RedDBRuntime) -> (u16, tokio::task::JoinHandle
     (address.port(), task)
 }
 
-/// Every row of `table` as `id=v`, in the order of the ids.
 fn ids_and_values(runtime: &RedDBRuntime, table: &str) -> Vec<String> {
     let answer = exec_sql(runtime, &format!("SELECT id, v FROM {table}")).expect("read");
     let mut rows: Vec<(i64, String)> = answer
@@ -6314,8 +6004,6 @@ fn ids_and_values(runtime: &RedDBRuntime, table: &str) -> Vec<String> {
     rows.iter().map(|(id, v)| format!("{id}={v}")).collect()
 }
 
-/// What this server holds, whoever may read it. A copy can arrive a moment
-/// after the confirmation.
 fn assert_stored(runtime: &RedDBRuntime, table: &str, wanted: &[String]) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -6346,7 +6034,6 @@ fn assert_stored(runtime: &RedDBRuntime, table: &str, wanted: &[String]) {
     }
 }
 
-/// Writes that carry no SQL, over HTTP.
 fn direct_http_writes(table: &str, rid: u64) -> Vec<(&'static str, String, &'static str)> {
     let path = |rest: &str| format!("/collections/{table}{rest}");
     vec![
@@ -6381,8 +6068,6 @@ fn direct_http_writes(table: &str, rid: u64) -> Vec<(&'static str, String, &'sta
     ]
 }
 
-/// B-635: a write that did not come over `POST /query` changed only what the
-/// server that got it holds. The client read "ok".
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn every_write_reaches_all_rows_or_is_refused() {
     use reddb_wire::redwire::MessageKind;
@@ -6432,7 +6117,6 @@ async fn every_write_reaches_all_rows_or_is_refused() {
             );
         }
 
-        // RedWire: what `insert`, `bulkInsert` and `delete` of the clients send.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind redwire");
@@ -6490,7 +6174,6 @@ async fn every_write_reaches_all_rows_or_is_refused() {
             assert_eq!(kind, MessageKind::DeleteOk, "{text}");
         }
 
-        // Without SQL nothing knows the owner, so these are refused.
         let typed =
             reddb_wire::redwire::encode_typed_insert(&reddb_wire::redwire::TypedInsertRequest {
                 collection: table.clone(),
@@ -6520,7 +6203,6 @@ async fn every_write_reaches_all_rows_or_is_refused() {
         .expect("stream rows");
         let frame = reddb_wire::redwire::build_request_frame(5, MessageKind::BulkStreamRows, rows)
             .expect("frame");
-        // Rows have no answer of their own.
         reddb_wire::redwire::write_frame_async(&mut wire, &frame)
             .await
             .expect("send rows");
@@ -6550,7 +6232,6 @@ async fn every_write_reaches_all_rows_or_is_refused() {
                     .is_err_and(|error| error.contains("POST /query")),
                 "COPY: {refused:?}"
             );
-            // Statements that one server could undo and another not.
             pg.run("BEGIN").expect("BEGIN");
             for id in 906..=909 {
                 let refused = pg.run(&format!("INSERT INTO {name} (id, v) VALUES ({id}, 'x')"));
@@ -6567,7 +6248,6 @@ async fn every_write_reaches_all_rows_or_is_refused() {
                     .all(|row| row.split('=').next().unwrap().parse::<i64>().unwrap() <= 30),
                 "a refused row was stored: {rows:?}"
             );
-            // A stream of rows over HTTP makes statements of its own.
             let lines: String = (31..=42)
                 .map(|id| format!("{{\"row\":{{\"id\":{id},\"v\":\"e\"}}}}\n"))
                 .collect();
@@ -6626,9 +6306,6 @@ async fn every_write_reaches_all_rows_or_is_refused() {
     }
 }
 
-/// B-919: a prepared read by key over PostgreSQL looked only at the rows of the
-/// server that got it, and answered with no row if another one had it. Only as
-/// long as the server replayed no change of the others since its start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn reads_by_key_find_the_rows_of_other_servers() {
     const ROWS: i64 = 60;
@@ -6689,8 +6366,6 @@ async fn reads_by_key_find_the_rows_of_other_servers() {
     }
 }
 
-/// A plain statement over PostgreSQL runs with the rights and the tenant of its
-/// connection, on whichever server the row lives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn plain_postgres_statements_keep_the_rights_of_the_connection() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -6765,7 +6440,6 @@ async fn plain_postgres_statements_keep_the_rights_of_the_connection() {
                 id + 200
             );
             assert!(acme.run(&foreign).is_err(), "{foreign}");
-            // Refused, or no row to change: both are right.
             for sql in [
                 format!("UPDATE owned SET v = 'x' WHERE id = {id}"),
                 format!("DELETE FROM owned WHERE id = {id}"),
@@ -6800,10 +6474,6 @@ async fn plain_postgres_statements_keep_the_rights_of_the_connection() {
     }
 }
 
-/// `SELECT` on one table over PostgreSQL gives every row or an error, never a
-/// part of them.
-/// With one snapshot for the transaction, as after a plain `BEGIN`, the rows
-/// must all be on this server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn postgres_reads_give_every_row_or_an_error() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -6855,7 +6525,6 @@ async fn postgres_reads_give_every_row_or_an_error() {
         let own = node.runtime.clone();
         tokio::task::spawn_blocking(move || {
             let mut pg = PlainPg::connect(pg_port, "reddb", None);
-            // Each earlier server added one row to `three`.
             let rows = 30 + server;
             for begin in [None, Some("BEGIN ISOLATION LEVEL READ COMMITTED")] {
                 if let Some(begin) = begin {
@@ -6893,7 +6562,6 @@ async fn postgres_reads_give_every_row_or_an_error() {
                     assert_eq!(read, Ok("SELECT 1".to_string()), "{id} {level}");
                 }
                 if level == "SERIALIZABLE" {
-                    // The transaction keeps its first view.
                     let id = 101 + server;
                     exec_sql(
                         &writer,
@@ -6908,7 +6576,6 @@ async fn postgres_reads_give_every_row_or_an_error() {
                 }
                 pg.run("COMMIT").expect("COMMIT");
 
-                // One table that is only partly here is enough to refuse.
                 for sql in [
                     "SELECT id, v FROM two",
                     "SELECT id FROM three WHERE id IN (SELECT id FROM two)",
@@ -6944,9 +6611,6 @@ async fn postgres_reads_give_every_row_or_an_error() {
     }
 }
 
-/// A statement that needs every row of a table on one server is refused when
-/// the table has fewer copies than the cluster has servers (B-676). It read the
-/// rows that the asked server had, and a `DELETE` removed rows because of that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -7022,7 +6686,6 @@ async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
                     "SELECT id FROM part WHERE id IN (SELECT n FROM whole) AND n > 5",
                     25,
                 ),
-                // The same key places both tables, so the partners are together.
                 (
                     "SELECT id FROM part WHERE id IN (SELECT id FROM other_part WHERE n > 5)",
                     25,
@@ -7060,8 +6723,6 @@ async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
     }
 }
 
-/// A window function and `DISTINCT` compare rows of the whole table. Each server
-/// did that for its own rows only (B-678).
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_window_function_sees_the_rows_of_every_server() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -7142,7 +6803,6 @@ async fn a_window_function_sees_the_rows_of_every_server() {
                 ("SELECT DISTINCT n FROM whole", 3),
                 ("SELECT DISTINCT n, v FROM whole WHERE n > 0", 2),
                 ("SELECT DISTINCT ON (n) n, id FROM whole ORDER BY n, id", 3),
-                // The key places the rows, so each server can answer for its own.
                 ("SELECT DISTINCT id, n FROM part", 30),
                 ("SELECT DISTINCT * FROM part", 30),
                 (
@@ -7178,7 +6838,6 @@ async fn a_window_function_sees_the_rows_of_every_server() {
     }
 }
 
-/// Outside a cluster nothing of this is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_without_sql_work_outside_a_cluster() {
     use reddb_server::replication::ReplicationConfig;

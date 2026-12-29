@@ -64,7 +64,6 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
                 "INSERT INTO machine_events (happened_at, details) VALUES {values}"
             ))
             .expect("insert unstructured hypertable rows");
-        // The explicit rewrite also runs a normal checkpoint for shared_logs.
         primary
             .compact_append_only_history("machine_events")
             .expect("compact hypertable");
@@ -135,7 +134,6 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
     assert_packed_log_queries(&replica_http, &globex, "globex", &[1, 2, 3]);
 
     write_log_events(&server, &acme, "acme", &[4]);
-    // The background worker writes this file after the write has answered.
     let sent = primary.primary_replication().expect("primary");
     sent.sync_durable_projections().expect("write the file");
     let spool = LogicalWalSpool::open(&primary_path).expect("primary WAL");
@@ -270,8 +268,6 @@ fn verify_shared_logs(schema_in_backup: bool) {
         install_schema();
     }
 
-    // All rows are written after the base backup. One fixture also creates
-    // the schema after starting the replica, so only replay provides it.
     let manifest = primary
         .create_primary_replica_basebackup(64 * 1024)
         .unwrap()
@@ -343,8 +339,6 @@ fn verify_shared_logs(schema_in_backup: bool) {
     assert_isolated(&replica_http, &acme, &globex);
     if !schema_in_backup {
         let restored_path = dir.path().join("restored-replica.rdb");
-        // A separate checkpoint copy lets a fresh runtime read the catalog
-        // without contending with HTTP workers still holding the original file.
         replica.flush().expect("checkpoint replica");
         std::fs::copy(&replica_path, &restored_path).expect("copy replica checkpoint");
         let restored = RedDBRuntime::with_options(replica_options(&restored_path))

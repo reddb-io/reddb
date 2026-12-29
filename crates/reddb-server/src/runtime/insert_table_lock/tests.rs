@@ -14,7 +14,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult 
     result.unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
-/// Why this statement locked the whole table; `None` if it did not.
 fn table_lock(runtime: &RedDBRuntime, sql: &str) -> Option<TableLockReason> {
     ON_THIS_THREAD.set(None);
     run(runtime, sql);
@@ -24,7 +23,6 @@ fn table_lock(runtime: &RedDBRuntime, sql: &str) -> Option<TableLockReason> {
 const TABLE: &str = "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT, \
     state TEXT DEFAULT 'new', amount INT DEFAULT 7, note TEXT)";
 
-/// In memory, after a save, and after a restart.
 fn each_state(check: impl Fn(&RedDBRuntime, i64, &str)) {
     let directory = tempfile::tempdir().expect("directory");
     let runtime = open(&directory);
@@ -106,7 +104,6 @@ fn every_other_lock_of_a_table_has_its_reason() {
     }
 }
 
-/// What the table stores for a row: the columns it has, with their values.
 fn stored(runtime: &RedDBRuntime, table: &str, id: i64) -> Vec<(String, Value)> {
     let manager = runtime.db().store().get_collection(table).expect("table");
     let mut found = Vec::new();
@@ -129,8 +126,6 @@ fn stored(runtime: &RedDBRuntime, table: &str, id: i64) -> Vec<(String, Value)> 
     found
 }
 
-/// Fills `short` with `INSERT`, and `by_name` the way that knows each value by
-/// the name of its column.
 fn fill_both_ways(runtime: &RedDBRuntime) {
     for table in ["short", "by_name"] {
         run(runtime, &TABLE.replace(" t ", &format!(" {table} ")));
@@ -169,19 +164,15 @@ fn fill_both_ways(runtime: &RedDBRuntime) {
     by_name(&[(3, "a"), (4, "b")]);
 }
 
-/// `INSERT` and the way that tables with a policy, a `CHECK` and so on take
-/// must store the same.
 #[test]
 fn a_left_out_column_is_stored_as_by_name() {
     let directory = tempfile::tempdir().expect("directory");
     let runtime = open(&directory);
     fill_both_ways(&runtime);
-    // A save moves the rows to the disk, where only a statement reads them.
     for id in 1..=4 {
         let [short, by_name] = ["short", "by_name"].map(|table| stored(&runtime, table, id));
         assert_eq!(short, by_name, "{id}");
     }
-    // One row does not store the column, so it needs no place for it.
     assert_eq!(stored(&runtime, "short", 2).len(), 4);
     let check = |runtime: &RedDBRuntime, when: &str| {
         let answers = |table: &str| {
@@ -197,7 +188,6 @@ fn a_left_out_column_is_stored_as_by_name() {
                 let result = run(runtime, &format!("SELECT {sql}")).result;
                 let rows = result.records.iter().map(|row| {
                     let cells = result.columns.iter().map(|column| {
-                        // Each table has its own name and numbers its own rows.
                         let own = [
                             "rid",
                             "red_entity_id",
@@ -214,8 +204,6 @@ fn a_left_out_column_is_stored_as_by_name() {
             })
         };
         assert_eq!(answers("short"), answers("by_name"), "{when}");
-        // Before a save, `<>` finds a `NULL` only in a row that knows its
-        // values by place, as every row does after it.
         let other = |table: &str| {
             let sql = format!("SELECT id FROM {table} WHERE note <> 'x'");
             run(runtime, &sql).result.records.len()
@@ -239,7 +227,6 @@ fn a_left_out_column_is_stored_as_by_name() {
 
 #[test]
 fn a_left_out_column_has_the_index_entries_as_by_name() {
-    // Only an index in memory knows how many entries it has.
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     fill_both_ways(&runtime);
     let entries = |table: &str| {
@@ -296,7 +283,6 @@ fn a_left_out_column_has_its_default_and_is_null() {
     });
 }
 
-/// `NULL` is no value, so two rows may both have none in a `UNIQUE` column.
 #[test]
 fn a_unique_column_may_be_left_out_twice() {
     let directory = tempfile::tempdir().expect("directory");
@@ -362,11 +348,8 @@ fn what_an_insert_refuses_stays_the_same() {
     assert_eq!(run(&runtime, "SELECT id FROM s").result.records.len(), 1);
 }
 
-/// Another client changes or deletes a row right after the `INSERT` let go of
-/// its key. `RETURNING` still answers with the row as it was stored.
 #[test]
 fn returning_answers_with_the_rows_as_they_were_stored() {
-    // Several rows of each table are stored by another writer.
     const TABLES: [&str; 4] = [
         "one (id BIGINT PRIMARY KEY, v TEXT, state TEXT DEFAULT 'new')",
         "two (id BIGINT PRIMARY KEY, v TEXT UNIQUE, state TEXT DEFAULT 'new')",
@@ -420,7 +403,6 @@ fn returning_answers_with_the_rows_as_they_were_stored() {
     }
 }
 
-/// Two clients store the same key at once, each in one of these forms.
 #[test]
 fn one_of_two_inserts_of_a_key_wins_in_every_pair_of_forms() {
     const FORMS: [&str; 5] = [
@@ -458,8 +440,6 @@ fn one_of_two_inserts_of_a_key_wins_in_every_pair_of_forms() {
     });
 }
 
-/// The server keeps times of its own for each row. They are not the values of
-/// columns that the table declares with these names.
 #[test]
 fn a_left_out_time_column_is_null() {
     let directory = tempfile::tempdir().expect("directory");

@@ -1,16 +1,3 @@
-//! Regression coverage for issue #544.
-//!
-//! Pins three graph-surface behaviors that have shipped under the #449
-//! parent so future breakage is localised to a file named after the issue:
-//!
-//! 1. `INSERT INTO <coll> NODE (...) ... RETURNING *` surfaces the user
-//!    `label` and a generated `rid` without the caller having to guess
-//!    them from the input.
-//! 2. A custom edge label (`HAS_TRAIT`) inserted via SQL round-trips and
-//!    is matchable via Cypher-style `MATCH (a)-[r:HAS_TRAIT]->(b)`.
-//! 3. `GRAPH PROPERTIES` does not overwrite a user-set `node_type` with
-//!    the runtime's internal node label.
-
 #[path = "../../support/mod.rs"]
 mod support;
 

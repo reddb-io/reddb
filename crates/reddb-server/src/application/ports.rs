@@ -1,14 +1,3 @@
-//! Application ports that carry invariants not owned by transports.
-//!
-//! - Entity enforces collection contracts, normalization, uniqueness, and write policy.
-//! - Schema and tree translate typed commands while preserving their structural rules.
-//! - Admin and native guard lifecycle transitions and physical-authority operations.
-//! - Graph resolves projections and applies traversal/analytics limits.
-//! - VCS preserves repository, history, and conflict invariants.
-//!
-//! Query and catalog reads are deliberately absent: callers already own the runtime,
-//! and an interface that only repeats its methods is not an application boundary.
-
 use std::collections::BTreeMap;
 
 use crate::application::entity::{
@@ -50,7 +39,6 @@ use crate::RedDBResult;
 use crate::{PhysicalAnalyticsJob, PhysicalGraphProjection, PhysicalIndexState};
 
 pub trait RuntimeEntityPort {
-    /// Whether a client may write here without SQL. Not in a cluster (B-635).
     fn check_direct_write(&self) -> RedDBResult<()> {
         Ok(())
     }
@@ -59,46 +47,23 @@ pub trait RuntimeEntityPort {
         &self,
         input: CreateRowsBatchInput,
     ) -> RedDBResult<Vec<CreateEntityOutput>>;
-    /// Pre-validated bulk insert — caller has already checked column
-    /// types and uniqueness. Server skips
-    /// `normalize_row_fields_for_contract`, `enforce_row_uniqueness`,
-    /// and `enforce_row_batch_uniqueness`. Returns the row count.
-    /// Used by `MSG_BULK_INSERT_PREVALIDATED`.
     fn create_rows_batch_prevalidated(&self, input: CreateRowsBatchInput) -> RedDBResult<usize>;
-    /// Pre-validated bulk insert that also returns the persisted rows and assigned ids.
     fn create_rows_batch_prevalidated_with_outputs(
         &self,
         input: CreateRowsBatchInput,
     ) -> RedDBResult<Vec<CreateEntityOutput>>;
-    /// Columnar pre-validated bulk insert — the wire handler
-    /// decoded straight into `Vec<Vec<Value>>` + a shared column-
-    /// name vector, no per-cell `(String, Value)` tuples allocated.
-    /// Avoids ~N×ncols String clones vs the tuple path. The schema
-    /// is shared across every row as a single `Arc<Vec<String>>`.
     fn create_rows_batch_prevalidated_columnar(
         &self,
         collection: String,
         column_names: std::sync::Arc<Vec<String>>,
         rows: Vec<Vec<reddb_types::Value>>,
     ) -> RedDBResult<usize>;
-    /// Columnar bulk insert with full contract validation — wire
-    /// handler shape (one `Arc<Vec<String>>` schema shared across
-    /// every row, `Vec<Vec<Value>>` row payload). Equivalent to
-    /// `create_rows_batch` semantically but skips the per-row
-    /// `(String, Value)` tuple materialisation in the wire decoder.
-    /// When the collection has no contract (or no declared columns)
-    /// fast-paths to `create_rows_batch_prevalidated_columnar`;
-    /// otherwise falls back to the tuple path so contract
-    /// normalisation can run.
     fn create_rows_batch_columnar(
         &self,
         collection: String,
         column_names: std::sync::Arc<Vec<String>>,
         rows: Vec<Vec<reddb_types::Value>>,
     ) -> RedDBResult<usize>;
-    /// Columnar bulk insert that also returns assigned entity ids.
-    /// Kept separate from [`Self::create_rows_batch_columnar`] so bulk wire
-    /// callers can retain their count-only contract.
     fn create_rows_batch_columnar_with_outputs(
         &self,
         collection: String,
@@ -120,11 +85,6 @@ pub trait RuntimeEntityPort {
         key: &str,
     ) -> RedDBResult<Option<(reddb_types::Value, crate::storage::EntityId)>>;
     fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool>;
-    /// One `red.config` value for the engine's own configuration lookups
-    /// (AI provider resolution and the like), shaped like a KV read. The
-    /// runtime reads it through the config store, beyond the caller's
-    /// collection privileges: red.config is a system collection the
-    /// generic entity APIs refuse to non-admins.
     fn red_config_entry(
         &self,
         key: &str,
@@ -143,7 +103,6 @@ pub trait RuntimeSchemaPort {
 }
 
 pub trait RuntimeTreePort {
-    /// Whether a client may write here without SQL. Not in a cluster (B-635).
     fn check_direct_write(&self) -> RedDBResult<()> {
         Ok(())
     }
@@ -226,8 +185,6 @@ pub trait RuntimeNativePort {
     ) -> crate::health::HealthReport {
         self.health_report()
     }
-    /// Derive all readiness flags from one caller-owned health observation.
-    /// The default preserves compatibility with ports implementing scalar checks.
     fn readiness_from_health(
         &self,
         _report: &crate::health::HealthReport,
@@ -476,20 +433,6 @@ pub trait RuntimeVcsPort {
     fn vcs_is_versioned(&self, collection: &str) -> RedDBResult<bool>;
 }
 
-/// Context-aware extension trait that mirrors `RuntimeEntityPort`
-/// with `&OperationContext` threaded through every method.
-///
-/// This is the migration runway for the `OperationContext` deepening
-/// (PLAN cluster 6). Each default implementation forwards to the
-/// existing context-less method, so today the trait is a pure
-/// pass-through — but new callers can already adopt the
-/// context-passing surface, and a future PR will replace the
-/// defaults with real impls that read `ctx.xid` / `ctx.write_consent`.
-///
-/// Hidden behind the `ctx-ports` feature flag during the migration
-/// window so the impl bloat doesn't burden default builds. Once
-/// every port is migrated, the flag goes away and these traits
-/// become the only surface.
 pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     fn create_row_ctx(
         &self,
@@ -583,22 +526,7 @@ pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     }
 }
 
-/// Blanket impl: every concrete `RuntimeEntityPort` automatically
-/// gains the context-aware surface via the default forwards above.
 impl<T: RuntimeEntityPort + ?Sized> RuntimeEntityPortCtx for T {}
-
-// ─── ctx extension traits for the remaining mutating ports ───
-//
-// Same pattern as RuntimeEntityPortCtx: methods take
-// `&OperationContext` first, default-forward to the existing
-// context-less call. Blanket impls give every concrete port
-// the new surface for free. Future PRs replace the forwards
-// with real `ctx.write_consent` / `ctx.xid` handling.
-//
-// Read-only ports (RuntimeGraphPort) and the
-// read-only methods of mutating ports are intentionally absent —
-// `OperationContext` adds no locality there until the snapshot-
-// xid migration also lands.
 
 pub trait RuntimeSchemaPortCtx: RuntimeSchemaPort {
     fn create_table_ctx(
@@ -774,23 +702,14 @@ pub trait RuntimeVcsPortCtx: RuntimeVcsPort {
 }
 impl<T: RuntimeVcsPort + ?Sized> RuntimeVcsPortCtx for T {}
 
-/// Port for native migration operations.
-///
-/// Stub methods — full implementations land in subsequent slices.
 pub trait RuntimeMigrationPort {
-    /// Register a new migration definition (status = pending).
     fn migration_create(&self, input: MigrationCreateInput) -> RedDBResult<RuntimeQueryResult>;
-    /// Apply a named migration (or `*` for all pending).
     fn migration_apply(&self, name: &str) -> RedDBResult<RuntimeQueryResult>;
-    /// Roll back an applied migration.
     fn migration_rollback(&self, name: &str) -> RedDBResult<RuntimeQueryResult>;
-    /// Explain a migration without executing it.
     fn migration_explain(&self, name: &str) -> RedDBResult<RuntimeQueryResult>;
-    /// List migrations, optionally filtered by status.
     fn migration_list(&self, status: Option<&str>) -> RedDBResult<RuntimeQueryResult>;
 }
 
-/// Minimal input type for `migration_create`. Expanded in later slices.
 #[derive(Debug, Clone)]
 pub struct MigrationCreateInput {
     pub name: String,

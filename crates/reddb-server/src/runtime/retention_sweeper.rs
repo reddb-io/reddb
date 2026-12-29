@@ -1,28 +1,3 @@
-//! Issue #584 — DeclarativeRetention slice 12.
-//!
-//! Background sweeper that physically removes rows whose timestamp column has fallen beyond the collection's
-//! retention window. The
-//! lazy-on-scan filter from slice 11 (`retention_filter`) hides
-//! expired rows from reads the moment a policy is set; this slice
-//! complements that filter with a low-priority background task that
-//! reclaims storage in bounded batches.
-//!
-//! Mutable and append-only collection sweeps execute deletes through the standard
-//! `RedDBRuntime::execute_query` chokepoint (`DELETE FROM <collection>
-//! WHERE <timestamp> < <cutoff>`) so that WAL participation, snapshot guards and
-//! event emission ride on the same single code path as user-issued
-//! DELETEs — replicas replay sweeper deletes deterministically with
-//! no special handling on the replication side. The scoped maintenance
-//! context permits retention deletes on append-only collections while manual
-//! DELETE remains prohibited. No external segment manifest is published.
-//!
-//! Per-collection runtime state (`last_sweep_at_ms`, `rows_swept_total`,
-//! `segments_retired_total`, `last_pending_estimate`) lives on
-//! `RuntimeInner::retention_sweeper` and is surfaced via the sweeper
-//! columns on `red.retention`.
-//! State is in-memory only — counters reset across restart, mirroring
-//! the existing materialized-view scheduler state.
-
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -135,8 +110,6 @@ pub(crate) fn with_delete_candidates<T>(
     with_delete_limit(limit, collection, column, f)
 }
 
-/// Only the engine's scoped retention statement may delete append-only rows.
-/// The collection identity prevents the exemption leaking into trigger writes.
 pub(crate) fn is_retention_delete(collection: &str) -> bool {
     DELETE_CANDIDATES.with(|slot| slot.borrow().is_some())
         && TIMESTAMP_CONTEXT.with(|slot| {
@@ -150,8 +123,6 @@ pub(crate) fn take_delete_candidates() -> Option<Vec<crate::storage::EntityId>> 
     DELETE_CANDIDATES.with(|slot| slot.borrow_mut().take())
 }
 
-/// Scope the limit to the synchronous maintenance statement and restore it on
-/// every exit, including unwinding. The DELETE consumes it before publication.
 pub(crate) fn with_delete_limit<T>(
     limit: usize,
     collection: &str,
@@ -172,7 +143,6 @@ pub(crate) fn with_delete_limit<T>(
     f()
 }
 
-/// Whether this thread runs the server's own cleanup of old rows.
 pub(crate) fn is_cleaning() -> bool {
     TIMESTAMP_CONTEXT.with(|slot| slot.borrow().is_some())
 }
@@ -186,9 +156,6 @@ pub(crate) fn cutoff_ms(now_ms: u64, retention_ms: u64) -> i64 {
     cutoff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
-/// Resolve automatic timestamps in milliseconds only within the scoped
-/// maintenance DELETE. Missing legacy values use the conservative end of the
-/// stored second; malformed values do not qualify for deletion.
 pub(crate) fn maintenance_timestamp(
     entity: &crate::storage::UnifiedEntity,
     field: &str,
@@ -230,51 +197,28 @@ pub(crate) fn maintenance_timestamp(
     )
 }
 
-/// Default per-tick batch size for the background sweeper. Acceptance
-/// criterion: `default batch size red.retention.sweeper_batch (e.g.
-/// 1000)`. Kept low enough that one tick is bounded work — the
-/// sweeper never holds locks long enough to block the write path.
 pub(crate) const DEFAULT_SWEEPER_BATCH: usize = 1_000;
 
-/// A cold delete materializes each row before publishing its tombstone. Keep
-/// one disk-resident tick small enough that foreground reads can run between
-/// maintenance batches. The hot resident path retains the 1,000-row default.
-/// Qualification bound: 32 cold rows x about 30 ms/row is about one second.
 pub(crate) const DISK_RESIDENT_SWEEPER_BATCH: usize = 32;
 
-/// Per-collection sweeper state surfaced on `red.retention`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SweeperState {
-    /// Wall-clock millis of the last sweep attempt — `0` until the
-    /// sweeper first ticked the collection.
     pub last_sweep_at_ms: u64,
-    /// Cumulative rows reclaimed since boot.
     pub rows_swept_total: u64,
-    /// Cumulative append-only segments retired since boot.
     pub segments_retired_total: u64,
-    /// Conservative signal that a full batch or an error may have left
-    /// work for the next tick. This is not an exact backlog count.
     pub last_pending_estimate: u64,
-    /// Cumulative individual-TTL rows reclaimed since boot.
     pub ttl_rows_swept_total: u64,
-    /// Conservative remaining due rows after the latest bounded TTL tick.
     pub ttl_pending_estimate: u64,
-    /// Duration of the latest individual-TTL tick for this collection.
     pub ttl_last_sweep_duration_ms: u64,
 }
 
-/// Per-runtime sweeper state map. Keyed by collection name.
-/// What the sweeper did to one collection over a reporting interval.
 #[derive(Debug, Clone)]
 pub(crate) struct SweepActivity {
     since: std::time::Instant,
     pub(crate) ticks: u64,
-    /// Positions inspected.
     pub(crate) positions: u64,
-    /// Rows handed to the removing statement.
     pub(crate) candidates: u64,
     pub(crate) removed: u64,
-    /// Ticks whose every candidate was read as expired.
     pub(crate) ordered_ticks: u64,
 }
 
@@ -291,12 +235,8 @@ impl SweepActivity {
     }
 }
 
-/// How often a retention sweep that removes nothing is reported.
 const UNREMOVED_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// What stands between an expired row and its removal, for the log: whether
-/// the row can be read by id, whether it is already deleted, what kind of
-/// value its timestamp column holds, and its age. No row content.
 pub(crate) fn describe_unremoved(
     store: &crate::storage::unified::store::UnifiedStore,
     collection: &str,
@@ -327,26 +267,15 @@ pub(crate) fn describe_unremoved(
     )
 }
 
-/// How often the pass over a collection swept in id order visits every
-/// position instead, as the first pass after a start does. An event stamped
-/// ahead of time stops every ordered pass in front of it, and one stamped by
-/// a clock that later stepped back sits behind newer ids; this pass reaches
-/// the expired rows behind both.
 const ORDERED_FULL_PASS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 
 #[derive(Default)]
 pub(crate) struct RetentionSweeperState {
     states: HashMap<String, SweeperState>,
     cursors: HashMap<String, crate::storage::unified::store::MvccReclaimCursor>,
-    /// Collections swept in id order: when their last pass over every
-    /// position ended, or `None` while one is under way.
     full_passes: HashMap<String, Option<std::time::Instant>>,
-    /// When a sweep that removed nothing was last reported, per collection.
     reported: HashMap<String, std::time::Instant>,
-    /// Where the last ordered pass over a collection ended. Everything before
-    /// it was expired then, so the next ordered pass starts there.
     ordered_from: HashMap<String, Vec<u8>>,
-    /// What the sweeper did to each collection since its last summary.
     activity: HashMap<String, SweepActivity>,
     ttl_projection_cursors: HashMap<String, crate::storage::unified::store::MvccReclaimCursor>,
     next_collection: Option<String>,
@@ -368,10 +297,6 @@ impl RetentionSweeperState {
         }
     }
 
-    /// `ordered` is the expiry test of a collection whose rows expire in the
-    /// order of their ids; its pass ends at the first row inside the window.
-    /// The last value says whether every candidate was read as expired, which
-    /// only an ordered pass can say: the others list every position.
     pub(crate) fn scan_tick(
         &mut self,
         store: &crate::storage::unified::store::UnifiedStore,
@@ -394,9 +319,6 @@ impl RetentionSweeperState {
             if due {
                 self.full_passes.insert(collection.to_owned(), None);
             } else if ordered.is_some() {
-                // Rows before this point were read as expired by an earlier
-                // pass. Walking them again on every pass re-read every
-                // removed event still waiting for its version to be reclaimed.
                 if let Some(from) = self.ordered_from.get(collection) {
                     self.cursors
                         .get_mut(collection)
@@ -410,8 +332,6 @@ impl RetentionSweeperState {
             .get_mut(collection)
             .expect("cursor was inserted");
         let full = self.full_passes.get(collection) == Some(&None);
-        // An ordered tick on a collection with nothing on disk also lists
-        // every resident position.
         let in_order = ordered.is_some() && !full && cursor.reads_the_base_in_order();
         let (ids, scanned) = match ordered {
             Some(expired) if !full => store.retention_scan_ordered_tick(cursor, budget, expired)?,
@@ -439,9 +359,6 @@ impl RetentionSweeperState {
         self.next_collection.as_deref()
     }
 
-    /// Adds one tick to the collection's running summary and returns the
-    /// summary once [`UNREMOVED_REPORT_INTERVAL`] has passed, if the sweeper
-    /// submitted anything in it. An idle sweeper stays silent.
     pub(crate) fn note_activity(
         &mut self,
         collection: &str,
@@ -467,9 +384,6 @@ impl RetentionSweeperState {
         (summary.candidates != 0).then_some(summary)
     }
 
-    /// Whether a sweep of `collection` that removed nothing is due a log line.
-    /// The sweeper ticks twice a second; a standing fault says so once every
-    /// [`UNREMOVED_REPORT_INTERVAL`].
     pub(crate) fn report_unremoved(&mut self, collection: &str) -> bool {
         let now = std::time::Instant::now();
         match self.reported.get(collection) {
@@ -481,14 +395,11 @@ impl RetentionSweeperState {
         }
     }
 
-    /// Whether a pass over the collection is under way.
     #[cfg(test)]
     pub(crate) fn pass_in_progress(&self, collection: &str) -> bool {
         self.cursors.contains_key(collection)
     }
 
-    /// Whether a sweep of the collection was ever reported as removing none
-    /// of the rows it read as expired.
     #[cfg(test)]
     pub(crate) fn unremoved_reported(&self, collection: &str) -> bool {
         self.reported.contains_key(collection)
@@ -538,7 +449,6 @@ impl RetentionSweeperState {
         self.next_ttl_collection = Some(collection);
     }
 
-    /// Snapshot of every tracked collection's sweeper state.
     pub(crate) fn snapshot(&self) -> Vec<(String, SweeperState)> {
         self.states
             .iter()
@@ -546,14 +456,10 @@ impl RetentionSweeperState {
             .collect()
     }
 
-    /// Lookup the sweeper state for `collection`. Returns a fresh
-    /// `SweeperState::default()` when the collection has never been
-    /// ticked — keeps the call-site free of `Option` plumbing.
     pub(crate) fn get(&self, collection: &str) -> SweeperState {
         self.states.get(collection).cloned().unwrap_or_default()
     }
 
-    /// Record the outcome of a sweeper tick.
     pub(crate) fn record_tick(
         &mut self,
         collection: &str,
@@ -595,7 +501,6 @@ impl RetentionSweeperState {
             .saturating_add(segments_retired);
     }
 
-    /// Drop bookkeeping for a collection (DROP TABLE / DROP COLLECTION).
     pub(crate) fn forget(&mut self, collection: &str) {
         self.states.remove(collection);
         self.cursors.remove(collection);
@@ -899,10 +804,6 @@ mod tests {
         let total_after_reuse = pager.page_count().expect("page count after reuse");
         let in_use_after_reuse =
             total_after_reuse - pager.free_page_count().expect("free pages after reuse");
-        // Pages a checkpoint retires are free from the next publication, so
-        // the file may grow by one checkpoint's rewrite after the sweep. The
-        // replacement payloads must fit in the pages the reclaim returned,
-        // and no reclaimed page may stay in use.
         assert!(
             total_after_reuse <= total_before_reuse.saturating_add(16)
                 && in_use_after_reuse <= initial_in_use.saturating_add(16),
@@ -1123,8 +1024,6 @@ mod tests {
                         .expect("create table");
                     }
 
-                    // Seed 4,096 live rows (val = 0..4095) in chunks so resident,
-                    // paged B-tree leaves, and paged+overlay paths are all exercised.
                     for chunk in 0..16i64 {
                         let base = chunk * 256;
                         let vals: Vec<String> = (0..256i64)
@@ -1141,26 +1040,20 @@ mod tests {
                         .expect("insert live batch");
                     }
 
-                    // For PagedOverlay: checkpoint the 4,096 base rows first, then
-                    // insert the expired sentinel into the dirty resident overlay.
                     if matches!(layout, StorageLayout::PagedOverlay) {
                         rt.checkpoint().expect("checkpoint base before overlay");
                     }
 
-                    // Insert 1 already-expired sentinel row (val = 999999, WITH EXPIRES AT 1000).
                     rt.execute_query(&format!(
                         "INSERT INTO {coll} (id, ts, grp, val) VALUES (999999, 1700000099999000000, 0, 999999) WITH EXPIRES AT 1000"
                     ))
                     .expect("insert expired sentinel");
 
-                    // For pure Paged: checkpoint AFTER inserting the expired sentinel so
-                    // the sentinel itself lives on a cold paged B-tree leaf.
                     if matches!(layout, StorageLayout::Paged) {
                         rt.checkpoint().expect("checkpoint paged with sentinel");
                     }
 
                     let check_snapshot_reads = |phase: &str| {
-                        // 1. GROUP BY SUM(cnt) == 4096 and MAX(val) == 4095 (NEVER 999999!)
                         let gb = rt
                             .execute_query(&format!(
                                 "SELECT grp, COUNT(*) AS n, MAX(val) AS mx FROM {coll} GROUP BY grp ORDER BY grp ASC"
@@ -1189,7 +1082,6 @@ mod tests {
                             "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` GROUP BY max resurrected 999999"
                         );
 
-                        // 2. Top-10 ORDER BY val DESC LIMIT 10 starts at 4095 (NEVER 999999!)
                         let top10 = rt
                             .execute_query(&format!(
                                 "SELECT val FROM {coll} ORDER BY val DESC LIMIT 10"
@@ -1202,7 +1094,6 @@ mod tests {
                             "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` Top-10 resurrected sentinel"
                         );
 
-                        // 3. Sentinel point SELECT is strictly empty
                         let sent = rt
                             .execute_query(&format!("SELECT id, val FROM {coll} WHERE id = 999999"))
                             .expect("sentinel select");
@@ -1211,7 +1102,6 @@ mod tests {
                             "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` sentinel SELECT resurrected row"
                         );
 
-                        // 4. COUNT(*) == 4096
                         assert_eq!(
                             single_int(&rt, &format!("SELECT COUNT(*) AS n FROM {coll}"), "n"),
                             4_096,
@@ -1219,12 +1109,10 @@ mod tests {
                         );
                     };
 
-                    // Session A opens snapshot BEFORE sweep.
                     set_current_connection_id(101);
                     rt.execute_query(begin_sql).expect("begin session A");
                     check_snapshot_reads("pre-sweep");
 
-                    // Session B sweeps the expired sentinel (drops scheduled_metadata_expiry_count 1 -> 0).
                     set_current_connection_id(202);
                     let swept1 = rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 1_000);
                     assert_eq!(swept1, 1, "first sweep must sweep the 1 expired sentinel");
@@ -1242,14 +1130,12 @@ mod tests {
                         mgr.has_any_metadata_expiry_versions(),
                         "historical TTL guard must remain armed after sweep"
                     );
-                    // Negative control: second sweep MUST NOT re-sweep the same row!
                     let swept2 = rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 1_000);
                     assert_eq!(
                         swept2, 0,
                         "sweeper must NOT re-sweep already-swept row twice"
                     );
 
-                    // Session A re-reads inside the EXACT SAME snapshot: ZERO resurrection!
                     set_current_connection_id(101);
                     check_snapshot_reads("post-sweep-same-snapshot");
                     rt.execute_query("COMMIT").expect("commit session A");
@@ -1279,13 +1165,11 @@ mod tests {
                 .expect("put expired");
             std::thread::sleep(std::time::Duration::from_millis(15));
 
-            // Session A starts snapshot before sweep; KV LIST must hide `expired`.
             set_current_connection_id(301);
             rt.execute_query("BEGIN").expect("begin kv session A");
             let pre = rt.execute_query("KV LIST b95_kv").expect("kv list pre");
             assert_eq!(pre.result.records.len(), 1);
 
-            // Session B sweeps expired KV key (`scheduled_metadata_expiry_count` 1 -> 0).
             set_current_connection_id(302);
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1300,7 +1184,6 @@ mod tests {
                 "sweeper must not re-sweep kv row"
             );
 
-            // Session A re-reads KV LIST inside the SAME snapshot: `expired` MUST NOT resurrect!
             set_current_connection_id(301);
             let post = rt.execute_query("KV LIST b95_kv").expect("kv list post");
             assert_eq!(
@@ -1311,9 +1194,6 @@ mod tests {
             rt.execute_query("COMMIT").expect("commit kv session A");
             clear_current_connection_id();
 
-            // Persist a paged table with 256 live rows + 1 unswept expired TTL row,
-            // checkpoint, cold reopen, and verify post-reopen REPEATABLE READ + sweep
-            // never resurrects the sentinel.
             rt.execute_query("CREATE TABLE b95_reopen_tbl (id INTEGER PRIMARY KEY, val INTEGER)")
                 .expect("create reopen tbl");
             let mut batch = String::from("INSERT INTO b95_reopen_tbl (id, val) VALUES ");
@@ -1384,8 +1264,6 @@ mod tests {
         clear_current_connection_id();
         drop(reopened);
 
-        // Resident snapshot cold reopen with an already-swept (`xmax != 0`) TTL row must
-        // also preserve `has_any_metadata_expiry_versions() == true` while `scheduled == 0`.
         let resident_path = dir.path().join("b95_reopen_resident.rdb");
         let resident_opts =
             crate::api::RedDBOptions::persistent(&resident_path).with_bounded_disk_residency(false);

@@ -1,17 +1,3 @@
-//! Parser hardening test suite for the vector-search surface
-//! (issue #100).
-//!
-//! Reuses the `tests/support/parser_hardening` harness from #87 to
-//! cover the four shapes called out in the issue:
-//!   - `SEARCH SIMILAR [floats…]`
-//!   - `SEARCH SIMILAR TEXT '...'`
-//!   - `INSERT … WITH AUTO EMBED USING <provider>`
-//!   - hybrid search (`SEARCH HYBRID …`, `HYBRID FROM … FUSION …`)
-//!
-//! Phase A (#100): tests-only. No parser source modifications. Bugs
-//! revealed during development are pinned with a `// FIXME: bug —
-//! fix in #NN` comment and a follow-up issue.
-
 mod support {
     pub mod parser_hardening;
 }
@@ -23,12 +9,6 @@ use support::parser_hardening::{
     vector_search_grammar, HardenedParser,
 };
 
-/// `HardenedParser` shim. The vector-search forms reach the parser
-/// through the same top-level `parser::parse` entry point as the SQL
-/// and migration shims, so this is mechanically identical to the
-/// `SqlParser` / `MigrationParser` shims — what makes it distinct is
-/// the property + snapshot suites below, which only feed
-/// vector-shaped inputs.
 pub struct VectorParser;
 
 impl HardenedParser for VectorParser {
@@ -43,8 +23,6 @@ impl HardenedParser for VectorParser {
         p.parse().map(|_| ())
     }
 }
-
-// ---- panic-safety on adversarial corpus -------------------------
 
 #[test]
 fn vector_parser_does_not_panic_on_adversarial_corpus() {
@@ -64,8 +42,6 @@ fn vector_parser_does_not_panic_on_adversarial_corpus() {
     handle.join().expect("corpus thread panic");
 }
 
-// ---- property tests ---------------------------------------------
-
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 256,
@@ -73,8 +49,6 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// `SEARCH SIMILAR [v1, v2, …] COLLECTION col …` parses cleanly
-    /// across dim 1..32 + every combination of optional clauses.
     #[test]
     fn proptest_search_similar_vector_roundtrips(
         s in vector_search_grammar::search_similar_vector_stmt(),
@@ -86,7 +60,6 @@ proptest! {
         );
     }
 
-    /// `SEARCH SIMILAR TEXT 'q' COLLECTION col …` parses cleanly.
     #[test]
     fn proptest_search_similar_text_roundtrips(
         s in vector_search_grammar::search_similar_text_stmt(),
@@ -98,9 +71,6 @@ proptest! {
         );
     }
 
-    /// `INSERT … WITH AUTO EMBED (…) [USING p] [MODEL '…']` parses
-    /// cleanly across 1..3 columns + optional provider + optional
-    /// model.
     #[test]
     fn proptest_insert_auto_embed_roundtrips(
         s in vector_search_grammar::insert_auto_embed_stmt(),
@@ -112,9 +82,6 @@ proptest! {
         );
     }
 
-    /// `VECTOR SEARCH col SIMILAR TO ([…] | 'text') …` parses
-    /// cleanly. Covers metric / threshold / limit + both vector
-    /// sources.
     #[test]
     fn proptest_vector_search_roundtrips(
         s in vector_search_grammar::vector_search_stmt(),
@@ -126,9 +93,6 @@ proptest! {
         );
     }
 
-    /// `SEARCH HYBRID [SIMILAR [...]] [TEXT '...'] COLLECTION col`
-    /// parses across all three (vector-only, text-only, both)
-    /// modes.
     #[test]
     fn proptest_search_hybrid_roundtrips(
         s in vector_search_grammar::search_hybrid_stmt(),
@@ -140,8 +104,6 @@ proptest! {
         );
     }
 
-    /// `HYBRID FROM table VECTOR SEARCH col SIMILAR TO […] FUSION strategy`
-    /// parses across every fusion-strategy shape.
     #[test]
     fn proptest_hybrid_from_roundtrips(
         s in vector_search_grammar::hybrid_from_stmt(),
@@ -153,8 +115,6 @@ proptest! {
         );
     }
 
-    /// Arbitrary suffix glued to a vector-search keyword prefix
-    /// never panics. `Err` is fine.
     #[test]
     fn proptest_vector_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -171,10 +131,6 @@ proptest! {
         harness::roundtrip_property::<VectorParser>(&s);
     }
 
-    /// Tighter `max_input_bytes` always refuses oversized vector
-    /// queries. The pathologically wide vector literal would
-    /// otherwise generate an O(dim) parse — the input-size cap kicks
-    /// in first.
     #[test]
     fn proptest_vector_input_size_limit_enforced(
         dim in 200usize..2000,

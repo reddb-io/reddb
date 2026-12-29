@@ -1,4 +1,3 @@
-//! The standalone TLS listener must use the same auth store as HTTP login.
 use std::io::BufReader;
 use std::sync::Arc;
 use std::time::Duration;

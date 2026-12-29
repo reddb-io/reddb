@@ -1,10 +1,3 @@
-//! `WITHIN TENANT '<id>'` against non-table models.
-//!
-//! The WITHIN prefix is stripped at the top-level `execute_query` hook
-//! before the inner statement is parsed, so it should work uniformly
-//! across queue, vector, graph, and timeseries — anywhere RLS evaluates
-//! `CURRENT_TENANT()`.
-
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
 
@@ -66,7 +59,6 @@ fn within_filters_queue_messages() {
         "globex should see 1 message"
     );
 
-    // No WITHIN, no SET TENANT → deny-default.
     let unbound = rt.execute_query("QUEUE LEN jobs").unwrap();
     let n = unbound
         .result
@@ -84,11 +76,6 @@ fn within_filters_queue_messages() {
 fn within_filters_timeseries_points() {
     let rt = open_runtime();
     exec(&rt, "CREATE TIMESERIES metrics RETENTION 7 d");
-    // The basic `ON <table>` (kind=Table) policy form is what the
-    // SELECT path queries. The `ON POINTS OF <ts>` (kind=Points) form
-    // is parsed and stored but the timeseries read path does not
-    // consult Points-kind policies today — see the doc note in
-    // `docs/security/multi-tenancy.md` and `docs/security/rls.md`.
     exec(
         &rt,
         "CREATE POLICY tenant_iso ON metrics \

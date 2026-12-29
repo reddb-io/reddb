@@ -1,15 +1,8 @@
-//! A list of definitions, kept as one JSON text in `red.config`.
-//!
-//! Every change writes the whole list again. A list that can't be read is
-//! therefore an error, never an empty list: saving over it would delete the
-//! earlier definitions (B-358).
-
 use crate::api::{RedDBError, RedDBResult};
 use crate::storage::unified::UnifiedStore;
 use crate::utils::json::{parse_json, JsonValue};
 use reddb_types::Value;
 
-/// The stored items, or none when nothing was stored yet.
 pub(super) fn read(store: &UnifiedStore, key: &str) -> RedDBResult<Vec<JsonValue>> {
     let stored = match store.try_get_config(key) {
         Ok(None) => return Ok(Vec::new()),
@@ -73,8 +66,6 @@ mod tests {
         paths
     }
 
-    /// The lists were read from memory only. After a checkpoint they looked
-    /// empty, and the next definition was saved over all earlier ones.
     #[test]
     fn b358_definitions_on_disk_are_kept() {
         for restart in [false, true] {
@@ -141,7 +132,6 @@ mod tests {
         }
     }
 
-    /// Saving over a list that can't be read would delete what is in it.
     #[test]
     fn b358_an_unreadable_list_is_not_overwritten() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");

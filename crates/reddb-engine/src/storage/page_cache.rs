@@ -1,23 +1,3 @@
-//! SIEVE Page Cache Implementation
-//!
-//! A simple, efficient page cache using the SIEVE eviction algorithm.
-//! SIEVE outperforms LRU in many workloads while being simpler to implement.
-//!
-//! # SIEVE Algorithm (NSDI '24)
-//!
-//! SIEVE uses a single "visited" bit instead of LRU's complex list management:
-//! 1. On cache hit: set visited = true
-//! 2. On cache miss (insertion): add to FIFO queue
-//! 3. On eviction: sweep from "hand" position
-//!    - If visited=true: clear bit, skip
-//!    - If visited=false: evict this entry
-//!
-//! # References
-//!
-//! - Turso `core/storage/page_cache.rs:24-80` - PageCacheShardEntry with ref_bit
-//! - Turso `core/storage/page_cache.rs:129-150` - advance_clock_hand()
-//! - "SIEVE is Simpler than LRU" (NSDI '24)
-
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
@@ -27,22 +7,10 @@ use std::sync::{Arc, OnceLock};
 use super::page::{Page, PAGE_SIZE};
 use super::AtomicU64;
 
-/// Independent rollback switch (`v1.62.12`) disabling PostgreSQL-style
-/// `BufferAccessStrategy` (`BulkRead` `256 KiB` / `BulkWrite` `16 MiB`) scan
-/// rings. Defaults to enabled (`false`); setting
-/// `REDDB_DISABLE_SCAN_RING_STRATEGY=1|true|yes|on` routes all strategy-aware
-/// cache operations back through standard [`BufferAccessStrategy::Normal`]
-/// SIEVE eviction.
 pub const DISABLE_SCAN_RING_STRATEGY_ENV: &str = "REDDB_DISABLE_SCAN_RING_STRATEGY";
 
-/// Independent rollback switch (`M-15` Slice 1) disabling zero-clone borrowed
-/// page hits in `Pager::with_read_page*`. Defaults to enabled (`false`);
-/// setting `REDDB_DISABLE_BORROWED_PAGE_HITS=1|true|yes|on` routes all
-/// borrowed page lookups back through owned `Page::clone` reads.
 pub const DISABLE_BORROWED_PAGE_HITS_ENV: &str = "REDDB_DISABLE_BORROWED_PAGE_HITS";
 
-/// Override state for deterministic rollback controls:
-/// `0 = follow cached env`, `1 = force enabled`, `2 = force disabled`.
 static SCAN_RING_DISABLED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static BORROWED_PAGE_HITS_DISABLED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
@@ -57,9 +25,6 @@ static SCAN_RING_BULK_WRITE_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SCAN_RING_RECYCLED_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SCAN_RING_PROTECTED_HOT_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Number of 128-byte-padded thread-striped counters for process-wide borrowed
-/// and owned page-hit telemetry (`64` on 64-bit servers to eliminate cross-core
-/// MESI cache-line bouncing across 8–64 workers; `1` on 32-bit embedded builds).
 #[cfg(target_pointer_width = "64")]
 const GLOBAL_PAGE_HIT_STRIPES_COUNT: usize = 64;
 #[cfg(not(target_pointer_width = "64"))]
@@ -111,16 +76,12 @@ fn parse_scan_ring_disabled_flag(raw: &str) -> bool {
     )
 }
 
-/// Returns `true` when `REDDB_DISABLE_BORROWED_PAGE_HITS` is set to a truthy
-/// value (`1`, `true`, `yes`, `on`).
 pub fn borrowed_page_hits_disabled_by_env() -> bool {
     std::env::var(DISABLE_BORROWED_PAGE_HITS_ENV)
         .map(|raw| parse_scan_ring_disabled_flag(&raw))
         .unwrap_or(false)
 }
 
-/// Returns `true` when zero-clone borrowed page hits are active (hot-path safe:
-/// cached `OnceLock` + relaxed atomic load, zero env syscalls).
 #[inline]
 pub fn borrowed_page_hits_enabled() -> bool {
     #[cfg(test)]
@@ -137,7 +98,6 @@ pub fn borrowed_page_hits_enabled() -> bool {
     }
 }
 
-/// Runtime override for `REDDB_DISABLE_BORROWED_PAGE_HITS`.
 pub fn set_borrowed_page_hits_disabled_override(disabled: Option<bool>) {
     let code = match disabled {
         None => 0,
@@ -147,7 +107,6 @@ pub fn set_borrowed_page_hits_disabled_override(disabled: Option<bool>) {
     BORROWED_PAGE_HITS_DISABLED_OVERRIDE.store(code, Ordering::Relaxed);
 }
 
-/// Cumulative process-wide zero-clone borrowed page hit telemetry (`M-15` Slice 1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BorrowedPageStatsSnapshot {
     pub enabled: bool,
@@ -156,7 +115,6 @@ pub struct BorrowedPageStatsSnapshot {
     pub miss_fallbacks_total: u64,
 }
 
-/// Return cumulative process-wide borrowed page hit counters.
 pub fn borrowed_page_stats_snapshot() -> BorrowedPageStatsSnapshot {
     let mut borrowed_hits_total = 0u64;
     let mut bytes_clone_avoided_total = 0u64;
@@ -200,10 +158,6 @@ pub(crate) fn record_owned_page_clone_hit() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
-/// Cumulative count of resident `PageCache` hits that materialized an owned
-/// 16 KiB `Page::clone` via `PageCache::get` / `get_with_touch` (`B-42`).
-/// Separates actual resident hot copies from zero-copy `with_page` hits,
-/// recovery overlays, and cold I/O misses.
 #[inline]
 pub fn owned_page_clone_hits_total() -> u64 {
     let mut total = 0u64;
@@ -213,16 +167,12 @@ pub fn owned_page_clone_hits_total() -> u64 {
     total
 }
 
-/// Returns `true` when `REDDB_DISABLE_SCAN_RING_STRATEGY` is set to a truthy
-/// value (`1`, `true`, `yes`, `on`).
 pub fn scan_ring_strategy_disabled_by_env() -> bool {
     std::env::var(DISABLE_SCAN_RING_STRATEGY_ENV)
         .map(|raw| parse_scan_ring_disabled_flag(&raw))
         .unwrap_or(false)
 }
 
-/// Returns `true` when `BufferAccessStrategy` scan rings are active (hot-path
-/// safe: cached `OnceLock` + relaxed atomic load, zero env syscalls).
 #[inline]
 pub fn scan_ring_strategy_enabled() -> bool {
     #[cfg(test)]
@@ -239,8 +189,6 @@ pub fn scan_ring_strategy_enabled() -> bool {
     }
 }
 
-/// Runtime override for `REDDB_DISABLE_SCAN_RING_STRATEGY` (used by rollback
-/// controls and deterministic unit tests without mutating process env vars).
 pub fn set_scan_ring_strategy_disabled_override(disabled: Option<bool>) {
     let code = match disabled {
         None => 0,
@@ -250,8 +198,6 @@ pub fn set_scan_ring_strategy_disabled_override(disabled: Option<bool>) {
     SCAN_RING_DISABLED_OVERRIDE.store(code, Ordering::Relaxed);
 }
 
-/// Cumulative process-wide `BufferAccessStrategy` scan-ring telemetry exported
-/// to `/metrics` and `red.stats`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanRingStatsSnapshot {
     pub enabled: bool,
@@ -261,7 +207,6 @@ pub struct ScanRingStatsSnapshot {
     pub protected_hot_pages_total: u64,
 }
 
-/// Return cumulative process-wide scan-ring telemetry counters.
 pub fn scan_ring_stats_snapshot() -> ScanRingStatsSnapshot {
     ScanRingStatsSnapshot {
         enabled: scan_ring_strategy_enabled(),
@@ -277,41 +222,24 @@ pub(crate) fn record_scan_ring_bulk_read() {
     SCAN_RING_BULK_READ_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
-/// PostgreSQL-style `BAS_BULKREAD` ring size: `256 KiB` (`16` × 16 KiB pages).
-/// Bounds sequential-scan page-cache footprint so full table scans recycle
-/// their own ring slots instead of evicting the hot OLTP working set.
 pub const BULK_READ_RING_BYTES: usize = 256 * 1024;
 
-/// PostgreSQL-style `BAS_BULKWRITE` ring size: `16 MiB` (`1,024` × 16 KiB pages).
-/// Bounds bulk-load / `COPY` dirty page footprint while keeping sequential
-/// writeback batches large enough for NVMe throughput.
 pub const BULK_WRITE_RING_BYTES: usize = 16 * 1024 * 1024;
 
-/// Number of pages in the default `BulkRead` ring (`16` pages at 16 KiB/page).
 pub const BULK_READ_RING_PAGES: usize = BULK_READ_RING_BYTES / PAGE_SIZE;
 
-/// Number of pages in the default `BulkWrite` ring (`1,024` pages at 16 KiB/page).
 pub const BULK_WRITE_RING_PAGES: usize = BULK_WRITE_RING_BYTES / PAGE_SIZE;
 
-/// Page-cache admission & eviction policy (modeled after PostgreSQL's
-/// `BufferAccessStrategy` / `freelist.c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BufferAccessStrategy {
-    /// Standard SIEVE page cache behavior (default for OLTP point lookups and updates).
     #[default]
     Normal,
-    /// `256 KiB` ring buffer for sequential / bulk read scans (`BAS_BULKREAD`).
-    /// Reads hit the cache without marking SIEVE `visited`, and newly fetched
-    /// cold pages recycle their own ring slots instead of evicting hot pages.
     BulkRead,
-    /// `16 MiB` ring buffer for bulk inserts / loads (`BAS_BULKWRITE`).
     BulkWrite,
-    /// Custom ring capacity in pages (clamped to `>= 1`).
     CustomRing(usize),
 }
 
 impl BufferAccessStrategy {
-    /// Target ring capacity in pages, or `None` for [`BufferAccessStrategy::Normal`].
     #[inline]
     pub const fn ring_pages(self) -> Option<usize> {
         match self {
@@ -331,7 +259,6 @@ impl BufferAccessStrategy {
     }
 }
 
-/// Per-scan / per-bulk-operation ring buffer state for [`PageCache`] operations.
 #[derive(Debug, Clone)]
 pub struct RingBufferContext {
     strategy: BufferAccessStrategy,
@@ -342,7 +269,6 @@ pub struct RingBufferContext {
 }
 
 impl RingBufferContext {
-    /// Create a ring context for `strategy`.
     pub fn new(strategy: BufferAccessStrategy) -> Self {
         let max_pages = strategy.ring_pages().unwrap_or(0);
         Self {
@@ -354,12 +280,10 @@ impl RingBufferContext {
         }
     }
 
-    /// Create a `256 KiB` bulk-read ring context (`BAS_BULKREAD`).
     pub fn bulk_read() -> Self {
         Self::new(BufferAccessStrategy::BulkRead)
     }
 
-    /// Create a `16 MiB` bulk-write ring context (`BAS_BULKWRITE`).
     pub fn bulk_write() -> Self {
         Self::new(BufferAccessStrategy::BulkWrite)
     }
@@ -384,22 +308,16 @@ impl RingBufferContext {
         self.ring.is_empty()
     }
 
-    /// Number of cold ring pages recycled directly so hot OLTP pages stayed resident.
     #[inline]
     pub const fn recycled_pages(&self) -> u64 {
         self.recycled_pages
     }
 
-    /// Number of hot pages observed in the cache or promoted while in the ring
-    /// and deliberately spared from ring eviction.
     #[inline]
     pub const fn protected_hot_pages(&self) -> u64 {
         self.protected_hot_pages
     }
 
-    /// Pop the oldest victim in the ring that maps to `target_shard` (preserving
-    /// per-shard slot balance so the incoming insert never triggers SIEVE eviction
-    /// of hot OLTP pages on that shard), falling back to the global FIFO front.
     fn pop_victim_for_shard(&mut self, target_shard: usize, shard_mask: usize) -> Option<u32> {
         if let Some(pos) = self
             .ring
@@ -419,10 +337,6 @@ enum RingEvictOutcome {
     Evicted(Option<Page>),
 }
 
-/// Number of 128-byte-padded reader lock slots inside [`PaddedRwLock`] (`16`
-/// on 64-bit servers so 8–64 concurrent point-read threads hitting the same
-/// B-tree root shard never bounce a shared `RwLock` word; `1` on 32-bit
-/// embedded/ESP32 `nano` builds).
 #[cfg(target_pointer_width = "64")]
 const READER_LOCK_SLOTS: usize = 16;
 #[cfg(not(target_pointer_width = "64"))]
@@ -446,22 +360,12 @@ fn current_reader_lock_slot() -> usize {
 #[repr(align(128))]
 struct PaddedReadSlot(RwLock<()>);
 
-/// Reader-sharded, cache-line-isolated (`128 B`) `RwLock` preventing MESI
-/// coherence bouncing across concurrent readers even when all threads hit the
-/// exact same hot B-tree root page shard (`M-14`).
-///
-/// Readers take only their thread-assigned slot's fair `.read()` guard (zero
-/// cross-core invalidations and no writer starvation); writers take all slots
-/// in strict ascending order `0..READER_LOCK_SLOTS` (deadlock-free, strictly
-/// mutually exclusive).
 #[repr(align(128))]
 struct PaddedRwLock<T> {
     slots: [PaddedReadSlot; READER_LOCK_SLOTS],
     data: UnsafeCell<T>,
 }
 
-// SAFETY: Shared `&T` access is synchronized by any per-slot read guard;
-// exclusive `&mut T` access holds every slot's write guard simultaneously.
 unsafe impl<T: Send> Send for PaddedRwLock<T> {}
 unsafe impl<T: Send + Sync> Sync for PaddedRwLock<T> {}
 
@@ -511,20 +415,17 @@ impl<T> PaddedRwLock<T> {
 #[inline]
 fn cache_read<'a, T>(lock: &'a PaddedRwLock<T>) -> PaddedRwLockReadGuard<'a, T> {
     let guard = lock.slots[current_reader_lock_slot()].0.read();
-    // SAFETY: Holding any slot's read guard excludes all writers.
     PaddedRwLockReadGuard {
         _guard: guard,
         data: unsafe { &*lock.data.get() },
     }
 }
 
-/// `None` while a writer holds the lock or waits for it.
 #[inline]
 fn try_cache_read<'a, T>(lock: &'a PaddedRwLock<T>) -> Option<PaddedRwLockReadGuard<'a, T>> {
     let guard = lock.slots[current_reader_lock_slot()].0.try_read()?;
     Some(PaddedRwLockReadGuard {
         _guard: guard,
-        // SAFETY: Holding any slot's read guard excludes all writers.
         data: unsafe { &*lock.data.get() },
     })
 }
@@ -532,8 +433,6 @@ fn try_cache_read<'a, T>(lock: &'a PaddedRwLock<T>) -> Option<PaddedRwLockReadGu
 #[inline]
 fn cache_write<'a, T>(lock: &'a PaddedRwLock<T>) -> PaddedRwLockWriteGuard<'a, T> {
     let guards = std::array::from_fn(|i| lock.slots[i].0.write());
-    // SAFETY: Holding all slot write guards in ascending order guarantees
-    // exclusive access against all readers and all other writers.
     PaddedRwLockWriteGuard {
         _guards: guards,
         data: unsafe { &mut *lock.data.get() },
@@ -545,17 +444,10 @@ fn cache_lock<'a, T>(lock: &'a Mutex<T>) -> MutexGuard<'a, T> {
     lock.lock()
 }
 
-/// Default cache capacity (number of pages)
-/// Turso uses 100,000 pages (~400MB for 4KB pages)
 pub const DEFAULT_CACHE_CAPACITY: usize = 100_000;
 
-/// Minimum cache capacity
 pub const MIN_CACHE_CAPACITY: usize = 1;
 
-/// Independent rollback switch (`v1.62.12`) for the SIEVE staggered 2-admission
-/// refault hand-rewind guard. Defaults to enabled (`false`); setting
-/// `REDDB_DISABLE_SIEVE_REFAULT_REWIND=1|true|yes|on` reverts to stock SIEVE
-/// eviction without refault sampling.
 pub const DISABLE_SIEVE_REFAULT_REWIND_ENV: &str = "REDDB_DISABLE_SIEVE_REFAULT_REWIND";
 
 #[inline]
@@ -566,24 +458,12 @@ fn parse_refault_rewind_disabled_flag(raw: &str) -> bool {
     )
 }
 
-/// Returns `true` when `REDDB_DISABLE_SIEVE_REFAULT_REWIND` is set to a truthy
-/// value (`1`, `true`, `yes`, `on`).
 pub fn sieve_refault_rewind_disabled() -> bool {
     std::env::var(DISABLE_SIEVE_REFAULT_REWIND_ENV)
         .map(|raw| parse_refault_rewind_disabled_flag(&raw))
         .unwrap_or(false)
 }
 
-/// Advisory per-shard SIEVE hand + staggered 2-admission refault window
-/// (`v1.62.12`), stored strictly inside the existing `hand` mutex so the
-/// lock-free hit path performs ZERO writes.
-///
-/// Tracks two recently admitted page IDs (`sample_a` captured at window start,
-/// `sample_b` staggered halfway through at `countdown == effective_cap / 2`)
-/// across a jittered eviction lifetime (`effective_cap + jitter`). If an
-/// incoming miss matches either sample before `countdown` expires, the hand is
-/// trapped in a suffix behind a stale cleared prefix and rewinds to `0`.
-/// One-pass cold scans never refault, preserving SIEVE's scan resistance.
 #[derive(Debug, Default, Clone, Copy)]
 struct EvictionHand {
     pos: usize,
@@ -611,23 +491,10 @@ impl EvictionHand {
     }
 }
 
-/// Lock-protected cache entry.
-///
-/// Per ADR 0033 (`page-cache-lock-free-hit`), the SIEVE `visited` bit
-/// no longer lives here — it moved to [`ShardMeta`], a separate
-/// cache-line-packed atomic array, so a cache hit can flip it without
-/// upgrading the per-shard write lock. `pin_count` and `dirty` stay in
-/// the entry behind the `entries` `RwLock`: they are written only by
-/// structural operations (`pin`/`unpin`/`mark_dirty`/`mark_clean`,
-/// which take the write lock) and are *never* touched by the hit path.
 struct CacheEntry {
-    /// Identity of the index key owning this slot, protected with its image.
     page_id: u32,
-    /// The cached page. Its buffer is on the heap, so an empty slot is small.
     page: Page,
-    /// Pin count (page cannot be evicted while pinned)
     pin_count: usize,
-    /// Whether the page is dirty (modified)
     dirty: bool,
 }
 
@@ -642,44 +509,18 @@ impl CacheEntry {
     }
 }
 
-/// Cache line size in bytes (x86-64 / aarch64). The SIEVE `visited`
-/// bits and per-slot `tag`s are laid out in their own line-aligned,
-/// densely packed arrays (see [`ShardMeta`]) so the lock-free hit path
-/// — which only ever touches `visited`/`tag` — never shares a cache
-/// line with the lock-protected [`CacheEntry`] payload (page bytes,
-/// `pin_count`, `dirty`). ADR 0033.
 const CACHE_LINE: usize = 64;
 
-/// Sentinel `tag` value for an unoccupied slot. `u32::MAX` is reserved
-/// (no real page id uses it) so the hit path can tell, with a single
-/// relaxed load, whether the slot it resolved still belongs to the
-/// page it is marking.
 const TAG_EMPTY: u32 = u32::MAX;
 
-/// One cache line of packed `visited` bits: one [`AtomicBool`] (1 byte)
-/// per slot, 64 slots per line. `#[repr(align(64))]` forces the boxed
-/// backing buffer onto a line boundary, so the array starts aligned and
-/// no two unrelated lines ever false-share.
 #[repr(align(64))]
 struct VisitedLine([AtomicBool; CACHE_LINE]);
 
-/// Number of `AtomicU32` tags that fit in one cache line.
 const TAGS_PER_LINE: usize = CACHE_LINE / 4;
 
-/// One cache line of packed slot tags: one [`AtomicU32`] (4 bytes) per
-/// slot, 16 slots per line. Line-aligned for the same reason as
-/// [`VisitedLine`].
 #[repr(align(64))]
 struct TagLine([AtomicU32; TAGS_PER_LINE]);
 
-/// Packed 64-bit atomic slot state (`M-14` Pillar 4):
-/// - bits `0..32`: `tag: u32` (`page_id` or `TAG_EMPTY`)
-/// - bit  `32`:    `VISITED_BIT` (CLOCK / SIEVE reference bit)
-/// - bits `33..64`: monotonic 31-bit slot generation bumped on every `occupy` / `vacate`
-///
-/// Storing 16 slots per `#[repr(align(128))]` line lets hot hits validate BOTH
-/// `tag == page_id` AND `VISITED_BIT == 1` in a single `Relaxed` 64-bit load
-/// with ZERO atomic stores or RMWs once warm.
 const SLOT_STATES_PER_LINE: usize = 16;
 const STATE_VISITED_BIT: u64 = 1u64 << 32;
 const STATE_GEN_SHIFT: u32 = 33;
@@ -695,19 +536,6 @@ const fn pack_slot_state(tag: u32, visited: bool, generation: u64) -> u64 {
 #[repr(align(128))]
 struct SlotStateLine([AtomicU64; SLOT_STATES_PER_LINE]);
 
-/// Cache-line-packed SIEVE metadata, split out of [`CacheEntry`].
-///
-/// Both arrays are indexed by slot and are *separate, line-aligned*
-/// allocations (ADR 0033 acceptance: "visited/tag metadata is laid out
-/// in separate cache-line-aligned arrays"). Because the elements are
-/// atomics, the hit path mutates `visited` through a shared `&self`
-/// with no lock at all — satisfying the contract's "cache hits set
-/// visited without acquiring the per-shard write lock".
-///
-/// `M-14` Pillar 4 layers a 128-byte-aligned 64-bit packed `slot_state` array
-/// alongside `visited`/`tag` and guards `mark_visited` with a read-before-write
-/// check (`if !loaded { store }`), keeping hot cache lines in MESI Shared (S)
-/// state across 8–64 cores with zero atomic RMW cache-line bouncing.
 struct ShardMeta {
     visited: Box<[VisitedLine]>,
     tag: Box<[TagLine]>,
@@ -741,10 +569,6 @@ impl ShardMeta {
         }
     }
 
-    /// Lock-free SIEVE hit mark with read-before-write zero-RMW guard (`M-14`
-    /// Pillar 4). When `visited` is already `true` (`99.99%` of hot hits),
-    /// issues only a `Relaxed` load and ZERO stores so the line stays MESI
-    /// Shared across all CPU cores.
     #[inline]
     fn mark_visited(&self, slot: usize) {
         if let Some(b) = self.visited_bit(slot) {
@@ -765,11 +589,6 @@ impl ShardMeta {
         }
     }
 
-    /// Single-load combined tag + visited fast path for hot hits (`M-14`
-    /// Pillar 4). Validates `tag == page_id` and skips any store when
-    /// `VISITED_BIT` is already `1`. On the rare `0 -> 1` transition, CASes on
-    /// the packed `(tag, generation)` word so a concurrent slot reuse can never
-    /// be marked erroneously.
     #[inline]
     fn mark_visited_if_tagged(&self, slot: usize, page_id: u32) -> bool {
         let Some(cell) = self.slot_state_cell(slot) else {
@@ -814,9 +633,6 @@ impl ShardMeta {
             .unwrap_or(false)
     }
 
-    /// Clear the visited bit. Structural (called from the eviction hand
-    /// under the per-shard locks), but the store itself is a relaxed
-    /// atomic so it composes with the lock-free hit mark.
     #[inline]
     fn clear_visited(&self, slot: usize) {
         if let Some(b) = self.visited_bit(slot) {
@@ -837,7 +653,6 @@ impl ShardMeta {
         }
     }
 
-    /// The page id currently tagged at `slot`, or [`TAG_EMPTY`].
     #[cfg(test)]
     #[inline]
     fn tag(&self, slot: usize) -> u32 {
@@ -846,8 +661,6 @@ impl ShardMeta {
             .unwrap_or(TAG_EMPTY)
     }
 
-    /// Bind a slot to a page, bump its monotonic generation, and reset its
-    /// visited bit. Structural: caller holds the per-shard write lock.
     #[inline]
     fn occupy(&self, slot: usize, page_id: u32) {
         if let Some(t) = self.tag_slot(slot) {
@@ -863,8 +676,6 @@ impl ShardMeta {
         }
     }
 
-    /// Release a slot and advance its generation. Structural; caller holds the
-    /// write lock.
     #[inline]
     fn vacate(&self, slot: usize) {
         if let Some(t) = self.tag_slot(slot) {
@@ -883,7 +694,6 @@ impl ShardMeta {
         }
     }
 
-    /// Reset all metadata to the empty state (used by `clear`).
     fn reset(&self) {
         for line in self.visited.iter() {
             for b in line.0.iter() {
@@ -938,28 +748,18 @@ impl ShardMeta {
     }
 }
 
-/// Cache statistics
 #[derive(Debug, Default, Clone)]
 pub struct CacheStats {
-    /// Number of cache hits
     pub hits: u64,
-    /// Number of cache misses
     pub misses: u64,
-    /// Number of evictions
     pub evictions: u64,
-    /// Number of dirty page writebacks
     pub writebacks: u64,
-    /// Number of times SIEVE's eviction hand rewound to 0 on refault detection.
     pub hand_rewinds: u64,
-    /// Number of incoming misses matching a staggered recent-admission sample.
     pub refault_rewind_hits: u64,
-    /// Number of resident cache hits that materialized an owned 16 KiB `Page::clone`
-    /// via `get` / `get_with_touch` (excludes zero-copy `with_page` hits).
     pub owned_clone_hits: u64,
 }
 
 impl CacheStats {
-    /// Calculate hit rate (0.0 to 1.0)
     pub fn hit_rate(&self) -> f64 {
         let total = self.hits + self.misses;
         if total == 0 {
@@ -970,9 +770,6 @@ impl CacheStats {
     }
 }
 
-/// Number of thread-striped hit/miss counter lanes per shard (`16` on 64-bit
-/// servers to eliminate `stats.hits` cache-line bouncing even on a single hot
-/// B-tree root page across 16+ threads; `1` on 32-bit embedded/ESP32 `nano`).
 const STAT_STRIPES: usize = READER_LOCK_SLOTS;
 
 #[inline]
@@ -988,9 +785,6 @@ struct StatStripe {
     owned_clone_hits: AtomicU64,
 }
 
-/// Lock-free, thread-striped per-shard statistics counters (`M-14` Pillar 4) so
-/// concurrent readers hitting the same shard or root page never bounce a single
-/// shared `hits` cache line.
 #[derive(Debug)]
 struct AtomicCacheStats {
     stripes: [StatStripe; STAT_STRIPES],
@@ -1068,11 +862,6 @@ impl AtomicCacheStats {
     }
 }
 
-/// 128-byte-aligned cross-shard resident page counter (`M-14`).
-///
-/// Mutated only on structural insert/evict/remove/clear (never on cache hits),
-/// so steady-state read paths keep the line in L1 Shared state and
-/// `PageCache::len()` answers in O(1) without acquiring up to 128 shard locks.
 #[repr(align(128))]
 struct CachePaddedLen(AtomicUsize);
 
@@ -1082,48 +871,25 @@ impl CachePaddedLen {
     }
 }
 
-/// SIEVE-based page cache
-///
-/// Thread-safe page cache using the SIEVE eviction algorithm.
-/// Padded to 128 bytes so adjacent shards never false-share across cores or
-/// adjacent-line hardware prefetchers (x86 L2 spatial prefetcher / ARM64).
 #[repr(align(128))]
 pub struct PageCacheShard {
-    /// Maximum number of pages to cache
     capacity: usize,
     target: AtomicUsize,
-    /// Exact count of resident pages in `index` (mutated only under `index` write lock).
     len: AtomicUsize,
-    /// Optional shared total counter owned by parent [`PageCache`].
     parent_total: Option<Arc<CachePaddedLen>>,
-    /// Publish index, slots and FIFO changes together. Hits do not take this lock.
     structure: Mutex<()>,
-    /// Page ID -> Entry index mapping (128 B cache-line isolated)
     index: PaddedRwLock<HashMap<u32, usize>>,
-    /// FIFO queue of page IDs for eviction order
     fifo: Mutex<VecDeque<u32>>,
-    /// Cache entries (indexed by slot, 128 B cache-line isolated)
     entries: PaddedRwLock<Vec<Option<CacheEntry>>>,
-    /// Cache-line-packed SIEVE metadata (`visited` bits + slot `tag`s),
-    /// kept out of `entries` so the hit path can mark `visited` with a
-    /// lock-free relaxed atomic store. ADR 0033.
     meta: ShardMeta,
-    /// Free slots
     free_slots: Mutex<Vec<usize>>,
-    /// SIEVE eviction hand position + staggered 2-admission refault advisory state
     hand: Mutex<EvictionHand>,
-    /// Feature/rollback switch for staggered refault hand rewind (`v1.62.12`)
     refault_rewind_enabled: AtomicBool,
-    /// Lock-free cache statistics
     stats: AtomicCacheStats,
-    /// Dirty images this shard has given up to its caller. Counted before the
-    /// image stops being a hit, so a miss that reads it unchanged afterwards
-    /// knows no dirty image was on its way to the file meanwhile.
     dirty_evictions: AtomicU64,
 }
 
 impl PageCacheShard {
-    /// Create a new page cache with specified capacity
     pub fn new(capacity: usize) -> Self {
         Self::new_with_parent(capacity, None)
     }
@@ -1171,77 +937,56 @@ impl PageCacheShard {
         }
     }
 
-    /// Builder knob to explicitly enable or disable the staggered 2-admission
-    /// SIEVE refault hand-rewind guard (for deterministic A/B replay).
     pub fn with_refault_rewind(self, enabled: bool) -> Self {
         self.set_refault_rewind_enabled(enabled);
         self
     }
 
-    /// Returns `true` when staggered 2-admission refault hand rewind is enabled.
     #[inline]
     pub fn refault_rewind_enabled(&self) -> bool {
         self.refault_rewind_enabled.load(Ordering::Relaxed)
     }
 
-    /// Toggle staggered 2-admission refault hand rewind live and clear any
-    /// in-flight sample window so transitions begin cleanly.
     pub fn set_refault_rewind_enabled(&self, enabled: bool) {
         self.refault_rewind_enabled
             .store(enabled, Ordering::Relaxed);
         cache_lock(&self.hand).clear_samples();
     }
 
-    /// Create a page cache with default capacity
     pub fn with_default_capacity() -> Self {
         Self::new(DEFAULT_CACHE_CAPACITY)
     }
 
-    /// Dirty images evicted so far. See [`PageCache::dirty_evictions`].
     pub fn dirty_evictions(&self) -> u64 {
         self.dirty_evictions.load(Ordering::SeqCst)
     }
 
-    /// Get the current number of cached pages in O(1) without locking `index`.
     #[inline]
     pub fn len(&self) -> usize {
         self.len.load(Ordering::Relaxed)
     }
 
-    /// Check if cache is empty
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Get cache capacity
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Get cache statistics
     pub fn stats(&self) -> CacheStats {
         self.stats.snapshot()
     }
 
-    /// Reset statistics
     pub fn reset_stats(&self) {
         self.stats.reset();
     }
 
-    /// Get a page from cache
-    ///
-    /// Returns None if page is not in cache (cache miss).
-    /// On hit, marks the page as visited (SIEVE).
     pub fn get(&self, page_id: u32) -> Option<Page> {
         self.get_with_touch(page_id, true)
     }
 
-    /// Get a page from cache with optional SIEVE `visited` marking.
-    ///
-    /// Bulk scans (`BufferAccessStrategy::BulkRead`) pass `touch_visited = false`
-    /// so sequential scans can still benefit from cached pages without inflating
-    /// cold pages' SIEVE retention bits.
     pub fn get_with_touch(&self, page_id: u32, touch_visited: bool) -> Option<Page> {
         let page = self.with_page_touch(page_id, touch_visited, Page::clone);
         if page.is_some() {
@@ -1251,13 +996,6 @@ impl PageCacheShard {
         page
     }
 
-    /// Inspect a resident cached page by shared reference without cloning its
-    /// 16 KiB buffer (`M-15` Slice 1), marking SIEVE `visited` on hit.
-    ///
-    /// # Caller Invariant
-    /// `read` executes synchronously under the shard's `entries` read guard.
-    /// It must perform NO I/O, NO async suspension, NO recursive cache access,
-    /// and NO lock acquisition.
     #[inline]
     pub fn with_page<R>(
         &self,
@@ -1267,27 +1005,17 @@ impl PageCacheShard {
         self.with_page_touch(page_id, true, read)
     }
 
-    /// Inspect a resident cached page by shared reference with optional SIEVE
-    /// `visited` marking (`M-15` Slice 1).
-    ///
-    /// Ordering contract:
-    /// 1. Resolve `slot` under the `index` read guard, then drop it.
-    /// 2. Acquire the `entries` read guard and revalidate `entry.page_id == page_id`.
-    /// 3. Invoke `read` ONCE on a valid hit to extract a small owned result `R`.
-    /// 4. Release the `entries` read guard BEFORE touching SIEVE metadata or stats.
     pub fn with_page_touch<R>(
         &self,
         page_id: u32,
         touch_visited: bool,
         read: impl for<'p> FnOnce(&'p Page) -> R,
     ) -> Option<R> {
-        // Check if page is in cache
         let index = cache_read(&self.index);
         let slot = match index.get(&page_id) {
             Some(&s) => s,
             None => {
                 drop(index);
-                // Cache miss
                 self.stats.record_miss();
                 return None;
             }
@@ -1297,10 +1025,6 @@ impl PageCacheShard {
         #[cfg(test)]
         tests::after_slot_lookup();
 
-        // Lock-free hit path (ADR 0033 + M-14 Pillar 4 + M-15 Slice 1).
-        // Borrow `&Page` directly under the padded `parking_lot::RwLock` read
-        // guard, run the pure synchronous extractor `read`, release the guard,
-        // and only then touch the packed 64-bit atomic SIEVE word and stats.
         let entries = cache_read(&self.entries);
         if let Some(entry) = entries
             .get(slot)
@@ -1324,13 +1048,6 @@ impl PageCacheShard {
         }
     }
 
-    /// Evict a specific page previously placed in a [`RingBufferContext`],
-    /// recycling its slot directly instead of sweeping hot SIEVE entries.
-    ///
-    /// Matches PostgreSQL's `GetBufferFromRing` safety rule: if another OLTP
-    /// worker touched the page while it sat in the scan's ring (`visited == true`),
-    /// pinned it, or (when `allow_dirty == false`) dirtied it, leave it promoted
-    /// in the hot cache and report [`RingEvictOutcome::PromotedToHot`].
     fn evict_ring_victim(&self, page_id: u32, allow_dirty: bool) -> RingEvictOutcome {
         let _structure = cache_lock(&self.structure);
         let slot = {
@@ -1391,10 +1108,6 @@ impl PageCacheShard {
         }
     }
 
-    /// Insert a page into cache
-    ///
-    /// May trigger eviction if cache is full.
-    /// Returns the evicted page (if dirty) that needs to be written back.
     pub fn insert(&self, page_id: u32, page: Page) -> Option<Page> {
         self.insert_inner(page_id, page, false, true, true)
     }
@@ -1408,16 +1121,11 @@ impl PageCacheShard {
         train_refault: bool,
     ) -> Option<Page> {
         let _structure = cache_lock(&self.structure);
-        // Check if already in cache
         {
             let index = cache_read(&self.index);
             if let Some(&slot) = index.get(&page_id) {
                 drop(index);
 
-                // Update existing entry under the write lock; the
-                // SIEVE visited bit lives in the separate metadata
-                // array and is set lock-free (matches the prior
-                // behaviour of marking a re-inserted page visited).
                 let mut entries = cache_write(&self.entries);
                 if let Some(Some(entry)) = entries.get_mut(slot) {
                     if replace_existing {
@@ -1431,24 +1139,19 @@ impl PageCacheShard {
             }
         }
 
-        // Need to insert new entry
         let mut evicted = None;
 
-        // Check if we need to evict before getting free_slots lock
         let current_len = self.len();
         if current_len >= self.target.load(Ordering::Relaxed) {
-            // Need to evict first (no locks held)
             evicted = self.evict(None, train_refault.then_some(page_id));
         }
 
-        // Find or create a slot
         let slot = {
             let mut free_slots = cache_lock(&self.free_slots);
             if let Some(slot) = free_slots.pop() {
                 slot
             } else {
                 drop(free_slots);
-                // Add a new slot
                 let mut entries = cache_write(&self.entries);
                 let slot = entries.len();
                 entries.push(None);
@@ -1456,11 +1159,9 @@ impl PageCacheShard {
             }
         };
 
-        // Insert entry
         {
             let mut entries = cache_write(&self.entries);
 
-            // Ensure slot exists
             while entries.len() <= slot {
                 entries.push(None);
             }
@@ -1468,7 +1169,6 @@ impl PageCacheShard {
             entries[slot] = Some(CacheEntry::new(page_id, page, dirty));
         }
 
-        // Update index
         {
             let mut index = cache_write(&self.index);
             if index.insert(page_id, slot).is_none() {
@@ -1476,12 +1176,8 @@ impl PageCacheShard {
             }
         }
 
-        // Bind the metadata slot to this page (tag = page_id, visited
-        // reset). Structural: ordered after the entry/index writes that
-        // the per-shard write lock serialises.
         self.meta.occupy(slot, page_id);
 
-        // Add to FIFO
         {
             let mut fifo = cache_lock(&self.fifo);
             fifo.push_back(page_id);
@@ -1490,7 +1186,6 @@ impl PageCacheShard {
         evicted
     }
 
-    /// Publish a changed image and its dirty state for pager writes.
     pub fn insert_dirty(&self, page_id: u32, page: Page) -> Option<Page> {
         let evicted = self.insert_inner(page_id, page, true, true, true);
         #[cfg(test)]
@@ -1498,13 +1193,10 @@ impl PageCacheShard {
         evicted
     }
 
-    /// Complete a disk read without replacing an image installed meanwhile.
     pub fn insert_if_absent(&self, page_id: u32, page: Page) -> Option<Page> {
         self.insert_inner(page_id, page, false, false, true)
     }
 
-    /// Internal bulk-ring insertion path that deliberately does NOT train or
-    /// trigger SIEVE refault hand rewinds (keeps bulk scan traffic isolated).
     fn insert_if_absent_bulk(&self, page_id: u32, page: Page) -> Option<Page> {
         self.insert_inner(page_id, page, false, false, false)
     }
@@ -1516,11 +1208,6 @@ impl PageCacheShard {
         evicted
     }
 
-    /// Evict a page using SIEVE algorithm
-    ///
-    /// Returns the evicted page if it was dirty.
-    /// Maintenance passes a remaining probe budget and cannot write back
-    /// (`incoming = None` so maintenance never trains the refault signal).
     fn evict(&self, mut clean_probes: Option<&mut usize>, incoming: Option<u32>) -> Option<Page> {
         let mut fifo = cache_lock(&self.fifo);
         let mut hand = cache_lock(&self.hand);
@@ -1549,14 +1236,11 @@ impl PageCacheShard {
         }
         let mut attempts = 0;
 
-        // Sweep from hand position
         loop {
             if attempts >= fifo_len * 2 {
-                // Couldn't find anything to evict (all pinned?)
                 return None;
             }
 
-            // Wrap around
             if hand.pos >= fifo_len {
                 hand.pos = 0;
             }
@@ -1570,34 +1254,26 @@ impl PageCacheShard {
             let page_id = fifo[hand.pos];
             attempts += 1;
 
-            // Get entry slot
             let slot = {
                 let index = cache_read(&self.index);
                 match index.get(&page_id) {
                     Some(&s) => s,
                     None => {
-                        // Page was removed, skip
                         hand.pos += 1;
                         continue;
                     }
                 }
             };
 
-            // Check entry. `pin_count`/`dirty` are read under the
-            // entries lock; the SIEVE `visited` bit is read from the
-            // separate atomic metadata array.
             let should_evict = {
                 let entries = cache_read(&self.entries);
                 match entries.get(slot).and_then(|e| e.as_ref()) {
                     Some(entry) => {
                         if entry.pin_count > 0 || (clean_probes.is_some() && entry.dirty) {
-                            // Maintenance leaves dirty images to the pager.
                             false
                         } else if self.meta.is_visited(slot) {
-                            // Clear visited bit, skip (SIEVE)
                             false
                         } else {
-                            // Can evict
                             true
                         }
                     }
@@ -1609,17 +1285,11 @@ impl PageCacheShard {
             };
 
             if !should_evict {
-                // Clear visited bit lock-free (no entries write lock
-                // needed — `visited` is no longer part of `CacheEntry`).
                 self.meta.clear_visited(slot);
                 hand.pos += 1;
                 continue;
             }
 
-            // Evict this entry. Contract guard (ADR 0033): the eviction
-            // hand must never select a pinned page. We re-check under
-            // the write lock — the only place `pin_count` is read for
-            // the eviction decision and the place it must hold.
             #[cfg(test)]
             tests::before_evict_take();
             let (evicted_page, dirty) = {
@@ -1628,8 +1298,6 @@ impl PageCacheShard {
                     hand.pos += 1;
                     continue;
                 };
-                // A pin or write may have arrived after candidate selection.
-                // Revalidate while taking the exact image, in release builds too.
                 if entry.pin_count > 0 || (clean_probes.is_some() && entry.dirty) {
                     hand.pos += 1;
                     continue;
@@ -1640,16 +1308,13 @@ impl PageCacheShard {
                 );
                 let entry = entries[slot].take().expect("validated cache candidate");
                 if entry.dirty {
-                    // Still under the lock a hit reads through.
                     self.dirty_evictions.fetch_add(1, Ordering::SeqCst);
                 }
                 (entry.page, entry.dirty)
             };
 
-            // Release the metadata slot (tag -> empty, visited -> false).
             self.meta.vacate(slot);
 
-            // Remove from index
             {
                 let mut index = cache_write(&self.index);
                 if index.remove(&page_id).is_some() {
@@ -1657,7 +1322,6 @@ impl PageCacheShard {
                 }
             }
 
-            // Remove from FIFO and update staggered 2-admission refault window.
             fifo.remove(hand.pos);
             if refault_enabled {
                 if let Some(incoming_id) = incoming {
@@ -1682,19 +1346,16 @@ impl PageCacheShard {
                 }
             }
 
-            // Add slot to free list
             {
                 let mut free_slots = cache_lock(&self.free_slots);
                 free_slots.push(slot);
             }
 
-            // Update stats
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
             if dirty {
                 self.stats.writebacks.fetch_add(1, Ordering::Relaxed);
             }
 
-            // Return evicted page if dirty
             if dirty {
                 return Some(evicted_page);
             } else {
@@ -1703,7 +1364,6 @@ impl PageCacheShard {
         }
     }
 
-    /// Mark a page as dirty
     pub fn mark_dirty(&self, page_id: u32) {
         let index = cache_read(&self.index);
         if let Some(&slot) = index.get(&page_id) {
@@ -1721,7 +1381,6 @@ impl PageCacheShard {
         }
     }
 
-    /// Mark a page as clean
     pub fn mark_clean(&self, page_id: u32) {
         let index = cache_read(&self.index);
         if let Some(&slot) = index.get(&page_id) {
@@ -1739,7 +1398,6 @@ impl PageCacheShard {
         }
     }
 
-    /// Pin a page (prevent eviction)
     pub fn pin(&self, page_id: u32) -> bool {
         let index = cache_read(&self.index);
         if let Some(&slot) = index.get(&page_id) {
@@ -1759,7 +1417,6 @@ impl PageCacheShard {
         false
     }
 
-    /// Unpin a page
     pub fn unpin(&self, page_id: u32) -> bool {
         let index = cache_read(&self.index);
         if let Some(&slot) = index.get(&page_id) {
@@ -1779,10 +1436,8 @@ impl PageCacheShard {
         false
     }
 
-    /// Remove a page from cache
     pub fn remove(&self, page_id: u32) -> Option<Page> {
         let _structure = cache_lock(&self.structure);
-        // Get and remove from index
         let slot = {
             let mut index = cache_write(&self.index);
             let slot = index.remove(&page_id)?;
@@ -1790,17 +1445,13 @@ impl PageCacheShard {
             slot
         };
 
-        // Remove entry
         let entry = {
             let mut entries = cache_write(&self.entries);
             entries.get_mut(slot).and_then(|e| e.take())
         };
 
-        // Release the metadata slot.
         self.meta.vacate(slot);
 
-        // Remove from FIFO and invalidate any matching refault sample so
-        // explicit removals / page reuse cannot trigger spurious hand rewinds.
         {
             let mut fifo = cache_lock(&self.fifo);
             let mut hand = cache_lock(&self.hand);
@@ -1813,7 +1464,6 @@ impl PageCacheShard {
             hand.invalidate_page(page_id);
         }
 
-        // Add slot to free list
         {
             let mut free_slots = cache_lock(&self.free_slots);
             free_slots.push(slot);
@@ -1822,9 +1472,6 @@ impl PageCacheShard {
         entry.map(|e| e.page)
     }
 
-    /// Flush all dirty pages
-    ///
-    /// Returns an iterator of (page_id, page) for dirty pages.
     pub fn flush_dirty(&self) -> Vec<(u32, Page)> {
         let mut dirty_pages = Vec::new();
 
@@ -1842,7 +1489,6 @@ impl PageCacheShard {
         drop(entries);
         drop(index);
 
-        // Mark all as clean
         for (page_id, _) in &dirty_pages {
             self.mark_clean(*page_id);
         }
@@ -1855,8 +1501,6 @@ impl PageCacheShard {
         dirty_pages
     }
 
-    /// Snapshot and clear one dirty image under the same entry lock. A later
-    /// writer must leave its replacement dirty, even while this image flushes.
     fn take_dirty_page(&self, page_id: u32) -> Option<Page> {
         let index = cache_read(&self.index);
         let slot = *index.get(&page_id)?;
@@ -1873,11 +1517,6 @@ impl PageCacheShard {
         Some(page)
     }
 
-    /// Bounded counterpart of `flush_dirty` used by the background
-    /// writer. Snapshots up to `max` dirty pages, marks them clean,
-    /// and returns the (page_id, page) pairs for the caller to
-    /// persist via the pager. Clamps to the current dirty set —
-    /// returning fewer than `max` simply means we're caught up.
     pub fn flush_some_dirty(&self, max: usize) -> Vec<(u32, Page)> {
         if max == 0 {
             return Vec::new();
@@ -1913,8 +1552,6 @@ impl PageCacheShard {
         dirty_pages
     }
 
-    /// Count dirty pages currently in the cache. Used by the
-    /// background writer to compute an adaptive flush budget.
     pub fn dirty_count(&self) -> usize {
         let index = cache_read(&self.index);
         let entries = cache_read(&self.entries);
@@ -1929,7 +1566,6 @@ impl PageCacheShard {
         count
     }
 
-    /// Clear all entries from cache
     pub fn clear(&self) {
         let _structure = cache_lock(&self.structure);
         let mut index = cache_write(&self.index);
@@ -1948,7 +1584,6 @@ impl PageCacheShard {
         cache_lock(&self.hand).reset_all();
     }
 
-    /// Check if a page is in cache
     pub fn contains(&self, page_id: u32) -> bool {
         cache_read(&self.index).contains_key(&page_id)
     }
@@ -1957,12 +1592,10 @@ impl PageCacheShard {
         try_cache_read(&self.index).is_some_and(|index| index.contains_key(&page_id))
     }
 
-    /// Get all cached page IDs
     pub fn page_ids(&self) -> Vec<u32> {
         cache_read(&self.index).keys().copied().collect()
     }
 
-    /// Snapshot IDs without cloning images or clearing their dirty flags.
     fn dirty_page_ids(&self, max: usize) -> Vec<u32> {
         let index = cache_read(&self.index);
         let entries = cache_read(&self.entries);
@@ -1976,8 +1609,6 @@ impl PageCacheShard {
             .collect()
     }
 
-    /// Collect resident page IDs partitioned into SIEVE `visited` (hot) and
-    /// unvisited (warm) sets using only a read lock + lock-free atomic reads.
     fn collect_hot_and_warm_page_ids(&self, hot: &mut Vec<u32>, warm: &mut Vec<u32>) {
         let index = cache_read(&self.index);
         for (&page_id, &slot) in index.iter() {
@@ -1989,9 +1620,6 @@ impl PageCacheShard {
         }
     }
 
-    /// Install a clean pre-warmed page only if the shard has spare capacity and
-    /// does not already hold `page_id` (never evicts or overwrites existing pages,
-    /// and never perturbs SIEVE refault training).
     fn insert_prewarmed(&self, page_id: u32, page: Page) -> bool {
         let _structure = cache_lock(&self.structure);
         if cache_read(&self.index).contains_key(&page_id) {
@@ -2040,22 +1668,11 @@ impl Default for PageCacheShard {
     }
 }
 
-/// Maximum independent `PageCacheShard`s inside a `PageCache` (`M-14` Pillar 4).
-/// Must be a power of two so `page_id & (shard_count - 1)` is a valid shard
-/// index. Scales smoothly with cache size from `1..=8` (tiny/embedded caches)
-/// up to `64` (`>= 512` pages) and `128` (`>= 8,192` pages / `>= 128 MiB`) so
-/// 8–64 core servers experience near-zero cross-shard lock contention while
-/// preserving exact requested capacity (`sum(shard.capacity) == capacity`).
 const MAX_SHARDS: usize = 128;
 
 fn choose_shard_count(capacity: usize) -> usize {
     let cap = capacity.max(MIN_CACHE_CAPACITY);
     let target_shards = if cap < 8 {
-        // Largest power-of-two divisor of `cap` so every shard index is a
-        // valid bitmask target AND every shard receives an equal slot share
-        // (zero unreachable shards and zero spurious eviction on contiguous
-        // windows for capacities 1..=7: 1->1, 2->2, 3->1, 4->4, 5->1, 6->2,
-        // 7->1).
         1usize << cap.trailing_zeros()
     } else if cap <= 64 {
         8
@@ -2069,16 +1686,6 @@ fn choose_shard_count(capacity: usize) -> usize {
     target_shards.min(MAX_SHARDS)
 }
 
-/// Sharded page cache.
-///
-/// Routes each `page_id` to one of `1..=128` independent `#[repr(align(128))]`
-/// [`PageCacheShard`]s by the low bits of the id. Readers and writers
-/// for disjoint pages hit different shards and do not contend on the
-/// shard-internal RwLocks/Mutexes. Each shard runs its own SIEVE
-/// eviction loop over its share of the requested slots; hot/cold
-/// asymmetry across shards is accepted in exchange for the
-/// contention win. Remainder slots are distributed cleanly so `capacity()`
-/// matches the exact requested page count at every size.
 pub struct PageCache {
     shards: Box<[PageCacheShard]>,
     capacity: usize,
@@ -2113,14 +1720,11 @@ impl PageCache {
         Self::new(DEFAULT_CACHE_CAPACITY)
     }
 
-    /// Builder knob to enable or disable staggered 2-admission refault hand
-    /// rewind across all shards (for deterministic A/B replay).
     pub fn with_refault_rewind(self, enabled: bool) -> Self {
         self.set_refault_rewind_enabled(enabled);
         self
     }
 
-    /// Returns `true` when staggered 2-admission refault hand rewind is enabled.
     #[inline]
     pub fn refault_rewind_enabled(&self) -> bool {
         self.shards
@@ -2128,14 +1732,12 @@ impl PageCache {
             .is_some_and(PageCacheShard::refault_rewind_enabled)
     }
 
-    /// Toggle staggered 2-admission refault hand rewind across all shards.
     pub fn set_refault_rewind_enabled(&self, enabled: bool) {
         for shard in self.shards.iter() {
             shard.set_refault_rewind_enabled(enabled);
         }
     }
 
-    /// Number of independent 128-byte-aligned shards backing this cache.
     #[inline]
     pub fn shard_count(&self) -> usize {
         self.shards.len()
@@ -2160,8 +1762,6 @@ impl PageCache {
         self.capacity
     }
 
-    /// Adjust admission without reallocating slot metadata or touching hits.
-    /// Limit the work even if every candidate is dirty or pinned.
     pub(super) fn retarget(&self, pages: usize) {
         let n = self.shards.len();
         let base = pages / n;
@@ -2211,20 +1811,6 @@ impl PageCache {
         self.shard_for(page_id).get(page_id)
     }
 
-    /// Inspect a cached page in place without cloning its 16 KiB buffer
-    /// (`M-15` Slice 1).
-    ///
-    /// The higher-ranked lifetime (`for<'p> FnOnce(&'p Page) -> R`) prevents
-    /// any borrowed reference from escaping the read guard at compile time:
-    ///
-    /// ```compile_fail
-    /// use reddb_engine::storage::page::Page;
-    /// use reddb_engine::storage::page_cache::PageCache;
-    ///
-    /// let cache = PageCache::new(4);
-    /// let escaped: Option<&Page> = cache.with_page(1, |page| page);
-    /// let _ = escaped;
-    /// ```
     #[inline]
     pub fn with_page<R>(
         &self,
@@ -2234,9 +1820,6 @@ impl PageCache {
         self.shard_for(page_id).with_page(page_id, read)
     }
 
-    /// Strategy-aware zero-clone page inspection. Preserves `BulkRead`
-    /// `touch_visited = false` and `protected_hot_pages` parity while avoiding
-    /// the 16 KiB `Page::clone`.
     pub fn with_page_with_strategy<R>(
         &self,
         page_id: u32,
@@ -2256,9 +1839,6 @@ impl PageCache {
         hit
     }
 
-    /// Strategy-aware page lookup. Under [`BufferAccessStrategy::BulkRead`],
-    /// hits return the cached page without setting the SIEVE `visited` bit so
-    /// sequential scans do not distort hot working-set eviction order.
     pub fn get_with_strategy(&self, page_id: u32, ctx: &mut RingBufferContext) -> Option<Page> {
         let hit = self.with_page_with_strategy(page_id, ctx, Page::clone);
         if hit.is_some() {
@@ -2268,12 +1848,6 @@ impl PageCache {
         hit
     }
 
-    /// Strategy-aware clean insertion (does not overwrite a newer resident image).
-    ///
-    /// When `ctx` uses a ring strategy (`BulkRead` / `BulkWrite` / `CustomRing`)
-    /// and the ring is full, recycles the oldest unvisited clean page from the
-    /// ring BEFORE inserting `page_id` so the scan's cold pages never evict the
-    /// hot OLTP working set.
     pub fn insert_if_absent_with_strategy(
         &self,
         page_id: u32,
@@ -2314,10 +1888,6 @@ impl PageCache {
         evicted
     }
 
-    /// Strategy-aware dirty insertion for bulk loads (`BulkWrite` `16 MiB` ring).
-    ///
-    /// Returns every dirty page evicted (0, 1, or rarely 2 across shards) so the
-    /// caller can write all dirty victims back losslessly.
     pub fn insert_dirty_with_strategy(
         &self,
         page_id: u32,
@@ -2365,9 +1935,6 @@ impl PageCache {
         dirty_victims
     }
 
-    /// Dirty images evicted so far. Each is the only copy of its page's
-    /// newest image until its caller has written it, so a reader that takes a
-    /// page from the file compares this count before and after.
     pub fn dirty_evictions(&self) -> u64 {
         self.shards
             .iter()
@@ -2411,8 +1978,6 @@ impl PageCache {
         self.shard_for(page_id).contains(page_id)
     }
 
-    /// [`Self::contains`] that never waits: `false` also while the pages of the
-    /// shard change. Safe to ask while a page is borrowed ([`Self::with_page`]).
     pub fn contains_now(&self, page_id: u32) -> bool {
         self.shard_for(page_id).contains_now(page_id)
     }
@@ -2425,8 +1990,6 @@ impl PageCache {
         out
     }
 
-    /// Snapshot only the requested dirty images, bounding payload copies by
-    /// the caller's batch size rather than the full cache capacity.
     pub fn flush_dirty_pages(&self, page_ids: &[u32]) -> Vec<(u32, Page)> {
         let mut pages = Vec::with_capacity(page_ids.len());
         for &page_id in page_ids {
@@ -2474,7 +2037,6 @@ impl PageCache {
         out
     }
 
-    /// Clean entries must not split a small dirty set into many I/O batches.
     pub fn dirty_page_ids(&self, max: usize) -> Vec<u32> {
         let mut ids = Vec::new();
         for shard in self.shards.iter() {
@@ -2486,12 +2048,6 @@ impl PageCache {
         ids
     }
 
-    /// Snapshot up to `max_pages` hot resident page IDs for the Serverless
-    /// Cold-Start Working-Set Warmup Manifest (`M-19`).
-    ///
-    /// Prioritizes SIEVE `visited` (actively reused) pages first, fills any
-    /// remaining budget from warm resident pages, and returns the resulting IDs
-    /// sorted ascending so cold reopen `read_stream` coalesces contiguous runs.
     pub fn hot_page_ids(&self, max_pages: usize) -> Vec<u32> {
         if max_pages == 0 {
             return Vec::new();
@@ -2518,8 +2074,6 @@ impl PageCache {
         hot
     }
 
-    /// Install a clean pre-warmed page if its target shard has spare capacity
-    /// and does not already hold `page_id` (zero eviction, zero overwrite).
     pub fn insert_prewarmed(&self, page_id: u32, page: Page) -> bool {
         self.shard_for(page_id).insert_prewarmed(page_id, page)
     }
@@ -2840,8 +2394,6 @@ mod tests {
 
     #[test]
     fn cache_key_identity_remains_independent_of_the_payload_header() {
-        // Cache callers, including the existing concurrency workload, may reuse
-        // a page image under distinct keys. Slot ownership is the index identity.
         let cache = PageCacheShard::new(2);
         cache.insert(42, make_page(0));
         assert_eq!(cache.get(42).expect("requested cache key").page_id(), 0);
@@ -2883,16 +2435,13 @@ mod tests {
         assert!(cache.is_empty());
         assert_eq!(cache.capacity(), 100);
 
-        // Insert
         cache.insert(1, make_page(1));
         assert_eq!(cache.len(), 1);
         assert!(cache.contains(1));
 
-        // Get
         let page = cache.get(1);
         assert!(page.is_some());
 
-        // Miss
         let page = cache.get(999);
         assert!(page.is_none());
     }
@@ -2901,17 +2450,14 @@ mod tests {
     fn test_cache_eviction() {
         let cache = PageCacheShard::new(4);
 
-        // Fill cache
         for i in 0..4 {
             cache.insert(i, make_page(i));
         }
 
         assert_eq!(cache.len(), 4);
 
-        // Insert one more, should trigger eviction
         cache.insert(100, make_page(100));
 
-        // One of the original pages should be evicted
         assert_eq!(cache.len(), 4);
         assert!(cache.contains(100));
     }
@@ -2920,18 +2466,14 @@ mod tests {
     fn test_cache_sieve_visited() {
         let cache = PageCacheShard::new(4);
 
-        // Fill cache
         for i in 0..4 {
             cache.insert(i, make_page(i));
         }
 
-        // Access page 0 (marks as visited)
         cache.get(0);
 
-        // Insert new page, should evict non-visited first
         cache.insert(100, make_page(100));
 
-        // Page 0 should still be there (was visited)
         assert!(cache.contains(0));
         assert!(cache.contains(100));
     }
@@ -2947,7 +2489,6 @@ mod tests {
         assert_eq!(dirty.len(), 1);
         assert_eq!(dirty[0].0, 1);
 
-        // Should be clean now
         let dirty = cache.flush_dirty();
         assert_eq!(dirty.len(), 0);
     }
@@ -2959,16 +2500,12 @@ mod tests {
         cache.insert(1, make_page(1));
         cache.insert(2, make_page(2));
 
-        // Pin page 1
         assert!(cache.pin(1));
 
-        // Fill cache to trigger eviction
         cache.insert(3, make_page(3));
 
-        // Page 1 should still be there (pinned)
         assert!(cache.contains(1));
 
-        // Unpin
         assert!(cache.unpin(1));
     }
 
@@ -2990,11 +2527,9 @@ mod tests {
 
         cache.insert(1, make_page(1));
 
-        // Hit
         cache.get(1);
         cache.get(1);
 
-        // Miss
         cache.get(999);
 
         let stats = cache.stats();
@@ -3029,10 +2564,8 @@ mod tests {
         page1_updated.as_bytes_mut()[100] = 0xBB;
         cache.insert(1, page1_updated);
 
-        // Should still only have one entry
         assert_eq!(cache.len(), 1);
 
-        // Should have updated value
         let retrieved = cache.get(1).unwrap();
         assert_eq!(retrieved.as_bytes()[100], 0xBB);
     }
@@ -3055,8 +2588,6 @@ mod tests {
     #[test]
     fn test_cache_recovers_after_stats_lock_poisoning() {
         let cache = std::sync::Arc::new(PageCacheShard::new(8));
-        // Stats are lock-free atomics and cannot poison; verify stats remain
-        // consistent even after a structural lock (`fifo`) is poisoned.
         let poison_target = std::sync::Arc::clone(&cache);
         let _ = std::thread::spawn(move || {
             let _guard = cache_lock(&poison_target.fifo);
@@ -3070,12 +2601,6 @@ mod tests {
         assert_eq!(cache.stats().misses, 0);
     }
 
-    /// ADR 0033: the SIEVE `visited`/`tag` metadata lives in its own
-    /// cache-line-packed, line-aligned arrays — separate from the
-    /// lock-protected `CacheEntry`. Assert the line types are exactly
-    /// one 64-byte line and 64-byte aligned (so the boxed backing
-    /// buffers start on a line boundary and never false-share), and
-    /// that `CacheEntry` no longer carries the visited bit.
     #[test]
     fn test_metadata_layout_is_cache_line_packed() {
         assert_eq!(std::mem::align_of::<VisitedLine>(), CACHE_LINE);
@@ -3083,13 +2608,10 @@ mod tests {
         assert_eq!(std::mem::align_of::<TagLine>(), CACHE_LINE);
         assert_eq!(std::mem::size_of::<TagLine>(), CACHE_LINE);
 
-        // The metadata arrays are distinct allocations from `entries`.
         let meta = ShardMeta::new(200);
-        // Densely packed: 64 visited bits per line, 16 tags per line.
         assert_eq!(meta.visited.len(), 200usize.div_ceil(64));
         assert_eq!(meta.tag.len(), 200usize.div_ceil(16));
 
-        // occupy/vacate round-trip through the tag array.
         meta.occupy(5, 42);
         assert_eq!(meta.tag(5), 42);
         assert!(!meta.is_visited(5));
@@ -3100,10 +2622,6 @@ mod tests {
         assert!(!meta.is_visited(5));
     }
 
-    /// ADR 0033: a cache hit sets the SIEVE `visited` bit on the
-    /// separate metadata array (no write-lock upgrade), and that bit
-    /// drives eviction exactly as before — a hit page survives one
-    /// eviction sweep while an un-hit page is evicted first.
     #[test]
     fn test_hit_sets_visited_and_preserves_sieve_policy() {
         let cache = PageCacheShard::new(4);
@@ -3111,11 +2629,9 @@ mod tests {
             cache.insert(i, make_page(i));
         }
 
-        // Hit pages 0 and 1 (lock-free visited mark via metadata array).
         assert!(cache.get(0).is_some());
         assert!(cache.get(1).is_some());
 
-        // Insert two more: SIEVE evicts the un-hit 2 and 3 first.
         cache.insert(10, make_page(10));
         cache.insert(11, make_page(11));
 
@@ -3127,19 +2643,14 @@ mod tests {
         assert!(!cache.contains(3));
     }
 
-    /// ADR 0033 acceptance: under concurrent hits + eviction, no pinned
-    /// page is ever evicted, and dirty pages are never silently lost —
-    /// every dirty page that leaves the cache is returned for
-    /// writeback. Stress/loom-style: many threads hammer hits while
-    /// other threads drive insertions (and thus the eviction hand).
     #[test]
     fn test_concurrent_hits_never_evict_pinned_or_lose_dirty() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
 
         const CAP: u32 = 64;
-        const PINNED: u32 = 8; // pages 0..8 stay pinned for the whole run
-        const DIRTY: u32 = 8; // pages 8..16 are dirty
+        const PINNED: u32 = 8;
+        const DIRTY: u32 = 8;
         const HITTERS: usize = 6;
         const INSERTERS: usize = 4;
         const ROUNDS: usize = 4_000;
@@ -3155,12 +2666,9 @@ mod tests {
             cache.mark_dirty(p);
         }
 
-        // Count dirty pages handed back by insert() so we can prove no
-        // dirty data is silently dropped.
         let dirty_written_back = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
-        // Hitters: loop on the lock-free visited path until signalled.
         let mut hitters = Vec::with_capacity(HITTERS);
         for h in 0..HITTERS {
             let cache = Arc::clone(&cache);
@@ -3174,7 +2682,6 @@ mod tests {
             }));
         }
 
-        // Inserters: bounded churn that drives the eviction hand.
         let mut inserters = Vec::with_capacity(INSERTERS);
         for w in 0..INSERTERS {
             let cache = Arc::clone(&cache);
@@ -3184,11 +2691,8 @@ mod tests {
                 for i in 0..ROUNDS {
                     let id = base + i as u32;
                     if cache.insert(id, make_page(id)).is_some() {
-                        // insert only returns Some for a dirty victim.
                         dirty_written_back.fetch_add(1, Ordering::Relaxed);
                     }
-                    // Invariant checked mid-storm: pinned pages are
-                    // never evicted.
                     for p in 0..PINNED {
                         assert!(
                             cache.contains(p),
@@ -3199,7 +2703,6 @@ mod tests {
             }));
         }
 
-        // Inserters finish their bounded work; then stop the hitters.
         for h in inserters {
             h.join()
                 .expect("inserter thread panicked (invariant broke)");
@@ -3209,14 +2712,10 @@ mod tests {
             h.join().expect("hitter thread panicked (invariant broke)");
         }
 
-        // Pinned pages survived the entire storm.
         for p in 0..PINNED {
             assert!(cache.contains(p), "pinned page {p} missing after storm");
         }
 
-        // Dirty accounting: a dirty page still in the cache, plus any
-        // dirty victims handed back for writeback, must conserve the
-        // original dirty set — no dirty page silently vanished.
         let dirty_resident = (PINNED..PINNED + DIRTY)
             .filter(|&p| cache.contains(p))
             .count();
@@ -3225,23 +2724,8 @@ mod tests {
             "dirty pages lost: resident={dirty_resident} written_back={}",
             dirty_written_back.load(Ordering::Relaxed)
         );
-
-        // Note: we deliberately do NOT assert `len <= CAP`. The
-        // pre-existing fine-grained-lock `insert` checks length and
-        // evicts in separate steps, so concurrent inserters can
-        // transiently push a shard past capacity. ShardMeta's bounds
-        // guards make that overflow safe (over-capacity slots report
-        // "not visited" / TAG_EMPTY and drain first); enforcing a hard
-        // cap is out of scope for this lock-free-hit change.
     }
 
-    /// Legacy single-lock baseline used as a regression check for the
-    /// sharded `PageCache`. Mirrors the pre-shard cache shape: a single
-    /// `RwLock<HashMap<u32, Page>>` so every mutation serializes on one
-    /// writer. We only need the surface used by the concurrency test
-    /// (`insert` / `get`); keeping it minimal avoids accidentally
-    /// drifting toward the sharded design and silently flattening the
-    /// regression signal.
     mod legacy_baseline {
         use super::Page;
         use std::collections::HashMap;
@@ -3270,10 +2754,6 @@ mod tests {
         }
     }
 
-    /// Workload shared by both the sharded and legacy runs of the
-    /// concurrency property test below. Each worker churns through its
-    /// own disjoint `page_id` range so any contention seen between
-    /// workers is purely lock-induced, not data-induced.
     fn run_workload<F>(workers: usize, ops_per_worker: usize, run: F) -> std::time::Duration
     where
         F: Fn(u32, &Page) + Send + Sync + 'static + Clone,
@@ -3303,27 +2783,14 @@ mod tests {
 
     #[test]
     fn test_sharded_cache_scales_concurrently() {
-        // Property: with disjoint page_id ranges, 10 workers should
-        // beat 1 worker by a meaningful factor on the sharded cache,
-        // and the sharded cache should beat the legacy single-lock
-        // baseline at 10 workers (since the baseline serializes every
-        // mutation through one global RwLock).
-        //
-        // We assert "sub-linear scaling" in a deliberately loose form
-        // (parallel < 7x serial) so CI flakiness on busy runners
-        // doesn't false-positive. The legacy comparison is the
-        // stronger regression signal.
         use std::sync::Arc;
 
         const WORKERS: usize = 10;
         const OPS: usize = 5_000;
         const CAPACITY: usize = 200_000;
 
-        // Each case counts its fastest of three turns, so a turn that shared
-        // the processors with other tests doesn't decide.
         let mut fastest = [std::time::Duration::MAX; 3];
         for _ in 0..3 {
-            // Sharded: 1 worker baseline, then WORKERS parallel.
             for (case, workers) in [(0, 1), (1, WORKERS)] {
                 let sharded = Arc::new(PageCache::new(CAPACITY));
                 let took = run_workload(workers, OPS * WORKERS / workers, move |id, page| {
@@ -3333,7 +2800,6 @@ mod tests {
                 fastest[case] = fastest[case].min(took);
             }
 
-            // Legacy: WORKERS parallel.
             let legacy = Arc::new(legacy_baseline::LegacyPageCache::new(CAPACITY));
             let took = run_workload(WORKERS, OPS, move |id, page| {
                 legacy.insert(id, page.clone());
@@ -3348,8 +2814,6 @@ mod tests {
             sharded_serial, WORKERS, sharded_parallel, WORKERS, legacy_parallel
         );
 
-        // Sub-linear scaling: parallel must not be worse than ~7x the
-        // serial run. Linear (no scaling) would be ~10x.
         assert!(
             sharded_parallel.as_nanos() < sharded_serial.as_nanos() * 7,
             "sharded cache did not scale: 1w={:?} {}w={:?}",
@@ -3358,11 +2822,6 @@ mod tests {
             sharded_parallel
         );
 
-        // Regression check: sharded must beat the legacy single-lock
-        // baseline at WORKERS workers. We give the legacy a generous
-        // 1.2x cushion so a noisy CI box doesn't flip the assertion
-        // when both designs are within noise (would itself indicate a
-        // sharding regression worth investigating).
         assert!(
             sharded_parallel.as_nanos() * 12 < legacy_parallel.as_nanos() * 10,
             "sharded cache did not beat legacy baseline: sharded {}w={:?} legacy {}w={:?}",
@@ -3379,17 +2838,12 @@ mod tests {
         assert_eq!(BULK_WRITE_RING_PAGES, 1024);
         assert!(std::mem::align_of::<PageCacheShard>() >= 128);
 
-        // 8 shards × 8 pages/shard = 64-page cache.
-        // Fill 48 slots with hot OLTP working-set pages (6 per shard, leaving
-        // 2 ring slots per shard = 16 pages total = exact 256 KiB BulkRead ring).
         let cache = PageCache::new(64);
         for hot_id in 0..48_u32 {
             cache.insert(hot_id, make_page(hot_id));
-            assert!(cache.get(hot_id).is_some()); // mark hot in SIEVE
+            assert!(cache.get(hot_id).is_some());
         }
 
-        // Now run a 256-page cold sequential scan (4× the entire cache size!)
-        // using the 256 KiB BulkRead ring buffer.
         let mut ring = RingBufferContext::bulk_read();
         assert_eq!(ring.max_pages(), 16);
         for cold_id in 1000..1256_u32 {
@@ -3399,7 +2853,6 @@ mod tests {
                 .is_none());
         }
 
-        // Every single hot OLTP page must still be resident in the cache!
         let surviving_hot = (0..48_u32).filter(|&id| cache.contains(id)).count();
         assert_eq!(
             surviving_hot, 48,
@@ -3419,12 +2872,8 @@ mod tests {
         for cold_id in 500..508_u32 {
             cache.insert_if_absent_with_strategy(cold_id, make_page(cold_id), &mut ring);
         }
-        // An OLTP query hits page 500 while it sits at the head of the scan ring,
-        // flipping its SIEVE `visited` bit to true.
         assert!(cache.get(500).is_some());
 
-        // Scan continues for 64 more pages; page 500 must stay promoted in the
-        // hot cache rather than getting evicted by the ring.
         for cold_id in 508..572_u32 {
             cache.insert_if_absent_with_strategy(cold_id, make_page(cold_id), &mut ring);
         }
@@ -3457,14 +2906,10 @@ mod tests {
         assert_eq!(std::mem::align_of::<SlotStateLine>(), 128);
         let meta = ShardMeta::new(64);
         meta.occupy(7, 42);
-        // First hit transitions visited 0 -> 1 (returns true).
         assert!(meta.mark_visited_if_tagged(7, 42));
         assert!(meta.is_visited(7));
-        // Repeated hot hits see VISITED_BIT == 1 and skip the store (returns false).
         assert!(!meta.mark_visited_if_tagged(7, 42));
-        // Wrong tag is rejected without mutating state.
         assert!(!meta.mark_visited_if_tagged(7, 99));
-        // Vacate + re-occupy bumps generation and resets visited cleanly.
         meta.vacate(7);
         assert!(!meta.is_visited(7));
         assert!(!meta.mark_visited_if_tagged(7, 42));
@@ -3477,16 +2922,14 @@ mod tests {
     fn high_concurrency_16_and_32_thread_hot_hit_scaling_and_zero_lock_inversion() {
         use std::sync::{Arc, Barrier};
 
-        // 8,192 pages -> scales automatically to 128 independent 128B-aligned shards!
         let cache = Arc::new(PageCache::new(8_192));
         assert_eq!(cache.capacity(), 8_192);
         assert_eq!(cache.shard_count(), 128);
         assert!(std::mem::align_of::<PageCacheShard>() >= 128);
 
-        // Pre-populate 1,024 hot pages including a single ultra-hot B-tree root (page 1).
         for id in 1..=1_024_u32 {
             cache.insert(id, make_page(id));
-            assert!(cache.get(id).is_some()); // warm visited bit -> zero-RMW fast path
+            assert!(cache.get(id).is_some());
         }
         cache.reset_stats();
 
@@ -3502,8 +2945,6 @@ mod tests {
                 handles.push(std::thread::spawn(move || {
                     b.wait();
                     for step in 0..ops_per_thread {
-                        // Mix 25% ultra-hot single-root lookups (page 1) with 75%
-                        // distributed point reads across all 128 shards.
                         let pid = if step & 3 == 0 {
                             1
                         } else {
@@ -3530,7 +2971,6 @@ mod tests {
 
     #[test]
     fn small_capacity_contiguous_windows_achieve_full_occupancy() {
-        // Capacity 0 normalizes to 1 cleanly without underflow or shift panic.
         let zero_cache = PageCache::new(0);
         assert_eq!(zero_cache.capacity(), 1);
         assert_eq!(zero_cache.shard_count(), 1);
@@ -3613,7 +3053,6 @@ mod tests {
             assert_eq!(sum_cap, cap, "cap={cap} shard capacity sum mismatch");
             assert_eq!(cache.capacity(), cap);
 
-            // Insert `0..sc` and verify every single shard is directly reachable.
             for pid in 0..sc as u32 {
                 assert!(cache.insert(pid, make_page(pid)).is_none());
             }
@@ -3631,7 +3070,6 @@ mod tests {
     #[test]
     fn small_capacity_dirty_pinned_and_ring_eviction_consistency() {
         for cap in [3usize, 5, 6, 7] {
-            // 1. Dirty insert + pin protection + selective flush + unpin.
             let cache = PageCache::new(cap);
             for pid in 1..=cap as u32 {
                 assert!(cache.insert_dirty(pid, make_page(pid)).is_none());
@@ -3640,8 +3078,6 @@ mod tests {
             assert_eq!(cache.dirty_count(), cap);
             assert!(cache.pin(1));
 
-            // Insert one extra page: pinned page 1 must NEVER be evicted, and
-            // the evicted dirty victim must be returned losslessly.
             let extra = (cap as u32) + 1;
             let evicted = cache.insert_dirty(extra, make_page(extra));
             assert!(
@@ -3666,12 +3102,11 @@ mod tests {
             );
             assert_eq!(cache.dirty_count(), cap - 2);
 
-            // 2. BufferAccessStrategy clean ring recycling on small capacities.
             let ring_cache = PageCache::new(cap);
-            let hot_count = cap - 2; // leave 2 slots for CustomRing(2)
+            let hot_count = cap - 2;
             for hot_id in 0..hot_count as u32 {
                 assert!(ring_cache.insert(hot_id, make_page(hot_id)).is_none());
-                assert!(ring_cache.get(hot_id).is_some()); // mark visited=true
+                assert!(ring_cache.get(hot_id).is_some());
             }
             let mut read_ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(2));
             for cold_id in 100..124_u32 {
@@ -3694,7 +3129,6 @@ mod tests {
                 );
             }
 
-            // 3. BufferAccessStrategy dirty ring lossless victim accounting.
             let dirty_ring_cache = PageCache::new(cap);
             let mut write_ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(2));
             let mut evicted_dirty = 0usize;
@@ -3736,11 +3170,8 @@ mod tests {
 
     #[test]
     fn sieve_staggered_refault_rewind_recovers_working_set_shift_on_shard_and_public_cache() {
-        // 1. Exact 64-entry shard working-set shift: 1..=48 touched once, then
-        //    100 laps over 65..=96 (3,200 requests, half of shard capacity).
         let shift_keys: Vec<u32> = (65..=96).cycle().take(3_200).collect();
 
-        // Rollback switch disabled (stock SIEVE): hand stalls in suffix -> 0/3,200 hits.
         let (stock_hits, stock_stats) = run_shard_trace(false, 48, &shift_keys);
         assert_eq!(
             stock_hits, 0,
@@ -3749,7 +3180,6 @@ mod tests {
         assert_eq!(stock_stats.hand_rewinds, 0);
         assert_eq!(stock_stats.refault_rewind_hits, 0);
 
-        // Staggered 2-admission refault rewind enabled: recovers >= 3,000/3,200 hits.
         let (stagger_hits, stagger_stats) = run_shard_trace(true, 48, &shift_keys);
         assert!(
             stagger_hits >= 3_000,
@@ -3766,8 +3196,6 @@ mod tests {
             stagger_stats.hand_rewinds
         );
 
-        // 2. Public PageCache wrapper (8,192 slots / 128 shards -> 64 slots/shard),
-        //    keys spaced by 128 all hash to the same shard.
         let run_public_shift = |enabled: bool| -> (usize, CacheStats) {
             let cache = PageCache::new(8_192).with_refault_rewind(enabled);
             assert_eq!(cache.shard_count(), 128);
@@ -3806,7 +3234,6 @@ mod tests {
         assert!(pub_stagger_stats.hand_rewinds > 0);
         assert!(pub_stagger_stats.refault_rewind_hits > 0);
 
-        // 3. Zero-hit stall sweep across all critical prefix lengths.
         let short_shift: Vec<u32> = (65..=96).cycle().take(320).collect();
         for touch in [0, 16, 32, 33, 48, 56, 63, 64] {
             let (hits, _) = run_shard_trace(true, touch, &short_shift);
@@ -3819,8 +3246,6 @@ mod tests {
 
     #[test]
     fn sieve_staggered_refault_preserves_scan_resistance_and_bulk_ring_isolation() {
-        // 1. Scan-resistance control: 48 hot pages alternating with 64 rounds of
-        //    128 fresh one-pass cold scan pages (11,264 requests, 3,072 hot reads).
         let mut keys = Vec::with_capacity(64 * (48 + 128));
         for round in 0..64_u32 {
             keys.extend(1..=48);
@@ -3837,9 +3262,6 @@ mod tests {
         );
         assert_eq!(stagger_stats.refault_rewind_hits, 0);
 
-        // 2. BufferAccessStrategy::BulkRead ring isolation: even if a bulk scan
-        //    re-reads pages in a small cycle, bulk inserts never train or trigger
-        //    SIEVE refault hand rewinds.
         let cache = PageCache::new(64).with_refault_rewind(true);
         for hot in 0..48_u32 {
             assert!(cache.insert(hot, make_page(hot)).is_none());
@@ -3864,9 +3286,6 @@ mod tests {
 
     #[test]
     fn sieve_staggered_refault_defeats_period_65_noise_alias_and_invalidation_rules() {
-        // 1. Period-65 (and neighboring 63..=67) one-off noise at both ends of
-        //    the sample period: jittered lifetime + staggered 2nd sample prevents
-        //    fixed-period blind spots while stock stalls at 0/2,048.
         for period in [63_u32, 64, 65, 66, 67] {
             let keys: Vec<u32> = (0..2_048_u32)
                 .map(|i| {
@@ -3890,7 +3309,6 @@ mod tests {
             assert!(stagger_stats.hand_rewinds > 0);
         }
 
-        // 2. Rollback env parser semantics.
         for truthy in ["1", "true", "TRUE", "yes", "On", " 1 "] {
             assert!(parse_refault_rewind_disabled_flag(truthy));
         }
@@ -3898,20 +3316,15 @@ mod tests {
             assert!(!parse_refault_rewind_disabled_flag(falsy));
         }
 
-        // 3. Explicit remove / retarget / clear invalidate sampled page IDs so
-        //    reused or explicitly invalidated pages never trigger false rewinds.
         let shard = PageCacheShard::new(8).with_refault_rewind(true);
         for k in 1..=8_u32 {
             assert!(shard.insert(k, make_page(k)).is_none());
         }
-        // Trigger first eviction with incoming=100 -> captures sample_a=100.
         assert!(shard.insert(100, make_page(100)).is_none());
         assert!(cache_lock(&shard.hand).countdown > 0);
-        // Explicit removal of sampled page 100 invalidates the sample window.
         assert!(shard.remove(100).is_some());
         assert_eq!(cache_lock(&shard.hand).countdown, 0);
 
-        // Retarget clears sample windows and maintenance never trains refaults.
         let cache = PageCache::new(16).with_refault_rewind(true);
         for k in 0..24_u32 {
             let _ = cache.insert(k, make_page(k));
@@ -4024,7 +3437,6 @@ mod tests {
         }
         let _guard = ResetGuard;
 
-        // 1. Enabled path increments process-wide scan-ring telemetry.
         TEST_SCAN_RING_DISABLED.with(|cell| cell.set(Some(false)));
         let before = scan_ring_stats_snapshot();
         assert!(before.enabled);
@@ -4051,7 +3463,6 @@ mod tests {
         assert!(after.protected_hot_pages_total > before.protected_hot_pages_total);
         assert!(after.bulk_write_pages_total >= before.bulk_write_pages_total + 13);
 
-        // 2. Rollback switch routes strategy calls through stock Normal SIEVE.
         TEST_SCAN_RING_DISABLED.with(|cell| cell.set(Some(true)));
         assert!(!scan_ring_strategy_enabled());
         assert!(!scan_ring_stats_snapshot().enabled);
@@ -4141,7 +3552,6 @@ mod tests {
             shard.insert(id, p);
         }
 
-        // Miss: callback runs 0 times, miss counter increments.
         let mut miss_calls = 0usize;
         assert_eq!(
             shard.with_page(99, |p| {
@@ -4153,7 +3563,6 @@ mod tests {
         assert_eq!(miss_calls, 0);
         assert_eq!(shard.stats().misses, 1);
 
-        // Normal hit: callback runs exactly once and marks SIEVE visited.
         let mut hit_calls = 0usize;
         let byte = shard.with_page(0, |p| {
             hit_calls += 1;
@@ -4163,13 +3572,10 @@ mod tests {
         assert_eq!(hit_calls, 1);
         assert_eq!(shard.stats().hits, 1);
 
-        // Page 0 was visited; inserting page 4 must evict unvisited page 1, keeping 0.
         shard.insert(4, make_page(4));
         assert!(shard.contains(0));
         assert!(!shard.contains(1));
 
-        // BulkRead parity on sharded PageCache: with_page_with_strategy does NOT
-        // mark SIEVE visited and increments protected_hot_pages identically to get_with_strategy.
         let cache = PageCache::new(4);
         for id in 0..4_u32 {
             cache.insert(id, make_page(id));
@@ -4185,7 +3591,6 @@ mod tests {
         );
         assert_eq!(bulk_calls, 1);
         assert_eq!(ring.protected_hot_pages(), 1);
-        // Because BulkRead did not set visited on page 0, shard-0 eviction evicts 0.
         let _ = cache.insert(4, make_page(4));
         assert!(!cache.contains(0));
     }
@@ -4200,7 +3605,6 @@ mod tests {
             p.set_lsn(u64::from(id) * 100);
             cache.insert(id, p);
         }
-        // Pin pages 1..=4 so they can never be evicted under writer churn.
         for id in 1..=4_u32 {
             assert!(cache.pin(id));
         }
@@ -4304,14 +3708,11 @@ mod tests {
         for id in 10..26u32 {
             assert!(cache.insert(id, make_page(id)).is_none());
         }
-        // Touch a specific non-contiguous subset so SIEVE marks them visited (hot).
         let hot_set = [23u32, 11, 19, 14];
         for &id in &hot_set {
             assert!(cache.get(id).is_some());
         }
-        // Requesting exactly 4 hot pages must return those 4 visited pages sorted ascending.
         assert_eq!(cache.hot_page_ids(4), vec![11, 14, 19, 23]);
-        // Requesting more fills the remainder from warm resident pages, still sorted & bounded.
         let top_eight = cache.hot_page_ids(8);
         assert_eq!(top_eight.len(), 8);
         assert!(top_eight.windows(2).all(|w| w[0] < w[1]));
@@ -4319,17 +3720,13 @@ mod tests {
             assert!(top_eight.contains(&id));
         }
 
-        // `insert_prewarmed` fills spare capacity, never overwrites existing pages,
-        // and never evicts once full.
         let cold = PageCache::new(4);
         assert!(cold.insert_prewarmed(10, make_page(10)));
         assert!(cold.insert_prewarmed(11, make_page(11)));
-        // Duplicate insert must not overwrite an existing entry.
         let mut modified = make_page(10);
         modified.set_lsn(999);
         assert!(!cold.insert_prewarmed(10, modified));
         assert_eq!(cold.with_page(10, Page::lsn), Some(0));
-        // Fill remaining slots (single-shard or multi-shard capacity = 4).
         let mut inserted = 2usize;
         for id in 12..32u32 {
             if cold.insert_prewarmed(id, make_page(id)) {
@@ -4338,7 +3735,6 @@ mod tests {
         }
         assert!(inserted <= 4);
         assert_eq!(cold.len(), inserted);
-        // Existing prewarmed pages were never evicted.
         assert!(cold.contains(10));
         assert!(cold.contains(11));
         assert_eq!(cold.stats().evictions, 0);
@@ -4401,7 +3797,6 @@ mod tests {
         };
 
         assert_exact(&cache);
-        // Inserts + duplicate updates
         for id in 0..40u32 {
             cache.insert(id, make_page(id));
         }
@@ -4411,32 +3806,27 @@ mod tests {
         }
         assert_exact(&cache);
 
-        // Prewarmed inserts (both absent and duplicate)
         for id in 35..55u32 {
             let _ = cache.insert_prewarmed(id, make_page(id));
         }
         assert_exact(&cache);
 
-        // SIEVE evictions under capacity overflow
         for id in 55..140u32 {
             let _ = cache.insert(id, make_page(id));
         }
         assert_exact(&cache);
 
-        // Ring buffer strategy evictions (evict_ring_victim)
         let mut ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(4));
         for id in 200..220u32 {
             let _ = cache.insert_if_absent_with_strategy(id, make_page(id), &mut ring);
         }
         assert_exact(&cache);
 
-        // Explicit removals (present and absent)
         for id in 100..230u32 {
             let _ = cache.remove(id);
         }
         assert_exact(&cache);
 
-        // Retarget shrink evictions
         for id in 300..364u32 {
             let _ = cache.insert(id, make_page(id));
         }
@@ -4444,7 +3834,6 @@ mod tests {
         cache.retarget(16);
         assert_exact(&cache);
 
-        // Full clear
         cache.clear();
         assert_exact(&cache);
         assert_eq!(cache.len(), 0);

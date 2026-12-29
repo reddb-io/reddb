@@ -1,4 +1,3 @@
-//! Foreground handles own periodic workers and drain them before releasing storage.
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Weak,
@@ -29,8 +28,6 @@ pub(super) struct RuntimeBackgroundTasks {
 }
 
 impl RuntimeBackgroundTasks {
-    /// Without `enabled` the handle is stopped from the start, so no worker
-    /// ever runs.
     pub(super) fn new(enabled: bool) -> Self {
         let tasks = Self::default();
         tasks.stopped.store(!enabled, Ordering::Release);
@@ -98,11 +95,6 @@ impl RuntimeBackgroundTasks {
         Some(queue)
     }
 
-    /// Coalesce an eligible volume-only first-publication intent onto a single
-    /// lazy background worker per runtime so foreground statements never take
-    /// `vault_publication_lock` for initial table staging (`M-14` Stage 1).
-    ///
-    /// Returns `Err(handoff)` if background tasks are already stopped.
     pub(super) fn enqueue_first_publication(
         &self,
         inner: &Arc<RuntimeInner>,
@@ -120,9 +112,6 @@ impl RuntimeBackgroundTasks {
         Ok(())
     }
 
-    /// Coalesce an eligible volume-only post-publication delta intent onto the
-    /// same lazy background worker so foreground statements never stall on
-    /// off-lock delta preparation (`M-14` `c3`).
     pub(super) fn enqueue_volume_delta(
         &self,
         inner: &Arc<RuntimeInner>,

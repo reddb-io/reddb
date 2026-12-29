@@ -33,8 +33,6 @@ fn legacy_table_catalog_preserves_model_schema_and_count_after_cold_reopen() {
         runtime.checkpoint().expect("persist ordinary fixture");
         legacy_physical_indexes(&runtime)
     };
-    // The legacy profile creates a native paged file. Explicit bounded
-    // residency currently opens that file through the standalone profile.
     let cold_options = RedDBOptions::persistent(directory.path().join("catalog.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(true);
@@ -224,8 +222,6 @@ fn cold_catalog_propagates_corruption_instead_of_reporting_an_empty_collection()
         fenced.to_string().contains("proof mutation failed"),
         "{fenced}"
     );
-    // Restoring bytes cannot clear a failed generation proof in a live tree.
-    // Reopen the prepared file through the default path and verify the catalog.
     drop(manager);
     drop(store);
     drop(runtime);

@@ -1,5 +1,3 @@
-//! Admitted direct-scan encoding. No storage sampling occurs in row callbacks.
-
 use super::*;
 use crate::runtime::memory_admission::QueryBufferReservation;
 use crate::runtime::memory_buffers::{GrowingQueryBuffer, QueryBufferError};
@@ -171,8 +169,6 @@ pub(super) fn buffer_error(error: QueryBufferError) -> BinaryQueryResponse {
     .into()
 }
 
-/// WireColumn owns up to two Arc<str> allocations plus its vector slot. Leave
-/// room for both Arc headers and alignment without trusting short-name hints.
 pub(super) fn column_bytes(name: &str, source: &str) -> usize {
     std::mem::size_of::<WireColumn>()
         .saturating_add(name.len())
@@ -227,8 +223,6 @@ pub(super) fn query_columns_bytes(
                     },
                 alias,
             } => column_bytes(alias.as_deref().unwrap_or(column), column),
-            // The resolver reserves one vector slot per projection item even
-            // when a field is not represented by this direct wire projection.
             _ => std::mem::size_of::<WireColumn>(),
         })
         .fold(0, usize::saturating_add)

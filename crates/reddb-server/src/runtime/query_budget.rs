@@ -1,6 +1,3 @@
-//! Cooperative query budgets and transport cancellation checkpoints. Blocking
-//! work without checkpoints is not preempted. DML observes cancellation while
-//! scanning and preparing, then defers it after durable publication begins.
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -27,10 +24,6 @@ thread_local! {
 }
 thread_local! { static DURABLE_PUBLICATION_DEPTH: Cell<u32> = const { Cell::new(0) }; }
 
-/// Cancellation shared by an asynchronous transport deadline and the
-/// synchronous query worker it spawned. The worker installs a scope before
-/// dispatch; materialized-read checkpoints then observe cancellation even
-/// when no operator duration limit was configured.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RequestCancellation {
     cancelled: Arc<AtomicBool>,
@@ -55,16 +48,11 @@ impl RequestCancellation {
     }
 }
 
-/// Thread-affine guard keeping the shared cancellation allocation installed in
-/// the worker's request context and restoring any enclosing context on drop.
 pub(crate) struct RequestCancellationScope {
     previous: Option<Arc<AtomicBool>>,
     _thread: PhantomData<Rc<()>>,
 }
 
-/// Defers cooperative cancellation after a mutation crosses its final durable
-/// publication boundary. Returning a timeout from inside a multi-chunk publish
-/// could otherwise expose only a prefix of the statement.
 pub(crate) struct DurablePublicationScope {
     _thread: PhantomData<Rc<()>>,
 }
@@ -82,9 +70,6 @@ impl Drop for DurablePublicationScope {
     }
 }
 
-/// Establish the last cancellation checkpoint before durable mutation work.
-/// Once this succeeds, callers must finish publication atomically even if the
-/// transport deadline fires while storage or index maintenance is in flight.
 pub(crate) fn begin_durable_publication() -> RedDBResult<DurablePublicationScope> {
     charge(0)?;
     DURABLE_PUBLICATION_DEPTH.with(|depth| {
@@ -189,12 +174,6 @@ pub(crate) fn active() -> bool {
     CURRENT.with(|slot| slot.get().is_some())
 }
 
-/// Lightweight, thread-safe snapshot of the active request cancellation flag
-/// and query duration deadline. Fast-path executors (parallel scans, radix
-/// aggregations, direct table joins) capture this once on entry and poll it
-/// periodically inside worker threads so transport cancellation (`CancelRequest`,
-/// HTTP disconnects) and `max_query_duration` are honored without disabling
-/// multi-core / cache-resident execution in server mode.
 #[derive(Clone)]
 pub(crate) struct QueryCancellationHandle {
     cancelled: Option<Arc<AtomicBool>>,
@@ -316,8 +295,6 @@ fn result_limit_error(maximum: u64) -> RedDBError {
     ))
 }
 
-/// Account rows individually before constructing a complete JSON envelope.
-/// This bounds serialization buffers, not every executor's intermediate heap.
 pub(super) fn check_result(
     limits: &ResourceLimits,
     result: &RuntimeQueryResult,
@@ -358,7 +335,6 @@ pub(super) fn check_result(
     Ok(())
 }
 
-// Transport-neutral core: presentation adds its own bounded descriptor/envelope.
 fn empty_payload(result: &RuntimeQueryResult) -> crate::json::Value {
     crate::json!({
         "query": result.query.clone(),
@@ -815,7 +791,6 @@ mod tests {
                         FROM j_items i INNER JOIN j_orgs o ON i.org_id = o.id \
                         WHERE i.score > 50.0 GROUP BY o.plan ORDER BY o.plan";
 
-        // Active uncancelled RequestCancellation must allow the fast path and match exact SQL results.
         let cancellation = RequestCancellation::new();
         {
             let _scope = cancellation.install();
@@ -858,7 +833,6 @@ mod tests {
                 Some(&reddb_types::Value::Float(75.0))
             );
 
-            // Empty-match grouped returns 0 rows; empty-match scalar aggregate returns 1 zero/NULL row.
             let empty_grouped = runtime
                 .execute_query(
                     "SELECT o.plan, COUNT(*) AS cnt FROM j_items i INNER JOIN j_orgs o \
@@ -884,8 +858,6 @@ mod tests {
             );
         }
 
-        // Cancelled RequestCancellation must abort both direct join agg and parallel GROUP BY
-        // (use distinct predicates so in-memory result_blob_cache cannot short-circuit execution).
         cancellation.cancel();
         {
             let _scope = cancellation.install();

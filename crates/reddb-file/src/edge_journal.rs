@@ -1,33 +1,3 @@
-//! ADR 0046 / ADR 0089 bounded segmented device journal over [`VfsFile`].
-//!
-//! This module implements a fixed-capacity, preallocated, crash-safe offline
-//! ring journal designed for constrained edge devices (including
-//! `default-features = false` MCU builds) and gateways:
-//! - **Zero dynamic file growth**: full `total_capacity_bytes` is reserved at
-//!   creation; writes never extend past `total_capacity_bytes`.
-//! - **Explicit physical headroom split**: at least `reserved_percent`% (default
-//!   20%, min 10%, max 50%) and at least 8 KiB for the dual A/B control
-//!   superblocks are permanently reserved and never allocated to sample
-//!   segments, ensuring receipt persistence and loss-counter updates succeed
-//!   even when the sample ring is 100% full.
-//! - **Zero silent overwrite of unacknowledged data**: when all segments hold
-//!   samples with `sequence > durable_receipt_seq`, `append` increments
-//!   `dropped_samples_total`, persists it into the reserved superblock region,
-//!   and returns [`EdgeJournalError::BufferFull`].
-//! - **Two-phase receipt reclamation**: `apply_custody_receipt` persists the
-//!   monotonic `durable_receipt_seq` floor to the alternating superblock slot +
-//!   `sync_all()` FIRST, and ONLY AFTER that barrier succeeds reclaims segments
-//!   whose `last_seq <= durable_receipt_seq`.
-//!
-//! # Back-of-the-envelope performance sketch (`STYLE.md` Â§6)
-//! - Steady-state `append`: 1 sequential record write + 1 alternating 64 B
-//!   segment header write (no superblock rewrite per sample).
-//! - `flush` / `append_durable`: 1 data `sync_all` + 1 alternating 4 KiB
-//!   superblock write + 1 control `sync_all` (2 barriers per batch).
-//! - `apply_custody_receipt`: 1 superblock write + `sync_all` for durable
-//!   receipt floor, then 1 superblock write + `sync_all` + header invalidation
-//!   for reclaimed segments.
-
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, SeekFrom};
@@ -35,48 +5,34 @@ use std::sync::Mutex;
 
 use crate::vfs::VfsFile;
 
-/// Size of each control superblock slot in bytes (4 KiB flash erase block).
 pub const EDGE_JOURNAL_SUPERBLOCK_BYTES: u64 = 4096;
 const EDGE_JOURNAL_SUPERBLOCK_BYTES_USIZE: usize = 4096;
 
-/// Combined size of dual A/B control superblocks (Slot A at 0, Slot B at 4096).
 pub const EDGE_JOURNAL_CONTROL_REGION_BYTES: u64 = EDGE_JOURNAL_SUPERBLOCK_BYTES * 2;
 
-/// Flash erase-block alignment for the start of the segment data region.
 pub const EDGE_JOURNAL_ALIGNMENT_BYTES: u64 = 4096;
 
-/// Default reserved storage headroom percentage (ADR 0089).
 pub const EDGE_JOURNAL_RESERVED_PERCENT_DEFAULT: u8 = 20;
 
-/// Minimum permitted reserved storage headroom percentage.
 pub const EDGE_JOURNAL_RESERVED_PERCENT_MIN: u8 = 10;
 
-/// Maximum permitted reserved storage headroom percentage.
 pub const EDGE_JOURNAL_RESERVED_PERCENT_MAX: u8 = 50;
 
-/// Default segment size in bytes (64 KiB).
 pub const EDGE_JOURNAL_SEGMENT_SIZE_BYTES_DEFAULT: u32 = 64 * 1024;
 
-/// Minimum permitted segment size in bytes (4 KiB).
 pub const EDGE_JOURNAL_SEGMENT_SIZE_BYTES_MIN: u32 = 4096;
 
-/// Minimum number of ring segments required for bounded reclamation.
 pub const EDGE_JOURNAL_SEGMENTS_MIN: u32 = 2;
 
-/// Size of one segment header copy (dual A/B header slots per segment).
 pub const EDGE_JOURNAL_SEGMENT_HEADER_SLOT_BYTES: usize = 64;
 
-/// Total bytes at the start of each segment occupied by dual A/B segment headers.
 pub const EDGE_JOURNAL_SEGMENT_HEADER_REGION_BYTES: usize =
     EDGE_JOURNAL_SEGMENT_HEADER_SLOT_BYTES * 2;
 
-/// Fixed per-record header size in bytes.
 pub const EDGE_JOURNAL_RECORD_HEADER_BYTES: usize = 40;
 
-/// Fixed per-record CRC32 trailer size in bytes.
 pub const EDGE_JOURNAL_RECORD_TRAILER_BYTES: usize = 4;
 
-/// Total framing overhead added to each sample payload inside a segment.
 pub const EDGE_JOURNAL_RECORD_OVERHEAD_BYTES: usize =
     EDGE_JOURNAL_RECORD_HEADER_BYTES + EDGE_JOURNAL_RECORD_TRAILER_BYTES;
 
@@ -104,7 +60,6 @@ const _: () = {
     );
 };
 
-/// Configuration for a fixed-capacity [`EdgeJournal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeJournalConfig {
     pub total_capacity_bytes: u64,
@@ -113,8 +68,6 @@ pub struct EdgeJournalConfig {
 }
 
 impl EdgeJournalConfig {
-    /// Construct a configuration with ADR 0089 defaults (20% reserved headroom,
-    /// 64 KiB segments).
     pub const fn new(total_capacity_bytes: u64) -> Self {
         Self {
             total_capacity_bytes,
@@ -123,7 +76,6 @@ impl EdgeJournalConfig {
         }
     }
 
-    /// Compute and validate the deterministic physical layout for this config.
     pub fn layout(&self) -> Result<EdgeJournalLayout, EdgeJournalError> {
         if !(EDGE_JOURNAL_RESERVED_PERCENT_MIN..=EDGE_JOURNAL_RESERVED_PERCENT_MAX)
             .contains(&self.reserved_percent)
@@ -203,7 +155,6 @@ impl EdgeJournalConfig {
         })
     }
 
-    /// Maximum single sample payload byte length that fits inside one segment.
     pub fn max_record_payload_bytes(&self) -> Result<usize, EdgeJournalError> {
         let segment_size_usize = usize::try_from(self.segment_size_bytes).map_err(|_| {
             EdgeJournalError::InvalidConfig {
@@ -220,7 +171,6 @@ impl EdgeJournalConfig {
     }
 }
 
-/// Verified physical budget and segment geometry of an [`EdgeJournal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeJournalLayout {
     pub total_capacity_bytes: u64,
@@ -247,7 +197,6 @@ impl EdgeJournalLayout {
     }
 }
 
-/// One sample read from an [`EdgeJournal`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalSample {
     pub generation: u64,
@@ -256,7 +205,6 @@ pub struct JournalSample {
     pub payload: Vec<u8>,
 }
 
-/// Result of applying a custody receipt to an [`EdgeJournal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReclaimOutcome {
     pub durable_receipt_seq: u64,
@@ -265,7 +213,6 @@ pub struct ReclaimOutcome {
     pub reclaimed_bytes: u64,
 }
 
-/// Point-in-time health, capacity, and progress statistics for an [`EdgeJournal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeJournalStats {
     pub generation: u64,
@@ -283,7 +230,6 @@ pub struct EdgeJournalStats {
     pub unacked_sample_count: u64,
 }
 
-/// Errors returned by [`EdgeJournal`] operations.
 #[derive(Debug)]
 pub enum EdgeJournalError {
     InvalidConfig {
@@ -663,7 +609,6 @@ struct SegmentMeta {
     valid_bytes: u32,
 }
 
-/// Fixed-capacity bounded segmented device journal over [`VfsFile`].
 pub struct EdgeJournal<F: VfsFile> {
     file: Mutex<F>,
     layout: EdgeJournalLayout,
@@ -684,8 +629,6 @@ pub struct EdgeJournal<F: VfsFile> {
 }
 
 impl<F: VfsFile> EdgeJournal<F> {
-    /// Create a new preallocated bounded journal on a blank file or recover an
-    /// existing journal from its dual A/B superblocks and active segments.
     pub fn create_or_open(
         mut file: F,
         config: EdgeJournalConfig,
@@ -823,12 +766,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         Ok(journal)
     }
 
-    /// Append one sample record to the bounded journal and return its strictly
-    /// monotonic sequence number.
-    ///
-    /// Never overwrites unacknowledged data: if all ring segments are occupied,
-    /// increments and persists `dropped_samples_total` and returns
-    /// [`EdgeJournalError::BufferFull`].
     pub fn append(&mut self, event_time_ns: i64, payload: &[u8]) -> Result<u64, EdgeJournalError> {
         if payload.len() > self.max_payload_bytes {
             return Err(EdgeJournalError::RecordTooLarge {
@@ -879,14 +816,10 @@ impl<F: VfsFile> EdgeJournal<F> {
         Ok(seq)
     }
 
-    /// Sync all pending segment writes and persist the updated control
-    /// superblock to the alternating A/B slot.
     pub fn flush(&mut self) -> Result<(), EdgeJournalError> {
         self.persist_superblock()
     }
 
-    /// Append one sample record, sync segment data, and persist the updated
-    /// control superblock durably.
     pub fn append_durable(
         &mut self,
         event_time_ns: i64,
@@ -897,8 +830,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         Ok(seq)
     }
 
-    /// Read a bounded resumable batch of samples with `sequence > after_seq`
-    /// in strictly increasing sequence order while appends continue.
     pub fn read_batch(
         &self,
         after_seq: u64,
@@ -971,11 +902,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         Ok(samples)
     }
 
-    /// Apply a custody receipt for `receipt_generation` through `contiguous_seq`.
-    ///
-    /// Persists the updated `durable_receipt_seq` floor to the alternating
-    /// superblock slot + `sync_all()` FIRST, and ONLY AFTER that barrier
-    /// succeeds reclaims segments whose `last_seq <= durable_receipt_seq`.
     pub fn apply_custody_receipt(
         &mut self,
         receipt_generation: u64,
@@ -990,7 +916,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         )
     }
 
-    /// Apply a custody receipt with explicit gateway custody metadata.
     pub fn apply_custody_receipt_with_tier(
         &mut self,
         receipt_generation: u64,
@@ -1015,7 +940,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             });
         }
 
-        // Phase 1: durably persist the monotonic receipt floor BEFORE any reclamation.
         let receipt_advanced = contiguous_seq > self.durable_receipt_seq;
         if receipt_advanced {
             let mut candidate = self.build_superblock(
@@ -1034,7 +958,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             self.receipt_custody_is_gateway = custody_is_gateway;
         }
 
-        // Phase 2: reclaim only segments completely covered by `durable_receipt_seq`.
         let (reclaimed_segments, reclaimed_bytes) = self.reclaim_covered_segments()?;
         self.assert_invariants();
         Ok(ReclaimOutcome {
@@ -1066,8 +989,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             self.tail_segment_index
         };
 
-        // Persist updated ring pointers BEFORE zeroing reclaimed headers so a crash
-        // before this barrier leaves every active segment header intact for replay.
         let mut reclaim_sb = self.build_superblock(
             self.control_epoch
                 .checked_add(1)
@@ -1089,7 +1010,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         self.head_segment_index = new_head;
         self.tail_segment_index = new_tail;
 
-        // Zero reclaimed segment header regions + first record magic sentinel.
         let zero_head = [0u8; EDGE_JOURNAL_SEGMENT_HEADER_REGION_BYTES + 4];
         {
             let mut file = self.lock_file()?;
@@ -1110,9 +1030,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         Ok((reclaim_count_u32, reclaimed_bytes))
     }
 
-    /// Start a fresh stream generation (`generation += 1`, `next_seq = 1`,
-    /// `durable_receipt_seq = 0`), clearing active segments so receipts from
-    /// any previous generation can never authorize eviction of new samples.
     pub fn reset_new_generation(&mut self) -> Result<u64, EdgeJournalError> {
         let new_generation = self
             .generation
@@ -1120,8 +1037,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             .ok_or(EdgeJournalError::SequenceOverflow)?;
         let old_indices: Vec<u32> = self.segments.iter().map(|s| s.segment_index).collect();
 
-        // Persist the new generation superblock FIRST so a crash cannot expose
-        // zeroed headers under the previous generation.
         let mut reset_sb = self.build_superblock(
             self.control_epoch
                 .checked_add(1)
@@ -1166,7 +1081,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         Ok(new_generation)
     }
 
-    /// Snapshot current journal capacity, sequence, receipt, and loss counters.
     pub fn stats(&self) -> EdgeJournalStats {
         let active_segments = u32::try_from(self.segments.len())
             .expect("invariant: active segments bounded by segment_count");
@@ -1190,12 +1104,10 @@ impl<F: VfsFile> EdgeJournal<F> {
         }
     }
 
-    /// Return the verified physical layout of this journal.
     pub const fn layout(&self) -> EdgeJournalLayout {
         self.layout
     }
 
-    /// Unwrap the underlying [`VfsFile`] handle.
     pub fn into_inner(self) -> Result<F, EdgeJournalError> {
         self.file
             .into_inner()
@@ -1561,9 +1473,6 @@ fn recover_one_segment<F: VfsFile>(
                     .ok_or(EdgeJournalError::SequenceOverflow)?;
             }
             None => {
-                // Only an un-synced tail record (`expected_seq >= sb.next_seq`) in the
-                // active tail segment may be torn by a power cut; damage to any committed
-                // record (`expected_seq < sb.next_seq`) fails closed.
                 if is_tail && expected_seq >= sb.next_seq {
                     break;
                 }

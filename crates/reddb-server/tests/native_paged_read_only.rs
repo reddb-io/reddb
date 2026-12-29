@@ -1,4 +1,3 @@
-//! Native read-only recovery must never publish to the source tree.
 use reddb_server::api::DurabilityMode;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use std::collections::BTreeMap;
@@ -28,7 +27,6 @@ fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, ([u8; 32], std::time::SystemTime
         for entry in std::fs::read_dir(path).expect("source directory") {
             let entry = entry.expect("source entry");
             let path = entry.path();
-            // Query the path itself: Windows directory entries can retain stale mtimes.
             let metadata = std::fs::metadata(&path).expect("source metadata");
             let bytes = if metadata.is_dir() {
                 Vec::new()
@@ -173,7 +171,6 @@ fn native_paged_crash_fixture() {
     runtime
         .execute_query("INSERT INTO samples (id, payload) VALUES (3, 'new')")
         .expect("committed insert");
-    // Grouped durability has acknowledged the WAL. Skip Drop/checkpoint.
     std::process::exit(0);
 }
 
@@ -256,8 +253,6 @@ fn native_paged_read_only_needs_no_writable_files_or_wal() {
         }
     }
     let mut config = options(&path, false).with_read_only(true);
-    // A read-only copy must not start a replication spool even if the writer's
-    // primary configuration was reused by the operator.
     config.replication = reddb_server::replication::ReplicationConfig::primary();
     let opened = RedDBRuntime::with_options(config);
     for (file, original) in permissions {
@@ -313,7 +308,6 @@ fn native_paged_read_only_does_not_start_replica_apply() {
     verify(&reader, false);
     drop(reader);
     assert_eq!(tree_bytes(directory.path()), before);
-    // A spawned replica loop would retain the runtime and its shared file lock.
     let writer =
         RedDBRuntime::with_options(options(&path, false)).expect("reader released its lock");
     drop(writer);

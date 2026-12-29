@@ -56,7 +56,6 @@ pub(in crate::runtime) fn bind_outer_row(
     })
 }
 
-/// `inner` with `value` in place of each column of the outer row.
 pub(in crate::runtime) fn replace_outer_columns(
     left: &TableQuery,
     inner: &TableQuery,
@@ -156,8 +155,6 @@ pub(super) fn execute_lateral_join(
     let mut output = Vec::new();
     for row in &left_rows {
         crate::runtime::function_budget::charge(1)?;
-        // The derived SELECT inherits the statement's snapshot and goes
-        // through the usual privilege, column authorization and RLS gates.
         let bound = QueryExpr::Table(bind_outer_row(left, inner, row)?);
         let right_rows = runtime.execute_query_expr(bound)?.result.records;
         let unmatched = right_rows.is_empty() && matches!(query.join_type, JoinType::LeftOuter);

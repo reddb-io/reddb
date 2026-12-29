@@ -6,8 +6,6 @@ fn vector_exact_default_matches_full_precision_oracle_beyond_rerank_window() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     rt.execute_query("CREATE VECTOR embeddings DIM 2 METRIC cosine")
         .expect("collection");
-    // More than the old k*32 candidates, with close directions and the best
-    // vector inserted last. Metadata selectivity changes the eligible winner.
     let mut vectors = Vec::new();
     for i in 0..160 {
         let angle = (160 - i) as f32 * 0.0007;
@@ -60,8 +58,6 @@ fn vector_exact_default_matches_full_precision_oracle_beyond_rerank_window() {
                 assert_eq!(stats.mode_executed, "exact");
                 assert!(!stats.index_used);
                 assert_eq!(stats.approximate_distance_evaluations, 0);
-                // The first search reads every eligible vector and stores a
-                // compact copy. Later ones skip vectors it rules out.
                 assert!(
                     (3..=oracle.len() as u64).contains(&stats.exact_distance_evaluations),
                     "{query}: {} of {}",
@@ -143,7 +139,6 @@ fn vector_exact_stream_preserves_snapshot_across_sealed_and_growing_segments() {
     rt.execute_query("COMMIT").expect("commit writer");
 
     set_current_connection_id(99810);
-    // A distinct cache key exercises the scan under the original snapshot.
     let result = rt
         .execute_query("VECTOR SEARCH stream_snapshot SIMILAR TO [1,0] MODE EXACT LIMIT 4")
         .expect("old snapshot read");
@@ -221,8 +216,6 @@ fn vector_exact_snapshot_hides_vectors_during_transactional_insert() {
         scope.spawn(|| {
             let _connection = ConnectionGuard;
             set_current_connection_id(99821);
-            // A substantial content payload widens the old save/get/stamp
-            // window. No timing assertion: every read must retain its view.
             let content = "w".repeat(65_536);
             let sql = format!("INSERT INTO publication_snapshot VECTOR (dense,content) VALUES ([0,1,0,0,0,0,0,0],'{content}')");
             barrier.wait();
@@ -235,7 +228,6 @@ fn vector_exact_snapshot_hides_vectors_during_transactional_insert() {
         });
         barrier.wait();
         for i in 1..=512 {
-            // A new vector each time prevents a cached result hiding a leak.
             let result = rt
                 .execute_query(&query_for(i as f32 / 100.0))
                 .expect("snapshot query");

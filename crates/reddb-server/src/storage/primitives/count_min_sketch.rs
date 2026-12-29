@@ -1,27 +1,11 @@
-//! Count-Min Sketch — Probabilistic Frequency Estimation
-//!
-//! Estimates the frequency of elements in a stream using a 2D array of counters.
-//! Always overestimates (never underestimates), with configurable accuracy.
-//!
-//! - `width` controls accuracy (larger = more precise)
-//! - `depth` controls confidence (more hash functions = lower error probability)
-//!
-//! Default: width=1000, depth=5 (~20KB memory
-
-/// Count-Min Sketch
 pub struct CountMinSketch {
-    /// 2D array: depth rows × width columns
     counters: Vec<Vec<u64>>,
-    /// Number of columns per row
     width: usize,
-    /// Number of rows (hash functions)
     depth: usize,
-    /// Total count of all increments
     total: u64,
 }
 
 impl CountMinSketch {
-    /// Create a new sketch with given width and depth
     pub fn new(width: usize, depth: usize) -> Self {
         Self {
             counters: vec![vec![0u64; width]; depth],
@@ -31,12 +15,10 @@ impl CountMinSketch {
         }
     }
 
-    /// Create with default parameters (width=1000, depth=5)
     pub fn default_size() -> Self {
         Self::new(1000, 5)
     }
 
-    /// Increment the count for an element by `count`
     pub fn add(&mut self, key: &[u8], count: u64) {
         for i in 0..self.depth {
             let idx = self.hash(key, i) % self.width;
@@ -45,7 +27,6 @@ impl CountMinSketch {
         self.total = self.total.saturating_add(count);
     }
 
-    /// Estimate the frequency of an element (minimum across all rows)
     pub fn estimate(&self, key: &[u8]) -> u64 {
         let mut min = u64::MAX;
         for i in 0..self.depth {
@@ -55,8 +36,6 @@ impl CountMinSketch {
         min
     }
 
-    /// Merge another sketch into this one (element-wise addition).
-    /// Both sketches must have the same dimensions.
     pub fn merge(&mut self, other: &CountMinSketch) -> bool {
         if self.width != other.width || self.depth != other.depth {
             return false;
@@ -70,22 +49,18 @@ impl CountMinSketch {
         true
     }
 
-    /// Total count across all increments
     pub fn total(&self) -> u64 {
         self.total
     }
 
-    /// Width (columns per row)
     pub fn width(&self) -> usize {
         self.width
     }
 
-    /// Depth (number of hash function rows)
     pub fn depth(&self) -> usize {
         self.depth
     }
 
-    /// Clear the sketch
     pub fn clear(&mut self) {
         for row in &mut self.counters {
             for cell in row.iter_mut() {
@@ -95,14 +70,12 @@ impl CountMinSketch {
         self.total = 0;
     }
 
-    /// Memory usage in bytes
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.depth * self.width * std::mem::size_of::<u64>()
             + self.depth * std::mem::size_of::<Vec<u64>>()
     }
 
-    /// Serialize to bytes: [width:4][depth:4][total:8][counters...]
     pub fn as_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(16 + self.depth * self.width * 8);
         buf.extend_from_slice(&(self.width as u32).to_le_bytes());
@@ -116,7 +89,6 @@ impl CountMinSketch {
         buf
     }
 
-    /// Deserialize from bytes
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 8 {
             return None;
@@ -153,7 +125,6 @@ impl CountMinSketch {
         })
     }
 
-    /// Hash function for row `i` — seeded FNV-1a
     fn hash(&self, key: &[u8], row: usize) -> usize {
         let seed = match row {
             0 => 0xcbf29ce484222325u64,
@@ -215,12 +186,10 @@ mod tests {
     fn test_cms_accuracy() {
         let mut cms = CountMinSketch::new(2000, 7);
 
-        // Insert known frequencies
         cms.add(b"hot", 1000);
         cms.add(b"warm", 100);
         cms.add(b"cold", 10);
 
-        // Add noise
         for i in 0..5000 {
             cms.add(format!("noise_{}", i).as_bytes(), 1);
         }
@@ -229,14 +198,11 @@ mod tests {
         let warm_est = cms.estimate(b"warm");
         let cold_est = cms.estimate(b"cold");
 
-        // Hot should be close to 1000 (may overestimate due to noise)
         assert!(hot_est >= 1000, "hot: {hot_est}");
         assert!(hot_est < 1100, "hot overestimate too high: {hot_est}");
 
-        // Warm should be at least 100
         assert!(warm_est >= 100, "warm: {warm_est}");
 
-        // Cold should be at least 10
         assert!(cold_est >= 10, "cold: {cold_est}");
     }
 
@@ -277,7 +243,6 @@ mod tests {
     fn test_cms_memory() {
         let cms = CountMinSketch::new(1000, 5);
         let mem = cms.memory_bytes();
-        // 1000 * 5 * 8 bytes = 40KB + overhead
         assert!(mem >= 40_000);
         assert!(mem < 50_000);
     }

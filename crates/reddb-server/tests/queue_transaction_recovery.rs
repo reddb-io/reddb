@@ -1,11 +1,3 @@
-//! B-584: a message that a committed transaction took out of a queue stays out
-//! after the process dies. The messages of a transaction that was rolled back,
-//! or was still open, stay in.
-//!
-//! B-619: the same for a message that is only on disk, after a checkpoint or a
-//! restart, and with several consumers at the same time. ROLLBACK also puts
-//! deliveries, attempts and retry delays back.
-
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -56,8 +48,6 @@ fn seed(rt: &RedDBRuntime) {
     rt.checkpoint().expect("baseline checkpoint");
 }
 
-/// Take the first two messages out (PURGE and TRUNCATE: all) and store a row,
-/// both in one transaction.
 fn change(rt: &RedDBRuntime, way: &str, name: &str) {
     let taken = if matches!(way, "ack" | "nack") {
         let read = exec(
@@ -105,8 +95,6 @@ fn change(rt: &RedDBRuntime, way: &str, name: &str) {
 
 fn child(path: &Path, primary: bool) -> ! {
     let rt = open(path, primary);
-    // One connection per transaction. The committed ones come last, so that
-    // nothing is written between them and the end of the process.
     for (number, (end, way)) in ENDS
         .iter()
         .flat_map(|end| WAYS.iter().map(move |way| (*end, *way)))
@@ -169,7 +157,6 @@ fn payloads(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
     found
 }
 
-/// The messages that wait for a consumer. Those in work aren't among them.
 fn messages(rt: &RedDBRuntime, name: &str) -> Vec<String> {
     payloads(rt, &format!("QUEUE PEEK {name} 10"))
 }
@@ -196,7 +183,6 @@ fn verify(rt: &RedDBRuntime, when: &str) {
         for way in WAYS {
             let name = queue(way, end);
             let committed = end == "commit";
-            // READ took two messages of `ack` and `nack` before the transaction.
             let working = if !committed && matches!(way, "ack" | "nack") {
                 2
             } else {
@@ -271,7 +257,6 @@ fn committed_queue_removals_survive_a_kill_of_a_primary() {
     survives_a_kill("committed_queue_removals_survive_a_kill_of_a_primary", true);
 }
 
-/// The server closes its files, so that every message is only on disk.
 fn restart(rt: RedDBRuntime, path: &Path, primary: bool) -> RedDBRuntime {
     rt.graceful_shutdown(false).expect("shutdown");
     drop(rt);
@@ -306,7 +291,6 @@ fn rollback_puts_messages_on_disk_back(primary: bool) {
         let cases: Vec<_> = ["work", "fanout", "versioned"]
             .iter()
             .flat_map(|kind| WAYS.iter().map(move |way| (*kind, *way)))
-            // ACK and NACK of a FANOUT queue are refused in a transaction.
             .filter(|(kind, way)| *kind != "fanout" || !matches!(*way, "ack" | "nack"))
             .collect();
         for (kind, way) in &cases {
@@ -322,7 +306,6 @@ fn rollback_puts_messages_on_disk_back(primary: bool) {
             let name = format!("{kind}_{way}");
             change(&rt, way, &name);
             set_current_connection_id(8200);
-            // Another connection sees nothing of the open transaction.
             let copies = length(&rt, &format!("{name}_to"));
             let during = length(&rt, &name);
             set_current_connection_id(8100);
@@ -375,8 +358,6 @@ fn queue_move_takes_messages_that_are_only_on_disk() {
     rt.graceful_shutdown(false).expect("shutdown");
 }
 
-/// The message that one open transaction took isn't given to anybody else. Its
-/// ROLLBACK puts it back, its COMMIT removes it once.
 #[test]
 fn a_queue_message_goes_to_one_consumer_while_a_transaction_is_open() {
     for on_disk in [false, true] {
@@ -452,8 +433,6 @@ const DELIVERY_WAYS: [&str; 13] = [
     "move",
 ];
 
-/// Everything that the queue stores: groups, deliveries with their consumer and
-/// deadline, attempts, messages and retry delays.
 fn stored(rt: &RedDBRuntime, name: &str) -> Vec<String> {
     let store = rt.db().store();
     let mut found = Vec::new();
@@ -521,7 +500,6 @@ fn delivery_ids(rt: &RedDBRuntime, name: &str, count: usize) -> Vec<[String; 2]>
         .collect()
 }
 
-/// What one transaction does to the queue. `taken` was delivered before.
 fn change_deliveries(rt: &RedDBRuntime, way: &str, name: &str, taken: &[[String; 2]]) {
     let [message, delivery] = &taken[0];
     let nack = format!("QUEUE NACK {name} GROUP workers '{message}'");
@@ -593,7 +571,6 @@ fn rollback_puts_deliveries_back(primary: bool) {
         for way in DELIVERY_WAYS {
             for end in ["rollback", "savepoint", "commit"] {
                 let name = format!("q_{way}_{end}");
-                // CLAIM takes only deliveries whose deadline is over.
                 let deadline = if way == "claim" { 1 } else { 900_000 };
                 for queue in [name.clone(), format!("{name}_to")] {
                     exec(
@@ -618,8 +595,6 @@ fn rollback_puts_deliveries_back(primary: bool) {
         }
         let both = |rt: &RedDBRuntime, name: &str| {
             let mut all = stored(rt, name);
-            // A MOVE that was rolled back leaves its copies as rows that
-            // nobody sees, like a rolled-back INSERT.
             let target = format!("{name}_to");
             all.extend(
                 stored(rt, &target)
@@ -667,7 +642,6 @@ fn rollback_puts_deliveries_back(primary: bool) {
                 messages(&rt, &format!("{name}_to")),
             ));
         }
-        // The files say the same as the memory, for COMMIT too.
         for when in ["restart", "checkpoint and restart"] {
             if when != "restart" {
                 rt.checkpoint().expect("checkpoint");
@@ -687,7 +661,6 @@ fn rollback_puts_deliveries_back(primary: bool) {
                 }
             }
         }
-        // The deliveries that are back end like all others.
         for (_, end, name, taken) in &cases {
             if *end == "commit" {
                 continue;
@@ -719,8 +692,6 @@ fn rollback_puts_queue_deliveries_back_on_a_primary() {
     rollback_puts_deliveries_back(true);
 }
 
-/// Until COMMIT, a message whose delivery ends in a transaction stays in work
-/// for everybody else.
 #[test]
 fn a_queue_delivery_that_a_transaction_ends_stays_in_work_until_commit() {
     for on_disk in [false, true] {
@@ -752,7 +723,6 @@ fn a_queue_delivery_that_a_transaction_ends_stays_in_work_until_commit() {
             set_current_connection_id(connection.id());
             exec(&rt, "BEGIN");
             change_deliveries(&rt, way, name, taken);
-            // QUEUE PENDING lists a message until its retry delay is over.
             let delayed = usize::from(*way == "nack_delay");
             assert_eq!(in_work(&rt, name), delayed, "{name}");
 

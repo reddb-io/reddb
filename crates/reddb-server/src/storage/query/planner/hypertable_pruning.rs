@@ -1,26 +1,3 @@
-//! Hypertable chunk pruning for the SELECT planner.
-//!
-//! Phase 0 of PRD #850 — *activate* the dormant partition-pruning
-//! primitive for hypertables. The machinery already exists
-//! ([`super::partition_pruning`] + the per-chunk time bounds tracked by
-//! [`HypertableRegistry`](crate::storage::timeseries::HypertableRegistry))
-//! but nothing in the SELECT path consulted it, so every query against a
-//! hypertable scanned every chunk.
-//!
-//! This module is the bridge: given a hypertable's spec, its chunk set,
-//! and the SELECT `WHERE` clause, it returns only the chunks whose
-//! declared `[start_ns, end_ns)` interval can contain a row the temporal
-//! predicate admits. Chunks proven disjoint from the predicate window are
-//! dropped; everything else is kept.
-//!
-//! **Soundness contract** — the pruner never drops a chunk that could
-//! hold a matching row. A row in chunk `C` carries a timestamp inside
-//! `[C.start_ns, C.end_ns_exclusive)`; if any timestamp in that interval
-//! satisfies the predicate, `C` is kept. When the `WHERE` clause does not
-//! constrain the time column (or uses a shape the lowering can't reason
-//! about), the pruner is conservative and keeps every chunk — exactly the
-//! Timescale / Postgres contract.
-
 use crate::storage::timeseries::{ChunkMeta, HypertableSpec};
 use reddb_engine::storage::metadata_codec::SealedTimeFilter;
 use reddb_rql::ast::{CompareOp, FieldRef, Filter};
@@ -30,15 +7,10 @@ use super::partition_pruning::{
     prune_range, PruneKind, PruneOp, PrunePartitioning, PrunePredicate, PruneValue, RangeChild,
 };
 
-/// Stable per-chunk name used to thread results through the generic
-/// range pruner. `start_ns` is unique within a hypertable, so this is a
-/// 1:1 key back to the originating [`ChunkMeta`].
 fn chunk_name(chunk: &ChunkMeta) -> String {
     format!("{}:{}", chunk.id.hypertable, chunk.id.start_ns)
 }
 
-/// Column a `FieldRef` targets, when it is a plain column / property
-/// reference. A hypertable time predicate lowers to a bare `TableColumn`.
 fn field_column(field: &FieldRef) -> Option<&str> {
     match field {
         FieldRef::TableColumn { column, .. } => Some(column.as_str()),
@@ -49,10 +21,6 @@ fn field_column(field: &FieldRef) -> Option<&str> {
     }
 }
 
-/// Lower an integer-shaped time value. The time axis is unix-ns
-/// `BIGINT`, so only integer variants are actionable; anything else
-/// yields `None`, which makes the enclosing predicate `Opaque` (keep
-/// every chunk) — conservative and correct.
 fn int_value(value: &Value) -> Option<i64> {
     match value {
         Value::Integer(n) | Value::Timestamp(n) | Value::Duration(n) => Some(*n),
@@ -72,11 +40,6 @@ fn map_op(op: CompareOp) -> PruneOp {
     }
 }
 
-/// Lower the runtime `Filter` AST to the pruner's [`PrunePredicate`],
-/// keeping only the fragments that reference `time_column`. Any shape we
-/// can't act on (a predicate on another column, a `LIKE`, a `NOT`, a
-/// non-integer literal) collapses to `Opaque`, which the pruner reads as
-/// "every chunk possibly matches".
 fn lower_filter(filter: &Filter, time_column: &str) -> PrunePredicate {
     match filter {
         Filter::Compare { field, op, value } => match (field_column(field), int_value(value)) {
@@ -115,7 +78,6 @@ fn lower_filter(filter: &Filter, time_column: &str) -> PrunePredicate {
                         column: time_column.to_string(),
                         values: vs,
                     },
-                    // A non-integer member taints the set — keep all.
                     _ => PrunePredicate::Opaque,
                 }
             }
@@ -129,22 +91,10 @@ fn lower_filter(filter: &Filter, time_column: &str) -> PrunePredicate {
             lower_filter(a, time_column),
             lower_filter(b, time_column),
         ]),
-        // NOT / LIKE / IS NULL / field-to-field / opaque expressions all
-        // stay conservative.
         _ => PrunePredicate::Opaque,
     }
 }
 
-/// Return the subset of `chunks` that may contain a row matching
-/// `filter`'s temporal predicate.
-///
-/// * `filter == None` (no `WHERE`) → every chunk is kept.
-/// * a `WHERE` that doesn't constrain the time column → every chunk is
-///   kept (conservative).
-/// * a temporal predicate → only chunks whose `[start_ns, end_ns)`
-///   interval overlaps the predicate window survive.
-///
-/// Ordering mirrors the input `chunks` slice.
 pub fn prune_hypertable_chunks(
     spec: &HypertableSpec,
     chunks: &[ChunkMeta],
@@ -154,7 +104,6 @@ pub fn prune_hypertable_chunks(
         return chunks.to_vec();
     };
     let predicate = lower_filter(filter, &spec.time_column);
-    // No actionable temporal constraint → nothing to prune.
     if matches!(predicate, PrunePredicate::Opaque) {
         return chunks.to_vec();
     }
@@ -183,14 +132,6 @@ pub fn prune_hypertable_chunks(
         .collect()
 }
 
-/// Smallest `[lo, hi)` nanosecond window that contains every kept
-/// chunk's declared interval, or `None` when `kept` is empty.
-///
-/// A `None` return is the planner's signal that *no* chunk overlaps the
-/// predicate, so the scan can be skipped entirely — there is provably no
-/// matching row. A `Some((lo, hi))` window is a superset of every kept
-/// chunk and therefore of every row the predicate admits, so a caller
-/// may use it to bound the physical scan without dropping a match.
 pub fn kept_scan_bounds(kept: &[ChunkMeta]) -> Option<(u64, u64)> {
     if kept.is_empty() {
         return None;
@@ -204,16 +145,6 @@ pub fn kept_scan_bounds(kept: &[ChunkMeta]) -> Option<(u64, u64)> {
     Some((lo, hi))
 }
 
-/// Necessary (sound superset) temporal bounds derived from a `WHERE` filter
-/// strictly for chunk/block **pruning** (`B-79a`).
-///
-/// Unlike [`sealed_time_filter`] — which proves that every row inside the
-/// returned `[start_ns, end_ns]` interval satisfies the entire `WHERE` clause
-/// without row re-evaluation — [`NecessaryTimeBounds`] only proves that rows
-/// *outside* `[low, high]` cannot satisfy `WHERE`.
-///
-/// Whenever `residual_required` is `true`, callers **MUST** re-evaluate the
-/// full `WHERE` predicate on every surviving row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NecessaryTimeBounds {
     pub low: i128,
@@ -221,23 +152,12 @@ pub struct NecessaryTimeBounds {
     pub residual_required: bool,
 }
 
-/// Pruning-only native time window paired with its mandatory residual-check flag.
 #[derive(Clone, Copy)]
 pub struct PruningTimeFilter<'a> {
     pub filter: SealedTimeFilter<'a>,
     pub residual_required: bool,
 }
 
-/// Derive necessary temporal bounds for chunk/block pruning WITH explicit
-/// residual-predicate tracking (`B-79a`).
-///
-/// - For `AND(lhs, rhs)`: intersects known time bounds whenever **either** side
-///   yields a necessary time bound (so `device_id = d AND ts >= t` extracts
-///   `ts >= t` with `residual_required = true`).
-/// - For `OR(lhs, rhs)`: returns the union hull **only** when **both** branches
-///   yield safe time bounds, and always marks `residual_required = true`.
-/// - Never alters [`sealed_time_filter`] / [`integer_time_bounds`], which remain
-///   strict exact-sufficiency proofs for sealed aggregate reductions.
 pub fn necessary_time_bounds(
     filter: &Filter,
     column: &str,
@@ -354,11 +274,6 @@ pub fn necessary_time_bounds(
     }
 }
 
-/// Derive a pruning-only native block window from [`necessary_time_bounds`].
-///
-/// Callers MUST NOT use this for predicate-free sealed aggregate reductions
-/// whenever `residual_required` is `true` — use [`sealed_time_filter`] for
-/// exact-sufficiency proofs.
 pub fn pruning_time_filter<'a>(
     spec: &'a HypertableSpec,
     qualifier: &str,
@@ -385,9 +300,6 @@ pub fn pruning_time_filter<'a>(
     })
 }
 
-/// Derive a conservative native block window from exact integer comparisons.
-/// Use the predicate itself so that an old or incomplete chunk registry
-/// cannot exclude a row that actually satisfies WHERE.
 pub(crate) fn sealed_time_filter<'a>(
     spec: &'a HypertableSpec,
     qualifier: &str,
@@ -420,8 +332,6 @@ fn integer_time_bounds(filter: &Filter, column: &str, qualifier: &str) -> Option
         } => field == column && (table.is_empty() || table == qualifier),
         _ => false,
     };
-    // Only exact numeric variants here. The SQL evaluator can coerce other
-    // things (including floats), so they cannot establish integer bounds.
     let integer = |value: &Value| match value {
         Value::Integer(n) | Value::BigInt(n) => Some(i128::from(*n)),
         Value::UnsignedInteger(n) => Some(i128::from(*n)),
@@ -467,8 +377,6 @@ mod tests {
     use crate::storage::timeseries::ChunkId;
     use proptest::prelude::*;
 
-    /// Build a `ChunkMeta` covering `[start, end)`. Row stats are set to
-    /// the interval bounds so the fixture is internally consistent.
     fn chunk(hypertable: &str, start: u64, end: u64) -> ChunkMeta {
         let mut meta = ChunkMeta::new(
             ChunkId {
@@ -477,7 +385,6 @@ mod tests {
             },
             end,
         );
-        // Pretend a row lands at each boundary so min/max are sane.
         meta.observe(start);
         if end > start {
             meta.observe(end - 1);
@@ -590,9 +497,6 @@ mod tests {
     #[test]
     fn b79a_necessary_time_bounds_extracts_partial_and_keeps_sealed_strict() {
         let s = spec();
-        // `device_id = 'd1' AND ts >= 100` MUST yield a pruning bound with
-        // `residual_required = true`, while strict `sealed_time_filter` MUST
-        // return `None` so sealed COUNT(*)/SUM never drops `device_id = 'd1'`!
         let filter_rhs = Filter::And(
             Box::new(device_eq("d1")),
             Box::new(ts_compare(CompareOp::Ge, 100)),
@@ -616,7 +520,6 @@ mod tests {
             "strict sealed_time_filter must reject compound non-time predicate"
         );
 
-        // Symmetric order (`ts BETWEEN 100 AND 250 AND device_id = 'd1'`).
         let filter_lhs = Filter::And(
             Box::new(Filter::Between {
                 field: FieldRef::column("metrics", "ts"),
@@ -637,7 +540,6 @@ mod tests {
         );
         assert!(sealed_time_filter(&s, "metrics", &filter_lhs).is_none());
 
-        // Pure time conjunction keeps `residual_required = false` and still matches `sealed_time_filter`.
         let pure_time = Filter::And(
             Box::new(ts_compare(CompareOp::Ge, 100)),
             Box::new(ts_compare(CompareOp::Le, 250)),
@@ -657,7 +559,6 @@ mod tests {
     #[test]
     fn b79a_necessary_time_bounds_or_unpruned_unless_all_branches_bounded() {
         let s = spec();
-        // Unknown OR branch (`ts >= 100 OR device_id = 'd1'`) MUST stay unpruned.
         let unsafe_or = Filter::Or(
             Box::new(ts_compare(CompareOp::Ge, 100)),
             Box::new(device_eq("d1")),
@@ -666,7 +567,6 @@ mod tests {
         assert!(pruning_time_filter(&s, "metrics", &unsafe_or).is_none());
         assert!(sealed_time_filter(&s, "metrics", &unsafe_or).is_none());
 
-        // Both OR branches have time bounds -> union hull with mandatory residual re-check.
         let safe_or = Filter::Or(
             Box::new(Filter::And(
                 Box::new(device_eq("d1")),
@@ -699,10 +599,6 @@ mod tests {
 
     #[test]
     fn b79a_two_device_same_ts_sealed_safety_proof() {
-        // Two devices share identical timestamps inside [100, 200).
-        // A sealed reduction for `WHERE device_id = 'd1' AND ts >= 100 AND ts < 200`
-        // MUST NOT treat the window as exact (otherwise it would count device 'd2' too),
-        // while pruning CAN safely drop chunks outside [100, 199].
         let s = spec();
         let rows = [
             ("d1", 50i64),
@@ -721,13 +617,10 @@ mod tests {
                 Box::new(ts_compare(CompareOp::Lt, 200)),
             )),
         );
-        // 1. Sealed exact reduction must decline.
         assert!(sealed_time_filter(&s, "metrics", &filter).is_none());
-        // 2. Pruning window keeps [100, 199] and demands residual re-evaluation.
         let pf = pruning_time_filter(&s, "metrics", &filter).expect("pruning window");
         assert_eq!((pf.filter.start_ns, pf.filter.end_ns), (100, 199));
         assert!(pf.residual_required);
-        // 3. Applying pruning + mandatory residual check yields exact count = 2 (not 4!).
         let pruned_with_residual = rows
             .iter()
             .filter(|&&(_, ts)| {
@@ -739,14 +632,6 @@ mod tests {
         assert_eq!(pruned_with_residual, 2);
     }
 
-    // ---------------------------------------------------------------
-    // Property: pruning is sound — it never drops a chunk that contains
-    // a timestamp satisfying the predicate. Regardless of chunk layout
-    // or predicate shape, every chunk holding a matching point survives.
-    // ---------------------------------------------------------------
-
-    /// Predicate shapes the property test exercises, with both an
-    /// executable `Filter` and a reference SQL evaluator.
     #[derive(Debug, Clone)]
     enum Pred {
         Cmp(CompareOp, i64),
@@ -775,7 +660,6 @@ mod tests {
         }
     }
 
-    /// Ground-truth SQL semantics for a single timestamp.
     fn eval(p: &Pred, ts: i64) -> bool {
         match p {
             Pred::Cmp(op, v) => match op {
@@ -822,8 +706,6 @@ mod tests {
         })
     }
 
-    /// A layout of small, contiguous chunks so every contained timestamp
-    /// can be enumerated exhaustively in the soundness check.
     fn chunks_strategy() -> impl Strategy<Value = Vec<ChunkMeta>> {
         prop::collection::vec(1u64..8, 1..8).prop_map(|widths| {
             let mut out = Vec::with_capacity(widths.len());
@@ -850,7 +732,6 @@ mod tests {
                 kept.iter().map(|c| c.id.start_ns).collect();
 
             for c in &chunks {
-                // Enumerate every timestamp the chunk could hold.
                 let contains_match = (c.id.start_ns..c.end_ns_exclusive)
                     .any(|ts| eval(&pred, ts as i64));
                 if contains_match {

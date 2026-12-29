@@ -1,4 +1,3 @@
-//! Canonical physical metadata document and collection contract codecs.
 use super::*;
 use reddb_file::physical_metadata as physical;
 

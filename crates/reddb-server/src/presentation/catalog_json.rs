@@ -6,7 +6,6 @@ use crate::catalog::{
 use crate::json::{Map, Value as JsonValue};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A count, or `null` when it was left out for the caller.
 pub(crate) fn count_json(count: usize) -> JsonValue {
     if count == crate::catalog::COUNT_LEFT_OUT {
         return JsonValue::Null;
@@ -835,12 +834,6 @@ pub(crate) fn collection_descriptor_json(descriptor: &CollectionDescriptor) -> J
     JsonValue::Object(object)
 }
 
-/// Capability tags advertised to the Red UI for a collection. The
-/// "primary" tag mirrors the model kind so the UI never has to map an
-/// enum twice; the rest enumerate the action surfaces the toolbar may
-/// expose for that model. Action *authorization* is reported separately
-/// in the `actions` object — these tags only say which actions are
-/// shaped by the model.
 fn ui_capabilities_for_model(model: CollectionModel) -> Vec<&'static str> {
     match model {
         CollectionModel::Table(_) => vec![
@@ -904,14 +897,6 @@ fn ui_capabilities_for_model(model: CollectionModel) -> Vec<&'static str> {
     }
 }
 
-/// Tri-state action decision rendered as a JSON object.
-///
-/// `Allowed(true|false)` is authoritative; the backend can prove the
-/// answer with the auth state at hand. `Unknown` is reserved for
-/// actions whose authorization depends on policy slices that are not
-/// yet implemented (#740/#741) — the UI must treat these as
-/// "indeterminate", not "permitted". The accompanying `reason`
-/// explains either the denial or the deferral.
 fn ui_action_decision(allowed: Option<bool>, reason: Option<&str>) -> JsonValue {
     let mut object = Map::new();
     match allowed {
@@ -930,17 +915,6 @@ fn ui_action_decision(allowed: Option<bool>, reason: Option<&str>) -> JsonValue 
     JsonValue::Object(object)
 }
 
-/// Red UI collection metadata contract (issue #736, PRD #735).
-///
-/// One stable payload that lets the UI specialize empty and non-empty
-/// collections without probing data rows: model kind, primary +
-/// secondary capabilities, schema + system-column summary, indexes,
-/// retention/TTL, tenant scope, entity count, and current-principal
-/// action affordances. Per the thread-discussion decision on #736, the
-/// actions envelope is partial: actions backed by today's coarse
-/// `Role` get a boolean answer; finer-grained actions return
-/// `"allowed":"unknown"` with a reason pointing at the deferred
-/// security slices (#740/#741) — never a fake `true`/`false`.
 pub(crate) fn collection_ui_metadata_json(
     descriptor: &CollectionDescriptor,
     contract: Option<&crate::physical::CollectionContract>,
@@ -973,10 +947,6 @@ pub(crate) fn collection_ui_metadata_json(
         ),
     );
 
-    // Schema + system-column summary. Strict tables get the typed
-    // column list; non-table / dynamic collections expose only the
-    // mode + system columns so the UI can render a useful header
-    // without probing rows.
     let mut schema = Map::new();
     schema.insert(
         "mode".to_string(),
@@ -1074,9 +1044,6 @@ pub(crate) fn collection_ui_metadata_json(
     );
     object.insert("retention".to_string(), JsonValue::Object(retention));
 
-    // Tenant scope is not yet a per-collection fact in the catalog.
-    // The UI gets an explicit "unknown" so it doesn't infer a global
-    // scope from silence. #740/#741 add tenant-aware authorization.
     let mut tenant_scope = Map::new();
     tenant_scope.insert("kind".to_string(), JsonValue::String("unknown".to_string()));
     tenant_scope.insert(
@@ -1087,8 +1054,6 @@ pub(crate) fn collection_ui_metadata_json(
 
     object.insert("entity_count".to_string(), count_json(descriptor.entities));
 
-    // Model-specific knobs so the UI can build the right toolbar
-    // without re-decoding the catalog snapshot.
     let mut model_specific = Map::new();
     if matches!(model, CollectionModel::Queue) {
         model_specific.insert(
@@ -1166,10 +1131,6 @@ pub(crate) fn collection_ui_metadata_json(
         JsonValue::Object(model_specific),
     );
 
-    // Action affordances. Two-tier: coarse role-derived decisions get
-    // a boolean; fine-grained operations the backend cannot prove
-    // today get "unknown" with a pointer at #740/#741 (the thread
-    // discussion on #736 makes this contract explicit).
     let can_read = role.map(|r| r.can_read()).unwrap_or(!auth_enabled);
     let can_write = role.map(|r| r.can_write()).unwrap_or(!auth_enabled);
     let can_admin = role.map(|r| r.can_admin()).unwrap_or(!auth_enabled);
@@ -1218,11 +1179,6 @@ pub(crate) fn collection_ui_metadata_json(
         ),
     );
 
-    // Model-specific actions. Each one is keyed by the model so the
-    // UI can render the correct toolbar without parsing capability
-    // tags. Authorization on these is intentionally `unknown` until
-    // the policy slices land — the coarse Role gate cannot prove
-    // queue-level or vector-level decisions on its own.
     match model {
         CollectionModel::Queue => {
             for action in ["push", "peek", "ack", "nack", "purge", "dlq_move"] {

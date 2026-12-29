@@ -1,11 +1,6 @@
-//! The two RFC 4648 encodings used by RedDB. Decoding rejects non-canonical
-//! padding and nonzero unused bits, including in authentication messages.
-
 const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-// Two output characters per lookup. Each 12-bit half of a triple fits
-// in one table, shared by all calls for the same alphabet.
 const fn pairs(alphabet: &[u8; 64]) -> [[u8; 2]; 4096] {
     let mut table = [[0; 2]; 4096];
     let mut i = 0;
@@ -16,8 +11,6 @@ const fn pairs(alphabet: &[u8; 64]) -> [[u8; 2]; 4096] {
     table
 }
 
-// Pre-position the four sextets in the low 24 bits. The high bit marks
-// an invalid symbol in any position, so one check covers a full group.
 const fn decode_tables(alphabet: &[u8; 64]) -> [[u32; 256]; 4] {
     let mut tables = [[1 << 31; 256]; 4];
     let mut i = 0;
@@ -50,8 +43,6 @@ impl Base64 {
 
     pub fn append(self, input: &[u8], out: &mut String) {
         out.reserve(input.len().div_ceil(3) * 4);
-        // Only the final block can require padding. Bound temporary storage
-        // even when appending large payloads to an existing string.
         const GROUPS: usize = 128;
         let mut block = [0; GROUPS * 4];
         for chunk in input.chunks(GROUPS * 3) {
@@ -60,7 +51,6 @@ impl Base64 {
         }
     }
 
-    /// Requires space for padded output. Returns the number of bytes to keep.
     #[inline]
     fn encode_into(self, mut input: &[u8], mut out: &mut [u8]) -> usize {
         let table = match self {
@@ -68,8 +58,6 @@ impl Base64 {
             Self::UrlSafeNoPad => &const { pairs(URL_SAFE) },
         };
         let size = out.len();
-        // Read eight bytes only when available. The top 48 bits encode
-        // six bytes as four pairs. Leave the other two for the next read.
         while let Some(bytes) = input.first_chunk::<8>() {
             let bits = u64::from_be_bytes(*bytes);
             let (dst, next) = out.split_at_mut(8);
@@ -80,7 +68,6 @@ impl Base64 {
             input = &input[6..];
             out = next;
         }
-        // At most seven bytes remain.
         while let Some(&[a, b, c]) = input.first_chunk::<3>() {
             let (dst, next) = out.split_at_mut(4);
             dst[..2].copy_from_slice(&table[usize::from(a) << 4 | usize::from(b >> 4)]);
@@ -143,8 +130,6 @@ impl Base64 {
             if tail.len() == 3 {
                 word |= tables[2][usize::from(tail[2])];
             }
-            // A two-symbol tail has four unused low bits in its last sextet.
-            // A three-symbol tail has two. Both must decode to zero.
             let unused = if tail.len() == 2 { 0xffff } else { 0xff };
             if word >> 24 != 0 || word & unused != 0 {
                 return None;

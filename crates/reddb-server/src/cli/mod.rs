@@ -1,8 +1,3 @@
-/// RedDB CLI argument parser.
-///
-/// Schema-driven CLI with tokenizer, router, help generation, and shell
-/// completion. Self-contained -- no external dependencies on config or
-/// storage layers.
 pub mod bootstrap;
 pub mod bootstrap_manifest;
 pub mod commands;
@@ -17,15 +12,11 @@ pub mod types;
 
 use std::collections::HashMap;
 
-/// Output format for CLI results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OutputFormat {
-    /// Human-readable colorized output (default)
     #[default]
     Human,
-    /// JSON output for automation/scripting
     Json,
-    /// YAML output for configuration
     Yaml,
 }
 
@@ -48,25 +39,14 @@ impl OutputFormat {
     }
 }
 
-/// CLI execution context after parsing.
-///
-/// Holds the parsed command components and provides ergonomic helpers
-/// for flag lookup, output format detection, etc.
 #[derive(Debug, Clone, Default)]
 pub struct CliContext {
-    /// Full argument vector after `red`
     pub raw: Vec<String>,
-    /// Primary command (e.g. "server", "query", "health")
     pub domain: Option<String>,
-    /// Resource within the domain (e.g. collection name)
     pub resource: Option<String>,
-    /// Verb or action to perform
     pub verb: Option<String>,
-    /// Optional target (id, query string, etc.)
     pub target: Option<String>,
-    /// Additional positional arguments beyond the target
     pub args: Vec<String>,
-    /// Parsed flags (`--flag=value`, `-f value`, etc.)
     pub flags: HashMap<String, String>,
 }
 
@@ -75,43 +55,35 @@ impl CliContext {
         Self::default()
     }
 
-    /// Get a flag value by name.
     pub fn get_flag(&self, key: &str) -> Option<String> {
         self.flags.get(key).cloned()
     }
 
-    /// Check if a flag is set.
     pub fn has_flag(&self, key: &str) -> bool {
         self.flags.contains_key(key)
     }
 
-    /// Get a flag value or return a default.
     pub fn get_flag_or(&self, key: &str, default: &str) -> String {
         self.get_flag(key).unwrap_or_else(|| default.to_string())
     }
 
-    /// Get the domain only (first positional).
     pub fn domain_only(&self) -> Option<&str> {
         self.domain.as_deref()
     }
 
-    /// Check if JSON output was explicitly requested.
     pub fn wants_json(&self) -> bool {
         self.has_flag("json") || self.has_flag("j")
     }
 
-    /// Check if machine-readable output was requested (JSON or YAML).
     pub fn wants_machine_output(&self) -> bool {
         self.get_output_format() != OutputFormat::Human
     }
 
-    /// Get the output format from flags or default to human.
     pub fn get_output_format(&self) -> OutputFormat {
         if self.wants_json() {
             return OutputFormat::Json;
         }
 
-        // Check both --output/-o and --format
         let format_str = self
             .get_flag("output")
             .or_else(|| self.get_flag("o"))
@@ -246,7 +218,6 @@ mod tests {
     #[test]
     fn test_get_output_format_priority() {
         let mut ctx = CliContext::new();
-        // --output has priority over -o and --format
         ctx.flags.insert("output".to_string(), "json".to_string());
         ctx.flags.insert("o".to_string(), "text".to_string());
         ctx.flags.insert("format".to_string(), "csv".to_string());

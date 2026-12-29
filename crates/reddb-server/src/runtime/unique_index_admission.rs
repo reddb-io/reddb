@@ -1,6 +1,3 @@
-//! Admission for standalone UNIQUE indexes (HASH and BTREE), before row/WAL
-//! installation.
-
 use super::index_store::{unique_index_key, RegisteredIndex};
 use crate::storage::EntityId;
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
@@ -35,29 +32,18 @@ fn duplicate_key_error(index: &RegisteredIndex, collection: &str) -> RedDBError 
 
 #[cfg(test)]
 thread_local! {
-    /// Called once in a duplicate check of this thread, after the index gave
-    /// the versions that hold the key and before the first of them is read.
     static KEY_HOLDERS_FOUND: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
-    /// Called once in an `INSERT` of one row by this thread, after the index
-    /// ruled its key out and before the row is stored. The key is locked.
     pub(crate) static KEY_IS_FREE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
-    /// Called once in an `INSERT` by this thread, after it looked its keys up
-    /// in the saved index and before it locks them.
     pub(crate) static SAVED_KEYS_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
-    /// Called once in an `INSERT` by this thread, after it stored its rows and
-    /// let go of their keys, and before it answers.
     pub(crate) static ROWS_UNLOCKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }
 
 impl RedDBRuntime {
     fn index_key(&self, index: &RegisteredIndex, fields: &[(String, Value)]) -> Option<Vec<u8>> {
-        // Match the physical writer exactly, including legacy numeric encodings.
-        // Logical SQL equality is not its key representation. A composite index
-        // keys on every column; a NULL column reserves no key (`unique_index_key`).
         unique_index_key(
             &index.columns,
             &self
@@ -82,10 +68,6 @@ impl RedDBRuntime {
         self.unique_conflict_id_excluding(collection, fields, target, None)
     }
 
-    /// Like [`Self::unique_conflict_id`], optionally excluding a physical row
-    /// version being replaced (`UPDATE`). Used by the contract enforcer to
-    /// probe an already-resident unique index (e.g. `__pk_idx_*`) instead of
-    /// lazily materializing a duplicate per-segment `SegmentUniqueKey` map.
     pub(crate) fn unique_conflict_id_excluding(
         &self,
         collection: &str,
@@ -106,10 +88,6 @@ impl RedDBRuntime {
         Ok(None)
     }
 
-    /// Zero-allocation single-column unique-index conflict probe for the
-    /// Hoisted single-column batch conflict check for `normalize_and_check_columnar_batch`:
-    /// resolves covering unique indexes once and probes all `rows` under a single
-    /// read lock instead of repeating metadata/lock/VCS lookups per row.
     pub(crate) fn unique_conflict_for_columnar_column(
         &self,
         collection: &str,
@@ -185,19 +163,6 @@ impl RedDBRuntime {
         Ok(None)
     }
 
-    /// Zero-allocation fast-path unique conflict check for a single normalized
-    /// primary-key value against a pre-resolved non-paged resident hash pocket.
-    ///
-    /// Returns:
-    /// - `Some(Ok(None))` when the pocket is resident and contains no matching key
-    ///   (1 read lock, 0 heap allocations).
-    /// - `Some(Ok(Some(id)))` on a live MVCC conflict.
-    /// - `Some(Err(err))` on storage/index error.
-    /// - `None` when the caller must take the general path, which holds the
-    ///   exclusive constraint lock: the pocket became paged or missing, or it
-    ///   has the key but no version that reserves it. A point UPDATE runs
-    ///   beside this caller, so the version that replaced the ones seen here
-    ///   may be committed and not in the pocket yet.
     pub(crate) fn try_unique_conflict_for_single_pk_pocket(
         &self,
         collection: &str,
@@ -227,15 +192,12 @@ impl RedDBRuntime {
             .into_iter()
             .find(|idx| matches_target(idx, Some(&target)))?;
         match self.unique_key_holder(&index, &key, None) {
-            // The stale entries stay: removing them would show an empty pocket
-            // to the next INSERT of this key.
             Ok((None, _)) => None,
             Ok((conflict, _)) => Some(Ok(conflict)),
             Err(err) => Some(Err(err)),
         }
     }
 
-    /// Single-column value conflict probe for non-columnar single-row paths.
     pub(crate) fn unique_conflict_for_single_column_value(
         &self,
         collection: &str,
@@ -263,11 +225,6 @@ impl RedDBRuntime {
         Ok(None)
     }
 
-    /// A row other than `exclude` that reserves `key` in `index`. `exclude` is
-    /// the version an UPDATE replaces: it never conflicts with its successor.
-    ///
-    /// The caller holds the exclusive constraint lock until the row it admits
-    /// is in the index.
     fn unique_key_conflict(
         &self,
         index: &RegisteredIndex,
@@ -275,7 +232,6 @@ impl RedDBRuntime {
         exclude: Option<EntityId>,
     ) -> RedDBResult<Option<EntityId>> {
         let (conflict, stale) = self.unique_key_holder(index, key, exclude)?;
-        // Aborted/obsolete physical entries must not reject a replacement.
         let pocket = index.hash_lookup_name();
         for id in stale {
             self.index_store_ref()
@@ -286,9 +242,6 @@ impl RedDBRuntime {
         Ok(conflict)
     }
 
-    /// The row other than `exclude` that reserves `key` in `index`, and the
-    /// entries met before it whose versions reserve nothing any more. A version
-    /// that this transaction closed is not among them: a ROLLBACK needs it.
     fn unique_key_holder(
         &self,
         index: &RegisteredIndex,
@@ -363,8 +316,6 @@ impl RedDBRuntime {
                                 index.name, entity.xmin
                             )));
                         }
-                        // It has the key now, and a COMMIT may free it. A
-                        // statement that is still committing ends by itself.
                         if entity.xmax != 0 && self.inner.transaction_state.is_open(entity.xmax) {
                             return Err(RedDBError::Query(format!(
                                 "serialization conflict: a key of unique index '{}' is being changed by active transaction {}; retry after it resolves",
@@ -384,8 +335,6 @@ impl RedDBRuntime {
             if !gone {
                 return Ok((None, stale));
             }
-            // An undo that ran meanwhile removes the version it undoes, after
-            // the version before it has the key again: look once more.
             let now = holders()?;
             if now == candidates {
                 return Ok((None, stale));
@@ -394,15 +343,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// A row in the disk base that reserves a declared `PRIMARY KEY`/`UNIQUE`
-    /// key. The contract's resident probe only sees rows still in memory, so
-    /// a constraint without a unique index over the same columns must look at
-    /// the base as well, or a checkpoint silently drops the constraint.
-    ///
-    /// A HASH index over exactly these columns narrows the search to its
-    /// candidates; the contract's own rule still decides whether a candidate
-    /// reserves the key. Without one this costs a bounded pass over the
-    /// collection.
     pub(crate) fn cold_constraint_conflict(
         &self,
         collection: &str,
@@ -426,7 +366,6 @@ impl RedDBRuntime {
             {
                 return false;
             }
-            // Same key representation as the resident probe.
             entity.data.as_row().is_some_and(|row| {
                 columns.iter().zip(signatures).all(|(column, signature)| {
                     row.get_field(column)
@@ -451,8 +390,6 @@ impl RedDBRuntime {
             if ids.is_empty() {
                 return Ok(None);
             }
-            // Only after the probe: it reserves its own workspace, and a scan
-            // allowance held across it would crowd that out under pressure.
             let (_workspace, read_bytes_max) = self.reserve_index_scan(&manager)?;
             for id in ids {
                 if let Some(entity) = store.try_get(collection, id, read_bytes_max)? {
@@ -528,8 +465,6 @@ impl RedDBRuntime {
                 .is_some_and(|m| m.count() > 0 || m.has_backing());
         let has_uuid = self.index_store_ref().has_uuid_columns(collection);
         for index in unique_indexes {
-            // Fast single-row single-column path: zero HashSet, zero Vec<u8>,
-            // zero Vec<EntityId> on the common non-conflict insert.
             if rows.len() == 1
                 && !is_versioned
                 && !has_uuid
@@ -584,11 +519,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Direct columnar unique-index admission for uniform table batches
-    /// (PGWire `COPY ... FROM STDIN` and columnar bulk `INSERT`). Hoists all
-    /// metadata/VCS/lock checks out of the row loop, skips existing-row probes
-    /// when the table is empty, and uses a zero-alloc `HashSet<i64>` for
-    /// single-column integer/bigint unique keys.
     pub(crate) fn enforce_unique_columnar_rows(
         &self,
         collection: &str,
@@ -640,7 +570,6 @@ impl RedDBRuntime {
             if let (Some(slot), false) = (single_slot, is_versioned) {
                 let pocket = index.hash_lookup_name();
                 let is_paged = self.index_store_ref().hash.is_paged(collection, &pocket);
-                // Single read-lock probe across the whole batch when existing rows exist.
                 if has_existing {
                     if !is_paged {
                         let mut conflict_keys: Vec<Vec<u8>> = Vec::new();
@@ -686,9 +615,6 @@ impl RedDBRuntime {
                     }
                 }
                 if rows.len() > 1 {
-                    // Monotonic i64 fast path: zero allocation and zero SipHash
-                    // while keys strictly increase; lazily spills to HashSet on
-                    // the first out-of-order or non-integer row.
                     enum IntraBatchState {
                         MonotonicI64(Option<i64>),
                         SetI64(HashSet<i64>),
@@ -777,7 +703,6 @@ impl RedDBRuntime {
                 continue;
             }
 
-            // General fallback (composite / UUID / VCS-versioned / body-path unique index).
             let mut proposed = HashSet::with_capacity(rows.len());
             for row in rows {
                 let fields: Vec<(String, Value)> =
@@ -796,8 +721,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Admit the post-images of one UPDATE: `(replaced version, new fields)`.
-    /// Each must stay clear of every other live row, and of each other.
     pub(crate) fn enforce_unique_updates(
         &self,
         collection: &str,
@@ -814,8 +737,6 @@ impl RedDBRuntime {
                 let Some(key) = self.index_key(&index, fields) else {
                     continue;
                 };
-                // A row that keeps its exact existing key cannot newly violate
-                // its unique constraint due to a pre-existing legacy duplicate.
                 let previous_key =
                     store
                         .try_get(collection, *previous, usize::MAX)?
@@ -849,7 +770,6 @@ mod tests {
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
-    /// A table whose rows all live in the disk base, like after a restart.
     fn cold_table(ddl: &[&str]) -> (tempfile::TempDir, RedDBRuntime) {
         let directory = tempfile::tempdir().expect("constraint fixture");
         let options = RedDBOptions::persistent(directory.path().join("constraints.rdb"))
@@ -888,8 +808,6 @@ mod tests {
             "CREATE TABLE snapshots (id TEXT PRIMARY KEY, seq INTEGER, payload TEXT)",
             "INSERT INTO snapshots (id, seq, payload) VALUES ('0007', 7, 'first'), ('0008', 8, 'kept')",
         ]);
-        // An engine that did not check keys against rows on disk let a second
-        // row with the same key in. Put one there below the constraint.
         let store = runtime.db().store();
         let manager = store.get_collection("snapshots").expect("collection");
         let mut duplicate = None;
@@ -905,8 +823,6 @@ mod tests {
             })
             .expect("find the row");
         let mut duplicate = duplicate.expect("row 0007");
-        // A row of its own, not another version of the first: its own
-        // physical and logical identity.
         let own_id = crate::storage::EntityId::new(900_000);
         duplicate.id = own_id;
         duplicate.set_logical_id(own_id);
@@ -922,7 +838,6 @@ mod tests {
             "two rows share the key"
         );
 
-        // The statement leaves `id` as it is on every row it touches.
         let updated = runtime
             .execute_query(
                 "UPDATE snapshots SET id = id, payload = NULL WHERE seq < 8 AND payload IS NOT NULL",
@@ -937,12 +852,10 @@ mod tests {
         .iter()
         .all(|payload| matches!(payload, Value::Null)),);
 
-        // Moving a row onto a key another row holds is still refused,
         let error = runtime
             .execute_query("UPDATE snapshots SET id = '0008' WHERE seq = 7")
             .expect_err("an update must not take a key in use");
         assert!(error.to_string().contains("primary key"), "{error}");
-        // and so is inserting the duplicate key again.
         let error = runtime
             .execute_query("INSERT INTO snapshots (id, seq, payload) VALUES ('0007', 7, 'again')")
             .expect_err("the key is taken");
@@ -959,7 +872,6 @@ mod tests {
             .execute_query("INSERT INTO accounts (id, v) VALUES ('a', 'duplicate')")
             .expect_err("a primary key on disk must still reject its duplicate");
         assert!(error.to_string().contains("primary key"), "{error}");
-        // An upsert must find the row on disk and update it, not append.
         runtime
             .execute_query(
                 "INSERT INTO accounts (id, v) VALUES ('b', 'upserted') \
@@ -970,15 +882,12 @@ mod tests {
             values(&runtime, "SELECT v FROM accounts WHERE id = 'b'", "v"),
             vec![Value::text("upserted")]
         );
-        // An UPDATE may not move a row onto a key held on disk either, but
-        // rewriting a row under its own key stays legal.
         assert!(runtime
             .execute_query("UPDATE accounts SET id = 'a' WHERE id = 'b'")
             .is_err());
         runtime
             .execute_query("UPDATE accounts SET v = 'again' WHERE id = 'a'")
             .expect("update that keeps its key");
-        // A key freed by a delete can be taken again.
         runtime
             .execute_query("DELETE FROM accounts WHERE id = 'a'")
             .expect("delete");
@@ -993,8 +902,6 @@ mod tests {
 
     #[test]
     fn a_hash_index_on_the_key_serves_the_constraint_check_on_disk() {
-        // The index is not unique: it only narrows the rows the constraint
-        // has to look at. The constraint's own rule still decides.
         let (_directory, runtime) = cold_table(&[
             "CREATE TABLE accounts (id TEXT PRIMARY KEY, v TEXT)",
             "CREATE INDEX accounts_id ON accounts (id) USING HASH",
@@ -1017,8 +924,6 @@ mod tests {
         assert!(runtime
             .execute_query("UPDATE accounts SET id = 'a' WHERE id = 'b'")
             .is_err());
-        // Deleting and re-inserting a key inside one transaction, then
-        // rolling back, leaves the original row holding it.
         for sql in [
             "BEGIN",
             "DELETE FROM accounts WHERE id = 'a'",
@@ -1058,14 +963,8 @@ mod tests {
         );
     }
 
-    // An `INSERT` asks the index who holds its key and then reads those rows.
-    // An `UPDATE` by key runs beside it. It replaces the version the index
-    // named, and the version that holds the key now was not named (B-803).
-
     const INSERT_KEYED: &str = "INSERT INTO keyed (id, val, n) VALUES ($1, $2, $3)";
     const FAST_UPDATE: &str = "UPDATE keyed SET n = n + 1 WHERE id = 7";
-    // The short way does not read parentheses. So this text goes the normal
-    // way, with the same lock.
     const NORMAL_UPDATE: &str = "UPDATE keyed SET n = 1 WHERE (id = 7)";
 
     fn open_keyed(directory: &tempfile::TempDir) -> RedDBRuntime {
@@ -1104,7 +1003,6 @@ mod tests {
         (directory, Arc::new(runtime))
     }
 
-    /// Run `f` as a user who may write. No fast path takes its statements.
     fn as_writer<T>(f: impl FnOnce() -> T) -> T {
         use crate::runtime::execution_context::{
             clear_current_auth_identity, set_current_auth_identity,
@@ -1128,7 +1026,6 @@ mod tests {
             .map_err(|error| error.to_string())
     }
 
-    /// What is wrong after one `UPDATE` of row 7 and these `INSERT`s of its key.
     fn wrong_with_seven(
         directory: &tempfile::TempDir,
         runtime: Arc<RedDBRuntime>,
@@ -1168,7 +1065,6 @@ mod tests {
         wrong
     }
 
-    /// The `INSERT` stops after it asked the index, and the `UPDATE` runs.
     fn insert_stops_for_an_update(saved: bool, login: bool, update: &'static str, engine: &str) {
         let (directory, runtime) = keyed_table(saved);
         let (to_test, from_pause) = mpsc::channel();
@@ -1180,8 +1076,6 @@ mod tests {
                 let _ = finished.send(());
                 result
             });
-            // An `INSERT` with the lock of the whole table keeps the `UPDATE`
-            // out. It then goes on alone, which is right as well.
             let in_between = is_finished.recv_timeout(Duration::from_secs(3)).is_ok();
             to_test.send((update, in_between)).expect("test waits");
         })));
@@ -1195,14 +1089,11 @@ mod tests {
             .expect("the INSERT did not stop where this test needs it");
         let updated = update.join().expect("update thread").expect("update");
         assert_eq!((updated.engine, updated.affected_rows), (engine, 1));
-        // A table that was never saved lets both run. Otherwise this shows nothing.
         assert!(in_between || saved, "the UPDATE had to wait");
         let wrong = wrong_with_seven(&directory, runtime, vec![insert]);
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The `UPDATE` stops after its commit and before it changes the index,
-    /// and two `INSERT`s of the key run.
     fn update_stops_for_two_inserts(saved: bool) {
         let (directory, runtime) = keyed_table(saved);
         let (committed, is_committed) = mpsc::channel();
@@ -1227,7 +1118,6 @@ mod tests {
                     let _ = finished.send(());
                     result
                 });
-                // One after the other, unless it waits for the `UPDATE`.
                 let _ = is_finished.recv_timeout(Duration::from_secs(3));
                 insert
             })
@@ -1283,7 +1173,6 @@ mod tests {
             ] {
                 assert!(run(refused).is_err(), "{refused}");
             }
-            // Not every column, so this one goes the other way.
             run("INSERT INTO keyed (id) VALUES (102)").expect("a key alone");
         });
         assert_eq!(
@@ -1292,8 +1181,6 @@ mod tests {
         );
     }
 
-    /// Eight users insert ten rows per statement. A statement that kept the
-    /// table while it waited for the disk would need a flush of its own (B-798).
     #[test]
     fn batches_with_a_login_share_their_flushes() {
         const USERS: i64 = 8;
@@ -1342,7 +1229,6 @@ mod tests {
         assert_eq!(ids.len() as u64, statements * 10);
     }
 
-    /// Two batches that share keys: one of them is stored, and all of it.
     #[test]
     fn one_of_two_batches_with_the_same_keys_is_stored() {
         for saved in [false, true] {
@@ -1372,9 +1258,6 @@ mod tests {
         }
     }
 
-    /// Its key is after the saved ones, so the index can tell without the disk
-    /// that it is new. After a restart it reads the disk before it locks. The
-    /// `UPDATE` is where a slow disk would hold it.
     #[test]
     fn an_insert_of_a_new_key_does_not_wait_for_an_update_of_a_saved_table() {
         for restart in [false, true] {
@@ -1415,7 +1298,6 @@ mod tests {
         let insert = std::thread::spawn(move || {
             let row = [Value::Integer(100), Value::text("new"), Value::Integer(0)];
             let insert = || match rows {
-                // With parameters it takes the same way as without a login.
                 1 if !login => writer.execute_query_with_params(INSERT_KEYED, &row),
                 rows => writer.execute_query(&insert_ids(100..100 + rows)),
             };
@@ -1455,8 +1337,6 @@ mod tests {
         update_stops_for_two_inserts(true);
     }
 
-    /// Only the disk can tell that these keys are new. The `INSERT` reads it
-    /// before it locks, so it does not need the table either.
     #[test]
     fn an_insert_of_any_new_key_does_not_wait_for_an_update_of_a_saved_table() {
         fn uuid(n: usize) -> String {
@@ -1470,24 +1350,17 @@ mod tests {
         ] {
             any_key_beside_an_update(since, "TEXT", |n| Value::text(format!("k{n}")));
             any_key_beside_an_update(since, "UUID", |n| Value::text(uuid(n)));
-            // Between the saved ones.
             any_key_beside_an_update(since, "BIGINT", |n| Value::Integer((n as i64 * 7) % 25));
         }
     }
 
-    /// What happened after the save and before the `INSERT`.
     #[derive(Clone, Copy, Debug)]
     enum Since {
         Save,
         Restart,
-        /// The saved index belongs to the definition before `ADD COLUMN`. The
-        /// `INSERT` names the new column or leaves it out.
-        NewColumn {
-            named: bool,
-        },
+        NewColumn { named: bool },
     }
 
-    /// Keys 0 to 19 are saved, 20 is new.
     fn any_key_beside_an_update(since: Since, kind: &str, key: fn(usize) -> Value) {
         let when = format!("{kind}, {since:?}");
         let directory = tempfile::tempdir().expect("tempdir");
@@ -1527,7 +1400,6 @@ mod tests {
                     .expect("add column");
             }
         }
-        // What an UPDATE of one row holds while it waits for the disk.
         let lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             &runtime, "named",
         )
@@ -1561,8 +1433,6 @@ mod tests {
         check(&open_keyed(&directory));
     }
 
-    /// The `INSERT` looked its key up on the disk. Before it locks the key,
-    /// another one stores it and a checkpoint moves it into the saved index.
     #[test]
     fn a_key_saved_between_the_look_and_the_lock_is_refused() {
         for rows in [1, 10] {
@@ -1604,9 +1474,6 @@ mod tests {
         }
     }
 
-    /// The first `INSERT` stops with its key locked. A second one of this key
-    /// waits and is refused. Those of other keys go on, unless they share the
-    /// lock of this key: there are 64 for all keys.
     #[test]
     fn only_an_insert_of_the_same_key_waits_for_an_insert() {
         for saved in [false, true] {
@@ -1679,8 +1546,6 @@ mod tests {
         }
     }
 
-    /// The files as a kill leaves them, before the row is stored and after the
-    /// answer. The key is free in the first and taken in the second.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_kill_beside_an_insert_leaves_its_key_free_or_taken() {
@@ -1717,9 +1582,6 @@ mod tests {
         }
     }
 
-    /// Eight clients insert, change, delete and roll back rows of twelve keys.
-    /// For each key, the stored rows less the deleted ones must be there: one
-    /// or none.
     #[test]
     fn mixed_writers_never_store_a_key_twice() {
         use crate::runtime::execution_context::{
@@ -1729,7 +1591,6 @@ mod tests {
         const KEYS: usize = 12;
         for saved in [false, true] {
             let (directory, runtime) = keyed_table(saved);
-            // Six of the keys are there from the start.
             let first = 14;
             let rows: Arc<Vec<AtomicI64>> = Arc::new(
                 (0..KEYS)

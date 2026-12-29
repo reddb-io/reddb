@@ -1,9 +1,3 @@
-//! Offline operator tool for a verified bootstrap-only legacy database.
-//!
-//! This imports an authenticated full Vault envelope, typed configuration and
-//! control-event rows into a NEW directory. It never opens or modifies a legacy
-//! pager. The operator must first fence/export the source, verify the complete
-//! native catalog and retain an independently restored physical backup.
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
@@ -57,8 +51,6 @@ fn validate(input: &Json) -> Result<()> {
             "user data or policies require a complete migration, not bootstrap import".into(),
         );
     }
-    // The source's full physical inventory is required, including collections
-    // hidden by SHOW COLLECTIONS. Unknown internal collections are refused too.
     let known_empty = [
         "red.config",
         "red.control_events",
@@ -258,9 +250,6 @@ fn import(input: &Json, destination: &Path, certificate: &str) -> Result<()> {
     {
         return Err("source Vault master secret does not match its certificate".into());
     }
-    // create_dir is exclusive. A failure retains the partial candidate for
-    // inspection; an existing directory, source file or acknowledged write is
-    // never overwritten or silently resumed.
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -270,10 +259,7 @@ fn import(input: &Json, destination: &Path, certificate: &str) -> Result<()> {
     fs::create_dir(destination)?;
     let path = destination.join("data.rdb");
     let runtime = paged_runtime(&path)?;
-    // The legacy export names red_config, but new stores read only red.config.
     insert_rows(&runtime, "red.config", rows(input, "config")?)?;
-    // SQL correctly keeps this collection read-only. Only this offline tool,
-    // with a new destination and a validated source, uses the storage API.
     insert_rows(
         &runtime,
         "red.control_events",

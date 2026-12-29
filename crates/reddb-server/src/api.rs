@@ -1,11 +1,3 @@
-//! Public API layer for the RedDB crate.
-//!
-//! This module is the first layer to consume from applications:
-//! - stable options and contracts
-//! - capability declarations
-//! - typed errors and lightweight metadata snapshots
-//! - cross-layer traits for catalog/operations observability
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
@@ -21,42 +13,21 @@ pub const DEFAULT_EXPORT_RETENTION: usize = 16;
 
 pub const REDDB_PROTOCOL_VERSION: &str = "reddb-v2";
 pub const REDDB_FORMAT_VERSION: u32 = 2;
-/// Default group-commit window.
-///
-/// `0` = "no wait" — the background flusher fsyncs as soon as any
-/// writer's pending commit arrives. Under single-writer workloads a
-/// non-zero window would be pure latency (no one to batch with),
-/// capping individual commit throughput at ~1000/s for window=1.
-/// Concurrent writers still batch naturally via the `Mutex<WalWriter>`
-/// contention path without needing an explicit timer.
-///
-/// Operators with many concurrent clients can raise this (e.g. 1-5ms)
-/// to amortise fsync cost across a bigger batch — at the cost of p99
-/// tail latency going up by the window size.
 pub const DEFAULT_GROUP_COMMIT_WINDOW_MS: u64 = 0;
 pub const DEFAULT_GROUP_COMMIT_MAX_STATEMENTS: usize = 128;
 pub const DEFAULT_GROUP_COMMIT_MAX_WAL_BYTES: u64 = 1024 * 1024;
-/// Default upper bound on buffered WAL bytes in the opt-in delayed-durability
-/// (`Async` / `ASYNC_WINDOW(ms)`) accumulation ring before writers experience
-/// explicit backpressure. Keeps memory strictly bounded even under sustained
-/// burst writes or slow disks.
 pub const DEFAULT_ASYNC_RING_MAX_BYTES: u64 = 16 * 1024 * 1024;
-/// Upper bound on an opt-in `ASYNC_WINDOW(ms)` flush interval (60 seconds).
 pub const MAX_ASYNC_WINDOW_MS: u64 = 60_000;
 pub(crate) const EPHEMERAL_RUNTIME_METADATA_KEY: &str = "__reddb_ephemeral_runtime";
-/// Set by `red server`. Offline tools leave it out.
 pub(crate) const SERVER_METADATA_KEY: &str = "__reddb_server";
-/// Data file with confirmed rows that this start could not use.
 pub(crate) const UNUSED_LOCAL_DATA_METADATA_KEY: &str = "__reddb_unused_local_data";
 
 pub type RedDBResult<T> = Result<T, RedDBError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum StorageMode {
-    /// Durable, file-backed database with WAL + checkpointing.
     #[default]
     Persistent,
-    /// Process-local database backed by the engine's resident store.
     InMemory,
 }
 
@@ -71,13 +42,6 @@ pub enum DurabilityMode {
     #[default]
     Strict,
     WalDurableGrouped,
-    /// Fire-and-forget. Writers return as soon as the WAL record is
-    /// in the in-memory ring buffer — they do NOT wait for fsync.
-    /// The group-commit background thread still flushes on its
-    /// cadence, so committed-but-unflushed work is bounded by
-    /// `GroupCommitOptions::window_ms`. A crash inside the window
-    /// drops whatever wasn't flushed — matches PG's
-    /// `synchronous_commit=off` contract.
     Async,
 }
 
@@ -90,37 +54,17 @@ impl DurabilityMode {
         }
     }
 
-    /// Parse a durability specification string into `(DurabilityMode, Option<window_ms>)`.
-    ///
-    /// Recognized forms (case-insensitive):
-    /// - `"strict"` — per-commit fsync.
-    /// - `"sync"` / `"grouped"` / `"wal_durable_grouped"` — strict ACID group commit (default).
-    /// - `"async"` / `"fire_and_forget"` — opt-in delayed durability using configured window.
-    /// - `"everysec"` — Redis `appendfsync everysec` parity (`Async`, `1000 ms` window).
-    /// - `"async_window(250)"`, `"async_window(250ms)"`, `"async_window(1s)"`,
-    ///   `"async_window:250"` — opt-in bounded delayed-durability ring with explicit window
-    ///   (`1..=60_000 ms`).
     pub fn parse_spec(value: &str) -> Option<(Self, Option<u64>)> {
         let normalized = value.trim().to_ascii_lowercase();
         match normalized.as_str() {
-            // Legacy / opt-out form. Every commit pays its own fsync.
             "strict" => Some((Self::Strict, None)),
-            // Group-commit sync path — the perf-parity default. Matches
-            // PostgreSQL's `synchronous_commit=on` behaviour: the
-            // writer waits for durability, but fsyncs are batched
-            // across concurrent writers so a burst of N commits pays
-            // ~O(1) fsyncs instead of O(N).
             "sync"
             | "wal_durable_grouped"
             | "wal-durable-grouped"
             | "grouped"
             | "wal_grouped"
             | "wal-grouped" => Some((Self::WalDurableGrouped, None)),
-            // Fire-and-forget async: writers return as soon as the
-            // WAL buffer accepts the record; background flusher runs
-            // on its configured cadence.
             "async" | "fire_and_forget" | "fire-and-forget" => Some((Self::Async, None)),
-            // Redis `appendfsync everysec` parity: 1-second bounded ring window.
             "everysec" | "every_sec" | "every-sec" => Some((Self::Async, Some(1_000))),
             other => {
                 let raw_arg = other
@@ -155,16 +99,9 @@ impl DurabilityMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupCommitOptions {
     pub window_ms: u64,
-    /// Optional sub-millisecond or zero group-commit window override derived
-    /// from [`crate::utils::AutoTuningPlan::group_commit_window_us`] (e.g.
-    /// `Some(0)` on fast NVMe so `StoreCommitCoordinator::resolve_window` uses
-    /// `Duration::ZERO` instead of falling back to the 200 µs floor).
     pub window_us_override: Option<u64>,
     pub max_statements: usize,
     pub max_wal_bytes: u64,
-    /// Upper bound on queued WAL bytes in the opt-in delayed-durability ring
-    /// (`DurabilityMode::Async` / `ASYNC_WINDOW(ms)`) before writers block on
-    /// backpressure until the background flusher drains.
     pub async_ring_max_bytes: u64,
 }
 
@@ -182,17 +119,11 @@ impl Default for GroupCommitOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Capability {
-    /// Structured row storage.
     Table,
-    /// Graph nodes/edges.
     Graph,
-    /// Vector collections and ANN search.
     Vector,
-    /// Full-text / lexical search.
     FullText,
-    /// Text/metadata security and enrichment modules.
     Security,
-    /// Encryption at rest.
     Encryption,
 }
 
@@ -249,108 +180,37 @@ pub struct RedDBOptions {
     pub durability_mode: DurabilityMode,
     pub group_commit: GroupCommitOptions,
     pub auto_checkpoint_pages: u32,
-    /// Maximum hypertable chunks the checkpoint path may seal into derived
-    /// columnar artifacts per checkpoint. `usize::MAX` means no practical cap.
     pub checkpoint_columnar_emission_budget_chunks: usize,
-    /// Minimum rows a sealed in-scope chunk must carry before the derived
-    /// columnar projection is materialized.
     pub columnar_projection_size_floor_rows: usize,
     pub cache_pages: usize,
-    /// Tracks whether the caller explicitly configured `cache_pages` (via
-    /// [`Self::with_cache_pages`]) so `HardwareEnvelope` Big-RAM auto-tuning
-    /// never overwrites an intentional operator cap.
     pub(crate) cache_pages_explicit: bool,
     pub snapshot_retention: usize,
     pub export_retention: usize,
     pub feature_gates: CapabilitySet,
     pub force_create: bool,
     pub metadata: BTreeMap<String, String>,
-    /// Optional remote storage backend for snapshot transport.
     pub remote_backend: Option<Arc<dyn crate::storage::backend::RemoteBackend>>,
-    /// Optional CAS-capable handle to the same backend, populated by
-    /// the factory when the configured backend implements
-    /// `AtomicRemoteBackend` (S3/local always; HTTP only when
-    /// `RED_HTTP_CONDITIONAL_WRITES=true`). `None` for backends that
-    /// do not provide compare-and-swap (Turso, D1, plain HTTP).
-    /// `LeaseStore` and any future CAS consumer pull from this field.
     pub remote_backend_atomic: Option<Arc<dyn crate::storage::backend::AtomicRemoteBackend>>,
-    /// Remote object key used by the remote backend.
     pub remote_key: Option<String>,
-    /// Exact immutable snapshot selected by the serverless publication head
-    /// for this boot. Internal orchestration sets it before opening the
-    /// runtime; ordinary callers should leave it as `None`.
     #[doc(hidden)]
     pub remote_bootstrap_key: Option<String>,
-    /// Replication configuration.
     pub replication: ReplicationConfig,
-    /// Whether replica runtimes start the background replication loop.
     pub replica_loop_enabled: bool,
-    /// Whether the runtime may change data on its own: remove expired rows and
-    /// old row versions, refresh views, run backups or replicate. An offline
-    /// command that must not lose anything turns this off.
     pub background_work: bool,
-    /// Authentication & authorization configuration.
     pub auth: AuthConfig,
-    /// Control Event Ledger configuration (issue #652). Read from
-    /// `REDDB_COMPLIANCE_MODE` at boot.
     pub control_events: crate::runtime::control_events::ControlEventConfig,
-    /// Scoped data-plane query audit configuration. Disabled by
-    /// default; the regulated preset enables the stream without
-    /// adding catch-all rules.
     pub query_audit: crate::runtime::query_audit::QueryAuditConfig,
-    /// Auto-create a HASH index on a user `id` column the first time a
-    /// row carrying that column is inserted into a collection. See
-    /// `UnifiedStoreConfig::auto_index_id`. Defaults to `true`; set to
-    /// `false` to opt out per workload (e.g. ingest pipelines that
-    /// don't need point-lookups by `id`).
     pub auto_index_id: bool,
-    /// Tiered storage layout preset. Drives the defaults of the six
-    /// tier-flag toggles (`.meta.json` sidecar, seq-N catalog journal,
-    /// `-shm` provisioning, audit/slow log destinations,
-    /// `fold_dwb_into_wal`). Explicit per-feature setters still win over
-    /// the tier default. See `crate::storage::layout::StorageLayout`.
     pub layout: crate::storage::layout::StorageLayout,
-    /// Per-feature overrides applied on top of the resolved layout preset.
     pub layout_overrides: crate::storage::layout::LayoutOverrides,
-    /// Operator-facing storage/deploy profile contract. This records the
-    /// selected posture before the physical directory layout is expanded.
     pub storage_profile: crate::storage::profile::StorageProfileSelection,
-    /// True only when the caller explicitly selected a layout via
-    /// `with_layout`. When false, `apply_tier_defaults` short-circuits so
-    /// pre-existing process-global toggles (set by tests / env hatches
-    /// before opening a runtime) are not clobbered by the implicit
-    /// `Standard` default. The new tier-driven behavior is opt-in.
     pub layout_explicit: bool,
-    /// Explicit operator memory budget in bytes — the top tier of the ADR
-    /// 0073 §1 precedence chain. `None` defers to `REDDB_MEMORY_BUDGET`, the
-    /// deployment-profile default, the cgroup limit, and finally a fraction
-    /// of physical RAM. There is no "unlimited" value: `Some(0)` is rejected
-    /// at boot, exactly like an unparseable env var.
     pub memory_budget_bytes: Option<u64>,
-    /// Require bounded resident segments and generation-bound disk indexes.
-    /// Currently supported only for standalone, single-file databases. Preparing
-    /// the file upgrades its writer format; retain an unconverted downgrade copy.
-    /// This is not a guarantee that every server workspace is memory-bounded.
     pub bounded_disk_residency: bool,
-    /// Select the native pager for fresh local stores and follow the published
-    /// capability on reopen. Explicit selection overrides this policy.
     pub automatic_disk_residency: bool,
-    /// Directory this runtime owns for transient files (aggregate spill,
-    /// backup and lease staging). Claimed exclusively and emptied at open.
-    /// `None` uses `REDDB_TEMP_DIR`, else the system temp dir. A server sets
-    /// it on its data volume.
     pub scratch_dir: Option<PathBuf>,
-    /// Maximum number of change events retained in the in-memory CDC ring
-    /// buffer. `None` checks `REDDB_CDC_BUFFER_CAPACITY`, falling back to
-    /// 16,384 for `Embedded`/`Serverless` profiles and 100,000 for
-    /// `PrimaryReplica`/`Cluster`.
     pub cdc_buffer_capacity: Option<usize>,
-    /// Striped parallel main-WAL lanes for paged storage (`1..=4`). `None`
-    /// defers to `AutoTuningPlan::wal_lanes` (`1` on single-queue/SD/serverless,
-    /// `2..=4` on multi-queue NVMe with `>= 4` effective vCPUs).
     pub wal_lanes: Option<usize>,
-    /// Target preallocated WAL growth cap in bytes. `None` defers to
-    /// `AutoTuningPlan::wal_prealloc_bytes`.
     pub wal_prealloc_bytes: Option<u64>,
 }
 
@@ -458,11 +318,6 @@ impl Default for RedDBOptions {
             read_only: false,
             create_if_missing: true,
             verify_checksums: true,
-            // Perf-parity default — `WalDurableGrouped` matches
-            // PostgreSQL's `synchronous_commit=on` behaviour while
-            // amortising fsync cost across concurrent writers. The
-            // legacy `Strict` tier (per-commit fsync) stays available
-            // via `durability.mode = "strict"` / `REDDB_DURABILITY=strict`.
             durability_mode: DurabilityMode::WalDurableGrouped,
             group_commit: GroupCommitOptions::default(),
             auto_checkpoint_pages: 1000,
@@ -505,21 +360,11 @@ impl Default for RedDBOptions {
     }
 }
 
-/// Issue #663 — metadata key set by `to_db_options` when the operator
-/// passes `--no-auth` / `--dev`. Read in `build_runtime_with_telemetry`
-/// to (a) skip `AuthStore::bootstrap_from_env` (so a stray
-/// `REDDB_USERNAME`/`REDDB_PASSWORD` cannot auto-create an admin) and
-/// (b) emit the loud "auth disabled" warning. Threaded via `metadata`
-/// — rather than a public `RedDBOptions` field — to keep the flag a
-/// CLI/boot concern with no meaning for library consumers.
 pub(crate) const NO_AUTH_META: &str = "red.boot.no_auth";
 
-/// Why the remote store named in the environment can't be used. A backup
-/// must fail with it instead of reporting success without a copy.
 pub(crate) const REMOTE_BACKEND_PROBLEM_META: &str = "red.boot.remote_backend_problem";
 
 impl RedDBOptions {
-    /// Whether the process opted into anonymous access at boot.
     pub(crate) fn no_auth_active(&self) -> bool {
         self.metadata
             .get(NO_AUTH_META)
@@ -534,8 +379,6 @@ impl RedDBOptions {
         }
     }
 
-    /// Embedded drivers promise one self-contained file on creation. Existing
-    /// native stores still select paging from the locked header during open.
     pub fn embedded_single_file(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         let automatic_disk_residency = path.try_exists()?;
@@ -545,7 +388,6 @@ impl RedDBOptions {
         })
     }
 
-    /// Open options for a database whose contents only live in process memory.
     pub fn memory_only() -> Self {
         Self {
             mode: StorageMode::InMemory,
@@ -554,16 +396,10 @@ impl RedDBOptions {
         }
     }
 
-    /// Legacy constructor for an ephemeral, tempfile-backed database.
     pub fn in_memory() -> Self {
         Self::temporary()
     }
 
-    /// Ephemeral, tempfile-backed database.
-    ///
-    /// The underlying storage is a real persistent file placed under the system
-    /// temp directory with a unique name. Prefer [`RedDBOptions::persistent`] when the data should
-    /// outlive the process.
     pub fn temporary() -> Self {
         static NEXT_EPHEMERAL_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
@@ -573,14 +409,6 @@ impl RedDBOptions {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let unique = NEXT_EPHEMERAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Each ephemeral runtime gets its OWN directory, not just a unique
-        // filename in the shared temp dir. Sibling artifacts (the audit log,
-        // WAL, snapshots) are derived from this data path's PARENT, so a
-        // shared parent collapses every ephemeral runtime's `.audit.log`
-        // onto one file — which parallel test processes (nextest runs each
-        // test in its own process, frequently under one shared `TMPDIR`)
-        // then truncate/remove out from under one another. A per-instance
-        // directory keeps each runtime's siblings self-contained.
         let dir = reddb_file::host::temp_dir().join(format!(
             "reddb-ephemeral-{}-{}-{}",
             reddb_file::host::instance_id(),
@@ -618,11 +446,6 @@ impl RedDBOptions {
     }
 
     pub fn with_data_path<P: Into<PathBuf>>(mut self, path: P) -> Self {
-        // `temporary()` eagerly creates a `reddb-ephemeral-*` dir and points
-        // `data_path` at it. Overriding the path abandons that dir — and the
-        // per-runtime cleanup keys off the FINAL `data_path`, so the orphan
-        // would leak in TMPDIR (caught by scripts/check-temp-residue.sh). Remove
-        // it now if the previous path was such an eagerly-created ephemeral dir.
         if let Some(old) = self.data_path.take() {
             let tmp = reddb_file::host::temp_dir();
             if let Some(parent) = old.parent() {
@@ -666,8 +489,6 @@ impl RedDBOptions {
     }
 
     pub fn with_group_commit_window_ms(mut self, window_ms: u64) -> Self {
-        // `0` is a legitimate setting — "no wait, fsync on every wakeup".
-        // See `DEFAULT_GROUP_COMMIT_WINDOW_MS` docs for the tradeoff.
         self.group_commit.window_ms = window_ms;
         self
     }
@@ -682,19 +503,12 @@ impl RedDBOptions {
         self
     }
 
-    /// Opt into Redis-style bounded delayed durability (`ASYNC_WINDOW(ms)`).
-    /// Writers acknowledge immediately after staging into the bounded RAM ring
-    /// and a background flusher fsyncs on the requested `window_ms` cadence
-    /// (clamped to `1..=60_000 ms`) or when the ring hits its flush watermark.
-    /// Strict ACID (`WalDurableGrouped`) remains the default when not called.
     pub fn with_async_window_ms(mut self, window_ms: u64) -> Self {
         self.durability_mode = DurabilityMode::Async;
         self.group_commit.window_ms = window_ms.clamp(1, MAX_ASYNC_WINDOW_MS);
         self
     }
 
-    /// Configure the upper byte bound on the opt-in delayed-durability write
-    /// ring before writers block on backpressure.
     pub fn with_async_ring_max_bytes(mut self, bytes: u64) -> Self {
         self.group_commit.async_ring_max_bytes = bytes.max(64 * 1024);
         self
@@ -706,11 +520,6 @@ impl RedDBOptions {
         self
     }
 
-    /// Return an explicit caller-provided page-cache slot override, if any.
-    ///
-    /// Recognizes both [`Self::with_cache_pages`] and direct struct field edits
-    /// away from the built-in `Default` (`10_000`) / `temporary()` (`2_000`)
-    /// placeholders.
     pub(crate) fn explicit_cache_pages(&self) -> Option<usize> {
         if self.cache_pages_explicit {
             return Some(self.cache_pages.max(2));
@@ -743,9 +552,6 @@ impl RedDBOptions {
         self
     }
 
-    /// Toggle the implicit HASH index on user `id` columns at first
-    /// insert (#112). Defaults to enabled — pass `false` to fall back
-    /// to the legacy "scan unless `CREATE INDEX` is issued" behaviour.
     pub fn with_auto_index_id(mut self, enabled: bool) -> Self {
         self.auto_index_id = enabled;
         self
@@ -756,11 +562,6 @@ impl RedDBOptions {
         self
     }
 
-    /// Attach a remote storage backend for snapshot transport.
-    ///
-    /// On open, the database snapshot is downloaded from the remote `key`
-    /// to the local data path. On flush, the local file is uploaded back
-    /// to the remote backend under the same key.
     pub fn with_remote_backend(
         mut self,
         backend: Arc<dyn crate::storage::backend::RemoteBackend>,
@@ -771,11 +572,6 @@ impl RedDBOptions {
         self
     }
 
-    /// Attach a CAS-capable backend handle. Pass the same `Arc` as
-    /// `with_remote_backend` (factories should construct the backend
-    /// once and call both setters); this method exists so the type
-    /// system, not runtime config, decides whether `LeaseStore` is
-    /// reachable.
     pub fn with_atomic_remote_backend(
         mut self,
         backend: Arc<dyn crate::storage::backend::AtomicRemoteBackend>,
@@ -821,11 +617,6 @@ impl RedDBOptions {
         reddb_file::remote_key_folder(remote_key, keys_are_paths).to_string()
     }
 
-    /// Says where older versions left online backups, if some are there.
-    ///
-    /// They dropped the first `/` of a file store's path, so the backups are
-    /// below the folder where the server was started. The server neither uses
-    /// nor moves them.
     pub(crate) fn misplaced_backups(&self) -> Option<String> {
         let backend = self.remote_backend.as_ref()?;
         let remote_key = self.remote_key.as_ref()?;
@@ -842,7 +633,6 @@ impl RedDBOptions {
             .ok()?
             .iter()
             .any(|key| reddb_file::is_archived_snapshot_key(key));
-        // Started from `/`, both names are the same folder.
         if !has_backups
             || std::fs::canonicalize(&old_place).ok() == std::fs::canonicalize(&place).ok()
         {
@@ -882,16 +672,12 @@ impl RedDBOptions {
         self.feature_gates.has(capability)
     }
 
-    /// Select the active storage-layout preset. Drives tier defaults for
-    /// the six tier-flag toggles. Per-feature setters still win.
     pub fn with_layout(mut self, layout: crate::storage::layout::StorageLayout) -> Self {
         self.layout = layout;
         self.layout_explicit = true;
         self
     }
 
-    /// Override individual layout knobs (dedicated dirs + log routing) on
-    /// top of the active preset.
     pub fn with_layout_overrides(
         mut self,
         overrides: crate::storage::layout::LayoutOverrides,
@@ -900,17 +686,11 @@ impl RedDBOptions {
         self
     }
 
-    /// Declare the process memory budget explicitly (ADR 0073 §1, tier 1).
-    /// Wins over `REDDB_MEMORY_BUDGET`, the profile default, the cgroup limit
-    /// and physical-RAM detection. A zero budget is rejected when the runtime
-    /// opens, not silently swapped for a default.
     pub fn with_memory_budget(mut self, bytes: u64) -> Self {
         self.memory_budget_bytes = Some(bytes);
         self
     }
 
-    /// Select disk-backed residency explicitly, using the segment share of the
-    /// resolved memory budget. Opening an unsupported profile fails before I/O.
     pub fn with_bounded_disk_residency(mut self, enabled: bool) -> Self {
         self.automatic_disk_residency = false;
         self.bounded_disk_residency = enabled;
@@ -951,9 +731,6 @@ impl RedDBOptions {
         Ok(self)
     }
 
-    /// Resolve `(data_path, TieredLayoutPaths)` for this options bundle.
-    /// Returns `None` when `data_path` is unset (in-memory ephemeral
-    /// instances don't materialise a support tree).
     pub fn resolve_tiered_layout(
         &self,
     ) -> Option<(PathBuf, crate::storage::layout::TieredLayoutPaths)> {
@@ -966,32 +743,9 @@ impl RedDBOptions {
         Some((data_path, paths))
     }
 
-    /// Flip the process-global tier-flag toggles to match this options
-    /// bundle's layout, and stash the resolved [`TieredLayoutPaths`] for
-    /// status surfaces. Idempotent. Per-feature env escape hatches
-    /// (`REDDB_META_JSON_SIDECAR=...` and friends) still override what
-    /// this method sets — they are read inside the per-toggle getter, not
-    /// here.
-    ///
-    /// Tier defaults:
-    ///
-    /// | toggle                     | minimal | standard | performance | max |
-    /// |----------------------------|:-------:|:--------:|:-----------:|:---:|
-    /// | `.meta.json` sidecar       |   off   |    off   |     off     |  on |
-    /// | seq-N catalog journal      |   off   |    off   |     off     |  on |
-    /// | `-shm` provisioning        |   off   | **on**   |   **on**    |  on |
-    /// | `fold_dwb_into_wal`        |   off   |    off   |     off     |  on |
-    /// | audit/slow log destination | stderr  |  stderr  |  file       | file|
-    ///
-    /// Retention for the seq-N journal: 32 at `Max`, 4 when the operator
-    /// opts in on a lower tier via `REDDB_SEQN_JOURNAL=1`.
     pub fn apply_tier_defaults(&self) {
         use crate::storage::layout::StorageLayout;
 
-        // Opt-in: only flip the process-global toggles when the operator
-        // explicitly chose a layout via `with_layout`. Tests and env
-        // hatches that pre-set toggles before opening a runtime must not
-        // be silently overridden by the implicit `Standard` default.
         if !self.layout_explicit {
             if let Some((_, paths)) = self.resolve_tiered_layout() {
                 tier_wiring::stash_layout_paths(paths);
@@ -1000,39 +754,27 @@ impl RedDBOptions {
         }
 
         let layout = self.layout;
-        // .meta.json sidecar — Max only.
         crate::physical::set_meta_json_sidecar_enabled(matches!(layout, StorageLayout::Max));
 
-        // Seq-N catalog journal — Max only. Retention = 32 for Max,
-        // OPT_IN baseline (4) for lower tiers (the value is consulted
-        // when an env hatch flips the toggle on outside Max).
         crate::physical::set_seqn_journal_enabled(matches!(layout, StorageLayout::Max));
         crate::physical::set_seqn_journal_retention(match layout {
             StorageLayout::Max => crate::physical::DEFAULT_METADATA_JOURNAL_RETENTION,
             _ => crate::physical::OPT_IN_METADATA_JOURNAL_RETENTION,
         });
 
-        // `-shm` provisioning — anything ≥ Standard (gh-475 acceptance).
         crate::physical::set_shm_provisioning_enabled(matches!(
             layout,
             StorageLayout::Standard | StorageLayout::Performance | StorageLayout::Max
         ));
 
-        // Fold DWB into WAL — Max only (a single recovery substrate is the
-        // Max story). The pager manifest is folded into the `.rdb` on every
-        // tier since ADR 0038 §4 phase 1, so it has no toggle.
         crate::physical::set_fold_dwb_into_wal_enabled(matches!(layout, StorageLayout::Max));
 
-        // Cache resolved layout paths for `red status` / diagnostics.
         if let Some((_, paths)) = self.resolve_tiered_layout() {
             tier_wiring::stash_layout_paths(paths);
         }
     }
 }
 
-/// Process-global cache of the most recently applied [`TieredLayoutPaths`].
-/// Read by `red status` to surface resolved log destinations. Written by
-/// `RedDBOptions::apply_tier_defaults` after each open.
 pub mod tier_wiring {
     use std::sync::Mutex;
 
@@ -1053,9 +795,6 @@ pub mod tier_wiring {
             .and_then(|slot| slot.clone())
     }
 
-    /// `(audit_log, slow_log)` destinations resolved from the active
-    /// layout. Falls back to `(Stderr, Stderr)` when no layout has been
-    /// applied yet (e.g. ephemeral in-memory paths).
     pub fn current_log_destinations() -> (LogDestination, LogDestination) {
         match current_layout_paths() {
             Some(p) => (p.audit_log_destination, p.slow_log_destination),
@@ -1129,16 +868,10 @@ pub enum RedDBError {
     FeatureNotEnabled(String),
     NotFound(String),
     ReadOnly(String),
-    /// The local commit is durable, but the requested replica durability was
-    /// not confirmed. Retrying the mutation may execute it a second time.
     CommitUncertain {
         lsn: u64,
         detail: String,
     },
-    /// Stale-ownership / non-owner cluster redirect (`MOVED`). Carries the
-    /// structured [`reddb_wire::MovedRedirect`] payload so HTTP (421), RedWire
-    /// (`MessageKind::MovedRedirect` 0x31), and gRPC (`FAILED_PRECONDITION` +
-    /// `x-reddb-moved` metadata) all emit canonical typed redirects.
     MovedRedirect(reddb_wire::MovedRedirect),
     InvalidOperation(String),
     Engine(String),
@@ -1151,20 +884,7 @@ pub enum RedDBError {
     },
     Io(io::Error),
     VersionUnavailable,
-    /// Operator-pinned cap exceeded (PLAN.md Phase 4.1). The string
-    /// payload should follow the `quota_exceeded:<limit_name>:<current>:<max>`
-    /// shape so HTTP / wire surfaces can map to the right status
-    /// (507 for storage, 429 for rate, 504 for duration, 413 for
-    /// payload).
     QuotaExceeded(String),
-    /// Issue #769 (PRD #759 / S10) — an aggregating executor
-    /// (`aggregation`, `sort`, `window`) exceeded
-    /// `stream.executor.max_materialized_rows` in its in-memory state.
-    /// Carries the executor that fired, the configured ceiling and the
-    /// live row count at the breach so the client can decide whether to
-    /// redesign the query, raise the limit, or pre-aggregate. Surfaces
-    /// as HTTP 507 with a structured `materialization_limit_exceeded`
-    /// envelope; NDJSON streams emit the same code mid-stream.
     MaterializationLimitExceeded {
         executor: &'static str,
         limit: usize,
@@ -1173,11 +893,6 @@ pub enum RedDBError {
     Internal(String),
 }
 
-/// The text a wire client may see for `err`.
-///
-/// `Io` and `Internal` carry OS messages, filesystem paths and storage
-/// invariants meant for the operator's log, not for a peer; every other
-/// variant is a statement-level message the caller needs verbatim.
 pub fn client_facing_message(err: &RedDBError) -> String {
     client_facing_message_with_log(err, |err| {
         tracing::error!(target: "reddb::wire", detail = %err, "internal error");

@@ -90,7 +90,6 @@ fn compact_native_storage_benchmark() {
     drop(db);
     let write = start.elapsed().as_micros();
     let bytes = fs::metadata(&p).expect("data file").len();
-    // Inspect the closed file. Both versions reopen with a warm OS file cache.
     let wal_bytes = fs::metadata(reddb_file::unified_wal_path(&p)).map_or(0, |m| m.len());
     let image = fs::read(&p).expect("page image");
     let snapshot = if env::var_os("BENCH_EMBEDDED").is_some() {
@@ -252,7 +251,7 @@ fn commit_and_rollback_reference_names_after_recovery() {
         sql("BEGIN");
         sql("INSERT INTO links (r,v,d,a) VALUES ('pending#1','pending#2','pending#3',[4,5,6])");
         clear_current_connection_id();
-        std::process::exit(23); // Skip destructors: recover the committed logical WAL.
+        std::process::exit(23);
     }
     let dir = tempfile::tempdir().expect("isolated crash fixture");
     let path = dir.path().join("crash.rdb");

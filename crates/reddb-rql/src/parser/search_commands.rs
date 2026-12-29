@@ -1,5 +1,3 @@
-//! Search Command Parser: SEARCH SIMILAR | TEXT | HYBRID
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{QueryExpr, SearchCommand};
@@ -7,7 +5,6 @@ use crate::lexer::Token;
 use reddb_types::types::Value;
 
 impl<'a> Parser<'a> {
-    /// Parse: SEARCH subcommand ...
     pub fn parse_search_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Search)?;
         match self.peek().clone() {
@@ -40,15 +37,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse: SEARCH SIMILAR ([v1, v2] | TEXT 'query') COLLECTION col [LIMIT n] [MIN_SCORE f] [USING provider]
     fn parse_search_similar(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume SIMILAR
+        self.advance()?;
 
-        // Parse vector literal OR text for semantic search OR positional placeholder.
         let mut vector_param: Option<usize> = None;
         let mut text_param: Option<usize> = None;
         let (vector, text) = if self.consume(&Token::Text)? {
-            // SEARCH SIMILAR TEXT ('query' | $N) — semantic search
             if matches!(self.peek(), Token::Dollar | Token::Question) {
                 text_param = Some(self.parse_param_slot("SEARCH SIMILAR TEXT")?);
                 (Vec::new(), None)
@@ -57,19 +51,15 @@ impl<'a> Parser<'a> {
                 (Vec::new(), Some(query_text))
             }
         } else if matches!(self.peek(), Token::Dollar | Token::Question) {
-            // SEARCH SIMILAR $N / ? / ?N — parameterized vector
             vector_param = Some(self.parse_param_slot("SEARCH SIMILAR vector")?);
             (Vec::new(), None)
         } else {
-            // SEARCH SIMILAR [0.1, 0.2] — classic vector search
             (self.parse_vector_literal()?, None)
         };
 
-        // Parse COLLECTION
         self.expect(Token::Collection)?;
         let collection = self.parse_collection_name()?;
 
-        // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
         let mut limit_param: Option<usize> = None;
         let limit = if self.consume(&Token::Limit)? {
             if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -82,7 +72,6 @@ impl<'a> Parser<'a> {
             10
         };
 
-        // Optional MIN_SCORE — accepts a float literal or `$N` placeholder (#361).
         let mut min_score_param: Option<usize> = None;
         let min_score = if self.consume(&Token::MinScore)? {
             if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -95,10 +84,6 @@ impl<'a> Parser<'a> {
             0.0
         };
 
-        // Optional USING provider. `USING` is a reserved keyword
-        // (`Token::Using`), so `consume_search_ident` (which only
-        // matches `Token::Ident`) would never fire. Use the typed
-        // consumer. See bug #108.
         let provider = if self.consume(&Token::Using)? {
             Some(match self.peek() {
                 Token::String(_) => self.parse_string()?,
@@ -122,20 +107,17 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: SEARCH TEXT 'query string' [COLLECTION|IN col] [LIMIT n] [FUZZY]
     fn parse_search_text(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume TEXT
+        self.advance()?;
 
         let query = self.parse_string()?;
 
-        // Optional COLLECTION
         let collection = if self.consume(&Token::Collection)? || self.consume(&Token::In)? {
             Some(self.expect_ident()?)
         } else {
             None
         };
 
-        // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
         let mut limit_param: Option<usize> = None;
         let limit = if self.consume(&Token::Limit)? {
             if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -148,7 +130,6 @@ impl<'a> Parser<'a> {
             10
         };
 
-        // Optional FUZZY
         let fuzzy = self.consume(&Token::Fuzzy)?;
 
         Ok(QueryExpr::SearchCommand(SearchCommand::Text {
@@ -160,9 +141,8 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: SEARCH HYBRID [SIMILAR|VECTOR [v1, v2, ...]] [TEXT 'query'] COLLECTION|IN col [LIMIT|K n]
     fn parse_search_hybrid(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume HYBRID
+        self.advance()?;
 
         let mut vector = None;
         let mut query = None;
@@ -177,7 +157,6 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Require at least one of vector or text
         if vector.is_none() && query.is_none() {
             return Err(ParseError::new(
                 "SEARCH HYBRID requires at least SIMILAR or TEXT".to_string(),
@@ -185,10 +164,6 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        // Parse COLLECTION/IN — tolerate collection names that collide
-        // with reserved keywords (e.g. `data`, `text`, `nodes`) by
-        // falling back to `expect_ident_or_keyword` and lowercasing the
-        // keyword form so the stored name matches the source casing.
         if !(self.consume(&Token::Collection)? || self.consume(&Token::In)?) {
             return Err(ParseError::expected(
                 vec!["COLLECTION", "IN"],
@@ -198,7 +173,6 @@ impl<'a> Parser<'a> {
         }
         let collection = self.expect_collection_name()?;
 
-        // Optional LIMIT / K — accepts an integer literal or `$N` placeholder (#361).
         let mut limit_param: Option<usize> = None;
         let limit = if self.consume(&Token::Limit)? || self.consume(&Token::K)? {
             let _ = self.consume(&Token::Eq)?;
@@ -221,9 +195,8 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: SEARCH MULTIMODAL 'query' [COLLECTION col] [LIMIT n]
     fn parse_search_multimodal(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume MULTIMODAL identifier
+        self.advance()?;
 
         let query = self.parse_string()?;
 
@@ -233,7 +206,6 @@ impl<'a> Parser<'a> {
             None
         };
 
-        // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
         let mut limit_param: Option<usize> = None;
         let limit = if self.consume(&Token::Limit)? {
             if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -254,9 +226,8 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: SEARCH INDEX index VALUE 'value' [COLLECTION col] [LIMIT n] [EXACT|FUZZY]
     fn parse_search_index(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume INDEX keyword
+        self.advance()?;
 
         let index = self.expect_ident()?;
         self.expect_search_ident("VALUE")?;
@@ -268,7 +239,6 @@ impl<'a> Parser<'a> {
             None
         };
 
-        // Optional LIMIT — accepts an integer literal or `$N` placeholder (#361).
         let mut limit_param: Option<usize> = None;
         let limit = if self.consume(&Token::Limit)? {
             if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -297,10 +267,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Collection/index names frequently collide with reserved words
-    /// (`data`, `text`, `nodes`, `edges`, …). Accept either a plain
-    /// identifier or a keyword, lowercasing the keyword form so the
-    /// stored name matches the source spelling.
     fn expect_collection_name(&mut self) -> Result<String, ParseError> {
         let head = self.collection_name_segment(true)?;
         self.finish_collection_name(head, false)
@@ -328,9 +294,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse: SEARCH CONTEXT 'query' [FIELD field] [COLLECTION col] [DEPTH n] [LIMIT n]
     fn parse_search_context(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume CONTEXT keyword
+        self.advance()?;
 
         let query = self.parse_string()?;
 
@@ -346,7 +311,6 @@ impl<'a> Parser<'a> {
             None
         };
 
-        // Parse optional clauses in any order
         let mut limit = 25usize;
         let mut depth = 1usize;
         let mut limit_param: Option<usize> = None;
@@ -373,19 +337,12 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: SEARCH SPATIAL (RADIUS | BBOX | WITHIN POLYGON | NEAREST) ...
-    ///
-    /// Syntax:
-    /// - SEARCH SPATIAL RADIUS lat lon radius_km COLLECTION col COLUMN col [LIMIT n]
-    /// - SEARCH SPATIAL BBOX min_lat min_lon max_lat max_lon COLLECTION col COLUMN col [LIMIT n]
-    /// - SEARCH SPATIAL WITHIN POLYGON ((lat lon), ...) COLLECTION col COLUMN col [LIMIT n]
-    /// - SEARCH SPATIAL NEAREST lat lon K n COLLECTION col COLUMN col
     fn parse_search_spatial(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume SPATIAL
+        self.advance()?;
 
         match self.peek().clone() {
             Token::Ident(ref name) if name.eq_ignore_ascii_case("RADIUS") => {
-                self.advance()?; // consume RADIUS
+                self.advance()?;
                 let lat_pos = self.position();
                 let center_lat = self.parse_float()?;
                 if !(-90.0..=90.0).contains(&center_lat) {
@@ -443,7 +400,7 @@ impl<'a> Parser<'a> {
                 }))
             }
             Token::Ident(ref name) if name.eq_ignore_ascii_case("BBOX") => {
-                self.advance()?; // consume BBOX
+                self.advance()?;
                 let p = self.position();
                 let min_lat = self.parse_float()?;
                 if !(-90.0..=90.0).contains(&min_lat) {
@@ -511,7 +468,7 @@ impl<'a> Parser<'a> {
                 }))
             }
             Token::Ident(ref name) if name.eq_ignore_ascii_case("WITHIN") => {
-                self.advance()?; // consume WITHIN
+                self.advance()?;
                 self.expect_search_ident("POLYGON")?;
                 let vertices = self.parse_search_spatial_polygon_vertices()?;
                 validate_search_spatial_polygon(&vertices, self.position())?;
@@ -545,7 +502,7 @@ impl<'a> Parser<'a> {
                 ))
             }
             Token::Ident(ref name) if name.eq_ignore_ascii_case("NEAREST") => {
-                self.advance()?; // consume NEAREST
+                self.advance()?;
                 let lat_pos = self.position();
                 let lat = self.parse_float()?;
                 if !(-90.0..=90.0).contains(&lat) {
@@ -566,7 +523,6 @@ impl<'a> Parser<'a> {
                 }
 
                 self.expect(Token::K)?;
-                // K accepts a positive integer literal OR `$N` placeholder (#361).
                 let mut k_param: Option<usize> = None;
                 let k = if matches!(self.peek(), Token::Dollar | Token::Question) {
                     k_param = Some(self.parse_param_slot("K")?);
@@ -623,17 +579,6 @@ impl<'a> Parser<'a> {
         Ok(segments.join("."))
     }
 
-    /// One dotted-path segment of a `SEARCH SPATIAL ... COLUMN` argument.
-    ///
-    /// Column names are user data, not grammar: a document field named
-    /// `current` lexes (case-insensitively) into the window-frame keyword
-    /// token, whose display form would silently rewrite the column to
-    /// `CURRENT` and break the case-sensitive body-field lookup. Recover
-    /// the typed spelling by slicing the token's source span; only
-    /// word-shaped tokens qualify as segments.
-    ///
-    /// Shared with the `GEO_WITHIN(col, POLYGON(...))` predicate, whose
-    /// first argument names the same kind of geo column.
     pub(crate) fn expect_spatial_column_segment(&mut self) -> Result<String, ParseError> {
         if let Token::Ident(name) = &self.current.token {
             let name = name.clone();
@@ -657,7 +602,6 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    /// Parse a vector literal: [0.1, 0.2, 0.3]
     fn parse_vector_literal(&mut self) -> Result<Vec<f32>, ParseError> {
         self.expect(Token::LBracket)?;
         let mut items = Vec::new();
@@ -682,13 +626,6 @@ fn validate_search_spatial_polygon(
     validate_polygon_vertices(vertices, "SEARCH SPATIAL WITHIN POLYGON", pos)
 }
 
-/// Polygon input rules shared by every surface that accepts a literal
-/// polygon: the `SEARCH SPATIAL WITHIN POLYGON` verb and the
-/// `GEO_WITHIN(col, POLYGON(...))` predicate. Keeping one validator
-/// keeps the two surfaces from drifting on what a legal polygon is.
-///
-/// `surface` names the caller in the error text so the user sees the
-/// construct they actually wrote.
 pub(crate) fn validate_polygon_vertices(
     vertices: &[(f64, f64)],
     surface: &str,

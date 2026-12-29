@@ -128,8 +128,6 @@ pub(super) fn align_slots_with_timeline(
             .ok_or_else(|| {
                 io::Error::other("replication slot is outside the current timeline history")
             })?;
-        // Only the ancestor's shared prefix belongs to the promoted branch.
-        // Never carry a divergent ACK into retention or incremental resume.
         if slot.confirmed_lsn().max(slot.restart_lsn) > fork_lsn {
             slot.mark_invalidated(ReplicationSlotInvalidationCause::WalRemoved, now_ms);
         }

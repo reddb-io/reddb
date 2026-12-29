@@ -1,5 +1,3 @@
-//! Protocol-specific discovery without guessing ports or weakening TLS.
-
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
@@ -11,12 +9,8 @@ pub const ROUTING_PROTOCOLS: [&str; 8] =
 pub const FEATURE_TOPOLOGY: u32 = 0x0000_0002;
 pub const TOPOLOGY_TRANSPORT_METADATA_KEY: &str = "x-reddb-topology-transport";
 
-/// Canonical number of cluster hash slots shared by the server and all client
-/// drivers (`B-118a`).
 pub const HASH_SLOT_COUNT: u16 = 16_384;
 
-/// Canonical BLAKE3 hash-slot mapping: big-endian first 8 bytes of
-/// `blake3::hash(shard_key)` modulo [`HASH_SLOT_COUNT`] (`16_384`).
 #[inline]
 pub fn hash_shard_key_to_slot(shard_key: &[u8]) -> u16 {
     let digest = blake3::hash(shard_key);
@@ -28,15 +22,11 @@ pub fn hash_shard_key_to_slot(shard_key: &[u8]) -> u16 {
     (prefix % u64::from(HASH_SLOT_COUNT)) as u16
 }
 
-/// Big-endian 2-byte range key corresponding to [`hash_shard_key_to_slot`].
 #[inline]
 pub fn hash_shard_key_to_range_key(shard_key: &[u8]) -> [u8; 2] {
     hash_shard_key_to_slot(shard_key).to_be_bytes()
 }
 
-/// Canonical cross-language golden vectors for [`hash_shard_key_to_slot`].
-/// Rust, Python, JS/TS, Bun, and Go drivers must produce byte-identical slots
-/// for every entry in this table.
 pub const HASH_SLOT_GOLDEN_VECTORS: &[(&[u8], u16)] = &[
     (b"", 8614),
     (b"a", 9299),
@@ -52,7 +42,6 @@ pub const HASH_SLOT_GOLDEN_VECTORS: &[(&[u8], u16)] = &[
     ),
 ];
 
-/// URI details needed to retain proxy paths, auth and TLS options while dialing peers.
 pub struct RoutingUri {
     pub protocol: String,
     pub path: String,
@@ -114,8 +103,6 @@ pub fn websocket_routing_url(address: &str) -> Option<String> {
 
 pub type RoutingEndpoints = BTreeMap<String, String>;
 
-/// Ignore unknown optional fields, but never advertise credentials or a URI
-/// for a different transport. In particular, TLS routes cannot downgrade.
 pub fn routing_endpoints(value: &Value) -> RoutingEndpoints {
     ROUTING_PROTOCOLS
         .iter()
@@ -149,8 +136,6 @@ pub fn routing_endpoint(protocol: &str, address: &str) -> Option<String> {
     Some(address.trim_end_matches('/').to_string())
 }
 
-/// HTTP carries the same membership as the binary topology RPC. Decimal
-/// strings preserve epochs and LSNs in languages whose numbers are f64.
 pub fn topology_json(topology: &Topology) -> Value {
     json!({
         "version": 1,

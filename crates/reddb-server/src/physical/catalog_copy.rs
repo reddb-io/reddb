@@ -1,12 +1,3 @@
-//! The stored catalog, decoded once.
-//!
-//! Every change of a definition reads the whole catalog and writes it again.
-//! With many tables nearly all of that work was decoding and encoding what had
-//! not changed.
-//!
-//! The store stays the only source: whoever asks has read the text there, and
-//! the copy is used only if it belongs to the same text. So a definition that
-//! was just written, taken back or replaced by a replica can't be missed.
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +10,6 @@ use super::{CollectionContract, PhysicalMetadataFile};
 
 #[derive(Default)]
 pub(crate) struct CatalogCopy {
-    /// The catalog that was read or written last.
     last: Mutex<Option<Arc<Decoded>>>,
     bytes: AtomicU64,
     #[cfg(test)]
@@ -28,27 +18,20 @@ pub(crate) struct CatalogCopy {
     pub(crate) contracts_decoded: AtomicU64,
 }
 
-/// The text of a catalog and what it says.
 struct Decoded {
     text: String,
     metadata: PhysicalMetadataFile,
-    /// The text of each definition, in the order of
-    /// `metadata.collection_contracts`. An empty one must not be used again.
     contracts: Vec<String>,
 }
 
-/// A catalog in the form that is stored.
 pub(crate) struct EncodedCatalog {
     pub(crate) text: String,
     contracts: Vec<String>,
-    /// Which of `contracts` are not the last ones.
     changed: Vec<usize>,
 }
 
 impl Decoded {
     fn new(text: String, metadata: PhysicalMetadataFile, mut contracts: Vec<String>) -> Self {
-        // A document of an old version can hold definitions that are left out,
-        // or names that this version changes. Those are encoded anew.
         if metadata.collection_contracts.len() != contracts.len() {
             contracts = Vec::new();
         }
@@ -72,7 +55,6 @@ impl Decoded {
             .filter(|(_, text)| !text.is_empty())
     }
 
-    /// The decoded form takes about twice the space of the text.
     fn bytes(&self) -> usize {
         3 * self.text.len()
             + self
@@ -93,7 +75,6 @@ impl CatalogCopy {
         *self.last.lock() = Some(Arc::new(decoded));
     }
 
-    /// Encodes only the definitions that differ from the last ones.
     pub(crate) fn encode(&self, metadata: &PhysicalMetadataFile) -> io::Result<EncodedCatalog> {
         let last = self.last();
         let known: HashMap<&str, (&CollectionContract, &str)> = last
@@ -127,14 +108,10 @@ impl CatalogCopy {
         })
     }
 
-    /// Call it after the store has taken the text of `metadata`.
     pub(crate) fn written(&self, metadata: &PhysicalMetadataFile, catalog: EncodedCatalog) {
-        // Whoever reads it next decodes the text and gets the error.
         let Ok(mut metadata) = metadata.as_read_back() else {
             return;
         };
-        // Reading fills in what a definition can leave out, for example the SQL
-        // type of a column.
         for &place in &catalog.changed {
             let Ok(read) = decode_collection_contract(&catalog.contracts[place]) else {
                 return;
@@ -143,7 +120,6 @@ impl CatalogCopy {
             let name = std::mem::take(&mut contract.name);
             *contract = CollectionContract { name, ..read };
         }
-        // The copy must not differ from the text.
         #[cfg(test)]
         if metadata.collection_contracts.len() < 40 {
             let read = PhysicalMetadataFile::from_document_json(&catalog.text, "written")
@@ -153,7 +129,6 @@ impl CatalogCopy {
         self.keep(Decoded::new(catalog.text, metadata, catalog.contracts));
     }
 
-    /// What `text`, just read from the store, says.
     pub(crate) fn decode(
         &self,
         text: &str,
@@ -189,8 +164,6 @@ impl CatalogCopy {
     }
 }
 
-/// Whether the definition has this name in its text too. An unusual name whose
-/// text is escaped says no, and is only encoded once more.
 fn names(text: &str, name: &str) -> bool {
     text.contains(&format!("\"name\":\"{name}\""))
 }
@@ -220,14 +193,11 @@ mod tests {
         }
     }
 
-    /// The copy says and writes what a program without a copy does.
     fn agrees(db: &RedDB) {
         let (again, fresh) = says_the_same(db);
         assert_eq!(again, fresh.to_document_json(false).expect("encode"));
     }
 
-    /// The copy says what a program without a copy reads from the store, also
-    /// after it was written again. Answers with that text and what was read.
     fn says_the_same(db: &RedDB) -> (String, PhysicalMetadataFile) {
         let store = db.store();
         let _publication = store.vault_publication_lock.lock();
@@ -247,8 +217,6 @@ mod tests {
         (again, fresh)
     }
 
-    /// Names the lines that differ: the whole catalog is too long to read. Some
-    /// maps have no fixed order, so the lines are compared sorted.
     pub(super) fn assert_same(kept: &PhysicalMetadataFile, read: &PhysicalMetadataFile) {
         let (kept, read) = (format!("{kept:#?}"), format!("{read:#?}"));
         let sorted = |text: &str| -> Vec<String> {
@@ -320,8 +288,6 @@ mod tests {
         assert!(!names.iter().any(|name| name == "points"));
     }
 
-    /// Reading fills in the SQL type of a column. The copy says it too, and
-    /// keeps the text without it, which means the same.
     #[test]
     fn a_definition_with_a_part_left_out_is_kept_as_it_is_read() {
         let folder = tempfile::tempdir().expect("folder");
@@ -338,7 +304,6 @@ mod tests {
         says_the_same(&db);
     }
 
-    /// Without the copy each of them decodes and encodes all tables again.
     #[test]
     fn one_more_table_does_not_work_through_all_of_them() {
         let folder = tempfile::tempdir().expect("folder");
@@ -373,12 +338,10 @@ mod tests {
         };
         let before = names();
 
-        // Encoded, but the store refused it.
         let mut metadata = db.physical_metadata().expect("metadata");
         metadata.collection_contracts.clear();
         let refused = db.catalog_copy.encode(&metadata).expect("encode");
         assert_eq!(names(), before);
-        // The store took it, and something else afterwards.
         db.catalog_copy.written(&metadata, refused);
         assert_eq!(names(), before);
         agrees(&db);
@@ -422,7 +385,6 @@ mod tests {
             .expect("the table before the failed write");
     }
 
-    /// Counts a writer as done also when it panics, so that the others end.
     struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
 
     impl Drop for Done<'_> {
@@ -438,7 +400,6 @@ mod tests {
         let folder = tempfile::tempdir().expect("folder");
         let path = folder.path().join("beside.rdb");
         let name = |writer: usize, table: usize| format!("w{writer}_t{table}");
-        // On a slow machine the last of sixteen can wait too long for its turn.
         let run = |runtime: &RedDBRuntime, sql: &str| loop {
             match runtime.execute_query(sql) {
                 Ok(_) => break,
@@ -457,7 +418,6 @@ mod tests {
                         for table in 0..TABLES {
                             let name = name(writer, table);
                             run(runtime, &format!("CREATE TABLE {name} (id INT, v TEXT)"));
-                            // What the caller has just written.
                             let contract = runtime.db().collection_contract(&name);
                             assert_eq!(contract.expect(&name).declared_columns.len(), 2);
                             run(runtime, &format!("ALTER TABLE {name} ADD COLUMN w INT"));

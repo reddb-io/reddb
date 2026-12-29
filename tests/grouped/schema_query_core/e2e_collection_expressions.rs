@@ -1,4 +1,3 @@
-//! Executable capability matrix: operation × public surface × clean recovery.
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 

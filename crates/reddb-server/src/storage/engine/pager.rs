@@ -1,37 +1,3 @@
-//! Pager - Page I/O Manager
-//!
-//! The Pager is responsible for reading and writing pages to/from disk.
-//! It integrates with the PageCache for efficient caching and the FreeList
-//! for page allocation.
-//!
-//! # Responsibilities
-//!
-//! 1. **Page I/O**: Read/write 16 KiB pages from/to disk
-//! 2. **Caching**: Integrate with SIEVE PageCache
-//! 3. **Allocation**: Manage free page allocation via FreeList
-//! 4. **Header Management**: Maintain database header (page 0)
-//!
-//! # File Layout
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │ Page 0: Database Header                                     │
-//! │   - Magic bytes "RDDB"                                      │
-//! │   - Version                                                 │
-//! │   - Page count                                              │
-//! │   - Freelist head                                           │
-//! ├─────────────────────────────────────────────────────────────┤
-//! │ Page 1: Root B-tree page (or first data page)              │
-//! ├─────────────────────────────────────────────────────────────┤
-//! │ Page 2..N: Data pages                                       │
-//! └─────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! # References
-//!
-//! - Turso `core/storage/pager.rs:54-134` - HeaderRef::from_pager()
-//! - Turso `core/storage/pager.rs:120` - pager.add_dirty(&page)
-
 #[cfg(test)]
 use super::page::PageType;
 use super::page::{Page, PAGE_SIZE};
@@ -68,8 +34,6 @@ fn take_pager_write_prefix(
     offset: u64,
     len: usize,
 ) -> Option<usize> {
-    // Contiguous home pages can share one write. The prefix is relative
-    // to the targeted page, even when the write starts several pages earlier.
     let target = fault.as_ref()?.offset.unwrap_or(offset);
     let before = usize::try_from(target.checked_sub(offset)?).ok()?;
     if before >= len {
@@ -79,8 +43,6 @@ fn take_pager_write_prefix(
     Some(before.saturating_add(prefix).min(len - 1))
 }
 
-/// Faults of one open data file. Tests of other databases run beside it in the
-/// same process, and their writes must not meet them.
 #[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct PagerFaults(Arc<Mutex<ArmedFaults>>);
@@ -89,7 +51,6 @@ pub(crate) struct PagerFaults(Arc<Mutex<ArmedFaults>>);
 #[derive(Default)]
 struct ArmedFaults {
     write: Option<PagerWriteFault>,
-    /// How many syncs still work before one fails.
     sync: Option<usize>,
 }
 
@@ -101,7 +62,6 @@ thread_local! {
 
 #[cfg(test)]
 impl PagerFaults {
-    /// The faults of the next data file that this thread opens.
     pub(crate) fn of_next_open() -> Self {
         let faults = Self::default();
         FAULTS_OF_NEXT_OPEN.set(Some(faults.clone()));
@@ -130,26 +90,14 @@ impl PagerFaults {
     }
 }
 
-/// Pager configuration
 #[derive(Debug, Clone)]
 pub struct PagerConfig {
-    /// Host guarantees immutable published trees and durable resume counters.
     pub disk_residency: bool,
-    /// Page cache capacity
     pub cache_size: usize,
-    /// Whether to open read-only
     pub read_only: bool,
-    /// Whether to create if not exists
     pub create: bool,
-    /// Whether to verify checksums on read
     pub verify_checksums: bool,
-    /// Enable double-write buffer for torn page protection
     pub double_write: bool,
-    /// Optional encryption key. When set, `Pager::open` writes/reads
-    /// pages through `PageEncryptor` and rejects any DB whose
-    /// encryption-marker disagrees with the supplied key (or its
-    /// absence). When `None`, the pager refuses to open a DB whose
-    /// header carries the `RDBE` encryption marker.
     pub encryption: Option<crate::storage::encryption::SecureKey>,
 }
 
@@ -167,7 +115,6 @@ impl Default for PagerConfig {
     }
 }
 
-/// Native host adapter for the shared pager.
 pub struct Pager {
     core: SharedPager<NativePagerFile, NativeWalBarrier>,
     config: PagerConfig,
@@ -178,13 +125,8 @@ pub struct Pager {
     #[cfg(test)]
     pub(crate) faults: PagerFaults,
     read_stream: parking_lot::Mutex<reddb_file::read_stream::ReadStreamPlanner>,
-    /// Mirror of `read_stream.current_distance()` so hot OLTP cache hits pay
-    /// only a single read-only `Acquire` load when `distance == 1` (zero lock,
-    /// zero atomic RMW contention across cores).
     read_stream_distance: std::sync::atomic::AtomicUsize,
     read_executor: Mutex<reddb_file::read_stream::ReadStreamExecutor>,
-    /// Unix timestamp (seconds) of the last persisted cold-start warmup manifest
-    /// (`0` = not yet persisted since open), used to debounce `sync()` refreshes.
     last_warmup_save_secs: std::sync::atomic::AtomicU64,
 }
 
@@ -217,13 +159,10 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// The next reads that work, and how many fail after them.
     static PAGER_READS_FAIL: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Runs `operation`, in which `times` reads of this thread get no answer from
-/// the disk, after `before` reads that do. Also returns whether one failed.
 #[cfg(test)]
 pub(crate) fn with_failed_pager_reads<T>(
     before: usize,
@@ -266,11 +205,6 @@ pub(crate) fn measure_pager_read_bytes<T>(operation: impl FnOnce() -> T) -> (T, 
 #[cfg(unix)]
 impl Drop for NativePagerFile {
     fn drop(&mut self) {
-        // flock belongs to the open file description: a concurrent spawn can
-        // retain it until exec closes the inherited CLOEXEC descriptor. That
-        // descriptor is not a pager owner. Release our fence at the end of the
-        // actual owner's lifetime, rather than waiting for every inherited FD.
-        // File close remains the fallback if the explicit unlock fails.
         let _ = self.0.unlock();
     }
 }
@@ -377,30 +311,20 @@ impl reddb_file::VfsFile for NativePagerFile {
     }
 }
 
-/// Durable ownership callbacks installed only while a fenced epoch is active.
 pub(crate) trait PageOwnershipRecorder: Send + Sync {
     fn reserve_pages(&self, start: u32, count: u32) -> std::io::Result<()>;
-    /// Makes every reservation recorded so far durable. A recorder that
-    /// records them durably has nothing to do.
     fn flush_page_ownership(&self) -> std::io::Result<()> {
         Ok(())
     }
     fn detach_free_pages(&self, pages: &[u32]) -> std::io::Result<()>;
     fn retire_pages(&self, pages: &[u32]) -> std::io::Result<()>;
-    /// A page freed while reclamation is deferred: until
-    /// `generation_published` the record may be queued behind
-    /// `flush_page_ownership`; afterwards it must be durable on return.
     fn retire_deferred_page(&self, page_id: u32) -> std::io::Result<()> {
         self.retire_pages(&[page_id])
     }
-    /// The manifest reference of the generation is about to be written.
     fn generation_published(&self) {}
-    /// Whether the page was reserved for a generation not yet published.
     fn unpublished_reservation(&self, _page_id: u32) -> bool {
         false
     }
-    /// Whether the page's first image was captured for a generation not yet
-    /// published, so that recovery restores it.
     fn unpublished_overwrite(&self, _page_id: u32) -> bool {
         false
     }
@@ -545,8 +469,6 @@ impl WalBarrier for NativeWalBarrier {
 }
 
 impl Pager {
-    /// Notify the cold-scan read stream of a buffer-pool hit using a zero-lock
-    /// fast path when lookahead distance is already at its floor (`1`).
     #[inline]
     pub(super) fn on_page_cache_hit(&self) {
         if self
@@ -558,9 +480,6 @@ impl Pager {
         }
     }
 
-    /// Read a page (cache-aware), feeding hot buffer-pool hits back to the
-    /// adaptive `ReadStreamPlanner` so warm sequential scans smoothly decay
-    /// lookahead instead of issuing redundant kernel prefetch hints.
     pub fn read_page(&self, id: u32) -> Result<Page, PagerError> {
         let (page, was_hit) = self.core.read_page_observed(id)?;
         if was_hit {
@@ -569,7 +488,6 @@ impl Pager {
         Ok(page)
     }
 
-    /// Non-blocking [`Self::read_page`] with hot-hit read-stream decay wiring.
     pub fn try_read_page(&self, id: u32) -> Result<Option<Page>, PagerError> {
         let Some((page, was_hit)) = self.core.try_read_page_observed(id)? else {
             return Ok(None);
@@ -580,8 +498,6 @@ impl Pager {
         Ok(Some(page))
     }
 
-    /// Read a page without verifying checksum (for encrypted pages), wiring
-    /// hot buffer-pool hits to the adaptive read-stream decay callback.
     pub fn read_page_no_checksum(&self, id: u32) -> Result<Page, PagerError> {
         let (page, was_hit) = self.core.read_page_no_checksum_observed(id)?;
         if was_hit {
@@ -590,8 +506,6 @@ impl Pager {
         Ok(page)
     }
 
-    /// Strategy-aware [`Self::read_page`] (`256 KiB` `BulkRead` ring) with
-    /// hot-hit read-stream decay wiring.
     pub fn read_page_with_strategy(
         &self,
         id: u32,
@@ -604,8 +518,6 @@ impl Pager {
         Ok(page)
     }
 
-    /// Strategy-aware non-blocking [`Self::try_read_page`] with hot-hit
-    /// read-stream decay wiring.
     pub fn try_read_page_with_strategy(
         &self,
         id: u32,
@@ -623,7 +535,6 @@ impl Pager {
         Ok(Some(page))
     }
 
-    /// Strategy-aware [`Self::write_page`] (`16 MiB` `BulkWrite` ring).
     pub fn write_page_with_strategy(
         &self,
         id: u32,
@@ -633,8 +544,6 @@ impl Pager {
         self.core.write_page_with_strategy(id, page, strategy)
     }
 
-    /// Zero-clone borrowed counterpart of [`Self::read_page`] (`M-15` Slice 1),
-    /// wiring hot buffer-pool hits to the adaptive read-stream decay callback.
     pub fn with_read_page<R>(
         &self,
         id: u32,
@@ -647,7 +556,6 @@ impl Pager {
         Ok(value)
     }
 
-    /// Zero-clone non-blocking counterpart of [`Self::try_read_page`] (`M-15` Slice 1).
     pub fn try_with_read_page<R>(
         &self,
         id: u32,
@@ -763,8 +671,6 @@ impl reddb_engine::storage::page_store::PageStore for Pager {
 mod pager_impl;
 impl Drop for Pager {
     fn drop(&mut self) {
-        // Try to flush on drop, then persist the final hot working-set manifest
-        // so serverless / edge cold restarts pre-warm resident pages cleanly.
         let _ = self.flush();
         let _ = self.persist_warmup_manifest();
     }
@@ -790,7 +696,6 @@ mod tests {
                 offset: Some(target),
                 prefix_bytes,
             });
-            // Writes ending at the target or starting after it must leave it armed.
             assert_eq!(take_pager_write_prefix(&mut fault, start, PAGE_SIZE), None);
             assert_eq!(
                 take_pager_write_prefix(&mut fault, target + 1, PAGE_SIZE),
@@ -822,9 +727,6 @@ mod tests {
             .expect("owner file");
         file.try_lock().expect("owner lock");
         let owner = NativePagerFile::new(file);
-        // dup and fork retain the same open file description. A concurrent
-        // spawn may hold this non-owner descriptor until the child execs,
-        // even though Rust opens it with CLOEXEC.
         let inherited = owner.0.try_clone().expect("inherited descriptor");
         let contender = std::fs::OpenOptions::new()
             .read(true)
@@ -839,7 +741,6 @@ mod tests {
         contender
             .try_lock()
             .expect("closed owner must permit immediate reopen, before the child execs");
-        // Releasing the inherited descriptor must not unlock the new owner.
         drop(inherited);
         let third = std::fs::OpenOptions::new()
             .read(true)
@@ -862,13 +763,6 @@ mod tests {
     }
 
     fn cleanup(path: &Path) {
-        // Remove the data file AND every pager shadow sidecar via reddb-file's
-        // authoritative path helpers (the pager writes only these three shadows
-        // next to the data file). Deriving the paths through reddb-file keeps the
-        // file-suffix contract out of the server source (enforced by reddb-file's
-        // `server_source_does_not_embed_owned_file_suffixes`). Tests drop the
-        // pager BEFORE calling this (every call site uses an inner block) so the
-        // drop-time flush cannot re-create a sidecar after removal.
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
             path,
@@ -969,7 +863,6 @@ mod tests {
                 pager.page_count().expect("page_count() should succeed"),
                 FIRST_ALLOCATABLE_PAGE
             );
-            // Header + reserved metadata pages + DWB zone
         }
 
         cleanup(&path);
@@ -1016,11 +909,9 @@ mod tests {
         let path = temp_db_path();
         cleanup(&path);
 
-        // Create and write
         {
             let pager = Pager::open_default(&path).expect("open_default() should succeed");
 
-            // Allocate a page
             let page = pager
                 .allocate_page(PageType::BTreeLeaf)
                 .expect("allocate_page() should succeed");
@@ -1029,14 +920,12 @@ mod tests {
             pager.sync().expect("sync() should succeed");
         }
 
-        // Reopen and verify
         {
             let pager = Pager::open_default(&path).expect("open_default() should succeed");
             assert_eq!(
                 pager.page_count().expect("page_count() should succeed"),
                 FIRST_ALLOCATABLE_PAGE + 1
             );
-            // Header + reserved metadata pages + DWB zone + 1 data page
         }
 
         cleanup(&path);
@@ -1050,7 +939,6 @@ mod tests {
         {
             let pager = Pager::open_default(&path).expect("open_default() should succeed");
 
-            // Allocate and write
             let mut page = pager
                 .allocate_page(PageType::BTreeLeaf)
                 .expect("allocate_page() should succeed");
@@ -1062,7 +950,6 @@ mod tests {
                 .write_page(page_id, page)
                 .expect("write_page() should succeed");
 
-            // Read back
             let read_page = pager
                 .read_page(page_id)
                 .expect("read_page() should succeed");
@@ -1082,18 +969,15 @@ mod tests {
         {
             let pager = Pager::open_default(&path).expect("open_default() should succeed");
 
-            // Allocate a page
             let page = pager
                 .allocate_page(PageType::BTreeLeaf)
                 .expect("allocate_page() should succeed");
             let page_id = page.page_id();
 
-            // First read - should be cached from allocate
             let _ = pager
                 .read_page(page_id)
                 .expect("read_page() should succeed");
 
-            // Second read - should hit cache
             let _ = pager
                 .read_page(page_id)
                 .expect("read_page() should succeed");
@@ -1113,7 +997,6 @@ mod tests {
         {
             let pager = Pager::open_default(&path).expect("open_default() should succeed");
 
-            // Allocate pages
             let page1 = pager
                 .allocate_page(PageType::BTreeLeaf)
                 .expect("allocate_page() should succeed");
@@ -1123,10 +1006,8 @@ mod tests {
 
             let id1 = page1.page_id();
 
-            // Free page 1
             pager.free_page(id1).expect("free_page() should succeed");
 
-            // Next allocation should reuse page 1
             let page3 = pager
                 .allocate_page(PageType::BTreeLeaf)
                 .expect("allocate_page() should succeed");
@@ -1174,13 +1055,11 @@ mod tests {
         let path = temp_db_path();
         cleanup(&path);
 
-        // Create database
         {
             let pager = Pager::open_default(&path).expect("open_default() should succeed");
             pager.sync().expect("sync() should succeed");
         }
 
-        // Open read-only
         {
             let config = PagerConfig {
                 read_only: true,
@@ -1190,7 +1069,6 @@ mod tests {
             let pager = Pager::open(&path, config).expect("open() should succeed");
             assert!(pager.is_read_only());
 
-            // Should fail to allocate
             assert!(pager.allocate_page(PageType::BTreeLeaf).is_err());
         }
 
@@ -1452,15 +1330,11 @@ mod tests {
         pager.write_page(id, leaf(id, 1)).expect("write");
         pager.sync().expect("publish");
 
-        // There is no double write here, which has a sync of its own.
-        // Only the page is dirty now, so the sync at the end is the only one.
         pager.write_page(id, leaf(id, 2)).expect("write");
         pager.faults.fail_sync_after(0);
         let error = pager.sync().expect_err("the injected failure is reported");
         assert!(error.to_string().contains("injected pager"), "{error}");
 
-        // The system may have dropped the page: a sync that succeeds now would
-        // confirm a page that is not on disk.
         assert!(pager.check_writeback_available().is_err());
         assert!(pager.write_page(id, leaf(id, 3)).is_err());
         assert!(pager.sync().is_err());
@@ -1485,8 +1359,6 @@ mod tests {
         pager.write_page(first, leaf(first, 1)).expect("write");
         pager.sync().expect("publish");
 
-        // A new page changes the header too. Its sync comes after the page and
-        // is the only one, so it stands for both.
         let second = pager
             .allocate_page(PageType::BTreeLeaf)
             .expect("allocate")
@@ -1584,8 +1456,6 @@ mod tests {
                 .expect("read_page() should succeed");
         }
 
-        // CoW crash model: the interrupted write leaves either the old full
-        // page or the new full page, never a torn mix. Exercise both outcomes.
         for (whole_page, expected_cells) in [(&before, 1), (&after, 2)] {
             write_page_bytes(&path, page_id, whole_page);
 
@@ -1673,10 +1543,6 @@ mod tests {
         cleanup(&path);
     }
 
-    // -----------------------------------------------------------------
-    // Target 3: WAL-first flush ordering
-    // -----------------------------------------------------------------
-
     #[test]
     fn pager_starts_without_wal_writer() {
         let path = temp_db_path();
@@ -1738,11 +1604,6 @@ mod tests {
 
     #[test]
     fn flush_with_lsn_zero_pages_skips_wal_call() {
-        // When every dirty page has lsn == 0 (the legacy auto-commit
-        // path), flush() must NOT call wal.flush_until — there is no
-        // WAL record to wait for. We verify this by attaching a WAL
-        // whose durable_lsn starts at 8 and confirming flush() does
-        // not advance it (no append, no flush).
         use crate::storage::wal::writer::WalWriter;
         use std::sync::{Arc, Mutex};
 
@@ -1760,20 +1621,16 @@ mod tests {
         };
         pager.set_wal_writer(Arc::clone(&wal));
 
-        // Allocate and write a page with lsn = 0.
         let mut page = pager
             .allocate_page(PageType::BTreeLeaf)
             .expect("allocate_page() should succeed");
         page.insert_cell(b"k", b"v")
             .expect("insert_cell() should succeed");
-        // header.lsn stays at 0 — caller did not stamp.
         pager
             .write_page(page.page_id(), page)
             .expect("write_page() should succeed");
         pager.flush().expect("flush() should succeed");
 
-        // WAL durable_lsn must be unchanged because flush_until was
-        // never called (max lsn over dirty pages was 0).
         let after_flush = {
             let g = wal.lock().expect("lock() should succeed");
             g.durable_lsn()
@@ -1787,9 +1644,6 @@ mod tests {
 
     #[test]
     fn flush_advances_wal_durable_when_pages_carry_lsn() {
-        // The full WAL-first dance: append a record, capture the
-        // returned LSN, stamp it on a page, flush — afterwards the
-        // WAL must be durable up to at least that LSN.
         use crate::storage::wal::record::WalRecord;
         use crate::storage::wal::writer::WalWriter;
         use std::sync::{Arc, Mutex};
@@ -1804,7 +1658,6 @@ mod tests {
         ));
         pager.set_wal_writer(Arc::clone(&wal));
 
-        // Stamp two dirty pages with a real WAL LSN.
         let stamped_lsn = {
             let mut wal_guard = wal.lock().expect("lock() should succeed");
             wal_guard
@@ -1820,7 +1673,6 @@ mod tests {
             .expect("allocate_page() should succeed");
         page.insert_cell(b"k", b"v")
             .expect("insert_cell() should succeed");
-        // Use the public Page API to set the LSN.
         page.set_lsn(stamped_lsn);
         let page_id = page.page_id();
         pager
@@ -1828,7 +1680,6 @@ mod tests {
             .expect("write_page() should succeed");
         pager.flush().expect("flush() should succeed");
 
-        // After flush, the WAL is durable at least up to our stamp.
         let after_flush = {
             let g = wal.lock().expect("lock() should succeed");
             g.durable_lsn()
@@ -1855,25 +1706,15 @@ mod tests {
         cleanup(&db_path);
     }
 
-    // -----------------------------------------------------------------
-    // gh-892: filesystem block-size alignment diagnostic
-    // -----------------------------------------------------------------
-
     #[test]
     fn block_size_warn_fires_for_mismatched_block_size() {
-        // A block size that does not divide the 16 KiB page size means a
-        // page write straddles FS blocks — the predicate must report a
-        // misalignment so `open()` emits the warning.
         assert!(Pager::page_size_misaligned_with_block(PAGE_SIZE, 6000));
-        // Block larger than the page (e.g. 1 MiB): 16384 % 1048576 != 0.
         assert!(Pager::page_size_misaligned_with_block(PAGE_SIZE, 1_048_576));
-        // 6 KiB also fails to divide 16 KiB.
         assert!(Pager::page_size_misaligned_with_block(PAGE_SIZE, 6 * 1024));
     }
 
     #[test]
     fn block_size_silent_for_divisor() {
-        // Block sizes that evenly divide the page size: no straddle, no warn.
         assert!(!Pager::page_size_misaligned_with_block(PAGE_SIZE, 4096));
         assert!(!Pager::page_size_misaligned_with_block(PAGE_SIZE, 16384));
         assert!(!Pager::page_size_misaligned_with_block(PAGE_SIZE, 512));
@@ -1882,13 +1723,11 @@ mod tests {
 
     #[test]
     fn block_size_unavailable_is_silent() {
-        // st_blksize == 0 means the probe is unavailable; never warn on it.
         assert!(!Pager::page_size_misaligned_with_block(PAGE_SIZE, 0));
     }
 
     #[test]
     fn page_size_is_unchanged_16kib() {
-        // The diagnostic must never alter the compile-time page size.
         assert_eq!(PAGE_SIZE, 16 * 1024);
     }
 }

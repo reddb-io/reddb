@@ -1,5 +1,3 @@
-//! Atomic TxCommitBatch WAL recovery for autocommit table mutations.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -47,8 +45,6 @@ fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> Option<String> {
         .execute_query(&format!("SELECT rid, label FROM {table}"))
         .expect("select label");
     result.result.records.iter().find_map(|record| {
-        // Full-scan SELECT projects `rid` under the `rid` key
-        // (the projection-only path keeps the `rid` alias).
         let row_id = match record.get("rid").or_else(|| record.get("rid")) {
             Some(Value::UnsignedInteger(id)) => *id,
             Some(Value::Integer(id)) => *id as u64,
@@ -82,7 +78,6 @@ fn truncate_wal_tail(path: &Path, bytes: u64) {
         .write(true)
         .open(path)
         .expect("open wal");
-    // A preallocated WAL can have megabytes of zeros after the commit.
     let mut records = WalReader::open(path).expect("open wal").iter();
     let mut end = None;
     while let Some(record) = records.next() {

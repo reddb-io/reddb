@@ -1,4 +1,3 @@
-//! Ordinary table churn must publish exact native index blobs after VACUUM.
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 
 fn fulltext_artifact(runtime: &RedDBRuntime) -> (u32, Vec<u8>) {

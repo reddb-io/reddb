@@ -1,49 +1,11 @@
-//! Issue #717 — QueueLifecycle wire-compat bridge for ACK/NACK
-//! (tuple + delivery_id) across all four transports.
-//!
-//! The four transports (redwire, gRPC, postgres-wire, HTTP) all
-//! dispatch ACK/NACK through the same SQL parser and runtime path:
-//!
-//!     ACK <queue> GROUP <group> '<message_id>'
-//!     ACK <queue> WITH delivery_id = '<base32>'
-//!     ACK <queue> GROUP <group> '<message_id>' WITH delivery_id = '<base32>'
-//!
-//! Once the runtime layer enforces the right accept/reject semantics
-//! every transport inherits them automatically — there is no per-
-//! transport ACK opcode that could diverge. This file pins the
-//! semantics at the runtime/SQL level and is named with the
-//! `transport` suffix so it is picked up by
-//! `cargo test -p reddb-io-server --tests "*transport*"`.
-//!
-//! Scenarios pinned per ACK and per NACK:
-//!
-//!   1. Legacy tuple-only handle succeeds + emits one tuple
-//!      deprecation log line.
-//!   2. New `delivery_id`-only handle succeeds + emits **no**
-//!      deprecation.
-//!   3. Both supplied → `delivery_id` wins (the tuple is ignored;
-//!      a deliberately bogus tuple does not derail the ACK).
-//!   4. Stale `delivery_id` errors instead of silently falling back
-//!      to the tuple.
-//!
-//! The per-(connection, queue) cooldown on the deprecation log is
-//! also covered: a second tuple-ACK from the same connection within
-//! the cooldown window does not double-emit.
-
 use reddb_server::runtime::impl_queue::TUPLE_DEPRECATION_EMITS;
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-// The cooldown key is per connection but the emission counter is process-wide.
-// Serialize the counter observations and the commands that can increment it.
 static EMISSION_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Hand out a unique connection id per test so each test owns its
-/// own cooldown slot in the process-wide `LAST_EMIT` map and the
-/// per-(conn, queue) cooldown assertions don't smear across the
-/// suite when `cargo test` runs in parallel.
 fn fresh_connection_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0x7170_0001);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -58,11 +20,6 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
         .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
-/// Push a message into `queue` under `group`, deliver it to
-/// `consumer`, and return both the message_id (for the legacy tuple
-/// handle) and the delivery_id (for the new handle). Uses the
-/// `red.queue_pending` virtual table to recover the server-issued
-/// delivery_id, the same surface every transport exposes.
 fn enqueue_and_deliver(
     rt: &RedDBRuntime,
     queue: &str,
@@ -83,24 +40,11 @@ fn enqueue_and_deliver(
         other => panic!("expected message_id text, got {other:?}"),
     };
 
-    // Recover delivery_id straight from the lifecycle meta-row. We
-    // intentionally do **not** go through `red.queue_pending` (a
-    // legacy virtual table keyed on `kind = "queue_pending"`); the
-    // post-#716 lifecycle store writes `queue_pending_lc` rows
-    // instead, which is where the server-issued delivery_id lives.
     let delivery_id = lookup_delivery_id(rt, queue, &message_id, group);
     (message_id, delivery_id)
 }
 
-/// Scan `red_queue_meta` for the lifecycle pending row matching
-/// `(queue, group, message_id)` and return its server-issued
-/// `delivery_id`. Panics if no row matches — the caller has just
-/// delivered the message, so a missing row is a real test failure.
 fn lookup_delivery_id(rt: &RedDBRuntime, queue: &str, message_id: &str, _group: &str) -> String {
-    // `SELECT *` so we don't have to fight column-name quoting for the
-    // reserved `group` identifier. We then filter in Rust against the
-    // (queue, message_id, delivery_id) triple — a pending row with a
-    // populated `delivery_id` is the lifecycle row by construction.
     let meta = rt
         .execute_query("SELECT * FROM red_queue_meta")
         .expect("scan red_queue_meta")
@@ -125,8 +69,6 @@ fn lookup_delivery_id(rt: &RedDBRuntime, queue: &str, message_id: &str, _group: 
     panic!("no lifecycle pending row with delivery_id found for ({queue}, {message_id})")
 }
 
-// ----- ACK scenarios ---------------------------------------------------
-
 #[test]
 fn ack_legacy_tuple_only_succeeds_and_emits_deprecation() {
     let conn = fresh_connection_id();
@@ -150,8 +92,6 @@ fn ack_legacy_tuple_only_succeeds_and_emits_deprecation() {
         "tuple ACK must emit one deprecation log line"
     );
 
-    // Same connection, same queue, second tuple ACK inside cooldown
-    // → no extra emission (rate-limit to one per minute).
     let (message_id_2, _) = enqueue_and_deliver(&rt, "q_tuple", "workers", "worker1", "job-2");
     rt.execute_query(&format!("QUEUE ACK q_tuple GROUP workers '{message_id_2}'"))
         .expect("second tuple ACK succeeds");
@@ -201,17 +141,11 @@ fn ack_with_both_handles_resolves_via_delivery_id_and_ignores_tuple() {
     let (_message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_both", "workers", "worker1", "job-1");
 
-    // Tuple is *deliberately wrong* (bogus group + nonsense message_id).
-    // The ACK must still succeed because delivery_id wins
-    // unconditionally — if we ever fall back to the tuple this
-    // assertion flips and reveals the regression.
     rt.execute_query(&format!(
         "QUEUE ACK q_both GROUP bogus_group '9999999999' WITH delivery_id = '{delivery_id}'"
     ))
     .expect("delivery_id wins over the supplied tuple");
 
-    // The pending lifecycle row is gone, proving the right delivery
-    // was acked (not the bogus tuple, which would have errored).
     let meta = rt
         .execute_query("SELECT * FROM red_queue_meta")
         .expect("scan meta")
@@ -234,14 +168,11 @@ fn ack_stale_delivery_id_errors_instead_of_falling_back_to_tuple() {
     let (message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_stale", "workers", "worker1", "job-1");
 
-    // First ACK retires the delivery via delivery_id.
     rt.execute_query(&format!(
         "QUEUE ACK q_stale WITH delivery_id = '{delivery_id}'"
     ))
     .expect("first ACK clears delivery");
 
-    // Re-using the now-stale delivery_id MUST error, even though we
-    // also pass a tuple that previously matched. No silent fallback.
     let err = rt
         .execute_query(&format!(
             "QUEUE ACK q_stale GROUP workers '{message_id}' WITH delivery_id = '{delivery_id}'"
@@ -255,8 +186,6 @@ fn ack_stale_delivery_id_errors_instead_of_falling_back_to_tuple() {
 
     clear_current_connection_id();
 }
-
-// ----- NACK scenarios --------------------------------------------------
 
 #[test]
 fn nack_legacy_tuple_only_succeeds_and_emits_deprecation() {
@@ -332,8 +261,6 @@ fn nack_stale_delivery_id_errors() {
 
     clear_current_connection_id();
 }
-
-// ----- Parse-layer guard: refusing neither handle ----------------------
 
 #[test]
 fn ack_nack_refuses_when_neither_handle_supplied() {

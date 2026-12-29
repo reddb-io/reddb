@@ -1,7 +1,3 @@
-//! Query privilege gate extracted from `impl_core` (issue #1622, PRD
-//! #1619): [`RedDBRuntime::check_query_privilege`] and the per-domain
-//! privilege gates it dispatches to. Behaviour-preserving move; the free
-//! IAM/policy-column helpers these consume live in [`super::policy_columns`].
 use super::super::execution_context::{
     caller_account, current_auth_identity, current_auth_principal, current_tenant, StatementCaller,
 };
@@ -9,25 +5,17 @@ use super::super::spatial_read::spatial_target;
 use super::super::*;
 use super::policy_columns::*;
 
-/// What the caller's IAM policies say about one collection.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CollectionVerdict {
     Allowed,
-    /// No statement covers the access.
     Unstated,
-    /// A statement denies it; no other grant can override that.
     Denied,
 }
 
-/// The config entry a keyed read targets, for the `config:read` grant.
 fn config_entry_resource(collection: &str, key: &str) -> crate::auth::policies::ResourceRef {
     crate::auth::policies::ResourceRef::new("config", format!("{collection}.{key}"))
 }
 
-/// Evaluate `action` on a collection under both names a policy may use for
-/// it, `collection:<name>` and `table:<name>`, plus an optional
-/// model-specific grant. A denial under any of them wins. The statement works
-/// for `tenant`.
 fn collection_verdict(
     auth_store: &crate::auth::store::AuthStore,
     principal: &crate::auth::UserId,
@@ -78,9 +66,6 @@ fn collection_verdict(
     }
 }
 
-/// Whether a policy denies `action` under the other name of the same
-/// collection. SQL asks for `table:<name>` grants and the HTTP API for
-/// `collection:<name>`; a denial written for either applies to both.
 pub(crate) fn denied_under_other_name(
     auth_store: &crate::auth::store::AuthStore,
     principal: &crate::auth::UserId,
@@ -106,13 +91,9 @@ pub(crate) fn denied_under_other_name(
     )
 }
 
-/// The part of a refused change that says who can make it.
 pub(crate) const ASK_ADMINISTRATOR: &str =
     "; an administrator without a tenant can change it, or allow you to";
 
-/// Whether a principal may read entry `key` of `collection` through the
-/// `KV(collection, key)` function: the same rule as `KV GET` and, for a
-/// CONFIG collection, `GET CONFIG`.
 pub(in crate::runtime) fn keyed_read_permitted(
     auth_store: &crate::auth::store::AuthStore,
     (account, role, tenant): &StatementCaller,
@@ -135,12 +116,6 @@ pub(in crate::runtime) fn keyed_read_permitted(
     }
 }
 
-/// Collect every table a statement reads *below* its top level: FROM
-/// subqueries and derived tables, join children, `IN (SELECT …)` and scalar
-/// subqueries in projections and predicates, the structured half of a
-/// hybrid search, and vector sources. The top-level table is the caller's
-/// business; synthetic subquery wrappers (`__subq_N`) and the source-free
-/// scalar table (`any`) name no real table and are skipped.
 pub(in crate::runtime) fn collect_nested_read_tables(
     expr: &reddb_rql::ast::QueryExpr,
     out: &mut Vec<String>,
@@ -149,8 +124,6 @@ pub(in crate::runtime) fn collect_nested_read_tables(
     out.retain(|table| table != "any");
 }
 
-/// [`collect_nested_read_tables`] that also reports reads of the universal
-/// source under its canonical name, `any`.
 pub(in crate::runtime) fn collect_nested_reads(
     expr: &reddb_rql::ast::QueryExpr,
     out: &mut Vec<String>,
@@ -169,8 +142,6 @@ pub(in crate::runtime) fn collect_nested_reads(
         }
     }
 
-    // A nested statement counts in full: its own table plus whatever it
-    // nests. Only the outermost statement's table is excluded.
     fn walk_nested(expr: &QueryExpr, out: &mut Vec<String>) {
         match expr {
             QueryExpr::Table(t)
@@ -190,7 +161,6 @@ pub(in crate::runtime) fn collect_nested_reads(
     fn collect_vector_subquery(query: &VectorQuery, out: &mut Vec<String>) {
         let VectorQuery {
             query_vector,
-            // The collection is the caller's business.
             collection: _,
             mode: _,
             alias: _,
@@ -219,9 +189,6 @@ pub(in crate::runtime) fn collect_nested_reads(
         }
     }
 
-    // Every part of a statement has its name here, without `..`. One that is
-    // added later doesn't compile until somebody decides about it: a subquery
-    // in a part that is left out runs without a check of its table.
     match expr {
         QueryExpr::Table(TableQuery {
             source,
@@ -234,9 +201,7 @@ pub(in crate::runtime) fn collect_nested_reads(
             order_by,
             distinct_on,
             grouping_sets,
-            // The caller's business.
             table: _,
-            // Names, numbers and constants.
             alias: _,
             group_by: _,
             limit: _,
@@ -247,7 +212,6 @@ pub(in crate::runtime) fn collect_nested_reads(
             as_of: _,
             sessionize: _,
             distinct: _,
-            // An older form of `select_items`. No subquery of it runs.
             columns: _,
         }) => {
             match source {
@@ -309,7 +273,6 @@ pub(in crate::runtime) fn collect_nested_reads(
             having,
             order_by,
             return_items,
-            // Names, numbers and constants.
             join_type: _,
             lateral: _,
             using_columns: _,
@@ -319,7 +282,6 @@ pub(in crate::runtime) fn collect_nested_reads(
             limit_param: _,
             offset: _,
             offset_param: _,
-            // An older form of `return_items`. No subquery of it runs.
             return_: _,
         }) => {
             walk_nested(left, out);
@@ -345,9 +307,7 @@ pub(in crate::runtime) fn collect_nested_reads(
         QueryExpr::Insert(InsertQuery {
             source,
             on_conflict,
-            // The table is the caller's business.
             table: _,
-            // `VALUES` refuses a subquery, and a batch can have very many.
             value_exprs: _,
             values: _,
             entity_type: _,
@@ -377,9 +337,7 @@ pub(in crate::runtime) fn collect_nested_reads(
             assignment_exprs,
             where_expr,
             order_by,
-            // The table is the caller's business.
             table: _,
-            // Other forms of the parts above.
             assignments: _,
             filter: _,
             target: _,
@@ -407,9 +365,7 @@ pub(in crate::runtime) fn collect_nested_reads(
         QueryExpr::Delete(DeleteQuery {
             source,
             where_expr,
-            // The table is the caller's business.
             table: _,
-            // Another form of `where_expr`.
             filter: _,
             returning: _,
             suppress_events: _,
@@ -488,8 +444,6 @@ fn collect_expr_subqueries(expr: &reddb_rql::ast::Expr, out: &mut Vec<String>) {
     }
 }
 
-/// The callers of the statement gate put `permission denied: ` before its
-/// answer.
 fn gate_reason(error: RedDBError) -> String {
     let message = match error {
         RedDBError::Query(message) => message,
@@ -505,35 +459,21 @@ struct ColumnGate {
     auth_store: std::sync::Arc<crate::auth::store::AuthStore>,
     principal: crate::auth::UserId,
     role: crate::auth::Role,
-    /// The tenant that the statement works for.
     tenant: Option<String>,
-    /// A CONFIG collection: `config:read` can be denied per entry.
     config: bool,
-    /// Columns already decided. Rows of one collection repeat their names.
     decided: std::cell::RefCell<HashMap<std::sync::Arc<str>, bool>>,
 }
 
-/// The current caller's view of one collection inside a read of the universal
-/// source. See [`RedDBRuntime::universal_collection_reader`].
 pub(in crate::runtime) struct UniversalCollectionReader {
     runtime: RedDBRuntime,
     collection: String,
-    /// Column names for rows stored without their own.
     schema: Option<std::sync::Arc<Vec<String>>>,
     row_policies: bool,
-    /// `None` when no column policy can apply to the caller.
     columns: Option<ColumnGate>,
-    /// A column denied by a pattern, at any depth of a document.
     denied: Option<super::denied_columns::DeniedColumns>,
 }
 
 impl UniversalCollectionReader {
-    /// Row policies and tenant isolation, by the predicate a direct read of
-    /// the collection gets. No admitting policy, or a predicate that cannot
-    /// be evaluated on this entity, hides it.
-    ///
-    /// Names the row's columns first: policies and masks go by name. A row
-    /// that stays unnamed is hidden when any of them applies.
     pub(in crate::runtime) fn admits_entity(
         &self,
         entity: &mut crate::storage::unified::entity::UnifiedEntity,
@@ -585,9 +525,6 @@ impl UniversalCollectionReader {
         })
     }
 
-    /// Whether every field of the row is one the caller may select. Rows of a
-    /// flexible collection carry fields its contract does not declare, and an
-    /// entry of a CONFIG collection can be denied by its key.
     pub(in crate::runtime) fn admits_columns(&self, record: &UnifiedRecord) -> bool {
         use crate::auth::policies::Decision;
 
@@ -637,17 +574,10 @@ impl UniversalCollectionReader {
 }
 
 thread_local! {
-    /// The collection whose dumped row [`RedDBRuntime::import_dump_row`] is
-    /// writing on this thread, and whether the dump tells when the row expires.
     static DUMP_IMPORT: std::cell::RefCell<Option<(String, bool)>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// The internal catalogs (`red`, `red.*`, `__red_schema_*`) decide what the
-/// server runs and for whom. A request never writes them, whatever its
-/// policies and role: the server's own paths write to the store. Reading what
-/// they store takes an administrator. A caller with no identity is the server
-/// or its embedder.
 fn check_system_catalog_access(collection: &str, write: bool) -> Result<(), String> {
     if !crate::runtime::impl_ddl::is_system_schema_name(collection) {
         return Ok(());
@@ -661,7 +591,6 @@ fn check_system_catalog_access(collection: &str, write: bool) -> Result<(), Stri
             Err(crate::runtime::red_schema::READ_ONLY_ERROR.into())
         };
     }
-    // They describe every tenant.
     if caller_is_platform_admin() {
         return Ok(());
     }
@@ -670,19 +599,14 @@ fn check_system_catalog_access(collection: &str, write: bool) -> Result<(), Stri
     ))
 }
 
-/// Lists that the server stores and that hold the names of other collections.
 const NAME_LISTS: [&str; 3] = [
     "red.index.registry",
     "red.queue.meta",
     "red.timeseries.meta",
 ];
-/// The statistics of `ANALYZE`: values of every column.
 pub(in crate::runtime) const VALUE_LIST: &str = "red.query.stats_catalog";
-/// The metrics and the tags of all time series.
 const SERIES_LISTS: [&str; 2] = ["red.timeseries.series", "red.timeseries.tag_index"];
 
-/// Refuse `what` to a request without a login on a server whose login is on.
-/// The server and its embedder have no login either and may do anything.
 fn check_login(what: &str) -> RedDBResult<()> {
     if crate::runtime::execution_context::anonymous_request_active() {
         return Err(RedDBError::Query(format!(
@@ -692,24 +616,18 @@ fn check_login(what: &str) -> RedDBResult<()> {
     Ok(())
 }
 
-/// A user without a tenant needs a right to name one, and row policies would
-/// trust the name.
 fn check_named_scope_without_login() -> RedDBResult<()> {
     check_login("name a tenant, user or role")
 }
 
-/// The tenant of the caller's credential. `SET TENANT` does not change it.
 fn credential_tenant() -> Option<String> {
     current_auth_principal().map_or_else(current_tenant, |user| user.tenant)
 }
 
-/// Whether the caller belongs to a tenant.
 pub(in crate::runtime) fn caller_has_tenant() -> bool {
     credential_tenant().is_some()
 }
 
-/// Whether the caller belongs to a tenant and `collection` has no certain
-/// record that this tenant created it.
 pub(in crate::runtime) fn not_created_by_own_tenant(
     db: &crate::storage::RedDB,
     collection: &str,
@@ -719,25 +637,19 @@ pub(in crate::runtime) fn not_created_by_own_tenant(
     })
 }
 
-/// Whose answers `SEMANTIC_CACHE_GET` and `SEMANTIC_CACHE_PUT` work with: one
-/// user's, in one tenant and one namespace.
 pub(in crate::runtime) fn semantic_cache_scope(namespace: &reddb_types::Value) -> String {
     let tenant = current_tenant();
     let user = current_auth_identity().map(|(user, _)| user);
     let principal = current_auth_principal();
-    // A new user with the name of a deleted one has another stamp.
     let account = crate::runtime::execution_context::statement_runtime()
         .and_then(|runtime| runtime.auth_store())
         .and_then(|users| users.credential_account_stamp(principal.as_ref()?));
-    // The debug form quotes each part, so no part can imitate the next one.
     format!(
         "{:?}",
         (principal, tenant, user, account, namespace.display_string())
     )
 }
 
-/// Whether the caller may see the data of every tenant: an administrator
-/// without a tenant, or the server or its embedder, which carry no identity.
 pub(in crate::runtime) fn caller_is_platform_admin() -> bool {
     match current_auth_identity() {
         Some((_, role)) => role.can_admin() && credential_tenant().is_none(),
@@ -745,10 +657,6 @@ pub(in crate::runtime) fn caller_is_platform_admin() -> bool {
     }
 }
 
-/// The collections a statement changes, and the ones it makes the server write
-/// to later (event and dead-letter queues, foreign keys). `red.config` and
-/// `red.vault` have commands of their own, with their own gates, and sketch
-/// commands do not write to a collection.
 fn statement_write_targets(expr: &reddb_rql::ast::QueryExpr) -> Vec<&str> {
     use reddb_rql::ast::{
         AlterOperation, ConfigCommand, KvCommand, QueryExpr, QueueCommand, TreeCommand,
@@ -783,7 +691,6 @@ fn statement_write_targets(expr: &reddb_rql::ast::QueryExpr) -> Vec<&str> {
             | ConfigCommand::Rotate { collection, .. }
             | ConfigCommand::Delete { collection, .. },
         ) if !crate::runtime::impl_kv::is_red_config_name(collection) => vec![collection],
-        // Reading a message locks it, so only these three change nothing.
         QueryExpr::QueueCommand(q) => match q {
             QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. } => {
                 Vec::new()
@@ -845,10 +752,6 @@ fn statement_write_targets(expr: &reddb_rql::ast::QueryExpr) -> Vec<&str> {
     }
 }
 
-/// Work that reaches beyond one tenant: files of the host, the whole store,
-/// or the rows of every tenant. Only an administrator without a tenant may do
-/// it. The checks per statement ask for the administrator role, which the
-/// administrator of a tenant has too.
 fn reaches_beyond_a_tenant(expr: &reddb_rql::ast::QueryExpr) -> bool {
     use reddb_rql::ast::QueryExpr as Q;
     matches!(
@@ -872,8 +775,6 @@ fn reaches_beyond_a_tenant(expr: &reddb_rql::ast::QueryExpr) -> bool {
     )
 }
 
-/// Whether a user joins or leaves a group. Access policies of the whole server
-/// hold for a group, so this can give a right or end a ban.
 fn changes_a_group(expr: &reddb_rql::ast::QueryExpr) -> bool {
     use reddb_rql::ast::{AlterUserAttribute, QueryExpr};
     matches!(expr, QueryExpr::AlterUser(user) if user.attributes.iter().any(|attribute| matches!(
@@ -882,9 +783,6 @@ fn changes_a_group(expr: &reddb_rql::ast::QueryExpr) -> bool {
     )))
 }
 
-/// Whether one of `policies` allows `action` on a collection with rows of every
-/// tenant. A policy that a tenant owns, or that counts only within the caller's
-/// tenant, doesn't reach that far.
 fn allowed_for_every_tenant(
     policies: &[std::sync::Arc<crate::auth::policies::Policy>],
     action: &str,
@@ -915,24 +813,14 @@ fn allowed_for_every_tenant(
     )
 }
 
-/// What a statement does to a collection, for the callers that
-/// [`RedDBRuntime::check_guarded_change`] limits.
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::runtime) enum Change {
-    /// Adds columns, or adds or drops an index or a tree. It neither shows nor
-    /// removes a row, but a unique index can refuse the rows of others.
     Extends,
-    /// Drops, empties or alters the collection.
     Alters,
-    /// Turns row security or tenancy on or off. That can be stored for a name
-    /// before its collection exists.
     Restricts,
-    /// Adds or drops a row policy.
     RowPolicy,
 }
 
-/// The collection that a statement only extends, and the action that an access
-/// policy names for it. For [`changed_collections`] these are no changes.
 fn extended_collection(expr: &reddb_rql::ast::QueryExpr) -> Option<(&'static str, &str)> {
     use reddb_rql::ast::QueryExpr;
     match expr {
@@ -944,13 +832,10 @@ fn extended_collection(expr: &reddb_rql::ast::QueryExpr) -> Option<(&'static str
     }
 }
 
-/// Work for which the checks per statement ask a user for a role or a policy.
-/// A request without a login has neither, so nothing would refuse it.
 fn needs_a_login(expr: &reddb_rql::ast::QueryExpr) -> bool {
     use reddb_rql::ast::QueryExpr as Q;
     use reddb_rql::stored_function::FunctionCommand;
     reaches_beyond_a_tenant(expr)
-        // A function runs with the rights of whoever calls it.
         || matches!(expr, Q::Function(command) if matches!(
             command.as_ref(),
             FunctionCommand::Create { .. } | FunctionCommand::Drop { .. }
@@ -973,17 +858,12 @@ fn needs_a_login(expr: &reddb_rql::ast::QueryExpr) -> bool {
                 | Q::SetSecret { .. }
                 | Q::DeleteSecret { .. }
                 | Q::ShowSecrets { .. }
-                // It reads files of a server that an administrator set up.
                 | Q::CreateForeignTable { .. }
-                // An administrator runs it later.
                 | Q::CreateMigration { .. }
                 | Q::ExplainMigration { .. }
         )
 }
 
-/// The collections that a statement changes beyond their rows, and the action
-/// that an access policy names for it. A new index and new columns are left
-/// out: they neither show nor remove a row.
 fn changed_collections(expr: &reddb_rql::ast::QueryExpr) -> Option<(&'static str, Vec<&str>)> {
     use reddb_rql::ast::{AlterOperation, QueryExpr};
     Some(match expr {
@@ -1019,10 +899,6 @@ fn changed_collections(expr: &reddb_rql::ast::QueryExpr) -> Option<(&'static str
     })
 }
 
-/// The materialized views among `names`, or among all of them, that the
-/// current caller may not use, and why. A view stores the rows its owner may
-/// read. One owned by a tenant therefore stays with that tenant and the
-/// platform admins, whatever the policies of another tenant allow.
 pub(in crate::runtime) fn refused_views(
     store: &crate::storage::unified::UnifiedStore,
     names: Option<&[&str]>,
@@ -1038,7 +914,6 @@ pub(in crate::runtime) fn refused_views(
             let reason = if view.tenant.is_some() && view.tenant != tenant {
                 "belongs to another tenant"
             } else if !view.owned && tenant.is_some() {
-                // Nobody can tell which tenant's rows it holds.
                 "has no recorded owner; a platform administrator can recreate it with CREATE OR REPLACE MATERIALIZED VIEW"
             } else {
                 return None;
@@ -1052,8 +927,6 @@ pub(in crate::runtime) fn refused_views(
         .collect())
 }
 
-/// Role-tier gate for statements that have no finer-grained resource:
-/// `role` must be at least `needed`.
 fn require_role_tier(
     username: &str,
     role: crate::auth::Role,
@@ -1069,9 +942,6 @@ fn require_role_tier(
     }
 }
 
-/// Statements whose rights are checked, in part or in whole, only while they
-/// run: [`RedDBRuntime::check_query_privilege`] lets some of them pass that are
-/// refused later. Their plans say nothing about how they run.
 fn checked_while_it_runs(expr: &reddb_rql::ast::QueryExpr) -> bool {
     use reddb_rql::ast::QueryExpr;
     match expr {
@@ -1092,8 +962,6 @@ fn checked_while_it_runs(expr: &reddb_rql::ast::QueryExpr) -> bool {
     }
 }
 
-/// Human label for the statement families the tier gate names in its
-/// denial message.
 fn statement_family(expr: &reddb_rql::ast::QueryExpr) -> &'static str {
     use reddb_rql::ast::QueryExpr;
     match expr {
@@ -1111,11 +979,6 @@ fn statement_family(expr: &reddb_rql::ast::QueryExpr) -> &'static str {
 }
 
 impl RedDBRuntime {
-    /// The checks every row insert passes before it touches storage: the
-    /// instance accepts writes, the caller may insert, the table is not waiting
-    /// for a repair, and a ledger only takes rows that SQL sealed. Each function
-    /// that stores client rows must call this itself, because fast paths skip
-    /// the general executor.
     pub(crate) fn admit_row_insert(&self, collection: &str) -> RedDBResult<()> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
@@ -1134,12 +997,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Refuse a caller who may not insert into `collection`, or whose row sets a
-    /// column which a policy denies them for INSERT. SQL checks both before it
-    /// runs; this is for rows that arrive another way. Call it with the columns
-    /// the caller sent, before defaults and the tenant column are filled in, and
-    /// before looking for double keys: the refusal must not tell whether a key
-    /// exists.
     pub(crate) fn check_insert_columns<'a>(
         &self,
         collection: &str,
@@ -1151,15 +1008,12 @@ impl RedDBRuntime {
         if current_auth_identity().is_some() {
             self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         }
-        // `admit_row_insert` decides about the table itself.
         self.refuse_denied_columns("insert", collection, || {
             let columns: std::collections::BTreeSet<&str> = columns.collect();
             columns.into_iter().map(str::to_string).collect()
         })
     }
 
-    /// The same for the columns that a patch by row id names. The caller has
-    /// already been checked for the table.
     pub(in crate::runtime) fn check_update_columns(
         &self,
         collection: &str,
@@ -1192,8 +1046,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// What the caller's policies say about writing `columns`. `None` when no
-    /// policy applies: no login, or a server without policies.
     pub(in crate::runtime) fn write_column_outcome(
         &self,
         action: &str,
@@ -1222,8 +1074,6 @@ impl RedDBRuntime {
         action: reddb_rql::ast::PolicyAction,
         collection: &str,
     ) -> RedDBResult<()> {
-        // The retired `red_config` must never resolve to red.config through
-        // an API, for any caller.
         if crate::runtime::impl_kv::is_retired_config_alias(collection) {
             return Err(crate::runtime::impl_kv::retired_config_alias_error());
         }
@@ -1237,7 +1087,6 @@ impl RedDBRuntime {
                 "visitor operation denied by IAM policy".into(),
             ));
         }
-        // red.config has its own rules and messages below.
         if !crate::runtime::impl_kv::is_red_config_name(collection) {
             check_system_catalog_access(collection, action != reddb_rql::ast::PolicyAction::Select)
                 .map_err(RedDBError::Query)?;
@@ -1249,8 +1098,6 @@ impl RedDBRuntime {
         self.check_masked_views(&[collection])
             .map_err(|reason| RedDBError::Query(format!("permission denied: {reason}")))?;
         let Some((username, role)) = current_auth_identity() else {
-            // An anonymous request on a server with auth enabled never
-            // reaches red.config through the generic surfaces.
             if crate::runtime::execution_context::anonymous_request_active()
                 && crate::runtime::impl_kv::is_red_config_name(collection)
             {
@@ -1260,11 +1107,6 @@ impl RedDBRuntime {
             }
             return Ok(());
         };
-        // red.config is a system collection: generic entity, row, scan and
-        // SQL access would bypass the config gate (admin-only namespaces,
-        // login-protection bounds, redaction). It names the collections of
-        // every tenant, so only a platform administrator reads it; nobody
-        // writes it here (SET CONFIG and the config API are the way in).
         if crate::runtime::impl_kv::is_red_config_name(collection) {
             return match action {
                 reddb_rql::ast::PolicyAction::Select if caller_is_platform_admin() => Ok(()),
@@ -1296,8 +1138,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Refuse the lists that hold names or values out of other collections to a
-    /// caller who may not read all of those.
     pub(in crate::runtime) fn check_stored_lists(&self, name: &str) -> Result<(), String> {
         let name = reddb_engine::storage::system_collection_names::canonical_or_self(name);
         let is_name = |list: &&str| list.eq_ignore_ascii_case(name);
@@ -1310,7 +1150,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// The lists that [`Self::check_stored_lists`] refuses to the caller.
     pub(in crate::runtime) fn closed_stored_lists(&self) -> Vec<&'static str> {
         if current_auth_identity().is_none() {
             return Vec::new();
@@ -1356,9 +1195,6 @@ impl RedDBRuntime {
         lists
     }
 
-    /// `GET`, `LIST` and `HISTORY CONFIG` apply `config:read` entry by entry.
-    /// Any other read takes a CONFIG collection as a whole, so a single denied
-    /// entry refuses it.
     fn check_config_entries(&self, collections: &[&str]) -> Result<(), String> {
         use crate::auth::policies::{evaluate, ActionPattern, Decision, Effect, Policy};
 
@@ -1413,7 +1249,6 @@ impl RedDBRuntime {
                         },
                         _ => None,
                     };
-                    // An entry that cannot be named cannot be cleared either.
                     denied = key.is_none_or(|key| {
                         if keys.contains(&key) {
                             return false;
@@ -1444,7 +1279,6 @@ impl RedDBRuntime {
         if self.authentication_enabled().is_none() {
             return Ok(());
         }
-        // `CREATE OR REPLACE` changes the definition under this lock.
         let _views = self.inner.views.hold();
         refused_views(self.inner.db.snapshot().store().as_ref(), Some(names))
             .map_err(|error| error.to_string())?
@@ -1453,9 +1287,6 @@ impl RedDBRuntime {
             .map_or(Ok(()), |(_, reason)| Err(reason))
     }
 
-    /// Gate one keyed or probabilistic command on its collection. With
-    /// `require_grant` the caller needs a grant; without it only a denial
-    /// refuses, because the command's own path asks for the grant.
     fn check_keyed_privilege(
         &self,
         auth_store: &crate::auth::store::AuthStore,
@@ -1490,8 +1321,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Authorize a graph call that did not come from a statement exactly as
-    /// the equivalent `GRAPH` statement.
     pub(crate) fn authorize_graph_command(
         &self,
         command: reddb_rql::ast::GraphCommand,
@@ -1500,8 +1329,6 @@ impl RedDBRuntime {
             .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))
     }
 
-    /// [`Self::authorize_graph_command`] for calls that walk the graph. Only
-    /// the kind of command decides, not its arguments.
     pub(crate) fn authorize_graph_traversal(&self) -> RedDBResult<()> {
         self.authorize_graph_command(reddb_rql::ast::GraphCommand::Neighborhood {
             source: String::new(),
@@ -1511,10 +1338,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Keep only the collections whose nodes and edges the caller may read in
-    /// a graph. A graph spans every collection, so a `graph:*` privilege
-    /// admits the caller to all of them except those a policy denies by name.
-    /// Without that privilege each collection needs its own `select`.
     pub(in crate::runtime) fn retain_graph_readable(&self, collections: &mut Vec<String>) {
         use crate::auth::privileges::{Action, AuthzContext, Resource};
 
@@ -1565,8 +1388,6 @@ impl RedDBRuntime {
         });
     }
 
-    /// Whether the statement fills a materialized view from the universal
-    /// source, directly or through other views.
     fn materializes_universal_source(&self, expr: &reddb_rql::ast::QueryExpr) -> bool {
         use crate::runtime::impl_core_result_cache_scopes::{
             collect_table_refs, reads_universal_source,
@@ -1600,9 +1421,6 @@ impl RedDBRuntime {
         false
     }
 
-    /// How the current caller may read `collection` through the universal
-    /// source (`FROM any`), or `None` when `SELECT * FROM <collection>` would
-    /// be refused. Anything that cannot be decided is refused.
     pub(in crate::runtime) fn universal_collection_reader(
         &self,
         collection: &str,
@@ -1614,8 +1432,6 @@ impl RedDBRuntime {
         {
             return None;
         }
-        // The gate of the statement that names the collection: the vault
-        // rule, table and column policies or table grants, system names.
         let db = self.inner.db.snapshot();
         let model = db
             .collection_contract_arc(collection)
@@ -1654,9 +1470,7 @@ impl RedDBRuntime {
                 });
             }
         }
-        // Each row is a whole row. With a pattern, only some rows are left out.
         let denied = self.check_whole_rows(collection).ok()?;
-        // Before the scan. A policy that fails hides the whole collection.
         if let Err(error) =
             self.prepare_row_policies(collection, &[reddb_rql::ast::PolicyAction::Select])
         {
@@ -1719,8 +1533,6 @@ impl RedDBRuntime {
         }
         let table_decision =
             crate::auth::policies::evaluate(&policy_refs, action_name, &table, &context);
-        // A `table:` grant covers table collections only, but a `table:`
-        // denial names the collection whatever its model.
         if is_table || matches!(table_decision, crate::auth::policies::Decision::Deny { .. }) {
             decisions.push(table_decision);
         }
@@ -1790,13 +1602,10 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Whether [`Self::import_dump_row`] is writing to `table` on this thread.
     pub(crate) fn importing_dump(&self, table: &str) -> bool {
         DUMP_IMPORT.with(|slot| slot.borrow().as_ref().is_some_and(|row| row.0 == table))
     }
 
-    /// Whether that row brings its own expiry time, which can also be "never".
-    /// The default time to live of `table` doesn't apply to it then.
     pub(crate) fn importing_own_expiry(&self, table: &str) -> bool {
         DUMP_IMPORT.with(|slot| {
             slot.borrow()
@@ -1805,15 +1614,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Write one row of an offline dump, system collections included. This is
-    /// for `red restore`, which owns the database file. No request path may
-    /// call it, and it refuses to act for a caller of the server.
-    ///
-    /// The row keeps the values that the server fills in for new ones: identity
-    /// columns and `timestamps = true`. Foreign keys aren't checked here,
-    /// because a parent can come later: [`Self::check_imported_references`].
-    /// With `own_expiry`, a row without an expiry time never expires.
-    /// It also keeps a vector of another length than its `VECTOR(n)`.
     pub fn import_dump_row(
         &self,
         row: reddb_rql::ast::InsertQuery,
@@ -1838,24 +1638,19 @@ impl RedDBRuntime {
         self.execute_query_expr(reddb_rql::ast::QueryExpr::Insert(row))
     }
 
-    /// Shared by the embedded tree adapter and the native server handlers.
     pub(crate) fn authorize_statement(&self, expr: &reddb_rql::ast::QueryExpr) -> RedDBResult<()> {
         self.check_query_privilege(expr)
             .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))
     }
 
-    /// Check that the current caller may run `expr`.
     pub(crate) fn check_query_privilege(
         &self,
         expr: &reddb_rql::ast::QueryExpr,
     ) -> Result<(), String> {
         self.check_statement_privilege(expr)?;
-        // Last, so a caller without the privilege learns nothing about masks.
         self.check_masked_columns(expr)
     }
 
-    /// Check that the current caller may see the plan of `expr`: whoever may
-    /// not run a statement may not see its plan either.
     pub(crate) fn check_plan_privilege(
         &self,
         expr: &reddb_rql::ast::QueryExpr,
@@ -1869,10 +1664,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Refuse what the role of the caller does not decide: administrator work
-    /// without a login or beyond the caller's tenant, and a change to a
-    /// collection with row policies or tenancy. The policies are all that
-    /// protects its rows from the other users who may write to it.
     fn check_administrator_statement(
         &self,
         auth_store: &crate::auth::store::AuthStore,
@@ -1926,13 +1717,6 @@ impl RedDBRuntime {
         self.check_guarded_change(auth_store, action, &collections, change)
     }
 
-    /// Refuse `action` on a collection with row policies or tenancy to everyone
-    /// but an administrator without a tenant and a user whose access policy
-    /// allows it. The same holds for a user of a tenant and every collection
-    /// without a certain record that this tenant created it: one of another
-    /// tenant or of the server, or one from before RedDB stored such a record.
-    /// It needs a policy that counts for every tenant. The refusal is the same
-    /// for all of them, so that it doesn't tell which of these it is.
     pub(in crate::runtime) fn check_guarded_change(
         &self,
         auth_store: &crate::auth::store::AuthStore,
@@ -1947,8 +1731,6 @@ impl RedDBRuntime {
         let own_tenant = credential_tenant();
         let db = self.db();
         for &name in collections {
-            // Up to v1.62.26 only the definition of a materialized view named
-            // the tenant that made it.
             let owner_of_view = || {
                 let store = db.store();
                 let views = crate::runtime::continuous_materialized_view::view_ownership(
@@ -1964,7 +1746,6 @@ impl RedDBRuntime {
             let recorded = owner.is_some();
             let shared = own_tenant.is_some() && owner.flatten() != own_tenant;
             let restricted = self.is_rls_enabled(name);
-            // `CREATE VIEW` and `DROP TABLE IF EXISTS` can name what isn't there.
             let exists = || {
                 db.store().get_collection(name).is_some()
                     || db.collection_contract_arc(name).is_some()
@@ -1973,15 +1754,11 @@ impl RedDBRuntime {
                 Change::Extends => shared && (restricted || recorded),
                 Change::Alters => restricted || shared && exists(),
                 Change::Restricts => restricted || shared,
-                // Also before row security is on: a policy that is there
-                // already counts from the moment an administrator turns it on.
                 Change::RowPolicy => true,
             };
             if !checked {
                 continue;
             }
-            // The role alone is not enough here, also where it still counts for
-            // callers without an access policy.
             let allowed = auth_store.iam_authorization_enabled()
                 && identity.as_ref().is_some_and(|(username, role)| {
                     let tenant = current_tenant();
@@ -2018,24 +1795,14 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Project a `QueryExpr` to the (action, resource) pair the
-    /// privilege engine cares about. Returns `Ok(())` for statements
-    /// that don't touch user data (transaction control, SHOW, SET, etc.).
     fn check_statement_privilege(&self, expr: &reddb_rql::ast::QueryExpr) -> Result<(), String> {
         use crate::auth::privileges::{Action, AuthzContext, Resource};
         use reddb_rql::ast::{
             ConfigCommand, KvCommand, ProbabilisticCommand, QueryExpr, TreeCommand,
         };
 
-        // No auth store wired (embedded mode / fresh DB / tests) → bypass.
-        // The bootstrap path itself goes through `execute_query` so this
-        // is the only sensible default; once auth is wired, the gate
-        // becomes active.
         let auth_store = self.inner.auth_store.read().clone();
         let identity = current_auth_identity();
-        // Every table the statement reads, subqueries and joins included:
-        // the retired `red_config` is refused for any caller, and the
-        // red.config system collection to anyone but a platform administrator.
         let table_refs = super::super::impl_core_result_cache_scopes::collect_table_refs(expr);
         if table_refs
             .iter()
@@ -2043,13 +1810,7 @@ impl RedDBRuntime {
         {
             return Err(crate::runtime::impl_kv::retired_config_alias_error().to_string());
         }
-        // Keyed `GET`/`LIST`/`PUT CONFIG red.config` is the config surface
-        // itself: it has its own gate (`config:read`/`config:write`, the
-        // admin-only namespaces and redaction), so only table reads of
-        // red.config are refused here.
         let config_surface = matches!(expr, QueryExpr::ConfigCommand(_));
-        // The same for `VAULT` commands: each one checks the `vault:*`
-        // capability of the keys it names.
         let vault_surface = matches!(
             expr,
             QueryExpr::KvCommand(
@@ -2094,9 +1855,6 @@ impl RedDBRuntime {
                 "permission denied: {caller} cannot read system collection `red.config`; use SHOW CONFIG or the /config API"
             ));
         }
-        // By the parsed name, so quoting it makes no difference. No caller at
-        // all writes a system collection with a statement; only the engine
-        // expires its rows and `red restore` imports them with one.
         if statement_write_targets(expr).into_iter().any(|name| {
             crate::runtime::impl_ddl::is_system_schema_name(name)
                 && !crate::runtime::retention_sweeper::is_retention_delete(name)
@@ -2108,8 +1866,6 @@ impl RedDBRuntime {
             let mut read = Vec::new();
             collect_nested_read_tables(expr, &mut read);
             for table in table_refs.iter().chain(&read) {
-                // In a statement, the documented views have their own rules,
-                // even where a stored collection has the same name.
                 if !(crate::runtime::impl_kv::is_red_config_name(table)
                     || crate::runtime::red_schema::is_virtual_table(table)
                     || (vault_surface && table == "red.vault"))
@@ -2125,7 +1881,6 @@ impl RedDBRuntime {
                 .chain(statement_write_targets(expr))
                 .collect();
             self.check_view_tenant(&names)?;
-            // Statements that read the collection they name.
             let own_reads = match expr {
                 QueryExpr::Table(_)
                 | QueryExpr::Join(_)
@@ -2163,9 +1918,6 @@ impl RedDBRuntime {
         if let Some(auth_store) = &auth_store {
             self.check_administrator_statement(auth_store, expr)?;
         }
-        // A materialized view stores one result for all its readers, and the
-        // scheduler refreshes it with no caller. The universal source depends
-        // on the caller, so it cannot be stored, whoever asks.
         if auth_store.as_ref().is_some_and(|store| store.is_enabled())
             && self.materializes_universal_source(expr)
         {
@@ -2174,11 +1926,6 @@ impl RedDBRuntime {
                     .into(),
             );
         }
-        // Resolve principal + role from the thread-local identity.
-        // Anonymous (no identity) is allowed to read the bootstrap path
-        // only when auth_store says so; we treat missing identity as
-        // platform-admin-equivalent here so embedded test harnesses
-        // continue to work without setting an identity.
         let (Some(auth_store), Some((username, role))) = (auth_store, identity) else {
             return Ok(());
         };
@@ -2186,14 +1933,11 @@ impl RedDBRuntime {
 
         let principal_id = caller_account(&username);
         let ctx = AuthzContext::of(&principal_id, role);
-        // A name without a tenant means a user of the tenant that the
-        // statement works for, and that can be another person.
         let is_caller = |user: &reddb_rql::ast::PolicyUserRef| {
             user.username == principal_id.username
                 && user.tenant.as_deref().or(tenant.as_deref()) == principal_id.tenant.as_deref()
         };
 
-        // Map QueryExpr → (Action, Resource).
         let (action, resource) = match expr {
             QueryExpr::Function(command) => {
                 use reddb_rql::stored_function::FunctionCommand;
@@ -2283,11 +2027,6 @@ impl RedDBRuntime {
                     QueueCommand::Nack {
                         queue, delay_ms, ..
                     } => {
-                        // Per-failure retry overrides re-shape retry
-                        // behaviour for everyone draining the queue and
-                        // gate on the dedicated `queue:retry` verb so
-                        // operators can grant base NACK without granting
-                        // the override capability.
                         let verb = if delay_ms.is_some() {
                             "queue:retry"
                         } else {
@@ -2296,12 +2035,9 @@ impl RedDBRuntime {
                         (queue.as_str(), verb)
                     }
                     QueueCommand::Purge { queue } => (queue.as_str(), "queue:purge"),
-                    // `GroupCreate` is part of the consumer-setup
-                    // surface — read-side, never destructive.
                     QueueCommand::GroupCreate { queue, .. } => (queue.as_str(), "queue:read"),
                     QueueCommand::Move { source, .. } => (source.as_str(), "queue:dlq:move"),
                 };
-                // The messages also arrive somewhere, as with a push.
                 if let QueueCommand::Move { destination, .. } = cmd {
                     self.check_queue_op_privilege(
                         &auth_store,
@@ -2322,8 +2058,6 @@ impl RedDBRuntime {
                 );
             }
             QueryExpr::Graph(g) => {
-                // MATCH … RETURN is the explorer's pattern-traversal
-                // surface — gate on `graph:traverse` (#757).
                 self.check_graph_op_privilege(
                     &auth_store,
                     &principal_id,
@@ -2344,9 +2078,6 @@ impl RedDBRuntime {
                 return Ok(());
             }
             QueryExpr::Path(_) => {
-                // PATH FROM … TO … is a path-traversal query — gates
-                // on `graph:traverse` like neighborhood/shortest-path
-                // (#757).
                 return self.check_graph_op_privilege(
                     &auth_store,
                     &principal_id,
@@ -2358,15 +2089,10 @@ impl RedDBRuntime {
             QueryExpr::GraphCommand(cmd) => {
                 use reddb_rql::ast::GraphCommand;
                 let action_verb = match cmd {
-                    // Metadata / property reads.
                     GraphCommand::Properties { .. } => "graph:read",
-                    // Traversal / pattern-walk surface.
                     GraphCommand::Neighborhood { .. }
                     | GraphCommand::Traverse { .. }
                     | GraphCommand::ShortestPath { .. } => "graph:traverse",
-                    // Analytics algorithms — expensive enough that Red
-                    // UI needs to gate the runner independently of
-                    // ordinary traversal.
                     GraphCommand::Centrality { .. }
                     | GraphCommand::Community { .. }
                     | GraphCommand::Components { .. }
@@ -2407,7 +2133,6 @@ impl RedDBRuntime {
             QueryExpr::SearchCommand(cmd) => {
                 use reddb_rql::ast::SearchCommand;
                 if let Some((collection, column)) = spatial_target(cmd) {
-                    // The search asks again. Here it also refuses the plan.
                     self.check_spatial_search(collection, column)
                         .map_err(gate_reason)?;
                     return match auth_store.iam_authorization_enabled() {
@@ -2422,11 +2147,6 @@ impl RedDBRuntime {
                     };
                 }
                 if auth_store.iam_authorization_enabled() {
-                    // `SEARCH SIMILAR [..] COLLECTION <c>` and `SEARCH
-                    // HYBRID ... COLLECTION <c>` are the same UI
-                    // affordances as `VECTOR SEARCH` / hybrid joins —
-                    // Red UI must see the same `vector:search` envelope
-                    // so a single toolbar grant is sufficient.
                     let collection = match cmd {
                         SearchCommand::Similar { collection, .. }
                         | SearchCommand::Hybrid { collection, .. } => Some(collection.as_str()),
@@ -2447,18 +2167,8 @@ impl RedDBRuntime {
                 return Ok(());
             }
             QueryExpr::Hybrid(h) => {
-                // The structured half is an arbitrary statement — a table
-                // read, a join, another hybrid — and needs its own gate in
-                // every enforcement mode; the vector half is checked below.
                 self.check_query_privilege(&h.structured)?;
                 if auth_store.iam_authorization_enabled() {
-                    // The vector half of a hybrid search is gated under
-                    // the same `vector:search` verb as a standalone
-                    // VECTOR SEARCH — Red UI's hybrid-search toolbar
-                    // must surface the same UI-safe denial envelope
-                    // when the principal lacks the grant. The
-                    // structured half is dispatched to its own gate via
-                    // the inner query during execution.
                     self.check_vector_op_privilege(
                         &auth_store,
                         &principal_id,
@@ -2477,12 +2187,7 @@ impl RedDBRuntime {
             }
             QueryExpr::Update(u) => (Action::Update, Resource::table_from_name(&u.table)),
             QueryExpr::Delete(d) => (Action::Delete, Resource::table_from_name(&d.table)),
-            // Joins inherit the read privilege from any constituent
-            // table — for now we emit a single Select on the database
-            // (admins bypass; non-admins need a Database/Schema grant).
             QueryExpr::Join(_) => (Action::Select, Resource::Database),
-            // GRANT / REVOKE / USER DDL are authority statements;
-            // require Admin (the helper methods enforce).
             QueryExpr::Grant(_)
             | QueryExpr::Revoke(_)
             | QueryExpr::AlterUser(_)
@@ -2540,13 +2245,7 @@ impl RedDBRuntime {
                     policy_id,
                 );
             }
-            // A principal may always inspect its own effective set; anything
-            // wider (every policy, or another principal's set — including one
-            // in another tenant, since the target tenant comes from the
-            // statement text) is policy management.
             QueryExpr::ShowPolicies { filter } => {
-                // Admins inspect policies as part of managing them; the
-                // explicit-allow requirement below is for everyone else.
                 if role == crate::auth::Role::Admin {
                     return Ok(());
                 }
@@ -2568,8 +2267,6 @@ impl RedDBRuntime {
                 );
             }
             QueryExpr::ShowEffectivePermissions { user, .. } => {
-                // Admins inspect policies as part of managing them; the
-                // explicit-allow requirement below is for everyone else.
                 if role == crate::auth::Role::Admin {
                     return Ok(());
                 }
@@ -2598,8 +2295,6 @@ impl RedDBRuntime {
                 );
             }
             QueryExpr::LintPolicy { .. } => {
-                // Linting is a read-only inspection — gate it like
-                // simulate (policy management role).
                 return self.check_policy_management_privilege(
                     &auth_store,
                     &principal_id,
@@ -2611,10 +2306,6 @@ impl RedDBRuntime {
                 );
             }
             QueryExpr::MigratePolicyMode { dry_run, .. } => {
-                // DRY RUN is a pre-flight inspection (policy:simulate).
-                // The actual mode flip is a privileged mutation under
-                // the policy:put action (it persists a new enforcement
-                // mode to the vault KV through `set_enforcement_mode`).
                 let action = if *dry_run {
                     "policy:simulate"
                 } else {
@@ -2630,8 +2321,6 @@ impl RedDBRuntime {
                     "*",
                 );
             }
-            // DROP and TRUNCATE — Write-role gate + per-collection IAM policy
-            // when IAM mode is active. Other DDL stays role-only for now.
             QueryExpr::DropTable(q) => {
                 return self.check_ddl_collection_privilege(
                     &auth_store,
@@ -2709,17 +2398,6 @@ impl RedDBRuntime {
                     &q.name,
                 );
             }
-            // Remaining DDL (#753) — hybrid policy-aware gate. Specific
-            // create/alter/drop verbs gate operations with a clear
-            // per-collection target so Red UI can author fine-grained
-            // policies (`create on collection:users`). Namespace-level
-            // and grouped DDL fall back to broader `schema:admin` /
-            // `schema:write` verbs against a `schema:<name>` resource.
-            // All branches share the [`check_ddl_object_privilege`]
-            // helper so allows / denies produce the same structured
-            // "principal=… action=… resource=<kind>:<name> denied by
-            // IAM policy" reason the Red UI security read contracts
-            // (#740) already render.
             QueryExpr::CreateTable(q) => {
                 return self.check_ddl_object_privilege(
                     &auth_store,
@@ -2851,9 +2529,6 @@ impl RedDBRuntime {
                 );
             }
             QueryExpr::CreateView(q) => {
-                // Its rows are stored for every reader of the view, so the
-                // creator needs the rights to read them. Refreshes check the
-                // owner's rights again.
                 if q.materialized {
                     let body = self
                         .rewrite_view_refs((*q.query).clone())
@@ -2924,7 +2599,6 @@ impl RedDBRuntime {
                     crate::auth::Role::Write,
                 );
             }
-            // A server opens a directory of the host, which no tenant owns.
             QueryExpr::CreateServer(_) | QueryExpr::DropServer(_)
                 if !caller_is_platform_admin() =>
             {
@@ -3050,7 +2724,6 @@ impl RedDBRuntime {
                 );
             }
             QueryExpr::CreateQueue(q) => {
-                // `IF NOT EXISTS` changes nothing on a queue that is there.
                 let exists = self.db().store().get_collection(&q.name).is_some();
                 if let Some(dlq) = q.dlq.as_ref().filter(|_| !exists) {
                     self.check_dead_letter_queue(
@@ -3136,9 +2809,6 @@ impl RedDBRuntime {
                     crate::auth::Role::Write,
                 );
             }
-            // Migration DDL — CREATE MIGRATION is grouped DDL on the
-            // schema namespace; uses the `schema:write` fallback verb
-            // (no obvious per-collection target).
             QueryExpr::CreateMigration(q) => {
                 return self.check_ddl_object_privilege(
                     &auth_store,
@@ -3152,7 +2822,6 @@ impl RedDBRuntime {
                     crate::auth::Role::Write,
                 );
             }
-            // APPLY / ROLLBACK change data and schema — require Admin.
             QueryExpr::ApplyMigration(_) | QueryExpr::RollbackMigration(_) => {
                 return if role == crate::auth::Role::Admin {
                     Ok(())
@@ -3163,26 +2832,18 @@ impl RedDBRuntime {
                     ))
                 };
             }
-            // It reads the collection of migrations, which holds their text.
             QueryExpr::ExplainMigration(_) => {
                 return check_system_catalog_access(
                     crate::application::migration_collections::MIGRATIONS,
                     false,
                 );
             }
-            // EXPLAIN plans the inner statement and reports its schema and
-            // cardinality, so it needs exactly what that statement needs.
             QueryExpr::Explain(explain) => return self.check_query_privilege(&explain.inner),
-            // EXPLAIN ALTER simulates a schema change on the named table and
-            // reports the resulting layout — a read of that table.
             QueryExpr::ExplainAlter(explain) => (
                 Action::Select,
                 Resource::table_from_name(&explain.target.name),
             ),
-            // ASK retrieves over the store before calling the model.
             QueryExpr::Ask { .. } => (Action::Select, Resource::Database),
-            // Operator-grade store operations: whole-store forks, scrub,
-            // maintenance, event backfill, and the secret catalogue.
             QueryExpr::Scrub { .. }
             | QueryExpr::MaintenanceCommand { .. }
             | QueryExpr::EventsBackfill { .. }
@@ -3196,10 +2857,6 @@ impl RedDBRuntime {
                     statement_family(expr),
                 );
             }
-            // Mutations of VCS refs, trees, probabilistic structures and the
-            // KV / config namespaces need the Write tier; their reads are
-            // open to any authenticated principal, and the executor applies
-            // the per-key IAM checks on top.
             QueryExpr::CreateVcsRef { .. } | QueryExpr::DropVcsRef { .. } => {
                 return require_role_tier(
                     &username,
@@ -3313,8 +2970,6 @@ impl RedDBRuntime {
                     require_role_tier(&username, role, crate::auth::Role::Write, "KV command")?;
                 }
                 let (action, collection) = match cmd {
-                    // VAULT entries have their own `vault:*` checks in the
-                    // executor.
                     KvCommand::Reveal { .. }
                     | KvCommand::Rotate { .. }
                     | KvCommand::History { .. }
@@ -3340,8 +2995,6 @@ impl RedDBRuntime {
                     KvCommand::Delete { collection, .. }
                     | KvCommand::InvalidateTags { collection, .. } => (Action::Delete, collection),
                 };
-                // A put replaces a value that is there. Asked for new keys
-                // too: the answer must not tell whether the key exists.
                 if matches!(
                     cmd,
                     KvCommand::Put {
@@ -3358,8 +3011,6 @@ impl RedDBRuntime {
                         false,
                     )?;
                 }
-                // The mutation path asks for the grant itself; a denial is
-                // final here.
                 return self.check_keyed_privilege(
                     &auth_store,
                     &ctx,
@@ -3383,19 +3034,15 @@ impl RedDBRuntime {
                     | ConfigCommand::Watch {
                         collection, key, ..
                     } => (Action::Select, collection, Some(key)),
-                    // Entries without a `config:read` grant are filtered out
-                    // one by one in the executor.
                     ConfigCommand::List { collection, .. } => (Action::Select, collection, None),
                     ConfigCommand::Put { collection, .. } => (Action::Insert, collection, None),
                     ConfigCommand::Rotate { collection, .. } => (Action::Update, collection, None),
                     ConfigCommand::Delete { collection, .. } => (Action::Delete, collection, None),
                     ConfigCommand::InvalidVolatileOperation { .. } => return Ok(()),
                 };
-                // red.config is gated per key by the executor.
                 if crate::runtime::impl_kv::is_red_config_name(collection) {
                     return Ok(());
                 }
-                // As for `KV PUT`: a put replaces a value that is there.
                 if matches!(cmd, ConfigCommand::Put { .. }) {
                     self.check_keyed_privilege(
                         &auth_store,
@@ -3415,16 +3062,9 @@ impl RedDBRuntime {
                     key.is_some(),
                 );
             }
-            // Read-only status and session statements.
             QueryExpr::EventsBackfillStatus { .. }
             | QueryExpr::ShowTenant
             | QueryExpr::TransactionControl { .. } => return Ok(()),
-            // Gated at dispatch by a dedicated check, because the gate needs
-            // the executor's view of the key or path the statement names:
-            // `check_config_write_privilege` / `check_config_read_privilege`,
-            // `check_secret_write_privilege`, `check_kv_write_privilege`,
-            // `check_set_tenant_privilege`, `check_copy_from_privilege`,
-            // `check_vcs_command_privilege`.
             QueryExpr::SetConfig { .. }
             | QueryExpr::ShowConfig { .. }
             | QueryExpr::SetSecret { .. }
@@ -3435,15 +3075,8 @@ impl RedDBRuntime {
             | QueryExpr::SetTenant { .. }
             | QueryExpr::CopyFrom { .. }
             | QueryExpr::VcsCommand { .. } => return Ok(()),
-            // No wildcard: a statement kind added later fails to compile
-            // here until it is classified, instead of running ungated.
         };
 
-        // The outer statement names one table; the tables it reads through
-        // a FROM-subquery, a derived table, a join child, `IN (SELECT …)` or
-        // a vector source were never checked, so a principal with no grant
-        // on `salaries` could still read it as `SELECT * FROM (SELECT * FROM
-        // salaries) s`. Every nested read needs Select on its own table.
         let mut nested_tables = Vec::new();
         collect_nested_read_tables(expr, &mut nested_tables);
         for table in nested_tables {
@@ -3477,9 +3110,6 @@ impl RedDBRuntime {
             }
         }
 
-        // A derived-table wrapper (`SELECT … FROM (SELECT …) s`) names only
-        // the synthetic `__subq_*` table; every read it performs was just
-        // checked above, and there is no grant to hold on the wrapper.
         if matches!(expr, QueryExpr::Table(t) if t.table.starts_with("__subq_")) {
             return Ok(());
         }
@@ -3565,10 +3195,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// `ON CONFLICT DO UPDATE` changes rows that exist, so it also needs the
-    /// rights of that UPDATE. Its RETURNING can show what others stored, which
-    /// needs SELECT. Both are asked for even if no row conflicts: the answer
-    /// must not tell whether a row exists.
     fn check_upsert_privilege(
         &self,
         insert: &reddb_rql::ast::InsertQuery,
@@ -3583,7 +3209,6 @@ impl RedDBRuntime {
         let Some(returning) = insert.returning.as_ref().filter(|_| iam) else {
             return Ok(());
         };
-        // `check_write_read_columns` looks for denied columns in `*`.
         let columns = returning
             .iter()
             .filter_map(|item| match item {
@@ -3611,8 +3236,6 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        // Not for `*`: this gate also decides whether the caller may read the
-        // table at all. The reader checks its whole rows.
         let whole = columns.take("*");
         self.check_denied_columns(&table.table, table.alias.as_deref(), &columns, false, &[])
             .map_err(gate_reason)?;
@@ -3655,7 +3278,6 @@ impl RedDBRuntime {
         tenant: Option<&str>,
         query: &reddb_rql::ast::GraphQuery,
     ) -> Result<(), String> {
-        // A policy can deny a property of every graph or of a single one.
         let read = graph_query_properties(query);
         let db = self.inner.db.snapshot();
         let graphs = db.store().list_collections().into_iter().filter(|name| {
@@ -3724,12 +3346,6 @@ impl RedDBRuntime {
             };
         }
 
-        // Only a *policy-typed* managed entry hands the decision to the
-        // execution-side `ManagedPolicyGate`. Matching on id alone let a
-        // policy named after any managed entry of another type (e.g. the
-        // cloud preset's `red.config.cloud` config namespace) skip this
-        // check entirely, while the managed gate ignored the non-policy
-        // entry — an unauthenticated route to an allow-all policy.
         if resource_kind == "policy"
             && matches!(
                 action,
@@ -3819,21 +3435,10 @@ impl RedDBRuntime {
         )))
     }
 
-    /// Gate for `SET CONFIG key = value`. Under IAM the principal needs
-    /// `config:write` on `config:<key>`; under legacy RBAC any write-role
-    /// principal may set ordinary keys, but the AI provider namespace
-    /// (`ai.*`, which can redirect provider calls and select which
-    /// vault secret is sent as a bearer) is admin-only. Embedded callers with
-    /// no identity pass, as everywhere else in this gate.
     pub(crate) fn check_config_write_privilege(&self, key: &str) -> RedDBResult<()> {
         self.check_config_write_privilege_on(key, key)
     }
 
-    /// [`Self::check_config_write_privilege`] with the IAM resource named
-    /// by the calling surface: `SET CONFIG` and the HTTP config API use
-    /// `config:<key>`, the keyed `PUT CONFIG red.config <key>` surface
-    /// `config:red.config/<key>`. The admin-only namespaces and the
-    /// function-catalog guard always apply to `key`.
     pub(crate) fn check_config_write_privilege_on(
         &self,
         key: &str,
@@ -3849,9 +3454,6 @@ impl RedDBRuntime {
             return Ok(());
         };
         let Some((username, role)) = current_auth_identity() else {
-            // Embedded calls carry no identity and stay trusted; an
-            // anonymous request on a server with auth enabled writes no
-            // config at all (an authenticated reader cannot either).
             if crate::runtime::execution_context::anonymous_request_active() {
                 return Err(RedDBError::Query(format!(
                     "permission denied: an anonymous caller cannot write config key `{key}`; authenticate first"
@@ -3859,15 +3461,8 @@ impl RedDBRuntime {
             }
             return Ok(());
         };
-        // Namespaces that steer where data goes or who may read it: the AI
-        // egress (which vault secret is sent to which host), backup and WAL
-        // archive destinations, secret auto-decryption, and the IAM / ACL
-        // stores themselves. A write-role principal could otherwise repoint
-        // the backup head or switch secret decryption on.
         let lowered = key.to_ascii_lowercase();
         let admin_only = [
-            // Login protection and session lifetime: a write-role principal
-            // must not switch off brute-force protection.
             "auth.",
             "ai.",
             "backup.",
@@ -3875,26 +3470,17 @@ impl RedDBRuntime {
             "secret.",
             "iam.",
             "acl.",
-            // Whether a role counts where no access policy matches.
             "policy.",
             "replication.",
-            // The address that clients are told to connect and log in to.
             "routing.",
             "grpc.",
             "redwire.",
-            // The folder of the host where the server writes its log files.
             "logging.",
-            // Whether saved rows of everyone survive a crash. A table has its
-            // own option, `WITH (durability = ...)`.
             "durability.",
-            // The limit for every time series without a limit of its own.
             "storage.time_series.max_series_per_collection",
         ]
         .iter()
-        .any(|prefix| {
-            // The namespace key itself (`backup`, `secret`, …) too.
-            lowered.starts_with(prefix) || lowered == prefix.trim_end_matches('.')
-        });
+        .any(|prefix| lowered.starts_with(prefix) || lowered == prefix.trim_end_matches('.'));
         if credential_tenant().is_some()
             && (admin_only || super::super::engine_config_keys::is_server_setting(key))
         {
@@ -3942,9 +3528,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Gate for `SHOW CONFIG`. Under IAM the principal needs `config:read`
-    /// on the config namespace (`config:*`); legacy RBAC lets any
-    /// authenticated principal read.
     pub(crate) fn check_config_read_privilege(&self) -> RedDBResult<()> {
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
@@ -3973,11 +3556,6 @@ impl RedDBRuntime {
         )))
     }
 
-    /// Gate for the VCS commands that are dispatched before the statement
-    /// frame is built (`CHECKPOINT`, `CHECKOUT`, `RESET`, `MERGE`, …).
-    /// `RESET` rewinds the whole store and is admin-only; every other VCS
-    /// command mutates history and needs at least the write role. They work on
-    /// the rows of every tenant, whatever the row policies are.
     pub(crate) fn check_vcs_command_privilege(
         &self,
         command: &super::super::vcs_command::RuntimeVcsCommand,
@@ -4010,8 +3588,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Refuse version control without a login and to users of a tenant. MCP has
-    /// tools for it that run no statement.
     pub(crate) fn check_version_control_scope(&self) -> RedDBResult<()> {
         check_login("use version control")?;
         if self.inner.auth_store.read().is_some() && credential_tenant().is_some() {
@@ -4022,8 +3598,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Refuse `what` to everyone but an administrator without a tenant, the
-    /// server itself and its embedder. For routes that run no statement.
     pub(crate) fn check_server_administrator(&self, what: &str) -> RedDBResult<()> {
         if self.inner.auth_store.read().is_none() || caller_is_platform_admin() {
             return Ok(());
@@ -4033,11 +3607,6 @@ impl RedDBRuntime {
         )))
     }
 
-    /// Gate for `COPY <table> FROM '<path>'`: the statement reads a file
-    /// from the *server's* filesystem, so — like PostgreSQL's
-    /// `pg_read_server_files` — only an administrator without a tenant may use
-    /// it, whatever the access policies are. The path can name any file that the
-    /// server can read.
     pub(crate) fn check_copy_from_privilege(&self, table: &str) -> RedDBResult<()> {
         if self.inner.auth_store.read().is_none() || caller_is_platform_admin() {
             return Ok(());
@@ -4047,17 +3616,10 @@ impl RedDBRuntime {
         )))
     }
 
-    /// Gate for `SET TENANT` / `RESET TENANT`: a tenant-scoped principal
-    /// (its transport pinned a tenant) may only re-select its own tenant;
-    /// switching to another tenant or clearing the scope would let it read
-    /// through the victim tenant's RLS predicates. Platform-scoped
-    /// principals (no tenant) and embedded callers keep the old behaviour.
     pub(crate) fn check_set_tenant_privilege(&self, target: Option<&str>) -> RedDBResult<()> {
         self.check_scope_tenant_privilege(target)
     }
 
-    /// Authorize a routing-scope mutation against the immutable credential
-    /// principal, never against a tenant already projected by SQL.
     pub(crate) fn check_scope_override_privilege(
         &self,
         scope: &crate::runtime::within_clause::ScopeOverride,
@@ -4166,11 +3728,6 @@ impl RedDBRuntime {
         )))
     }
 
-    /// IAM gate for `SET KV` / `DELETE KV` writes (#1602). Mirrors
-    /// [`Self::check_secret_write_privilege`]: embedded/anonymous callers
-    /// (no thread-local identity) pass, and `LegacyRbac` lets admins
-    /// through by default. Under `PolicyOnly` a principal needs an explicit
-    /// `kv:write` grant on `kv:<key>`.
     pub(crate) fn check_kv_write_privilege(
         &self,
         auth_store: &Arc<crate::auth::store::AuthStore>,
@@ -4196,20 +3753,6 @@ impl RedDBRuntime {
         )))
     }
 
-    /// IAM privilege check for a granular queue operation (issue #755 /
-    /// PRD #735).
-    ///
-    /// Each queue operation maps to a stable verb in
-    /// [`crate::auth::action_catalog`] (`queue:enqueue`, `queue:read`,
-    /// `queue:peek`, `queue:ack`, `queue:nack`, `queue:retry`,
-    /// `queue:dlq:move`, `queue:purge`, `queue:presence:read`). The
-    /// resource is `queue:<name>` scoped to the current tenant. In
-    /// legacy mode (no IAM authorization configured) the role decides:
-    /// `read` may look into a queue, everything else needs `write`.
-    /// In IAM-enabled mode a missing granular
-    /// grant yields a structured, UI-safe error of the form
-    /// `principal=… action=queue:… resource=queue:… denied by IAM
-    /// policy` so Red UI can surface the failing toolbar action.
     pub(crate) fn check_queue_op_privilege(
         &self,
         auth_store: &Arc<crate::auth::store::AuthStore>,
@@ -4243,8 +3786,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// The check for a queue that is named as the dead letter queue of another.
-    /// Failed messages arrive there, and the server creates it when it is missing.
     fn check_dead_letter_queue(
         &self,
         auth_store: &Arc<crate::auth::store::AuthStore>,
@@ -4271,25 +3812,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// IAM privilege check for a graph operation (issue #757 / PRD
-    /// #735).
-    ///
-    /// Each graph operation maps to a stable verb in
-    /// [`crate::auth::action_catalog`] — `graph:read` for
-    /// metadata/property lookups, `graph:traverse` for MATCH / PATH /
-    /// NEIGHBORHOOD / TRAVERSE / SHORTEST_PATH, and
-    /// `graph:algorithm:run` for analytics algorithms (centrality,
-    /// community, components, cycles, clustering, topological sort).
-    /// The resource is `graph:*` scoped to the current tenant — the
-    /// runtime today operates on a singleton graph store so the name
-    /// has no concrete identifier; policies grant the explorer
-    /// surface by writing `graph:*` as the resource pattern.
-    ///
-    /// In legacy mode (no IAM authorization configured) the check is
-    /// a no-op so the existing role-based defaults continue to
-    /// govern. In IAM-enabled mode a missing grant produces the
-    /// UI-safe envelope `principal=… action=graph:… resource=graph:*
-    /// denied by IAM policy` Red UI keys on.
     pub(crate) fn check_graph_op_privilege(
         &self,
         auth_store: &Arc<crate::auth::store::AuthStore>,
@@ -4317,20 +3839,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// IAM privilege check for a granular vector operation (issue #756
-    /// / PRD #735).
-    ///
-    /// Each vector operation maps to a stable verb in
-    /// [`crate::auth::action_catalog`] (`vector:read`, `vector:search`,
-    /// `vector:artifact:read`, `vector:artifact:rebuild`,
-    /// `vector:admin`). The resource is `vector:<collection>` scoped to
-    /// the current tenant. In legacy mode (no IAM authorization
-    /// configured) the check is a no-op — the role gates and existing
-    /// `select` / column-projection grants continue to govern access.
-    /// In IAM-enabled mode a missing granular grant yields a
-    /// structured, UI-safe error of the form `principal=…
-    /// action=vector:… resource=vector:… denied by IAM policy` so Red
-    /// UI can surface the failing toolbar action.
     pub(crate) fn check_vector_op_privilege(
         &self,
         auth_store: &Arc<crate::auth::store::AuthStore>,
@@ -4359,11 +3867,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// IAM privilege check for DROP / TRUNCATE on a named collection.
-    ///
-    /// Delegates to [`check_ddl_object_privilege`] with `resource_kind =
-    /// "collection"`. Kept as a thin wrapper so the existing DROP/TRUNCATE
-    /// callsites stay readable.
     pub(crate) fn check_ddl_collection_privilege(
         &self,
         auth_store: &Arc<crate::auth::store::AuthStore>,
@@ -4387,23 +3890,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// Generalised IAM privilege check for DDL on a named object.
-    ///
-    /// `action` is the stable verb advertised through the action catalog
-    /// (`create`, `alter`, `drop`, `truncate`, `schema:write`,
-    /// `schema:admin`). `resource_kind` / `resource_name` form the policy
-    /// resource (`collection:<name>`, `schema:<name>`). `min_role` is the
-    /// legacy gate when IAM is not yet enabled.
-    ///
-    /// Behaviour:
-    /// * Role below `min_role` → structured "principal=… role=… cannot
-    ///   issue DDL" denial, audit recorded.
-    /// * IAM disabled → audit-record success and allow (legacy path).
-    /// * IAM enabled → call `check_policy_authz_with_role`. Explicit Deny
-    ///   and DefaultDeny in PolicyOnly mode both produce a UI-safe
-    ///   "principal=… action=… resource=<kind>:<name> denied by IAM
-    ///   policy" string. Explicit Allow and the LegacyRbac fallback
-    ///   allow the action.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_ddl_object_privilege(
         &self,
@@ -4625,7 +4111,6 @@ mod b155_tests {
 
     const CANARY: &str = "B155_PRIVATE_CANARY";
 
-    /// Reads that return the canary to a caller with the grant.
     const VALUE_READS: &[&str] = &[
         "KV GET b155_kv.token",
         "LIST KV b155_kv",
@@ -4639,7 +4124,6 @@ mod b155_tests {
         "SELECT * FROM b155_cfg",
     ];
 
-    /// Statements an unprivileged caller must be refused outright.
     const GATED: &[&str] = &[
         "KV GET b155_kv.token",
         "LIST KV b155_kv",
@@ -4696,7 +4180,6 @@ mod b155_tests {
         runtime
     }
 
-    /// Run one statement the way a transport does for an authenticated user.
     fn run(
         runtime: &RedDBRuntime,
         tenant: Option<&str>,
@@ -4717,7 +4200,6 @@ mod b155_tests {
     }
 
     fn assert_refused(runtime: &RedDBRuntime, tenant: Option<&str>, user: &str) {
-        // The authorized caller goes first, so a cached result would show.
         for statement in VALUE_READS {
             let seen = run(runtime, None, "writer", statement)
                 .unwrap_or_else(|error| panic!("writer: {statement}: {error}"));
@@ -4790,8 +4272,6 @@ mod b155_tests {
         assert_refused(&runtime, None, "no_policy");
         assert_refused(&runtime, Some("acme"), "outsider");
 
-        // A denial on the `table:` name covers the data commands too; DDL is
-        // asked for under `collection:`.
         for statement in GATED.iter().filter(|s| !s.starts_with("DROP ")) {
             let seen = run(&runtime, None, "deny_table", statement);
             assert!(seen.is_err(), "deny_table: {statement}: {seen:?}");
@@ -4801,7 +4281,6 @@ mod b155_tests {
             assert!(!seen.contains(CANARY), "deny_table: {statement}: {seen}");
         }
 
-        // Each documented read grant is enough on its own.
         for (user, reads) in [
             ("table_reader", &VALUE_READS[..7]),
             ("collection_reader", &VALUE_READS[..7]),
@@ -4825,7 +4304,6 @@ mod b155_tests {
         let seen = run(&runtime, None, "config_reader", "KV GET b155_kv.token");
         assert!(seen.is_err(), "config_reader: {seen:?}");
 
-        // Nothing above changed the data, and a full grant runs it all.
         for statement in ["HLL COUNT b155_hll", "KV PUT b155_kv.counter = 1"]
             .iter()
             .chain(GATED.iter().filter(|s| !s.starts_with("KV CAS")))
@@ -4840,7 +4318,6 @@ mod b155_tests {
         use crate::auth::privileges::{Action, GrantPrincipal, Resource};
 
         let subquery = "(SELECT max(pin) FROM b808_secret)";
-        // It answers a question about the hidden value with the number of rows.
         let asks = format!("CASE WHEN {subquery} > 5 THEN id ELSE 0 END");
         let reads = [
             format!("SELECT DISTINCT ON (id + {subquery}) id FROM b808_open"),
@@ -4912,7 +4389,6 @@ mod b155_tests {
             let own = "SELECT DISTINCT ON (id) id FROM b808_open";
             run(&runtime, None, "reader", own).expect(own);
             for sql in &reads {
-                // The authorized caller goes first, so a cached answer would show.
                 run(&runtime, None, "writer", sql)
                     .unwrap_or_else(|error| panic!("writer: {sql}: {error}"));
                 match run(&runtime, None, "reader", sql) {
@@ -4923,13 +4399,11 @@ mod b155_tests {
                     ),
                 }
             }
-            // `VALUES` runs no subquery, whoever asks.
             let write = format!("INSERT INTO b808_open (id) VALUES ({subquery})");
             assert!(run(&runtime, None, "writer", &write).is_err(), "{write}");
         }
     }
 
-    /// A server where the policies alone decide, and each user has one policy.
     fn with_policies(users: &[(&str, &str)]) -> RedDBRuntime {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let auth = Arc::new(AuthStore::new(AuthConfig {
@@ -5083,7 +4557,6 @@ mod b155_tests {
             run(&runtime, None, "changer", &format!("KV GET b339_kv.{key}")).expect("read")
         };
 
-        // The refusal is the same for a key that is there and one that isn't.
         let refused = calls("adder", "old");
         for result in &refused {
             let error = result.as_ref().expect_err("adder");
@@ -5104,8 +4577,6 @@ mod b155_tests {
         }
         assert!(stored("hits").contains("700001") && stored("old").contains("first"));
 
-        // A config put replaces a value too, and without a statement the tags
-        // of a collection ask for the same rights as with one.
         let error = run(
             &runtime,
             None,
@@ -5129,7 +4600,6 @@ mod b155_tests {
         .to_string();
         assert!(error.contains("action=`delete`"), "{error}");
 
-        // Nor does a user who may not write learn it from `IF NOT EXISTS`.
         for user in ["reader", "nobody"] {
             let put = |key: &str| {
                 let statement = format!("KV PUT b339_kv.{key} = 'second' IF NOT EXISTS");
@@ -5139,7 +4609,6 @@ mod b155_tests {
             assert_eq!(put("old"), put("new"), "{user}");
         }
 
-        // Without the right to change a value, a user can still add one.
         for key in ["old", "new"] {
             let statement = format!("KV PUT b339_kv.{key} = 'added' IF NOT EXISTS");
             run(&runtime, None, "adder", &statement).expect(&statement);
@@ -5170,7 +4639,6 @@ mod b155_tests {
         }
         runtime.set_auth_store(Arc::clone(&auth));
 
-        // With no grant configured anywhere the role decides.
         let seen = run(&runtime, None, "stranger", "KV GET b155_kv.token").expect("role read");
         assert!(seen.contains(CANARY), "{seen}");
 
@@ -5184,7 +4652,6 @@ mod b155_tests {
             None,
         )
         .expect("grant");
-        // The GRANT statement does this after it updates the store.
         runtime.invalidate_result_cache();
         for statement in ["KV GET b155_kv.token", "SELECT KV('b155_kv', 'token')"] {
             let seen = run(&runtime, None, "writer", statement).expect(statement);
@@ -5233,8 +4700,6 @@ mod b163_tests {
             .unwrap_or_else(|error| panic!("{statement}: {error}"));
     }
 
-    /// Two linked nodes in `b163_hidden` and one in `b163_open`. Returns the
-    /// logical ids of the hidden pair.
     fn seed(runtime: &RedDBRuntime) -> (String, String) {
         insert(runtime, "CREATE GRAPH b163_hidden");
         insert(runtime, "CREATE GRAPH b163_open");
@@ -5265,7 +4730,6 @@ mod b163_tests {
         pair
     }
 
-    /// Every way to read the graph, each rendered as text.
     fn reads(
         runtime: &RedDBRuntime,
         tenant: Option<&str>,
@@ -5379,20 +4843,15 @@ mod b163_tests {
         }
         assert_eq!(node_count(&runtime, "full"), Ok(3));
 
-        // A graph privilege alone still opens the whole graph.
         let seen = run(None, "graph_only", || {
             runtime.execute_query("MATCH (n) RETURN n")
         })
         .expect("graph privilege");
         assert!(format!("{:?}", seen.result).contains(HIDDEN));
 
-        // A denial by name hides that collection and nothing else.
         for user in ["deny_collection", "deny_table", "deny_graph"] {
             for (read, seen) in reads(&runtime, None, user, &pair) {
-                let seen = seen.unwrap_or_else(|error| {
-                    // The caller's own argument may come back in the message.
-                    error.replace(HIDDEN, "")
-                });
+                let seen = seen.unwrap_or_else(|error| error.replace(HIDDEN, ""));
                 assert!(!seen.contains(HIDDEN), "{user}: {read} leaked: {seen}");
             }
             let seen = run(None, user, || runtime.execute_query("MATCH (n) RETURN n"))
@@ -5401,7 +4860,6 @@ mod b163_tests {
             assert_eq!(node_count(&runtime, user), Ok(1), "{user}");
         }
 
-        // Without a graph privilege every read is refused, native or not.
         for (tenant, user) in [
             (None, "deny_verbs"),
             (None, "no_policy"),
@@ -5427,8 +4885,6 @@ mod b186_tests {
     use crate::runtime::RedDBRuntime;
     use std::sync::Arc;
 
-    /// One collection of every kind the universal source surfaces, and the
-    /// marker its content carries.
     const COLLECTIONS: [(&str, &str); 8] = [
         ("b186_pii", "MARKSSN"),
         ("b186_plain", "MARKPLAIN"),
@@ -5488,7 +4944,6 @@ mod b186_tests {
 
     const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
 
-    /// `(tenant, user, statements)`.
     fn callers() -> Vec<(Option<&'static str>, &'static str, String)> {
         let deny = |resources: &str| {
             format!(r#"{ALL},{{"effect":"deny","actions":["select"],"resources":[{resources}]}}"#)
@@ -5587,14 +5042,12 @@ mod b186_tests {
                 })
                 .map(|(_, marker)| *marker)
                 .collect();
-            // A direct read does not weigh `config:read`; this one does.
             let direct: Vec<&str> = direct
                 .into_iter()
                 .filter(|marker| user != "deny_config" || *marker != "MARKCFG")
                 .collect();
             let mut answered = 0;
             for statement in UNIVERSAL {
-                // The privileged caller goes first: a cached row would show.
                 let _ = run(&runtime, None, "full", statement);
                 let Ok(seen) = run(&runtime, tenant, user, statement) else {
                     continue;
@@ -5611,11 +5064,9 @@ mod b186_tests {
                 "no_policy" => assert_eq!(answered, 0, "{user}"),
                 _ => assert!(answered >= UNIVERSAL.len() - 1, "{user}: {answered}"),
             }
-            // No caller here may unmask.
             assert!(!direct.contains(&"MARKSSN"), "{user}: {direct:?}");
             match user {
                 "full" => assert_eq!(direct, ["MARKPLAIN", "MARKDOCS", "MARKKV", "MARKCFG"]),
-                // `TENANT BY` admits one row.
                 "recipe" => assert_eq!(
                     direct,
                     ["MARKPLAIN", "MARKDOCS", "MARKKV", "MARKCFG", "MARKACME"]
@@ -5627,7 +5078,6 @@ mod b186_tests {
                 _ => assert!(!direct.contains(&"MARKPLAIN"), "{user}: {direct:?}"),
             }
         }
-        // The row its policy admits is still served.
         let seen = run(&runtime, None, "full", "SELECT * FROM any").expect("full");
         assert!(seen.contains("MARKSHOWN"), "{seen}");
     }
@@ -5661,7 +5111,6 @@ mod b186_tests {
                 let Ok(seen) = run(&runtime, tenant, user, statement) else {
                     continue;
                 };
-                // The statement's own literal may come back in a column name.
                 let hidden: &[&str] = if user == "recipe" {
                     &["\"MARKVICTIM\"", "\"MARKRLS\""]
                 } else {
@@ -5675,7 +5124,6 @@ mod b186_tests {
                 }
             }
         }
-        // The feature itself keeps working for a caller with the rights.
         let seen = run(&runtime, None, "full", "SELECT * WHERE note = 'MARKPLAIN'").expect("full");
         assert!(seen.contains("MARKPLAIN"), "{seen}");
     }
@@ -5698,7 +5146,6 @@ mod b186_tests {
         let seen = run(&runtime, None, "full", statement).expect("after the denial");
         assert!(!seen.contains("MARKPLAIN"), "{seen}");
 
-        // A write to any collection shows at once.
         let statement = "SELECT * FROM any WHERE id = 77";
         assert!(!run(&runtime, None, "deny_any_note", statement)
             .expect("before the write")
@@ -5747,8 +5194,6 @@ mod b186_tests {
         )
         .expect("a scalar view reads nothing");
 
-        // One created before authentication was enabled no longer refreshes,
-        // by hand or by the scheduler, which has no caller.
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         for statement in [
             "CREATE TABLE b186_plain (id INTEGER, note TEXT)",
@@ -5777,7 +5222,6 @@ mod b186_tests {
     #[test]
     fn b186_scalars_need_no_grant_and_a_scan_needs_a_statement() {
         let (runtime, _auth) = seed();
-        // One row for everyone, however much is stored and readable.
         for user in ["no_policy", "full"] {
             let bundle = SnapshotBundle {
                 anonymous: false,
@@ -5911,7 +5355,6 @@ mod b187_tests {
         (runtime, auth)
     }
 
-    /// What the background scheduler does: no caller at all.
     fn scheduled_refresh(runtime: &RedDBRuntime, view: &str) -> Result<(), String> {
         runtime
             .execute_query(&format!("REFRESH MATERIALIZED VIEW {view}"))
@@ -5971,7 +5414,6 @@ mod b187_tests {
             )
             .unwrap_or_else(|error| panic!("{view}: {error}"));
             scheduled_refresh(&runtime, view).unwrap_or_else(|error| panic!("{view}: {error}"));
-            // An unrestricted caller's own refresh stores no more than that.
             run(
                 &runtime,
                 None,
@@ -5984,7 +5426,6 @@ mod b187_tests {
         assert!(!read("b187_expr").contains("MARKKV"));
         assert!(read("b187_live").contains("MARKOPEN"));
 
-        // A source view replaced by someone else is read as the owner too.
         run(
             &runtime,
             None,
@@ -6010,7 +5451,6 @@ mod b187_tests {
         assert!(error.contains("denied"), "{error}");
         assert!(!read("b187_over").contains("MARKSECRET"));
 
-        // A right lost after creation stops the refresh; the rows stay.
         policy(
             &auth,
             None,
@@ -6028,7 +5468,6 @@ mod b187_tests {
             "{seen}"
         );
 
-        // So does losing the owner.
         policy(&auth, None, "writer", ALL);
         scheduled_refresh(&runtime, "b187_live").expect("granted again");
         assert!(read("b187_live").contains("MARKLATER"));
@@ -6060,7 +5499,6 @@ mod b187_tests {
             (None, "root", refresh.to_string()),
             (None, "root", format!("WITHIN TENANT 'victim' {refresh}")),
         ] {
-            // Whether the caller may refresh is not the point; the rows are.
             let _ = run(&runtime, tenant, user, &statement);
             check(user);
         }
@@ -6071,7 +5509,6 @@ mod b187_tests {
         let (runtime, auth) = seed();
         auth.create_user("boss", "pw", Role::Admin).expect("user");
         policy(&auth, None, "boss", ALL);
-        // `run` authenticates with the write role, as an API key can.
         run(
             &runtime,
             None,
@@ -6087,8 +5524,6 @@ mod b187_tests {
         );
     }
 
-    /// A refresh during `CREATE OR REPLACE` must not run the new definition
-    /// with the rights of the previous owner.
     #[test]
     fn b187_a_replaced_view_never_runs_with_the_previous_owners_rights() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -6114,8 +5549,6 @@ mod b187_tests {
                     run(&runtime, Some(tenant), user, statement).expect("drop");
                 };
                 let began = std::time::Instant::now();
-                // A refresh fails when its turn comes after a drop, by chance
-                // many times in a row.
                 for round in 0.. {
                     let waits =
                         refreshed.load(Ordering::Acquire) == 0 && began.elapsed().as_secs() < 60;
@@ -6132,7 +5565,6 @@ mod b187_tests {
             while !done.load(Ordering::Acquire) {
                 let ran = scheduled_refresh(&runtime, "b187_race").is_ok();
                 refreshed.fetch_add(usize::from(ran), Ordering::AcqRel);
-                // Between a drop and the next create there is no view.
                 let Ok(seen) = run(&runtime, None, "root", "SELECT * FROM b187_race") else {
                     continue;
                 };
@@ -6307,7 +5739,6 @@ mod b192_tests {
             ("writer", Role::Write, "RED.MIGRATION.B192"),
             ("boss", Role::Admin, "Red.b192_new"),
             ("boss", Role::Admin, "__red_schema_b192"),
-            // No policy names this user.
             ("nobody", Role::Write, "b192_kv"),
             ("reader", Role::Read, "b192_kv"),
         ] {
@@ -6349,7 +5780,6 @@ mod b192_tests {
             .expect_err(user);
             assert!(error.to_string().contains("offline restore"), "{error}");
         }
-        // Not even the embedder writes one with a statement of its own.
         let direct = reddb_rql::ast::QueryExpr::Insert(row(CATALOG, "forged"));
         runtime.execute_query_expr(direct).expect_err("statement");
         assert_eq!(stored(&runtime), before);
@@ -6358,7 +5788,6 @@ mod b192_tests {
             .import_dump_row(row(CATALOG, "restored"), false)
             .expect("offline restore");
         assert!(stored(&runtime).contains("restored"));
-        // The permission ends with the row.
         let direct = reddb_rql::ast::QueryExpr::Insert(row(CATALOG, "forged"));
         runtime.execute_query_expr(direct).expect_err("statement");
         assert!(!stored(&runtime).contains("forged"));
@@ -6505,18 +5934,13 @@ mod b192_tests {
                         })
                         .expect_err(&statement)
                         .to_string();
-                        // Unquoted, a dotted name after `KV PUT` is a key of
-                        // `red.config`.
                         let config_key = statement.starts_with("KV")
                             && !statement.contains('"')
                             && error.contains("`red.config`");
-                        // Keyed commands check the model first.
                         let wrong_model = ["KV", "PUT CONFIG", "DELETE CONFIG"]
                             .iter()
                             .any(|command| statement.starts_with(command))
                             && error.contains("model mismatch");
-                        // Some statements do not accept a dotted name at all,
-                        // and the vault has a refusal of its own.
                         if !(error.contains("read-only")
                             || config_key
                             || wrong_model
@@ -6579,7 +6003,6 @@ mod b192_tests {
                 "{statement}: {error}"
             );
         }
-        // They do not decide who may rebuild all indexes.
         for (user, role) in [("writer", Role::Write), ("boss", Role::Admin)] {
             with_snapshot_bundle(&bundle(user, role), || {
                 runtime.authorize_index_maintenance(None)
@@ -6591,7 +6014,6 @@ mod b192_tests {
         })
         .expect("administrator");
         assert!(format!("{:?}", seen.result).contains("b192_view"));
-        // The documented views stay as they were.
         for view in ["red.collections", "red.materialized_views", "red.tables"] {
             let mut member = bundle("member", Role::Write);
             member.auth_principal = Some(UserId::scoped("acme", "member"));
@@ -6601,7 +6023,6 @@ mod b192_tests {
             })
             .unwrap_or_else(|error| panic!("{view}: {error}"));
         }
-        // Rows of a stored collection that shares its name with a view.
         let error = with_snapshot_bundle(&bundle("writer", Role::Write), || {
             runtime.check_collection_privilege(
                 reddb_rql::ast::PolicyAction::Select,
@@ -6658,7 +6079,6 @@ mod b196_tests {
             .unwrap_or_else(|error| panic!("{}: {statement}: {error}", user.0))
     }
 
-    /// Every user may do everything, as far as the policies are concerned.
     fn seed(mode: PolicyEnforcementMode) -> RedDBRuntime {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let auth = Arc::new(AuthStore::new(AuthConfig {
@@ -6704,7 +6124,6 @@ mod b196_tests {
         ] {
             ok(&runtime, user, statement);
         }
-        // A slow statement above caches its caller's collections for a minute.
         let auth = runtime.inner.auth_store.read().clone().expect("auth");
         auth.invalidate_visible_collections_cache();
         runtime
@@ -6718,7 +6137,6 @@ mod b196_tests {
         ] {
             let runtime = seed(mode);
             let read = "SELECT * FROM b196_mv";
-            // The same statement first, so a cached result is there to serve.
             for user in [ANN, BOB, ROOT] {
                 let seen = ok(&runtime, user, read);
                 assert!(
@@ -6766,7 +6184,6 @@ mod b196_tests {
                         user.0
                     );
                 }
-                // The gate of every interface other than SQL.
                 for action in [
                     PolicyAction::Select,
                     PolicyAction::Insert,
@@ -6785,7 +6202,6 @@ mod b196_tests {
             anonymous.auth_principal = None;
             anonymous.anonymous = true;
             assert!(with_snapshot_bundle(&anonymous, || runtime.execute_query(read)).is_err());
-            // A view of the owner does not carry the rows out either.
             ok(
                 &runtime,
                 ANN,
@@ -6794,7 +6210,6 @@ mod b196_tests {
             assert!(ok(&runtime, BOB, "SELECT * FROM b196_chain").contains("MARKACME"));
             let error = run(&runtime, VIC, "SELECT * FROM b196_chain").expect_err("chain");
             assert!(error.contains("another tenant"), "{error}");
-            // Nothing above changed it.
             assert!(ok(&runtime, BOB, read).contains("MARKACME"));
         }
     }
@@ -6808,15 +6223,12 @@ mod b196_tests {
             seen.contains("MARKVICTIM") && !seen.contains("MARKACME"),
             "{seen}"
         );
-        // The stored definitions describe every tenant, so the administrator
-        // of one does not read them either.
         let stored = "SELECT * FROM \"red.materialized_view.definitions\"";
         for user in [ANN, CHIEF] {
             let error = run(&runtime, user, stored).expect_err("stored definitions");
             assert!(error.contains("platform administrator"), "{error}");
         }
         assert!(ok(&runtime, ROOT, stored).contains("b196_mv"));
-        // What `SEARCH`, `ASK` and MCP may look at.
         for (user, visible) in [(ANN, true), (ROOT, true), (VIC, false), (CHIEF, false)] {
             let scope = with_snapshot_bundle(&bundle(user), || runtime.ai_scope());
             let names = scope.visible_collections.expect("scope");
@@ -6836,7 +6248,6 @@ mod b196_tests {
         }
     }
 
-    /// Statistics are computed over all rows, before masks and row policies.
     #[test]
     fn b198_statistics_carry_no_values_of_rows_the_caller_cannot_read() {
         let runtime = seed(PolicyEnforcementMode::PolicyOnly);
@@ -6863,7 +6274,6 @@ mod b196_tests {
             }
         }
         let seen = ok(&runtime, VIC, "SHOW STATS b196_src");
-        // The counts are about all rows, and this user reads only a part.
         assert!(
             seen.contains("current_lsn")
                 && !seen.contains("row_count")
@@ -6871,7 +6281,6 @@ mod b196_tests {
             "{seen}"
         );
         let all = ok(&runtime, ROOT, "SHOW STATS b196_src");
-        // The values can come from rows that a row policy hides from anyone.
         assert!(
             !all.contains("MARKACME")
                 && all.contains("row_count")
@@ -6886,12 +6295,10 @@ mod b196_tests {
     fn b196_stored_rows_do_not_outlive_their_definition_or_owner() {
         let read = "SELECT * FROM b196_mv";
         for replacement in [
-            // Another owner.
             (
                 ROOT,
                 "CREATE OR REPLACE MATERIALIZED VIEW b196_mv AS SELECT * FROM b196_src",
             ),
-            // Another definition.
             (
                 ANN,
                 "CREATE OR REPLACE MATERIALIZED VIEW b196_mv AS SELECT id FROM b196_src",
@@ -6904,14 +6311,12 @@ mod b196_tests {
                 assert!(!seen.contains("MARKACME"), "{}: {seen}", user.0);
             }
         }
-        // Running the same script again keeps them.
         let runtime = seed(PolicyEnforcementMode::PolicyOnly);
         let again = "CREATE OR REPLACE MATERIALIZED VIEW b196_mv AS SELECT * FROM b196_src";
         ok(&runtime, ANN, again);
         ok(&runtime, ANN, "REFRESH MATERIALIZED VIEW b196_mv");
         ok(&runtime, ANN, again);
         assert!(ok(&runtime, BOB, read).contains("MARKACME"));
-        // A dropped name is free, and starts empty.
         ok(&runtime, ANN, "DROP MATERIALIZED VIEW b196_mv");
         ok(
             &runtime,
@@ -6924,8 +6329,6 @@ mod b196_tests {
         assert!(run(&runtime, ANN, read).is_err());
     }
 
-    /// Views of earlier versions, and of servers that ran without
-    /// authentication, have no recorded owner.
     #[test]
     fn b196_no_tenant_uses_a_view_without_a_recorded_owner() {
         use crate::runtime::continuous_materialized_view::{load_all, persist_descriptor};
@@ -6953,7 +6356,6 @@ mod b196_tests {
             }
         }
         assert!(run(&runtime, BOB, "SELECT * FROM b196_mv").is_err());
-        // Callers without a tenant keep what their policies allow.
         for user in [PLAIN, ROOT] {
             assert!(ok(&runtime, user, "SELECT * FROM b196_mv").contains("MARKACME"));
         }
@@ -7062,7 +6464,6 @@ mod b189_tests {
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(auth);
 
-        // First, so that a cached result is there to serve.
         assert!(run(&runtime, "full", "SELECT * FROM b189_cfg")
             .expect("no denial")
             .contains(CANARY));
@@ -7092,13 +6493,11 @@ mod b189_tests {
             .expect_err("collection gate");
             let seen = run(&runtime, user, "LIST CONFIG b189_cfg").expect("list");
             assert!(!seen.contains(CANARY), "{user}: {seen}");
-            // Other collections are not affected.
             assert!(run(&runtime, user, "SELECT * FROM b189_free")
                 .expect("other config")
                 .contains("MARKFREE"));
             run(&runtime, user, "SELECT * FROM b189_t").expect("table");
         }
-        // The keyed commands stay per entry.
         assert!(run(&runtime, "one", "GET CONFIG b189_cfg open")
             .expect("permitted entry")
             .contains("MARKOPEN"));

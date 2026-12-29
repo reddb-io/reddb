@@ -1,12 +1,3 @@
-//! Scalar TurboQuant index composition.
-//!
-//! Owns the blocked-by-32 [`BlockedCodeStorage`] plus compact per-vector
-//! identity metadata (entity ids, dimensions, and 64-bit value fingerprints —
-//! no duplicate uncompressed FP32 vector copy in RAM). Search routes through
-//! [`Codec::score_many`], which dispatches to the scalar
-//! [`super::scoring::PerBlockScorer`] today and will admit SIMD kernels in
-//! later slices without further changes here.
-
 use super::codec::{Codec, EncodedVector};
 use super::storage::{BlockedCodeStorage, BLOCK_LANES};
 use crate::storage::engine::distance::DistanceMetric;
@@ -71,8 +62,6 @@ impl TurboQuantIndex {
         let fingerprint = fingerprint_vector(vector);
         let dim = u32::try_from(vector.len()).unwrap_or(u32::MAX);
         if let Some(&pos) = self.positions.get(&entity_id) {
-            // Reconciliation commonly sees the same vector in the snapshot,
-            // entity store and WAL. Only re-encode if its value has changed.
             if self.fingerprints[pos] != fingerprint || self.dims[pos] != dim {
                 self.handles[pos] = self.codec.encode_into(&mut self.storage, vector);
                 self.fingerprints[pos] = fingerprint;
@@ -141,8 +130,6 @@ impl TurboQuantIndex {
         if k == 0 {
             results.clear();
         } else if k < results.len() {
-            // Partition in O(N) and sort only the top-k prefix in O(k log k)
-            // instead of sorting all N scored vectors in O(N log N).
             results.select_nth_unstable_by(k - 1, cmp);
             results.truncate(k);
             results.sort_unstable_by(cmp);
@@ -165,17 +152,10 @@ impl TurboQuantIndex {
         self.codec.dim()
     }
 
-    /// Entity ids in insertion order — the order `insert` saw, which is also
-    /// the order block/lane placement was chosen. Used by the `.tv` snapshot
-    /// writer (#674) to resolve persisted raw vectors from storage without
-    /// duplicating raw FP32 vectors inside the quantized in-memory index.
     pub fn persisted_ids(&self) -> &[EntityId] {
         &self.ids
     }
 
-    /// Resident memory footprint of this quantized index (struct + quantized
-    /// code blocks + identity/handle/fingerprint tables, excluding the
-    /// rotation matrix shared in `Codec`).
     pub fn estimated_memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.storage.heap_bytes()

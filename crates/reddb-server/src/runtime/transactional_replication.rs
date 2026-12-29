@@ -1,6 +1,3 @@
-//! Explicit transactions publish logical changes only after their store WAL batch.
-//! The outbox row shares that batch, so a crash cannot lose a committed projection.
-
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::runtime::execution_context::current_connection_id;
@@ -12,27 +9,15 @@ use std::sync::atomic::Ordering;
 
 const OUTBOX_COLLECTION: &str = "red.storage.metadata";
 const OUTBOX_KEY: &str = "replication.transaction_outbox";
-/// Binary framing header for outbox payloads stored as `Value::Blob` so
-/// primary commits avoid double-JSON-escaping `ChangeRecord` payloads while
-/// preserving exact byte-for-byte recovery fidelity.
 const OUTBOX_BINARY_MAGIC: &[u8; 4] = b"RBO1";
-// Members are hex-encoded inside the envelope and again by the JSON stream.
-// Leave room below the default 32 MiB gRPC message bound for both expansions.
 pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PENDING_RECORDS: usize = 65_536;
 
-/// In-memory index of durable primary outbox rows eliminating per-commit full
-/// scans of `OUTBOX_COLLECTION` and JSON re-decoding on the steady-state path.
 #[derive(Default)]
 pub(super) struct PrimaryOutboxTracker {
     seeded: bool,
     ready_to_publish: std::collections::BTreeMap<u64, ReadyOutbox>,
     unretired: std::collections::VecDeque<(u64, EntityId)>,
-    /// Paged `.rdb` WAL coordinates `(lane_id, wal_generation, target_lsn)` for
-    /// currently in-flight primary outboxes keyed by `last_lsn` (`B-39`). Lets
-    /// the first writer waking from a coalesced `.rdb` `fdatasync` wait up to
-    /// ~100 µs for sibling commits already durable in the SAME `.rdb` wave so
-    /// all of them publish in ONE `wal_buffer` batch -> ONE `StreamWalBidi` frame.
     inflight_wal_coords: std::collections::HashMap<u64, (usize, u64, u64)>,
 }
 
@@ -109,8 +94,6 @@ fn decode_outbox_payload_value(
     }
 }
 
-/// Recovery must republish the original bytes. JSON key order can differ
-/// between builds, while the WAL checks duplicates byte for byte.
 struct DurableLogicalRecord {
     lsn: u64,
     bytes: Vec<u8>,
@@ -163,8 +146,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// A synchronous statement owns its receipt even if another connection
-/// commits before its response is built. Nested calls also notify their parent.
 pub(super) struct CommitReceiptScope {
     index: usize,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
@@ -209,7 +190,6 @@ impl Drop for CommitReceiptScope {
 
 #[derive(Default)]
 pub(super) struct PendingLogicalChanges {
-    /// Each with its transaction and the rows that it changes.
     records: Vec<(u64, ChangeRecord, Option<TheseRows>)>,
     encoded_bytes: usize,
     rejected: bool,
@@ -280,10 +260,6 @@ impl PendingLogicalChanges {
     }
 }
 
-/// Deferred Primary replication outbox handle whose `RBO1` outbox row was
-/// enqueued into the **same** atomic `.rdb` WAL `TxCommitBatch` as the user
-/// data row under an unbroken `vault_publication_lock -> logical_publication`
-/// fence (`M-07`), collapsing 2 `.rdb` WAL `fdatasync`s into 1.
 pub(crate) struct PendingPrimaryOutbox {
     cdc_lsn: u64,
     first_lsn: u64,
@@ -291,12 +267,9 @@ pub(crate) struct PendingPrimaryOutbox {
     outbox_id: EntityId,
     durable_records: Vec<DurableLogicalRecord>,
     retired_deletes: Vec<StoreWalAction>,
-    /// Paged `.rdb` WAL coordinates `(lane_id, wal_generation, target_lsn)` when
-    /// enqueued onto a paged WAL lane (`B-39`).
     wal_coords: Option<(usize, u64, u64)>,
 }
 
-/// One outbox row: the records of a statement, or a part of them.
 struct LoggedOutbox {
     id: EntityId,
     first_lsn: u64,
@@ -346,8 +319,6 @@ impl LoggedOutbox {
     }
 }
 
-/// A large statement gets several outbox rows, so that no single one has to
-/// hold all of its records.
 fn split_outbox(records: Vec<DurableLogicalRecord>) -> Vec<Vec<DurableLogicalRecord>> {
     let mut parts = vec![Vec::new()];
     let mut bytes = 0;
@@ -362,8 +333,6 @@ fn split_outbox(records: Vec<DurableLogicalRecord>) -> Vec<Vec<DurableLogicalRec
     parts
 }
 
-/// Rows and their records in one log batch; see
-/// [`RedDBRuntime::log_rows_and_records`].
 #[derive(Default)]
 #[must_use = "the batch may not be on disk yet"]
 pub(super) struct LoggedRecords {
@@ -376,19 +345,13 @@ pub(super) struct LoggedRecords {
     )>,
 }
 
-/// The records of one autocommit statement; see
-/// [`RedDBRuntime::statement_records`]. The statement announces its changes
-/// while it holds this value, and sends the records after that.
 pub(crate) struct StatementRecords<'a> {
     runtime: &'a RedDBRuntime,
     changes: u64,
-    /// The last record that is on disk, or 0.
     pub(super) last_lsn: u64,
 }
 
 impl StatementRecords<'_> {
-    /// The end of a statement that updated only this one entity. Returns the
-    /// position of the change in the change log.
     pub(crate) fn announce_update(
         self,
         collection: &str,
@@ -419,13 +382,10 @@ impl Drop for StatementRecords<'_> {
             .inner
             .changes_to_announce
             .fetch_sub(self.changes, Ordering::AcqRel);
-        // The statement failed after it had stored rows. They stay.
         let _ = self.runtime.send_logged_records(self.last_lsn);
     }
 }
 
-// Every replicated commit builds one `PendingFsync` and consumes it at once.
-// Boxing it would add an allocation to the commit path.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum StagedPrimaryOutbox {
     PendingFsync {
@@ -440,9 +400,6 @@ pub(crate) enum StagedPrimaryOutbox {
 }
 
 impl RedDBRuntime {
-    /// Under the store publication fence, an explicit transaction with logical
-    /// changes consumes exactly one LSN. Its receipt can be included in that
-    /// same transaction before the outbox is written.
     pub(crate) fn next_logical_transaction_lsn(&self) -> RedDBResult<Option<u64>> {
         self.primary_replication()
             .map(|_| {
@@ -464,9 +421,6 @@ impl RedDBRuntime {
         self.stage_logical_record(record, false)
     }
 
-    /// Stage or publish a batch of logical replication records in a single
-    /// outbox commit and a single primary WAL segment / `LogicalWalSpool` durability
-    /// barrier instead of paying N per-row outbox + WAL syncs.
     pub(super) fn stage_or_publish_logical_records(
         &self,
         mut records: Vec<ChangeRecord>,
@@ -501,9 +455,6 @@ impl RedDBRuntime {
         self.send_logged_records(target_lsn)
     }
 
-    /// Keep both sides of a dead-letter move and all group metadata in one
-    /// replica transaction. Never return a post-commit projection error to the
-    /// storage rollback guard.
     pub(super) fn publish_queue_retirement(
         &self,
         rows: crate::storage::unified::store::RowPublication,
@@ -592,9 +543,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Stages the rows that one operation on a versioned queue stored and removed
-    /// as one replica transaction, so that no replica holds half of it. The
-    /// records are logged together with the rows.
     pub(super) fn stage_queue_changes(
         &self,
         changes: super::vcs_queue::Changes,
@@ -606,8 +554,6 @@ impl RedDBRuntime {
         let replicated = self.primary_replication().is_some();
         let term = self.current_replication_term();
         let timestamp = crate::utils::now_unix_millis();
-        // Stored rows go first. An operation too large for one transaction can
-        // then repeat a message after a takeover, but it can't lose one.
         let (stored, removed): (Vec<_>, Vec<_>) = changes
             .into_iter()
             .partition(|(operation, _, _)| *operation == ChangeOperation::Insert);
@@ -665,7 +611,6 @@ impl RedDBRuntime {
             self.stage_or_publish_logical_records(records)?;
             return Ok(staged);
         }
-        // The encoded transaction is at most twice as large as its records.
         let limit = crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024) / 4;
         let limit = limit.min(MAX_PENDING_BYTES);
         let mut parts: Vec<Vec<ChangeRecord>> = Vec::new();
@@ -694,8 +639,6 @@ impl RedDBRuntime {
         Ok(staged)
     }
 
-    /// Whether this statement leaves its records, once they are on disk, to
-    /// the last of the waiting `KV INCR`s of its key, which sends them all.
     fn sends_records_later(&self) -> bool {
         COMMIT_RECEIPTS.with(|frames| {
             frames.borrow().last().is_some_and(|(owner, _, later)| {
@@ -760,8 +703,6 @@ impl RedDBRuntime {
         if self.primary_replication().is_none() || self.keep_records_for_statement(&mut records) {
             return Ok(());
         }
-        // This path also retains already-running autocommits when an earlier
-        // transaction's projection failed. Never skip an unpublished prefix.
         let target_lsn =
             self.persist_logical_outbox_grouped(records, 0, DeferredStoreWalActions::default())?;
         if defer {
@@ -806,15 +747,6 @@ impl RedDBRuntime {
             .push(xid, record, rows)
     }
 
-    /// Stage a predecessor `Delete(old_id)` immediately before the matching
-    /// `Insert(new_id)` in the active transaction's logical replication buffer.
-    ///
-    /// Used by non-versioned KV overwrites inside `BEGIN ... COMMIT` (`PUT`,
-    /// `INCR`, `DECR`, `CAS`, and batch `INSERT KV`) so replicas apply
-    /// `[Delete(old_id), Insert(new_id)]` in original statement order within
-    /// the same committed `Transaction` envelope without leaving duplicate live
-    /// rows. Savepoint rollbacks truncate both records cleanly because both are
-    /// stamped with the same sub-transaction `xid`.
     pub(super) fn stage_kv_predecessor_delete_before_insert(
         &self,
         collection: &str,
@@ -853,13 +785,6 @@ impl RedDBRuntime {
             .insert_before_matching_insert(xid, collection, new_id, record, rows)
     }
 
-    /// Atomically delete one or more non-versioned KV entities in autocommit
-    /// mode so the physical `DeleteEntityRecord` store WAL actions and their
-    /// `RBO1` logical replication outbox row land in ONE durable `.rdb` WAL
-    /// commit decision before returning ACK.
-    ///
-    /// On WAL failure, every in-memory deletion is restored before releasing
-    /// `vault_publication_lock`, preventing local/replica divergence.
     pub(super) fn delete_kv_entities_autocommit_atomic(
         &self,
         collection: &str,
@@ -883,7 +808,6 @@ impl RedDBRuntime {
                 }
             }
             if self.primary_replication().is_some() && self.current_xid().is_none() {
-                // The statement logs these rows at its end, without records.
                 self.cdc_emit_batch_no_cache_invalidate(
                     ChangeOperation::Delete,
                     collection,
@@ -1007,12 +931,6 @@ impl RedDBRuntime {
         Ok(deleted_ids)
     }
 
-    /// Atomically persist an autocommit MVCC tombstone on a versioned KV
-    /// entity together with its `RBO1` logical `Delete` outbox in ONE `.rdb`
-    /// WAL commit decision before returning ACK.
-    ///
-    /// On WAL failure, restores the entity's prior `xmax` before releasing
-    /// `vault_publication_lock`.
     pub(super) fn tombstone_kv_entity_autocommit_atomic(
         &self,
         collection: &str,
@@ -1112,8 +1030,6 @@ impl RedDBRuntime {
             .records
             .into_iter()
             .filter(|(xid, ..)| !self.snapshot_manager().is_aborted(*xid))
-            // Rows that another client has dropped or emptied meanwhile. The
-            // replicas have followed that already.
             .filter(|(_, _, rows)| {
                 rows.as_ref()
                     .is_none_or(|rows| rows.are_still_there(&store))
@@ -1121,8 +1037,6 @@ impl RedDBRuntime {
             .map(|(xid, record, _)| (xid, record))
             .collect();
         let mut outbox_xid = retained.first().map(|(xid, _)| *xid).unwrap_or(0);
-        // Published deletes were staged at the mutation, in statement order. Other
-        // tombstones (including KV and queues) still arrive through the commit list.
         let staged_deletes: std::collections::HashSet<_> = retained
             .iter()
             .filter(|(_, record)| {
@@ -1181,22 +1095,12 @@ impl RedDBRuntime {
         self.persist_logical_outbox(records, outbox_xid, actions)
     }
 
-    /// Returns true when an autocommit single-row insert on a Primary server
-    /// can fuse its user data row and `RBO1` replication outbox row into ONE
-    /// atomic `.rdb` WAL `TxCommitBatch` and ONE coalesced `fdatasync`.
     pub(crate) fn can_fuse_autocommit_primary_insert(&self) -> bool {
         self.primary_replication().is_some()
             && self.current_xid().is_none()
             && !UnifiedStore::deferred_store_wal_capture_active()
     }
 
-    /// Enqueue a single autocommit Primary `INSERT` row action together with
-    /// its `RBO1` `Value::Blob` replication outbox row and O(1) retired-outbox
-    /// deletes as ONE atomic `TxCommitBatch`.
-    ///
-    /// Caller MUST hold `store.vault_publication_lock` continuously from
-    /// `UnifiedStore::insert_auto_staged` through this call so no checkpoint
-    /// can observe the user row without its matching outbox row.
     pub(crate) fn enqueue_autocommit_primary_outbox_with_actions(
         &self,
         collection: &str,
@@ -1233,15 +1137,6 @@ impl RedDBRuntime {
         self.enqueue_staged_single_primary_record(cdc_lsn, record, row_action.into_iter().collect())
     }
 
-    /// Enqueue an unversioned autocommit Primary keyed write (brand-new KV
-    /// insert or atomic `[Delete(previous), Insert(entity_id)]` replacement +
-    /// optional metadata) together with its `RBO1` `Value::Blob` replication
-    /// outbox row and O(1) retired-outbox deletes as ONE atomic `TxCommitBatch`
-    /// (`B-48`).
-    ///
-    /// Caller MUST hold `store.vault_publication_lock` continuously from
-    /// `UnifiedStore::write_keyed_row_staged` through this call so no
-    /// checkpoint can observe the staged KV row without its matching outbox row.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_autocommit_primary_keyed_outbox_with_actions(
         &self,
@@ -1281,10 +1176,6 @@ impl RedDBRuntime {
         };
         self.capture_publication(&mut insert_record);
 
-        // One source commit and one replica cursor for the entire keyed
-        // replacement. Encode both inner members in compact binary (`RCB1`) so
-        // KV overwrites avoid 2x JSON+hex bloat on Primary WAL, wire, and
-        // Replica `wal_stage.bin`.
         let record = if let Some(previous) = replaced_id {
             let deletion = ChangeRecord {
                 term,
@@ -1473,14 +1364,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Enqueue a multi-row autocommit Primary `INSERT` batch (`BulkUpsertEntityRecords`)
-    /// together with ONE `RBO1` `Value::Blob` replication outbox row containing
-    /// all `N` `RCB1` compact binary `ChangeRecord`s and O(1) retired-outbox
-    /// deletes as ONE atomic `TxCommitBatch` (`M-07` Part 6B).
-    ///
-    /// Caller MUST hold `store.vault_publication_lock` continuously from
-    /// `UnifiedStore::bulk_insert_preserialized_staged` through this call so no
-    /// checkpoint can observe the `N` user rows without their matching outbox.
     pub(crate) fn enqueue_autocommit_primary_batch_outbox_with_actions(
         &self,
         collection: &str,
@@ -1515,7 +1398,6 @@ impl RedDBRuntime {
         let last_cdc_lsn = *cdc_lsns.last().expect("non-empty batch");
         self.invalidate_result_cache_for_table(collection);
 
-        // Capture publication metadata once for the whole collection batch.
         let mut pub_probe = ChangeRecord {
             term,
             lsn: 0,
@@ -1718,9 +1600,6 @@ impl RedDBRuntime {
         Ok((cdc_lsns, staged))
     }
 
-    /// Complete or roll back a fused Primary outbox after the caller has
-    /// released all collection/stripe locks and awaited the single coalesced
-    /// `.rdb` WAL `fdatasync`.
     pub(crate) fn finalize_staged_primary_outbox(
         &self,
         outbox: PendingPrimaryOutbox,
@@ -1744,7 +1623,6 @@ impl RedDBRuntime {
                 .lock()
                 .remove(&outbox.last_lsn);
             self.inner.pending_outbox_cv.notify_all();
-            // A later writer may have left its durable record to this one.
             let _ = self.publish_ready_outboxes_fast();
             return Err(RedDBError::Internal(error.to_string()));
         }
@@ -1789,12 +1667,6 @@ impl RedDBRuntime {
         Ok(outbox.cdc_lsn)
     }
 
-    /// Briefly wait (up to 100 µs, waking immediately on `pending_outbox_cv`)
-    /// for sibling writers whose `.rdb` WAL records ALREADY became durable in
-    /// the SAME coalesced `fdatasync` wave (`target_lsn <= durable_wal_lsn`) to
-    /// move into `ready_to_publish`, so all siblings from one Primary fsync
-    /// publish as ONE atomic `wal_buffer` batch -> ONE `StreamWalBidi` frame
-    /// (`B-39`). Adds 0 ns when no same-wave sibling is pending (e.g. 1w serial).
     fn wait_for_same_wave_siblings(
         &self,
         lane_id: usize,
@@ -1841,9 +1713,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// The error for a write that is stored here, but could not be written to
-    /// the replication log. The cause can name files, so only the server's log
-    /// gets it. A later write or a restart completes the replication log.
     pub(super) fn stored_but_not_replicated(&self, cause: impl std::fmt::Display) -> RedDBError {
         let lsn = COMMIT_RECEIPTS
             .with(|frames| frames.borrow().last().and_then(|(_, lsn, _)| *lsn))
@@ -1879,9 +1748,6 @@ impl RedDBRuntime {
             .map_err(|error| self.stored_but_not_replicated(error))
     }
 
-    /// Abort a staged Primary outbox before fsync (e.g., if secondary-index
-    /// update fails after WAL enqueue), cleaning up `outbox_tracker` and
-    /// `pending_outbox_lsns`.
     pub(crate) fn abort_staged_primary_outbox(&self, staged: StagedPrimaryOutbox, reason: &str) {
         if let StagedPrimaryOutbox::PendingFsync { outbox, .. } = staged {
             let _ = self.finalize_staged_primary_outbox(
@@ -1893,9 +1759,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Await the single coalesced `.rdb` WAL `fdatasync` for a staged Primary
-    /// outbox (after all collection/publication locks are dropped), invoking
-    /// `on_fsync_err` before returning if disk durability fails.
     pub(crate) fn complete_staged_primary_outbox_with_rollback(
         &self,
         staged: StagedPrimaryOutbox,
@@ -1926,11 +1789,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Returns `true` when at least one Primary writer has staged a logical
-    /// outbox LSN in `.rdb` WAL and is completing its coalesced fsync /
-    /// publication handoff. Used by `StreamWalBidi` to coalesce concurrent
-    /// writers from the same `.rdb` fsync wave into a single gRPC frame
-    /// without adding any delay for lone single-thread writers.
     pub(crate) fn has_inflight_primary_outboxes(&self) -> bool {
         !self.inner.pending_outbox_lsns.lock().is_empty()
     }
@@ -1942,8 +1800,6 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let mut guard = self.inner.pending_outbox_lsns.lock();
         while guard.first().is_some_and(|&min| min <= target_lsn) {
-            // The earlier writer can need this fence to finish, so its holder
-            // must not wait. That writer then publishes both records in order.
             if store.vault_publication_lock.is_owned_by_current_thread() {
                 return;
             }
@@ -1951,11 +1807,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Split-phase grouped variant of [`Self::persist_logical_outbox`] for
-    /// autocommit primary writes: enqueues the outbox + retired deletes under
-    /// `vault_publication_lock`, then drops both locks before awaiting the
-    /// coalesced `WalDurableGrouped` `fdatasync` so concurrent primary writers
-    /// share ONE `.rdb` WAL fsync per wave.
     fn persist_logical_outbox_grouped(
         &self,
         records: Vec<ChangeRecord>,
@@ -1966,19 +1817,6 @@ impl RedDBRuntime {
         self.finish_logged_records(logged)
     }
 
-    /// Changes rows on a primary, outside a transaction, and logs them in one
-    /// batch with their records for the replicas: a crash keeps both or neither.
-    ///
-    /// `change` changes the rows in memory. If it fails, it must leave nothing
-    /// behind. `records` makes the records from the changed rows. No checkpoint
-    /// sees the rows without their records. The wait for the disk comes after
-    /// the store lock, so other writers share it. `xid` is the transaction of
-    /// the rows, or 0 if they need none. `outer` is a hold of the store lock
-    /// that the caller has already: it ends together with the one in here.
-    ///
-    /// Returns what `change` did, and the position of the last record once it
-    /// is on disk. If that is an error, the rows are changed in memory only,
-    /// and the caller has to take them back.
     pub(super) fn change_rows_with_records<T>(
         &self,
         xid: u64,
@@ -2005,12 +1843,6 @@ impl RedDBRuntime {
         Ok((changed, last_lsn))
     }
 
-    /// Puts rows (`actions`) and their records for the replicas into the log
-    /// as one batch, so a crash keeps both or neither. The rows must have been
-    /// staged under the same hold of `vault_publication_lock`.
-    ///
-    /// The batch need not be on disk when this returns. Call
-    /// [`Self::finish_logged_records`] without the lock to wait for it.
     pub(super) fn log_rows_and_records(
         &self,
         mut actions: DeferredStoreWalActions,
@@ -2137,7 +1969,6 @@ impl RedDBRuntime {
         Ok(logged)
     }
 
-    /// The running statement of this thread has its last record at `last`.
     pub(super) fn note_commit_receipt(&self, last: u64) {
         COMMIT_RECEIPTS.with(|frames| {
             for (runtime, receipt, _) in frames.borrow_mut().iter_mut() {
@@ -2148,9 +1979,6 @@ impl RedDBRuntime {
         });
     }
 
-    /// Waits until the batch is on disk and returns the position of its last
-    /// record, or 0 if it had none. After an error nothing of it is kept, and
-    /// the caller has to take back its rows.
     pub(super) fn finish_logged_records(&self, mut logged: LoggedRecords) -> RedDBResult<u64> {
         let last = logged.last_lsn;
         if last == 0 {
@@ -2166,7 +1994,6 @@ impl RedDBRuntime {
                     let _ = store.apply_replayed_action(&outbox.removal(), true);
                 }
                 self.forget_pending_outboxes(logged.outboxes.iter().map(|outbox| outbox.last_lsn));
-                // A later writer may have left its durable record to this one.
                 let _ = self.publish_ready_outboxes_fast();
                 return Err(RedDBError::Internal(error.to_string()));
             }
@@ -2182,7 +2009,6 @@ impl RedDBRuntime {
         Ok(last)
     }
 
-    /// The records are on disk: they may go to the replicas in their order.
     fn note_durable_records(&self, logged: &mut LoggedRecords) {
         let outboxes = std::mem::take(&mut logged.outboxes);
         let written: Vec<u64> = outboxes.iter().map(|outbox| outbox.last_lsn).collect();
@@ -2214,7 +2040,6 @@ impl RedDBRuntime {
         self.inner.pending_outbox_cv.notify_all();
     }
 
-    /// Sends records that are on disk to the replicas, after all earlier ones.
     pub(super) fn send_logged_records(&self, last_lsn: u64) -> RedDBResult<()> {
         if last_lsn == 0 {
             return Ok(());
@@ -2224,19 +2049,11 @@ impl RedDBRuntime {
             .map_err(|error| self.stored_but_not_replicated(error))
     }
 
-    /// The position of the change events that a restart has to continue from.
-    /// It counts the changes that are being logged and are announced later, so
-    /// a restart never gives a number twice.
     fn cdc_lsn_to_keep(&self) -> u64 {
-        // In this order: a change that is announced in between counts twice,
-        // which only leaves out a number.
         let announced_later = self.inner.changes_to_announce.load(Ordering::Acquire);
         self.inner.cdc.current_lsn().saturating_add(announced_later)
     }
 
-    /// The records of an autocommit statement on a primary that changes up to
-    /// `changes` rows and logs the records together with them. `None` if this
-    /// server sends no records, or if a transaction sends them.
     pub(crate) fn statement_records(&self, changes: usize) -> Option<StatementRecords<'_>> {
         if self.primary_replication().is_none() || self.current_xid().is_some() {
             return None;
@@ -2384,9 +2201,6 @@ impl RedDBRuntime {
         let action =
             StoreWalAction::upsert_entity(OUTBOX_COLLECTION, &outbox, None, store.format_version());
         let retired_deletes = self.take_retired_outboxes(&store);
-        // The caller holds the checkpoint fence. Install the outbox privately,
-        // then persist it together with the transaction's data and any
-        // already-published outbox retirements in one atomic WAL batch.
         store.get_or_create_collection(OUTBOX_COLLECTION);
         if let Err(error) = store.apply_replayed_action(&action, true) {
             self.inner.outbox_tracker.lock().invalidate();
@@ -2410,8 +2224,6 @@ impl RedDBRuntime {
                 .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
             return Err(RedDBError::Internal(error.to_string()));
         }
-        // Apply retired outbox deletes in memory only after the atomic WAL
-        // batch containing the replacement frontier has succeeded.
         for delete_action in &retired_deletes {
             let _ = store.apply_replayed_action(delete_action, true);
         }
@@ -2434,7 +2246,6 @@ impl RedDBRuntime {
         }
         self.note_commit_receipt(last);
         replication_crash_point("after_wal");
-        // The source transaction's visibility has not been committed yet.
         Ok(())
     }
 
@@ -2512,7 +2323,6 @@ impl RedDBRuntime {
         self.recover_transactional_replication()
     }
 
-    /// A catalog record travels alone in a transaction envelope.
     pub(super) fn catalog_envelope(record: &ChangeRecord) -> RedDBResult<ChangeRecord> {
         let member = record.encode_compact();
         if member.len() > crate::transport::max_replicated_entity_bytes() {
@@ -2528,7 +2338,6 @@ impl RedDBRuntime {
         Ok(envelope)
     }
 
-    /// Add a change that is only stored while its transaction commits.
     pub(super) fn stage_commit_record(
         &self,
         connection_id: u64,
@@ -2540,7 +2349,6 @@ impl RedDBRuntime {
         entry.push(xid, record, None)
     }
 
-    /// The rows that `record` changes, as they are now.
     fn rows_of(&self, record: &ChangeRecord) -> Option<TheseRows> {
         changes_rows(record)
             .then(|| TheseRows::now(&self.inner.db.snapshot().store(), &record.collection))
@@ -2574,7 +2382,6 @@ impl RedDBRuntime {
             range_id: None,
             ownership_epoch: None,
         };
-        // Use the same admission ceiling as an ordinary transaction member.
         if record.encode().len() > MAX_PENDING_BYTES {
             return Err(RedDBError::InvalidOperation(format!(
                 "{} exceeds replication size limit",
@@ -2582,10 +2389,6 @@ impl RedDBRuntime {
             )));
         }
         crate::replication::logical::validate_catalog_create(&self.inner.db.snapshot(), &record)?;
-        // DDL takes effect immediately. Persist its intent under the caller's
-        // storage fence before changing the catalog or exposing the logical LSN.
-        // Older replicas reject the unknown member inside this known envelope.
-        // Store the exact envelope that will be published, including on retry.
         let mut envelope = ChangeRecord::for_transaction(0, record.timestamp, vec![record.clone()])
             .with_term(record.term);
         envelope.metadata = Some(operation.as_wire_str().into());
@@ -2599,7 +2402,6 @@ impl RedDBRuntime {
             .get_collection(&record.collection)
             .is_none()
         {
-            // An earlier open transaction can temporarily block publication.
             crate::replication::logical::apply_catalog_create(&self.inner.db.snapshot(), &record)?;
         }
         Ok(())
@@ -2636,7 +2438,6 @@ impl RedDBRuntime {
         for record in records {
             publishes_new |= record.lsn > head;
             if let Some(catalog) = &record.catalog_transaction {
-                // Keep the previous records visible before applying catalog changes.
                 flush(&mut pending, false)?;
                 if record.lsn > primary.current_logical_lsn() {
                     use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
@@ -2662,14 +2463,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Fast-path steady-state primary publication: drains already-encoded
-    /// `DurableLogicalRecord` batches from `outbox_tracker.ready_to_publish`
-    /// under `logical_sending` WITHOUT acquiring `vault_publication_lock` or
-    /// `logical_publication`, so that other writers can log their rows
-    /// meanwhile, WITHOUT scanning `red.storage.metadata`, and WITHOUT re-decoding JSON.
-    ///
-    /// Falls back transparently to full [`Self::recover_transactional_replication`]
-    /// on boot reconciliation, unseeded tracker state, catalog DDL, or any error.
     pub(super) fn publish_ready_outboxes_fast(&self) -> RedDBResult<()> {
         let Some(primary) = self.primary_replication() else {
             return Ok(());
@@ -2677,8 +2470,6 @@ impl RedDBRuntime {
         if primary.needs_boot_projection_reconcile() {
             return self.recover_transactional_replication();
         }
-        // A record that is logged now has a later position than all that are
-        // ready, so the order stays right without `logical_publication`.
         let sending = self.inner.logical_sending.lock();
         let published_head = primary.current_logical_lsn();
         let ready: Vec<ReadyOutbox> = {
@@ -2714,8 +2505,6 @@ impl RedDBRuntime {
                     .ready_to_publish
                     .remove(&first_lsn)
                     .expect("checked");
-                // A scan that met a later unfinished write has published this
-                // entry and left it here. The segment refuses a second copy.
                 if entry.last_lsn > published_head {
                     drained.push(entry);
                 }
@@ -2806,10 +2595,6 @@ impl RedDBRuntime {
                             if !self.snapshot_manager().is_active(entity.xmin) {
                                 live_unretired.push((lsn, entity.id));
                             }
-                            // Already published into primary WAL & spool; skip
-                            // decoding on the steady-state hot path (on boot we
-                            // reconcile unretired outboxes idempotently in case a
-                            // power loss split the segment/spool flush).
                             if !boot_reconcile && lsn <= published_head {
                                 return true;
                             }
@@ -2865,10 +2650,6 @@ impl RedDBRuntime {
                 .iter()
                 .any(|record| record.catalog_transaction.is_some())
         });
-        // For non-DDL outboxes, release `vault_publication_lock` before
-        // flushing the primary logical WAL segment + spool so concurrent
-        // writers can commit into `.rdb` WAL and coalesce into the next
-        // logical WAL batch instead of serializing on every disk sync.
         let _storage = if has_catalog {
             Some(storage)
         } else {
@@ -2879,7 +2660,6 @@ impl RedDBRuntime {
         let mut previous = None;
         let mut to_retire = Vec::new();
         loop {
-            // Only coalesce outboxes already committed under the publication fence.
             let mut group: Vec<_> = ready_iter
                 .by_ref()
                 .take(reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT)
@@ -2893,7 +2673,6 @@ impl RedDBRuntime {
                     .flat_map(|(_, _, records)| records.drain(..)),
                 boot_reconcile,
             )?;
-            // Retain the latest durable envelope as the logical and CDC frontier.
             for (id, _, _) in group {
                 if let Some(prev) = previous.replace(id) {
                     to_retire.push(prev);
@@ -2916,15 +2695,11 @@ impl RedDBRuntime {
         }
         drop(sending);
         drop(publication);
-        // Normal commits retire already-published outbox rows for free inside
-        // the next `persist_logical_outbox` WAL batch; only pay an explicit
-        // cleanup WAL append here when recovering a large backlog.
         if retired_now {
             primary
                 .sync_durable_projections()
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
             if primary.needs_boot_projection_reconcile() {
-                // Some of these records are missing in the files.
                 self.inner.outbox_tracker.lock().invalidate();
                 return Ok(());
             }
@@ -2951,10 +2726,6 @@ fn changes_rows(record: &ChangeRecord) -> bool {
     )
 }
 
-/// Rows can still wait to be sent when their collection is dropped, or when the
-/// view they belong to gets another definition, for example in an open
-/// transaction. Sent after that, they would bring back the collection or the
-/// old rows on the replicas. The caller holds the publication lock.
 pub(super) fn forget_outdated_rows(
     store: &UnifiedStore,
     records: &mut Vec<ChangeRecord>,
@@ -2999,8 +2770,6 @@ fn replication_crash_point(point: &str) {
     let crash = crash || TEST_REPLICATION_CRASH_AT.with_borrow(|at| at.as_deref() == Some(point));
     #[cfg(debug_assertions)]
     if crash {
-        // Stop as a kill does. `exit` runs the destructors of this thread, and
-        // they take back a statement that is not finished.
         #[cfg(unix)]
         unsafe {
             libc::_exit(173)
@@ -3127,7 +2896,6 @@ mod receipt_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .unwrap();
-        // UPDATEs of one table without a key wait for each other.
         for table in 0..3 {
             rt.execute_query(&format!("CREATE TABLE items{table} (n INTEGER)"))
                 .unwrap();
@@ -3139,8 +2907,6 @@ mod receipt_tests {
         let logged = || rt.inner.logical_allocated_lsn.load(Ordering::Acquire);
         let (first, sent) = (logged(), primary.current_logical_lsn());
         std::thread::scope(|scope| {
-            // As if another thread was writing records into the log for the
-            // replicas.
             let sending = rt.inner.logical_sending.lock();
             let writers: Vec<_> = (0..3)
                 .map(|table| {
@@ -3221,8 +2987,6 @@ mod receipt_tests {
         let primary = rt.primary_replication().unwrap();
         let head = primary.current_logical_lsn();
         assert_eq!(head, base_lsn + 80);
-        // Drain the ordered background projection worker before inspecting the
-        // on-disk `LogicalWalSpool` file directly.
         primary.sync_durable_projections().unwrap();
         let spool = primary.logical_wal_spool.as_ref().unwrap();
         let records = spool.read_since(base_lsn, 200).unwrap();
@@ -3267,8 +3031,6 @@ mod receipt_tests {
         }
     }
 
-    /// B-406: the holder of the publication fence waited for an earlier
-    /// record, whose writer needed that fence to finish it.
     #[test]
     fn a_fence_holder_leaves_its_record_to_the_earlier_writer() {
         for earlier_fails in [false, true] {
@@ -3308,12 +3070,10 @@ mod receipt_tests {
             assert_eq!(primary.current_logical_lsn(), base, "published too early");
             assert_eq!(wait_for, base + 2, "a replica must have the own record");
 
-            // The process dies now: both records are on disk, without a gap.
             let crashed = directory.path().join("crashed");
             b406_copy(&files, &crashed);
             let restarted = b406_open_primary(&crashed.join("fence.rdb"));
             assert_eq!(b406_published(&restarted, base)[..2], [base + 1, base + 2]);
-            // A start only adds the definition of the vault.
             let primary = restarted.primary_replication().unwrap();
             let spool = primary.logical_wal_spool.as_ref().unwrap();
             for (_, record) in spool.read_since(base + 2, 10).unwrap() {
@@ -3366,8 +3126,6 @@ mod receipt_tests {
             .collect()
     }
 
-    /// An `UPDATE` of one row by its key takes the short way on a primary too.
-    /// A replica gets the same from it as from the long way.
     #[test]
     fn a_primary_updates_one_row_the_short_way_and_a_replica_gets_the_same() {
         use reddb_types::Value;
@@ -3438,8 +3196,6 @@ mod receipt_tests {
         check(&b406_open_primary(&path), "primary after a restart");
     }
 
-    /// The short way logs the row and its record together: a kill right after
-    /// that keeps both.
     #[test]
     fn a_kill_after_the_short_way_keeps_the_row_and_its_record() {
         use reddb_types::Value;
@@ -3468,7 +3224,6 @@ mod receipt_tests {
         assert_eq!(records[0].collection, "counted");
     }
 
-    /// An `UPDATE` that fails halfway leaves the old row and no record.
     #[test]
     fn a_failed_update_the_short_way_leaves_no_record() {
         use reddb_types::Value;
@@ -3499,8 +3254,6 @@ mod receipt_tests {
         }
     }
 
-    /// `ack_n` holds the answer of the short way back until the replica has
-    /// the change: it waits for the position of that change.
     #[test]
     fn the_short_way_waits_for_the_replicas_of_the_commit_policy() {
         use crate::replication::CommitPolicy;
@@ -3530,8 +3283,6 @@ mod receipt_tests {
         });
     }
 
-    /// A primary keeps all rows in memory. When a new version does not fit,
-    /// the short way leaves the statement to the long way, which refuses it.
     #[test]
     fn the_short_way_asks_for_memory_on_a_primary() {
         use reddb_types::Value;
@@ -3562,7 +3313,6 @@ mod receipt_tests {
         assert_eq!(rt.primary_logical_head_lsn(), base + 1);
     }
 
-    /// A primary that lost its lease refuses the short way like every write.
     #[test]
     fn a_primary_without_its_lease_refuses_the_short_way() {
         use crate::runtime::write_gate::LeaseGateState;
@@ -3590,8 +3340,6 @@ mod receipt_tests {
         assert_eq!(rt.primary_logical_head_lsn(), base + 1);
     }
 
-    /// B-554: a scan publishes a finished write and keeps it in the tracker
-    /// when a later write is unfinished. Its own writer must not send it again.
     #[test]
     fn a_write_that_a_scan_published_is_not_published_again() {
         let directory = tempfile::tempdir().unwrap();
@@ -3629,7 +3377,6 @@ mod receipt_tests {
         store
             .complete_grouped_actions_with_resident(&mut wal_pending, &wal_actions, true)
             .unwrap();
-        // The first writer has announced its write, but not published it yet.
         {
             let mut tracker = rt.inner.outbox_tracker.lock();
             tracker.inflight_wal_coords.remove(&outbox.last_lsn);
@@ -3746,7 +3493,6 @@ mod receipt_tests {
         assert_eq!(b406_published(&rt, base), [base + 1, base + 2]);
     }
 
-    /// B-554: the next write also writes what a failed batch left out.
     #[test]
     fn records_that_the_background_left_out_are_written_with_the_next_change() {
         let directory = tempfile::tempdir().unwrap();
@@ -3774,8 +3520,6 @@ mod receipt_tests {
         assert_eq!(primary.durable_projection_lsn(), base + 3);
     }
 
-    /// B-406: a write that fails after it got its number leaves that number
-    /// unused. Nobody else may wait for a replica to reach it.
     #[test]
     fn a_number_that_was_never_used_does_not_hold_up_other_writes() {
         let directory = tempfile::tempdir().unwrap();
@@ -3816,15 +3560,12 @@ mod receipt_tests {
         ));
     }
 
-    /// B-406: queue commands that hold the publication fence run next to
-    /// ordinary writers. Every message is delivered exactly once.
     #[test]
     fn concurrent_queue_commands_on_a_primary_always_finish() {
         const WORKERS: usize = 4;
         const MESSAGES: usize = 60;
         let directory = tempfile::tempdir().unwrap();
         let rt = b406_open_primary(&directory.path().join("queues.rdb"));
-        // Commands on a queue with history hold the fence until they finish.
         for sql in [
             "CREATE TABLE items (id INTEGER)",
             "CREATE QUEUE jobs LOCK_DEADLINE_MS 600000",
@@ -3846,8 +3587,6 @@ mod receipt_tests {
                     let run = |sql: String| rt.execute_query(&sql).expect(&sql);
                     let mut taken = Vec::new();
                     for number in 0..MESSAGES {
-                        // From here on, the next writers remove old records.
-                        // They need the fence for that before they finish.
                         let primary = rt.primary_replication().unwrap();
                         primary.sync_durable_projections().unwrap();
                         let id = worker * MESSAGES + number;
@@ -3998,7 +3737,6 @@ mod receipt_tests {
         assert_eq!(decoded_rec.lsn, 42);
         assert_eq!(decoded_rec.entity_bytes, rec.entity_bytes);
 
-        // Legacy Value::Text JSON array format must continue decoding identically.
         let legacy_json_bytes = rec.encode();
         let legacy_json =
             crate::serde_json::to_string(&vec![
@@ -4045,7 +3783,6 @@ mod receipt_tests {
             count
         };
 
-        // Session 1: write several rows so durable outbox rows exist on disk.
         {
             let rt = open();
             rt.execute_query("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
@@ -4057,9 +3794,6 @@ mod receipt_tests {
             assert!(outbox_count(&rt) >= 1);
         }
 
-        // Session 2: reopen primary; boot recovery hydrates `outbox_tracker`,
-        // reconciles all pre-crash rows, and subsequent commits retire old rows
-        // in O(1) without leaking unbounded stale outbox rows.
         {
             let rt = open();
             assert!(
@@ -4070,8 +3804,6 @@ mod receipt_tests {
                 rt.execute_query(&format!("INSERT INTO t (id, v) VALUES ({i}, {i})"))
                     .expect("post-restart insert");
             }
-            // Amortized projection syncs every 32 records, so at most ~33
-            // unretired outbox rows can remain live (never leaking all 50+).
             let remaining = outbox_count(&rt);
             assert!(
                 remaining <= 40,
@@ -4091,7 +3823,6 @@ mod receipt_tests {
         let rt = RedDBRuntime::with_options(opts).expect("open paged primary");
         rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, body TEXT)")
             .expect("create table");
-        // Warm up once so boot reconciliation and table collection creation settle.
         rt.execute_query("INSERT INTO items (id, body) VALUES (1, 'warmup')")
             .expect("warmup insert");
 
@@ -4112,7 +3843,6 @@ mod receipt_tests {
         );
         assert!(rt.primary_logical_head_lsn() >= 1 + rows as u64);
 
-        // Reopen to confirm every fused row + outbox survived cleanly.
         drop(store);
         drop(rt);
         let reopened = RedDBRuntime::with_options(
@@ -4141,7 +3871,6 @@ mod receipt_tests {
         .expect("create table");
         rt.execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
             .expect("create secondary index");
-        // Warm up once so boot reconciliation and metadata settle.
         rt.execute_query(
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (1, 't-01', 100, 'warm')",
         )
@@ -4194,8 +3923,6 @@ mod receipt_tests {
             assert_eq!(decoded.collection, "accounts");
         }
 
-        // Duplicate PK inside a subsequent batch must fall back/reject cleanly
-        // without corrupting existing rows or advancing logical LSN.
         let lsn_before_dup = primary.current_logical_lsn();
         let dup_err = rt.execute_query(
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (200, 't-00', 1, 'ok'), (2, 't-02', 2, 'dup')",
@@ -4203,7 +3930,6 @@ mod receipt_tests {
         assert!(dup_err.is_err(), "duplicate PK batch must fail");
         assert_eq!(primary.current_logical_lsn(), lsn_before_dup);
 
-        // Reopen to confirm all 101 rows + secondary index survive cleanly.
         drop(store);
         drop(rt);
         let reopened = RedDBRuntime::with_options(
@@ -4247,7 +3973,6 @@ mod receipt_tests {
         .expect("warmup insert");
 
         let primary = rt.primary_replication().expect("primary replication");
-        // Simulate an active streaming replica + single-flight prune gate check.
         let _stream_guard = primary.register_active_wal_stream();
         {
             let prune1 = primary
@@ -4264,8 +3989,6 @@ mod receipt_tests {
             );
         }
 
-        // Background simulated replica ACKing published LSNs after a ~1 ms
-        // remote `wal_stage.bin` sync delay (matching live 1P+2R `ack_n=1`).
         let stop_ack = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_ack_bg = std::sync::Arc::clone(&stop_ack);
         let primary_ack = std::sync::Arc::clone(&primary);
@@ -4533,8 +4256,6 @@ mod receipt_tests {
         assert_eq!(actual, expected);
     }
 
-    // Both stores start with the same document contract. Replicate the seed
-    // and all subsequent mutations through the durable logical WAL and applier.
     fn seed_documents(primary: &RedDBRuntime, replica: &RedDBRuntime, unique: bool) -> u64 {
         for rt in [primary, replica] {
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -4557,7 +4278,6 @@ mod receipt_tests {
         cursor
     }
 
-    /// Every start of a primary sends the rules of its vault again.
     fn assert_only_vault_rules(records: &[ChangeRecord]) {
         let [record] = records else {
             panic!("{records:?}");
@@ -4785,7 +4505,6 @@ mod receipt_tests {
                 "seed replica",
             );
 
-            // Single transactional INCR: 10 -> 13.
             primary.execute_query("BEGIN").unwrap();
             primary
                 .execute_query("KV INCR sample.counter BY 3")
@@ -4825,7 +4544,6 @@ mod receipt_tests {
                 "after single tx incr replica",
             );
 
-            // Double transactional INCR in one tx: 13 -> 16 -> 20.
             primary.execute_query("BEGIN").unwrap();
             primary
                 .execute_query("KV INCR sample.counter BY 3")
@@ -4877,7 +4595,6 @@ mod receipt_tests {
             );
         }
 
-        // Cold reopen of both primary and replica.
         let primary_cold = b91_open_primary(&primary_path);
         let replica_cold = b91_open_replica(&replica_path);
         b91_assert_kv_state_parity(
@@ -4941,7 +4658,6 @@ mod receipt_tests {
             cursor
         };
 
-        // Reopen cold and run a batch INSERT KV overwrite against paged backing.
         {
             let primary = b91_open_primary(&primary_path);
             let replica = b91_open_replica(&replica_path);
@@ -4966,7 +4682,6 @@ mod receipt_tests {
         }
     }
 
-    /// With an event subscription a statement logs all its rows at its end.
     #[test]
     fn a_replaced_key_has_one_row_on_the_replica_too() {
         for events in [false, true] {
@@ -5017,7 +4732,6 @@ mod receipt_tests {
                 .unwrap();
             let (mut cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
 
-            // Savepoint rollback after pre-savepoint overwrite: only 'keep' must replicate.
             primary.execute_query("BEGIN").unwrap();
             primary
                 .execute_query("KV PUT sample.item = 'keep'")
@@ -5045,7 +4759,6 @@ mod receipt_tests {
                 "savepoint sp1 replica",
             );
 
-            // Savepoint rollback before replacement write: only 'final' must replicate.
             primary.execute_query("BEGIN").unwrap();
             primary.execute_query("SAVEPOINT sp2").unwrap();
             primary
@@ -5066,7 +4779,6 @@ mod receipt_tests {
                 "savepoint sp2 replica",
             );
 
-            // Full ROLLBACK must not advance replication head or affect replica.
             let head_before_rb = primary.primary_replication().unwrap().current_logical_lsn();
             primary.execute_query("BEGIN").unwrap();
             primary
@@ -5094,8 +4806,6 @@ mod receipt_tests {
                 "after full rollback replica",
             );
 
-            // VERSIONED = true negative control: transactional overwrite must NOT emit Delete(old_id)
-            // so historical physical versions remain preserved.
             primary.execute_query("CREATE KV vkv").unwrap();
             primary
                 .execute_query("ALTER TABLE vkv SET VERSIONED = true")
@@ -5125,7 +4835,6 @@ mod receipt_tests {
                 "VERSIONED = true KV overwrite must NOT emit predecessor Delete records"
             );
 
-            // Autocommit KV DELETE on VERSIONED = true still advances head and tombstones on replica.
             let head_before_vdel = primary.primary_replication().unwrap().current_logical_lsn();
             primary.execute_query("KV DELETE vkv.vk").unwrap();
             assert_eq!(
@@ -5141,7 +4850,6 @@ mod receipt_tests {
             ));
         }
 
-        // Cold reopen confirms final state persists cleanly.
         let primary_cold = b91_open_primary(&primary_path);
         let replica_cold = b91_open_replica(&replica_path);
         b91_assert_kv_state_parity(
@@ -5208,7 +4916,6 @@ mod receipt_tests {
                 .expect("KV DELETE must return causal commit bookmark");
             assert_eq!(bookmark_lsn, head_after);
 
-            // Follow with witness writes to verify strict causal ordering.
             primary.execute_query("KV PUT sample.w1 = 'one'").unwrap();
             primary.execute_query("KV PUT sample.w2 = 'two'").unwrap();
             let (_, applied) = b91_apply_spool_to_replica(&primary, &replica, cursor);
@@ -5292,8 +4999,6 @@ mod receipt_tests {
                 .unwrap();
             let (cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
 
-            // Inject a WAL write failure during autocommit KV DELETE:
-            // must return Err, NOT advance replication head, and restore t3 in memory.
             let head_before = primary.primary_replication().unwrap().current_logical_lsn();
             primary
                 .db()
@@ -5319,8 +5024,6 @@ mod receipt_tests {
                 "primary restored after failed KV DELETE",
             );
 
-            // Inject a WAL write failure during autocommit INVALIDATE TAGS:
-            // must return Err, NOT advance head, and keep t1 & t2 intact.
             primary
                 .db()
                 .store()
@@ -5348,7 +5051,6 @@ mod receipt_tests {
                 "primary restored after failed INVALIDATE TAGS",
             );
 
-            // Now run INVALIDATE TAGS cleanly: deletes both t1 & t2 under one LSN.
             primary
                 .execute_query("INVALIDATE TAGS [grp] FROM sample")
                 .unwrap();

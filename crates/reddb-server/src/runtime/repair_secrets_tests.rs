@@ -1,6 +1,3 @@
-//! `red repair-secrets` on a database that holds readable secrets. The rows
-//! are written with the storage check turned off, as an older version did.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,22 +23,15 @@ use crate::RedDBRuntime;
 
 const FOREIGN_HASH: &str = "$2b$12$abcdefghijklmnopqrstuvABCDEFGHIJKLMNOPQRSTUV0123456789a";
 
-/// How a database keeps its rows.
 #[derive(Clone, Copy, Debug)]
 enum Format {
-    /// Pages, with all rows in memory.
     PagesInMemory,
-    /// What `red server` creates: pages, with the rows only on disk after a
-    /// checkpoint or a restart.
     PagesOnDisk,
-    /// What the embedded drivers create: a snapshot and its log in one file.
     Snapshot,
 }
 
 const FORMATS: [Format; 3] = [Format::PagesInMemory, Format::PagesOnDisk, Format::Snapshot];
 
-/// Opens the database with the vault it has. The snapshot format has no
-/// vault, so `key` stands in for the application's own key store.
 fn open(path: &Path, format: Format, key: &Arc<AuthStore>) -> Result<RedDBRuntime, String> {
     let options = options(path, format)?.with_background_work(false);
     open_with(options, key)
@@ -159,7 +149,6 @@ fn old_rows_with(
     .expect("rows of an older version");
 }
 
-/// A row that the current type checks would refuse.
 fn untyped_row(runtime: &RedDBRuntime, table: &str, fields: Vec<(&str, Value)>) {
     let (names, values) = fields
         .into_iter()
@@ -210,7 +199,6 @@ fn write_old_database(runtime: &RedDBRuntime) {
     old_rows(runtime, "users", vec![user(2), user(3), user(4)]);
     run(runtime, "DELETE FROM users WHERE id = 4");
     run(runtime, "UPDATE users SET name = 'moved' WHERE id = 3");
-    // The time of this row is over before the repair starts.
     old_rows_with(
         runtime,
         "expiring",
@@ -223,7 +211,6 @@ fn write_old_database(runtime: &RedDBRuntime) {
             MetadataValue::Timestamp(crate::utils::now_unix_millis() + 1),
         )],
     );
-    // More than one batch.
     old_rows(
         runtime,
         "many",
@@ -258,7 +245,6 @@ fn write_old_database(runtime: &RedDBRuntime) {
             ],
         );
     }
-    // The new folder starts without the result cache.
     runtime
         .result_blob_cache()
         .put(
@@ -294,9 +280,6 @@ fn files_with(dir: &Path, needle: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Stored entities of each collection, in memory or on disk, with old row
-/// versions and expired rows. The repair empties the result cache, and a
-/// checkpoint rewrites the storage's own notes.
 fn counts(runtime: &RedDBRuntime) -> BTreeMap<String, usize> {
     let db = runtime.db();
     let store = db.store();
@@ -337,7 +320,6 @@ fn repaired_copy_has_every_row_and_no_readable_secret() {
             runtime.checkpoint().expect("checkpoint");
         }
         let expected = counts(&runtime);
-        // Three current rows, the row before the update and the deleted row.
         assert_eq!(expected["users"], 5, "{label}");
         assert_eq!(expected["expiring"], 1, "{label}");
         drop(runtime);
@@ -371,7 +353,6 @@ fn repaired_copy_has_every_row_and_no_readable_secret() {
         for reopened in [false, true] {
             let label = format!("{label}, reopened {reopened}");
             let path = new.join("data.rdb");
-            // The second start is the one of a normal server.
             let options = options(&path, format)
                 .expect("options")
                 .with_background_work(reopened);
@@ -467,7 +448,6 @@ fn refused_repair_leaves_nothing_behind() {
         assert!(stage.exists(), "{format:?}: only the user deletes it");
         std::fs::remove_dir(&stage).expect("stage");
 
-        // The server does not know what an unknown store holds.
         let unknown = reddb_file::support_dir_for(&source).join("wal");
         std::fs::create_dir_all(&unknown).expect("unknown folder");
         std::fs::write(unknown.join("log"), b"rows").expect("unknown log");
@@ -476,7 +456,6 @@ fn refused_repair_leaves_nothing_behind() {
         assert!(!new.exists() && !stage.exists(), "{format:?}");
         std::fs::remove_dir_all(&unknown).expect("unknown folder");
 
-        // The new file does not have the rows: here it is another database.
         let other = dir.path().join("other.rdb");
         let runtime = open(&other, format, &key).expect("another database");
         runtime.checkpoint().expect("checkpoint");
@@ -510,9 +489,6 @@ fn refused_repair_leaves_nothing_behind() {
     }
 }
 
-/// Up to v1.28.25, a checkpoint also wrote queue messages and append-only rows
-/// into files that no later version reads. The repair doesn't change these old
-/// copies, so none of them may reach the new folder.
 #[test]
 fn old_row_copies_stay_behind() {
     for format in FORMATS {
@@ -544,7 +520,6 @@ fn old_row_copies_stay_behind() {
                 .publish_append_only_segment("events", id.into(), codec, &bytes)
                 .expect("publish");
         }
-        // A crash left these two behind. The first was found by a later start.
         let quarantined = manifest.quarantine_path_for_test("events-000000000003.raos");
         std::fs::write(quarantined, "zqoldcopy").expect("quarantined file");
         let unpublished = manifest.append_only_segment_path_for_test("events-000000000004.raos");
@@ -577,7 +552,6 @@ fn old_row_copies_stay_behind() {
     }
 }
 
-/// Without background work, a database keeps what a running server removes.
 #[test]
 fn database_without_background_work_keeps_old_versions_and_expired_rows() {
     for format in FORMATS {
@@ -587,9 +561,7 @@ fn database_without_background_work_keeps_old_versions_and_expired_rows() {
         let runtime = open(&path, format, &key).expect("open");
         write_old_database(&runtime);
         let expected = counts(&runtime);
-        // Longer than the pause between two cleanups.
         std::thread::sleep(std::time::Duration::from_secs(2));
-        // A write that needs memory may not clean up either.
         assert_eq!(runtime.try_reclaim_history_burst_for_test(), 0);
         assert_eq!(counts(&runtime), expected, "{format:?}");
         drop(runtime);
@@ -597,7 +569,6 @@ fn database_without_background_work_keeps_old_versions_and_expired_rows() {
         let server = open_with(options(&path, format).expect("options"), &key).expect("server");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            // A busy machine makes the server postpone its own cleanup.
             server.sweep_individual_ttl_tick(1024);
             server.try_reclaim_history_burst_for_test();
             let left = counts(&server);

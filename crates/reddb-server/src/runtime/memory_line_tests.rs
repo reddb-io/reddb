@@ -26,7 +26,6 @@ fn count(runtime: &RedDBRuntime, table: &str) -> usize {
     result.result.records.len()
 }
 
-/// Pretend that the server uses `percent` of its limit.
 fn use_memory(runtime: &RedDBRuntime, percent: u64) {
     runtime
         .inner
@@ -83,12 +82,10 @@ fn a_primary_at_its_limit_refuses_growth_and_still_reads_and_deletes() {
     let seen = runtime.memory_line().expect("measured");
     assert!(seen.refuses && seen.refused_total >= GROWTH.len() as u64);
 
-    // A little below the line is not enough to start again.
     use_memory(&runtime, RESUME_PERCENT);
     refused(&runtime, GROWTH[0]);
     use_memory(&runtime, RESUME_PERCENT - 1);
     for sql in GROWTH {
-        // Two of them write the same row.
         if sql != GROWTH[1] {
             run(&runtime, sql);
         }
@@ -97,7 +94,6 @@ fn a_primary_at_its_limit_refuses_growth_and_still_reads_and_deletes() {
     assert!(!runtime.memory_line().expect("measured").refuses);
 }
 
-/// It has no replication, but its rows can't leave the memory either.
 #[test]
 fn a_server_without_a_data_file_refuses_a_short_update_too() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -111,7 +107,6 @@ fn a_server_without_a_data_file_refuses_a_short_update_too() {
             .expect("read at the limit");
         result.result.records[0].get("n").cloned()
     };
-    // The first statement takes the short way below the line.
     let sql = "UPDATE t SET n = n + 1 WHERE id = 1";
     run(&runtime, sql);
     assert_eq!(one(&runtime), Some(Value::Integer(2)));
@@ -162,7 +157,6 @@ fn a_statement_must_fit_into_the_rest() {
     check(40 * MIB).expect("80 MiB fit");
     assert!(!runtime.memory_line().expect("measured").refuses);
 
-    // Without a new measurement only a part of the rest is given away.
     let counted = runtime.memory_accounting().admission_committed_bytes();
     let accepted = runtime
         .inner
@@ -192,7 +186,6 @@ fn a_large_delete_must_fit_too() {
     use_memory(&runtime, 100);
     check(10_000).expect("a small one always works");
     check(10_001).expect_err("no room at all");
-    // Long values are copied: fewer of such rows fit.
     use_memory(&runtime, 10);
     let text = "x".repeat(10_000);
     for id in 0..20 {
@@ -209,8 +202,6 @@ fn a_large_delete_must_fit_too() {
     check(1_000).expect_err("no room at all");
 }
 
-/// TRUNCATE and VACUUM delete a part at a time and give its memory back before
-/// the next one. Together they are still one result, also after a restart.
 #[test]
 fn truncate_and_vacuum_free_memory_as_they_go() {
     let dir = tempfile::tempdir().expect("tempdir");

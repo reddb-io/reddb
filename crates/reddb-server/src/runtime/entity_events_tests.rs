@@ -1,6 +1,3 @@
-//! Events of a table `WITH EVENTS`, for one row changed or deleted by its ID,
-//! as the HTTP and gRPC calls do.
-
 use crate::application::entity::{DeleteEntityInput, PatchEntityInput};
 use crate::application::ports::RuntimeEntityPort;
 use crate::json::Value as JsonValue;
@@ -53,7 +50,6 @@ fn field<'a>(event: &'a JsonValue, side: &str, name: &str) -> Option<&'a JsonVal
     row.get(name).or_else(|| row.get("body")?.get(name))
 }
 
-/// `t` with the rows 1 and 2, and an empty queue `q`.
 fn table(definition: &[&str], events: &str) -> RedDBRuntime {
     let rt = RedDBRuntime::in_memory().expect("runtime");
     run(&rt, "CREATE QUEUE q");
@@ -140,7 +136,6 @@ fn a_change_by_id_follows_the_definition_of_the_events() {
             row,
             crate::json!({"fields": crate::json!({"name": "b"})}),
         );
-        // Changes no column.
         patch(&rt, row, JsonValue::Object(Default::default()));
         assert!(delete(&rt, row));
         let sent = events(&rt);

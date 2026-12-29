@@ -1,33 +1,3 @@
-//! Issue #548 — Error-message audit: unsupported syntax points to the right API.
-//!
-//! Parent PRD #449, user story 51: when a user hits an unsupported SQL/DSL
-//! form, the error message must name the supported alternative so the
-//! interaction is a guided path instead of a dead end. This file is the
-//! inventory plus regression tests for the highest-traffic public error
-//! sites identified from the feedback-driven user stories.
-//!
-//! Inventory (source of truth):
-//!
-//! - `SELECT * FROM <hll|sketch|filter>` — already guided
-//!   (`runtime/impl_probabilistic.rs`, pinned by
-//!   `tests/e2e_issue_542_probabilistic_commands.rs`). This file adds a
-//!   sentinel for sketch and filter so the contract is anchored on every
-//!   probabilistic model, not just HLL.
-//! - `CREATE TABLE ... WITH <unknown-option>` — `parser/ddl.rs`. Must name
-//!   `TTL` as the supported option and show the duration shape.
-//! - `CREATE TABLE ... WITH TTL <n> <bad-unit>` — `parser/ddl.rs`. Must
-//!   list the supported units (ms, s, m, h, d).
-//! - `INSERT/UPDATE ... WITH TTL <n> <bad-unit>` — `parser/dml.rs`. Same
-//!   contract as the DDL TTL unit message.
-//! - HTTP / SDK payload TTL field with bad unit — `application/ttl_payload.rs`.
-//!   Same contract, but reached over the JSON transport rather than SQL.
-//!   The crate-private helper is exercised indirectly through the HTTP
-//!   suite; the SQL parser tests below pin the verbatim string both paths
-//!   produce.
-//! - `SELECT <expr> FROM QUEUE` with a non-trivial projection —
-//!   `parser/table.rs`. Must point at `SELECT *` / bare columns / queue
-//!   verbs.
-
 #[path = "../../support/mod.rs"]
 mod support;
 

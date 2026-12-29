@@ -120,7 +120,6 @@ fn b1245_shutdown_between_points_leaves_no_prefix() {
             set_current_connection_id(124_501);
             pause_insert_batch(2, move || {
                 paused.send(()).unwrap();
-                // An unexpected lock wait during shutdown must fail this child.
                 let _ = stopped.recv_timeout(Duration::from_secs(60));
                 std::process::exit(76);
             });
@@ -134,7 +133,6 @@ fn b1245_shutdown_between_points_leaves_no_prefix() {
             start
         );
         shutdown(&rt);
-        // Exit after the server's final checkpoint, without unwinding the writer.
         std::process::exit(73);
     }
     let dir = tempfile::tempdir().unwrap();
@@ -184,7 +182,6 @@ fn b1245_failed_batch_keeps_the_series_limit() {
     shutdown(&rt);
     drop(rt);
     let rt = primary(dir.path());
-    // Isolate the shared series registry from the saved configuration bug (B-1235).
     rt.execute_query("SET CONFIG storage.time_series.collections.k_points.max_series = 2")
         .unwrap();
     assert_eq!(metrics(&rt), "");

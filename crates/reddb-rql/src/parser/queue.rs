@@ -1,5 +1,3 @@
-//! Parser for QUEUE commands and CREATE/DROP QUEUE
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
@@ -11,7 +9,6 @@ use crate::ast::{
 use crate::lexer::Token;
 
 impl<'a> Parser<'a> {
-    /// Parse CREATE QUEUE body (after CREATE QUEUE consumed)
     pub fn parse_create_queue_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
@@ -28,7 +25,6 @@ impl<'a> Parser<'a> {
         let mut dedup_window_ms: Option<u64> = None;
         let mut lease_durability = QueueLeaseDurability::Durable;
 
-        // Parse optional clauses in any order
         loop {
             if let Some(parsed_mode) = self.consume_queue_mode()? {
                 mode = parsed_mode;
@@ -89,14 +85,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse ALTER QUEUE body (after ALTER QUEUE consumed)
-    ///
-    /// Syntax: `ALTER QUEUE <name> SET <clause>` where `<clause>` is one of
-    ///   `MODE <WORK|STANDARD|FIFO|FANOUT>`
-    ///   `MAX_ATTEMPTS <int>`
-    ///   `LOCK_DEADLINE_MS <int>`
-    ///   `IN_FLIGHT_CAP_PER_GROUP <int>`
-    ///   `DLQ <ident>`
     pub fn parse_alter_queue_body(&mut self) -> Result<QueryExpr, ParseError> {
         let name = self.parse_collection_name()?;
         if !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")? {
@@ -195,14 +183,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse DROP QUEUE body (after DROP QUEUE consumed)
     pub fn parse_drop_queue_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_exists = self.match_if_exists()?;
         let name = self.parse_drop_collection_name()?;
         Ok(QueryExpr::DropQueue(DropQueueQuery { name, if_exists }))
     }
 
-    /// Parse QUEUE subcommand (after QUEUE token consumed)
     pub fn parse_queue_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Queue)?;
 
@@ -243,10 +229,6 @@ impl<'a> Parser<'a> {
             Token::Peek => {
                 self.advance()?;
                 let queue = self.parse_collection_name()?;
-                // Accept either `PEEK <q> COUNT <n>` or a bare `PEEK <q> <n>`.
-                // `consume` has a side effect (advances past COUNT), so the
-                // short-circuit order matters: only peek for a bare integer
-                // when the COUNT keyword was absent.
                 let count =
                     if self.consume(&Token::Count)? || matches!(self.peek(), Token::Integer(_)) {
                         self.parse_integer()? as usize
@@ -409,7 +391,6 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                // CONSUMER consumer_name
                 if !self.consume_ident_ci("CONSUMER")? {
                     return Err(ParseError::expected(
                         vec!["CONSUMER"],
@@ -551,14 +532,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse the tuple/`delivery_id` handle that follows `ACK <queue>` /
-    /// `NACK <queue>`. Returns `(group, message_id, delivery_id)`:
-    ///
-    /// - `GROUP <group> '<message_id>'`               → legacy tuple, no delivery_id
-    /// - `GROUP <group> '<message_id>' WITH delivery_id = '<base32>'` → both, delivery_id wins (ADR 0026)
-    /// - `WITH delivery_id = '<base32>'`              → delivery_id only; group / message_id empty
-    ///
-    /// Refusing both is a parse error — at least one handle is required.
     fn parse_ack_nack_handle(
         &mut self,
         allow_delay: bool,
@@ -571,11 +544,6 @@ impl<'a> Parser<'a> {
         } else {
             (String::new(), String::new())
         };
-        // After the optional `GROUP <g> '<mid>'`, we can have any
-        // combination of `WITH delivery_id = '<id>'` and (for NACK only)
-        // `WITH DELAY <duration>` — in any order. Each clause may appear
-        // at most once. A bare `WITH` followed by neither keyword is a
-        // parse error.
         let mut delivery_id: Option<String> = None;
         let mut delay_ms: Option<u64> = None;
         while self.consume(&Token::With)? {
@@ -622,13 +590,6 @@ impl<'a> Parser<'a> {
         Ok((group, message_id, delivery_id, delay_ms))
     }
 
-    /// Parse the optional `PRIORITY <int>`, `KEY '<key>'`, `DEDUP '<key>'`,
-    /// `DELAY <duration>`, and `AVAILABLE AT <unix_ms>` tail of a
-    /// `QUEUE PUSH` / `RPUSH` / `LPUSH`
-    /// (issue #722). Clauses may appear in any order; each may appear at
-    /// most once. `AVAILABLE AT` and `DELAY` are mutually exclusive — both
-    /// produce a per-message availability instant, so accepting both
-    /// would force the parser to pick a winner silently.
     fn parse_push_tail_clauses(
         &mut self,
     ) -> Result<
@@ -764,12 +725,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse an optional `WAIT <duration>` tail (slice A of PRD #718).
-    ///
-    /// Returns `None` if the next token is not the `WAIT` keyword. When
-    /// `WAIT` is present, a duration literal is mandatory — a bare
-    /// `WAIT` with no number errors with a clear "expected: number"
-    /// message bubbled up from `parse_float`.
     fn parse_optional_wait_clause(&mut self) -> Result<Option<u64>, ParseError> {
         if !self.peek_ident_ci("WAIT") {
             return Ok(None);
@@ -780,9 +735,6 @@ impl<'a> Parser<'a> {
         Ok(Some((value * unit).max(0.0) as u64))
     }
 
-    /// Reject a stray `WAIT …` tail after a command form that does not
-    /// support blocking reads (`POP`, `PEEK`). The error names the
-    /// command so the operator sees why their statement was refused.
     fn reject_wait_clause(&mut self, command: &'static str) -> Result<(), ParseError> {
         if self.peek_ident_ci("WAIT") {
             return Err(ParseError::new(
@@ -826,7 +778,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse duration unit for queue TTL
     fn parse_queue_duration_unit(&mut self) -> Result<f64, ParseError> {
         match self.peek().clone() {
             Token::Min => {

@@ -1,9 +1,3 @@
-//! RedWire data-plane JSON payload contracts.
-//!
-//! The server owns execution. This module owns only the wire-visible
-//! request/reply envelopes carried by BulkInsert, Get, Delete, BulkOk,
-//! and DeleteOk frames.
-
 use super::frame::MessageKind;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::fmt;

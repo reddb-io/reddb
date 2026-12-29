@@ -1,12 +1,3 @@
-//! Drill: PITR target-time semantics (PLAN.md Phase 11.7).
-//!
-//! Archives 10 records spanning a known timestamp range, then runs
-//! restore with `target_time = T_mid`. Asserts:
-//! - Records with timestamp <= T_mid are applied.
-//! - Records with timestamp > T_mid are NOT applied.
-//! - The recovered LSN reflects the latest applied record, not the
-//!   archive tip.
-
 use reddb::api::REDDB_FORMAT_VERSION;
 use reddb::replication::cdc::ChangeRecord;
 use reddb::storage::backend::LocalBackend;
@@ -40,10 +31,9 @@ fn restore_to_target_time_skips_records_after_t() {
     std::fs::create_dir_all(&wal_dir).unwrap();
     std::fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
 
-    // Snapshot at t=100, base_lsn=0.
     let primary = RedDB::open(&primary_path).unwrap();
     primary.flush().unwrap();
-    drop(primary); // Archive the closed checkpoint, including on Windows.
+    drop(primary);
     let snapshot_prefix = snapshot_dir.to_string_lossy().to_string();
     let snapshot_key = archive_snapshot(
         &LocalBackend,
@@ -67,19 +57,14 @@ fn restore_to_target_time_skips_records_after_t() {
     )
     .unwrap();
 
-    // 10 records: lsn=1..10, timestamps 200..1100 in steps of 100.
-    // Pick T_mid = 600 → records with ts <= 600 (lsn 1..5) apply,
-    // records with ts > 600 (lsn 6..10) skip.
     let wal_prefix = format!("{}/", wal_dir.to_string_lossy());
     let mut prev: Option<String> = None;
     let mut all_records: Vec<(u64, Vec<u8>)> = Vec::with_capacity(10);
     for i in 1u64..=10 {
-        let ts = 100 + i * 100; // 200, 300, ..., 1100
+        let ts = 100 + i * 100;
         let r = record_at(i, ts, format!("p-{i}").as_bytes());
         all_records.push((r.lsn, r.encode()));
     }
-    // Archive in two segments to also exercise the chain across the
-    // PITR cutoff.
     let m1 = archive_change_records(&LocalBackend, &wal_prefix, &all_records[..5], prev.clone())
         .unwrap()
         .expect("seg1");
@@ -88,16 +73,13 @@ fn restore_to_target_time_skips_records_after_t() {
         .unwrap()
         .expect("seg2");
 
-    let target_time = 600u64; // up to and including lsn=5 (ts=600)
+    let target_time = 600u64;
 
     let recovery = PointInTimeRecovery::new(Arc::new(LocalBackend), snapshot_prefix, wal_prefix);
     let result = recovery
         .restore_to(target_time, &restore_path)
         .expect("restore");
 
-    // 5 records had ts <= 600, those must apply. The post-T records
-    // are read but skipped by the timestamp filter inside
-    // execute_restore.
     assert_eq!(
         result.records_applied, 5,
         "only records with timestamp <= {target_time} must apply"

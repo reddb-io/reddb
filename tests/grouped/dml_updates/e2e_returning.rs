@@ -1,8 +1,3 @@
-//! RETURNING clause end-to-end tests (T4 / PG gap item #1a).
-//!
-//! Covers INSERT Row, UPDATE, and DELETE. UPDATE returns the
-//! post-image of the mutated row (matches PG).
-
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -191,10 +186,6 @@ fn returning_column_list_on_update_projects_subset() {
 
 #[test]
 fn returning_on_update_survives_where_column_mutation() {
-    // If the UPDATE mutates a column referenced in WHERE, the row is
-    // still returned — PG semantics. This verifies we capture ids
-    // before the mutation, not via a post-UPDATE SELECT that would
-    // miss rows whose WHERE predicate no longer matches.
     let rt = rt();
     let q = &rt;
     q.execute(ExecuteQueryInput {
@@ -256,7 +247,6 @@ fn returning_star_on_delete_returns_pre_image() {
     assert!(matches!(rec.get("name"), Some(Value::Text(s)) if s.as_ref() == "d1"));
     assert!(matches!(rec.get("age"), Some(Value::Integer(11))));
 
-    // Row is actually gone — a follow-up SELECT must not return it.
     let after = q
         .execute(ExecuteQueryInput {
             query: "SELECT name FROM users".into(),

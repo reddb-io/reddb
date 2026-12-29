@@ -120,7 +120,6 @@ fn versioned_paths_resolve_intermediate_endpoints_after_reopen() {
         );
         let intermediate = physical_bob(&runtime);
         assert_ne!(intermediate, rid);
-        // Numeric endpoints preserve compatibility with previously persisted physical references.
         execute(&runtime, &format!("INSERT INTO archived_edges EDGE (label, from_rid, to_rid, visible) VALUES ('legacy', {rid}, {intermediate}, true)"));
         execute(&runtime, "INSERT INTO links EDGE (label, from_rid, to_rid, visible) VALUES ('later', 'alice', 'bob', true)");
         execute(

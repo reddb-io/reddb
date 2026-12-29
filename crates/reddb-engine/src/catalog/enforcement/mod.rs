@@ -1,4 +1,3 @@
-//! Canonical contract admission. Hosts retain locking, MVCC and durable publication.
 use super::schema::{
     declared_vector_dimension, has_contract_expressions, resolved_contract_columns,
     ResolvedColumnRule,
@@ -69,9 +68,6 @@ pub struct RowUpdateContractPlan {
     pub unique_columns: HashMap<String, ()>,
 }
 
-/// Pure value/schema admission. The host supplies authoritative uniqueness
-/// candidates under its MVCC reservation policy and retains the constraint lock
-/// through staging and publication. This evaluator owns no lock or transaction.
 pub struct CollectionContractEnforcer<'a> {
     contract: &'a CollectionContract,
 }
@@ -152,9 +148,6 @@ impl<'a> CollectionContractEnforcer<'a> {
         )))
     }
 
-    /// Refuse a vector that an `UPDATE` assigns to a `VECTOR(n)` column of
-    /// another length. [`Self::normalize_update_at`] can't do it: it doesn't
-    /// know which columns the statement assigns.
     pub fn ensure_assigned_vector(&self, column: &str, value: &Value) -> ContractResult<()> {
         if !matches!(
             value,
@@ -256,13 +249,7 @@ pub struct UniquenessConflict {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum NormalizeMode {
-    /// First write for this row. Timestamps auto-filled from now on
-    /// both `created_at` and `updated_at`; user attempts to set
-    /// either column are rejected.
     Insert,
-    /// Update/patch path. `created_at` is preserved from the existing
-    /// row (immutable after insert); `updated_at` is bumped to now.
-    /// User attempts to set either via the patch are rejected.
     Update,
 }
 
@@ -322,8 +309,6 @@ pub fn normalize_row_fields_for_contract_at(
     )
 }
 
-/// Precomputed per-batch INSERT normalizer that hoists schema resolution,
-/// declared/generated column lookup sets, and timestamps out of the per-row loop.
 pub struct InsertNormalizer<'a> {
     contract: &'a CollectionContract,
     collection: &'a str,
@@ -370,8 +355,6 @@ impl<'a> InsertNormalizer<'a> {
         }))
     }
 
-    /// Accept a vector of another length than its `VECTOR(n)`. This is for a
-    /// restore, which brings rows back as they were.
     pub fn keep_vector_lengths(mut self) -> Self {
         for column in &mut self.resolved_columns {
             column.vector_dimension = None;
@@ -379,16 +362,6 @@ impl<'a> InsertNormalizer<'a> {
         self
     }
 
-    /// The columns that a row with these names stores, in the order of the
-    /// table: the named ones and those with a default. Each has its place in
-    /// `names`, or `None` for the default. A column that is left out and has no
-    /// default is not stored, as in the named-field path. Only `created_at` and
-    /// `updated_at` are stored as `NULL` then: a row without them answers with
-    /// the times that the server keeps for it.
-    ///
-    /// `None` when only that path can decide: an unknown or repeated name,
-    /// managed timestamps, generated columns, `CHECK`, or a `NOT NULL` column
-    /// that has neither a value nor a default.
     fn stored_columns(
         &self,
         names: &[String],
@@ -415,7 +388,6 @@ impl<'a> InsertNormalizer<'a> {
         (found == names.len()).then_some(stored)
     }
 
-    /// The names that [`Self::complete_columnar_rows`] returns for `names`.
     pub fn stored_column_names(&self, names: &[String]) -> Option<Vec<String>> {
         let stored = self.stored_columns(names)?;
         Some(
@@ -426,10 +398,6 @@ impl<'a> InsertNormalizer<'a> {
         )
     }
 
-    /// Bring rows that name only some of the declared columns, or name them in
-    /// another order, to the order of the table, and add the defaults. Returns
-    /// the columns that the rows have then. `None`, and unchanged rows, when
-    /// only the named-field path can decide.
     pub fn complete_columnar_rows(
         &self,
         names: &[String],
@@ -465,13 +433,6 @@ impl<'a> InsertNormalizer<'a> {
         Ok(Some(columns))
     }
 
-    /// Fast columnar in-place normalization for uniform batches (e.g. PGWire
-    /// `COPY ... FROM STDIN`). Returns `Ok(true)` when the schema matches
-    /// declared columns 1:1 with no managed timestamps, generated columns, or
-    /// contract expressions, normalizing every `Value` in place with zero
-    /// `HashMap`/`Vec`/`String` allocations. The schema may also leave out
-    /// columns that may be missing. Returns `Ok(false)` to signal the caller to
-    /// fall back to the named-field path.
     pub fn normalize_columnar_batch(
         &self,
         schema: &[String],
@@ -534,9 +495,6 @@ impl<'a> InsertNormalizer<'a> {
             }
         }
 
-        // Fast path: incoming row columns already match declared order 1:1 with
-        // no managed timestamps or generated columns — normalize in place with
-        // zero BTreeMap/Vec/String allocations.
         if !self.contract.timestamps_enabled
             && self.generated_names.is_empty()
             && fields.len() == self.resolved_columns.len()
@@ -653,15 +611,6 @@ pub fn normalize_row_fields_for_contract_with_default_time(
         return Ok(fields);
     }
 
-    // Capture the pre-normalize value of created_at (if present) so
-    // Update mode can preserve it. Also capture updated_at to detect
-    // user attempts to set it via the patch payload.
-    //
-    // Heuristic for Update mode: if fields ALREADY contains a
-    // `created_at` whose value matches the row's on-disk entity, the
-    // caller is the patch pipeline carrying forward an auto-populated
-    // column — not a user mutation. Allow pass-through in that case,
-    // then restore the original value at the end.
     let existing_created_at = if contract.timestamps_enabled && mode == NormalizeMode::Update {
         fields
             .iter()
@@ -671,10 +620,6 @@ pub fn normalize_row_fields_for_contract_with_default_time(
         None
     };
 
-    // Reject user attempts to set runtime-managed timestamp columns.
-    // On Insert we reject any mention; on Update we only reject when
-    // the patch pipeline handed us a NEW value (not the one we
-    // auto-populated during the last insert).
     if contract.timestamps_enabled && mode == NormalizeMode::Insert {
         for (name, _) in &fields {
             if name == "created_at" || name == "updated_at" {
@@ -720,16 +665,11 @@ pub fn normalize_row_fields_for_contract_with_default_time(
 
     for column in &resolved_columns {
         if generated_names.contains(column.name.as_str()) {
-            // A derived value is never trusted, including one carried forward by UPDATE.
             provided.remove(&column.name);
             continue;
         }
         match provided.remove(&column.name) {
             Some(value) => {
-                // Runtime-managed columns on Update: always overwrite
-                // with the runtime's own value (preserved created_at
-                // or fresh updated_at). User mutations are silently
-                // discarded because we reject them earlier.
                 if contract.timestamps_enabled && mode == NormalizeMode::Update {
                     match column.name.as_str() {
                         "created_at" => {
@@ -750,16 +690,11 @@ pub fn normalize_row_fields_for_contract_with_default_time(
                 }
                 let value = match mode {
                     NormalizeMode::Insert => normalize_new_value(collection, column, value)?,
-                    // The whole row comes in here, also the columns that the
-                    // statement leaves alone.
                     NormalizeMode::Update => normalize_contract_value(collection, column, value)?,
                 };
                 normalized.push((column.name.clone(), value));
             }
             None => {
-                // Runtime-managed timestamp columns: auto-fill with now
-                // when the contract opted in. Both get the same value on
-                // first insert so callers can order by either.
                 if contract.timestamps_enabled
                     && (column.name == "created_at" || column.name == "updated_at")
                 {
@@ -1170,9 +1105,6 @@ pub fn normalize_declared_value(
     normalize_new_value(context, &rule, value)
 }
 
-/// [`normalize_contract_value`] for a value that a statement writes. Rows from
-/// older versions can have a vector of another length than `VECTOR(n)`; they
-/// stay readable, and their other columns can still be updated.
 fn normalize_new_value(
     collection: &str,
     column: &ResolvedColumnRule,
@@ -1220,8 +1152,6 @@ fn normalize_contract_value(
     if value_matches_declared_type(&value, target) {
         return Ok(value);
     }
-    // Preserve epoch unit conversions directly so TIMESTAMP(0) WITHOUT TIME ZONE
-    // (seconds) and TIMESTAMPTZ (milliseconds) never suffer 1000x drift.
     match (target, &value) {
         (DataType::Timestamp, Value::TimestampMs(ms)) => {
             return Ok(Value::Timestamp(ms.div_euclid(1000)));
@@ -1327,9 +1257,6 @@ fn column_default_value(
         }));
     }
     if column.data_type == DataType::Json {
-        // DDL defaults such as `DEFAULT '[]'::jsonb` or `DEFAULT '{}'` are stored
-        // as JSON text strings on the column definition; validate strict JSON and
-        // materialize as `Value::Json` without relaxing ADR 0067 for runtime inserts.
         reddb_types::serde_json::from_slice::<reddb_types::serde_json::Value>(default.as_bytes())
             .map_err(|err| {
             ContractError::Query(format!(
@@ -1353,10 +1280,6 @@ fn coerce_contract_literal(
     let target = column.data_type;
     match target {
         DataType::Blob => Ok(Value::Blob(raw.as_bytes().to_vec())),
-        // ADR 0067 (#1721): a JSON value is written as an inline strict-JSON
-        // literal — a bare string is not silently wrapped as JSON. Wrap a
-        // runtime string with `JSON_PARSE(<expr>)`. (An inline literal already
-        // arrives as `Value::Json` and never reaches this coercion.)
         DataType::Json => Err(ContractError::Query(format!(
             "column '{column_name}' in collection '{collection}' requires an inline strict-JSON \
              literal (e.g. `{{\"k\": \"v\"}}`) or `JSON_PARSE(<expr>)`; a bare string is not \
@@ -1493,8 +1416,6 @@ fn value_to_coercion_input(value: &Value, target: DataType) -> Option<String> {
         )),
         Value::Date(_) | Value::Time(_) => Some(value.display_string()),
         Value::Decimal(_) => {
-            // The payload is scaled. Keep the declared scale in text, but
-            // let an integral decimal pass through an integer parser.
             let mut text = value.display_string();
             if target != DataType::Text && text.ends_with(".0000") {
                 text.truncate(text.len() - ".0000".len());

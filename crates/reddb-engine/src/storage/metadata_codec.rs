@@ -1,4 +1,3 @@
-//! Canonical native metadata bytes and entity-record adapter, shared with WASM.
 #[path = "metadata_codec/budget.rs"]
 mod budget;
 #[path = "metadata_codec/sealed_series.rs"]
@@ -28,8 +27,6 @@ fn read_count(data: &[u8], position: &mut usize, bytes_min: usize) -> Result<usi
     Ok(count)
 }
 
-/// Maximum capacity retained by the per-thread entity serialization scratch
-/// buffer so oversized blob rows never pin memory on worker threads.
 const ENTITY_ENCODE_SCRATCH_RETAIN_MAX: usize = 64 * 1024;
 
 std::thread_local! {
@@ -54,7 +51,6 @@ fn with_encode_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
     })
 }
 
-/// Preserve native entity/value and optional typed metadata framing.
 pub fn serialize_entity_record(
     entity: &UnifiedEntity,
     metadata: Option<&Metadata>,
@@ -73,8 +69,6 @@ pub fn serialize_entity_record(
     })
 }
 
-/// A portable record for the paged tree and its logical redo. Only the leaf
-/// representation shares its vocabulary across records.
 pub fn serialize_paged_entity_record(
     entity: &UnifiedEntity,
     metadata: Option<&Metadata>,
@@ -83,8 +77,6 @@ pub fn serialize_paged_entity_record(
     serialize_paged_entity_record_with_compression(entity, metadata, version, None)
 }
 
-/// Relative span of one serialized native entity record inside a flat
-/// `BulkUpsertEntityRecords` WAL action buffer (`M-15` Slice 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlatSerializedEntityRecordRef {
     pub entity_id: super::entity::EntityId,
@@ -94,9 +86,6 @@ pub struct FlatSerializedEntityRecordRef {
     pub is_table_row: bool,
 }
 
-/// Serialize `entities` directly into a single flat `BulkUpsertEntityRecords`
-/// store-WAL action buffer, eliminating `N` per-row `Vec<u8>` heap allocations
-/// and returning each record's relative byte offset and length (`M-15` Slice 2).
 pub fn append_paged_entity_records_bulk_action(
     out: &mut Vec<u8>,
     collection: &str,
@@ -147,10 +136,6 @@ pub fn append_paged_entity_records_bulk_action(
     Ok(refs)
 }
 
-/// Batch counterpart to [`serialize_paged_entity_record`] that reuses a single
-/// [`reddb_file::native_value::StorageValueWriter`] and the thread-local encode
-/// scratch buffer across all entities in the slice (eliminating per-row
-/// 512-byte stack zeroing and per-row TLS borrow overhead on bulk inserts).
 pub fn serialize_paged_entity_records_batch(
     entities: &[UnifiedEntity],
     version: u32,
@@ -179,7 +164,6 @@ pub fn serialize_paged_entity_records_batch(
 pub type DenseCheckpointRows =
     Box<dyn Fn(&UnifiedEntity) -> Option<ReplicaCompression> + Send + Sync>;
 
-/// Select the native value writer without changing entity or metadata framing.
 pub fn serialize_paged_entity_record_with_compression(
     entity: &UnifiedEntity,
     metadata: Option<&Metadata>,
@@ -203,7 +187,6 @@ pub fn serialize_paged_entity_record_with_compression(
     })
 }
 
-/// Decode the existing framed record, retaining the pre-V7 entity-only fallback.
 pub fn deserialize_entity_record(
     data: &[u8],
     version: u32,
@@ -574,7 +557,6 @@ fn read_metadata_value(data: &[u8], pos: &mut usize, depth: u32) -> Result<Metad
     }
 }
 
-/// Admit native value expansion and metadata containers before allocation.
 pub fn deserialize_entity_record_with_budget(
     data: &[u8],
     version: u32,
@@ -625,9 +607,6 @@ pub(super) fn deserialize_entity_record_with_sealed_cache(
     Ok((entity, metadata))
 }
 
-/// Zero-allocation projected decode for streaming backed `GROUP BY` scans
-/// (`B-35c`), operating directly on a leaf-borrowed record payload without
-/// materializing `RER2` bytes, `UnifiedEntity`, `HashMap`, or unused columns.
 #[cfg(feature = "full")]
 pub(super) fn project_borrowed_entity_record<'a>(
     payload: &'a super::collection_read::BorrowedRecordPayload<'a>,
@@ -680,8 +659,6 @@ pub(super) fn project_borrowed_entity_record<'a>(
     )
 }
 
-/// Zero-allocation borrowed V14 document envelope decode for streaming paged
-/// `DOCUMENT` scans, filters, and aggregates (`B-42`).
 #[cfg(feature = "full")]
 pub(super) fn project_borrowed_document_record<'a>(
     payload: &'a super::collection_read::BorrowedRecordPayload<'a>,
@@ -809,7 +786,6 @@ mod m15_flat_bulk_tests {
         assert_eq!(flat, expected, "flat bulk action bytes must match exactly");
         assert_eq!(refs.len(), entities.len());
 
-        // Cross-check every offset, length, and plain-header flag against the file visitor.
         let mut visited = Vec::new();
         reddb_file::visit_store_wal_entity_records(&flat, |coll, offset, rec| {
             visited.push((

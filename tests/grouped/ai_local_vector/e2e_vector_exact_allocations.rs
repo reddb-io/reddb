@@ -49,8 +49,6 @@ fn exact_search_does_not_clone_catalog_payloads() {
         .execute_query("CREATE VECTOR bounded_vectors DIM 2 METRIC cosine")
         .expect("collection");
     let store = runtime.db().store();
-    // Fixture installation is not the behavior under test. Allocate real IDs
-    // and populate the same store that the public query executor scans.
     for _ in 0..16_384 {
         let id = store.next_entity_id();
         store
@@ -61,7 +59,6 @@ fn exact_search_does_not_clone_catalog_payloads() {
             .expect("fixture vector");
     }
     let sql = "VECTOR SEARCH bounded_vectors SIMILAR TO [1,0] MODE EXACT LIMIT 3";
-    // Warm catalog/planner setup with a different result-cache key.
     runtime
         .execute_query("VECTOR SEARCH bounded_vectors SIMILAR TO [1,0] MODE EXACT LIMIT 4")
         .expect("warm catalog");
@@ -76,9 +73,6 @@ fn exact_search_does_not_clone_catalog_payloads() {
     let stats = result.result.stats.vector.expect("vector stats");
     assert_eq!(stats.exact_distance_evaluations, 16_384);
     assert_eq!(stats.peak_topk_entries, 3);
-    // The planner must not clone the full catalog (over 4 MiB for this
-    // fixture). Scoring outside segment locks uses bounded payload batches
-    // and stable segment positions instead of a collection-sized ID list.
     assert!(
         largest < 256 * 1024,
         "largest query allocation: {largest} bytes"
@@ -173,8 +167,6 @@ fn context_expansion_does_not_copy_selected_vector_payloads_again() {
     }
 }
 
-// Keep every ingestion/segment combination independently scheduled: fixture
-// construction dominates this allocation check and must not share one timeout.
 #[test]
 fn exact_search_candidates_incremental_active() {
     assert_exact_search_candidate_allocations(false, false);

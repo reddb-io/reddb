@@ -1,9 +1,3 @@
-//! Issue #591 — Analytics slice 7c: end-to-end coverage for aggregate
-//! functions in OVER position (SUM/COUNT/AVG/MIN/MAX) across the
-//! three supported frame variants (partition-default, ROWS UNBOUNDED
-//! PRECEDING ... CURRENT ROW, ROWS N PRECEDING ... CURRENT ROW), plus
-//! the default ordered range frame.
-
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -122,9 +116,6 @@ fn count_avg_min_max_unordered_aggregate_over_partition() {
 
 #[test]
 fn sum_ordered_default_frame_is_running_total() {
-    // Acceptance: ORDER BY present, no explicit frame → SQL default
-    // RANGE UNBOUNDED PRECEDING AND CURRENT ROW. With distinct ORDER
-    // BY keys this collapses to a running total.
     let rt = setup_purchases();
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 200, 20);
@@ -147,12 +138,9 @@ fn sum_ordered_default_frame_is_running_total() {
 
 #[test]
 fn range_default_with_ties_groups_peers() {
-    // Frame-default verification: RANGE CURRENT ROW means "all peers"
-    // — two rows tied on ts should both see the same running total
-    // that includes both of their amounts.
     let rt = setup_purchases();
     insert_purchase(&rt, 1, "u1", 100, 10);
-    insert_purchase(&rt, 2, "u1", 100, 5); // tied with id=1
+    insert_purchase(&rt, 2, "u1", 100, 5);
     insert_purchase(&rt, 3, "u1", 200, 30);
 
     let rows = run(
@@ -164,22 +152,16 @@ fn range_default_with_ties_groups_peers() {
         .iter()
         .map(|r| (id_int(r), col_int(r, "running")))
         .collect();
-    // ts=100 peers: both rows see 10+5 = 15.
     assert_eq!(by_id[&1], 15);
     assert_eq!(by_id[&2], 15);
-    // ts=200: 15 + 30 = 45.
     assert_eq!(by_id[&3], 45);
 }
 
 #[test]
 fn rows_unbounded_preceding_current_row_is_per_row_running() {
-    // Same shape as the default ordered frame on distinct keys but
-    // explicit ROWS unit — also distinguishes from RANGE on ties:
-    // even with tied ORDER BY keys, ROWS only counts physically-prior
-    // rows.
     let rt = setup_purchases();
     insert_purchase(&rt, 1, "u1", 100, 10);
-    insert_purchase(&rt, 2, "u1", 100, 5); // tied on ts
+    insert_purchase(&rt, 2, "u1", 100, 5);
     insert_purchase(&rt, 3, "u1", 200, 30);
 
     let rows = run(
@@ -192,11 +174,6 @@ fn rows_unbounded_preceding_current_row_is_per_row_running() {
         .iter()
         .map(|r| (id_int(r), col_int(r, "running")))
         .collect();
-    // ROWS semantics — each row sees only itself + everything
-    // physically before. With tied ts the two peers diverge: the
-    // first peer sees only itself (5 or 10), the second peer sees
-    // both (15). The relative ordering of the two peers under
-    // unstable sort is not guaranteed, so accept either pairing.
     let peer_totals: Vec<i64> = vec![by_id[&1], by_id[&2]];
     assert!(
         peer_totals.contains(&15),
@@ -212,8 +189,6 @@ fn rows_unbounded_preceding_current_row_is_per_row_running() {
 
 #[test]
 fn rows_n_preceding_current_row_is_trailing_window() {
-    // Acceptance: trailing window N=1 (2-row trailing sum) and N=4
-    // (5-row trailing avg) both work.
     let rt = setup_purchases();
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 200, 20);
@@ -234,13 +209,11 @@ fn rows_n_preceding_current_row_is_trailing_window() {
         .iter()
         .map(|r| (id_int(r), (col_int(r, "sum2"), col_f64(r, "trailing_avg"))))
         .collect();
-    // sum2: trailing 2-row sums by ts.
     assert_eq!(by_id[&1].0, 10);
     assert_eq!(by_id[&2].0, 30);
     assert_eq!(by_id[&3].0, 50);
     assert_eq!(by_id[&4].0, 70);
     assert_eq!(by_id[&5].0, 90);
-    // trailing_avg: avg over up-to-5 preceding rows incl. current.
     assert!((by_id[&1].1 - 10.0).abs() < 1e-9);
     assert!((by_id[&2].1 - 15.0).abs() < 1e-9);
     assert!((by_id[&3].1 - 20.0).abs() < 1e-9);
@@ -250,8 +223,6 @@ fn rows_n_preceding_current_row_is_trailing_window() {
 
 #[test]
 fn count_min_max_in_trailing_rows_frame() {
-    // Acceptance: COUNT / MIN / MAX combinations across frame variants
-    // (each function × frame variant has at least one positive case).
     let rt = setup_purchases();
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 200, 40);
@@ -278,11 +249,6 @@ fn count_min_max_in_trailing_rows_frame() {
             )
         })
         .collect();
-    // Trailing 2-row windows of amounts [10,40,20,30]:
-    // pos 0: [10] → c=1 mn=10 mx=10
-    // pos 1: [10,40] → c=2 mn=10 mx=40
-    // pos 2: [40,20] → c=2 mn=20 mx=40
-    // pos 3: [20,30] → c=2 mn=20 mx=30
     assert_eq!(by_id[&1], (1, 10, 10));
     assert_eq!(by_id[&2], (2, 10, 40));
     assert_eq!(by_id[&3], (2, 20, 40));
@@ -291,9 +257,6 @@ fn count_min_max_in_trailing_rows_frame() {
 
 #[test]
 fn slice_7b_window_functions_still_work_alongside_aggregate_over() {
-    // Regression guard for slice 7b: mixing a 7b ranking function and
-    // a 7c aggregate OVER in the same SELECT must execute both
-    // correctly and must not collapse the row set.
     let rt = setup_purchases();
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 200, 20);

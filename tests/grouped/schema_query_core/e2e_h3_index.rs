@@ -1,17 +1,3 @@
-//! H3 spatial index (PRD #1574 slice 2, #1576).
-//!
-//! `CREATE INDEX … USING H3 (col [, resolution])` encodes a GeoPoint
-//! column to its H3 cell-id `u64` and stores it in the existing
-//! disk-paged sorted (B-tree) index — NOT the retired in-RAM R-tree.
-//! These tests assert:
-//!   1. the index builds from existing rows and surfaces through normal
-//!      index introspection (`red.show_indexes`),
-//!   2. it survives a restart, rebuilt from the catalog like any other
-//!      B-tree index,
-//!   3. the write path (insert / update) maintains the sorted index
-//!      with no per-point resident structure, and a point move is a
-//!      single B-tree key update.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -22,8 +8,6 @@ use reddb_types::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// Pull a single index row from `red.show_indexes` for `table` + `name`.
-/// Returns `(kind, entries_indexed)`.
 fn show_index(rt: &RedDBRuntime, table: &str, name: &str) -> Option<(String, u64)> {
     let res = rt
         .execute_query("SELECT name, table, kind, entries_indexed FROM red.show_indexes")
@@ -70,7 +54,6 @@ fn show_index_kinds(rt: &RedDBRuntime) -> Vec<String> {
 fn seed_places(rt: &RedDBRuntime) {
     rt.execute_query("CREATE TABLE places (id INT, loc GEOPOINT)")
         .unwrap();
-    // Paris, São Paulo, London.
     for (id, loc) in [
         (1, "48.8566,2.3522"),
         (2, "-23.550520,-46.633308"),
@@ -123,7 +106,6 @@ fn h3_index_builds_and_surfaces_in_introspection() {
     rt.execute_query("CREATE INDEX idx_loc ON places (loc) USING H3")
         .unwrap();
 
-    // Introspection: the index shows up as an H3 kind over all 3 rows.
     let (kind, entries) =
         show_index(&rt, "places", "idx_loc").expect("idx_loc must appear in red.show_indexes");
     assert_eq!(kind, "H3", "index kind must render as H3");
@@ -156,17 +138,11 @@ fn h3_index_write_path_is_single_btree_key_update() {
     rt.execute_query("CREATE INDEX idx_loc ON places (loc) USING H3")
         .unwrap();
 
-    // Insert a new point — index grows by exactly one key.
     rt.execute_query("INSERT INTO places (id, loc) VALUES (4, '40.7128,-74.0060')")
         .unwrap();
     let (_, after_insert) = show_index(&rt, "places", "idx_loc").unwrap();
     assert_eq!(after_insert, 4, "insert must add exactly one B-tree key");
 
-    // Move an existing point — a single key re-key (delete old cell +
-    // insert new cell), NOT growth. The entry count is unchanged, which
-    // is the "writes are single-integer B-tree updates, no per-point RAM
-    // growth" acceptance. (DELETE-driven index cleanup is deferred to
-    // MVCC vacuum engine-wide, so we assert the move, not a raw delete.)
     rt.execute_query("UPDATE places SET loc = '35.6895,139.6917' WHERE id = 1")
         .unwrap();
     let (_, after_update) = show_index(&rt, "places", "idx_loc").unwrap();
@@ -195,9 +171,6 @@ fn h3_index_survives_restart_rebuilt_from_catalog() {
         assert_eq!(entries, 3, "pre-restart sanity");
     }
 
-    // Reopen the same path: the H3 index must be rebuilt from the
-    // persisted catalog descriptor (including its resolution), exactly
-    // like any other B-tree index — not lost, not a separate map.
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
 
     let total = rt.execute_query("SELECT * FROM places").unwrap();
@@ -221,32 +194,17 @@ fn h3_index_survives_restart_rebuilt_from_catalog() {
     );
 }
 
-// ── SEARCH SPATIAL parity: H3 ring scan vs full scan (PRD #1574 slice 3) ─────
-//
-// `SEARCH SPATIAL RADIUS/BBOX/NEAREST` must return byte-identical results
-// whether the geo column carries an H3 index (covering-ring scan over the
-// disk B-tree) or no index at all (full collection scan + haversine). The
-// parity is asserted on the SAME table and the SAME runtime: the queries run
-// once with no index (full scan), then again after `CREATE INDEX … USING H3`
-// (the ring scan), so the underlying entity store is identical between the
-// two runs. Only the index mechanism changes. Equidistant ties order by
-// `entity_id`, not by the order in which either path reads the rows.
-
-/// A geo corpus chosen to exercise cell boundaries: points cluster around
-/// central Paris in *different* res-9 cells, plus an exact duplicate of the
-/// centre (a 0-km tie that must order by `entity_id` on both paths) and
-/// far-away outliers in other regions.
 const GEO_CORPUS: &[(i64, &str)] = &[
-    (1, "48.8566,2.3522"),     // Notre-Dame (centre)
-    (2, "48.8606,2.3376"),     // Louvre, ~1.2 km
-    (3, "48.8530,2.3499"),     // ~0.4 km
-    (4, "48.8738,2.2950"),     // Arc de Triomphe, ~4.5 km
-    (5, "48.8584,2.2945"),     // Eiffel Tower, ~4.2 km
-    (6, "48.8000,2.3000"),     // ~6.7 km
-    (7, "49.0000,2.5000"),     // ~20 km
-    (8, "48.8566,2.3522"),     // exact duplicate of the centre (0-km tie)
-    (9, "51.5074,-0.1278"),    // London, ~344 km
-    (10, "-23.5505,-46.6333"), // São Paulo, far hemisphere
+    (1, "48.8566,2.3522"),
+    (2, "48.8606,2.3376"),
+    (3, "48.8530,2.3499"),
+    (4, "48.8738,2.2950"),
+    (5, "48.8584,2.2945"),
+    (6, "48.8000,2.3000"),
+    (7, "49.0000,2.5000"),
+    (8, "48.8566,2.3522"),
+    (9, "51.5074,-0.1278"),
+    (10, "-23.5505,-46.6333"),
 ];
 
 fn seed_geo_corpus(table: &str) -> RedDBRuntime {
@@ -262,10 +220,6 @@ fn seed_geo_corpus(table: &str) -> RedDBRuntime {
     rt
 }
 
-/// Ordered `(entity_id, distance_km_bits)` rows for exact comparison. The
-/// distance is compared by raw bits so two haversine computations are held
-/// to byte-for-byte equality; rows without a `distance_km` column (BBOX)
-/// contribute a `0` placeholder, which is identical on both paths.
 fn spatial_rows(rt: &RedDBRuntime, query: &str) -> Vec<(u64, u64)> {
     let res = rt.execute_query(query).expect("spatial query must execute");
     res.result
@@ -359,8 +313,6 @@ fn spatial_entity_ids(rt: &RedDBRuntime, query: &str) -> Vec<u64> {
         .collect()
 }
 
-/// For each query: run the full scan (no index), create the H3 index, run
-/// the ring scan, and assert the two are byte-identical.
 fn assert_h3_parity(create_index: &str, queries: &[String]) {
     let rt = seed_geo_corpus("places");
     let baseline: Vec<Vec<(u64, u64)>> = queries.iter().map(|q| spatial_rows(&rt, q)).collect();
@@ -401,14 +353,14 @@ fn seed_geofence_rows() -> RedDBRuntime {
     rt.execute_query("CREATE TABLE couriers (id INT, loc GEOPOINT)")
         .unwrap();
     for (id, loc) in [
-        (1, "38.75,-77.15"), // inside rectangle
-        (2, "38.70,-77.20"), // vertex tie: inside
-        (3, "38.80,-77.12"), // edge tie: inside
-        (4, "38.74,-77.06"), // inside non-convex test
-        (5, "38.79,-77.19"), // inside rectangle
-        (6, "38.69,-77.15"), // outside south
-        (7, "38.75,-77.04"), // outside east
-        (8, "39.00,-77.15"), // outside north
+        (1, "38.75,-77.15"),
+        (2, "38.70,-77.20"),
+        (3, "38.80,-77.12"),
+        (4, "38.74,-77.06"),
+        (5, "38.79,-77.19"),
+        (6, "38.69,-77.15"),
+        (7, "38.75,-77.04"),
+        (8, "39.00,-77.15"),
     ] {
         rt.execute_query(&format!(
             "INSERT INTO couriers (id, loc) VALUES ({id}, '{loc}')"
@@ -509,15 +461,6 @@ fn spatial_full_scan_reads_document_body_column() {
     );
 }
 
-/// The literal session from issue #1866, byte for byte — trailing zeros and
-/// all. The rest of the suite abbreviates these to `38.76`.
-///
-/// This is a characterization test, not a regression guard: the document body
-/// parses `38.76000000` to a float, so it passes with or without the exact
-/// decimal arm in `geo::numeric_value_to_f64` (which the unit tests there
-/// cover). What it pins is narrower and still worth pinning — that the exact
-/// bytes a real user typed keep resolving to a point, so a future change to
-/// the JSON number path cannot quietly break the reported repro.
 #[test]
 fn spatial_reads_document_body_with_the_reported_literals() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
@@ -1006,8 +949,6 @@ fn h3_create_index_reports_existing_geo_coverage() {
 fn h3_create_index_reports_zero_coverage_shape_hint_for_non_empty_collection() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     rt.execute_query("CREATE DOCUMENT events").unwrap();
-    // A GeoJSON Point would index since gh-1943; LineString stays out of
-    // the recognized-point set, keeping this fixture shape-mismatched.
     rt.execute_query(
         r#"INSERT INTO events DOCUMENT VALUES
            ({"gpsLocation":"not-geo"}),
@@ -1043,8 +984,6 @@ fn h3_create_index_reports_plain_zero_for_empty_collection() {
 fn spatial_search_reports_zero_geo_notice_only_for_shape_mismatch() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     rt.execute_query("CREATE DOCUMENT events").unwrap();
-    // A GeoJSON Point would match since gh-1943; LineString stays out of
-    // the recognized-point set, keeping this fixture shape-mismatched.
     rt.execute_query(
         r#"INSERT INTO events DOCUMENT VALUES
            ({"gpsLocation":"not-geo"}),
@@ -1383,9 +1322,6 @@ fn h3_document_bbox_parity_with_full_scan() {
 
 #[test]
 fn h3_radius_parity_with_full_scan() {
-    // Tight radii land on res-9 cell boundaries (the +1 ring margin must
-    // still find the neighbouring in-radius points); large radii exceed the
-    // cover cap and fall back to the full scan — both must match.
     let queries: Vec<String> = [
         (48.8566, 2.3522, 0.5),
         (48.8566, 2.3522, 1.0),
@@ -1410,8 +1346,6 @@ fn h3_nearest_parity_with_full_scan() {
         (48.8566, 2.3522, 4),
         (48.8566, 2.3522, 6),
         (48.8584, 2.2945, 3),
-        // K larger than the corpus → ring expansion exhausts and the cover
-        // proof falls back to the full scan; results must still match.
         (48.8566, 2.3522, 50),
     ]
     .iter()
@@ -1422,10 +1356,6 @@ fn h3_nearest_parity_with_full_scan() {
     assert_h3_parity("CREATE INDEX idx ON places (loc) USING H3 (9)", &queries);
 }
 
-/// Two circles of rows around `0,0`, 12 rows each, every row of a circle at
-/// exactly the same distance but spread over four directions and H3 cells.
-/// `far_rows` picks the H3 route: with many of them the candidates are fetched
-/// by id, with none they filter a scan.
 fn seed_tied_places(far_rows: usize) -> RedDBRuntime {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     rt.execute_query("CREATE TABLE places (id INT, loc GEOPOINT)")
@@ -1460,7 +1390,6 @@ fn spatial_ties_keep_one_order_at_every_limit_with_and_without_h3() {
             )
         };
 
-        // The reference is the documented order itself, not one of the routes.
         let mut by_distance = nearest(NEAR_ROWS + far_rows);
         assert_eq!(by_distance.len(), NEAR_ROWS + far_rows);
         by_distance.sort_by(|left, right| {
@@ -1515,17 +1444,10 @@ fn spatial_ties_keep_one_order_at_every_limit_with_and_without_h3() {
 
 #[test]
 fn h3_nearest_finds_a_closer_row_two_rings_away() {
-    // Central Buenos Aires, where cell edges are about 0.83 of the average for
-    // the resolution. The query point sits next to a cell corner: the closest
-    // row is one short edge away in the second ring, the other one is farther
-    // away but in the first ring.
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     rt.execute_query("CREATE TABLE places (id INT, loc GEOPOINT)")
         .unwrap();
-    for (id, loc) in [
-        (1, "-34.61113,-58.38155"), // ~191 m, first ring
-        (2, "-34.61060,-58.38297"), // ~165 m, second ring
-    ] {
+    for (id, loc) in [(1, "-34.61113,-58.38155"), (2, "-34.61060,-58.38297")] {
         rt.execute_query(&format!(
             "INSERT INTO places (id, loc) VALUES ({id}, '{loc}')"
         ))
@@ -1548,10 +1470,10 @@ fn h3_nearest_finds_a_closer_row_two_rings_away() {
 #[test]
 fn h3_bbox_parity_with_full_scan() {
     let queries: Vec<String> = [
-        (48.84, 2.33, 48.87, 2.36),   // tight box around the centre cluster
-        (48.80, 2.25, 48.90, 2.40),   // wider Paris box
-        (48.00, 2.00, 50.00, 3.00),   // region-scale box
-        (-90.0, -180.0, 90.0, 180.0), // whole globe
+        (48.84, 2.33, 48.87, 2.36),
+        (48.80, 2.25, 48.90, 2.40),
+        (48.00, 2.00, 50.00, 3.00),
+        (-90.0, -180.0, 90.0, 180.0),
     ]
     .iter()
     .map(|(min_lat, min_lon, max_lat, max_lon)| {
@@ -1566,16 +1488,9 @@ fn h3_bbox_parity_with_full_scan() {
 #[test]
 fn h3_polygon_parity_with_full_scan_for_adversarial_shapes() {
     let queries = vec![
-        // Rectangle from the issue: includes interior points plus documented
-        // vertex/edge ties.
         "SEARCH SPATIAL WITHIN POLYGON ((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (38.70 -77.05)) COLLECTION couriers COLUMN loc".to_string(),
-        // Tiny polygon inside one H3 cell: H3 covers only prunes; exact
-        // point-in-polygon decides the answer.
         "SEARCH SPATIAL WITHIN POLYGON ((38.7499 -77.1501), (38.7501 -77.1501), (38.7501 -77.1499), (38.7499 -77.1499)) COLLECTION couriers COLUMN loc".to_string(),
-        // Non-convex shape handled by the exact even-odd post-filter.
         "SEARCH SPATIAL WITHIN POLYGON ((38.70 -77.20), (38.80 -77.20), (38.74 -77.12), (38.80 -77.05), (38.70 -77.05)) COLLECTION couriers COLUMN loc".to_string(),
-        // Region-scale polygon at fine resolution exceeds the cover cap and
-        // falls back to the full scan; results must still be identical.
         "SEARCH SPATIAL WITHIN POLYGON ((-80.0 -80.0), (80.0 -80.0), (80.0 80.0), (-80.0 80.0)) COLLECTION couriers COLUMN loc".to_string(),
     ];
     assert_polygon_parity("CREATE INDEX idx ON couriers (loc) USING H3 (15)", &queries);
@@ -1659,19 +1574,9 @@ fn h3_polygon_cover_is_superset_for_generated_rectangles() {
     assert_polygon_parity("CREATE INDEX idx ON couriers (loc) USING H3 (9)", &queries);
 }
 
-// ── GEO_WITHIN predicate (PRD #1939 / #1945) ─────────────────────────────────
-//
-// `GEO_WITHIN(col, POLYGON(...))` is an ordinary boolean predicate. Its truth
-// value per entity is the `SEARCH SPATIAL WITHIN POLYGON` verb's inside-test,
-// and its planner treatment mirrors the GEO_DISTANCE predicate: H3-accelerated
-// when the column is indexed and the polygon is constant, exact scan otherwise,
-// byte-identical either way.
-
-/// The rectangle from the issue, spelled for the predicate.
 const GEOFENCE_POLYGON: &str =
     "POLYGON((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (38.70 -77.05))";
 
-/// The same rectangle spelled for the `SEARCH SPATIAL WITHIN POLYGON` verb.
 const GEOFENCE_VERB_POLYGON: &str =
     "POLYGON ((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (38.70 -77.05))";
 
@@ -1698,9 +1603,6 @@ fn names(rt: &RedDBRuntime, query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Couriers carrying the non-spatial attributes the predicate has to
-/// compose with. Ids are laid out so that geofence membership, `status`
-/// and `shift` each cut the set differently.
 fn seed_courier_fleet() -> RedDBRuntime {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     rt.execute_query(
@@ -1725,9 +1627,6 @@ fn seed_courier_fleet() -> RedDBRuntime {
     rt
 }
 
-/// Documents whose geo field is spelled `current` — a word the lexer reads
-/// as the window-frame keyword. The predicate must keep the typed spelling
-/// or the case-sensitive body lookup misses.
 fn seed_courier_documents() -> RedDBRuntime {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     rt.execute_query("CREATE DOCUMENT couriers").unwrap();
@@ -1814,8 +1713,6 @@ fn geo_within_predicate_composes_over_documents_with_keyword_column() {
         "indexed document route must match the full scan"
     );
 
-    // A courier with a `home` but no `current` is outside every fence,
-    // exactly as the verb skips an entity with no geo value.
     let home_only = names(
         &rt,
         &format!("SELECT name FROM couriers WHERE GEO_WITHIN(home, {GEOFENCE_POLYGON})"),
@@ -1827,19 +1724,12 @@ fn geo_within_predicate_composes_over_documents_with_keyword_column() {
     );
 }
 
-/// The verb's polygon corpus, re-spelled as predicates. Indexed and
-/// unindexed routes must agree row for row.
 #[test]
 fn geo_within_predicate_indexed_and_scan_routes_are_identical() {
     let polygons = [
-        // Rectangle from the issue: interior points plus vertex/edge ties.
         "POLYGON((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (38.70 -77.05))",
-        // Tiny polygon inside one H3 cell: the cover only prunes.
         "POLYGON((38.7499 -77.1501), (38.7501 -77.1501), (38.7501 -77.1499), (38.7499 -77.1499))",
-        // Non-convex shape, resolved by the exact even-odd post-filter.
         "POLYGON((38.70 -77.20), (38.80 -77.20), (38.74 -77.12), (38.80 -77.05), (38.70 -77.05))",
-        // Region-scale polygon whose cover exceeds the cap: falls back to
-        // the exact scan even though the column is indexed.
         "POLYGON((-80.0 -80.0), (80.0 -80.0), (80.0 80.0), (-80.0 80.0))",
     ];
     let queries: Vec<String> = polygons
@@ -1862,8 +1752,6 @@ fn geo_within_predicate_indexed_and_scan_routes_are_identical() {
     }
 }
 
-/// One inside-test authority: the predicate and the verb must select the
-/// same entities from the same data, indexed or not.
 #[test]
 fn geo_within_predicate_agrees_with_within_polygon_verb() {
     for create_index in [
@@ -1929,8 +1817,6 @@ fn geo_within_explain_distinguishes_accelerated_from_scan_plans() {
         "an indexed constant polygon must explain the H3 route: {indexed_ops:?}"
     );
 
-    // A polygon whose first vertex latitude comes from a column differs
-    // per row, so no single covering set describes it: scan path.
     let non_constant_ops = explain_ops(
         &indexed,
         "EXPLAIN SELECT id FROM couriers \
@@ -1941,8 +1827,6 @@ fn geo_within_explain_distinguishes_accelerated_from_scan_plans() {
         "a non-constant polygon must keep the scan path: {non_constant_ops:?}"
     );
 
-    // A negated predicate says nothing about where non-matches live, so
-    // the covering cells cannot prune it.
     let negated_ops = explain_ops(
         &indexed,
         &format!("EXPLAIN SELECT id FROM couriers WHERE NOT GEO_WITHIN(loc, {GEOFENCE_POLYGON})"),
@@ -1974,21 +1858,14 @@ fn geo_within_predicate_rejects_degenerate_and_antimeridian_polygons() {
     }
 }
 
-// ── Slice 4 (PRD #1574 / #1578): H3 is the DEFAULT spatial index ─────────────
-//
-// A generic spatial index request (`USING SPATIAL`) resolves to the
-// disk-resident H3 index, NOT the retired in-RAM R-tree.
-
 #[test]
 fn bare_spatial_index_defaults_to_h3() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     seed_places(&rt);
 
-    // Generic spatial request — no explicit backend named.
     rt.execute_query("CREATE INDEX idx_loc ON places (loc) USING SPATIAL")
         .unwrap();
 
-    // It resolves to the H3 disk index.
     let (kind, entries) = show_index(&rt, "places", "idx_loc")
         .expect("generic spatial index must appear in red.show_indexes");
     assert_eq!(
@@ -2005,10 +1882,6 @@ fn bare_spatial_index_defaults_to_h3() {
         "the default spatial index must not advertise the retired RTREE method"
     );
 
-    // SEARCH SPATIAL works unchanged against the defaulted index: a radius
-    // centred on Paris finds the Paris row (an exact 0-km hit). `entity_id`
-    // is the engine's internal id, so we assert on the zero distance of the
-    // centre point rather than the user `id` column.
     let hits = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS 48.8566 2.3522 5.0 COLLECTION places COLUMN loc",
@@ -2046,8 +1919,6 @@ fn explicit_rtree_is_rejected_with_didactic_message() {
 
 #[test]
 fn h3_radius_uses_disk_btree_not_rtree() {
-    // The H3 radius path must run off the sorted disk B-tree cell index and
-    // never surface the retired in-RAM R-tree for the column.
     let rt = seed_geo_corpus("places");
     rt.execute_query("CREATE INDEX idx ON places (loc) USING H3")
         .unwrap();
@@ -2081,8 +1952,6 @@ fn spatial_hit_keys(rt: &RedDBRuntime, collection: &str, query: &str) -> HashSet
 
 fn stable_spatial_key(entity: &UnifiedEntity) -> String {
     match &entity.data {
-        // These queries run against two independent databases. Index
-        // metadata can consume physical IDs in only one of the two.
         EntityData::Row(row) => row
             .get_field("id")
             .or_else(|| row.get_field("name"))

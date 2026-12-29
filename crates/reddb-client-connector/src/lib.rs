@@ -1,52 +1,31 @@
-//! Deprecated compatibility shim for the authenticated gRPC client.
-//!
-//! The connector folded into [`reddb_grpc_proto`]: the authenticated client
-//! now lives beside the generated tonic stubs as
-//! [`reddb_grpc_proto::RedDBClient`], and the mirror response structs are
-//! gone in favour of the generated reply messages.
-//!
-//! Everything below is kept working — same signatures, same return types,
-//! same display strings — so existing consumers keep compiling while they
-//! migrate. Every public item carries its own `#[deprecated]` attribute
-//! (crate-level `#![deprecated]` and plain `pub use` do not warn dependents),
-//! and the whole crate is removed at the next major release.
-
 use std::error::Error;
 
 use reddb_grpc_proto::{BulkEntityReply, QueryValue};
 
-/// Deprecated alias — shape-identical to the generated reply.
 #[deprecated(
     since = "1.23.2",
     note = "use reddb_grpc_proto::HealthReply — this crate is removed at the next major"
 )]
 pub type HealthStatus = reddb_grpc_proto::HealthReply;
 
-/// Deprecated alias — shape-identical to the generated reply.
 #[deprecated(
     since = "1.23.2",
     note = "use reddb_grpc_proto::QueryReply — this crate is removed at the next major"
 )]
 pub type QueryResponse = reddb_grpc_proto::QueryReply;
 
-/// Deprecated alias — shape-identical to the generated reply.
 #[deprecated(
     since = "1.23.2",
     note = "use reddb_grpc_proto::EntityReply — this crate is removed at the next major"
 )]
 pub type CreatedEntity = reddb_grpc_proto::EntityReply;
 
-/// Deprecated alias — shape-identical to the generated reply.
 #[deprecated(
     since = "1.23.2",
     note = "use reddb_grpc_proto::OperationReply — this crate is removed at the next major"
 )]
 pub type OperationStatus = reddb_grpc_proto::OperationReply;
 
-/// Deprecated bulk-create summary.
-///
-/// Not an alias: the canonical [`reddb_grpc_proto::BulkEntityReply`] carries
-/// full `items` (id + entity JSON) where this shim only ever exposed `ids`.
 #[deprecated(
     since = "1.23.2",
     note = "use reddb_grpc_proto::BulkEntityReply and read `items` — this crate is removed at the next major"
@@ -69,10 +48,6 @@ impl From<BulkEntityReply> for BulkCreateStatus {
     }
 }
 
-/// Deprecated wrapper over [`reddb_grpc_proto::RedDBClient`].
-///
-/// Every method delegates to the canonical client and then reshapes the
-/// reply into the type this crate used to return.
 #[deprecated(
     since = "1.23.2",
     note = "use reddb_grpc_proto::RedDBClient — this crate is removed at the next major"
@@ -95,7 +70,6 @@ impl RedDBClient {
         Ok(Self { inner, addr })
     }
 
-    /// Update the auth token (e.g. after a successful login).
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::set_token — this crate is removed at the next major"
@@ -258,7 +232,6 @@ impl RedDBClient {
         self.inner.replication_status().await
     }
 
-    /// Fetch the canonical `Topology` payload (issue #167 / ADR 0008).
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::topology — this crate is removed at the next major"
@@ -286,8 +259,6 @@ mod tests {
     use super::*;
     use reddb_grpc_proto::EntityReply;
 
-    /// The one piece of non-delegating logic left in the shim: the canonical
-    /// reply carries full `items`, the deprecated shape carries only `ids`.
     #[test]
     fn bulk_create_status_keeps_ids_from_canonical_items() {
         let reply = BulkEntityReply {

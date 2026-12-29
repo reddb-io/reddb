@@ -1,10 +1,3 @@
-// Regression coverage for issue #540 — Documents: CREATE DOCUMENT DDL +
-// insert (SQL/HTTP) + GET by id + persistence.
-//
-// Each test in this file maps to one bullet in the issue's `## Acceptance`
-// list, so a future regression is traceable back to the specific public
-// promise it broke.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -94,8 +87,6 @@ fn http_request(addr: &str, method: &str, path: &str, body: Option<JsonValue>) -
     (status, parsed)
 }
 
-// Acceptance: CREATE DOCUMENT <name> DDL parses, runs, and registers a
-// document-model `Collection`.
 #[test]
 fn create_document_ddl_registers_document_model_collection() {
     let rt = runtime();
@@ -113,7 +104,6 @@ fn create_document_ddl_registers_document_model_collection() {
     );
 }
 
-// Acceptance: SQL INSERT stores a JSON document.
 #[test]
 fn sql_insert_stores_json_document_and_get_by_id_returns_it() {
     let rt = runtime();
@@ -133,8 +123,6 @@ fn sql_insert_stores_json_document_and_get_by_id_returns_it() {
     assert_eq!(text_field(inserted_record, "event_type"), "login");
     assert_eq!(number_field(inserted_record, "attempts"), 2.0);
 
-    // GET by id via SQL — WHERE rid = <id> is the documented document
-    // by-id lookup form alongside the HTTP /entities/{id} surface.
     let by_id = rt
         .execute_query(&format!(
             "SELECT event_type, attempts FROM issue540_sql_events WHERE rid = {rid}"
@@ -311,7 +299,6 @@ fn paged_document_text_join_preserves_exact_keys_after_reopen() {
     assert_eq!(rows(&open()), dirty);
 }
 
-// Acceptance: HTTP POST stores a JSON document and HTTP GET by id returns it.
 #[test]
 fn http_post_stores_document_and_http_get_by_id_returns_it() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -353,7 +340,6 @@ fn http_post_stores_document_and_http_get_by_id_returns_it() {
     );
 }
 
-// Acceptance: document persists across an engine reopen.
 #[test]
 fn document_survives_engine_reopen() {
     let path = PersistentDbPath::new("issue540_reopen");
@@ -381,12 +367,6 @@ fn document_survives_engine_reopen() {
     assert_eq!(number_field(&after.result.records[0], "attempts"), 3.0);
 }
 
-// Acceptance: README example for documents has at least one automated test
-// backing it. The README at the repo root shows:
-//
-//   INSERT INTO logs DOCUMENT VALUES ({"level":"info","msg":"login"})
-//
-// This test exercises that exact statement end-to-end.
 #[test]
 fn readme_documents_example_runs_end_to_end() {
     let rt = runtime();

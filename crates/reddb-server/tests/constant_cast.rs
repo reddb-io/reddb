@@ -1,6 +1,3 @@
-//! `CAST` of a constant converts it before it is stored (B-765), and a value
-//! keeps its meaning when a column of another type takes it.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -25,7 +22,6 @@ fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
     }
 }
 
-/// The column `v` of the only row.
 fn stored(runtime: &RedDBRuntime, from: &str) -> Value {
     let sql = format!("SELECT v FROM {from}");
     let result = runtime
@@ -36,7 +32,6 @@ fn stored(runtime: &RedDBRuntime, from: &str) -> Value {
     records[0].get("v").cloned().unwrap_or(Value::Null)
 }
 
-/// A constant, and what the column has to hold. `None`: an error.
 type Case = (&'static str, &'static str, Option<Value>);
 
 fn cases() -> Vec<Case> {

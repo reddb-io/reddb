@@ -1,4 +1,3 @@
-//! Canonical SQL table contracts shared by native and browser execution.
 use reddb_rql::{
     analyzer::{analyze_create_table, resolve_declared_data_type},
     ast::{CreateColumnDef, CreateTableQuery},
@@ -14,9 +13,6 @@ pub fn collection_contract_from_create_table(
         .map(declared_column_contract_from_ddl)
         .collect();
     if query.timestamps {
-        // Opt-in `WITH timestamps = true` auto-adds two user-visible
-        // columns that the write path populates from
-        // UnifiedEntity::created_at/updated_at. BIGINT unix-ms, NOT NULL.
         declared_columns.push(super::DeclaredColumnContract {
             name: "created_at".to_string(),
             description: None,
@@ -165,10 +161,6 @@ fn build_table_def_from_create_table(
         table.constraints.push(constraint);
     }
     table.constraints.extend(query.foreign_keys.iter().cloned());
-    // WITH timestamps = true: append the two runtime-managed columns
-    // to the schema so resolved_contract_columns exposes them to the
-    // normalize/validate path. Declared as UnsignedInteger (unix-ms),
-    // not-nullable; the write path auto-fills them.
     if query.timestamps {
         table.columns.push(
             reddb_types::ColumnDef::new(

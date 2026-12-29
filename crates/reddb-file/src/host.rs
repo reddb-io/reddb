@@ -1,5 +1,3 @@
-//! Host-scoped identity and temporary paths for embedded files and diagnostics.
-
 use reddb_types::encoding::hex;
 use std::fs;
 use std::io;
@@ -18,8 +16,6 @@ pub fn temp_dir() -> std::path::PathBuf {
     std::env::var_os("TMPDIR").map_or_else(|| "/tmp".into(), Into::into)
 }
 
-/// WASI has isolated instances and no process ID. Keep one identifier for
-/// the lifetime of this instance, including across all of its database calls.
 #[cfg(target_os = "wasi")]
 pub fn instance_id() -> u32 {
     static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -30,26 +26,15 @@ pub fn instance_id() -> u32 {
     })
 }
 
-/// Operator override for the scratch root. A server never uses the root
-/// itself: it claims its own `reddb-<hash of the data path>` subdirectory.
 pub const SCRATCH_DIR_ENV: &str = "REDDB_TEMP_DIR";
-/// Scratch directory name inside a store's support directory.
 pub const SCRATCH_DIR_NAME: &str = "tmp";
-/// Every file and directory the engine creates in a scratch directory starts
-/// with this prefix; a claim removes nothing else.
 pub const SCRATCH_ENTRY_PREFIX: &str = "reddb-";
-/// Marks a directory as a RedDB scratch directory and carries its owner lock.
 pub const SCRATCH_MARKER_NAME: &str = ".reddb-scratch";
 
 static SCRATCH_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
-/// Bytes the claimed scratch directory may hold in reserved files; 0 = no cap.
 static SCRATCH_LIMIT: AtomicU64 = AtomicU64::new(0);
 static SCRATCH_RESERVED: AtomicU64 = AtomicU64::new(0);
 
-/// Directory for transient engine files: aggregate spill batches, backup and
-/// lease staging, control-record downloads. A server claims one on its data
-/// volume ([`ScratchDir::claim`]); otherwise `REDDB_TEMP_DIR`, else the system
-/// temp dir.
 pub fn scratch_dir() -> PathBuf {
     let configured = SCRATCH_DIR
         .read()
@@ -57,8 +42,6 @@ pub fn scratch_dir() -> PathBuf {
         .clone();
     match configured.or_else(scratch_root_from_env) {
         Some(dir) => {
-            // Callers create files directly inside; tolerate an operator
-            // directory that was removed while the process runs.
             let _ = fs::create_dir_all(&dir);
             dir
         }
@@ -72,9 +55,6 @@ fn scratch_root_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The scratch directory a server uses for `data_path`: its own
-/// `reddb-<hash>` subdirectory of `REDDB_TEMP_DIR` when set, else
-/// `<data>.red/tmp` on the data volume.
 pub fn server_scratch_dir_for(data_path: &Path) -> PathBuf {
     match scratch_root_from_env() {
         Some(root) => scratch_dir_under(&root, data_path),
@@ -82,7 +62,6 @@ pub fn server_scratch_dir_for(data_path: &Path) -> PathBuf {
     }
 }
 
-/// `root/reddb-<hash of the absolute data path>`: one database per subdirectory.
 fn scratch_dir_under(root: &Path, data_path: &Path) -> PathBuf {
     let absolute = std::path::absolute(data_path).unwrap_or_else(|_| data_path.into());
     let digest = Sha256::digest(absolute.as_os_str().as_encoded_bytes());
@@ -92,13 +71,10 @@ fn scratch_dir_under(root: &Path, data_path: &Path) -> PathBuf {
     ))
 }
 
-/// Bytes held in the scratch directory, released on drop.
 #[derive(Debug)]
 pub struct ScratchReservation(u64);
 
 impl ScratchReservation {
-    /// Account `bytes` against the claimed directory's cap. Fails instead of
-    /// letting one query's spill fill the volume the database writes to.
     pub fn reserve(bytes: u64) -> io::Result<Self> {
         let limit = SCRATCH_LIMIT.load(Ordering::Relaxed);
         let mut used = SCRATCH_RESERVED.load(Ordering::Relaxed);
@@ -128,13 +104,6 @@ impl Drop for ScratchReservation {
     }
 }
 
-/// Exclusive ownership of a scratch directory for the life of the process.
-///
-/// Claiming refuses a symlink, a directory that holds or would hold the
-/// database, and a non-empty directory without the RedDB marker. It then
-/// locks the marker, removes the `reddb-*` entries a previous process left
-/// behind (a crash skips the per-file cleanup), and routes [`scratch_dir`]
-/// here. Dropping it restores the previous routing.
 #[derive(Debug)]
 pub struct ScratchDir {
     path: PathBuf,
@@ -142,7 +111,6 @@ pub struct ScratchDir {
 }
 
 impl ScratchDir {
-    /// `max_bytes` caps reserved scratch use (`None` = no cap).
     pub fn claim(
         path: impl Into<PathBuf>,
         data_path: &Path,
@@ -179,9 +147,6 @@ impl ScratchDir {
         }
         let resolved = |target: &Path| -> io::Result<PathBuf> {
             let absolute = std::path::absolute(target)?;
-            // Normalize the deepest existing parent even if more than one
-            // component is missing. On Windows canonical paths have a verbatim
-            // prefix, so mixing them with lexical paths misses descendants.
             for parent in absolute.ancestors().skip(1) {
                 if parent.try_exists()? {
                     let suffix = absolute.strip_prefix(parent).expect("ancestor");
@@ -235,8 +200,6 @@ impl ScratchDir {
             if !owned {
                 continue;
             }
-            // `file_type` does not follow symlinks; a planted link is removed,
-            // never traversed.
             if entry.file_type()?.is_dir() {
                 fs::remove_dir_all(entry.path())?;
             } else {
@@ -267,12 +230,9 @@ impl Drop for ScratchDir {
     }
 }
 
-/// Another user created this directory first (a shared, world-writable
-/// `REDDB_TEMP_DIR`): its files would not be ours to trust or remove.
 #[cfg(unix)]
 fn foreign_owner(metadata: &fs::Metadata) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
     #[cfg(target_os = "espidf")]
     let euid = u32::from(euid);
@@ -289,7 +249,6 @@ fn owner_mismatch(owner: u32, euid: u32) -> Option<String> {
     (owner != euid).then(|| format!("it is owned by uid {owner}, not this process (uid {euid})"))
 }
 
-/// Create `path` (and missing parents) readable only by the owner.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -313,7 +272,6 @@ fn set_private(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// Claims mutate process-global routing; keep these tests serial.
     static CLAIMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn names(dir: &Path) -> Vec<String> {

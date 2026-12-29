@@ -1,6 +1,3 @@
-//! `COUNT`, `GROUP BY`, `DISTINCT` and window functions directly on a list
-//! under `red.*`.
-
 use super::*;
 
 fn setup() -> RedDBRuntime {
@@ -18,7 +15,6 @@ fn setup() -> RedDBRuntime {
     runtime
 }
 
-/// The rows of the answer, each as its values with `|` between them.
 fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
     let result = runtime.execute_query(sql).expect(sql).result;
     let row = |record: &UnifiedRecord| {
@@ -68,7 +64,6 @@ fn a_list_can_be_counted_and_grouped() {
             "SELECT c.name, ROW_NUMBER() OVER (ORDER BY c.name DESC) AS n FROM red.collections c WHERE c.OWN ORDER BY c.name LIMIT 1",
             &["list_a|4"],
         ),
-        // A plain list is what it was.
         (
             "SELECT name FROM red.collections WHERE OWN ORDER BY name DESC LIMIT 2",
             &["list_d", "list_c"],
@@ -82,7 +77,6 @@ fn a_list_can_be_counted_and_grouped() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The answer is the same as over a SELECT in FROM.
 #[test]
 fn every_list_counts_its_rows() {
     let runtime = setup();

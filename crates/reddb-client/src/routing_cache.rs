@@ -1,14 +1,9 @@
-//! Driver routing cache updates from cluster topology snapshots and MOVED redirects.
-
 use std::collections::BTreeMap;
 
 use reddb_wire::MovedRedirect;
 
-/// Fixed production hash-slot count matching the server cluster slot map.
 pub const PRODUCTION_HASH_SLOT_COUNT: u16 = reddb_wire::routing::HASH_SLOT_COUNT;
 
-/// Hash a logical shard key into the cluster's `0..16_384` hash-slot ring
-/// using the canonical `reddb_wire::routing::hash_shard_key_to_slot`.
 #[inline]
 pub fn hash_shard_key_to_slot(shard_key: &[u8]) -> u16 {
     reddb_wire::routing::hash_shard_key_to_slot(shard_key)
@@ -21,7 +16,6 @@ pub struct CachedOwner {
     pub catalog_version: u64,
 }
 
-/// One hash-slot range route learned from `GET /cluster/topology`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterRangeRoute {
     pub collection: String,
@@ -102,8 +96,6 @@ impl RoutingCache {
         updated
     }
 
-    /// Replace or advance cached hash-slot ranges for collections learned from
-    /// an authoritative `GET /cluster/topology` snapshot.
     pub fn apply_topology_ranges(&mut self, incoming: Vec<ClusterRangeRoute>) {
         let mut by_coll: BTreeMap<String, Vec<ClusterRangeRoute>> = BTreeMap::new();
         for route in incoming {
@@ -133,15 +125,11 @@ impl RoutingCache {
         }
     }
 
-    /// Resolve a logical `(collection, shard_key)` directly to its cached range
-    /// owner in O(log ranges_per_collection) without any network hop.
     pub fn route_key(&self, collection: &str, shard_key: &[u8]) -> Option<&ClusterRangeRoute> {
         let slot = hash_shard_key_to_slot(shard_key);
         self.route_slot(collection, slot)
     }
 
-    /// Resolve a pre-computed hash `slot` in `0..PRODUCTION_HASH_SLOT_COUNT` to
-    /// its cached range owner in O(log ranges_per_collection).
     pub fn route_slot(&self, collection: &str, slot: u16) -> Option<&ClusterRangeRoute> {
         let routes = self.slot_ranges.get(collection)?;
         let idx = routes.partition_point(|route| route.slot_start <= slot);
@@ -267,7 +255,6 @@ mod tests {
             }
         );
 
-        // MOVED updates the range owner in-place.
         let mut moved_ev = moved("http://127.0.0.1:8003", 2, 2);
         moved_ev.range_id = route.range_id;
         cache.apply_moved(&moved_ev);
@@ -283,7 +270,6 @@ mod tests {
         assert!(cache.route_key("missing", b"k").is_none());
         assert!(cache.route_slot("missing", 0).is_none());
 
-        // 512 contiguous ranges covering 0..16_384 (width 32), supplied in reverse order.
         let mut routes = Vec::with_capacity(512);
         for idx in (0..512u16).rev() {
             let slot_start = idx * 32;
@@ -303,7 +289,6 @@ mod tests {
         }
         cache.apply_topology_ranges(routes);
 
-        // Verify boundary slots 0, mid, and 16_383, plus all 16,384 slots match linear scan.
         assert_eq!(cache.route_slot("orders", 0).unwrap().range_id, 1);
         assert_eq!(cache.route_slot("orders", 8_191).unwrap().range_id, 256);
         assert_eq!(cache.route_slot("orders", 8_192).unwrap().range_id, 257);
@@ -329,7 +314,6 @@ mod tests {
             assert_eq!(binary, linear, "mismatch for key {key}");
         }
 
-        // Verify leading, middle, and trailing gaps return None.
         cache.apply_topology_ranges(vec![
             ClusterRangeRoute {
                 collection: "gapped".into(),

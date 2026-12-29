@@ -1,4 +1,3 @@
-//! Checkpoint work after ordinary failed statements and accumulated background writes.
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 
 #[test]

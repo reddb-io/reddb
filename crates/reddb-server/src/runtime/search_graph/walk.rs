@@ -1,6 +1,3 @@
-//! Commands that start at a known node read only the rows they reach, as long
-//! as the in-memory graph indexes hold the whole graph. Otherwise they read the
-//! materialized graph. Both views give the same answer.
 use super::pathfinding::{indexed_coverage, NumericPathEdge, PathAccess};
 use super::*;
 use crate::runtime::execution_context::current_auth_identity;
@@ -21,14 +18,10 @@ pub(in crate::runtime) struct IndexedView<'v> {
     read: SearchGraphRead<'v>,
     access: PathAccess,
     memory: GraphMemory<'v>,
-    /// Pays for the neighbors handed out last.
     neighbors: GraphMemory<'v>,
 }
 
 impl RedDBRuntime {
-    /// Run `command` on the rows that the caller may see. It can run twice: a
-    /// checkpoint may move rows out of the indexes meanwhile, and then neither
-    /// a result nor an error of the first run counts.
     pub(in crate::runtime) fn read_graph<T>(
         &self,
         projection: Option<&RuntimeGraphProjection>,
@@ -43,9 +36,6 @@ impl RedDBRuntime {
         command(&mut view)
     }
 
-    /// `None` sends the caller to the materialized graph: the indexes do not
-    /// hold every readable row, or the caller sees a collection through a mask,
-    /// which only that graph applies.
     fn read_indexed_graph<T>(
         &self,
         projection: Option<&RuntimeGraphProjection>,
@@ -161,7 +151,6 @@ impl IndexedView<'_> {
 }
 
 impl GraphView<'_> {
-    /// The node with this number, or else the only one with this label.
     pub(in crate::runtime) fn resolve(&mut self, input: &str) -> RedDBResult<EntityId> {
         match self {
             Self::Indexed(view) => view.resolve(input),
@@ -171,7 +160,6 @@ impl GraphView<'_> {
         }
     }
 
-    /// A node that [`Self::resolve`] or [`Self::adjacent`] returned.
     fn node(&self, id: EntityId) -> RuntimeGraphNode {
         match self {
             Self::Indexed(view) => view.access.node(id).cloned(),
@@ -182,8 +170,6 @@ impl GraphView<'_> {
         .expect("a reached node is readable")
     }
 
-    /// The edges at `node`, in an order that does not depend on how or where
-    /// they are stored. An edge from the node to itself appears once.
     fn adjacent(
         &mut self,
         node: EntityId,
@@ -202,8 +188,6 @@ impl GraphView<'_> {
         Ok(found)
     }
 
-    /// Nodes up to `max_depth` steps away, each with its smallest number of
-    /// steps, and the edges followed.
     pub(in crate::runtime) fn breadth_first(
         &mut self,
         start: EntityId,
@@ -273,7 +257,6 @@ impl GraphView<'_> {
         Ok((visits, edges))
     }
 
-    /// Answers list neighbors by the text of their number, as they always did.
     fn adjacent_by_name(
         &mut self,
         node: EntityId,
@@ -328,7 +311,6 @@ impl GraphView<'_> {
         memory: &mut GraphMemory<'_>,
     ) -> RedDBResult<RuntimeGraphPath> {
         for edge in &path.edges {
-            // Two numbers of up to 20 digits.
             memory.entry::<RuntimeGraphEdge>(40 + edge.edge_type.len())?;
         }
         Ok(RuntimeGraphPath {
@@ -339,9 +321,6 @@ impl GraphView<'_> {
         })
     }
 
-    /// The path with the fewest edges, searched from both ends. Between equal
-    /// ones, the numbers of the nodes decide, so the same data always gives the
-    /// same path.
     fn fewest_edges(
         &mut self,
         source: EntityId,
@@ -373,9 +352,6 @@ impl GraphView<'_> {
             } else {
                 (&mut backward, &forward, reverse)
             };
-            // Both sides hold complete levels, so the first level that reaches
-            // the other side has the shortest paths. It is read to its end:
-            // the smallest meeting node wins.
             let mut frontier = std::mem::take(&mut side.frontier);
             frontier.sort_unstable();
             let mut meeting = None;
@@ -406,8 +382,6 @@ impl GraphView<'_> {
         Ok((None, nodes_visited))
     }
 
-    /// The path with the smallest sum of weights (Dijkstra). Weights must not
-    /// be negative.
     fn smallest_weight(
         &mut self,
         source: EntityId,
@@ -459,7 +433,6 @@ struct HopPath {
     edges: Vec<NumericPathEdge>,
 }
 
-/// For each node reached, the one before it and the edge between them.
 type Previous = HashMap<EntityId, Option<(EntityId, NumericPathEdge)>>;
 
 struct SearchSide {
@@ -531,7 +504,6 @@ impl PartialEq for Step {
 
 impl Eq for Step {}
 
-/// The number that `input` spells exactly.
 fn logical_id(input: &str) -> Option<EntityId> {
     let id: u64 = input.parse().ok()?;
     (id.to_string() == input).then(|| EntityId::new(id))
@@ -616,8 +588,6 @@ mod tests {
         }
     }
 
-    /// 24 nodes in two collections with parallel edges, edges from a node to
-    /// itself, a label that two nodes share and deleted rows.
     fn random_graph(seed: u64) -> (RedDBRuntime, Vec<String>) {
         let mut random = numbers(seed);
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -672,7 +642,6 @@ mod tests {
         )
     }
 
-    /// Every command from `source`, from the indexes or from the full read.
     fn answers(
         runtime: &RedDBRuntime,
         indexed: bool,
@@ -734,7 +703,6 @@ mod tests {
     fn compare(runtime: &RedDBRuntime, nodes: &[String], seed: u64) {
         let mut random = numbers(seed + 1);
         for _ in 0..12 {
-            // Numbers, labels, the label of two nodes and a missing one.
             let mut end = || match random(6) {
                 0 => format!("n{}", random(25)),
                 1 => "n0".to_string(),
@@ -796,7 +764,6 @@ mod tests {
         }
     }
 
-    /// The fewest edges and the smallest weight, checked against every path.
     #[test]
     fn a_path_is_the_shortest_one() {
         for seed in 1..=25 {
@@ -811,7 +778,6 @@ mod tests {
                         .map(move |(_, to, weight)| (from.clone(), to, f64::from(weight)))
                 })
                 .collect();
-            // The smallest sum for each node after enough rounds over all edges.
             let distances = |source: &str, cost: fn(f64) -> f64| {
                 let mut known = HashMap::from([(source.to_string(), 0.0)]);
                 for _ in 0..nodes.len() {
@@ -859,7 +825,6 @@ mod tests {
         }
     }
 
-    /// Four equal paths: the answer does not depend on the order of the inserts.
     #[test]
     fn equal_paths_give_the_one_with_the_smallest_numbers() {
         for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
@@ -907,7 +872,6 @@ mod tests {
         }
     }
 
-    /// One step reads the rows at the node, not the graph.
     #[test]
     fn the_work_for_one_step_does_not_grow_with_the_graph() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -929,7 +893,6 @@ mod tests {
             );
             store.insert("links", edge).expect("insert edge");
         }
-        // The first name reads all of them, once after a start.
         runtime
             .graph_neighborhood("n0", RuntimeGraphDirection::Both, 1, None, None)
             .expect("by name");

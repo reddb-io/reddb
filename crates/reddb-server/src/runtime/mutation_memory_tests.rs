@@ -53,9 +53,6 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
     let key = auth.vault_secret_key().expect("fixture key");
     runtime.set_auth_store(auth.clone());
 
-    // This is the existing typed SECRET expression representation. Its
-    // authenticated ciphertext is small, while decoding its TOAST value
-    // would allocate substantially more than the complete engine allowance.
     let encoded = Value::text("x".repeat(512 * 1024)).to_bytes();
     assert!(encoded.len() < 1024, "fixture must actually be compressed");
     let nonce = [7u8; 12];
@@ -171,8 +168,6 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
     runtime
         .execute_query("CREATE INDEX secret_inputs_id ON secret_inputs (id) USING BTREE")
         .expect("index for direct wire candidates");
-    // Keep enough headroom for the admitted response so this case reaches the
-    // secret decoder. The 512 KiB decoded value still exceeds the whole budget.
     runtime.refresh_memory_accounting();
     assert!(
         runtime
@@ -438,7 +433,6 @@ fn patch_payload(
 fn mutation_memory_native_patch_updates_growing_and_sealed_counters() {
     for sealed in [false, true] {
         let runtime = seeded_runtime(4 * 1024 * 1024, false);
-        // Every 200 ms it would remove the versions that this test counts.
         runtime
             .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
             .expect("no automatic cleaning");
@@ -459,7 +453,6 @@ fn mutation_memory_native_patch_updates_growing_and_sealed_counters() {
             "sealed={sealed}: {before} -> {grown}"
         );
         patch_payload(&runtime, id, "small").expect("shrink");
-        // The first, small version may be gone by now.
         let shrunk = manager.resident_bytes();
         assert!(
             shrunk >= 64 * 1024,
@@ -544,7 +537,6 @@ fn mutation_memory_index_growth_is_reserved_before_data_changes() {
     runtime.refresh_memory_accounting();
     let headroom =
         runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
-    // Enough for the row, not both sorted and equality keys of the BTree.
     let held = runtime
         .admit_non_evictable_growth(
             MemoryPool::SegmentArena,
@@ -661,8 +653,6 @@ fn mutation_memory_wal_child() {
     runtime
         .execute_query("UPDATE growth SET payload = 'committed'")
         .expect("durable update");
-    // Stay below the parser's 1 MiB input cap. The row plus retained
-    // zone bounds exceed this runtime's 4 MiB memory budget.
     let denied = runtime
         .execute_query(&format!(
             "UPDATE growth SET payload = '{}'",
@@ -670,7 +660,6 @@ fn mutation_memory_wal_child() {
         ))
         .expect_err("memory admission must reject the replacement");
     assert!(denied.to_string().contains("over budget"), "{denied}");
-    // Simulate process loss without running runtime/storage destructors.
     std::process::exit(0);
 }
 
@@ -727,9 +716,6 @@ fn mutation_memory_late_constraint_error_changes_no_row() {
             .execute_query(&format!("INSERT INTO growth (id,record_key) VALUES {rows}"))
             .expect("seed");
     }
-    // The first chunk has distinct new keys; the last target collides with
-    // its first key. The rows are compared before the first chunk is stored, so
-    // the refused statement changes neither a row nor an index (B-1125).
     let error = runtime
         .execute_query(
             "UPDATE growth SET record_key = CASE WHEN id = 2999 THEN 10000 ELSE id + 10000 END",
@@ -922,21 +908,17 @@ fn bulk_update_wal_child() {
         let store = runtime.inner.db.snapshot().store();
         store.embedded_wal_overflow_checkpoint_count()
     };
-    // The worker that removes the replaced rows logs that, too.
     let _no_removal = runtime.inner.mvcc_maintenance.lock();
     let (frames_before, checkpoints_before) = (log_frames(), checkpoints());
     runtime
         .execute_query("UPDATE batch_growth SET payload = 'committed'")
         .expect("durable bulk update");
-    // A checkpoint empties the log, and then the frames no longer add up.
     assert_eq!(checkpoints(), checkpoints_before);
-    // The rows are logged in chunks. Per-row appends would add 2050 frames.
     let appended = log_frames() - frames_before;
     assert!(
         (1..=2).contains(&appended),
         "expected at most two chunk appends, got {appended}"
     );
-    // Lose the process without a checkpoint or runtime/storage destructors.
     std::process::exit(0);
 }
 
@@ -1060,8 +1042,6 @@ fn paged_recovery_compacts_named_rows_before_runtime_initialization() {
                 .expect("insert");
         }
     }
-    // Open storage alone. No runtime bootstrap or late schema hydration has
-    // run yet, so this pins the memory-saving path to snapshot reconstruction.
     let db = crate::storage::RedDB::open_with_options(&options).expect("cold storage open");
     let manager = db
         .store()
@@ -1106,7 +1086,6 @@ fn paged_recovery_keeps_bootstrap_and_declared_schema_metadata_readable() {
             .expect("declared schema");
     }
     for _ in 0..3 {
-        // Bootstrap reads this before a runtime or any late hydration exists.
         {
             let db = crate::storage::RedDB::open_with_options(&options).expect("cold storage open");
             assert_eq!(
@@ -1153,9 +1132,6 @@ fn metadata_publication_memory_does_not_copy_large_unrelated_payloads() {
             .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
             .expect("paged profile")
             .with_memory_budget(32 * 1024 * 1024);
-        // The counter is thread-local. Keep both stores on the same explicit
-        // checkpoint schedule so background maintenance cannot take part of
-        // either publication off the measured thread.
         let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
         runtime.stop_background_tasks_for_test();
         runtime
@@ -1369,8 +1345,6 @@ fn native_artifact_budget_deferral_is_visible_recoverable_and_reversible() {
             .get_collection("artifact_budget")
             .expect("manager");
         for id in 0..32 {
-            // A legacy document can retain promoted named fields alongside
-            // its canonical JSON body. This exercises both native artifacts.
             let mut entity = crate::storage::UnifiedEntity::table_row(
                 crate::storage::EntityId::new(1000 + id),
                 "artifact_budget",
@@ -1615,7 +1589,6 @@ fn mutation_memory_event_outbox_rejects_growth_before_publishing_a_message() {
 
 #[test]
 fn mutation_memory_queue_push_rejects_growth_before_message_or_metadata_publication() {
-    // KEY and DELAY are mutually exclusive in the public grammar.
     for metadata_suffix in ["", " KEY 'ordering'", " DELAY 5s"] {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(4 * 1024 * 1024),

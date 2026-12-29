@@ -1,44 +1,29 @@
-//! Sorting Operations for Query Engine
-//!
-//! Provides sorting, ordering, and limiting capabilities for query results.
-
 use super::value_compare::total_compare_values;
 use reddb_types::Value;
 use std::cmp::Ordering;
 
-/// Sort direction
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Direction {
-    /// Ascending order (smallest first)
     #[default]
     Asc,
-    /// Descending order (largest first)
     Desc,
 }
 
-/// Null handling in sort
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NullsOrder {
-    /// Nulls appear first
     First,
-    /// Nulls appear last
     #[default]
     Last,
 }
 
-/// A single sort key (column + direction)
 #[derive(Debug, Clone)]
 pub struct SortKey {
-    /// Column name to sort by
     pub column: String,
-    /// Sort direction
     pub direction: Direction,
-    /// Null handling
     pub nulls: NullsOrder,
 }
 
 impl SortKey {
-    /// Create a new sort key with ascending order
     pub fn asc(column: impl Into<String>) -> Self {
         Self {
             column: column.into(),
@@ -47,7 +32,6 @@ impl SortKey {
         }
     }
 
-    /// Create a new sort key with descending order
     pub fn desc(column: impl Into<String>) -> Self {
         Self {
             column: column.into(),
@@ -56,21 +40,17 @@ impl SortKey {
         }
     }
 
-    /// Set nulls to appear first
     pub fn nulls_first(mut self) -> Self {
         self.nulls = NullsOrder::First;
         self
     }
 
-    /// Set nulls to appear last
     pub fn nulls_last(mut self) -> Self {
         self.nulls = NullsOrder::Last;
         self
     }
 
-    /// Compare two values according to this sort key
     pub fn compare(&self, a: &Value, b: &Value) -> Ordering {
-        // Handle nulls
         match (a, b) {
             (Value::Null, Value::Null) => Ordering::Equal,
             (Value::Null, _) => match self.nulls {
@@ -92,50 +72,39 @@ impl SortKey {
     }
 }
 
-/// Order by specification for queries
 #[derive(Debug, Clone, Default)]
 pub struct OrderBy {
-    /// Sort keys in priority order
     keys: Vec<SortKey>,
 }
 
 impl OrderBy {
-    /// Create an empty order by
     pub fn new() -> Self {
         Self { keys: Vec::new() }
     }
 
-    /// Add an ascending sort key
     pub fn asc(mut self, column: impl Into<String>) -> Self {
         self.keys.push(SortKey::asc(column));
         self
     }
 
-    /// Add a descending sort key
     pub fn desc(mut self, column: impl Into<String>) -> Self {
         self.keys.push(SortKey::desc(column));
         self
     }
 
-    /// Add a sort key
     pub fn then(mut self, key: SortKey) -> Self {
         self.keys.push(key);
         self
     }
 
-    /// Check if empty
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
 
-    /// Get sort keys
     pub fn keys(&self) -> &[SortKey] {
         &self.keys
     }
 
-    /// Compare two rows according to all sort keys
-    ///
-    /// The `get_value` closure takes a row and column name, returning the value.
     pub fn compare<R>(&self, a: &R, b: &R, get_value: impl Fn(&R, &str) -> Value) -> Ordering {
         for key in &self.keys {
             let val_a = get_value(a, &key.column);
@@ -148,7 +117,6 @@ impl OrderBy {
         Ordering::Equal
     }
 
-    /// Sort a slice of rows in place
     pub fn sort_rows<R>(&self, rows: &mut [R], get_value: impl Fn(&R, &str) -> Value) {
         if self.is_empty() {
             return;
@@ -156,24 +124,6 @@ impl OrderBy {
         rows.sort_by(|a, b| self.compare(a, b, &get_value));
     }
 
-    /// Phase 3.2 dispatch entry point. Combines `OrderBy::sort_rows`
-    /// and `incremental_sort_top_k` behind a single callable that
-    /// the planner / executor invokes after deciding the strategy
-    /// via `planner::pathkeys::plan_sort`.
-    ///
-    /// `prefix_keys` is the number of leading sort keys the input
-    /// already satisfies (0 if unknown). `limit` is the LIMIT k for
-    /// top-k early termination, or `None` for an unbounded sort.
-    ///
-    /// Behavior matrix:
-    /// - `prefix_keys == 0` && `limit == None` → full `sort_rows`.
-    /// - `prefix_keys == 0` && `limit == Some(k)` → full sort then
-    ///   truncate to k.
-    /// - `prefix_keys > 0` && `limit == Some(k)` → call
-    ///   `incremental_sort_top_k(prefix_keys, k)`.
-    /// - `prefix_keys > 0` && `limit == None` → walk groups and
-    ///   sort within each, no early termination (still cheaper than
-    ///   full sort because each group is independent).
     pub fn dispatch_sort<R>(
         &self,
         rows: Vec<R>,
@@ -197,41 +147,10 @@ impl OrderBy {
                 all
             }
             (_, Some(k)) => self.incremental_sort_top_k(rows, prefix_keys, k, get_value),
-            (_, None) => {
-                // Group-by-prefix sort with no early termination.
-                // Equivalent to incremental_sort_top_k with k = usize::MAX.
-                self.incremental_sort_top_k(rows, prefix_keys, usize::MAX, get_value)
-            }
+            (_, None) => self.incremental_sort_top_k(rows, prefix_keys, usize::MAX, get_value),
         }
     }
 
-    /// Incremental top-K sort.
-    ///
-    /// Fase 4 P3 win: when the upstream operator already returns
-    /// rows in `prefix_keys` order (e.g. an index scan whose key
-    /// is a prefix of the requested ORDER BY), this method walks
-    /// the input in chunks of equal-prefix rows, sorts each chunk
-    /// by the *remaining* keys, emits up to `k` rows total, and
-    /// terminates as soon as the budget is met.
-    ///
-    /// Mirrors PG's `nodeIncrementalSort.c` algorithm, simplified:
-    ///
-    /// 1. Walk `rows` left-to-right, grouping by equal-prefix.
-    /// 2. For each group, full-sort by `self.keys[prefix_keys..]`
-    ///    (the suffix not already covered by upstream order).
-    /// 3. Append at most `k - emitted` rows from the sorted group
-    ///    to the output, then advance to the next group.
-    /// 4. Stop iteration entirely once `emitted == k`.
-    ///
-    /// **Caller contract**: rows MUST already be sorted by
-    /// `self.keys[..prefix_keys]`. Violating this produces wrong
-    /// results — the planner is responsible for verifying input
-    /// pathkey order before choosing this operator.
-    ///
-    /// When `prefix_keys == 0` this degenerates to a regular
-    /// top-k sort using `sort_rows` + truncate. When
-    /// `prefix_keys >= self.keys.len()` the input is already
-    /// fully ordered and the method just truncates.
     pub fn incremental_sort_top_k<R>(
         &self,
         rows: Vec<R>,
@@ -242,14 +161,12 @@ impl OrderBy {
         if k == 0 || rows.is_empty() {
             return Vec::new();
         }
-        // No prefix order known — fall back to full sort + truncate.
         if prefix_keys == 0 {
             let mut all = rows;
             self.sort_rows(&mut all, &get_value);
             all.truncate(k);
             return all;
         }
-        // Input is already fully ordered — just truncate.
         if prefix_keys >= self.keys.len() {
             let mut out = rows;
             out.truncate(k);
@@ -261,16 +178,11 @@ impl OrderBy {
         let mut out: Vec<R> = Vec::with_capacity(k);
         let mut group: Vec<R> = Vec::new();
 
-        // Closure to flush the current group into `out`, sorting
-        // by suffix keys first. Returns `true` when the budget is
-        // exhausted and the caller should stop iteration.
         let flush =
             |group: &mut Vec<R>, out: &mut Vec<R>, get_value: &dyn Fn(&R, &str) -> Value| -> bool {
                 if group.is_empty() {
                     return false;
                 }
-                // Sort the group by the suffix keys only — prefix is
-                // already equal across the whole group.
                 group.sort_by(|a, b| {
                     for key in suffix_keys {
                         let ord =
@@ -291,8 +203,6 @@ impl OrderBy {
                 out.len() >= k
             };
 
-        // Helper to compare two rows by prefix keys. Inline closure
-        // would shadow `get_value`; use an inner fn-style binding.
         let prefix_eq = |a: &R, b: &R| -> bool {
             for key in prefix_slice {
                 if key.compare(&get_value(a, &key.column), &get_value(b, &key.column))
@@ -304,8 +214,6 @@ impl OrderBy {
             true
         };
 
-        // Wrap get_value so the flush closure can take `&dyn Fn`.
-        // The wrapper has a stable address inside this function.
         let get_value_dyn: &dyn Fn(&R, &str) -> Value = &get_value;
 
         for row in rows {
@@ -316,28 +224,22 @@ impl OrderBy {
             }
             group.push(row);
         }
-        // Flush the final group.
         flush(&mut group, &mut out, get_value_dyn);
         out
     }
 
-    /// Get all referenced columns
     pub fn referenced_columns(&self) -> Vec<&str> {
         self.keys.iter().map(|k| k.column.as_str()).collect()
     }
 }
 
-/// Query limits (LIMIT and OFFSET)
 #[derive(Debug, Clone, Default)]
 pub struct QueryLimits {
-    /// Maximum number of rows to return
     pub limit: Option<usize>,
-    /// Number of rows to skip
     pub offset: usize,
 }
 
 impl QueryLimits {
-    /// Create with no limits
     pub fn none() -> Self {
         Self {
             limit: None,
@@ -345,19 +247,16 @@ impl QueryLimits {
         }
     }
 
-    /// Set limit
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = Some(n);
         self
     }
 
-    /// Set offset
     pub fn offset(mut self, n: usize) -> Self {
         self.offset = n;
         self
     }
 
-    /// Apply limits to a vector of results
     pub fn apply<T>(&self, mut items: Vec<T>) -> Vec<T> {
         if self.offset >= items.len() {
             return Vec::new();
@@ -372,7 +271,6 @@ impl QueryLimits {
         items.drain(start..end).collect()
     }
 
-    /// Apply limits to an iterator
     pub fn apply_iter<T: 'static, I: Iterator<Item = T> + 'static>(
         &self,
         iter: I,
@@ -384,7 +282,6 @@ impl QueryLimits {
         }
     }
 
-    /// Calculate the effective range for pagination
     pub fn range(&self, total: usize) -> std::ops::Range<usize> {
         let start = self.offset.min(total);
         let end = match self.limit {
@@ -395,18 +292,13 @@ impl QueryLimits {
     }
 }
 
-/// Top-K tracking structure for incremental sorting
 pub struct TopK<T> {
-    /// Maximum items to keep
     k: usize,
-    /// Items stored
     items: Vec<T>,
-    /// Comparison function
     compare: Box<dyn Fn(&T, &T) -> Ordering>,
 }
 
 impl<T> TopK<T> {
-    /// Create a new top-k tracker
     pub fn new<F>(k: usize, compare: F) -> Self
     where
         F: Fn(&T, &T) -> Ordering + 'static,
@@ -418,7 +310,6 @@ impl<T> TopK<T> {
         }
     }
 
-    /// Push an item, maintaining only top k
     pub fn push(&mut self, item: T) {
         self.items.push(item);
         self.items.sort_by(&self.compare);
@@ -427,22 +318,18 @@ impl<T> TopK<T> {
         }
     }
 
-    /// Get current items
     pub fn items(&self) -> &[T] {
         &self.items
     }
 
-    /// Take the items
     pub fn into_items(self) -> Vec<T> {
         self.items
     }
 
-    /// Number of items
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
-    /// Check if empty
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -516,7 +403,6 @@ mod tests {
     fn test_order_by_single() {
         let order = OrderBy::new().asc("age");
 
-        // Simple row type: (name, age)
         type Row = (String, i64);
         let get_value = |row: &Row, col: &str| -> Value {
             match col {
@@ -543,7 +429,7 @@ mod tests {
     fn test_order_by_multiple() {
         let order = OrderBy::new().asc("department").desc("salary");
 
-        type Row = (String, String, i64); // (name, department, salary)
+        type Row = (String, String, i64);
         let get_value = |row: &Row, col: &str| -> Value {
             match col {
                 "name" => Value::text(row.0.clone()),
@@ -562,30 +448,25 @@ mod tests {
 
         order.sort_rows(&mut rows, get_value);
 
-        // Engineering first (alphabetically), then by salary descending
-        assert_eq!(rows[0].0, "Bob"); // Eng, 120k
-        assert_eq!(rows[1].0, "Diana"); // Eng, 110k
-        assert_eq!(rows[2].0, "Alice"); // Eng, 100k
-        assert_eq!(rows[3].0, "Charlie"); // Sales, 90k
+        assert_eq!(rows[0].0, "Bob");
+        assert_eq!(rows[1].0, "Diana");
+        assert_eq!(rows[2].0, "Alice");
+        assert_eq!(rows[3].0, "Charlie");
     }
 
     #[test]
     fn test_query_limits_apply() {
         let items: Vec<i32> = (0..10).collect();
 
-        // Limit only
         let limited = QueryLimits::none().limit(3).apply(items.clone());
         assert_eq!(limited, vec![0, 1, 2]);
 
-        // Offset only
         let offset = QueryLimits::none().offset(3).apply(items.clone());
         assert_eq!(offset, vec![3, 4, 5, 6, 7, 8, 9]);
 
-        // Both
         let both = QueryLimits::none().offset(2).limit(3).apply(items.clone());
         assert_eq!(both, vec![2, 3, 4]);
 
-        // Offset beyond length
         let empty = QueryLimits::none().offset(20).apply(items.clone());
         assert!(empty.is_empty());
     }
@@ -595,8 +476,8 @@ mod tests {
         let limits = QueryLimits::none().offset(5).limit(10);
 
         assert_eq!(limits.range(100), 5..15);
-        assert_eq!(limits.range(8), 5..8); // Limit by total
-        assert_eq!(limits.range(3), 3..3); // Offset beyond total
+        assert_eq!(limits.range(8), 5..8);
+        assert_eq!(limits.range(3), 3..3);
     }
 
     #[test]
@@ -610,12 +491,12 @@ mod tests {
         topk.push(9);
 
         let items = topk.into_items();
-        assert_eq!(items, vec![1, 2, 5]); // Top 3 smallest
+        assert_eq!(items, vec![1, 2, 5]);
     }
 
     #[test]
     fn test_top_k_desc() {
-        let mut topk = TopK::new(3, |a: &i32, b: &i32| b.cmp(a)); // Reverse for largest
+        let mut topk = TopK::new(3, |a: &i32, b: &i32| b.cmp(a));
 
         topk.push(5);
         topk.push(2);
@@ -624,7 +505,7 @@ mod tests {
         topk.push(9);
 
         let items = topk.into_items();
-        assert_eq!(items, vec![9, 8, 5]); // Top 3 largest
+        assert_eq!(items, vec![9, 8, 5]);
     }
 
     #[test]
@@ -646,7 +527,6 @@ mod tests {
 
         let mut rows = vec![3, 1, 2];
         order.sort_rows(&mut rows, |r, _| Value::Integer(*r));
-        // Should not change order
         assert_eq!(rows, vec![3, 1, 2]);
     }
 
@@ -667,10 +547,9 @@ mod tests {
     fn test_sort_key_timestamp() {
         let key = SortKey::desc("created_at");
 
-        // Later timestamp should come first in desc order
         assert_eq!(
             key.compare(&Value::Timestamp(1000), &Value::Timestamp(500)),
-            Ordering::Less // 1000 is "smaller" in desc = comes first
+            Ordering::Less
         );
     }
 }

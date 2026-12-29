@@ -280,9 +280,6 @@ fn graph_contract_put(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
     })
 }
 
-// Handlers. Each route above binds one of these by fn pointer, so a
-// declared route always has a live handler behind it.
-
 fn graph_neighborhood(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_graph_neighborhood(req.body.to_vec()))
 }

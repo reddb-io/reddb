@@ -1,11 +1,3 @@
-//! `BatchFilter` — predicate evaluation on a columnar batch.
-//!
-//! Produces a bitmap of surviving rows, then hands it to
-//! [`ColumnBatch::take`]. The predicate surface intentionally
-//! handles the common shapes (compare column-to-literal, boolean
-//! combinators) without dragging the full SQL AST into the batch
-//! module.
-
 use std::ops::Range;
 
 use super::super::column_batch::{ColumnBatch, ColumnVector};
@@ -33,9 +25,6 @@ pub enum Literal {
 }
 
 impl Predicate {
-    /// Collect every distinct batch column index referenced by this predicate,
-    /// sorted in ascending order. Used by Polars-style lazy decoding so only
-    /// predicate columns are decompressed before row filtering.
     pub fn referenced_columns(&self) -> Vec<usize> {
         let mut cols = Vec::new();
         self.collect_columns(&mut cols);
@@ -62,8 +51,6 @@ impl Predicate {
         }
     }
 
-    /// Rewrite column indices according to `mapping` (`old_col -> Some(new_col)`).
-    /// Returns `None` if any referenced column is absent from `mapping`.
     pub fn remap_columns(&self, mapping: &[Option<usize>]) -> Option<Predicate> {
         match self {
             Predicate::Eq { column, value } => Some(Predicate::Eq {
@@ -110,12 +97,6 @@ impl Predicate {
     }
 }
 
-/// Compact selection vector of surviving row indices (`u32` offsets within a
-/// batch or morsel) for Polars-style late materialization.
-///
-/// Carrying surviving indices instead of immediately slicing every column lets
-/// downstream operators skip decoding non-predicate columns on empty blocks
-/// and materialize only surviving rows when selectivity is low.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionVector {
     indices: Vec<u32>,
@@ -123,7 +104,6 @@ pub struct SelectionVector {
 }
 
 impl SelectionVector {
-    /// Construct a selection vector selecting every row in `range`.
     pub fn all(range: Range<usize>) -> Self {
         let total_rows = range.end.saturating_sub(range.start);
         let indices = range.map(|i| i as u32).collect();
@@ -133,7 +113,6 @@ impl SelectionVector {
         }
     }
 
-    /// Construct an empty selection vector for a range of `total_rows`.
     pub fn empty(total_rows: usize) -> Self {
         Self {
             indices: Vec::new(),
@@ -141,7 +120,6 @@ impl SelectionVector {
         }
     }
 
-    /// Construct from pre-filtered row indices (sorted ascending).
     pub fn from_indices(indices: Vec<u32>, total_rows: usize) -> Self {
         Self {
             indices,
@@ -149,7 +127,6 @@ impl SelectionVector {
         }
     }
 
-    /// Build a compact selection vector from a boolean mask starting at `base_row`.
     pub fn from_mask(base_row: usize, mask: &[bool]) -> Self {
         let mut indices = Vec::new();
         for (offset, &keep) in mask.iter().enumerate() {
@@ -183,7 +160,6 @@ impl SelectionVector {
         self.total_rows
     }
 
-    /// Fraction of rows surviving (`0.0..=1.0`).
     #[inline]
     pub fn selectivity(&self) -> f64 {
         if self.total_rows == 0 {
@@ -193,12 +169,10 @@ impl SelectionVector {
         }
     }
 
-    /// Convert to `Vec<usize>` for [`ColumnBatch::take`].
     pub fn to_usize_indices(&self) -> Vec<usize> {
         self.indices.iter().map(|&i| i as usize).collect()
     }
 
-    /// Expand back into a boolean mask aligned to `base_row..(base_row + total_rows)`.
     pub fn to_local_mask(&self, base_row: usize) -> Vec<bool> {
         let mut mask = vec![false; self.total_rows];
         for &idx in &self.indices {
@@ -211,13 +185,6 @@ impl SelectionVector {
     }
 }
 
-/// Evaluate `predicate` over `range`, returning a compact [`SelectionVector`]
-/// of surviving absolute batch row indices.
-///
-/// For `Predicate::And`, evaluates children sequentially and short-circuits
-/// immediately once the active index list becomes empty — subsequent conjuncts
-/// only probe rows that survived earlier terms (Polars-style conjunctive
-/// active-set narrowing).
 pub fn evaluate_selection_vector(
     batch: &ColumnBatch,
     range: Range<usize>,
@@ -372,9 +339,6 @@ pub fn batch_filter(batch: &ColumnBatch, predicate: &Predicate) -> ColumnBatch {
     batch.take(&sel.to_usize_indices())
 }
 
-/// Evaluate `predicate` over the half-open row slice `range` of `batch`,
-/// returning a compact L2-resident boolean selection mask of length
-/// `end.saturating_sub(start)`. Zero batch copying.
 pub fn evaluate_predicate_range(
     batch: &ColumnBatch,
     range: Range<usize>,
@@ -644,7 +608,6 @@ mod tests {
         ]);
         assert_eq!(pred.referenced_columns(), vec![1]);
 
-        // Remap column 1 -> column 0 in a 1-column predicate-only sub-batch.
         let remapped = pred.remap_columns(&[None, Some(0)]).expect("remap ok");
         let sub_schema = Arc::new(b.schema.with_subset(&[1]));
         let sub_batch = ColumnBatch::new(sub_schema, vec![b.columns[1].clone()]);

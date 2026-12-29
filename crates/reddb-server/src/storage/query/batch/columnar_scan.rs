@@ -1,30 +1,3 @@
-//! Columnar chunk → `ColumnBatch` bridge (#856, PRD #850 Phase 2).
-//!
-//! Connects the sealed columnar **chunk** decode (`RDCC` `ColumnBlock`,
-//! #852) to the vectorised [`ColumnBatch`](super::ColumnBatch) reader that
-//! has lived self-contained in `storage/query/batch/` since the batch
-//! sprint. An analytical scan over a columnar `Metrics`/`TimeSeries` chunk
-//! now decodes straight into one typed [`ColumnVector`] per referenced
-//! column — the same column-at-a-time layout the batch operators consume —
-//! instead of the row-at-a-time `Vec<TimeSeriesPoint>` accumulation
-//! [`points_from_column_block`](crate::storage::timeseries::chunk::points_from_column_block)
-//! produces.
-//!
-//! Two properties are load-bearing for the Phase 2 gate:
-//!
-//! * **Parity.** The values materialised here are bit-for-bit the values the
-//!   row path materialises — the batch path reinterprets the *same* raw
-//!   little-endian column bytes [`read_column_block`] hands back. No second
-//!   decoder, no divergent rounding.
-//! * **Projection pushdown.** Only the columns named in `projection` are
-//!   decoded; unreferenced column streams are never run through the codec
-//!   chain (via [`read_column_block_projected`]). A scan that touches one
-//!   column out of N pays for one column.
-//!
-//! Scope: this is the read/decode wiring only. The live INSERT→seal runtime
-//! call-site is owned by #861; full operator vectorisation across the SQL
-//! executor is explicitly out of scope (PRD #850).
-
 use std::sync::Arc;
 
 use super::column_batch::{ColumnBatch, ColumnKind, ColumnVector, Field, Schema};
@@ -37,9 +10,6 @@ use crate::storage::unified::column_block::{
 };
 use reddb_types::types::DataType;
 
-/// Telemetry returned by Polars-style lazy columnar decoding (`M-17` Pillar 1),
-/// tracking how many non-predicate payload columns and empty blocks avoided
-/// codec decompression entirely.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LazyScanStats {
     pub blocks_scanned: usize,
@@ -64,19 +34,11 @@ impl LazyScanStats {
     }
 }
 
-/// Failures decoding a columnar chunk into a [`ColumnBatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColumnarScanError {
-    /// The underlying `RDCC` block was malformed (bad magic, CRC, directory…).
     Block(ColumnBlockError),
-    /// A requested column id was not present in the chunk's directory.
     MissingColumn(u32),
-    /// The column's logical type has no `ColumnBatch` representation
-    /// (the batch layer carries only Int64/Float64/Bool/Text). Carries the
-    /// `DataType::to_byte()` tag that was rejected.
     UnsupportedLogicalType(u8),
-    /// A fixed-width numeric stream's byte length was not a multiple of the
-    /// element width — the chunk is corrupt.
     RaggedStream { column_id: u32, len: usize },
 }
 
@@ -86,14 +48,8 @@ impl From<ColumnBlockError> for ColumnarScanError {
     }
 }
 
-/// Map a stored `RDCC` logical-type tag to the batch layer's column kind.
-/// The batch executor reasons over four physical kinds; every fixed-width
-/// integer-family type collapses to `Int64` (8-byte LE reinterpret) and the
-/// float types to `Float64`. `None` for any type the batch layer can't hold.
 fn kind_for_logical_type(tag: u8) -> Option<ColumnKind> {
     match DataType::from_byte(tag)? {
-        // 8-byte integer-family streams. Unsigned values are reinterpreted
-        // through the same little-endian bytes; the row path does the same.
         DataType::Integer
         | DataType::UnsignedInteger
         | DataType::Timestamp
@@ -105,8 +61,6 @@ fn kind_for_logical_type(tag: u8) -> Option<ColumnKind> {
     }
 }
 
-/// Decode the fixed-width numeric raw bytes of one column into a typed
-/// [`ColumnVector`]. Caller guarantees `kind` is a numeric kind.
 fn numeric_vector(
     column_id: u32,
     kind: &ColumnKind,
@@ -128,8 +82,6 @@ fn numeric_vector(
             data: le_bytes_to_f64_vec(raw, n),
             validity: None,
         },
-        // Bool/Text never reach here (the caller routes them away); keep the
-        // match exhaustive without inventing a decode.
         other => {
             return Err(ColumnarScanError::UnsupportedLogicalType(match other {
                 ColumnKind::Bool => DataType::Boolean.to_byte(),
@@ -140,14 +92,9 @@ fn numeric_vector(
     })
 }
 
-/// Convert a slice of little-endian 8-byte values to `Vec<i64>` (#962 fast path).
-/// On LE targets a single memcpy suffices; on BE each element is byte-swapped.
 fn le_bytes_to_i64_vec(raw: &[u8], n: usize) -> Vec<i64> {
     #[cfg(target_endian = "little")]
     {
-        // SAFETY: `raw` holds `n * 8` valid bytes. `Vec<i64>` is freshly allocated
-        // so source and destination never overlap. On LE platforms the bit pattern
-        // of LE-encoded i64 bytes equals the native i64 representation.
         let mut v: Vec<i64> = Vec::with_capacity(n);
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), v.as_mut_ptr() as *mut u8, n * 8);
@@ -161,13 +108,9 @@ fn le_bytes_to_i64_vec(raw: &[u8], n: usize) -> Vec<i64> {
         .collect()
 }
 
-/// Convert a slice of little-endian 8-byte values to `Vec<f64>` (#962 fast path).
 fn le_bytes_to_f64_vec(raw: &[u8], n: usize) -> Vec<f64> {
     #[cfg(target_endian = "little")]
     {
-        // SAFETY: same as `le_bytes_to_i64_vec`. Every 8-byte pattern is a valid
-        // f64 bit pattern (including NaN / ±inf / ±0), so no invalid values can
-        // be produced.
         let mut v: Vec<f64> = Vec::with_capacity(n);
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), v.as_mut_ptr() as *mut u8, n * 8);
@@ -181,29 +124,16 @@ fn le_bytes_to_f64_vec(raw: &[u8], n: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Reinterpret an aligned `Vec<u64>` as `Vec<i64>` without copying (#962).
-/// `u64` and `i64` share size (8) and alignment (8), so the allocation's
-/// layout is valid for `i64`; the bit pattern is the same little-endian
-/// representation [`numeric_vector`]'s byte path would have produced.
 fn u64_words_to_i64(v: Vec<u64>) -> Vec<i64> {
     let mut me = std::mem::ManuallyDrop::new(v);
-    // SAFETY: identical layout (size 8, align 8); ptr/len/cap come from a live
-    // `Vec<u64>` we forget, so no double-free and no realloc-type mismatch.
     unsafe { Vec::from_raw_parts(me.as_mut_ptr() as *mut i64, me.len(), me.capacity()) }
 }
 
-/// Reinterpret an aligned `Vec<u64>` as `Vec<f64>` without copying (#962).
-/// Every 64-bit pattern is a valid `f64` (incl. NaN / ±inf / ±0), identical to
-/// `f64::from_bits`, and the two types share size and alignment.
 fn u64_words_to_f64(v: Vec<u64>) -> Vec<f64> {
     let mut me = std::mem::ManuallyDrop::new(v);
-    // SAFETY: identical layout (size 8, align 8); see `u64_words_to_i64`.
     unsafe { Vec::from_raw_parts(me.as_mut_ptr() as *mut f64, me.len(), me.capacity()) }
 }
 
-/// Build a typed [`ColumnVector`] from a decoded column payload. The numeric
-/// fast path (`Words`) reinterprets the aligned `u64` buffer in place; the
-/// `Bytes` fallback copies through [`numeric_vector`].
 fn vector_for(
     column_id: u32,
     kind: &ColumnKind,
@@ -231,22 +161,6 @@ fn vector_for(
     }
 }
 
-/// Decode a sealed columnar chunk (`RDCC` bytes) into a [`ColumnBatch`],
-/// materialising **only** the columns in `projection` (by stable column id,
-/// in the given order). This is the vectorised counterpart to the
-/// row-at-a-time `points_from_column_block`: identical values, column-major
-/// layout, and unreferenced columns are never decoded.
-///
-/// Field names are synthesised as `col_{id}` — the `RDCC` block keys columns
-/// by stable id, not by name; the batch operators address columns by index
-/// or by the schema's `index_of`, so the synthetic name is purely a handle.
-///
-/// Errors if a requested id is absent ([`ColumnarScanError::MissingColumn`])
-/// or carries a logical type the batch layer can't represent
-/// ([`ColumnarScanError::UnsupportedLogicalType`]). Only numeric chunks
-/// (Metrics/TimeSeries timestamp+value) are exercised today; Bool/Text map
-/// to a kind but their stream decode is out of this slice's scope and is
-/// rejected rather than silently mis-decoded.
 pub fn column_batch_from_block(
     bytes: &[u8],
     projection: &[u32],
@@ -256,10 +170,6 @@ pub fn column_batch_from_block(
     let mut fields = Vec::with_capacity(projection.len());
     let mut columns = Vec::with_capacity(projection.len());
 
-    // Honour the caller's projection order (the projected reader returns
-    // columns in directory order, which may differ from the query order).
-    // `swap_remove` moves each column out so the typed `Vec<u64>` payload is
-    // reinterpreted in place rather than copied (#962).
     for &id in projection {
         let pos = decoded
             .iter()
@@ -286,18 +196,6 @@ pub fn column_batch_from_block(
     Ok(ColumnBatch::new(schema, columns))
 }
 
-/// Polars-style lazy columnar decoding / late materialization (`M-17` Pillar 1).
-///
-/// Decodes **only** the `RDCC` columns referenced by `predicate` first, builds
-/// a compact [`super::operators::filter::SelectionVector`], and:
-/// - if **zero** rows survive, immediately returns an empty [`ColumnBatch`]
-///   with the full projected schema **without decompressing any non-predicate
-///   payload columns**;
-/// - otherwise decodes the remaining projected payload columns and compacts
-///   every column down to the surviving row indices in exact `projection` order.
-///
-/// When `predicate` is `None` or references every projected column, falls back
-/// seamlessly to a single-pass decode + filter.
 pub fn column_batch_from_block_lazy(
     bytes: &[u8],
     projection: &[u32],
@@ -306,8 +204,6 @@ pub fn column_batch_from_block_lazy(
     let frame = reddb_file::decode_column_block_frame(bytes).map_err(ColumnBlockError::from)?;
     let row_count = frame.row_count as usize;
 
-    // Validate every requested column id and build full output schema from the
-    // directory alone — zero stream decompression yet.
     let mut fields = Vec::with_capacity(projection.len());
     for &id in projection {
         let dir = frame
@@ -368,8 +264,6 @@ pub fn column_batch_from_block_lazy(
         .filter(|&idx| idx < projection.len())
         .collect();
 
-    // If predicate references out-of-range column or covers every projected column,
-    // decode once and evaluate directly.
     if pred_pos.len() != pred.referenced_columns().len() || pred_pos.len() == projection.len() {
         let full = column_batch_from_block(bytes, projection)?;
         let sel = evaluate_selection_vector(&full, 0..full.len(), pred);
@@ -395,7 +289,6 @@ pub fn column_batch_from_block_lazy(
         ));
     }
 
-    // Phase 1: Decode ONLY predicate-referenced column IDs.
     let mut pred_col_ids: Vec<u32> = Vec::with_capacity(pred_pos.len());
     let mut mapping: Vec<Option<usize>> = vec![None; projection.len()];
     for &pos in &pred_pos {
@@ -415,13 +308,11 @@ pub fn column_batch_from_block_lazy(
         .remap_columns(&mapping)
         .expect("all predicate columns mapped");
 
-    // Phase 2: Evaluate compact SelectionVector on predicate-only batch.
     let sel = evaluate_selection_vector(&pred_batch, 0..pred_batch.len(), &remapped_pred);
     let payload_positions: Vec<usize> = (0..projection.len())
         .filter(|pos| mapping[*pos].is_none())
         .collect();
 
-    // Phase 3a: 0 surviving rows -> skip decompressing ALL payload columns!
     if sel.is_empty() {
         return Ok((
             ColumnBatch::empty(full_schema),
@@ -437,8 +328,6 @@ pub fn column_batch_from_block_lazy(
         ));
     }
 
-    // Phase 3b: Late materialization — decode only the non-predicate payload
-    // columns and compact onto surviving indices.
     let mut payload_col_ids: Vec<u32> = Vec::with_capacity(payload_positions.len());
     let mut payload_map: Vec<Option<usize>> = vec![None; projection.len()];
     for &pos in &payload_positions {
@@ -490,8 +379,6 @@ pub fn column_batch_from_block_lazy(
     ))
 }
 
-/// Extract a [`ChunkZoneMap`] for `column_id` directly from an `RDCC` block's
-/// `GranuleIndex` header without decompressing any column stream.
 fn rdcc_block_zone_map(
     bytes: &[u8],
     column_id: u32,
@@ -512,15 +399,6 @@ fn rdcc_block_zone_map(
     ))
 }
 
-/// Execute exact Top-K (`ORDER BY ... LIMIT [OFFSET]`) directly across sealed
-/// `RDCC` columnar blocks (`M-17` Pillars 1 + 3):
-///
-/// 1. Reads **only** each block's `GranuleIndex` zone-map header on the leading
-///    `ORDER BY` column (zero stream decompression).
-/// 2. Ranks blocks best-first so the global Top-K threshold tightens immediately.
-/// 3. **Occludes dominated `RDCC` blocks without decompressing them at all.**
-/// 4. Applies Polars-style lazy decoding ([`column_batch_from_block_lazy`]) to
-///    surviving blocks when a `WHERE` predicate is present.
 pub fn columnar_top_k_blocks(
     blocks: &[&[u8]],
     projection: &[u32],
@@ -540,7 +418,6 @@ pub fn columnar_top_k_blocks(
         .get(lead_key.column)
         .ok_or(ColumnarScanError::MissingColumn(lead_key.column as u32))?;
 
-    // Extract schema from block 0 directory (zero stream decompression).
     let first_frame =
         reddb_file::decode_column_block_frame(blocks[0]).map_err(ColumnBlockError::from)?;
     let mut fields = Vec::with_capacity(projection.len());
@@ -582,7 +459,6 @@ pub fn columnar_top_k_blocks(
         let (batch, block_lazy) =
             column_batch_from_block_lazy(blocks[block_idx], projection, predicate)?;
         lazy_stats.merge(block_lazy);
-        // Predicate was already applied during lazy decode -> pass None here.
         heap.push_chunk(&batch, block_idx, 0..batch.len(), None);
     }
 
@@ -590,15 +466,6 @@ pub fn columnar_top_k_blocks(
     Ok((result_batch, top_k_stats, lazy_stats))
 }
 
-/// Decode and aggregate multiple sealed `RDCC` columnar blocks in parallel
-/// using Umbra/DuckDB-style work-stealing morsels (`M-14` Pillar 5).
-///
-/// - Only the column IDs listed in `projection` are decoded from each block.
-/// - Single-block inputs delegate directly to [`super::parallel::morsel_parallel_aggregate`]
-///   so a single large `RDCC` block still partitions into L2-resident row morsels.
-/// - Multi-block inputs distribute block decoding, optional predicate filtering,
-///   and thread-local partial aggregation across `plan.workers` scoped threads
-///   with zero shared lock contention and one final deterministic merge.
 pub fn morsel_scan_and_aggregate_blocks(
     blocks: &[&[u8]],
     projection: &[u32],
@@ -749,11 +616,7 @@ mod tests {
         points_from_column_block, TimeSeriesChunk, COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID,
     };
 
-    /// Seal a synthetic columnar chunk of `n` points and return its `RDCC`
-    /// bytes — the same path Metrics/TimeSeries collections seal through.
     fn sealed_columnar_chunk(n: usize) -> Vec<u8> {
-        // `with_max_points` so large measurement chunks aren't capped by the
-        // default 1024-point auto-seal threshold.
         let mut chunk = TimeSeriesChunk::with_max_points("cpu.idle", Default::default(), n.max(1));
         for i in 0..n {
             assert!(chunk.append(
@@ -766,21 +629,18 @@ mod tests {
 
     #[test]
     fn scan_produces_results_through_the_column_batch_path() {
-        // AC1: a scan over a columnar chunk yields results via ColumnBatch.
         let block = sealed_columnar_chunk(300);
         let batch =
             column_batch_from_block(&block, &[COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID])
                 .expect("decode into ColumnBatch");
         assert_eq!(batch.len(), 300);
         assert_eq!(batch.schema.len(), 2);
-        // Timestamp column is Int64 (u64 reinterpret), value column is Float64.
         assert!(matches!(batch.columns[0], ColumnVector::Int64 { .. }));
         assert!(matches!(batch.columns[1], ColumnVector::Float64 { .. }));
     }
 
     #[test]
     fn batch_path_is_value_for_value_identical_to_the_row_path() {
-        // AC2: behavioural parity with the row-at-a-time path.
         let block = sealed_columnar_chunk(257);
         let row_points = points_from_column_block(&block).expect("row path");
         let batch =
@@ -789,7 +649,6 @@ mod tests {
 
         assert_eq!(batch.len(), row_points.len());
         for (i, p) in row_points.iter().enumerate() {
-            // u64 timestamp survives the i64 reinterpret round-trip.
             let ts = match &batch.columns[0] {
                 ColumnVector::Int64 { data, .. } => data[i] as u64,
                 _ => unreachable!(),
@@ -805,7 +664,6 @@ mod tests {
 
     #[test]
     fn projection_decodes_only_referenced_columns() {
-        // AC3: only the projected column is materialised.
         let block = sealed_columnar_chunk(128);
         let ts_only =
             column_batch_from_block(&block, &[COLUMNAR_TS_COLUMN_ID]).expect("ts-only projection");
@@ -823,8 +681,6 @@ mod tests {
     #[test]
     fn missing_column_is_an_error() {
         let block = sealed_columnar_chunk(16);
-        // `ColumnBatch` isn't `PartialEq`, so match on the error arm directly
-        // rather than comparing the whole `Result`.
         assert_eq!(
             column_batch_from_block(&block, &[42]).unwrap_err(),
             ColumnarScanError::MissingColumn(42)
@@ -833,19 +689,12 @@ mod tests {
 
     #[test]
     fn measured_row_vs_batch_decode_comparison() {
-        // AC4 (Phase 2 gate): record a measured comparison of the columnar
-        // batch decode vs the row-at-a-time decode over the same chunk.
-        // This test never asserts on timing (wall-clock is machine- and
-        // load-dependent and would be flaky); it asserts parity and prints
-        // the measurement so the Phase 2 go/no-go has a number to read. The
-        // figure is also captured in the issue envelope / commit message.
         use std::time::Instant;
 
         let n = 50_000;
         let block = sealed_columnar_chunk(n);
         let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
 
-        // Warm both paths once (codec setup, allocator) before timing.
         let _ = points_from_column_block(&block).unwrap();
         let _ = column_batch_from_block(&block, &projection).unwrap();
 
@@ -864,7 +713,6 @@ mod tests {
         }
         let batch_elapsed = t_batch.elapsed();
 
-        // Both paths see the same rows — the comparison is apples-to-apples.
         assert_eq!(row_rows, n);
         assert_eq!(batch_rows, n);
 
@@ -955,8 +803,6 @@ mod tests {
         let block = sealed_columnar_chunk(1_024);
         let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
 
-        // 1. Predicate rejects every row on column 0 (timestamp) -> payload
-        //    column 1 (value) is NEVER decoded!
         let empty_pred = Predicate::Lt {
             column: 0,
             value: Literal::Int64(1_000),
@@ -973,8 +819,6 @@ mod tests {
         assert_eq!(empty_stats.rows_scanned, 1_024);
         assert_eq!(empty_stats.rows_surviving, 0);
 
-        // 2. Selective predicate on column 1 -> late materializes column 0 only
-        //    for surviving rows and matches eager `batch_filter` bit-for-bit!
         let selective_pred = Predicate::GtEq {
             column: 1,
             value: Literal::Float64(96.25),
@@ -998,7 +842,6 @@ mod tests {
     fn columnar_top_k_blocks_occludes_dominated_rdcc_blocks_without_decoding() {
         use super::super::operators::top_k::{batch_top_k_with_zones, SortKeySpec};
 
-        // Seal 10 RDCC blocks with disjoint timestamp bands in scrambled order.
         let band_order: [u64; 10] = [5, 8, 1, 9, 0, 7, 3, 6, 2, 4];
         let mut owned_blocks = Vec::new();
         for &band in &band_order {
@@ -1025,7 +868,6 @@ mod tests {
         assert_eq!(lazy_stats.blocks_scanned, 1);
         assert_eq!(actual.len(), 15);
 
-        // Cross-check bit-for-bit against eager decode + batch_top_k_with_zones.
         let eager_batches: Vec<ColumnBatch> = block_refs
             .iter()
             .map(|b| column_batch_from_block(b, &projection).unwrap())

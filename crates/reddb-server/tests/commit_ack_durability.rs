@@ -53,8 +53,6 @@ fn create_commits(runtime: &RedDBRuntime) {
         .expect("valid primary setup or SQL statement");
 }
 
-/// The server reads the commit policy when it starts, so `setup` runs before a
-/// restart with `policy`.
 fn primary_restarted_with(
     folder: &tempfile::TempDir,
     policy: Option<&str>,
@@ -172,7 +170,6 @@ fn queue_ack_claims_no_replica_while_the_replication_log_fails() {
     }
     let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
     let replication = runtime.primary_replication().expect("primary replication");
-    // Records still on their way would open the file again.
     replication
         .sync_durable_projections()
         .expect("the records reach the files");
@@ -216,7 +213,6 @@ fn queue_ack_claims_no_replica_while_the_replication_log_fails() {
         .expect("stored on this server, as the default policy asks");
 }
 
-/// Send the frames over a RedWire connection and return the reply to the last one.
 fn redwire_reply(runtime: &RedDBRuntime, frames: &[Frame]) -> Frame {
     use reddb_wire::redwire::{
         build_auth_response_anonymous_payload, build_client_hello_frame, build_request_frame,
@@ -272,7 +268,6 @@ fn redwire_reply(runtime: &RedDBRuntime, frames: &[Frame]) -> Frame {
         })
 }
 
-/// A primary with the queue `jobs`, its group `workers` and two messages.
 fn primary_with_jobs() -> RedDBRuntime {
     let runtime = primary();
     create_jobs(&runtime);
@@ -289,7 +284,6 @@ fn create_jobs(runtime: &RedDBRuntime) {
     }
 }
 
-/// Read one message and build the binary acknowledgement for it.
 fn ack_frame(runtime: &RedDBRuntime) -> Frame {
     let delivered = runtime
         .execute_query("QUEUE READ jobs GROUP workers CONSUMER w COUNT 1")
@@ -309,7 +303,6 @@ fn ack_frame(runtime: &RedDBRuntime) -> Frame {
     reddb_wire::redwire::build_request_frame(3, MessageKind::QueueAck, payload).expect("frame")
 }
 
-/// The binary commands that write, except those that `QueryRequestExecutor` runs.
 fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
     use reddb_wire::legacy::WireValue;
     use reddb_wire::redwire::{
@@ -440,7 +433,6 @@ fn explicit_transaction_defers_ack_and_retains_its_strongest_policy_until_commit
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
     let runtime = primary();
-    // Creating the table is replicated too.
     let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -470,7 +462,6 @@ fn explicit_transaction_defers_ack_and_retains_its_strongest_policy_until_commit
             .len(),
         3
     );
-    // The completed transaction's override must not leak to the next write.
     executor
         .execute(QueryRequest::sql(
             "INSERT INTO commits (id) VALUES (4)",
@@ -484,7 +475,6 @@ fn rollback_discards_the_transaction_ack_requirement() {
     let _lock = ENV.lock().expect("environment lock");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let runtime = primary();
-    // Creating the table is replicated too.
     let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -515,7 +505,6 @@ fn unsupported_or_invalid_durability_is_rejected_before_mutation() {
     let _lock = ENV.lock().expect("environment lock");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let runtime = primary();
-    // Creating the table is replicated too.
     let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -608,7 +597,6 @@ fn commit_cannot_downgrade_the_transaction_policy() {
     let _lock = ENV.lock().expect("environment lock");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let runtime = primary();
-    // Creating the table is replicated too.
     let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -647,7 +635,6 @@ fn transaction_cannot_replace_ack_count_with_a_smaller_quorum() {
     runtime
         .execute_query("CREATE TABLE commits (id INT)")
         .expect("valid primary setup or SQL statement");
-    // Creating the table is replicated too.
     let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -669,7 +656,6 @@ fn transaction_cannot_replace_ack_count_with_a_smaller_quorum() {
         assert!(runtime.connection_in_transaction(9104));
         assert_eq!(runtime.primary_logical_head_lsn(), start);
     }
-    // One durable replica cannot satisfy the retained AckN(2) requirement.
     runtime
         .ack_primary_replica_lsn_and_prune("replica-a", start + 1, start + 1, 0, 0)
         .expect("valid primary setup or SQL statement");
@@ -762,7 +748,6 @@ fn b208_quorum_needs_enough_replicas_at_the_commit() {
     commit(first).expect("the earlier commit stays confirmed");
 }
 
-/// Replicas that confirm every commit until dropped.
 struct LiveReplicas {
     running: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -864,7 +849,6 @@ fn redwire_result(reply: Frame) -> Result<(), String> {
     }
 }
 
-/// Reads PostgreSQL messages until the server is ready and returns the error.
 async fn postgres_result(stream: &mut TcpStream) -> Result<(), String> {
     let mut result = Ok(());
     loop {
@@ -890,7 +874,6 @@ async fn postgres_insert(address: SocketAddr, id: usize) -> Result<(), String> {
         .expect("startup length");
     stream.write_all(&startup).await.expect("startup");
     postgres_result(&mut stream).await.expect("session");
-    // Parse, bind, execute and sync an unnamed statement.
     let parse = format!("\0INSERT INTO commits (id) VALUES ({id})\0\0\0");
     let messages: [(u8, &[u8]); 4] = [
         (b'P', parse.as_bytes()),
@@ -909,7 +892,6 @@ async fn postgres_insert(address: SocketAddr, id: usize) -> Result<(), String> {
     postgres_result(&mut stream).await
 }
 
-/// Starts every server and writes one row through each kind of write.
 async fn insert_on_every_protocol(
     runtime: &RedDBRuntime,
 ) -> Vec<(&'static str, Result<(), String>)> {
@@ -1004,8 +986,6 @@ async fn insert_on_every_protocol(
     ]
 }
 
-/// Runs one write per protocol and checks every answer. The server started
-/// with `policy`.
 fn check_every_protocol(policy: &str, runtime: &RedDBRuntime, confirmed: bool) {
     let servers = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -1023,7 +1003,6 @@ fn check_every_protocol(policy: &str, runtime: &RedDBRuntime, confirmed: bool) {
             ),
         }
     }
-    // An unconfirmed write is still committed on the primary.
     let rows = runtime
         .execute_query("SELECT id FROM commits")
         .expect("read rows");

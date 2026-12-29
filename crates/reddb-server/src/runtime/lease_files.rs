@@ -1,9 +1,3 @@
-//! Local files against the remote copy, at a start with a writer lease.
-//!
-//! The rules and the steps on disk are in `reddb_file::serverless`. This part
-//! fetches and checks the copy, keeps other processes out and tells the
-//! operator which copy is used.
-
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -18,39 +12,18 @@ use crate::runtime::serverless_wal_archive::{
 };
 use crate::storage::backend::{AtomicRemoteBackend, RemoteBackend};
 
-/// What the remote head names.
 #[derive(Clone, Copy)]
 pub(super) enum RemoteCopy<'a> {
-    /// One database file.
     Snapshot(&'a dyn RemoteBackend),
-    /// All files of a database, and the write log archived since.
     Generation(&'a dyn AtomicRemoteBackend),
 }
 
-/// Why the data folder can't be used for this start.
 #[derive(Debug)]
 pub(super) enum Refused {
-    /// It can't be written, has no room, or doesn't support file locks. A
-    /// server that keeps its files elsewhere can still start.
-    Folder {
-        why: String,
-        /// The folder can hold confirmed rows that are not in the remote copy.
-        newer_rows: bool,
-    },
-    /// Starting elsewhere would not help, or would hide confirmed rows.
+    Folder { why: String, newer_rows: bool },
     Start(String),
 }
 
-/// Make the data folder ready for a start with the remote head `head`: keep the
-/// local files, or replace them with the copy that `head` names.
-///
-/// `needs_folder`: this kind of server can only run in its data folder. It then
-/// opens the local files itself and reports what is wrong with them.
-///
-/// `newer_rows` of a refusal is set here only.
-///
-/// Returns where the archived write log of a generation continues. `None`: the
-/// local files are newer than the archive, so they start a new generation.
 pub(super) fn prepare_data_folder(
     copy: RemoteCopy<'_>,
     head: &ServerlessSnapshotHead,
@@ -97,13 +70,10 @@ fn prepare(
             .claim_id
             .as_ref()
             .is_some_and(|claim| state.claims.contains(claim));
-        // A claim that isn't in the head didn't succeed, so nothing was
-        // written after it.
         end = state.stream.filter(|_| {
             state.copy_of.as_ref() == Some(head)
                 && (!ours || state.has_nothing_of_its_own(data_path))
         });
-        // The head stays the same while its writer archives more.
         let more_archived = match end {
             Some(end) => archived_after(backend, head, end.last_lsn).map_err(Refused::Start)?,
             None => !ours,
@@ -216,7 +186,6 @@ fn prepare(
         );
         let elsewhere = temporary_copies(data_path);
         if !elsewhere.is_empty() {
-            // Up to v1.62.26 every restart with an archive ran in such a folder.
             notes.push_str(&format!(
                 ". Earlier starts left temporary folders behind, which CAN HOLD NEWER CONFIRMED \
                  ROWS: {}",
@@ -254,7 +223,6 @@ fn age_of_copy(created_at_ms: u64) -> String {
     format!("The remote copy was made {seconds} s ago")
 }
 
-/// Folders of starts that did not use the data folder.
 fn temporary_copies(data_path: &Path) -> Vec<String> {
     let name = reddb_file::layout::data_file_name(data_path);
     let mut folders: Vec<String> = std::fs::read_dir(reddb_file::host::temp_dir())
@@ -275,9 +243,6 @@ fn temporary_copies(data_path: &Path) -> Vec<String> {
     folders
 }
 
-/// A new process can start before the one it replaces has ended. That one may
-/// still publish its last rows, so wait for it before the remote head is read.
-/// `Err` when it is still there after `limit`.
 pub(super) fn wait_for_folder(data_path: &Path, limit: Duration) -> Result<(), String> {
     let start = Instant::now();
     let mut told = false;
@@ -296,15 +261,12 @@ pub(super) fn wait_for_folder(data_path: &Path, limit: Duration) -> Result<(), S
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            // Other problems are handled once the remote head is known.
             _ => break,
         }
     }
     Ok(())
 }
 
-/// Without a remote head there is nothing to continue an interrupted start
-/// with, and an empty database must not take the place of the local files.
 pub(super) fn refuse_unfinished(data_path: &Path) -> Result<(), String> {
     let Some(replacing) = load(data_path)?.and_then(|state| state.replacing) else {
         return Ok(());
@@ -324,7 +286,6 @@ pub(super) fn refuse_unfinished(data_path: &Path) -> Result<(), String> {
     ))
 }
 
-/// Some bytes more than a start writes before it takes the lease.
 fn try_to_write(data_path: &Path) -> std::io::Result<()> {
     let probe = serverless_incoming_path(data_path);
     let _ = std::fs::remove_file(&probe);
@@ -345,7 +306,6 @@ fn load(data_path: &Path) -> Result<Option<ServerlessLocalState>, String> {
     })
 }
 
-/// Store the generation and its archived write log next to the local files.
 fn fetch_generation(
     backend: &dyn AtomicRemoteBackend,
     head: &ServerlessSnapshotHead,
@@ -396,14 +356,11 @@ fn fetch_file(
     Ok((incoming, None))
 }
 
-/// Download the copy and make sure that it is a whole database file, before
-/// any local file is touched.
 fn fetch(backend: &dyn RemoteBackend, key: &str, to: &Path) -> Result<(), Refused> {
     let damaged = |err: String| Refused::Start(format!("it is damaged: {err}"));
     match backend.download(key, to) {
         Ok(true) => {}
         Ok(false) => return Err(Refused::Start("it does not exist".into())),
-        // A backend doesn't tell a lost connection from a full disk.
         Err(err) => return Err(folder(err.to_string())),
     }
     std::fs::OpenOptions::new()
@@ -441,13 +398,9 @@ fn fetch(backend: &dyn RemoteBackend, key: &str, to: &Path) -> Result<(), Refuse
     Ok(())
 }
 
-/// Keep other processes out of the folder while files are moved. The lock file
-/// is the one of an embedded writer. A paged writer holds the data file.
 fn lock_local_files(data_path: &Path) -> Result<LocalFilesLock, Refused> {
     let lock = |file: &std::fs::File| {
         file.try_lock().map_err(|err| match err {
-            // Not elsewhere either: that process can have confirmed rows that
-            // are not published yet.
             std::fs::TryLockError::WouldBlock => Refused::Start(format!(
                 "{} is already open for writing by another process",
                 data_path.display()
@@ -488,13 +441,10 @@ struct LocalFilesLock {
 
 impl Drop for LocalFilesLock {
     fn drop(&mut self) {
-        // While the lock is still held, as the embedded writer does.
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-/// The server sets up its log after this point, so the log alone would lose
-/// the message.
 pub(super) fn tell(message: &str) {
     if tracing::dispatcher::has_been_set() {
         tracing::warn!(target: "reddb::serverless::lease", "{message}");

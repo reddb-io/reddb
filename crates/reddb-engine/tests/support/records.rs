@@ -1,6 +1,3 @@
-//! Identical native/WASM assertions over the native record oracle.
-//! Borrowed lean document goldens include the body-field parity fix: they
-//! expose the same promoted fields and precedence as the owned lean reader.
 use crate::record_corpus;
 use reddb_engine::query::{records::*, unified::*};
 use reddb_engine::storage::entity::*;
@@ -21,8 +18,6 @@ fn fields(record: &UnifiedRecord) -> json::Value {
             .map(|(key, value)| (key.to_string(), value.to_json()))
             .collect(),
     );
-    // The oracle passed through the canonical JSON writer and reader. Apply
-    // that same normalization to floats/decimal JSON representations here.
     json::from_slice(&json::to_vec(&object).expect("record JSON")).expect("record JSON parsed")
 }
 
@@ -221,8 +216,6 @@ fn projection() {
         .expect("persisted positional row");
     assert_eq!(indexed.get("answer"), Some(&Value::Integer(42)));
     assert!(runtime_table_record_with_col_indices(&unhydrated, &columns, &[]).is_none());
-    // The map comes from the first columns of the table. A row that has a later
-    // column needs a lookup by name, and a name that no row has doesn't.
     let mut widened = schema_row.clone();
     if let EntityData::Row(row) = &mut widened.data {
         Arc::make_mut(row.schema.as_mut().expect("columnar schema")).push("added".into());

@@ -1,17 +1,6 @@
-//! RedDB Type System
-//!
-//! Defines the core data types supported by RedDB, including:
-//! - Primitive types (Integer, Float, Text, Blob, Boolean)
-//! - Network types (IpAddr, MacAddr)
-//! - Temporal types (Timestamp, Duration)
-//! - Vector types (for similarity search)
-//!
-//! All types support efficient binary serialization for storage.
-
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// Structured SQL type name used by the parser/analyzer boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlTypeName {
     pub name: String,
@@ -97,7 +86,6 @@ impl fmt::Display for SqlTypeName {
     }
 }
 
-/// Type modifiers used by SQL types like `DECIMAL(10)` or `ARRAY(TEXT)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeModifier {
     Number(u32),
@@ -199,195 +187,89 @@ fn split_type_modifiers(input: &str) -> Vec<String> {
     parts
 }
 
-/// Type identifier for column definitions
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum DataType {
-    /// Polymorphic / "any" placeholder. Used by function-catalog
-    /// signatures (e.g. `JSON_SET(json, path, value)` where `value`
-    /// accepts any scalar) so the resolver can skip concrete type
-    /// checking for that argument. Never appears in stored schemas.
     Unknown = 0,
-    /// Signed 64-bit integer
     Integer = 1,
-    /// Unsigned 64-bit integer
     UnsignedInteger = 2,
-    /// 64-bit floating point
     Float = 3,
-    /// Variable-length UTF-8 text
     Text = 4,
-    /// Variable-length binary data
     Blob = 5,
-    /// Boolean (true/false)
     Boolean = 6,
-    /// Unix timestamp (seconds since epoch)
     Timestamp = 7,
-    /// Duration in milliseconds
     Duration = 8,
-    /// IPv4 or IPv6 address
     IpAddr = 9,
-    /// MAC address (6 bytes)
     MacAddr = 10,
-    /// Fixed-dimension float vector (for similarity search)
     Vector = 11,
-    /// Nullable wrapper (stores inner type in high nibble)
     Nullable = 12,
-    /// JSON-like structured data
     Json = 13,
-    /// UUID (16 bytes)
     Uuid = 14,
-    /// Reference to a graph node (for unified queries)
     NodeRef = 15,
-    /// Reference to a graph edge
     EdgeRef = 16,
-    /// Reference to a vector in vector store
     VectorRef = 17,
-    /// Reference to a table row (table_id, row_id)
     RowRef = 18,
-    /// RGB color (3 bytes)
     Color = 19,
-    /// Email address (validated, stored lowercase)
     Email = 20,
-    /// URL (validated)
     Url = 21,
-    /// Phone number (stored as u64 digits)
     Phone = 22,
-    /// Semantic version (packed u32: major*1M + minor*1K + patch)
     Semver = 23,
-    /// CIDR notation (IPv4 u32 + prefix u8 = 5 bytes)
     Cidr = 24,
-    /// Date only (i32 days since Unix epoch, no time)
     Date = 25,
-    /// Time only (u32 milliseconds since midnight)
     Time = 26,
-    /// Fixed-point decimal (i64 with configurable precision)
     Decimal = 27,
-    /// Enumerated type (u8 index into variant list)
     Enum = 28,
-    /// Array of values (homogeneous)
     Array = 29,
-    /// Timestamp with millisecond precision (i64 ms since epoch)
     TimestampMs = 30,
-    /// IPv4 address (u32)
     Ipv4 = 31,
-    /// IPv6 address ([u8; 16])
     Ipv6 = 32,
-    /// Network subnet (ip u32 + mask u32)
     Subnet = 33,
-    /// TCP/UDP port number (u16)
     Port = 34,
-    /// Geographic latitude (i32 microdegrees)
     Latitude = 35,
-    /// Geographic longitude (i32 microdegrees)
     Longitude = 36,
-    /// Geographic point (lat i32 + lon i32)
     GeoPoint = 37,
-    /// ISO 3166-1 alpha-2 country code ([u8; 2])
     Country2 = 38,
-    /// ISO 3166-1 alpha-3 country code ([u8; 3])
     Country3 = 39,
-    /// ISO 639-1 language code ([u8; 2])
     Lang2 = 40,
-    /// IETF language tag, e.g. "pt-BR" ([u8; 5])
     Lang5 = 41,
-    /// ISO 4217 currency code ([u8; 3])
     Currency = 42,
-    /// RGBA color with alpha ([u8; 4])
     ColorAlpha = 43,
-    /// Signed 64-bit integer (alias for large numbers)
     BigInt = 44,
-    /// Reference to a KV pair (collection, key string)
     KeyRef = 45,
-    /// Reference to a document (collection, entity_id)
     DocRef = 46,
-    /// Reference to a table/collection by name
     TableRef = 47,
-    /// Reference to a physical storage page
     PageRef = 48,
-    /// Encrypted secret (AES-256-GCM ciphertext, keyed by vault AES key)
     Secret = 49,
-    /// Argon2id password hash
     Password = 50,
-    /// C3 TOAST: zstd-compressed UTF-8 text (> TOAST_THRESHOLD bytes).
-    /// In-memory representation is always `Value::Text` — compression is
-    /// transparent to all callers above the serialization layer.
     TextZstd = 51,
-    /// C3 TOAST: zstd-compressed binary blob (> TOAST_THRESHOLD bytes).
-    /// In-memory representation is always `Value::Blob`.
     BlobZstd = 52,
-    /// General asset code (fiat or crypto), validated and normalized uppercase text
     AssetCode = 53,
-    /// Monetary amount represented as minor units + scale + asset code
     Money = 54,
-    /// Exact JSON numeric literal stored as canonical decimal text
     DecimalText = 55,
-    /// Exact measured temperature with explicit C/F/K unit.
     Temperature = 56,
-    /// Validated five-field recurrence with an IANA time zone.
     Cron = 57,
 }
 
-/// Type categories used by the Fase 3 coercion resolver. Mirrors
-/// PostgreSQL's `pg_type.h` `typcategory` values. Types in the same
-/// category are candidates for implicit coercion; the preferred flag
-/// breaks ties when multiple candidates match an operator / function
-/// signature.
-///
-/// See the Fase 3 algorithm described in the roadmap file
-/// (`/home/cyber/.claude/plans/squishy-mixing-honey.md`, Parte 4)
-/// for the full candidate-selection heuristic. This enum is the
-/// decoupler that makes that algorithm tractable — without
-/// categories you'd need O(n²) pairwise coercion rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TypeCategory {
-    /// Integer, float, decimal — widening promotes int → float → numeric.
     Numeric,
-    /// Text, blob, enum labels — stringy families that freely coerce
-    /// to text via display.
     String,
-    /// Boolean only.
     Boolean,
-    /// Date, time, timestamp — temporal values that share arithmetic
-    /// (`date + interval`, `timestamp - timestamp`, etc.).
     DateTime,
-    /// Duration / interval.
     TimeSpan,
-    /// Array of any element type. The element's own category is
-    /// tracked on `DataType::Array` itself; this top-level marker
-    /// distinguishes array-typed operands from scalar ones.
     Array,
-    /// Network addresses (IPv4, IPv6, CIDR, subnet, MAC).
     Network,
-    /// Geographic / spatial types (lat / lon / geopoint).
     Geo,
-    /// Domain-typed values (email, URL, phone, semver, color, locale codes)
-    /// — these are all conceptually strings with extra validation, but
-    /// they get their own category so the coercion resolver can prefer
-    /// their native equality over `text` equality.
     Domain,
-    /// UUID — distinct category because neither string nor numeric
-    /// coercion makes sense.
     Uuid,
-    /// Encrypted / protected values (Secret, Password). Callers must
-    /// opt in to any coercion; the resolver treats this category as
-    /// opaque.
     Opaque,
-    /// Reference to another entity / page / table — opaque to the
-    /// expression layer.
     Reference,
-    /// Vector of floats.
     Vector,
-    /// Embedded JSON blob.
     Json,
-    /// Null / unknown — used as the sentinel for untyped literals
-    /// before the analyzer resolves a concrete type.
     Unknown,
 }
 
 impl DataType {
-    /// Return the coercion category this type belongs to. Used by
-    /// the Fase 3 operator / function resolver to group candidate
-    /// types when picking an overload.
     pub fn category(&self) -> TypeCategory {
         match self {
             DataType::Integer
@@ -442,27 +324,11 @@ impl DataType {
             DataType::Vector => TypeCategory::Vector,
             DataType::Json => TypeCategory::Json,
             DataType::Nullable | DataType::Unknown => TypeCategory::Unknown,
-            // C3 TOAST compressed variants — same category as their uncompressed originals.
-            // Callers see Value::Text / Value::Blob after decompression; the DataType is an
-            // on-disk-only detail.
             DataType::TextZstd => TypeCategory::String,
             DataType::BlobZstd => TypeCategory::String,
         }
     }
 
-    /// Is this type the *preferred* representative of its category?
-    /// When the Fase 3 resolver has two equally-good candidates after
-    /// exact-match counting, it picks the preferred one. Preferences
-    /// are:
-    ///
-    /// - Numeric: `Float` (highest precision, captures all integer
-    ///   values lossily for arithmetic purposes)
-    /// - String: `Text`
-    /// - DateTime: `TimestampMs` (milli precision beats second)
-    /// - Network: `IpAddr` (superset of Ipv4/Ipv6)
-    /// - Domain / Reference / Opaque / others: no preferred member
-    ///   (categories where every type is equally "native" so a tie
-    ///   means the user must be explicit).
     pub fn is_preferred(&self) -> bool {
         matches!(
             self,
@@ -477,12 +343,10 @@ impl DataType {
 }
 
 impl DataType {
-    /// Serialize type to byte
     pub fn to_byte(&self) -> u8 {
         *self as u8
     }
 
-    /// Deserialize type from byte
     pub fn from_byte(b: u8) -> Option<Self> {
         match b {
             1 => Some(DataType::Integer),
@@ -546,15 +410,10 @@ impl DataType {
         }
     }
 
-    /// Resolve a DataType from an SQL-level type name (case-insensitive).
-    /// Accepts short SQL aliases (INT → Integer, STRING → Text) plus the
-    /// canonical reddb names rendered by `Display`. Returns `None` for
-    /// unknown / unsupported names so callers can surface a parse error.
     pub fn from_sql_name(name: &str) -> Option<Self> {
         Self::from_sql_type_name(&SqlTypeName::parse_declared(name))
     }
 
-    /// Resolve a DataType from a parsed SQL type name.
     pub fn from_sql_type_name(sql_type: &SqlTypeName) -> Option<Self> {
         let n = sql_type.base_name();
         Some(match n.as_str() {
@@ -624,7 +483,6 @@ impl DataType {
         })
     }
 
-    /// Returns the fixed size in bytes if known, None for variable-length types
     pub fn fixed_size(&self) -> Option<usize> {
         match self {
             DataType::Integer => Some(8),
@@ -635,62 +493,59 @@ impl DataType {
             DataType::Duration => Some(8),
             DataType::MacAddr => Some(6),
             DataType::Uuid => Some(16),
-            // Variable-length types
             DataType::Text => None,
             DataType::Blob => None,
-            DataType::IpAddr => None, // 4 or 16 bytes
-            DataType::Vector => None, // depends on dimensions
+            DataType::IpAddr => None,
+            DataType::Vector => None,
             DataType::Nullable => None,
             DataType::Unknown => None,
             DataType::Json => None,
-            // Cross-references (variable-length IDs)
             DataType::NodeRef => None,
             DataType::EdgeRef => None,
-            DataType::VectorRef => Some(8),    // u64 vector ID
-            DataType::RowRef => None,          // table_id (varint) + row_id (u64)
-            DataType::Color => Some(3),        // RGB
-            DataType::Email => None,           // variable-length string
-            DataType::Url => None,             // variable-length string
-            DataType::Phone => Some(8),        // u64
-            DataType::Semver => Some(4),       // u32
-            DataType::Cidr => Some(5),         // u32 + u8
-            DataType::Date => Some(4),         // i32
-            DataType::Time => Some(4),         // u32
-            DataType::Decimal => Some(8),      // i64
-            DataType::DecimalText => None,     // variable-length exact decimal text
-            DataType::Enum => Some(1),         // u8
-            DataType::Array => None,           // variable-length
-            DataType::TimestampMs => Some(8),  // i64
-            DataType::Ipv4 => Some(4),         // u32
-            DataType::Ipv6 => Some(16),        // [u8; 16]
-            DataType::Subnet => Some(8),       // u32 + u32
-            DataType::Port => Some(2),         // u16
-            DataType::Latitude => Some(4),     // i32
-            DataType::Longitude => Some(4),    // i32
-            DataType::GeoPoint => Some(8),     // i32 + i32
-            DataType::Country2 => Some(2),     // [u8; 2]
-            DataType::Country3 => Some(3),     // [u8; 3]
-            DataType::Lang2 => Some(2),        // [u8; 2]
-            DataType::Lang5 => Some(5),        // [u8; 5]
-            DataType::Currency => Some(3),     // [u8; 3]
-            DataType::ColorAlpha => Some(4),   // [u8; 4]
-            DataType::BigInt => Some(8),       // i64
-            DataType::AssetCode => None,       // variable-length normalized code
-            DataType::Temperature => Some(10), // unit + scale + i64 minor units
-            DataType::Cron => None,            // variable-length expression and time zone
-            DataType::Money => None,           // variable-length asset + scale + i64
-            DataType::KeyRef => None,          // variable-length (collection + key)
-            DataType::DocRef => None,          // variable-length (collection + u64)
-            DataType::TableRef => None,        // variable-length (table name)
-            DataType::PageRef => Some(4),      // u32
-            DataType::Secret => None,          // variable-length ciphertext
-            DataType::Password => None,        // variable-length hash string
-            DataType::TextZstd => None,        // variable-length compressed text
-            DataType::BlobZstd => None,        // variable-length compressed blob
+            DataType::VectorRef => Some(8),
+            DataType::RowRef => None,
+            DataType::Color => Some(3),
+            DataType::Email => None,
+            DataType::Url => None,
+            DataType::Phone => Some(8),
+            DataType::Semver => Some(4),
+            DataType::Cidr => Some(5),
+            DataType::Date => Some(4),
+            DataType::Time => Some(4),
+            DataType::Decimal => Some(8),
+            DataType::DecimalText => None,
+            DataType::Enum => Some(1),
+            DataType::Array => None,
+            DataType::TimestampMs => Some(8),
+            DataType::Ipv4 => Some(4),
+            DataType::Ipv6 => Some(16),
+            DataType::Subnet => Some(8),
+            DataType::Port => Some(2),
+            DataType::Latitude => Some(4),
+            DataType::Longitude => Some(4),
+            DataType::GeoPoint => Some(8),
+            DataType::Country2 => Some(2),
+            DataType::Country3 => Some(3),
+            DataType::Lang2 => Some(2),
+            DataType::Lang5 => Some(5),
+            DataType::Currency => Some(3),
+            DataType::ColorAlpha => Some(4),
+            DataType::BigInt => Some(8),
+            DataType::AssetCode => None,
+            DataType::Temperature => Some(10),
+            DataType::Cron => None,
+            DataType::Money => None,
+            DataType::KeyRef => None,
+            DataType::DocRef => None,
+            DataType::TableRef => None,
+            DataType::PageRef => Some(4),
+            DataType::Secret => None,
+            DataType::Password => None,
+            DataType::TextZstd => None,
+            DataType::BlobZstd => None,
         }
     }
 
-    /// Check if this type supports indexing
     pub fn is_indexable(&self) -> bool {
         matches!(
             self,
@@ -735,7 +590,6 @@ impl DataType {
         )
     }
 
-    /// Check if this type supports ordering
     pub fn is_orderable(&self) -> bool {
         matches!(
             self,
@@ -819,14 +673,12 @@ impl fmt::Display for DataType {
             DataType::PageRef => write!(f, "PAGE_REF"),
             DataType::Secret => write!(f, "SECRET"),
             DataType::Password => write!(f, "PASSWORD"),
-            DataType::TextZstd => write!(f, "TEXT"), // presents as TEXT externally
-            DataType::BlobZstd => write!(f, "BLOB"), // presents as BLOB externally
+            DataType::TextZstd => write!(f, "TEXT"),
+            DataType::BlobZstd => write!(f, "BLOB"),
         }
     }
 }
 
-/// Boxed payload for [`Value::Money`] so rare monetary values do not inflate
-/// every [`Value`] cell in rows and query results.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MoneyValue {
     pub asset_code: String,
@@ -834,134 +686,69 @@ pub struct MoneyValue {
     pub scale: u8,
 }
 
-/// A typed value that can be stored in RedDB
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    /// Null value
     Null,
-    /// Signed 64-bit integer
     Integer(i64),
-    /// Unsigned 64-bit integer
     UnsignedInteger(u64),
-    /// 64-bit floating point
     Float(f64),
-    /// UTF-8 text
     Text(std::sync::Arc<str>),
-    /// Binary data
     Blob(Vec<u8>),
-    /// Boolean
     Boolean(bool),
-    /// Unix timestamp (seconds)
     Timestamp(i64),
-    /// Duration in milliseconds
     Duration(i64),
-    /// IP address (v4 or v6)
     IpAddr(IpAddr),
-    /// MAC address
     MacAddr([u8; 6]),
-    /// Float vector for similarity search
     Vector(Vec<f32>),
-    /// JSON-like structured data (stored as bytes)
     Json(Vec<u8>),
-    /// UUID
     Uuid([u8; 16]),
-    /// Graph node reference (node ID string)
     NodeRef(String),
-    /// Graph edge reference (edge ID string)
     EdgeRef(String),
-    /// Vector store reference (collection, vector ID)
     VectorRef(std::sync::Arc<str>, u64),
-    /// Table row reference (table name, row ID)
     RowRef(std::sync::Arc<str>, u64),
-    /// RGB color
     Color([u8; 3]),
-    /// Email (stored lowercase, validated)
     Email(String),
-    /// URL (validated)
     Url(String),
-    /// Phone as digits (e.g., +5511999 -> 5511999u64)
     Phone(u64),
-    /// Semantic version packed as u32
     Semver(u32),
-    /// CIDR (ip as u32, prefix as u8)
     Cidr(u32, u8),
-    /// Date as days since Unix epoch
     Date(i32),
-    /// Time as milliseconds since midnight
     Time(u32),
-    /// Fixed-point decimal (value * 10^precision)
     Decimal(i64),
-    /// Exact JSON numeric literal stored as decimal text
     DecimalText(String),
-    /// Enum variant index
     EnumValue(u8),
-    /// Homogeneous array
     Array(Vec<Value>),
-    /// Timestamp in milliseconds since epoch
     TimestampMs(i64),
-    /// IPv4 as u32
     Ipv4(u32),
-    /// IPv6 as 16 bytes
     Ipv6([u8; 16]),
-    /// Subnet: ip(u32) + mask(u32)
     Subnet(u32, u32),
-    /// Port number
     Port(u16),
-    /// Latitude in microdegrees (degrees * 1_000_000)
     Latitude(i32),
-    /// Longitude in microdegrees
     Longitude(i32),
-    /// GeoPoint (lat, lon) in microdegrees
     GeoPoint(i32, i32),
-    /// ISO country code 2-letter
     Country2([u8; 2]),
-    /// ISO country code 3-letter
     Country3([u8; 3]),
-    /// Language code 2-letter
     Lang2([u8; 2]),
-    /// Language tag 5-char (e.g., "pt-BR")
     Lang5([u8; 5]),
-    /// Currency code 3-letter
     Currency([u8; 3]),
-    /// General asset code, normalized uppercase text
     AssetCode(String),
-    /// Exact measured temperature retaining its input unit and decimal scale.
     Temperature(crate::Temperature),
-    /// Monetary amount stored as integer minor units plus explicit scale and asset code
     Money(Box<MoneyValue>),
-    /// RGBA color with alpha
     ColorAlpha([u8; 4]),
-    /// Big integer (same as Integer but with distinct type for schema clarity)
     BigInt(i64),
-    /// Reference to a KV pair (collection, key)
     KeyRef(Box<(String, String)>),
-    /// Reference to a document (collection, entity_id)
     DocRef(std::sync::Arc<str>, u64),
-    /// Reference to a table/collection by name
     TableRef(String),
-    /// Reference to a physical storage page (page_id)
     PageRef(u32),
-    /// Encrypted secret (AES-256-GCM ciphertext bytes: nonce + ciphertext + tag)
     Secret(Vec<u8>),
-    /// Argon2id password hash string
     Password(String),
-    /// Validated recurrence with a resolved IANA time zone.
     Cron(std::sync::Arc<crate::CronSchedule>),
 }
 
-/// Manual `Eq` impl: consistent with the manual `Hash` impl below.
-/// Float NaN is treated as equal to itself (bit-level equality) so that
-/// `Value` can be used in `HashSet<Value>` for IN-list optimizations.
-/// This diverges from IEEE 754 but is safe for SQL query evaluation.
 impl Eq for Value {}
 
-/// Manual `Hash` impl for `Value`.
-/// - Floats: use `f64.to_bits()` so the invariant `a == b → hash(a) == hash(b)` holds.
-/// - Arrays / nested values: hash each element recursively.
-/// - All other variants: delegate to the byte-level representation.
 impl std::hash::Hash for Value {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Discriminant first — ensures different variants never collide
         std::mem::discriminant(self).hash(state);
         match self {
             Value::Temperature(v) => v.hash(state),
@@ -1058,8 +845,6 @@ impl std::hash::Hash for Value {
     }
 }
 
-/// Four entries per bucket let colliding short values coexist without
-/// increasing the 128-slot thread-local cache or probing unboundedly.
 const SHORT_TEXT_INTERN_MAX_LEN: usize = 16;
 const SHORT_TEXT_BUCKETS: usize = 32;
 const SHORT_TEXT_WAYS: usize = 4;
@@ -1091,7 +876,6 @@ fn intern_short_text(text: impl AsRef<str> + Into<std::sync::Arc<str>>) -> std::
                 return std::sync::Arc::clone(existing);
             }
         }
-        // FIFO within this bucket. Hits never move or reallocate entries.
         let shared = text.into();
         bucket.rotate_right(1);
         bucket[0] = Some(std::sync::Arc::clone(&shared));
@@ -1100,11 +884,6 @@ fn intern_short_text(text: impl AsRef<str> + Into<std::sync::Arc<str>>) -> std::
 }
 
 impl Value {
-    /// Construct a `Value::Text` from anything that can produce an
-    /// `Arc<str>` — `String`, `&str`, or an existing `Arc<str>`.
-    /// Short strings (`<= 16` bytes) are deduplicated through a fixed-size
-    /// 128-slot thread-local cache so repeated status/plan/region values share
-    /// a single `Arc<str>` allocation across rows.
     #[inline]
     pub fn text(s: impl Into<std::sync::Arc<str>>) -> Self {
         let arc: std::sync::Arc<str> = s.into();
@@ -1115,8 +894,6 @@ impl Value {
         }
     }
 
-    /// Zero-allocation-on-hit variant of [`Self::text`] for borrowed `&str`
-    /// decode paths (binary codec, PGWire `COPY`).
     #[inline]
     pub fn text_str(s: &str) -> Self {
         if s.len() <= SHORT_TEXT_INTERN_MAX_LEN {
@@ -1126,7 +903,6 @@ impl Value {
         }
     }
 
-    /// Construct a boxed [`Value::Money`] payload.
     #[inline]
     pub fn money(asset_code: impl Into<String>, minor_units: i64, scale: u8) -> Self {
         Value::Money(Box::new(MoneyValue {
@@ -1136,13 +912,11 @@ impl Value {
         }))
     }
 
-    /// Construct a boxed [`Value::KeyRef`] payload.
     #[inline]
     pub fn key_ref(collection: impl Into<String>, key: impl Into<String>) -> Self {
         Value::KeyRef(Box::new((collection.into(), key.into())))
     }
 
-    /// Get the data type of this value
     pub fn data_type(&self) -> DataType {
         match self {
             Value::Null => DataType::Nullable,
@@ -1203,32 +977,20 @@ impl Value {
         }
     }
 
-    /// Check if value is null
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
 
-    /// Serialize value to bytes.
-    ///
-    /// Delegates to [`super::value_codec::encode`] — the registry
-    /// module owns every variant's byte layout. See `value_codec`
-    /// for the full format spec.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         super::value_codec::encode(self, &mut buf);
         buf
     }
 
-    /// Deserialize value from bytes.
-    ///
-    /// Delegates to [`super::value_codec::decode`].
     pub fn from_bytes(data: &[u8]) -> Result<(Self, usize), ValueError> {
         super::value_codec::decode(data)
     }
 
-    /// Admit encoded input and conservative decoded allocations before parsing.
-    /// The caller must separately reserve this allowance in its shared memory
-    /// pool and retain that reservation for the resulting value's lifetime.
     pub fn from_bytes_with_limit(
         data: &[u8],
         limit_bytes: usize,
@@ -1236,9 +998,6 @@ impl Value {
         super::value_codec::decode_with_limit(data, limit_bytes)
     }
 
-    /// Decode against a caller-owned, conservative allocation allowance. A
-    /// successful decode subtracts its preflight usage; failures leave it intact.
-    /// This local allowance does not reserve memory in the runtime's shared pool.
     pub fn from_bytes_with_budget(
         data: &[u8],
         remaining_bytes: &mut usize,
@@ -1246,7 +1005,6 @@ impl Value {
         super::value_codec::decode_with_budget(data, remaining_bytes)
     }
 
-    /// Try to convert to i64
     pub fn as_integer(&self) -> Option<i64> {
         match self {
             Value::Integer(v) | Value::BigInt(v) => Some(*v),
@@ -1263,7 +1021,6 @@ impl Value {
         }
     }
 
-    /// Try to convert to f64
     pub fn as_float(&self) -> Option<f64> {
         match self {
             Value::Float(v) => Some(*v),
@@ -1273,7 +1030,6 @@ impl Value {
         }
     }
 
-    /// Try to convert to string reference
     pub fn as_text(&self) -> Option<&str> {
         match self {
             Value::Text(s) => Some(s),
@@ -1281,7 +1037,6 @@ impl Value {
         }
     }
 
-    /// Try to convert to bool
     pub fn as_boolean(&self) -> Option<bool> {
         match self {
             Value::Boolean(v) => Some(*v),
@@ -1289,7 +1044,6 @@ impl Value {
         }
     }
 
-    /// Try to convert to IpAddr
     pub fn as_ip_addr(&self) -> Option<IpAddr> {
         match self {
             Value::IpAddr(addr) => Some(*addr),
@@ -1297,7 +1051,6 @@ impl Value {
         }
     }
 
-    /// Try to convert to vector reference
     pub fn as_vector(&self) -> Option<&[f32]> {
         match self {
             Value::Vector(v) => Some(v),
@@ -1305,7 +1058,6 @@ impl Value {
         }
     }
 
-    /// Human-readable display string for rich types
     pub fn display_string(&self) -> String {
         match self {
             Value::Color([r, g, b]) => format!("#{:02X}{:02X}{:02X}", r, g, b),
@@ -1379,7 +1131,6 @@ impl Value {
                     (ip >> 8) & 0xFF,
                     ip & 0xFF
                 );
-                // Convert mask to prefix length if possible
                 let prefix = mask.leading_ones();
                 if prefix < 32 && (*mask << prefix) == 0 || prefix == 32 {
                     format!("{}/{}", ip_str, prefix)
@@ -1423,9 +1174,6 @@ impl Value {
         }
     }
 
-    /// Plain text coercion for string-producing SQL operators.
-    ///
-    /// Unlike `Display`, this does not render `Text` as a SQL literal.
     pub fn plain_text(&self) -> String {
         match self {
             Value::Text(text) => text.to_string(),
@@ -1438,30 +1186,14 @@ impl Value {
     }
 }
 
-/// The fixed scale of [`Value::Decimal`].
-///
-/// `Value::Decimal(i64)` stores `value * 10^DECIMAL_SCALE` and carries no scale
-/// of its own. Four is not a free choice — it is already the scale the write
-/// side parses at (`coerce::parse_decimal`), the render side formats at
-/// (`display_string`, `Display`), and, load-bearingly, the scale that
-/// comparison and ordering assume (`value_compare`). Reads must agree with all
-/// of them.
 pub const DECIMAL_SCALE: u8 = 4;
 
-/// `value` without its fraction, or `None` when an `i64` can't hold it.
-/// `value as i64` gives the nearest `i64` then, which is a wrong number.
 pub fn f64_to_i64(value: f64) -> Option<i64> {
     crate::utils::json::I64_RANGE
         .contains(&value)
         .then_some(value as i64)
 }
 
-/// Convert a [`Value::Decimal`] payload to its true numeric value.
-///
-/// The single authority for that conversion. It used to be open-coded at nine
-/// call sites, four dividing by `10^4` and five casting raw, which made
-/// `SUM`/`AVG` over a `DECIMAL` column differ by four orders of magnitude
-/// depending on which aggregate route the planner picked (#2058).
 pub fn decimal_to_f64(value: i64) -> f64 {
     value as f64 / 10_i64.pow(DECIMAL_SCALE as u32) as f64
 }
@@ -1652,30 +1384,25 @@ impl fmt::Display for Value {
     }
 }
 
-/// Errors that can occur during value operations
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValueError {
-    /// No data to parse
     EmptyData,
-    /// Invalid type byte
     InvalidType(u8),
-    /// Data was truncated
     TruncatedData,
-    /// Invalid UTF-8 in text
     InvalidUtf8,
-    /// Invalid IP version byte
     InvalidIpVersion(u8),
-    /// Varint overflow
     VarintOverflow,
-    /// Input plus decoded allocations exceed the caller's read allowance.
     ReadLimitExceeded {
         required_bytes: usize,
         limit_bytes: usize,
     },
-    /// Nested arrays exceed the same depth accepted by JSON input.
-    NestingLimitExceeded { maximum: u32 },
-    /// Type mismatch
-    TypeMismatch { expected: DataType, found: DataType },
+    NestingLimitExceeded {
+        maximum: u32,
+    },
+    TypeMismatch {
+        expected: DataType,
+        found: DataType,
+    },
 }
 
 impl fmt::Display for ValueError {
@@ -1706,7 +1433,6 @@ impl fmt::Display for ValueError {
 
 impl std::error::Error for ValueError {}
 
-/// Write a variable-length integer (LEB128 encoding)
 pub(super) fn write_varint(buf: &mut Vec<u8>, mut value: u64) {
     loop {
         let mut byte = (value & 0x7F) as u8;
@@ -1721,7 +1447,6 @@ pub(super) fn write_varint(buf: &mut Vec<u8>, mut value: u64) {
     }
 }
 
-/// Read a variable-length integer (LEB128 encoding)
 pub(super) fn read_varint(data: &[u8]) -> Result<(u64, usize), ValueError> {
     let mut result: u64 = 0;
     let mut shift = 0;
@@ -1749,13 +1474,11 @@ pub(super) fn read_varint(data: &[u8]) -> Result<(u64, usize), ValueError> {
     Ok((result, offset))
 }
 
-/// Convert days since Unix epoch back to YYYY-MM-DD (Howard Hinnant's civil_from_days)
 fn format_civil_date(days: i32) -> String {
     let (year, month, day) = civil_date_from_days(i64::from(days));
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Gregorian date in UTC for a signed Unix timestamp in seconds.
 pub fn unix_seconds_to_civil_date(seconds: i64) -> (i64, u32, u32) {
     civil_date_from_days(seconds.div_euclid(86_400))
 }
@@ -1774,56 +1497,45 @@ fn civil_date_from_days(days: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-/// A row of values (tuple)
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     values: Vec<Value>,
 }
 
 impl Row {
-    /// Create a new row from values
     pub fn new(values: Vec<Value>) -> Self {
         Self { values }
     }
 
-    /// Get value at index
     pub fn get(&self, index: usize) -> Option<&Value> {
         self.values.get(index)
     }
 
-    /// Get number of columns
     pub fn len(&self) -> usize {
         self.values.len()
     }
 
-    /// Check if row is empty
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
 
-    /// Iterate over values
     pub fn iter(&self) -> impl Iterator<Item = &Value> {
         self.values.iter()
     }
 
-    /// Get slice of all values
     pub fn values(&self) -> &[Value] {
         &self.values
     }
 
-    /// Convert to owned values
     pub fn into_values(self) -> Vec<Value> {
         self.values
     }
 
-    /// Serialize row to bytes
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
 
-        // Number of columns
         write_varint(&mut buf, self.values.len() as u64);
 
-        // Each value
         for value in &self.values {
             let value_bytes = value.to_bytes();
             buf.extend_from_slice(&value_bytes);
@@ -1832,7 +1544,6 @@ impl Row {
         buf
     }
 
-    /// Deserialize row from bytes
     pub fn from_bytes(data: &[u8]) -> Result<(Self, usize), ValueError> {
         if data.is_empty() {
             return Err(ValueError::EmptyData);
@@ -1958,7 +1669,6 @@ mod tests {
     fn short_text_collisions_share_storage_until_eviction() {
         use std::sync::Arc;
 
-        // All five keys collide even with the original seven-bit hash index.
         let keys = ["tag81", "tag146", "tag252", "tag533", "tag829"];
         let shared = keys[..4]
             .iter()
@@ -2229,7 +1939,6 @@ mod tests {
 
     #[test]
     fn test_value_cidr_roundtrip() {
-        // 10.0.0.0/8
         let ip: u32 = 10 << 24;
         let value = Value::Cidr(ip, 8);
         let bytes = value.to_bytes();
@@ -2241,8 +1950,7 @@ mod tests {
 
     #[test]
     fn test_value_date_roundtrip() {
-        // 2024-01-15 -> some days since epoch
-        let value = Value::Date(19738); // approximately 2024-01-15
+        let value = Value::Date(19738);
         let bytes = value.to_bytes();
         let (recovered, size) = Value::from_bytes(&bytes).unwrap();
         assert_eq!(value, recovered);
@@ -2251,7 +1959,6 @@ mod tests {
 
     #[test]
     fn test_value_time_roundtrip() {
-        // 14:30:00 -> (14*3600 + 30*60) * 1000 = 52_200_000
         let value = Value::Time(52_200_000);
         let bytes = value.to_bytes();
         let (recovered, size) = Value::from_bytes(&bytes).unwrap();
@@ -2262,7 +1969,6 @@ mod tests {
 
     #[test]
     fn test_value_decimal_roundtrip() {
-        // 123.4567 * 10000 = 1234567
         let value = Value::Decimal(1_234_567);
         let bytes = value.to_bytes();
         let (recovered, size) = Value::from_bytes(&bytes).unwrap();
@@ -2308,14 +2014,12 @@ mod tests {
 
     #[test]
     fn test_value_date_display_epoch() {
-        // Day 0 = 1970-01-01
         let value = Value::Date(0);
         assert_eq!(value.display_string(), "1970-01-01");
     }
 
     #[test]
     fn test_new_datatype_properties() {
-        // Fixed sizes
         assert_eq!(DataType::Color.fixed_size(), Some(3));
         assert_eq!(DataType::Phone.fixed_size(), Some(8));
         assert_eq!(DataType::Semver.fixed_size(), Some(4));
@@ -2328,14 +2032,12 @@ mod tests {
         assert_eq!(DataType::Url.fixed_size(), None);
         assert_eq!(DataType::Array.fixed_size(), None);
 
-        // Indexable
         assert!(DataType::Email.is_indexable());
         assert!(DataType::Date.is_indexable());
         assert!(DataType::Decimal.is_indexable());
         assert!(!DataType::Color.is_indexable());
         assert!(!DataType::Array.is_indexable());
 
-        // Orderable
         assert!(DataType::Date.is_orderable());
         assert!(DataType::Time.is_orderable());
         assert!(DataType::Decimal.is_orderable());
@@ -2350,7 +2052,7 @@ mod tests {
             Value::Color([0xAA, 0xBB, 0xCC]),
             Value::Email("test@example.com".to_string()),
             Value::Phone(1234567890),
-            Value::Semver(2_003_001), // 2.3.1
+            Value::Semver(2_003_001),
             Value::Date(19738),
             Value::EnumValue(1),
         ]);
@@ -2360,8 +2062,6 @@ mod tests {
         assert_eq!(row, recovered);
         assert_eq!(size, bytes.len());
     }
-
-    // --- New type serialization roundtrips ---
 
     #[test]
     fn test_value_timestamp_ms_roundtrip() {
@@ -2398,7 +2098,7 @@ mod tests {
     #[test]
     fn test_value_subnet_roundtrip() {
         let ip = 10u32 << 24;
-        let mask = !0u32 << 16; // /16
+        let mask = !0u32 << 16;
         let value = Value::Subnet(ip, mask);
         let bytes = value.to_bytes();
         let (recovered, size) = Value::from_bytes(&bytes).unwrap();
@@ -2544,7 +2244,6 @@ mod tests {
 
     #[test]
     fn test_rich_type_datatype_properties() {
-        // Fixed sizes
         assert_eq!(DataType::TimestampMs.fixed_size(), Some(8));
         assert_eq!(DataType::Ipv4.fixed_size(), Some(4));
         assert_eq!(DataType::Ipv6.fixed_size(), Some(16));
@@ -2561,7 +2260,6 @@ mod tests {
         assert_eq!(DataType::ColorAlpha.fixed_size(), Some(4));
         assert_eq!(DataType::BigInt.fixed_size(), Some(8));
 
-        // Indexable
         assert!(DataType::TimestampMs.is_indexable());
         assert!(DataType::Ipv4.is_indexable());
         assert!(DataType::Ipv6.is_indexable());
@@ -2572,7 +2270,6 @@ mod tests {
         assert!(!DataType::Subnet.is_indexable());
         assert!(!DataType::ColorAlpha.is_indexable());
 
-        // Orderable
         assert!(DataType::TimestampMs.is_orderable());
         assert!(DataType::Port.is_orderable());
         assert!(DataType::Latitude.is_orderable());

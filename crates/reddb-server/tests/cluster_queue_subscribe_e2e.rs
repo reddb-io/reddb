@@ -1,18 +1,3 @@
-//! Live 3-node Sharded Cluster E2E tests for Express Binary RedWire Queue
-//! streaming (`QueueSubscribe`, `QueuePush`, `QueueAck`) from non-owner nodes.
-//!
-//! Verifies that:
-//! 1. Opening `QueueSubscribe` on a non-owner cluster node resolves `(queue, group)`
-//!    through the cluster coordinator (authoritative range owner) rather than
-//!    failing against a non-owner's local `red.queue.meta`.
-//! 2. Pushing messages via a different cluster node wakes a parked non-owner
-//!    `QueueSubscribe` stream promptly via the adaptive remote-wake horizon
-//!    (well under 500ms, never stalling for the 5-second standalone timeout).
-//! 3. `QueueAck` with `auto_refill_credits = true` advances stream credits cleanly
-//!    across cluster nodes and drains the queue to `LEN == 0`.
-//! 4. Subscribing to an unknown consumer group on a non-owner node fails with
-//!    `StreamError` before `OpenAck`.
-
 use std::net::TcpListener as StdTcpListener;
 use std::path::Path;
 use std::sync::Arc;
@@ -169,7 +154,6 @@ async fn boot_three_node_cluster(dir: &Path) -> Vec<LiveClusterNode> {
         });
     }
 
-    // Wait for supervisor leader + peer reachability + active cluster leases.
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if nodes.iter().any(|n| {
@@ -213,7 +197,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     let dir = tempfile::tempdir().expect("tempdir");
     let nodes = boot_three_node_cluster(dir.path()).await;
 
-    // Create a few queues so at least one is guaranteed NOT owned by node-1 (nodes[0]).
     let mut target_queue = None;
     let mut non_owner_idx = 0usize;
     let mut owner_idx = 0usize;
@@ -251,7 +234,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     );
     let push_node_idx = (non_owner_idx + 1) % nodes.len();
 
-    // Start RedWire listeners on BOTH the non-owner subscriber node and a distinct producer node.
     let sub_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind sub");
     let sub_addr = sub_listener.local_addr().expect("sub addr");
     let sub_rt = Arc::new(nodes[non_owner_idx].runtime.clone());
@@ -269,7 +251,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     let mut sub_client = connect_anonymous(sub_addr).await;
     let mut pub_client = connect_anonymous(pub_addr).await;
 
-    // 1. Subscribing to an unknown consumer group on a non-owner node must fail before OpenAck.
     let bad_sub = build_stream_frame(
         10,
         99,
@@ -297,7 +278,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         "unknown group on non-owner node must return StreamError"
     );
 
-    // 2. Open valid QueueSubscribe on the NON-OWNER node while the queue is empty.
     let sub_frame = build_stream_frame(
         11,
         7,
@@ -327,10 +307,8 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     );
     assert_eq!(open_ack.stream_id, 7);
 
-    // Give subscriber loop a moment to enter its parked state while queue is empty.
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    // 3. Push 4 messages through a DIFFERENT cluster node (`pub_client`).
     let push_started = Instant::now();
     let push_frame = build_request_frame(
         20,
@@ -355,7 +333,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     assert_eq!(push_ok.kind, MessageKind::BulkOk);
     assert_eq!(decode_queue_push_ok(&push_ok.payload).unwrap().len(), 4);
 
-    // 4. Non-owner subscriber must wake promptly (well under 1.5s, never 5s!) and push 2 msgs.
     let b1 = tokio::time::timeout(Duration::from_secs(2), read_frame_async(&mut sub_client))
         .await
         .expect("non-owner subscriber failed to wake promptly on remote push")
@@ -370,7 +347,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     let msgs1 = decode_queue_push_batch_event(&b1.payload).expect("decode b1");
     assert_eq!(msgs1.len(), 2);
 
-    // 5. ACK first 2 messages with auto_refill_credits = true -> receive remaining 2 messages.
     let ack1 = build_stream_frame(
         12,
         7,
@@ -409,7 +385,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     assert!(got_ack1);
     assert_eq!(msgs2.len(), 2);
 
-    // ACK final 2 messages and cancel cleanly.
     let ack2 = build_stream_frame(
         13,
         7,
@@ -442,7 +417,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         .expect("stream end");
     assert_eq!(end.kind, MessageKind::StreamEnd);
 
-    // Verify all 4 payloads delivered in order and queue drained to 0.
     let all_payloads: Vec<String> = msgs1
         .iter()
         .chain(msgs2.iter())
@@ -526,8 +500,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
     assert_ne!(non_owner_idx, owner_idx);
     let other_mirror_idx = 3 - owner_idx - non_owner_idx;
 
-    // 1. Create both consumer groups from a NON-OWNER node; DDL broadcast must
-    //    replicate group metadata to all 3 nodes without erasing CREATE QUEUE.
     let non_owner_rt = nodes[non_owner_idx].runtime.clone();
     let q1 = queue_name.clone();
     tokio::task::spawn_blocking(move || {
@@ -539,7 +511,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
     .await
     .expect("join group create");
 
-    // 2. Push 6 messages via the other non-owner node, then drain grp_a and grp_b.
     let push_rt = nodes[other_mirror_idx].runtime.clone();
     let q2 = queue_name.clone();
     tokio::task::spawn_blocking(move || {
@@ -581,8 +552,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
     .await
     .expect("join push+drain");
 
-    // 3. Seek grp_a TO EARLIEST from a NON-OWNER node (must NOT fail with
-    //    CommitUncertain / range WAL captured 0 of 1 affected rows).
     let non_owner_rt2 = nodes[non_owner_idx].runtime.clone();
     let q3 = queue_name.clone();
     let seek_earliest = tokio::task::spawn_blocking(move || {
@@ -603,9 +572,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
         Some(&Value::UnsignedInteger(6))
     );
 
-    // 4. Seek TO OFFSET 2 via the non-owner node -> authoritative lag=4,
-    //    then read remaining 4 messages, then seek TO EARLIEST via owner and
-    //    verify all 6 replay while grp_b stays untouched at lag 0.
     let non_owner_rt3 = nodes[non_owner_idx].runtime.clone();
     let owner_rt = nodes[owner_idx].runtime.clone();
     let q4 = queue_name.clone();
@@ -721,9 +687,6 @@ async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_
 
     let mirror_registry = nodes[non_owner_idx].runtime.queue_wait_registry();
 
-    // 1. Register waiter on the NON-OWNER mirror, then push directly on the OWNER.
-    // ReplicateRangeStream mirror commit must fire `WaitOutcome::Woken` immediately
-    // with zero reliance on `clustered_wait_poll_interval`.
     let push_waiter = mirror_registry.async_waiter("", &queue_name);
     let owner_rt = nodes[owner_idx].runtime.clone();
     let push_sql = format!("QUEUE PUSH {queue_name} 'instant-mirror-wake'");
@@ -742,7 +705,6 @@ async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_
         "replicated queue_message Insert on cluster mirror must immediately wake non-owner waiters"
     );
 
-    // 2. Claim + ACK on the owner must NOT spuriously wake non-owner waiters.
     let ack_waiter = mirror_registry.async_waiter("", &queue_name);
     let owner_rt2 = nodes[owner_idx].runtime.clone();
     let q_claim = queue_name.clone();
@@ -780,7 +742,6 @@ async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_
         "claim/ack mutations must not trigger spurious wake storms on cluster mirrors"
     );
 
-    // 3. Replicated `QUEUE GROUP SEEK` DDL sync must also wake parked non-owner waiters.
     let seek_waiter = mirror_registry.async_waiter("", &queue_name);
     let owner_rt3 = nodes[owner_idx].runtime.clone();
     let seek_sql = format!("QUEUE GROUP SEEK {queue_name} workers TO EARLIEST");

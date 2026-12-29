@@ -1,7 +1,3 @@
-//! A write that the client saw confirmed, and a change of the range's owner
-//! at the same moment. Three nodes over real connections: `n1` leads the
-//! cluster and holds a mirror, `n2` holds the other mirror, `n3` is the owner.
-
 use super::*;
 use crate::api::DurabilityMode;
 use crate::auth::{AuthConfig, AuthStore};
@@ -15,8 +11,6 @@ use tokio::sync::watch;
 const NODES: [&str; 3] = ["n1", "n2", "n3"];
 const TABLE: &str = "kept";
 
-/// The network from one node to another. A held link keeps the bytes and
-/// delivers them later, as a slow network or a busy node does.
 struct Link {
     url: String,
     open: watch::Sender<bool>,
@@ -73,9 +67,7 @@ struct Cluster {
     coords: Vec<Arc<LiveClusterCoordinator>>,
     sups: Vec<Arc<SupervisorNode>>,
     servers: Vec<tokio::task::JoinHandle<()>>,
-    /// Heartbeats of the leader to the owner.
     heartbeats: Link,
-    /// Writes of the owner to the leader's mirror.
     writes: Link,
     _dir: tempfile::TempDir,
 }
@@ -85,7 +77,6 @@ impl Cluster {
         Self::start_with(None).await
     }
 
-    /// A cluster whose leader sends a heartbeat only when a test asks for it.
     async fn start_quiet() -> Self {
         Self::start_with(Some(3_600_000)).await
     }
@@ -217,7 +208,6 @@ impl Cluster {
         cluster
     }
 
-    /// One INSERT at the first owner, on the way of every client query.
     async fn insert(&self, id: i64) -> RedDBResult<()> {
         let coord = Arc::clone(&self.coords[2]);
         tokio::task::spawn_blocking(move || insert(&coord, id))
@@ -252,7 +242,6 @@ impl Cluster {
         (node_id_from_identity(range.owner()), range.epoch().value())
     }
 
-    /// Wait until the three nodes hold the same rows and stay that way.
     async fn settle(&self) -> bool {
         self.settle_nodes(&[0, 1, 2]).await
     }
@@ -275,7 +264,6 @@ impl Cluster {
         false
     }
 
-    /// The confirmed rows that a node does not have, for each node.
     fn missing(&self, confirmed: &BTreeSet<i64>) -> [Vec<i64>; 3] {
         std::array::from_fn(|node| {
             let held = self.ids(node);
@@ -312,8 +300,6 @@ fn insert(coord: &Arc<LiveClusterCoordinator>, id: i64) -> RedDBResult<()> {
         .map(|result| assert!(result.is_some(), "the cluster did not take the INSERT"))
 }
 
-/// The times of a cluster without `REDDB_CLUSTER_VOTERS`, chosen with
-/// `CONFIRMED_WRITE_TIMES`.
 #[derive(Clone, Copy)]
 struct Times {
     lease_ms: u64,
@@ -325,13 +311,9 @@ impl Times {
     fn from_env() -> Self {
         let times = std::env::var("CONFIRMED_WRITE_TIMES").unwrap_or_default();
         let (lease_ms, margin_ms, failover_ms) = match times.as_str() {
-            // The aggressive profile up to v1.62.30.
             "old" => (15_000, 10_000, 600),
-            // The same with a `REDDB_CLUSTER_FAILOVER_MS` above the lease.
             "long" => (15_000, 10_000, 25_000),
-            // The default profile after v1.62.30.
             "balanced" => (10_000, 5_000, 15_000),
-            // The aggressive profile after v1.62.30.
             _ => (5_000, 2_500, 7_500),
         };
         Self {
@@ -349,9 +331,6 @@ fn rounds() -> usize {
         .unwrap_or(1)
 }
 
-/// The leader hears the position of `n2`, then `n3` confirms five more rows
-/// with `n2` alone, then the leader replaces `n3`. With `heard_again` the
-/// leader hears the position once more before that.
 async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
     let mut lost = 0;
     for round in 1..=rounds() {
@@ -371,7 +350,6 @@ async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
         tokio::time::sleep(Duration::from_millis(Times::from_env().failover_ms + 1_000)).await;
         cluster.sups[0].broadcast_heartbeat_once().await;
         for id in 21..=25 {
-            // An owner without a lease refuses them.
             if cluster.insert(id).await.is_ok() {
                 confirmed.insert(id);
             }
@@ -394,7 +372,6 @@ async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
              missing={missing:?}",
             confirmed.len(),
         );
-        // The leader's own loop can be faster than this test.
         assert_eq!(epoch, 2);
         lost += usize::from(missing.iter().any(|ids| !ids.is_empty()));
         cluster.stop().await;
@@ -413,8 +390,6 @@ async fn a_new_owner_heard_again_has_every_confirmed_write() {
     assert_eq!(owner_replaced_after_a_write(true).await, 0);
 }
 
-/// The network holds the last heartbeats back until the leader has replaced
-/// the owner. When they arrive, the former owner must not write again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn heartbeats_that_were_held_back_give_no_lease() {
     let cluster = Cluster::start_quiet().await;
@@ -441,7 +416,6 @@ async fn heartbeats_that_were_held_back_give_no_lease() {
     cluster.stop().await;
 }
 
-/// Eight clients that write to one node all the time.
 struct Load {
     stop: Arc<AtomicBool>,
     clients: Vec<tokio::task::JoinHandle<(Vec<i64>, Vec<String>)>>,
@@ -469,7 +443,6 @@ impl Load {
         Self { stop, clients }
     }
 
-    /// The ids that were confirmed, and the errors of the others.
     async fn stop(self) -> (BTreeSet<i64>, Vec<String>) {
         self.stop.store(true, Ordering::Release);
         let mut confirmed = BTreeSet::new();
@@ -483,8 +456,6 @@ impl Load {
     }
 }
 
-/// Nothing is forced here except one late heartbeat to a healthy owner that
-/// goes on writing to both mirrors for eight clients.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_heartbeat_under_load_loses_no_confirmed_write() {
     let mut lost = 0;
@@ -521,8 +492,6 @@ async fn a_late_heartbeat_under_load_loses_no_confirmed_write() {
     assert_eq!(lost, 0);
 }
 
-/// The owner dies under load, and its last writes reached only `n2`. The two
-/// others must go on with every confirmed row and end with equal copies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dead_owner_leaves_every_confirmed_write_and_equal_copies() {
     let mut bad = 0;
@@ -539,7 +508,6 @@ async fn a_dead_owner_leaves_every_confirmed_write_and_equal_copies() {
         let (mut confirmed, _) = load.stop().await;
         cluster.servers[2].abort();
 
-        // Clients go on at another node until it takes a write again.
         let limit = Duration::from_millis(Times::from_env().failover_ms + 60_000);
         let mut closed_ms = None;
         let mut id = 1_000_000;
@@ -570,7 +538,6 @@ async fn a_dead_owner_leaves_every_confirmed_write_and_equal_copies() {
     assert_eq!(bad, 0);
 }
 
-/// `CONFIRMED_WRITE_MINUTES` of writes on a machine with more work than cores.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_healthy_owner_on_a_busy_machine_keeps_its_ranges() {
     let minutes = std::env::var("CONFIRMED_WRITE_MINUTES")
@@ -608,7 +575,6 @@ async fn a_healthy_owner_on_a_busy_machine_keeps_its_ranges() {
     );
     cluster.stop().await;
     assert_eq!(epoch, 1);
-    // Copies can answer too late on such a machine. The lease has to hold.
     let without_lease = refused
         .iter()
         .filter(|e| e.contains("lease expired"))

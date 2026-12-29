@@ -1,10 +1,3 @@
-//! DML RETURNING / patch-operation helpers extracted from `impl_dml`.
-//!
-//! Behaviour-preserving move (issue #1633). Names and behaviour are unchanged
-//! from `impl_dml`; the only adjustment is `pub(super)` visibility so the
-//! sibling `impl_dml` module can keep calling these helpers by their bare
-//! names.
-
 use super::impl_dml::{CompiledUpdatePlan, MaterializedUpdateAssignments};
 use super::impl_dml_support::*;
 use super::record_search::runtime_any_record_from_entity_ref;
@@ -91,30 +84,16 @@ pub(super) fn update_patch_path_for_entity(entity: &UnifiedEntity, column: &str)
     vec!["fields".to_string(), column.to_string()]
 }
 
-/// Rewrite `DELETE FROM <table> [WHERE …] [RETURNING …]` as
-/// `SELECT <columns> FROM <table> [WHERE …]` so the delete executor can
-/// capture the pre-image before actually removing the rows. Returns
-/// `None` when the input does not start with `DELETE`.
-///
-/// Case-insensitive on the keywords. Preserves everything between
-/// the table name and the RETURNING clause, so WHERE / ORDER BY /
-/// LIMIT survive untouched. The RETURNING tail — if present — is
-/// truncated at the first top-level `RETURNING` token.
 pub(super) fn delete_to_select_sql(sql: &str, columns: &str) -> Option<String> {
     let trimmed = sql.trim_start();
     let lowered = trimmed.to_ascii_lowercase();
     if !lowered.starts_with("delete ") && !lowered.starts_with("delete\t") {
         return None;
     }
-    // Find `FROM` after DELETE.
     let from_idx = lowered.find(" from ")?;
     let after_from = &trimmed[from_idx + " from ".len()..];
     let after_from_lc = &lowered[from_idx + " from ".len()..];
 
-    // Cut off the RETURNING tail (a naive search — the RETURNING
-    // clause only appears once per statement at top level in our
-    // grammar). Matches whitespace-bounded tokens to avoid clipping
-    // `RETURNING` inside a string literal.
     let mut body = after_from.to_string();
     if let Some(pos) = find_top_level_keyword(after_from_lc, "returning") {
         body.truncate(pos);
@@ -122,10 +101,6 @@ pub(super) fn delete_to_select_sql(sql: &str, columns: &str) -> Option<String> {
     Some(format!("SELECT {columns} FROM {}", body.trim_end()))
 }
 
-/// Find the byte offset of a whitespace-bounded keyword in a
-/// lowercased haystack, skipping matches inside single-quoted
-/// string literals. Naive — no escape handling — but enough for
-/// the shapes the DML parser emits.
 pub(super) fn find_top_level_keyword(haystack: &str, needle: &str) -> Option<usize> {
     let bytes = haystack.as_bytes();
     let nlen = needle.len();
@@ -151,12 +126,6 @@ pub(super) fn find_top_level_keyword(haystack: &str, needle: &str) -> Option<usi
     None
 }
 
-/// Build a `UnifiedResult` from the rows affected by a DML statement plus
-/// its `RETURNING` clause. Each snapshot is a list of (column, value) pairs
-/// for one affected row; `outputs`, when provided, supplies the engine-
-/// assigned entity id for the same row (INSERT path). Projection honours
-/// the RETURNING items: `*` expands to every snapshot column plus
-/// the public row envelope when available.
 pub(super) fn build_returning_result(
     items: &[ReturningItem],
     snapshots: &[Vec<(String, Value)>],
@@ -202,7 +171,6 @@ pub(super) fn build_returning_result(
             })
             .collect()
     };
-    // Guarantee unique order-preserving column list.
     {
         let mut seen = std::collections::HashSet::new();
         columns.retain(|c| seen.insert(c.clone()));
@@ -268,7 +236,6 @@ pub(super) fn build_returning_result(
             values.insert(Arc::clone(&sys_key_tenant()), tenant_val);
         }
         let mut rec = UnifiedRecord::default();
-        // Only keep projected columns on the record.
         for col in &columns {
             if let Some(v) = values.get(col.as_str()) {
                 rec.set_arc(Arc::from(col.as_str()), v.clone());
@@ -285,7 +252,6 @@ pub(super) fn build_returning_result(
     }
 }
 
-/// The rows that `ON CONFLICT DO UPDATE` changed, as the update returned them.
 #[derive(Default)]
 pub(super) struct ChangedConflicts {
     columns: Vec<String>,
@@ -298,8 +264,6 @@ impl ChangedConflicts {
         self.records.extend(updated.records);
     }
 
-    /// Put these rows before the inserted ones. `RETURNING *` names the
-    /// columns of the inserted rows only, so it takes the names from here too.
     pub(super) fn put_before(self, inserted: &mut UnifiedResult) {
         add_columns(&mut inserted.columns, self.columns);
         inserted.records.splice(0..0, self.records);
@@ -325,10 +289,6 @@ pub(super) fn public_returning_item_kind(
             Some("edge")
         }
         (_, crate::storage::EntityData::Row(_)) => Some(public_returning_row_kind(entity)),
-        // #1369 — every entity model must expose its `rid` in RETURNING *.
-        // Vectors carry their payload in `EntityData::Vector`, not `Row`, so
-        // they were falling through to a no-rid envelope
-        // and `RETURNING *` never surfaced the entity-id.
         (_, crate::storage::EntityData::Vector(_)) => Some("vector"),
         _ => None,
     }

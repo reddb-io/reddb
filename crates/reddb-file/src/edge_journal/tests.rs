@@ -184,8 +184,6 @@ impl VfsFile for FaultyMemoryFile {
 }
 
 fn small_config() -> EdgeJournalConfig {
-    // 24 KiB total, 20% reserved -> ceil(4915.2) = 4916 -> max(8192) = 8192 data_start_offset,
-    // leaving 16 KiB usable = 4 segments of 4 KiB each (reserved = 8 KiB = 33.3% >= 20%).
     EdgeJournalConfig {
         total_capacity_bytes: 24 * 1024,
         reserved_percent: 20,
@@ -212,20 +210,18 @@ fn append_bounded_read_restart_and_generation_reset_rejects_stale_receipts() {
         assert_eq!(seq, i);
     }
 
-    // Bounded batch reads resume cleanly by record count and byte budget.
     let batch_1 = journal.read_batch(0, 2, 1024).expect("batch 1");
     assert_eq!(batch_1.len(), 2);
     assert_eq!(batch_1[0].sequence, 1);
     assert_eq!(batch_1[1].sequence, 2);
 
     let batch_2 = journal.read_batch(2, 10, 24).expect("batch 2");
-    assert_eq!(batch_2.len(), 2); // 11 bytes each -> 22 <= 24, 33 > 24
+    assert_eq!(batch_2.len(), 2);
     assert_eq!(batch_2[0].sequence, 3);
     assert_eq!(batch_2[1].sequence, 4);
 
     drop(journal);
 
-    // Reopen preserves generation, monotonic sequence, and every synced sample.
     let mut reopened =
         EdgeJournal::create_or_open(disk.reopen_handle(), config, 99).expect("reopen journal");
     assert_eq!(reopened.stats().generation, 1);
@@ -239,7 +235,6 @@ fn append_bounded_read_restart_and_generation_reset_rejects_stale_receipts() {
     assert_eq!(all.len(), 7);
     assert_eq!(all[6].payload, b"sample-0007");
 
-    // Reset generation: old receipts for generation 1 must never touch generation 2!
     let gen2 = reopened.reset_new_generation().expect("reset generation");
     assert_eq!(gen2, 2);
     assert_eq!(reopened.stats().next_seq, 1);
@@ -267,8 +262,6 @@ fn append_bounded_read_restart_and_generation_reset_rejects_stale_receipts() {
 
 #[test]
 fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receipt() {
-    // 64 KiB total, 20% reserved -> ceil(13107.2) = 13108 -> aligned 16384 data_start_offset
-    // -> 12 segments of 4096 bytes each; bytes 8192..16384 are pure reserved headroom.
     let config = EdgeJournalConfig {
         total_capacity_bytes: 64 * 1024,
         reserved_percent: 20,
@@ -281,8 +274,6 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
     assert_eq!(layout.data_start_offset, 16 * 1024);
     assert_eq!(layout.segment_count, 12);
 
-    // Each 1900-byte payload + 44 overhead = 1944 bytes -> 2 samples per 4096-byte segment
-    // (128 header + 2 * 1944 = 4016 <= 4096; 3rd does not fit) -> 24 samples fill 12 segments.
     let payload = vec![0x5a; 1900];
     for expected_seq in 1..=24u64 {
         let seq = journal
@@ -297,7 +288,6 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
         layout.usable_budget_bytes
     );
 
-    // Appending past capacity must NOT overwrite unacked data, must increment dropped counter.
     for expected_drops in 1..=3u64 {
         let err = journal
             .append(999, &payload)
@@ -316,14 +306,12 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
     assert_eq!(journal.stats().dropped_samples_total, 3);
     assert_eq!(journal.stats().next_seq, 25);
 
-    // Reserved headroom between superblocks (8192) and data_start_offset (16384) untouched!
     let headroom = disk.durable_slice(8192, 8192);
     assert!(
         headroom.iter().all(|&b| b == 0),
         "reserved headroom must never be touched by segment writes"
     );
 
-    // Non-eviction-authorizing receipt (mesh relay or disallowed gateway) must not free space.
     let relay_err = journal
         .apply_custody_receipt(1, 24, false)
         .expect_err("non-authorizing receipt rejected");
@@ -334,13 +322,11 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
     assert_eq!(journal.stats().active_segments, 12);
     assert_eq!(journal.stats().durable_receipt_seq, 0);
 
-    // All 24 original unacked samples remain completely intact!
     let retained = journal.read_batch(0, 64, 1024 * 1024).expect("read all 24");
     assert_eq!(retained.len(), 24);
     assert_eq!(retained[0].sequence, 1);
     assert_eq!(retained[23].sequence, 24);
 
-    // Apply valid custody receipt covering first 4 samples (first 2 segments).
     let outcome = journal
         .apply_custody_receipt(1, 4, true)
         .expect("valid receipt reclaims covered segments");
@@ -350,7 +336,6 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
     assert_eq!(outcome.reclaimed_bytes, 2 * 4096);
     assert_eq!(journal.stats().active_segments, 10);
 
-    // Appends resume cleanly after space is freed, and dropped counter persists across restart.
     let seq25 = journal
         .append_durable(25, b"resumed-after-reclaim")
         .expect("append resumes after reclaim");
@@ -378,9 +363,8 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
 
     let mut journal =
         EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("create journal");
-    let payload = vec![0x33; 1500]; // 2 records per 4 KiB segment
+    let payload = vec![0x33; 1500];
 
-    // Sync 4 samples across segments 0 and 1, then receipt segment 0 (seq 1..=2).
     for seq in 1..=4u64 {
         assert_eq!(
             journal
@@ -394,7 +378,6 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
         .expect("receipt seq 2");
     assert_eq!(reclaim.reclaimed_segments, 1);
 
-    // Append seq 5 durably (now active: seg 1 [3,4,5]).
     assert_eq!(
         journal
             .append_durable(105, b"synced-tail-sample-5")
@@ -415,7 +398,6 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
     let tail_seg_offset =
         usize::try_from(journal.layout().segment_offset(tail_seg_idx)).expect("fits usize");
 
-    // Append an UNSYNCED sample 6 (not flushed) before power dies.
     assert_eq!(
         journal
             .append(106, b"unsynced-lost-on-power-cut")
@@ -424,9 +406,6 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
     );
     drop(journal);
 
-    // Simulate power cut dropping unsynced writes AND leaving BOTH:
-    // 1) a torn write in the inactive superblock slot, and
-    // 2) a torn partial record written at the tail of the active segment.
     disk.power_cut();
     let torn_sb_offset =
         usize::try_from(u64::from(inactive_sb_slot) * EDGE_JOURNAL_SUPERBLOCK_BYTES)
@@ -437,11 +416,10 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
 
     let mut torn_tail_record = Vec::new();
     torn_tail_record.extend_from_slice(&RECORD_MAGIC);
-    torn_tail_record.extend_from_slice(&64u32.to_le_bytes()); // declared 64B payload
-    torn_tail_record.extend_from_slice(&[0xffu8; 20]); // truncated + bad CRC
+    torn_tail_record.extend_from_slice(&64u32.to_le_bytes());
+    torn_tail_record.extend_from_slice(&[0xffu8; 20]);
     disk.corrupt_durable_range(tail_seg_offset + tail_valid_bytes, &torn_tail_record);
 
-    // Reopen must recover exact prior superblock, receipt floor, and every synced sample.
     let mut recovered = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1)
         .expect("recover cleanly from torn superblock and torn tail record");
     assert_eq!(recovered.stats().generation, pre_crash_stats.generation);
@@ -461,7 +439,6 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
     assert_eq!(unacked[2].sequence, 5);
     assert_eq!(unacked[2].payload, b"synced-tail-sample-5");
 
-    // Subsequent durable append cleanly overwrites the torn tail and survives another restart.
     let seq6 = recovered
         .append_durable(206, b"clean-post-recovery-6")
         .expect("append after recovery");
@@ -485,9 +462,8 @@ fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent(
 
     let mut journal =
         EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("create journal");
-    let payload = vec![0x77; 1500]; // 2 samples per 4 KiB segment
+    let payload = vec![0x77; 1500];
 
-    // Fill 2 segments (seg 0: seq 1..=2, seg 1: seq 3..=4).
     for seq in 1..=4u64 {
         assert_eq!(
             journal
@@ -498,8 +474,6 @@ fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent(
     }
     assert_eq!(journal.stats().active_segments, 2);
 
-    // Inject a crash immediately AFTER Phase 1 superblock receipt `sync_all()` succeeds
-    // and BEFORE Phase 2 segment reclamation can persist its superblock update.
     disk.fail_after_next_syncs(1);
     let crash_err = journal
         .apply_custody_receipt(1, 2, true)
@@ -507,7 +481,6 @@ fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent(
     assert!(matches!(crash_err, EdgeJournalError::Io(_)));
     drop(journal);
 
-    // Power cycle drops any unsynced Phase 2 writes; Phase 1 receipt superblock is durable.
     disk.power_cut();
     let mut recovered = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1)
         .expect("reopen after crash between receipt persist and reclaim");
@@ -515,7 +488,6 @@ fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent(
     assert_eq!(recovered.stats().active_segments, 2);
     assert_eq!(recovered.stats().unacked_sample_count, 2);
 
-    // Unacked data above contiguous_seq (3, 4) is 100% intact!
     let unacked = recovered
         .read_batch(2, 16, 16 * 1024)
         .expect("read unacked");
@@ -523,7 +495,6 @@ fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent(
     assert_eq!(unacked[0].sequence, 3);
     assert_eq!(unacked[1].sequence, 4);
 
-    // Replaying the same receipt finishes segment reclamation cleanly without advancing floor.
     let replay_outcome = recovered
         .apply_custody_receipt(1, 2, true)
         .expect("replay finishes reclamation");
@@ -533,7 +504,6 @@ fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent(
     assert_eq!(replay_outcome.reclaimed_bytes, 4096);
     assert_eq!(recovered.stats().active_segments, 1);
 
-    // Second replay is a strict no-op (idempotent) and unacked samples remain intact.
     let noop_outcome = recovered
         .apply_custody_receipt(1, 2, true)
         .expect("second replay is idempotent no-op");
@@ -551,7 +521,6 @@ fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent(
 
 #[test]
 fn edge_journal_adr0089_sizing_and_drain_slower_than_ingest_respects_reserved_headroom() {
-    // ADR 0089 qualification math: decimal 1 GB device with 20% reserved -> ~800 MB usable.
     let one_gb_config = EdgeJournalConfig::new(1_000_000_000);
     let one_gb_layout = one_gb_config.layout().expect("1 GB layout valid");
     assert_eq!(
@@ -562,17 +531,13 @@ fn edge_journal_adr0089_sizing_and_drain_slower_than_ingest_respects_reserved_he
     assert!(one_gb_layout.usable_budget_bytes <= 800_000_000);
     assert!(one_gb_layout.usable_budget_bytes >= 799_000_000);
 
-    // Raw upper bound at 6,000 B/s is ~37 hours (133,333 s); 24h backlog (518.4 MB) draining
-    // at 16,000 B/s while 6,000 B/s arrives (net 10,000 B/s) takes 51,840 s = 14.4 hours.
     let raw_offline_seconds = one_gb_layout.usable_budget_bytes / 6_000;
     assert!((133_000..=134_000).contains(&raw_offline_seconds));
     let backlog_24h_bytes: u64 = 24 * 3600 * 6_000;
     assert_eq!(backlog_24h_bytes, 518_400_000);
     let drain_seconds = backlog_24h_bytes / (16_000 - 6_000);
-    assert_eq!(drain_seconds, 51_840); // 14.4 * 3600
+    assert_eq!(drain_seconds, 51_840);
 
-    // Scaled drain-slower-than-ingest simulation: ingest 3 samples/tick, confirm 1 sample/tick.
-    // 48 KiB with 20% reserved -> data_start_offset = 12 KiB (4 KiB pure headroom after A/B).
     let config = EdgeJournalConfig {
         total_capacity_bytes: 48 * 1024,
         reserved_percent: 20,
@@ -585,7 +550,7 @@ fn edge_journal_adr0089_sizing_and_drain_slower_than_ingest_respects_reserved_he
     assert!(layout.reserved_budget_bytes >= (48 * 1024 * 20) / 100);
     assert_eq!(layout.data_start_offset, 12 * 1024);
 
-    let payload = vec![0x11; 1200]; // 3 samples per 4 KiB segment
+    let payload = vec![0x11; 1200];
     let mut hit_buffer_full = false;
     let mut confirmed_seq = 0u64;
 
@@ -620,7 +585,6 @@ fn edge_journal_adr0089_sizing_and_drain_slower_than_ingest_respects_reserved_he
     );
     assert!(journal.stats().dropped_samples_total >= 1);
 
-    // Reserved headroom beyond control superblocks (8192..data_start_offset) remains pristine.
     let headroom_bytes = layout.data_start_offset - EDGE_JOURNAL_CONTROL_REGION_BYTES;
     let headroom_len = usize::try_from(headroom_bytes).expect("fits usize");
     assert_eq!(headroom_len, 4096);
@@ -630,7 +594,6 @@ fn edge_journal_adr0089_sizing_and_drain_slower_than_ingest_respects_reserved_he
     );
     assert!(headroom.iter().all(|&b| b == 0));
 
-    // Even at full capacity, persisting a catch-up receipt succeeds via reserved control space.
     let latest_seq = journal.stats().next_seq - 1;
     let catchup = journal
         .apply_custody_receipt(1, latest_seq, true)

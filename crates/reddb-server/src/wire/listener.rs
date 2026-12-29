@@ -1,16 +1,3 @@
-//! RedWire frame handlers — pure request/response transformations
-//! shared by the RedWire session loop. Each handler takes a parsed
-//! payload and returns a length-prefixed response envelope; the
-//! session adapts the envelope into a RedWire frame via
-//! `rewrap_handler_response`.
-//!
-//! These functions used to back a standalone TCP listener. The
-//! listener has been removed — RedWire is the only wire protocol —
-//! but the handler bodies are kept here because they're well-tested
-//! and the binary fast paths (`handle_bulk_insert_binary`,
-//! `handle_query_binary`, streaming bulk, prepared statements) are
-//! exposed as native RedWire frame kinds.
-
 use std::sync::Arc;
 
 use super::protocol::encode_value;
@@ -55,7 +42,6 @@ pub(crate) fn handle_query_or_moved(
         Err(_) => return Ok(make_error(b"invalid UTF-8 in query").into()),
     };
 
-    // The direct scan declines every caller and table that needs a check.
     if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() {
         if let Some(resp) = super::query_direct::try_handle_query_binary_direct(runtime, sql) {
             return Ok(resp);
@@ -71,9 +57,6 @@ pub(crate) fn handle_query_or_moved(
     }
 }
 
-/// `REDDB_DISABLE_DIRECT_SCAN=1` sends every query through the standard
-/// executor so a correctness bisect can rule the zero-copy scan out without
-/// rebuilding the binary.
 fn direct_scan_disabled() -> bool {
     std::env::var("REDDB_DISABLE_DIRECT_SCAN")
         .ok()
@@ -81,19 +64,6 @@ fn direct_scan_disabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Handle a MSG_QUERY_BINARY request.
-///
-/// Historically this path had its own ad-hoc scan+encode loop that
-/// duplicated the runtime's filter/projection/index logic and only
-/// covered the `named` storage layout — every WHERE clause on a
-/// columnar (bulk-inserted) row returned 0 rows. Rather than keep
-/// two parallel SELECT implementations in sync, delegate to the
-/// same path `handle_query` uses: `runtime.execute_query` applies
-/// every optimiser + index path we have, and `encode_result` emits
-/// the identical `[ncols][cols][nrows][(tag+bytes)*]` binary format
-/// on the wire. The only observable difference between MSG_QUERY
-/// and MSG_QUERY_BINARY is the client-side intent marker — useful
-/// for routing/telemetry, but no longer a functional divergence.
 pub(crate) fn handle_query_binary(runtime: &RedDBRuntime, payload: &[u8]) -> LegacyQueryResponse {
     handle_query(runtime, payload)
 }
@@ -206,17 +176,6 @@ pub(crate) fn encode_result(
     }
 }
 
-/// Binary bulk insert — zero JSON parsing. Values come as typed wire bytes.
-/// Format: [coll_len:u16][coll][ncols:u16][col_names...][nrows:u32][row_values...]
-///
-/// Decoder layout note (P3 — `docs/perf/insert_sequential-2026-05-05.md`):
-/// the collection name is allocated once at the head, the column-name
-/// list is decoded once into an `Arc<Vec<String>>`, and the per-row
-/// hot loop only emits `Vec<Value>` (no per-row `String::clone` for
-/// the column names, no per-row `String::clone` for the collection).
-/// Routing goes through `create_rows_batch_columnar`, which fast-paths
-/// to the prevalidated columnar kernel when the collection carries no
-/// contract — same shape `MSG_BULK_INSERT_PREVALIDATED` already uses.
 pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<u8> {
     let decoded = match decode_bulk_binary_payload(payload, BulkBinaryFlavor::Binary) {
         Ok(decoded) => decoded,
@@ -278,9 +237,6 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
     }
 }
 
-/// `MSG_BULK_INSERT_PREVALIDATED` handler: the same wire format and the same
-/// checks as `MSG_BULK_INSERT_BINARY`. It skipped the rules of the table until
-/// B-1075. Only the errors name another call.
 pub(crate) fn handle_bulk_insert_binary_prevalidated(
     runtime: &RedDBRuntime,
     payload: &[u8],
@@ -345,37 +301,17 @@ pub(crate) fn handle_bulk_insert_binary_prevalidated(
     }
 }
 
-// ── Streaming bulk insert handlers ────────────────────────────────
-
-/// Per-connection session state for the streaming bulk protocol.
-/// Populated by MSG_BULK_STREAM_START, grown by each
-/// MSG_BULK_STREAM_ROWS, drained + cleared by MSG_BULK_STREAM_COMMIT.
-///
-/// Bounded-memory flushing: when `pending.len() >= flush_row_threshold`
-/// or `pending_bytes >= flush_byte_threshold`, ROWS-handling drains
-/// `pending` into the same columnar insert path that COMMIT uses. This
-/// keeps peak RSS O(threshold) instead of O(total rows) for the 5M+ row
-/// streams where the unbounded variant used to OOM. `total_flushed`
-/// accumulates the running insert count so COMMIT returns the full
-/// count regardless of how many mid-stream flushes happened.
-///
-/// `flush_row_threshold == 0` disables auto-flushing (legacy unbounded
-/// mode) — set via `REDDB_BULK_STREAM_FLUSH_ROWS=0`.
 pub(crate) struct BulkStreamSession {
     collection: String,
     schema: std::sync::Arc<Vec<String>>,
     pending: Vec<Vec<reddb_types::Value>>,
     pending_bytes: usize,
     total_flushed: u64,
-    /// The last flush. COMMIT waits for the replicas once, for all flushes.
     last_lsn: u64,
     flush_row_threshold: usize,
     flush_byte_threshold: usize,
 }
 
-/// Read `REDDB_BULK_STREAM_FLUSH_ROWS` / `_BYTES` once per process and
-/// cache. Defaults: 50_000 rows, 8 MiB. `0` disables the corresponding
-/// threshold.
 fn bulk_stream_flush_thresholds() -> (usize, usize) {
     static FLAGS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
     *FLAGS.get_or_init(|| {
@@ -391,9 +327,6 @@ fn bulk_stream_flush_thresholds() -> (usize, usize) {
     })
 }
 
-/// Conservative byte-size estimate for a `Value`. Only needs to be
-/// monotonic and in the right order of magnitude; the threshold is a
-/// memory-pressure safety valve, not a transactional boundary.
 #[inline]
 fn value_bytes_estimate(v: &reddb_types::Value) -> usize {
     use reddb_types::Value;
@@ -406,13 +339,6 @@ fn value_bytes_estimate(v: &reddb_types::Value) -> usize {
     }
 }
 
-/// Drain `session.pending` into the runtime's columnar insert path.
-/// Called from ROWS when a threshold trips and from COMMIT for any
-/// residual rows. Same entry MSG_BULK_INSERT_BINARY uses, with every rule of
-/// the table.
-///
-/// On error, the session is left untouched so the caller can emit
-/// MSG_ERROR and the connection can discard or re-open a new stream.
 fn flush_pending_rows(
     runtime: &RedDBRuntime,
     session: &mut BulkStreamSession,
@@ -423,7 +349,6 @@ fn flush_pending_rows(
     runtime
         .check_direct_write()
         .map_err(|error| error.to_string())?;
-    // Refuse a policy that this server cannot meet before anything is stored.
     runtime
         .validated_request_commit_policy(None)
         .map_err(|error| error.to_string())?;
@@ -447,11 +372,6 @@ fn flush_pending_rows(
     }
 }
 
-/// `MSG_BULK_STREAM_START` payload: `[coll_len u16][coll bytes]
-/// [ncols u16]([name_len u16][name_bytes])*ncols`. Establishes the
-/// collection + schema for subsequent ROWS frames. Any in-flight
-/// session is aborted. Responds `MSG_BULK_STREAM_ACK` (empty body)
-/// on success, `MSG_ERROR` otherwise.
 pub(crate) fn handle_stream_start(
     payload: &[u8],
     session: &mut Option<BulkStreamSession>,
@@ -475,10 +395,6 @@ pub(crate) fn handle_stream_start(
     build_legacy_bulk_stream_ack_frame()
 }
 
-/// `MSG_BULK_STREAM_ROWS` payload: `[nrows u32] ([val_tag u8 +
-/// val_data]*ncols)*nrows`. Columns are implicit from the session
-/// schema so the frame carries only values. Responds
-/// `MSG_BULK_STREAM_ACK` on success.
 pub(crate) fn handle_stream_rows(
     runtime: &RedDBRuntime,
     payload: &[u8],
@@ -519,18 +435,9 @@ pub(crate) fn handle_stream_rows(
             }
         }
     }
-    // Success path emits NO response — the client pipelines the next
-    // ROWS / COMMIT frame without waiting. Errors above return
-    // `make_error(...)` so the client still sees a terminal response
-    // on failure.
     Vec::new()
 }
 
-/// `MSG_BULK_STREAM_COMMIT` payload: empty. Finalises the streaming
-/// session: flushes the accumulated rows via `create_rows_batch_columnar`
-/// (the same path the one-shot MSG_BULK_INSERT_BINARY uses) and responds with
-/// `MSG_BULK_OK { count u64 }`. Session state is cleared whether
-/// the flush succeeds or fails.
 pub(crate) fn handle_stream_commit(
     runtime: &RedDBRuntime,
     session: &mut Option<BulkStreamSession>,
@@ -538,11 +445,6 @@ pub(crate) fn handle_stream_commit(
     let Some(mut state) = session.take() else {
         return make_error(b"stream commit: no active stream session");
     };
-    // Final residual flush. Already-flushed rows are counted in
-    // `total_flushed` and remain visible regardless of this call
-    // succeeding — bounded streaming's V1 semantics are "each flush
-    // autocommits", so a COMMIT error still leaves prior batches
-    // persisted. V2 will wrap the whole session in a txn.
     if !state.pending.is_empty() {
         if let Err(msg) = flush_pending_rows(runtime, &mut state) {
             return make_error(format!("stream commit: {msg}").as_bytes());
@@ -561,12 +463,6 @@ fn make_error(msg: &[u8]) -> Vec<u8> {
     build_legacy_error_frame(msg)
 }
 
-// ── Prepared statements ───────────────────────────────────────────
-//
-// Prepared shapes live in the connection's `PreparedRegistry` (the Request
-// module). The wire keeps its own client-chosen `stmt_id` → registry-id map
-// plus the parameter count it advertised in PREPARED_OK, because the wire
-// owns those two facts and the registry does not.
 #[derive(Default)]
 pub(crate) struct PreparedStatements {
     registry: PreparedRegistry,
@@ -574,8 +470,6 @@ pub(crate) struct PreparedStatements {
 }
 
 impl PreparedStatements {
-    /// The connection's prepared registry, also used to execute this
-    /// connection's plain and parameterized queries.
     pub(crate) fn registry(&self) -> &PreparedRegistry {
         &self.registry
     }
@@ -594,12 +488,6 @@ pub(crate) fn handle_prepare(
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
 
-    // The binary protocol auto-parameterizes literals: `WHERE id = 5`
-    // advertises one parameter and clients bind against that count.
-    //
-    // RLS / tenant / auth identity are captured per-EXECUTE by the usual
-    // runtime guards — a prepared statement is a compiled shape, not a
-    // pinned security context. This mirrors PG's prepare model.
     let prepared = match stmts
         .registry
         .prepare_auto_parameterized(runtime, &request.sql)
@@ -646,7 +534,6 @@ pub(crate) fn handle_execute_prepared_or_moved(
         Some(prepared) => prepared,
         None => return Ok(make_error(b"unknown prepared stmt_id").into()),
     };
-    // The registry evicts its oldest entry when it is full.
     if stmts.registry.ddl_epoch(prepared_id).is_none() {
         return Ok(make_error(b"unknown prepared stmt_id").into());
     }
@@ -662,8 +549,6 @@ pub(crate) fn handle_execute_prepared_or_moved(
         }
     }
 
-    // A read by key. The direct scan below gives up while any index changes,
-    // so beside writers this is the only short way.
     let read_by_key = |params: &[ParamValue]| {
         if runtime.cluster_coordinator().is_some() {
             return None;
@@ -676,8 +561,6 @@ pub(crate) fn handle_execute_prepared_or_moved(
             Err(err) => make_error(err.to_string().as_bytes()).into(),
         })
     };
-    // The direct scan answers `SELECT *` with fewer of the server's own
-    // columns than every other way does: there it keeps its turn.
     let after_the_scan = if stmts.registry.reads_whole_rows(prepared_id) {
         Some(params.clone())
     } else {
@@ -693,12 +576,6 @@ pub(crate) fn handle_execute_prepared_or_moved(
         Err(err) => return Ok(make_error(err.to_string().as_bytes()).into()),
     };
 
-    // Zero-copy direct-scan path. The bound expression is already a
-    // QueryExpr, so the byte-level shape parser in `query_direct` is
-    // skipped; we go straight to the eligibility gate + scan loop and
-    // emit the wire frame without ever materialising `UnifiedRecord`.
-    // The scan declines every caller and table that needs a check.
-    // Same kill switch as MSG_QUERY_BINARY (`REDDB_DISABLE_DIRECT_SCAN`).
     if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() && !bound.names_a_scope()
     {
         if let Some(reddb_rql::ast::QueryExpr::Table(tq)) = bound.prepared_expr() {
@@ -718,9 +595,6 @@ pub(crate) fn handle_execute_prepared_or_moved(
     }
 }
 
-/// Decode one wire parameter into the Request module's transport-neutral
-/// vocabulary. Mirrors `impl TryFrom<WireValue> for Value` byte for byte,
-/// including the unsigned range and the timestamp error text.
 pub(crate) fn wire_param_value(
     value: reddb_wire::legacy::WireValue,
 ) -> Result<ParamValue, &'static str> {
@@ -760,21 +634,8 @@ pub(crate) fn handle_deallocate(payload: &[u8], stmts: &mut PreparedStatements) 
     if let Some((prepared_id, _)) = stmts.wire_ids.remove(&request.stmt_id) {
         stmts.registry.release(prepared_id);
     }
-    Vec::new() // empty response — like STREAM_ROWS success path
+    Vec::new()
 }
-
-// ── Cursors ───────────────────────────────────────────────────────
-//
-// V1 cursor: DECLARE runs the query once, parks the full result in a
-// `CursorState`. FETCH slices the next batch out of the parked
-// `records` Vec and encodes rows into `MSG_CURSOR_BATCH` frames.
-// Zero re-execution, zero re-planning — just a pointer bump + encode.
-//
-// Streaming semantics (scan-as-you-fetch, MVCC snapshot pinning)
-// land in V2 once the snapshot bundle capture API from the plan
-// file is exposed. Until then this is the safe subset: correct for
-// any isolation level because the snapshot is implicitly pinned for
-// exactly one statement at DECLARE time, same as any other SELECT.
 
 const MAX_CURSORS_PER_CONN: usize = 16;
 
@@ -782,10 +643,6 @@ struct CursorState {
     columns: Vec<std::sync::Arc<str>>,
     records: Vec<crate::storage::query::unified::UnifiedRecord>,
     pos: usize,
-    /// MVCC + identity bundle frozen at DECLARE time. V1 pre-materialises
-    /// the result inside DECLARE so the bundle is currently a no-op for
-    /// visibility — kept here so V2 (streaming FETCH) can reinstall it
-    /// for each batch without an API change.
     bundle: crate::runtime::mvcc::SnapshotBundle,
 }
 
@@ -816,21 +673,13 @@ fn handle_declare_cursor(
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
 
-    // Reuse the same entry MSG_QUERY uses — every planner path, RLS
-    // injection and snapshot guard applies identically.
     let result = match runtime.execute_query(&request.sql) {
         Ok(r) => r,
         Err(e) => return make_error(e.to_string().as_bytes()),
     };
 
-    // Capture the MVCC + identity context AFTER the query so the bundle
-    // reflects the same snapshot that produced the materialised
-    // records. For V1 this is informational (records are already
-    // materialised); V2 will reinstall on every FETCH.
     let bundle = crate::runtime::mvcc::snapshot_bundle();
 
-    // Derive the column list the same way `encode_result` does so
-    // FETCH frames share schema order with inline MSG_RESULT.
     let records = result.result.records;
     let columns: Vec<std::sync::Arc<str>> = if !result.result.columns.is_empty() {
         result
@@ -890,10 +739,6 @@ fn handle_fetch(
 
     let mut rows: Vec<Vec<reddb_wire::legacy::WireValue>> = Vec::with_capacity(take);
 
-    // Reinstall the bundle captured at DECLARE so any value resolution
-    // path (`record.get` under columnar fallback, document-column
-    // expansion) consulting thread-locals sees the cursor's frozen
-    // MVCC + identity view, not the worker thread's current state.
     crate::runtime::mvcc::with_snapshot_bundle(&state.bundle, || {
         for record in &state.records[state.pos..end] {
             let mut row = Vec::with_capacity(state.columns.len());
@@ -925,7 +770,7 @@ fn handle_close_cursor(
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
     match cursors.remove(&request.cursor_id) {
-        Some(_) => Vec::new(), // silent success
+        Some(_) => Vec::new(),
         None => make_error(b"unknown cursor_id"),
     }
 }
@@ -953,9 +798,6 @@ mod tests {
                 let threads: Vec<_> = (0..workers)
                     .map(|_| {
                         scope.spawn(|| {
-                            // Isolate encoder retention from shared-runtime lock
-                            // contention and its lazy per-thread parking state.
-                            // Shared-budget concurrency has a separate regression.
                             let runtime = create_runtime();
                             runtime.refresh_memory_accounting();
                             measure_allocations(|| {
@@ -1024,11 +866,7 @@ mod tests {
     #[test]
     fn bulk_insert_rejects_truncated_json_payload() {
         let runtime = create_runtime();
-        let payload = vec![
-            1, 0, b't', // collection "t"
-            1, 0, 0, 0, // one row
-            5, 0, 0, 0, b'{', b'}', // declares len 5 but only 2 bytes
-        ];
+        let payload = vec![1, 0, b't', 1, 0, 0, 0, 5, 0, 0, 0, b'{', b'}'];
 
         let response = handle_bulk_insert(&runtime, &payload);
         assert_eq!(
@@ -1040,11 +878,7 @@ mod tests {
     #[test]
     fn binary_bulk_rejects_invalid_collection_name() {
         let runtime = create_runtime();
-        let payload = vec![
-            1, 0, 0xff, // invalid utf-8 collection
-            0, 0, // ncols
-            0, 0, 0, 0, // nrows
-        ];
+        let payload = vec![1, 0, 0xff, 0, 0, 0, 0, 0, 0];
 
         let response = handle_bulk_insert_binary(&runtime, &payload);
         assert_eq!(
@@ -1052,13 +886,6 @@ mod tests {
             "binary bulk: invalid collection name"
         );
     }
-
-    // ── Prepared-statement handler tests ─────────────────────────
-    //
-    // These drive `handle_prepare` / `handle_execute_prepared` /
-    // `handle_deallocate` directly (same crate, private items) so we
-    // can assert wire response bytes without standing up a TCP
-    // server. End-to-end TCP round-trips are covered elsewhere.
 
     fn prepare_payload(stmt_id: u32, sql: &str) -> Vec<u8> {
         reddb_wire::redwire::encode_prepare_payload(stmt_id, sql).expect("encode prepare payload")
@@ -1123,7 +950,6 @@ mod tests {
         seed_users_table(&runtime);
         let mut stmts = PreparedStatements::default();
 
-        // Prepare: SELECT ... WHERE id = ?
         let _ = handle_prepare(
             &runtime,
             &prepare_payload(1, "SELECT * FROM users WHERE id = 5"),
@@ -1134,8 +960,6 @@ mod tests {
             handle_execute_prepared(&runtime, &execute_payload(1, &[Value::Integer(5)]), &stmts);
         assert_eq!(prepared_resp.get(4), Some(&MSG_RESULT));
 
-        // Same query inline — should be byte-equivalent result frame
-        // for this trivial point lookup.
         let inline = handle_query(&runtime, b"SELECT * FROM users WHERE id = 5");
         assert_eq!(prepared_resp, inline, "prepared result must match inline");
     }
@@ -1185,7 +1009,6 @@ mod tests {
                 .map(|answer| answer.expect("read").result.records.len())
         };
 
-        // What a prepared read answers while nobody writes, byte for byte.
         let direct = |statement: u32, key: i64| {
             let (id, _) = stmts.wire_ids[&statement];
             let request = QueryRequest::prepared(id, vec![ParamValue::Int64(key)]);
@@ -1204,8 +1027,6 @@ mod tests {
             .collect();
         assert_eq!(answers(), expected);
 
-        // The other ways have the columns in another order, and the server's
-        // own under both of their names.
         let known = named_rows(&expected[0])[0].clone();
         let values = |answers: Vec<Vec<u8>>| -> Vec<_> {
             let rows = answers.iter().flat_map(|answer| named_rows(answer));
@@ -1245,7 +1066,6 @@ mod tests {
         assert_eq!(short(1, 2), Some(1));
     }
 
-    /// The rows of a binary answer, whatever the order of the columns.
     fn named_rows(answer: &[u8]) -> Vec<std::collections::BTreeMap<String, String>> {
         let body = &answer[5..];
         let columns = usize::from(u16::from_le_bytes([body[0], body[1]]));
@@ -1264,7 +1084,6 @@ mod tests {
         .collect()
     }
 
-    /// The rows of a binary answer, and the values as in `SELECT`.
     fn decoded_rows(answer: &[u8]) -> Vec<Vec<reddb_wire::legacy::WireValue>> {
         assert_eq!(answer.get(4), Some(&MSG_RESULT));
         let body = &answer[5..];
@@ -1283,7 +1102,6 @@ mod tests {
         rows
     }
 
-    /// B-658: these came back as NULL, except the types with a tag of their own.
     #[test]
     fn binary_answers_have_the_values_of_every_column_type() {
         use reddb_wire::legacy::WireValue;
@@ -1408,7 +1226,6 @@ mod tests {
             let sql = format!("WITHIN TENANT '{tenant}' SELECT id, val FROM ten WHERE id >= 1");
             let prepared = handle_prepare(&runtime, &prepare_payload(id, &sql), &mut stmts);
             assert_eq!(prepared.get(4), Some(&MSG_PREPARED_OK), "{sql}");
-            // The tenant is no value that a client gives.
             assert_eq!(stmts.wire_ids[&id].1, 1, "{sql}");
             let params = [Value::Integer(1)];
             let answer = handle_execute_prepared(&runtime, &execute_payload(id, &params), &stmts);
@@ -1418,8 +1235,6 @@ mod tests {
 
     #[test]
     fn execute_prepared_runs_after_a_definition_changed() {
-        // The answer carries its own columns, so the server can plan the
-        // statement again without the client.
         let runtime = create_runtime();
         seed_users_table(&runtime);
         let mut stmts = PreparedStatements::default();
@@ -1429,7 +1244,6 @@ mod tests {
             &prepare_payload(101, "SELECT * FROM users WHERE id = 1"),
             &mut stmts,
         );
-        // Sanity: same-epoch EXECUTE works.
         let ok = handle_execute_prepared(
             &runtime,
             &execute_payload(101, &[Value::Integer(1)]),
@@ -1450,7 +1264,6 @@ mod tests {
         assert_eq!(wider.get(4), Some(&MSG_RESULT));
         assert!(String::from_utf8_lossy(&wider[5..]).contains("extra"));
 
-        // CREATE INDEX changes a definition too.
         runtime
             .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
             .unwrap();
@@ -1461,7 +1274,6 @@ mod tests {
         );
         assert_eq!(again.get(4), Some(&MSG_RESULT));
 
-        // The count of the values stays the one of PREPARE.
         let short = handle_execute_prepared(&runtime, &execute_payload(101, &[]), &stmts);
         assert_eq!(
             decode_error_message(&short),
@@ -1469,8 +1281,6 @@ mod tests {
         );
     }
 
-    /// Runs `statement` as `user` over both frames that know the direct scan:
-    /// `QueryBinary`, then `Prepare` and `ExecutePrepared`.
     fn read_as(
         runtime: &RedDBRuntime,
         tenant: Option<&str>,
@@ -1504,7 +1314,6 @@ mod tests {
         crate::runtime::mvcc::with_snapshot_bundle(&caller, run)
     }
 
-    /// Executes a statement prepared from `statement` with its own literals.
     fn execute_literals(
         runtime: &RedDBRuntime,
         stmts: &PreparedStatements,
@@ -1529,8 +1338,6 @@ mod tests {
         }
     }
 
-    /// One table for each kind of protection. Row 2 holds what the caller of
-    /// the test must not see.
     fn protected_runtime() -> (RedDBRuntime, std::sync::Arc<crate::auth::store::AuthStore>) {
         use crate::auth::policies::Policy;
         use crate::auth::store::{AuthStore, PrincipalRef};
@@ -1594,7 +1401,6 @@ mod tests {
         (runtime, auth)
     }
 
-    /// The two shapes that the direct scan serves.
     fn direct_shapes(table: &str) -> [String; 2] {
         [
             format!("SELECT id, note FROM {table} WHERE id = 2"),
@@ -1627,7 +1433,6 @@ mod tests {
                 }
             }
         }
-        // An allowed caller still gets the rows.
         for statement in direct_shapes("plain") {
             for answer in read_as(&runtime, None, "reader", &statement) {
                 let seen = answer.expect("the reader may read this table");
@@ -1699,13 +1504,8 @@ mod tests {
 
     #[test]
     fn execute_prepared_uses_direct_scan_for_eligible_shape() {
-        // `SELECT * FROM t WHERE id = ?` is the canonical direct-scan
-        // shape — once bound, the EXECUTE_PREPARED handler should route
-        // through `try_direct_scan` and return a byte-equivalent
-        // frame to the same inline SQL hitting MSG_QUERY's direct path.
         let runtime = create_runtime();
         seed_users_table(&runtime);
-        // Index makes the shape eligible.
         runtime
             .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
             .unwrap();
@@ -1722,9 +1522,6 @@ mod tests {
         assert_eq!(prepared, inline, "prepared+direct-scan must match inline");
     }
 
-    /// The wire's unsigned parameter type keeps its full range and its
-    /// engine type across the Request seam — narrowing it through `i64`
-    /// would reject every value above `i64::MAX`.
     #[test]
     fn wire_unsigned_param_keeps_full_range_and_type() {
         assert_eq!(
@@ -1758,7 +1555,6 @@ mod tests {
             &mut stmts,
         );
 
-        // Expected 1 param, sending 0.
         let resp = handle_execute_prepared(&runtime, &execute_payload(1, &[]), &stmts);
         assert_eq!(decode_error_message(&resp), "prepared param count mismatch");
     }
@@ -1786,11 +1582,6 @@ mod tests {
         );
     }
 
-    /// Issue #2139 AC2 — the binary listener's write path resolves its
-    /// commit policy through the Request module (`enforce_commit_policy_
-    /// for_request`) instead of the old global-only call, so the policy the
-    /// request resolves to is the one enforced. With no per-request override
-    /// on the frame, that resolution is the server floor.
     #[test]
     fn binary_listener_write_enforces_resolved_request_commit_policy() {
         if crate::ran_with_test_env(&[
@@ -1814,8 +1605,6 @@ mod tests {
             "listener write should report the resolved commit policy, got {message}"
         );
 
-        // A read resolves no commit policy at all — it must not inherit the
-        // write path's enforcement.
         let read = handle_query(&runtime, b"SELECT id FROM wire_request_policy");
         assert_eq!(read.get(4), Some(&MSG_RESULT));
 
@@ -1824,11 +1613,6 @@ mod tests {
 
     #[test]
     fn prepare_disabled_flag_errors_out() {
-        // A subprocess-style test would be cleaner, but the registry
-        // caches `REDDB_DISABLE_PREPARED` per process. Skip the flag
-        // toggle and just verify a happy-path parse runs under the
-        // default (enabled) state — the disabled path's error message
-        // is pinned by the connection-scope test below.
         let runtime = create_runtime();
         seed_users_table(&runtime);
         let mut stmts = PreparedStatements::default();
@@ -1837,7 +1621,6 @@ mod tests {
             &prepare_payload(11, "SELECT * FROM users WHERE id = 1"),
             &mut stmts,
         );
-        // Default path — expect OK, not the disabled error.
         assert_eq!(resp.get(4), Some(&MSG_PREPARED_OK));
     }
 
@@ -1845,15 +1628,12 @@ mod tests {
     fn prepare_rejects_truncated_payload() {
         let runtime = create_runtime();
         let mut stmts = PreparedStatements::default();
-        // Only 3 bytes — can't even read the stmt_id.
         let resp = handle_prepare(&runtime, &[0, 0, 0], &mut stmts);
         assert_eq!(
             decode_error_message(&resp),
             ["truncated prepare ", "stmt_id"].concat()
         );
     }
-
-    // ── Cursor handler tests ─────────────────────────────────────
 
     fn declare_cursor_payload(cursor_id: u32, sql: &str) -> Vec<u8> {
         reddb_wire::redwire::encode_declare_cursor_payload(cursor_id, sql)
@@ -1868,11 +1648,9 @@ mod tests {
         reddb_wire::redwire::encode_close_cursor_payload(cursor_id)
     }
 
-    /// Parse MSG_CURSOR_BATCH frame: returns (nrows, has_more).
     fn decode_batch_header(frame: &[u8]) -> (u32, bool) {
         assert_eq!(frame.get(4), Some(&MSG_CURSOR_BATCH));
         let body = &frame[5..];
-        // skip cursor_id (4)
         let nrows = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
         let has_more = body[8] != 0;
         (nrows, has_more)
@@ -1910,22 +1688,18 @@ mod tests {
             &mut cursors,
         );
 
-        // First 7 rows → has_more=1.
         let r1 = handle_fetch(&fetch_payload(1, 7), &mut cursors);
         let (n1, more1) = decode_batch_header(&r1);
         assert_eq!(n1, 7);
         assert!(more1);
-        // Next 7 → has_more=1 (14 of 20 consumed).
         let r2 = handle_fetch(&fetch_payload(1, 7), &mut cursors);
         let (n2, more2) = decode_batch_header(&r2);
         assert_eq!(n2, 7);
         assert!(more2);
-        // Final FETCH asks for 50, gets remaining 6 → has_more=0.
         let r3 = handle_fetch(&fetch_payload(1, 50), &mut cursors);
         let (n3, more3) = decode_batch_header(&r3);
         assert_eq!(n3, 6);
         assert!(!more3);
-        // Past the end: empty batch, has_more=0.
         let r4 = handle_fetch(&fetch_payload(1, 10), &mut cursors);
         let (n4, more4) = decode_batch_header(&r4);
         assert_eq!(n4, 0);
@@ -1955,7 +1729,6 @@ mod tests {
         assert!(resp.is_empty());
         assert!(!cursors.contains_key(&5));
 
-        // Double-close errors cleanly.
         let resp2 = handle_close_cursor(&close_cursor_payload(5), &mut cursors);
         assert_eq!(decode_error_message(&resp2), "unknown cursor_id");
     }
@@ -1970,20 +1743,12 @@ mod tests {
             &declare_cursor_payload(77, "SELECT id FROM users"),
             &mut cursors,
         );
-        // V1 doesn't pin a snapshot for embedded callers (autocommit
-        // path captures None), but the bundle must still exist on the
-        // cursor — V2 streaming will use it.
         let state = cursors.get(&77).unwrap();
         let _ = &state.bundle;
     }
 
     #[test]
     fn fetch_runs_inside_bundle_scope_without_leaking_thread_locals() {
-        // Set a tenant on the worker thread, declare a cursor (which
-        // captures it), clear the worker's tenant, then FETCH — the
-        // FETCH path reinstalls the captured tenant for the encoding
-        // step but must restore the cleared state on exit so the
-        // worker doesn't leak the cursor's tenant into later requests.
         let runtime = create_runtime();
         seed_users_table(&runtime);
         let mut cursors = std::collections::HashMap::new();
@@ -1998,8 +1763,6 @@ mod tests {
         assert_eq!(crate::runtime::mvcc::current_tenant(), None);
 
         let _ = handle_fetch(&fetch_payload(88, 5), &mut cursors);
-        // Worker's tenant must still be None after FETCH — bundle
-        // installs/restores around the encode loop only.
         assert_eq!(crate::runtime::mvcc::current_tenant(), None);
     }
 
@@ -2016,7 +1779,6 @@ mod tests {
             );
             assert_eq!(resp.get(4), Some(&MSG_CURSOR_OK), "i={i}");
         }
-        // One past the cap → error.
         let over = handle_declare_cursor(
             &runtime,
             &declare_cursor_payload(999, "SELECT id FROM users"),
@@ -2024,15 +1786,6 @@ mod tests {
         );
         assert_eq!(decode_error_message(&over), "cursor limit exceeded");
     }
-
-    // ── Bounded bulk-stream tests ────────────────────────────────
-    //
-    // Exercise the flush-on-threshold path that keeps peak RSS O(k)
-    // regardless of total rows streamed. These tests construct
-    // BulkStreamSession with small row/byte thresholds so a handful
-    // of ROWS frames triggers multiple flushes, then assert that
-    // COMMIT returns the cumulative count and the rows are all
-    // queryable (proving every flush actually hit the runtime).
 
     fn seed_target_table(rt: &RedDBRuntime) {
         rt.execute_query("CREATE TABLE target (id INT, name TEXT)")
@@ -2061,8 +1814,6 @@ mod tests {
         p
     }
 
-    /// B-1075: these calls stored what a table without a key refuses, and left
-    /// the columns with a default empty.
     #[test]
     fn every_binary_insert_keeps_the_rules_of_a_table_without_a_key() {
         let runtime = create_runtime();
@@ -2133,12 +1884,8 @@ mod tests {
         let runtime = create_runtime();
         seed_target_table(&runtime);
 
-        // Manually construct session with tiny row threshold so the
-        // default env-based value doesn't interfere.
         let mut session = with_test_session(3, 0);
 
-        // 7 rows in one ROWS frame → flush after row 3, after row 6,
-        // leave row 7 pending.
         let rows: Vec<(i64, &str)> = (0..7).map(|i| (i, "x")).collect();
         let resp = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
         assert!(resp.is_empty(), "success path emits no ack");
@@ -2165,7 +1912,6 @@ mod tests {
         ]);
         assert_eq!(count, 10);
 
-        // Verify rows are queryable — proves every flush landed.
         let got = runtime.execute_query("SELECT id FROM target").unwrap();
         assert_eq!(got.result.records.len(), 10);
     }
@@ -2175,8 +1921,6 @@ mod tests {
         let runtime = create_runtime();
         seed_target_table(&runtime);
 
-        // Row size: 9 (i64) + 5 + len("x") = 15 bytes estimated.
-        // Byte threshold 40 → flush after every 3rd row (15*3 = 45 ≥ 40).
         let mut session = with_test_session(0, 40);
         let rows: Vec<(i64, &str)> = (0..9).map(|i| (i, "x")).collect();
         let _ = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
@@ -2190,8 +1934,6 @@ mod tests {
         let runtime = create_runtime();
         seed_target_table(&runtime);
 
-        // Both 0 → never auto-flush; everything sits in pending
-        // until COMMIT, matching the pre-P2 behaviour.
         let mut session = with_test_session(0, 0);
         let rows: Vec<(i64, &str)> = (0..25).map(|i| (i, "x")).collect();
         let _ = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
@@ -2227,13 +1969,7 @@ mod tests {
     #[test]
     fn binary_bulk_rejects_truncated_value_payload() {
         let runtime = create_runtime();
-        let payload = vec![
-            1, 0, b't', // collection "t"
-            1, 0, // ncols = 1
-            1, 0, b'x', // column "x"
-            1, 0, 0, 0,       // nrows = 1
-            VAL_I64, // truncated i64, missing 8-byte payload
-        ];
+        let payload = vec![1, 0, b't', 1, 0, 1, 0, b'x', 1, 0, 0, 0, VAL_I64];
 
         let response = handle_bulk_insert_binary(&runtime, &payload);
         assert_eq!(
@@ -2318,23 +2054,6 @@ mod tests {
             .is_empty());
     }
 
-    // ── Regression: issue #77 — RedWire binary insert for small row
-    // counts must succeed and return MSG_BULK_OK with the right count.
-    // The benchmark client maps `insert_one` to `bulk_insert_binary`
-    // with a single-row payload; if any decode bound check is
-    // off-by-one or any storage-side path treats nrows=1 specially the
-    // benchmark fails before it can record throughput. These tests
-    // pin the wire-side contract end-to-end against the in-memory
-    // runtime, with the same 7-column USER_COLUMNS shape the bench
-    // uses so a future regression on either side is caught here.
-
-    /// Build a binary bulk-insert payload with the exact byte layout
-    /// the benchmark client emits (see
-    /// `rdb-benchmark/crates/bench-adapters/src/reddb_wire.rs`):
-    ///   [coll_len u16][coll]
-    ///   [ncols u16]([col_len u16][col_name])*ncols
-    ///   [nrows u32]
-    ///   ([val_tag u8][val_data])*(ncols * nrows)
     fn build_user_payload(
         collection: &str,
         rows: &[(u64, &str, &str, i64, &str, f64, &str)],
@@ -2352,28 +2071,21 @@ mod tests {
         }
         buf.extend_from_slice(&(rows.len() as u32).to_le_bytes());
         for (id, name, email, age, city, score, created_at) in rows {
-            // id: u64
             buf.push(VAL_U64);
             buf.extend_from_slice(&id.to_le_bytes());
-            // name: text
             buf.push(VAL_TEXT);
             buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
             buf.extend_from_slice(name.as_bytes());
-            // email: text
             buf.push(VAL_TEXT);
             buf.extend_from_slice(&(email.len() as u32).to_le_bytes());
             buf.extend_from_slice(email.as_bytes());
-            // age: i64
             buf.push(VAL_I64);
             buf.extend_from_slice(&age.to_le_bytes());
-            // city: text
             buf.push(VAL_TEXT);
             buf.extend_from_slice(&(city.len() as u32).to_le_bytes());
             buf.extend_from_slice(city.as_bytes());
-            // score: f64
             buf.push(VAL_F64);
             buf.extend_from_slice(&score.to_le_bytes());
-            // created_at: text
             buf.push(VAL_TEXT);
             buf.extend_from_slice(&(created_at.len() as u32).to_le_bytes());
             buf.extend_from_slice(created_at.as_bytes());
@@ -2381,8 +2093,6 @@ mod tests {
         buf
     }
 
-    /// Decode `MSG_BULK_OK` count from a length-prefixed handler
-    /// response. Panics if the response is not a BulkOk frame.
     fn decode_bulk_ok_count(response: &[u8]) -> u64 {
         assert_eq!(
             response.get(4),
@@ -2397,8 +2107,6 @@ mod tests {
 
     #[test]
     fn binary_bulk_accepts_one_row_user_payload() {
-        // Issue #77: `insert_one` benchmark maps to `bulk_insert_binary`
-        // with a single row; this is the exact failure mode users hit.
         let runtime = create_runtime();
         let payload = build_user_payload(
             "users_one",
@@ -2524,9 +2232,6 @@ mod tests {
 
     #[test]
     fn binary_bulk_accepts_n_row_user_payload() {
-        // 100-row batch — the bench's `insert_bulk` shape. Pins the
-        // decode loop against off-by-one regressions where the last
-        // row's bytes get truncated.
         let runtime = create_runtime();
         let owned: Vec<(u64, String, String, i64, String, f64, String)> = (0..100u64)
             .map(|i| {

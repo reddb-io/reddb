@@ -107,7 +107,6 @@ fn measure_sql(rt: &RedDBRuntime, path: &std::path::Path, phase: &str, rows: usi
     times.sort_unstable();
     println!("point_us p50={} p95={}", times[49], times[94]);
     assert_eq!(rt.result_cache_metrics().0, hits);
-    // Keep diagnostics outside both the first read and timed samples.
     if std::env::var_os("REDDB_BENCH_VERIFY_PROJECTION").is_some() {
         for (lo, hi) in [
             (rows / 10, rows * 9 / 10 - 1),
@@ -560,8 +559,6 @@ fn no_partial_projection_when_budget_is_exhausted() {
         .is_none());
 }
 
-// Run this identical harness against both revisions. Prepare the input once,
-// then clone the closed database (including WAL) for each independent arm.
 #[test]
 #[ignore = "controlled file-backed checkpoint and OLTP benchmark"]
 fn checkpoint_oltp() {
@@ -772,8 +769,6 @@ fn offline_scrub_and_compaction_account_for_projection_frames() {
     verify(&copy);
 }
 
-// B-982: the blocks are written in groups of 64, into pages a dropped table
-// gave back.
 #[test]
 fn blocks_written_in_groups_into_freed_pages_answer_and_scrub_clean() {
     use reddb_server::storage::compact::scrub_paged;
@@ -1025,8 +1020,6 @@ fn abandoned_incremental_build_keeps_borrowed_pages_live() {
     assert_eq!(plan(&rt, sql), "rows");
     drop(rt);
     let rt = open(8);
-    // The old directory spans a generation no longer in memory. Recheck
-    // fingerprints rather than treating the missed append as unchanged.
     let (_, retry) = reddb_engine::storage::scan_metrics::capture(|| rt.checkpoint().unwrap());
     assert_eq!(retry.projection_rows_scanned, 6300);
     assert_eq!(plan(&rt, sql), "columnar");
@@ -1039,8 +1032,6 @@ fn abandoned_incremental_build_keeps_borrowed_pages_live() {
     );
 }
 
-// Run seed once with projection disabled. Clone the closed directory, including
-// the WAL, for each run. Run verify in a fresh process on that same clone.
 #[test]
 #[ignore = "file-backed concurrent SQL latency benchmark"]
 fn concurrent_checkpoint_latency() {
@@ -1076,7 +1067,6 @@ fn concurrent_checkpoint_latency() {
             if projected { "columnar" } else { "rows" }
         );
         concurrent_inserts(&rt, rows - writes, rows, writers);
-        // Reconcile any dirty tail after writers stop, outside timed windows.
         rt.checkpoint().unwrap();
     } else {
         assert_eq!(phase, "verify");
@@ -1132,8 +1122,6 @@ fn concurrent_inserts(rt: &RedDBRuntime, first: usize, end: usize, writers: usiz
                     let start = Instant::now();
                     rt.execute_query(&sql).unwrap();
                     samples.push((start, Instant::now()));
-                    // Drop requests during an active checkpoint. Never queue
-                    // checkpoints or stall an INSERT on the benchmark driver.
                     if (completed.fetch_add(1, Ordering::Relaxed) + 1) % 400 == 200 {
                         let _ = signal.try_send(());
                     }
@@ -1169,8 +1157,6 @@ fn concurrent_inserts(rt: &RedDBRuntime, first: usize, end: usize, writers: usiz
     let mut during = Vec::new();
     let mut outside = Vec::new();
     for (start, stop) in inserts {
-        // Include operations blocked across either edge, even if they started
-        // before the checkpoint and only returned after its completion.
         let overlaps = windows.iter().any(|&(a, b, _, _)| start < b && stop > a);
         let elapsed = (stop - start).as_nanos();
         if overlaps {
@@ -1194,7 +1180,6 @@ fn concurrent_inserts(rt: &RedDBRuntime, first: usize, end: usize, writers: usiz
             times.len(),
             times.last().unwrap()
         );
-        // Exact samples allow a pooled percentile across independent runs.
         println!("samples {label} {times:?}");
     }
 }

@@ -109,7 +109,6 @@ fn row_delete_event_payload_uses_public_item_identity() {
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
         other => panic!("expected rid field, got {other:?}"),
     };
-    // drain insert event
     let _ = read_event_payload(&rt, "users_events");
 
     exec(&rt, "DELETE FROM users WHERE id = 7");

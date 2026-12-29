@@ -20,8 +20,6 @@ pub(crate) fn estimate_cardinality(expr: &QueryExpr) -> CardinalityEstimate {
 }
 
 pub(crate) fn base_collection_cardinality(db: &RedDB, collection: &str) -> CardinalityEstimate {
-    // Cardinality needs the live counter, not a catalog cross-reference scan
-    // that clones every entity in every collection. Both use the same counter.
     let rows = db
         .store()
         .get_collection(collection)
@@ -210,14 +208,6 @@ pub(crate) fn filter_uses_document_path(filter: &Filter, query: &TableQuery) -> 
             field_ref_uses_document_path(left, query) || field_ref_uses_document_path(right, query)
         }
         Filter::CompareExpr { lhs, rhs, .. } => {
-            // Walk both operand Expr trees for a column reference that
-            // actually traverses a document path (dotted name or a
-            // foreign-table qualifier). A predicate that touches only
-            // flat columns and scalars — e.g. the auto tenant-iso
-            // policy `col = CURRENT_TENANT()` — must NOT be routed to
-            // the document-path filter, whose per-row evaluator gates
-            // on `runtime_record_has_document_capability` and so drops
-            // every plain table row before the predicate runs.
             expr_uses_document_path(lhs, query) || expr_uses_document_path(rhs, query)
         }
         Filter::And(left, right) | Filter::Or(left, right) => {
@@ -241,13 +231,6 @@ pub(crate) fn projection_uses_document_path(projection: &Projection, query: &Tab
     }
 }
 
-/// Does any column reference inside this expression traverse a document
-/// path (a dotted column name or a foreign-table qualifier)? Used to
-/// decide whether a `Filter::CompareExpr` predicate needs the
-/// document-path filter executor. Flat-column / scalar predicates
-/// return `false` so they take the regular filter path. Opaque
-/// sub-expressions the planner can't introspect cheaply (correlated
-/// subqueries, window calls) stay conservative and return `true`.
 pub(crate) fn expr_uses_document_path(expr: &Expr, query: &TableQuery) -> bool {
     match expr {
         Expr::Literal { .. } | Expr::Parameter { .. } => false,
@@ -279,8 +262,6 @@ pub(crate) fn expr_uses_document_path(expr: &Expr, query: &TableQuery) -> bool {
                 || expr_uses_document_path(low, query)
                 || expr_uses_document_path(high, query)
         }
-        // Can't cheaply prove these are document-path-free — stay
-        // conservative and route to the document-path filter.
         Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => true,
     }
 }
@@ -409,7 +390,6 @@ pub(crate) fn join_expr_exposes_field_table(expr: &QueryExpr, table: &str) -> bo
 }
 
 pub(crate) fn is_document_like_collection(db: &RedDB, collection: &str) -> bool {
-    // Entities never show this model, only a declaration does.
     db.collection_contract_arc(collection)
         .is_some_and(|contract| {
             contract.declared_model == crate::catalog::CollectionModel::Document
@@ -466,8 +446,6 @@ pub(crate) fn vector_access_path_hint(
         })
         .collect::<Vec<_>>();
 
-    // Planning must not materialize TurboQuant state or start a rebuild worker.
-    // Match the durable routing prerequisites checked by `turbo_state`.
     let turbo_available = crate::runtime::vector_turbo_kind::is_turbo_for_db(db, collection)
         && db
             .collection_contract(collection)
@@ -582,8 +560,6 @@ pub(super) fn canonical_join_fields(query: &JoinQuery) -> (&FieldRef, &FieldRef)
     ) = (query.right.as_ref(), left, right)
     {
         let right_name = source.alias.as_deref().unwrap_or(&source.table);
-        // Equality is symmetric. The plan's keys must follow its input order, even
-        // when an earlier join produces the entire left input.
         if first == right_name
             && second != right_name
             && join_expr_exposes_field_table(query.left.as_ref(), second)
@@ -751,12 +727,10 @@ mod tests {
         let mut planner = QueryPlanner::new();
         let query = make_simple_query();
 
-        // First call - cache miss
         let _ = planner.plan(query.clone());
         assert_eq!(planner.cache_stats().misses, 1);
         assert_eq!(planner.cache_stats().hits, 0);
 
-        // Second call - cache hit
         let _ = planner.plan(query);
         assert_eq!(planner.cache_stats().hits, 1);
     }
@@ -773,12 +747,6 @@ mod tests {
         assert_eq!(planner.cache_stats().size, 0);
     }
 
-    // ── Regression: a flat CompareExpr predicate must NOT be classified
-    // as document-path. The tenant-iso RLS auto-policy is
-    // `col = CURRENT_TENANT()` (a CompareExpr); when it was blanket-
-    // routed to the document-path filter, that executor's
-    // `runtime_record_has_document_capability` gate dropped every plain
-    // table row, so `WITHIN TENANT … SELECT …` returned 0 rows.
     use super::{expr_uses_document_path, filter_uses_document_path};
     use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter, Span};
 
@@ -839,8 +807,6 @@ mod tests {
     #[test]
     fn foreign_qualifier_compareexpr_is_document_path() {
         let q = table_query("orders");
-        // A qualifier that is neither the table nor its alias resolves
-        // as a document/cross-table path.
         let f = Filter::CompareExpr {
             lhs: col("customers", "tier"),
             op: CompareOp::Eq,

@@ -9,38 +9,15 @@ use std::task::{Context, Poll};
 use tonic::codegen::{Body, Service, StdError};
 use tonic::server::NamedService;
 
-/// Replication capabilities (issue #820). Stream and ack stay separate so a
-/// replica that may read the WAL cannot also forge acks, and vice versa.
 const REPLICATION_STREAM_ACTION: &str = "cluster:replication:stream";
 const REPLICATION_ACK_ACTION: &str = "cluster:replication:ack";
 
-/// The authorization class a gRPC method is bound to.
-///
-/// This is the declarative transcription of the per-method guard each RPC
-/// used to call by hand. It lives on the binding rather than being derived
-/// from [`CommandSpec::method`] because a command's canonical HTTP method
-/// describes its HTTP shape, not the RPC's effect: `Query`, `Search` and
-/// `Scan` are POST commands that only read, and `AuthLogin` is a POST
-/// command on the authentication plane rather than a DML write. Deriving
-/// the required action from the method would deny read-role principals the
-/// query RPCs and would run the replica write gate on logins.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GrpcAuthClass {
-    /// No dispatch-level principal requirement: the RPC is a probe, part of
-    /// the unauthenticated auth plane, or owns its check inside the handler
-    /// (`AuthChangePassword`). Explicit Deny policies still apply.
     Open,
-    /// Legacy `authorize_read`.
     Read,
-    /// Legacy `authorize_write`. Also runs the replica write gate.
     Write,
-    /// Legacy `authorize_admin`: an admin role, denied with
-    /// `PERMISSION_DENIED` for everyone else.
     Admin,
-    /// Legacy `authorize_replication_capability`: an explicit policy Allow on
-    /// the named capability for `cluster:replication`, with no legacy-RBAC
-    /// fallback, and mTLS peer identity accepted in place of metadata
-    /// credentials.
     Replication(&'static str),
 }
 
@@ -517,8 +494,6 @@ const GRPC_COMMAND_BINDINGS: &[GrpcCommandBinding] = &[
         "ops.replication.snapshot",
         GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
     ),
-    // Replicas send the answers and audit entries of their users here. Any other
-    // caller could store an answer that everybody then gets.
     binding!(
         "SubmitAskSideEffects",
         "ai.ask",
@@ -601,13 +576,8 @@ where
 
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
         let peer = crate::runtime::execution_context::RequestPeer::from(peer_ip(&request));
-        // Command policies are evaluated here, before the call's bundle exists.
         let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
         let authorization = binding_for_path(request.uri().path()).and_then(|binding| {
-            // Only the replication bindings accept an mTLS peer certificate as
-            // the principal; every other RPC authenticates from metadata, so a
-            // cert-bearing client neither gains access without an API key nor
-            // gets its metadata role downgraded.
             let peer_auth = match binding.auth {
                 GrpcAuthClass::Replication(_) => resolve_peer_auth(&request)?,
                 _ => None,
@@ -647,9 +617,6 @@ where
     }
 }
 
-/// The catalog commands gRPC serves. `grpc_catalog_bindings_cover_every_exposed_rpc`
-/// pins this table against `service RedDb`, so the bindings are the gRPC surface
-/// and the command-coverage matrix reads them instead of re-parsing the proto.
 pub(crate) fn bound_command_ids() -> impl Iterator<Item = &'static str> {
     GRPC_COMMAND_BINDINGS
         .iter()
@@ -666,8 +633,6 @@ fn binding_for_path(path: &str) -> Result<&'static GrpcCommandBinding, Status> {
         .ok_or_else(|| Status::unimplemented(format!("undeclared gRPC method {rpc}")))
 }
 
-/// The quota per caller, as over HTTP. Health probes and the other servers of
-/// a cluster don't count.
 fn count_call(
     runtime: &GrpcRuntime,
     binding: &GrpcCommandBinding,
@@ -682,7 +647,6 @@ fn count_call(
         return Ok(());
     }
     let caller = match (&context.identity, grpc_token(metadata)) {
-        // Without a login nobody has checked the token.
         (None, _) => ANONYMOUS_CALLER.to_string(),
         (Some(_), Some(token)) => token_caller(token),
         (Some((user, _)), None) => user_caller(user.tenant.as_deref(), &user.username),
@@ -701,9 +665,6 @@ fn authorize_binding(
     peer_auth: Option<AuthResult>,
 ) -> Result<GrpcDispatchContext, Status> {
     if let GrpcAuthClass::Replication(action) = binding.auth {
-        // `--no-auth` is an explicit operator choice that makes every server
-        // surface anonymous, including the internal primary/replica channel.
-        // Keep the capability gate unchanged whenever auth is enabled.
         if !runtime.auth_store.is_enabled() {
             return Ok(GrpcDispatchContext { identity: None });
         }
@@ -729,14 +690,11 @@ fn authorize_binding(
     let auth = &resolved.result;
     let principal = resolved.identity.as_ref().map(|(id, _)| id);
 
-    // The admin gate runs before the catalog so its denial code stays
-    // PERMISSION_DENIED for anonymous callers too, matching `authorize_admin`.
     if binding.auth == GrpcAuthClass::Admin {
         crate::auth::middleware::check_permission(auth, false, true)
             .map_err(Status::permission_denied)?;
     }
 
-    // Same rule as over HTTP.
     if binding.auth == GrpcAuthClass::Write
         && crate::server::route_catalog::reaches_beyond_a_tenant(binding.command_id)
     {
@@ -746,7 +704,6 @@ fn authorize_binding(
             {
                 return Err(Status::unauthenticated("log in first"))
             }
-            // Also with OAuth as the only login.
             Some((user, _)) if user.tenant.is_some() => {
                 return Err(Status::permission_denied(
                     "this reaches beyond one tenant; only a user without a tenant can do it",
@@ -780,15 +737,10 @@ fn authorize_binding(
         tenant,
         username,
     };
-    // `authorize_read`/`authorize_write` both reported denials as
-    // UNAUTHENTICATED; keep that mapping so clients see no status change.
     crate::server::route_catalog::CommandAuthorizer::new(crate::server::command_catalog(), &engine)
         .authorize(&operation_context, binding.command_id)
         .map_err(|error| Status::unauthenticated(error.to_string()))?;
 
-    // Replica write gate. Every RPC that used to call `authorize_write` is
-    // bound to `GrpcAuthClass::Write`, so the gate covers the same set
-    // regardless of the command's own auth requirement.
     if binding.auth == GrpcAuthClass::Write {
         runtime
             .runtime
@@ -808,9 +760,6 @@ pub(super) fn principal_can_ack_replication(
     auth_store.may_replicate(principal, REPLICATION_ACK_ACTION)
 }
 
-/// Issue #820: replication capabilities are policy-only. A `DefaultDeny`
-/// never falls through to the legacy RBAC posture, so a read-role key cannot
-/// stream the WAL or ack an LSN without an explicit policy grant.
 fn authorize_replication_capability(
     runtime: &GrpcRuntime,
     resolved: &ResolvedGrpcAuth,
@@ -839,7 +788,6 @@ fn authorize_replication_capability(
     Ok((principal, role))
 }
 
-/// Address of the socket that carried this call.
 fn peer_ip<B>(request: &http::Request<B>) -> Option<std::net::IpAddr> {
     use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 
@@ -877,13 +825,8 @@ fn resolve_peer_auth<B>(request: &http::Request<B>) -> Result<Option<AuthResult>
     }))
 }
 
-/// Commands of the class `Write` that change nothing. A policy can give them to
-/// a user with the role `read`.
 const ONLY_READS: [&str; 2] = ["serverless.attach", "ai.embeddings"];
 
-/// Commands that carry a statement. The engine checks the rights that the
-/// statement needs, as over HTTP, so a user with a `GRANT` needs no second one
-/// for the command. A policy can still deny the command.
 const CHECKED_BY_STATEMENT: [&str; 2] = ["query.execute", "query.explain"];
 
 struct GrpcCommandPolicyEngine<'a> {
@@ -898,15 +841,11 @@ impl CommandPolicyEngine for GrpcCommandPolicyEngine<'_> {
     fn allows(&self, _ctx: &crate::application::OperationContext, command: &CommandSpec) -> bool {
         let (action, default_allow) = class_policy(self.class);
         let AuthResult::Authenticated { role, .. } = self.auth else {
-            // `check_permission` let anonymous callers through whenever the
-            // deployment did not require authentication; a `Denied` result
-            // (bad or missing token under `require_auth`) never passed.
             return default_allow || matches!(self.auth, AuthResult::Anonymous);
         };
         let Some(username) = self.username else {
             return default_allow;
         };
-        // A policy gives nothing beyond the role, as over HTTP.
         if self.class == GrpcAuthClass::Write
             && !role.can_write()
             && !ONLY_READS.contains(&command.id)
@@ -946,16 +885,12 @@ impl CommandPolicyEngine for GrpcCommandPolicyEngine<'_> {
     }
 }
 
-/// The IAM action a binding class evaluates, plus whether a principal with no
-/// matching policy statement is allowed through.
 fn class_policy(class: GrpcAuthClass) -> (&'static str, bool) {
     match class {
         GrpcAuthClass::Open => ("select", true),
         GrpcAuthClass::Read => ("select", false),
         GrpcAuthClass::Write => ("write", false),
         GrpcAuthClass::Admin => ("admin:*", false),
-        // Handled by `authorize_replication_capability`, which never reaches
-        // this engine.
         GrpcAuthClass::Replication(action) => (action, false),
     }
 }
@@ -983,7 +918,6 @@ pub(super) fn authorized_principal<T>(
 }
 
 impl GrpcRuntime {
-    /// Follow the user of a call that stays open.
     pub(super) fn caller_account<T>(&self, request: &Request<T>) -> Option<AccountWatch> {
         let user = authorized_principal(request).ok()?;
         self.auth_store
@@ -991,7 +925,6 @@ impl GrpcRuntime {
     }
 }
 
-/// A response stream that ends when its user is removed, disabled or changed.
 struct AccountStream<T> {
     ended: Pin<Box<dyn Future<Output = ()> + Send>>,
     rx: tokio::sync::mpsc::Receiver<Result<T, Status>>,
@@ -1065,16 +998,8 @@ mod tests {
         ended(password_stream.next().await);
     }
 
-    /// The guard every gRPC method called by hand before dispatch consumed
-    /// the catalog, recovered from `origin/main`'s
-    /// `crates/reddb-server/src/grpc/service_impl.rs`. This table is the
-    /// independent record of the pre-catalog behaviour: the matrix test
-    /// below derives its expectations from here and its actuals from
-    /// [`GRPC_COMMAND_BINDINGS`], so a binding that downgrades a method
-    /// fails CI.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum PrePrGuard {
-        /// No inline guard, or the handler owns its own check.
         NoGuard,
         Read,
         Write,
@@ -1256,25 +1181,15 @@ mod tests {
         Other,
     }
 
-    /// The decision the pre-catalog guard produced for `principal`, on a
-    /// deployment with auth enabled and `require_auth` on and no IAM policies
-    /// attached (the legacy-RBAC posture).
     fn expected_outcome(guard: PrePrGuard, principal: Principal) -> Outcome {
         match (guard, principal) {
             (PrePrGuard::NoGuard, _) => Outcome::Allow,
-            // `check_permission` mapped every read/write denial to
-            // UNAUTHENTICATED, including an authenticated-but-insufficient
-            // role.
             (PrePrGuard::Read, Principal::Anonymous) => Outcome::Unauthenticated,
             (PrePrGuard::Read, _) => Outcome::Allow,
             (PrePrGuard::Write, Principal::Anonymous | Principal::Read) => Outcome::Unauthenticated,
             (PrePrGuard::Write, _) => Outcome::Allow,
-            // `authorize_admin` mapped every denial to PERMISSION_DENIED.
             (PrePrGuard::Admin, Principal::Admin) => Outcome::Allow,
             (PrePrGuard::Admin, _) => Outcome::PermissionDenied,
-            // Replication capabilities are policy-only: with no policy
-            // attached every authenticated role is denied, and there is no
-            // legacy-RBAC fallback that a read key could ride.
             (PrePrGuard::ReplicationStream | PrePrGuard::ReplicationAck, Principal::Anonymous) => {
                 Outcome::Unauthenticated
             }
@@ -1410,7 +1325,6 @@ mod tests {
         }
         let mut writing = 0;
         for rpc in GRPC_COMMAND_BINDINGS {
-            // These two report or compute something and store nothing.
             let reads = matches!(rpc.rpc, "ServerlessAttach" | "Embeddings");
             let (reader, writer) = match rpc.auth {
                 GrpcAuthClass::Write if reads => (Outcome::Allow, Outcome::Allow),
@@ -1426,7 +1340,6 @@ mod tests {
                 (Principal::Write, writer),
                 (Principal::Admin, Outcome::Allow),
             ] {
-                // No policy names the replication for the administrator.
                 if matches!(rpc.auth, GrpcAuthClass::Replication(_))
                     && principal == Principal::Admin
                 {
@@ -1617,8 +1530,6 @@ mod tests {
         assert_eq!(recorded, bound);
     }
 
-    /// Issue #2146: dispatch authorization must reach the same decision the
-    /// hand-written guards did, for every binding and every principal class.
     #[test]
     fn grpc_dispatch_matches_pre_pr_auth_matrix() {
         let harness = Harness::new();
@@ -1671,8 +1582,6 @@ mod tests {
         assert_eq!(role, Role::Admin);
     }
 
-    /// Issue #820: the stream and ack capabilities stay separate, and neither
-    /// falls through to the legacy RBAC posture.
     #[test]
     fn replication_capabilities_are_policy_only_and_split() {
         let harness = Harness::new();
@@ -1718,8 +1627,6 @@ mod tests {
         );
     }
 
-    /// The engine checks the rights of a statement. A second right for the
-    /// command that carries it would make a `GRANT` useless over gRPC.
     #[test]
     fn b290_a_statement_needs_no_second_right_for_its_command() {
         let harness = Harness::new();
@@ -1753,7 +1660,6 @@ mod tests {
                 "{rpc}"
             );
         }
-        // A policy can still close it.
         let policy = r#"{"id":"no_queries","version":1,"statements":[{"effect":"deny","actions":["select"],"resources":["command:client:query.execute"]}]}"#;
         store
             .put_policy(crate::auth::policies::Policy::from_json_str(policy).expect("policy"))
@@ -1804,9 +1710,6 @@ mod tests {
         }
     }
 
-    /// Only the replication bindings accept an mTLS peer certificate as the
-    /// principal, so a cert-bearing client without an API key gains nothing
-    /// on the other RPCs.
     #[test]
     fn mtls_peer_identity_is_scoped_to_replication_bindings() {
         let peer_bound: Vec<&str> = GRPC_COMMAND_BINDINGS

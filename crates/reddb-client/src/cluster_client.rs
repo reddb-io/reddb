@@ -1,11 +1,3 @@
-//! Topology-aware smart cluster HTTP client backed by [`RoutingCache`].
-//!
-//! Fetches `GET /cluster/topology`, computes 16,384 `blake3` hash slots locally
-//! to send point reads/writes straight to the owning node in **1 hop** (zero
-//! server-side proxy hop), updates [`RoutingCache`] on HTTP `421` `MOVED`
-//! redirects, and fails over automatically across seed endpoints if a node goes
-//! down.
-
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -19,7 +11,6 @@ use crate::routing_cache::{ClusterRangeRoute, RoutingCache};
 const DEFAULT_FAILOVER_RETRY_BUDGET: Duration = Duration::from_millis(2_500);
 const FAILOVER_RETRY_BACKOFF: Duration = Duration::from_millis(30);
 
-/// Topology-aware smart cluster client over HTTP keep-alive connections.
 #[derive(Debug, Clone)]
 pub struct ClusterHttpClient {
     seeds: Arc<RwLock<Vec<String>>>,
@@ -30,8 +21,6 @@ pub struct ClusterHttpClient {
 }
 
 impl ClusterHttpClient {
-    /// Create a smart cluster client from one or more HTTP seed URLs
-    /// (e.g. `["http://127.0.0.1:8001", "http://127.0.0.1:8002", "http://127.0.0.1:8003"]`).
     pub fn new(seeds: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let normalized: Vec<String> = seeds
             .into_iter()
@@ -57,21 +46,15 @@ impl ClusterHttpClient {
         self
     }
 
-    /// Configure how long [`Self::query_for_key`] refreshes topology and retries
-    /// transient owner disconnect / range-failover errors before returning an
-    /// error (`Duration::ZERO` disables multi-attempt failover retries).
     pub fn with_failover_retry_budget(mut self, budget: Duration) -> Self {
         self.failover_retry_budget = budget;
         self
     }
 
-    /// Snapshot of the current client [`RoutingCache`].
     pub fn routing_cache(&self) -> RoutingCache {
         self.cache.read().expect("routing cache lock").clone()
     }
 
-    /// Poll `GET /cluster/topology` from the first reachable seed node and
-    /// refresh the local [`RoutingCache`] + known peer HTTP addresses.
     pub fn refresh_topology(&self) -> Result<usize> {
         self.refresh_topology_avoiding(None)
     }
@@ -79,8 +62,6 @@ impl ClusterHttpClient {
     fn refresh_topology_avoiding(&self, avoid_seed: Option<&str>) -> Result<usize> {
         let mut seeds = self.seeds.read().expect("seeds lock").clone();
         if let Some(dead) = avoid_seed {
-            // Try surviving seeds first so topology refresh never wastes a
-            // TCP connect timeout on the node that just failed.
             seeds.sort_by_key(|s| usize::from(s == dead));
         }
         let mut last_err = None;
@@ -184,7 +165,6 @@ impl ClusterHttpClient {
                             });
                         }
                     }
-                    // Discover additional peer HTTP addresses from the topology snapshot.
                     if let Some(peers) = json.get("peers").and_then(SerdeValue::as_array) {
                         let mut known = self.seeds.write().expect("seeds lock");
                         for p in peers {
@@ -224,8 +204,6 @@ impl ClusterHttpClient {
         ))
     }
 
-    /// Resolve the direct owner HTTP address for `(collection, shard_key)` from
-    /// the local [`RoutingCache`], falling back to the first seed if unknown.
     pub fn target_owner_for(&self, collection: &str, shard_key: &[u8]) -> Option<String> {
         if let Some(route) = self
             .cache
@@ -238,12 +216,6 @@ impl ClusterHttpClient {
         self.seeds.read().expect("seeds lock").first().cloned()
     }
 
-    /// Execute a single-key SQL/KV query directly against the owning node in
-    /// **1 hop** using [`RoutingCache`]. If the target returns HTTP `421`
-    /// `MOVED`, updates [`RoutingCache`] and transparently retries against the
-    /// new owner. On transient owner disconnect / range failover errors, polls
-    /// surviving seeds and retries within `failover_retry_budget` (genuine SQL
-    /// / constraint / auth errors are returned immediately without retrying).
     pub fn query_for_key(
         &self,
         collection: &str,
@@ -293,9 +265,6 @@ impl ClusterHttpClient {
                     {
                         return Err(err);
                     }
-                    // Target owner may have crashed or be transitioning ownership —
-                    // refresh topology from surviving seeds first and retry once
-                    // the promoted owner takes over.
                     let prev_target = target.clone();
                     let _ = self.refresh_topology_avoiding(Some(&prev_target));
                     if let Some(next) = self.target_owner_for(collection, shard_key) {
@@ -317,14 +286,10 @@ impl ClusterHttpClient {
         }
     }
 
-    /// Execute a DDL or scatter-gather query against any reachable seed node.
     pub fn query_any(&self, sql: &str, commit_policy: Option<&str>) -> Result<SerdeValue> {
         self.query_seeds(sql, commit_policy, false)
     }
 
-    /// Retry even after a lost response. Only use for operations whose repeated
-    /// execution is safe, such as an immutable, uniquely keyed INSERT with
-    /// ON CONFLICT DO NOTHING. A retry can return a different affected count.
     pub fn query_any_idempotent(
         &self,
         sql: &str,
@@ -402,7 +367,6 @@ impl ClusterHttpClient {
             Ok(resp) => resp,
             Err(e) => {
                 let err = ClientError::new(ErrorCode::Network, format!("{url}: {e}"));
-                // A reset or a timeout after dispatch does not prove rollback.
                 if matches!(
                     e,
                     ureq::Error::HostNotFound
@@ -452,15 +416,12 @@ impl ClusterHttpClient {
             ));
         }
 
-        // A forwarded pre-execution admission refusal is wrapped as a query
-        // error by the owner. Do not classify arbitrary 400/403s as failover.
         if status == 400 {
             if let Ok(body) = serde_json::from_str::<SerdeValue>(&text) {
                 let msg = body["error"].as_str().unwrap_or_default();
                 if msg == "query error: read-only violation: waiting for cluster admission and a valid lease" {
                     return Err(ClientError::new(ErrorCode::Network, "cluster not admitted"));
                 }
-                // A fenced owner must remain unavailable until quorum returns.
                 if msg.starts_with(
                     "query error: read-only violation: cluster owner lease expired for ",
                 ) && msg.ends_with(" — self-fenced until quorum is restored")
@@ -484,8 +445,6 @@ impl ClusterHttpClient {
                 format!("HTTP {status} from {url}: {text}"),
             ));
         }
-        // A no-op on conflict cannot prove that a previous local commit
-        // reached the requested replication quorum.
         if status == 504 && text.contains("commit_uncertain") {
             return Err(ClientError::new(
                 ErrorCode::QueryError,
@@ -534,8 +493,6 @@ fn is_retryable_http_failover_error(err: &ClientError) -> bool {
         | ErrorCode::ClientClosed => false,
         ErrorCode::QueryError | ErrorCode::Engine | ErrorCode::Internal | ErrorCode::Protocol => {
             let msg = err.message.to_ascii_lowercase();
-            // Retry only transient cluster ownership/failover errors — NEVER
-            // syntax errors, unique violations, or application-level rejections.
             if msg.contains("commit_uncertain")
                 || msg.contains("unique")
                 || msg.contains("primary key")
@@ -599,15 +556,12 @@ mod tests {
 
     #[test]
     fn query_for_key_retries_across_failover_and_does_not_retry_syntax_errors() {
-        // Closed port simulates a hard-killed owner node.
         let dead_port = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
         let dead_addr = format!("http://127.0.0.1:{dead_port}");
 
-        // Surviving seed serves topology promoting itself on the 2nd refresh,
-        // then answers `/query` with 200 OK (and 400 for syntax errors).
         let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let live_port = live_listener.local_addr().unwrap().port();
         let live_addr = format!("http://127.0.0.1:{live_port}");
@@ -710,27 +664,21 @@ mod tests {
 
         let client = ClusterHttpClient::new([&dead_addr, &live_addr])
             .with_failover_retry_budget(Duration::from_millis(1_500));
-        // Poll 1 caches dead_addr as owner.
         assert_eq!(client.refresh_topology().unwrap(), 1);
         assert_eq!(client.target_owner_for("kv", b"k1").unwrap(), dead_addr);
 
-        // `query_for_key` hits dead_addr, refreshes topology, discovers live_addr
-        // on poll 2, and succeeds with ZERO client-visible errors!
         let ok = client
             .query_for_key("kv", b"k1", "INSERT INTO kv VALUES (1)", Some("quorum"))
             .expect("failover retry should succeed");
         assert_eq!(ok["ok"], SerdeValue::Bool(true));
         assert!(topo_polls.load(Ordering::SeqCst) >= 2);
 
-        // Genuine SQL syntax error must NEVER be retried.
         let err = client
             .query_for_key("kv", b"k1", "SYNTAX_BROKEN", None)
             .expect_err("syntax error must fail immediately");
         assert_eq!(err.code, ErrorCode::QueryError);
         assert_eq!(bad_queries.load(Ordering::SeqCst), 1);
 
-        // A cached owner and a seed can both lose the acknowledgement.
-        // Neither API may replay implicitly, even with another seed available.
         client
             .query_for_key("kv", b"k1", "LOST_REPLY", None)
             .unwrap_err();

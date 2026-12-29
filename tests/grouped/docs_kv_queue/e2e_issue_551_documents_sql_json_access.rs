@@ -1,16 +1,3 @@
-// Regression coverage for issue #551 — Documents: SQL JSON access.
-//
-// Each test maps to one bullet in the issue's `## Acceptance` list:
-//   - `SELECT body.field FROM doc_collection WHERE body.field = ?` works.
-//   - `json_extract(body, '$.path')` parses and evaluates.
-//   - `CONTAINS` operator works for arrays in WHERE.
-//   - Combined SELECT/WHERE case using `body.field` access.
-//
-// User stories: PRD #449 #11, #12, #13. The SQL surface is the
-// dotted field-access form (`body.level`), the explicit
-// `json_extract(body, '$.level')` form, and the array-membership
-// `CONTAINS(body.tags, 'checkout')` form on a document collection.
-
 use reddb::storage::query::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -26,10 +13,6 @@ fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
     }
 }
 
-// Seed three documents with a known shape:
-//   { "level": "info" | "warn", "tags": [...], "seq": <int> }
-// Two of them carry the string "checkout" inside `tags` so the
-// `CONTAINS` acceptance test can pick them out by array membership.
 fn seed_documents(rt: &RedDBRuntime, collection: &str) {
     rt.execute_query(&format!("CREATE DOCUMENT {collection}"))
         .expect("CREATE DOCUMENT");
@@ -44,9 +27,6 @@ fn seed_documents(rt: &RedDBRuntime, collection: &str) {
     }
 }
 
-// Bullet 1: `SELECT body.field FROM doc_collection WHERE body.field = ?`.
-// The projection materialises the JSON leaf and the WHERE clause filters
-// down to matching rows.
 #[test]
 fn sql_select_body_field_with_where_returns_matching_rows() {
     let rt = runtime();
@@ -239,9 +219,6 @@ fn typed_sql_array_subscripts_remain_one_based() {
     assert_eq!(rows[0].get("second_item"), Some(&Value::Integer(8)));
 }
 
-// Bullet 2: `json_extract(body, '$.path')` parses and evaluates.
-// This is the explicit alternative to dot-notation — it must work for
-// both SELECT projection and WHERE filtering.
 #[test]
 fn sql_json_extract_in_select_projects_leaf_value() {
     let rt = runtime();
@@ -260,20 +237,9 @@ fn sql_json_extract_in_select_projects_leaf_value() {
         page.result.records
     );
     let record = &page.result.records[0];
-    // An unaliased function projection is labeled with its source-text form
-    // (#1370): `json_extract(body, '$.level')` lowers to the `JSON_EXTRACT`
-    // builtin, so the output column reads `JSON_EXTRACT(body, '$.level')`.
-    // The contract this test pins is that the function dispatched and the
-    // path resolved — not the exact column header — so we look the value up
-    // under the reconstructed label.
     let label = "JSON_EXTRACT(body, '$.level')";
     match record.get(label) {
         Some(Value::Text(value)) => {
-            // JSON_EXTRACT returns the raw JSON encoding of the leaf,
-            // so a string value comes back quoted. Both wrapped and
-            // unwrapped forms count as "evaluated correctly" — what
-            // the contract pins is that the function name dispatched
-            // and the path resolved.
             let raw = value.as_ref();
             assert!(
                 raw == "\"warn\"" || raw == "warn",
@@ -303,12 +269,6 @@ fn sql_json_extract_in_where_filters_rows() {
     );
 }
 
-// Bullet 3: `body.tags CONTAINS 'checkout'` operator form. PRD user
-// story #13 calls this surface out explicitly — array membership as
-// an infix WHERE predicate on a document body's tag array. The
-// probabilistic SQL-read form (`CONTAINS(element)` against a
-// `FILTER` collection, slice #554) is a sibling surface, not the
-// document path.
 #[test]
 fn sql_contains_operator_filters_document_arrays() {
     let rt = runtime();
@@ -328,9 +288,6 @@ fn sql_contains_operator_filters_document_arrays() {
     );
 }
 
-// Bullet 4: combined SELECT/WHERE case. Project `body.level` and
-// filter on `body.tags CONTAINS 'checkout'` in the same statement so
-// the dotted projection and the array-membership filter cooperate.
 #[test]
 fn sql_combined_select_body_field_with_contains_where() {
     let rt = runtime();

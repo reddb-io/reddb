@@ -1,5 +1,3 @@
-//! Exercise the real planner, SQL executor, citation mapping and HTTP transport
-//! against a scripted provider. No external model or evaluation data required.
 use super::{configure_planner, env_lock, exec, json, open_rt, text, EnvVarGuard, ScriptedStub};
 use reddb_types::Value;
 
@@ -63,8 +61,6 @@ fn two_reads_combine_independent_sources_and_preserve_the_final_query() {
     assert_eq!(bodies.len(), 5);
     assert!(bodies[3].contains("active"));
     assert!(bodies[4].contains("Lima"));
-    // The stub reports four completion tokens per chat call. The synthesis
-    // and all three review calls are reported, as well as billed to the tenant.
     assert_eq!(record.get("completion_tokens"), Some(&Value::Integer(16)));
 }
 
@@ -127,8 +123,6 @@ fn usd_budget_covers_planning_synthesis_review_and_retries_per_turn() {
     );
     exec(&rt, "INSERT INTO travelers (id, name) VALUES (1, 'Alice')");
     exec(&rt, "SET CONFIG ai.ask.evidence_review = 'chat'");
-    // Synthetic rates make the four output tokens per stub call cost $0.004.
-    // Ten extra microdollars cover an estimated prompt of up to 10,000 tokens.
     exec(
         &rt,
         r#"SET CONFIG ai.ask.pricing = '{"openai/synth-main":{"input":0.001,"output":1000}}'"#,
@@ -141,7 +135,6 @@ fn usd_budget_covers_planning_synthesis_review_and_retries_per_turn() {
     rejected(&format!("{ASK} PLAN BUDGET 0"));
     assert_eq!(stub.request_count(), before);
 
-    // High effort cannot buy another call. An optional review can be skipped.
     let answer = rt
         .execute_query(&format!("{ASK} EFFORT HIGH BUDGET 0.008010"))
         .unwrap();
@@ -157,13 +150,11 @@ fn usd_budget_covers_planning_synthesis_review_and_retries_per_turn() {
         assert_eq!(request["max_tokens"].as_u64(), Some(limit));
     }
 
-    // A mandatory synthesis or a required citation retry must fail before HTTP.
     rejected(&format!("{ASK} BUDGET 0.004010 STEPS 3"));
     assert_eq!(stub.chat_bodies().len(), 3);
     rejected("ASK 'What is the status and city of traveler Alice?' BUDGET 0.008010");
     assert_eq!(stub.chat_bodies().len(), 5);
 
-    // New turn, fresh balance. LOW still limits SQL even with spare dollars.
     let answer = rt
         .execute_query(&format!("{ASK} BUDGET 0.020000 EFFORT LOW"))
         .unwrap();
@@ -244,7 +235,6 @@ fn effort_controls_planner_rounds_under_the_server_cap() {
     );
     exec(&rt, "INSERT INTO travelers (id, name) VALUES (1, 'Alice')");
 
-    // The same proposed discovery is refused at LOW and executed at MEDIUM.
     let low = rt.execute_query(&format!("{ASK} EFFORT LOW")).unwrap();
     let record = &low.result.records[0];
     assert_eq!(record.get("budget_exhausted"), Some(&Value::Boolean(true)));

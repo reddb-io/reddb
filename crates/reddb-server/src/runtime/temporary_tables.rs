@@ -1,5 +1,3 @@
-//! Private relational catalog owned by a PostgreSQL connection.
-
 use super::authz::privilege::collect_nested_read_tables;
 use super::impl_core_result_cache_scopes::collect_table_refs;
 use super::{RedDBRuntime, RuntimeQueryResult};
@@ -14,8 +12,6 @@ mod ctas;
 
 #[derive(Default)]
 pub(crate) struct TemporaryTables {
-    // A private in-memory runtime keeps table data and schema out of the
-    // primary catalog, result cache, persistent WAL and replica stream.
     engine: Option<RedDBRuntime>,
     names: HashSet<String>,
 }
@@ -57,8 +53,6 @@ impl TemporaryTables {
         sql: &str,
         parameters: &[Value],
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
-        // COPY, cursors and locking reads have separate PG execution paths.
-        // A statement we cannot route must never fall through to a shadowed table.
         let parsed = reddb_rql::parser::parse_pg_temporary_sql(sql, !self.names.is_empty());
         let Ok(Some(parsed)) = parsed else {
             if self.mentions(sql) {
@@ -163,7 +157,6 @@ impl TemporaryTables {
             QueryExpr::Insert(insert)
                 if insert.entity_type == InsertEntityType::Row && insert.columns.is_empty() =>
             {
-                // PostgreSQL positional inserts use the declared column order.
                 let contract = engine
                     .db()
                     .collection_contract_arc(&insert.table)

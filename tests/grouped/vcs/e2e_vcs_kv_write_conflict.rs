@@ -1,18 +1,3 @@
-//! First-committer-wins write-conflict detection for versioned KV.
-//!
-//! ADR 0014 mandates snapshot isolation with first-committer-wins write
-//! conflict detection across all models. The versioned-KV write path
-//! tombstones the prior version (set_xmax) and inserts a new version —
-//! exactly like a table-row versioned UPDATE. Two concurrent
-//! transactions that both tombstone the SAME prior version must NOT
-//! both commit: the first committer wins, the second must fail with a
-//! serialization conflict, leaving exactly ONE live version.
-//!
-//! These tests drive two explicit transactions deterministically by
-//! switching the thread-local connection id between statements (the same
-//! interleaving primitive the table-row first-committer-wins tests use),
-//! so there is no thread-timing flakiness.
-
 use reddb::application::VcsUseCases;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
@@ -44,10 +29,6 @@ fn assert_conflict(message: &str) {
     );
 }
 
-/// Every physical version of `key` whose `value` is currently
-/// snapshot-visible (live: xmax == 0 for the reader). Returns the raw
-/// `value` strings. A correct first-committer-wins implementation must
-/// leave exactly one live version per key.
 fn live_values(rt: &RedDBRuntime, collection: &str, key: &str) -> Vec<String> {
     let result = rt
         .execute_query(&format!(
@@ -65,46 +46,29 @@ fn live_values(rt: &RedDBRuntime, collection: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// RED → GREEN: two concurrent transactions PUT the same versioned KV
-/// key. Both observe v0 at their snapshot, both tombstone the v0 version
-/// and insert their own new version. T1 commits first. Per
-/// first-committer-wins, T2's COMMIT must FAIL with a serialization
-/// conflict — and the post-state must hold exactly ONE live version.
-///
-/// On unmodified code the versioned-KV write path records no pending
-/// conflict marker, so T2 commits silently (no conflict) and two live
-/// versions transiently coexist — this test fails until the conflict
-/// machinery is wired in.
 #[test]
 fn concurrent_versioned_kv_put_conflicts_on_second_commit() {
     let rt = rt();
     set_current_connection_id(51001);
-    // Auto-create + opt into versioning, then seed v0 (committed).
     exec(&rt, "KV PUT wc.'k' = 'v0'");
     vcs(&rt).set_versioned("wc", true).unwrap();
-    // Re-seed so v0 carries a versioned (monotonic) xmin under the gate.
     exec(&rt, "KV PUT wc.'k' = 'v0'");
 
-    // Two transactions both snapshot the v0 state.
     set_current_connection_id(51002);
     exec(&rt, "BEGIN");
     set_current_connection_id(51003);
     exec(&rt, "BEGIN");
 
-    // T1 PUT k=v1, T2 PUT k=v1b — both tombstone the same v0 version.
     set_current_connection_id(51002);
     exec(&rt, "KV PUT wc.'k' = 'v1'");
     set_current_connection_id(51003);
     exec(&rt, "KV PUT wc.'k' = 'v1b'");
 
-    // T1 commits (winner).
     set_current_connection_id(51002);
     exec(&rt, "COMMIT");
-    // T2 commits (loser) — must conflict.
     set_current_connection_id(51003);
     assert_conflict(&exec_err(&rt, "COMMIT"));
 
-    // Post-state: exactly one live version, and it is the winner's.
     set_current_connection_id(51004);
     let live = live_values(&rt, "wc", "k");
     assert_eq!(
@@ -115,9 +79,6 @@ fn concurrent_versioned_kv_put_conflicts_on_second_commit() {
     clear_current_connection_id();
 }
 
-/// Serialized case stays correct: T1 commits, THEN T2 starts fresh, sees
-/// v1, PUTs v1b — no false conflict. This guards against the conflict
-/// check firing on a legitimately-sequential workload.
 #[test]
 fn serialized_versioned_kv_put_does_not_conflict() {
     let rt = rt();
@@ -126,7 +87,6 @@ fn serialized_versioned_kv_put_does_not_conflict() {
     vcs(&rt).set_versioned("wcs", true).unwrap();
     exec(&rt, "KV PUT wcs.'k' = 'v0'");
 
-    // T1 fully commits before T2 begins.
     set_current_connection_id(52002);
     exec(&rt, "BEGIN");
     exec(&rt, "KV PUT wcs.'k' = 'v1'");
@@ -147,9 +107,6 @@ fn serialized_versioned_kv_put_does_not_conflict() {
     clear_current_connection_id();
 }
 
-/// Concurrent DELETE vs PUT on the same versioned key conflicts too:
-/// both tombstone the same prior version. T1 DELETEs (commits), T2 PUTs
-/// (must conflict on COMMIT).
 #[test]
 fn concurrent_versioned_kv_delete_then_put_conflicts() {
     let rt = rt();
@@ -173,7 +130,6 @@ fn concurrent_versioned_kv_delete_then_put_conflicts() {
     set_current_connection_id(53003);
     assert_conflict(&exec_err(&rt, "COMMIT"));
 
-    // The DELETE won: the key is absent live.
     set_current_connection_id(53004);
     let live = live_values(&rt, "wcd", "k");
     assert!(

@@ -1,4 +1,3 @@
-//! Monotonic query timing on the host that executes the shared operators.
 #![deny(
     clippy::unwrap_used,
     clippy::too_many_lines,
@@ -29,7 +28,6 @@ impl Instant {
     }
 }
 
-/// Wall-clock seconds for entity, embedding and cross-reference timestamps.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn current_unix_secs() -> u64 {
     std::time::SystemTime::now()
@@ -45,16 +43,14 @@ extern "C" {
     fn date_now() -> f64;
 }
 
-/// JS uses milliseconds; persisted native entity timestamps use whole seconds.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-#[allow(clippy::cast_possible_truncation)] // Deliberately discard subsecond precision.
+#[allow(clippy::cast_possible_truncation)]
 pub(crate) fn current_unix_secs() -> u64 {
     (date_now() / 1000.0) as u64
 }
 
-/// Native query clock: retain the server's pre-epoch/error fallback to zero.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[allow(clippy::cast_possible_truncation)] // Preserve the native millisecond representation.
+#[allow(clippy::cast_possible_truncation)]
 pub fn current_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -62,9 +58,8 @@ pub fn current_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Browser wall clock uses the same millisecond unit as native query scalars.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-#[allow(clippy::cast_possible_truncation)] // Date.now supplies integral Unix milliseconds.
+#[allow(clippy::cast_possible_truncation)]
 pub fn current_unix_ms() -> i64 {
     date_now().max(0.0) as i64
 }

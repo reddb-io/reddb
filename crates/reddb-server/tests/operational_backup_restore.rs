@@ -359,12 +359,10 @@ fn a_primary_restores_to_a_time_between_two_backups() {
             remote.join("HEAD.json").to_string_lossy(),
         );
     let primary = RedDBRuntime::with_options(options).expect("primary");
-    // A database of an older version has this, and its log went to another folder.
     primary.db().store().set_config_tree(
         "wal",
         &reddb_server::json!({ "archive": reddb_server::json!({ "prefix": "wal/" }) }),
     );
-    // Changes and backups must not share a millisecond with the chosen times.
     let now = || {
         let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
         wait();
@@ -378,7 +376,6 @@ fn a_primary_restores_to_a_time_between_two_backups() {
     run("CREATE TABLE orders (id INTEGER, note TEXT)");
     run("CREATE TABLE numbers (id SERIAL PRIMARY KEY, note TEXT)");
     let mut times = Vec::new();
-    // Three backups with two inserts each, and one time after every insert.
     for id in 1..=6 {
         run(&format!(
             "INSERT INTO orders (id, note) VALUES ({id}, 'order {id}')"
@@ -389,7 +386,6 @@ fn a_primary_restores_to_a_time_between_two_backups() {
             assert!(primary.trigger_backup().expect("backup").uploaded);
         }
     }
-    // The first backup was made after the second insert.
     for (time, last) in times.into_iter().filter(|(_, id)| *id > 2) {
         let path = folder(&format!("restored-{last}")).join("data.rdb");
         PointInTimeRecovery::new(backend.clone(), &snapshots, &wal)
@@ -414,7 +410,6 @@ fn a_primary_restores_to_a_time_between_two_backups() {
             })
             .collect::<Vec<_>>();
         assert_eq!(found, expected, "restored to order {last}");
-        // `SERIAL` goes on after the last number that was restored.
         restored
             .execute_query("INSERT INTO numbers (note) VALUES ('after')")
             .expect("the number is new");
@@ -427,7 +422,6 @@ fn a_primary_restores_to_a_time_between_two_backups() {
     }
 }
 
-/// The notes of the restored orders, and the warning.
 fn restored_orders(
     recovery: &PointInTimeRecovery,
     time: u64,
@@ -464,7 +458,6 @@ fn backup_options(source: &Path, remote: &Path, replication: ReplicationConfig) 
         )
 }
 
-/// Three backups with one more order each. Returns a time between the last two.
 fn three_backups(source: &Path, remote: &Path, replication: ReplicationConfig) -> u64 {
     let options = backup_options(source, remote, replication);
     let server = RedDBRuntime::with_options(options).expect("server");
@@ -491,7 +484,6 @@ fn three_backups(source: &Path, remote: &Path, replication: ReplicationConfig) -
     between
 }
 
-/// Removes the newest file of a backup folder and its description.
 fn remove_newest(folder: &Path, is_wanted: fn(&str) -> bool, order: fn(&str) -> u64) {
     let newest = std::fs::read_dir(folder)
         .expect("backup folder")
@@ -539,7 +531,6 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
         .allow_incomplete(allow);
         let path = folder(name).join("data.rdb");
         let result = restored_orders(&recovery, time, &path);
-        // A refused restore must not touch the database that is there.
         assert_eq!(path.exists(), result.is_ok(), "{name}");
         result
     };
@@ -560,13 +551,11 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
         restore(&remote, 0, "newest", false).expect("newest"),
         (3, None)
     );
-    // The change that made this time complete is the last one, so the log ends there.
     assert_eq!(
         restore(&remote, between, "between", false).expect("between"),
         (3, None)
     );
     remove_newest_snapshot(&remote);
-    // The log still has everything.
     assert_eq!(
         restore(&remote, 0, "from-the-log", false).expect("from the log"),
         (3, None)
@@ -587,7 +576,6 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
         restore(&remote, between, "allowed-2", true),
         "allowed, time",
     );
-    // An old backup, or one whose description is lost.
     std::fs::remove_file(remote.join("HEAD.json")).expect("remove the description");
     let (rows, warning) = restore(&remote, 0, "unknown", false).expect("no description");
     assert_eq!(rows, 2);
@@ -602,7 +590,6 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
     let (rows, warning) = restore(&remote, between, "single-2", false).expect("single, time");
     assert_eq!(rows, 2);
     assert!(warning.expect("warning").contains("nobody can say"));
-    // A server with an empty folder restores itself.
     let start = |name: &str| {
         let folder = folder(name);
         let options = backup_options(&folder, &remote, ReplicationConfig::standalone());
@@ -632,8 +619,6 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
     assert!(error.contains("is missing"), "{error}");
 }
 
-/// A server that starts with an empty folder takes the newest state: the newest
-/// backup with its log, or the file of the last checkpoint.
 #[test]
 fn an_empty_folder_gets_the_newest_state() {
     for (kind, replication) in [
@@ -694,7 +679,6 @@ fn an_empty_folder_gets_the_newest_state() {
         drop(server);
         let newest_copy = std::fs::read(&last_copy).expect("last copy");
 
-        // Another database wrote to the same place.
         let other = folder("other-remote");
         let options = backup_options(&folder("other"), &other, replication.clone());
         let server = RedDBRuntime::with_options(options).expect("other server");
@@ -712,7 +696,6 @@ fn an_empty_folder_gets_the_newest_state() {
         assert!(!folder("another-database").join("data.rdb").exists());
 
         if kind == "primary" {
-            // The first backup and the log go up to the third order.
             remove_newest_snapshot(&remote);
             std::fs::write(&last_copy, &old_copy).expect("older copy");
             assert_eq!(orders("log-and-older-copy"), Ok(3));

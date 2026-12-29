@@ -1,5 +1,3 @@
-//! Issue #827 — causal bookmarks and contiguous replica apply waits.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -29,7 +27,6 @@ fn writes_return_opaque_bookmark_with_term_and_commit_lsn() {
 
     rt.execute_query("CREATE TABLE issue_827_bookmark (id INT, name TEXT)")
         .expect("create table");
-    // Creating the table is replicated too.
     let start = rt.primary_logical_head_lsn();
     let inserted = rt
         .execute_query("INSERT INTO issue_827_bookmark (id, name) VALUES (1, 'ana')")

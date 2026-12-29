@@ -1,7 +1,3 @@
-//! Smoke tests for RedDB v1 — Embedded profile
-//!
-//! Validates core operations across entity domains using the embedded (in-process) profile.
-
 use reddb::application::{
     CreateDocumentInput, CreateEdgeInput, CreateKvInput, CreateNodeInput, CreateRowInput,
     CreateVectorInput, ExecuteQueryInput, ExplainQueryInput, SearchSimilarInput,
@@ -25,10 +21,6 @@ fn embedded_options(path: &std::path::Path) -> RedDBOptions {
         .with_storage_profile(StorageDeployPreset::Embedded.selection())
         .expect("embedded profile should validate")
 }
-
-// ---------------------------------------------------------------------------
-// Sprint 1: Health and catalog
-// ---------------------------------------------------------------------------
 
 #[test]
 fn smoke_health_report() {
@@ -95,10 +87,6 @@ fn embedded_phase3_census_has_no_dwb_sidecars_and_no_shm() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Sprint 2: Storage domains — rows
-// ---------------------------------------------------------------------------
-
 #[test]
 fn smoke_row_crud() {
     let rt = rt();
@@ -117,10 +105,6 @@ fn smoke_row_crud() {
     assert!(out.is_ok(), "create_row should succeed: {:?}", out.err());
     let _id = out.unwrap().id;
 }
-
-// ---------------------------------------------------------------------------
-// Sprint 2: Storage domains — vectors
-// ---------------------------------------------------------------------------
 
 #[test]
 fn smoke_vector_insert_and_search() {
@@ -159,10 +143,6 @@ fn smoke_vector_insert_and_search() {
         results.err()
     );
 }
-
-// ---------------------------------------------------------------------------
-// Sprint 2: Storage domains — graph nodes/edges
-// ---------------------------------------------------------------------------
 
 #[test]
 fn smoke_graph_crud() {
@@ -207,10 +187,6 @@ fn smoke_graph_crud() {
     assert!(edge.is_ok(), "create_edge should succeed: {:?}", edge.err());
 }
 
-// ---------------------------------------------------------------------------
-// Sprint 3: Universal query
-// ---------------------------------------------------------------------------
-
 #[test]
 fn smoke_query_select() {
     let rt = rt();
@@ -253,10 +229,6 @@ fn smoke_query_explain_universal() {
     assert!(explain.is_universal, "FROM any should be universal");
 }
 
-// ---------------------------------------------------------------------------
-// Sprint 4: Artifact lifecycle
-// ---------------------------------------------------------------------------
-
 #[test]
 fn smoke_artifact_state_machine() {
     assert!(ArtifactState::Ready.is_queryable());
@@ -291,16 +263,11 @@ fn smoke_artifact_state_machine() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Key-Value first-class API
-// ---------------------------------------------------------------------------
-
 #[test]
 fn smoke_kv_crud() {
     let rt = rt();
     let uc = EntityUseCases::new(rt.runtime());
 
-    // Set a key
     let out = uc.create_kv(CreateKvInput {
         collection: "config".into(),
         key: "app.name".into(),
@@ -309,7 +276,6 @@ fn smoke_kv_crud() {
     });
     assert!(out.is_ok(), "create_kv should succeed: {:?}", out.err());
 
-    // Get the key
     let val = uc.get_kv("config", "app.name");
     assert!(val.is_ok(), "get_kv should succeed: {:?}", val.err());
     let val = val.unwrap();
@@ -320,7 +286,6 @@ fn smoke_kv_crud() {
         "value should be RedDB"
     );
 
-    // Delete the key
     let deleted = uc.delete_kv("config", "app.name");
     assert!(
         deleted.is_ok(),
@@ -329,14 +294,9 @@ fn smoke_kv_crud() {
     );
     assert!(deleted.unwrap(), "should have deleted something");
 
-    // Confirm deleted
     let val = uc.get_kv("config", "app.name").unwrap();
     assert!(val.is_none(), "key should be gone after delete");
 }
-
-// ---------------------------------------------------------------------------
-// Document first-class API
-// ---------------------------------------------------------------------------
 
 #[test]
 fn smoke_document_crud() {
@@ -361,7 +321,6 @@ fn smoke_document_crud() {
         out.err()
     );
 
-    // Query via table (documents are enriched rows)
     let result = rt.runtime().execute(ExecuteQueryInput {
         query: "SELECT * FROM profiles".into(),
     });
@@ -372,17 +331,12 @@ fn smoke_document_crud() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Vector search with HNSW indexing
-// ---------------------------------------------------------------------------
-
 #[test]
 fn smoke_vector_hnsw_search() {
     let rt = rt();
     let entity = EntityUseCases::new(rt.runtime());
     let query = rt.runtime();
 
-    // Insert enough vectors to trigger HNSW (>=100 for index build)
     for i in 0..120 {
         let angle = (i as f32) * std::f32::consts::PI * 2.0 / 120.0;
         entity
@@ -397,7 +351,6 @@ fn smoke_vector_hnsw_search() {
             .unwrap();
     }
 
-    // Search should use HNSW index (>100 vectors)
     let results = query.search_similar_input(SearchSimilarInput {
         collection: "hnsw_test".into(),
         vector: vec![1.0, 0.0, 0.0],

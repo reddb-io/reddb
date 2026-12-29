@@ -1,5 +1,3 @@
-//! Process-death regressions: fixed logical data must not consume space per restart.
-//! These tests preserve the OS page cache; power-loss coverage lives in SimVfs/DWB tests.
 use super::*;
 use crate::api::DurabilityMode;
 use std::collections::BTreeMap;
@@ -42,7 +40,6 @@ fn config_for_profile(grouped: bool, disk_residency: bool) -> UnifiedStoreConfig
     config
 }
 
-// Independent deterministic payload oracle; do not derive expected values from storage.
 fn payload(collection: &str, id: u64, generation: u64) -> String {
     let len = match collection {
         "inline" => 180,
@@ -102,7 +99,6 @@ fn replace_with_durable_wal(store: &UnifiedStore, generation: u64) {
             })
         })
         .collect();
-    // No incremental checkpoint proof: exercise replacement/retirement and overflow.
     store
         .commit
         .as_ref()
@@ -208,7 +204,6 @@ fn assert_plateau(baseline: Space, now: Space, context: &str) {
 }
 
 fn assert_plateau_within(baseline: Space, now: Space, context: &str, pages: u64) {
-    // Fixed working set, four warmup generations; only allocator/metadata rounding is allowed.
     let slack = pages * crate::storage::engine::PAGE_SIZE as u64;
     assert!(
         now.data <= baseline.data + slack,
@@ -218,7 +213,6 @@ fn assert_plateau_within(baseline: Space, now: Space, context: &str, pages: u64)
         now.wal <= baseline.wal + slack,
         "{context}: WAL grows: {baseline:?} -> {now:?}"
     );
-    // Filesystems may reserve blocks in larger extents than a database page.
     assert!(
         now.allocated <= baseline.allocated + 128 * 1024,
         "{context}: physical allocation grows: {baseline:?} -> {now:?}"
@@ -290,8 +284,6 @@ fn checkpoint_and_recovery_crash_matrix() {
     run_checkpoint_crash_matrix(false, &[false, true]);
 }
 
-// The cold matrix has 192 samples and took about 250 s of its 300 s on a good
-// runner. Each half covers every pair of faults, 96 samples.
 #[test]
 fn cold_checkpoint_and_recovery_crash_matrix_strict() {
     run_checkpoint_crash_matrix(true, &[false]);
@@ -312,9 +304,6 @@ fn run_checkpoint_crash_matrix(disk_residency: bool, commit_modes: &[bool]) {
                 let mut baseline = None;
                 for round in 1..=8 {
                     let generation = round * 2;
-                    // Recovery can already drain the retirement ledger. Publish
-                    // a distinct generation before EVERY attempt so all three
-                    // retirement hooks have actual old pages to reclaim.
                     let preparation = UnifiedStore::open_with_config(
                         &path,
                         config_for_profile(grouped, disk_residency),
@@ -331,7 +320,6 @@ fn run_checkpoint_crash_matrix(disk_residency: bool, commit_modes: &[bool]) {
                         disk_residency,
                         checkpoint,
                     );
-                    // Fail recovery twice at the same boundary, except Finish (already durable).
                     for _ in 0..if recovery.1 == 189 { 1 } else { 2 } {
                         crash(&path, grouped, generation, true, disk_residency, recovery);
                     }
@@ -356,8 +344,6 @@ fn run_checkpoint_crash_matrix(disk_residency: bool, commit_modes: &[bool]) {
                         checkpoint.0, recovery.0
                     );
                     eprintln!("{context} {sample:?}");
-                    // A page nobody owns is the leak this matrix exists to
-                    // catch, and the scrub names it exactly.
                     let scrub = crate::storage::compact::scrub_paged(&path)
                         .unwrap_or_else(|error| panic!("{context}: scrub: {error}"));
                     assert!(
@@ -373,12 +359,6 @@ fn run_checkpoint_crash_matrix(disk_residency: bool, commit_modes: &[bool]) {
                         baseline = Some(sample);
                     }
                     if let Some(baseline) = baseline {
-                        // The allocator's high-water mark is still settling at
-                        // the fourth round: after a crash once the retired
-                        // pages are free, 24 rounds end five pages above the
-                        // first, three of them after this baseline, with no
-                        // unowned page in any. Two pages of slack made the
-                        // matrix fail in a third of its runs.
                         assert_plateau_within(baseline, sample, &context, 4);
                     }
                 }
@@ -423,7 +403,6 @@ fn run_delete_refill_plateau(disk_residency: bool, cycles: u64) {
                 assert_eq!(store.get_collection(collection).unwrap().count(), 0);
                 for id in 1..=ROWS {
                     assert!(store.get(collection, EntityId::new(id)).is_none());
-                    // Alternate short values and overflow chains at exactly the same keys.
                     let row = if cycle % 2 == 0 {
                         UnifiedEntity::table_row(
                             EntityId::new(id),

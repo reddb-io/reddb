@@ -184,8 +184,6 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
     source.flush().expect("persist old branch");
     drop(source);
 
-    // Restore an ancestor catalog. Both positions belong to real source
-    // commits, but only one is inside this checkpoint's common ancestry.
     let mut inherited = reddb_file::ReplicationSlotCatalog::new(reddb_file::TimelineId(1));
     for (id, lsn) in [("shared", shared_slot_lsn), ("divergent", divergent_lsn)] {
         inherited
@@ -299,7 +297,6 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
     use std::net::TcpListener;
     use std::time::Duration;
 
-    // Keep the primary's WAL stream paused until the causal read has started.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind test primary");
     let endpoint = listener.local_addr().expect("bound address").to_string();
     let directory = tempfile::tempdir().expect("replica directory");
@@ -317,8 +314,6 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
             .expect("write on primary")
             .bookmark
             .expect("write bookmark");
-        // Create a local store so opening the follower can start with WAL
-        // replay instead of trying to fetch a basebackup from the paused server.
         let options = RedDBOptions::persistent(replica_path).with_bounded_disk_residency(false);
         {
             let empty = RedDBRuntime::with_options(options.clone()).expect("empty replica store");
@@ -523,7 +518,6 @@ fn runtime_timeline_promotion_survives_atomic_crash_points() {
             .primary_replica_timeline_history()
             .expect("read timeline")
             .expect("history");
-        // The child is the next writer; an embedded store admits one at a time.
         drop(runtime);
 
         let child = Command::new(std::env::current_exe().expect("current test exe"))

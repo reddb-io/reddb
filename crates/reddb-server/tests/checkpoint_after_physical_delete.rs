@@ -1,4 +1,3 @@
-//! Physical deletion already updates the paged tree; unchanged survivors need no re-encoding.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -18,8 +17,6 @@ fn account(bytes: usize) {
     }
 }
 
-// Count allocator traffic only within the measured checkpoint. Delegation keeps
-// System's layouts, ownership and failure behavior unchanged.
 unsafe impl GlobalAlloc for TrackedAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc(layout) };
@@ -96,8 +93,6 @@ fn physical_delete_checkpoint_does_not_reencode_wide_survivors() {
         "checkpoint re-encoded unchanged wide survivors: {allocated} allocated bytes"
     );
 
-    // A direct manager edit is not covered by the preceding paged generation.
-    // A later physical delete must not hide that edit by advancing its proof.
     store
         .get_collection("rows")
         .expect("collection")

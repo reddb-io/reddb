@@ -1,28 +1,3 @@
-//! Writer-lease boot path with optional serverless snapshot hydration.
-//!
-//! Boot-time entrypoint that opts the runtime into lease-fenced
-//! writes when:
-//!   * `RED_LEASE_REQUIRED=true` (or `1`) is set, and
-//!   * a remote backend is configured (S3, FS, HTTP, …).
-//!
-//! All transitions (acquire / refresh / lost / release) are
-//! delegated to `LeaseLifecycle`; this module only owns env-var
-//! parsing, lifecycle construction, and the refresh thread.
-//!
-//! The refresh thread uses `LeaseTimerWheel` instead of a fixed
-//! `thread::sleep(ttl_ms / 3)` polling loop. The wheel wakes the
-//! thread exactly when the next refresh is due and reschedules after
-//! each successful refresh, so idle leases cost zero CPU.
-//!
-//! Env knobs:
-//!   * `RED_LEASE_REQUIRED` — `true` / `1` to enable. Default off.
-//!   * `RED_LEASE_TTL_SECS` — lease TTL in seconds. Default 60.
-//!   * `RED_LEASE_HOLDER_ID` — explicit holder id. Default
-//!     `<hostname>-<pid>`.
-//!   * `RED_LEASE_PREFIX` — backend prefix for the lease object key.
-//!     Default `leases/`. In a file store with an absolute path, a relative
-//!     prefix is below the folder of the remote database file.
-
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
@@ -45,8 +20,6 @@ pub struct LeaseBootPlan {
     store: Arc<LeaseStore>,
     backend: Arc<dyn crate::storage::backend::AtomicRemoteBackend>,
     snapshot_publication: Option<Arc<SnapshotPublicationStore>>,
-    /// Where the archived write log continues (generation heads). `None` when
-    /// the local files are newer: they are published as a new generation.
     restored: Option<RestoredStream>,
     holder_id: String,
     database_key: String,
@@ -54,9 +27,6 @@ pub struct LeaseBootPlan {
     initial_snapshot_required: bool,
 }
 
-/// Observe the exact snapshot head before runtime hydration. The later lease
-/// claim CASes that observed version; publication racing with boot therefore
-/// aborts this boot instead of letting it serve a stale local snapshot.
 pub fn prepare_lease_loop_if_required(
     options: &mut crate::api::RedDBOptions,
 ) -> RedDBResult<Option<LeaseBootPlan>> {
@@ -70,9 +40,6 @@ fn prepare_lease_loop(
     if !lease_required() {
         return Ok(None);
     }
-    // A replica doesn't write. With the lease it would keep its primary from
-    // starting, and it can't start while the primary has it. It takes the
-    // lease when it is promoted.
     if matches!(options.replication.role, ReplicationRole::Replica { .. }) {
         return Ok(None);
     }
@@ -99,8 +66,6 @@ fn prepare_lease_loop(
             )
         })?;
     let store = Arc::new(LeaseStore::from_env(backend.clone()));
-    // A primary/replica or cluster lease fences ownership of its local store.
-    // Only snapshot-backed profiles may replace that store from a remote head.
     let snapshot_publication = match options.storage_profile.deploy_profile {
         crate::storage::DeployProfile::Embedded | crate::storage::DeployProfile::Serverless => {
             Some(Arc::new(SnapshotPublicationStore::new(
@@ -116,7 +81,6 @@ fn prepare_lease_loop(
         verify_conditional_writes(backend.as_ref(), &store.probe_key(&database_key))?;
     }
     if wait_for_folder && snapshot_publication.is_some() {
-        // The lease of a killed process lasts as long, so nothing is slower.
         lease_files::wait_for_folder(
             &options.resolved_path(reddb_file::default_database_path()),
             std::time::Duration::from_secs(lease_ttl_secs()),
@@ -174,17 +138,12 @@ fn prepare_lease_loop(
     }))
 }
 
-/// The remote copy is only as new as the last checkpoint. Rows confirmed since
-/// are in the local files, so those stay unless another server has claimed the
-/// store. `false` when this start runs in a temporary folder.
 fn use_data_folder(
     options: &mut crate::api::RedDBOptions,
     copy: lease_files::RemoteCopy<'_>,
     head: &reddb_file::ServerlessSnapshotHead,
     local: &std::path::Path,
 ) -> RedDBResult<(bool, Option<RestoredStream>)> {
-    // A single file can only be opened in its place. A generation never holds
-    // one, and it brings its own write log.
     let single_file = options.storage_profile.deploy_profile
         == crate::storage::DeployProfile::Embedded
         && matches!(copy, lease_files::RemoteCopy::Snapshot(_));
@@ -197,9 +156,6 @@ fn use_data_folder(
             Ok((true, stream))
         }
         Err(lease_files::Refused::Folder { why, newer_rows }) if !single_file => {
-            // The copy is loaded into an empty folder, so no old write log can
-            // be replayed over it. The data folder doesn't learn of this claim:
-            // its next start sees that somebody else has claimed the store.
             let cache = crate::api::RedDBOptions::in_memory();
             let stream = match copy {
                 lease_files::RemoteCopy::Snapshot(_) => {
@@ -268,16 +224,8 @@ fn log_restored(stream: &RestoredStream) {
     );
 }
 
-/// Try to start the writer-lease lifecycle if the operator opted in.
-/// Returns `Ok(())` when:
-///   * `RED_LEASE_REQUIRED` is unset / false, or
-///   * the lease was acquired and the refresh thread is running.
-///
-/// Returns `Err` when the operator asked for a lease and we couldn't
-/// get one — the caller should refuse to serve in that case.
 pub fn start_lease_loop_if_required(runtime: &RedDBRuntime) -> RedDBResult<()> {
     let mut options = runtime.db().options().clone();
-    // This runtime has the folder open itself.
     let plan = prepare_lease_loop(&mut options, false)?;
     if options.remote_bootstrap_key.is_some()
         || plan.as_ref().is_some_and(|plan| plan.restored.is_some())
@@ -297,8 +245,6 @@ pub fn start_prepared_lease_loop(
     let Some(plan) = plan else {
         return Ok(());
     };
-    // Paged stores publish physical generations plus the archived WAL. A
-    // generation head always continues in that mode.
     if let Some(publication) = &plan.snapshot_publication {
         let has_generation = publication
             .observed_head()
@@ -307,8 +253,6 @@ pub fn start_prepared_lease_loop(
             return start_generation_lease_loop(runtime, plan);
         }
     }
-    // Existing heads are claimed without re-uploading or re-checkpointing the
-    // hydrated database. Only migration to the first head needs a payload.
     let local_snapshot = if plan.initial_snapshot_required {
         Some(runtime.capture_serverless_snapshot()?)
     } else {
@@ -348,10 +292,6 @@ pub fn start_prepared_lease_loop(
     let lifecycle = Arc::new(lifecycle);
     lifecycle.try_acquire()?;
 
-    // Stash the lifecycle on the runtime so admin handlers and the
-    // refresh thread share one instance. The OnceLock guarantees
-    // idempotency — re-entering the boot path (tests, double-init)
-    // returns Err and we drop the duplicate.
     let lifecycle_for_runtime = Arc::clone(&lifecycle);
     let _ = runtime.set_lease_lifecycle(lifecycle_for_runtime);
 
@@ -359,16 +299,12 @@ pub fn start_prepared_lease_loop(
     Ok(())
 }
 
-/// Generation mode: attach the WAL archive tap before any write is admitted,
-/// publish the first generation when the head has none, claim the head with
-/// this boot's stream epoch, then start the archive and refresh loops.
 fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> RedDBResult<()> {
     let publication = plan
         .snapshot_publication
         .clone()
         .ok_or_else(|| RedDBError::Internal("generation mode needs a publication store".into()))?;
     if plan.restored.is_none() {
-        // Don't upload a whole database for a claim that can't succeed yet.
         let now_ms = crate::utils::now_unix_millis();
         if let Ok(Some(current)) = plan.store.current(&plan.database_key) {
             if !current.is_expired(now_ms) && current.holder_id != plan.holder_id {
@@ -412,10 +348,6 @@ fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> R
         start_lsn,
         plan.restored.as_ref(),
     ));
-    // A head without a generation (first boot, or a single-file head being
-    // migrated) gets one before the claim, and so does one whose archive is
-    // behind the local files. It is uploaded before the lease is taken so no
-    // object-store transfer runs under the lease lock.
     let initial = if plan.restored.is_none() {
         Some(
             archive
@@ -425,12 +357,6 @@ fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> R
     } else {
         None
     };
-    // The restore listed the previous writer's segments before this node
-    // held the lease. A writer that flushed more WAL and then released the
-    // lease (graceful sleep whose final generation failed) would have those
-    // segments ignored forever once this claim starts the stream at
-    // `start_lsn`. Re-list under the lease and refuse to claim over them;
-    // the next boot restores them.
     let previous_epoch = plan
         .restored
         .as_ref()
@@ -487,8 +413,6 @@ fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> R
     Ok(())
 }
 
-/// Renew the lease that a promotion took, if the operator asked for leases.
-/// Without this it ends after its TTL while the promoted server still writes.
 pub(crate) fn keep_promoted_lease(
     runtime: &RedDBRuntime,
     store: Arc<LeaseStore>,
@@ -523,8 +447,6 @@ pub(crate) fn keep_promoted_lease(
 }
 
 fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
-    // Timer wheel replaces thread::sleep(interval) — wakes exactly when the
-    // next refresh is due. Zero CPU during the idle window.
     let wheel = Arc::new(LeaseTimerWheel::new(1));
     wheel.schedule(
         "lease-refresh".to_string(),
@@ -536,9 +458,6 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
         .name("reddb-lease-refresh".into())
         .spawn(move || {
             wheel.run_until_shutdown(move |_id| {
-                // Keep the lease through drain and final publication. Shutdown
-                // releases it only after the last snapshot; a lease-loss path
-                // terminates below when refresh fails.
                 let phase = runtime.lifecycle().phase();
                 if phase == crate::runtime::lifecycle::Phase::Stopped {
                     let _ = lifecycle.release();
@@ -549,7 +468,6 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
                     return false;
                 }
 
-                // Reschedule the next refresh.
                 wheel_for_handler.schedule(
                     "lease-refresh".to_string(),
                     Instant::now() + lifecycle.refresh_delay(),
@@ -559,17 +477,10 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
         });
 }
 
-/// Boot self-test for lease mode: the backend must refuse a PUT whose
-/// `If-Match` names a superseded version, and a create-only PUT on an
-/// existing key. A backend that silently ignores the precondition (OCI's
-/// S3-compatible API does) lets every writer win and cannot fence a lease,
-/// so startup fails instead of running unfenced.
 pub fn verify_conditional_writes(
     backend: &dyn crate::storage::backend::AtomicRemoteBackend,
     probe_key: &str,
 ) -> RedDBResult<()> {
-    // Transport hiccups are retried; a backend that accepts a stale
-    // precondition fails at once. The sentinel is removed either way.
     let mut result = probe_conditional_writes(backend, probe_key);
     for attempt in 1..=2u64 {
         match &result {
@@ -598,7 +509,6 @@ fn probe_conditional_writes(
             .write_bytes(format!("{tag}-{}", crate::utils::now_unix_nanos()).as_bytes())
             .map_err(|err| RedDBError::Internal(err.to_string()))
     };
-    // A concurrent boot may advance the sentinel between our reads; retry.
     for _ in 0..3 {
         write("base")?;
         let base =
@@ -640,7 +550,6 @@ fn probe_conditional_writes(
                  If-None-Match and cannot fence a writer lease"
             )));
         }
-        // Both failed and at least one failure was not a 412.
         return Err([stale.err(), duplicate.err()]
             .into_iter()
             .flatten()
@@ -693,8 +602,6 @@ mod tests {
 
     use crate::storage::backend::{AtomicRemoteBackend as _, RemoteBackend as _};
 
-    /// An S3-compatible API that accepts every conditional write (as OCI's
-    /// does) must fail the boot self-test.
     struct IgnoresPreconditions(crate::storage::backend::LocalBackend);
 
     impl crate::storage::backend::RemoteBackend for IgnoresPreconditions {

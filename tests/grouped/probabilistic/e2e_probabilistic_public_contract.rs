@@ -396,8 +396,6 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
         );
     }
 
-    // ADR 0087: standalone sketches surface in `red.sketches` and stay out of
-    // user `red.collections`.
     let sketches = exec(
         &rt,
         "SELECT name, kind, estimate, memory_bytes, parameters FROM red.sketches ORDER BY name",
@@ -513,8 +511,6 @@ fn probabilistic_legacy_hex_state_migrates_once_to_raw_blob() {
     let hll_command = exec(&reopened, "HLL COUNT visitors");
     assert_eq!(uint_value(only_record(&hll_command), "count"), 2);
 
-    // Subsequent mutation + checkpoint persists into `red.sketches.state` as a
-    // raw blob and never writes probabilistic state back to `red.config`.
     exec(&reopened, "HLL ADD visitors 'carol'");
     reopened.checkpoint().expect("checkpoint migrated sketch");
     let values = sketch_state_values(&reopened, "visitors");

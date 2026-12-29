@@ -1,97 +1,21 @@
-//! `PgWireAskRowEncoder` — pure encoder that turns an
-//! [`AskResult`](super::ask_response_envelope::AskResult) into the
-//! single-row Postgres-wire result set that #408 exposes to psycopg /
-//! pgx / JDBC.
-//!
-//! Deep module: no I/O, no transport, no clock. Mirrors the slice-1
-//! pattern used by #395, #396, #398, #400, #401, #402, #403, #405,
-//! #406, #409, #411 — the contract is pinned in tests so the wiring
-//! slice (extended-query handler in `wire::postgres`) cannot drop or
-//! rename a column.
-//!
-//! ## Why a separate module
-//!
-//! The acceptance criteria for #408 demand that ASK over PG-wire
-//! returns a single-row result set with stable columns and stable
-//! OIDs across every PG client. Three different drivers (psycopg, pgx,
-//! JDBC) read columns by index after a `RowDescription`; renaming or
-//! reordering a column silently breaks every integration test in this
-//! issue's blocker chain. Building the row in a tested deep module
-//! keeps the wiring slice focused on "where do I hand these bytes to
-//! the PG codec" and the contract here on "are the bytes right".
-//!
-//! ## Shape pinned by tests
-//!
-//! Twelve columns, alphabetised — exact same order as the JSON keys
-//! [`AskResponseEnvelope::build`](super::ask_response_envelope::build)
-//! emits. Sharing the order means a bridge that takes the envelope
-//! JSON object and projects it column-wise stays index-aligned without
-//! re-shuffling.
-//!
-//! | # | Name              | OID                  | Format                                      |
-//! |---|-------------------|----------------------|---------------------------------------------|
-//! | 0 | `answer`          | `text` (25)          | UTF-8                                       |
-//! | 1 | `cache_hit`       | `bool` (16)          | `"t"` / `"f"`                               |
-//! | 2 | `citations`       | `jsonb` (3802)       | compact JSON, marker-ascending              |
-//! | 3 | `completion_tokens` | `int8` (20)        | decimal                                     |
-//! | 4 | `cost_usd`        | `numeric` (1700)     | decimal, `f64::to_string` form              |
-//! | 5 | `mode`            | `text` (25)          | `"strict"` / `"lenient"`                    |
-//! | 6 | `model`           | `text` (25)          | UTF-8                                       |
-//! | 7 | `prompt_tokens`   | `int8` (20)          | decimal                                     |
-//! | 8 | `provider`        | `text` (25)          | UTF-8                                       |
-//! | 9 | `retry_count`     | `int8` (20)          | decimal (0 or 1 per #395)                   |
-//! |10 | `sources_flat`    | `jsonb` (3802)       | compact JSON, RRF order preserved           |
-//! |11 | `validation`      | `jsonb` (3802)       | compact JSON `{errors, ok, warnings}`       |
-//!
-//! ## Why text format
-//!
-//! Binary format is opt-in via `Bind`'s result-column format codes.
-//! The existing PG-wire surface (`wire::postgres::types`) only emits
-//! text — see `value_to_pg_wire_bytes`. ASK rides the same codec, so
-//! every cell here is a UTF-8 byte buffer.
-//!
-//! ## Why numeric for cost_usd
-//!
-//! PG `numeric` is the only PG type with arbitrary precision and no
-//! representation loss across the wire. `float8` would round
-//! `0.0000001` to scientific form and trip JDBC `BigDecimal` parsing.
-//! `f64::to_string()` produces the canonical Rust form which PG's
-//! `numeric` parser accepts verbatim.
-//!
-//! ## Why jsonb (not json)
-//!
-//! psycopg ≥ 3 maps `jsonb` to native dicts; pgx exposes a
-//! `pgtype.JSONB` decoder; JDBC's PG driver routes `jsonb` to
-//! `PGobject` with `getType() == "jsonb"`. Returning `jsonb` lets
-//! every supported driver decode the column without an explicit cast.
-
 use crate::runtime::ai::ask_response_envelope::{
     self, AskResult, Citation, SourceRow, Validation, ValidationError, ValidationWarning,
 };
 use crate::serde_json::{Map, Value};
 use crate::wire::postgres::types::PgOid;
 
-/// One column in the ASK PG-wire result set.
-///
-/// `name` is always a `&'static str` — the column set is fixed at
-/// compile time and no user-supplied string ever appears here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnDesc {
     pub name: &'static str,
     pub oid: PgOid,
 }
 
-/// The single-row ASK PG-wire result set. The wiring slice hands
-/// `columns` to the `RowDescription` codec and `cells` to the
-/// `DataRow` codec (one row, then `CommandComplete`).
 #[derive(Debug, Clone)]
 pub struct AskRow {
     pub columns: Vec<ColumnDesc>,
     pub cells: Vec<Option<Vec<u8>>>,
 }
 
-/// Canonical column list, in wire order. Kept private so callers can't
-/// pull out a stale copy and drift from `encode()`.
 const COLUMNS: &[ColumnDesc] = &[
     ColumnDesc {
         name: "answer",
@@ -143,12 +67,6 @@ const COLUMNS: &[ColumnDesc] = &[
     },
 ];
 
-/// Encode an [`AskResult`] as the single-row PG-wire result set.
-///
-/// Deterministic: re-running on byte-equal input is byte-equal output
-/// (pinned by `encode_is_deterministic_across_calls`). Required by the
-/// ASK determinism contract (#400) and by the cache-hit path (#403)
-/// where the cached PG row must equal the freshly-encoded one.
 pub fn encode(result: &AskResult) -> AskRow {
     let cells = vec![
         Some(result.answer.as_bytes().to_vec()),
@@ -170,10 +88,6 @@ pub fn encode(result: &AskResult) -> AskRow {
     }
 }
 
-/// Column descriptors only — the wiring slice needs these before it
-/// knows the result body (PG protocol: `RowDescription` is sent before
-/// `Execute` finishes). Exposed so the `Parse`/`Describe` codepath can
-/// answer without running the query.
 pub fn columns() -> Vec<ColumnDesc> {
     COLUMNS.to_vec()
 }
@@ -194,24 +108,10 @@ fn mode_cell(m: ask_response_envelope::Mode) -> Vec<u8> {
 }
 
 fn numeric_cell(v: f64) -> Vec<u8> {
-    // PG `numeric` text input accepts the same forms Rust's
-    // `f64::to_string` emits, including `0`, `0.0000321`, and
-    // scientific notation for very large values. Non-finite values
-    // (`NaN`, `Inf`) cannot appear here — cost is always a
-    // non-negative finite number per the cost-counter contract
-    // (#401). If one does sneak through, PG will reject the row with
-    // a parse error at the codec layer, which is the correct loud
-    // failure mode.
     v.to_string().into_bytes()
 }
 
 fn citations_jsonb(cites: &[Citation]) -> Vec<u8> {
-    // Marker-ascending order is the contract — same as
-    // ask_response_envelope::citations_value. Re-implemented here
-    // rather than reused so the JSON-shape tests in the envelope
-    // module and the column-shape tests here can fail
-    // independently: a wire shape regression points at one module,
-    // not the seam between two.
     let mut sorted: Vec<Citation> = cites.to_vec();
     sorted.sort_by_key(|c| c.marker);
     let arr: Vec<Value> = sorted
@@ -398,7 +298,6 @@ mod tests {
         ];
         let row = encode(&r);
         let s = cell_str(&row, 2);
-        // Markers appear in ascending order within the JSON array.
         let p1 = s.find("\"marker\":1").unwrap();
         let p2 = s.find("\"marker\":2").unwrap();
         let p3 = s.find("\"marker\":3").unwrap();
@@ -427,8 +326,6 @@ mod tests {
         r.cost_usd = 0.0;
         assert_eq!(cell_str(&encode(&r), 4), "0");
         r.cost_usd = 0.000_321;
-        // f64::to_string preserves a representation PG `numeric`
-        // accepts directly — no precision loss across the wire.
         assert_eq!(cell_str(&encode(&r), 4), "0.000321");
         r.cost_usd = 1.5;
         assert_eq!(cell_str(&encode(&r), 4), "1.5");
@@ -462,8 +359,6 @@ mod tests {
 
     #[test]
     fn retry_count_is_zero_or_one() {
-        // #395 caps retry budget at one. We don't enforce here (the
-        // validator does) but the column must round-trip both values.
         let mut r = fixture();
         r.retry_count = 0;
         assert_eq!(cell_str(&encode(&r), 9), "0");
@@ -473,8 +368,6 @@ mod tests {
 
     #[test]
     fn sources_flat_preserves_input_order() {
-        // Post-RRF order is the contract — `[^N]` indexes into this
-        // array, so reordering would silently break grounding.
         let mut r = fixture();
         r.sources_flat = vec![
             SourceRow {
@@ -545,10 +438,6 @@ mod tests {
 
     #[test]
     fn every_cell_is_some_no_nulls() {
-        // PG-wire `DataRow` distinguishes NULL (length -1) from empty
-        // string (length 0). The ASK row never emits NULL — empty
-        // arrays serialize as `[]`, empty strings as `""`. The wiring
-        // slice can rely on this invariant when streaming cells.
         let row = encode(&fixture());
         assert!(row.cells.iter().all(|c| c.is_some()));
     }
@@ -564,9 +453,6 @@ mod tests {
 
     #[test]
     fn cells_index_aligns_with_columns_index() {
-        // The wiring slice will iterate `columns` and `cells` in
-        // lock-step. Pin the invariant so reordering one without the
-        // other trips here first.
         let row = encode(&fixture());
         for (i, col) in row.columns.iter().enumerate() {
             let cell = row.cells[i].as_ref().expect("no nulls");
@@ -601,9 +487,6 @@ mod tests {
 
     #[test]
     fn jsonb_outputs_are_compact_not_pretty() {
-        // PG drivers route `jsonb` through their own parser; whitespace
-        // is irrelevant for correctness but matters for wire-size
-        // budgets and audit-row equality (#402). Pin compact form.
         let row = encode(&fixture());
         for idx in [2usize, 10, 11] {
             let s = cell_str(&row, idx);
@@ -614,9 +497,6 @@ mod tests {
 
     #[test]
     fn columns_helper_is_callable_before_query_runs() {
-        // The PG `Describe` codepath needs column descriptors before
-        // the query executes — pin that `columns()` does not require
-        // an `AskResult` instance.
         let cols = columns();
         assert_eq!(cols.len(), 12);
         assert_eq!(cols[0].name, "answer");

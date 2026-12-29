@@ -1,70 +1,25 @@
-//! Agent-facing type & multi-model knowledge reference — generated from the
-//! engine's own type-system authorities (ADR 0061, "Agent-Facing Knowledge &
-//! MCP Surface").
-//!
-//! Where [`crate::knowledge`]'s sibling in `reddb-io-rql` emits the RQL grammar
-//! surface, this module emits the **value-type catalog** and the **multi-model
-//! map**. The volatile facts come straight from the source of truth so the
-//! reference cannot drift from the engine:
-//!
-//! - the value types come from the three type-system authorities in this crate
-//!   — [`function_catalog::FUNCTION_CATALOG`], [`operator_catalog::OPERATOR_CATALOG`],
-//!   and [`cast_catalog::CAST_CATALOG`] (every concrete type they reference), and
-//! - the operators and casts are likewise read live from those tables.
-//!
-//! Layered over that per-model type catalog is the **multi-model map**: the
-//! paradigms RedDB stores (documents, key-value, queues, graph nodes/edges,
-//! vault secrets, config, and RQL-tabular collections). The map is the
-//! conceptual narrative — hand-authored because it is judgment, not extractable
-//! — but it points into the generated type catalog by [`TypeCategory`], so the
-//! two layers stay coupled.
-//!
-//! Nothing here hand-maintains *which* value types exist — that is read from
-//! the catalogs above. The same generated content is served two ways from this
-//! one source: as the `reddb://knowledge/types` MCP resource and as the type
-//! section of the generated `docs/llms.txt`. The anti-drift tests at the bottom
-//! pin the "generated, exhaustive, in-sync" contract.
-
 use crate::cast_catalog::{CastContext, CAST_CATALOG};
 use crate::function_catalog::FUNCTION_CATALOG;
 use crate::json::{Map, Value as JsonValue};
 use crate::operator_catalog::{OperatorKind, OPERATOR_CATALOG};
 use crate::types::{DataType, TypeCategory};
 
-/// Canonical URI for the type & multi-model knowledge resource served over MCP.
 pub const RESOURCE_URI: &str = "reddb://knowledge/types";
 
-/// Short human title for the type knowledge resource.
 pub const RESOURCE_TITLE: &str = "RedDB Type & Multi-Model Reference";
 
-/// One-line description of the type knowledge resource.
 pub const RESOURCE_DESCRIPTION: &str =
     "Generated value-type catalog (function/operator/cast authorities) plus the multi-model map.";
 
-/// Markers delimiting the generated type block inside `docs/llms.txt`. The
-/// `docs/llms.txt` sync test reads the text between these markers and asserts
-/// it equals [`type_reference_markdown`], so the file is generated, not
-/// hand-maintained.
 pub const LLMS_BEGIN_MARKER: &str = "<!-- BEGIN GENERATED: types -->";
-/// Closing marker for the generated type block in `docs/llms.txt`.
 pub const LLMS_END_MARKER: &str = "<!-- END GENERATED: types -->";
 
-/// One paradigm in RedDB's multi-model surface. The narrative (`summary`) is
-/// hand-authored judgment; `categories` points into the generated value-type
-/// catalog so the map is layered over — not duplicated from — the type system.
 pub struct ModelParadigm {
-    /// Display name of the paradigm (e.g. "Documents", "Graph nodes & edges").
     pub name: &'static str,
-    /// One-sentence description of what the paradigm stores and how it is shaped.
     pub summary: &'static str,
-    /// The [`TypeCategory`] families this paradigm predominantly holds, linking
-    /// the map back into the per-model type catalog above it.
     pub categories: &'static [TypeCategory],
 }
 
-/// The multi-model map: the paradigms RedDB stores, layered over the value-type
-/// catalog. Hand-authored narrative (ADR 0061 §3), but each entry references the
-/// generated [`TypeCategory`] families it predominantly holds.
 pub const MULTI_MODEL_MAP: &[ModelParadigm] = &[
     ModelParadigm {
         name: "Documents",
@@ -138,12 +93,6 @@ directly to the value types and categories of the catalog below.",
     },
 ];
 
-/// Push a concrete value type into `acc`, skipping the catalog sentinels.
-///
-/// `DataType::Unknown` (the function-catalog "any" placeholder) and
-/// `DataType::Nullable` (the operator-catalog prefix "don't care" marker) are
-/// matching markers in the authorities, not real value types, so they are
-/// filtered out of the published catalog.
 fn push_value_type(acc: &mut Vec<DataType>, candidate: DataType) {
     if matches!(candidate, DataType::Unknown | DataType::Nullable) {
         return;
@@ -153,14 +102,6 @@ fn push_value_type(acc: &mut Vec<DataType>, candidate: DataType) {
     }
 }
 
-/// Every concrete value type referenced by the type-system authorities
-/// (function / operator / cast catalogs), sorted by discriminant and
-/// deduplicated.
-///
-/// This is read live from the three catalogs, so adding a type to any of them
-/// flows automatically into the generated reference; the anti-drift test
-/// [`tests::catalog_matches_authorities`] independently re-derives the same set
-/// and pins the equality.
 pub fn catalogued_value_types() -> Vec<DataType> {
     let mut types: Vec<DataType> = Vec::new();
     for entry in FUNCTION_CATALOG {
@@ -182,10 +123,6 @@ pub fn catalogued_value_types() -> Vec<DataType> {
     types
 }
 
-/// Distinct operator symbols, sorted, taken from the engine's static
-/// [`OPERATOR_CATALOG`]. The catalog carries one row per overload, so a symbol
-/// (e.g. `-`, which is both infix and prefix) can appear several times — this
-/// collapses them.
 pub fn operator_symbols() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = OPERATOR_CATALOG.iter().map(|entry| entry.name).collect();
     names.sort_unstable();
@@ -193,9 +130,6 @@ pub fn operator_symbols() -> Vec<&'static str> {
     names
 }
 
-/// The implicit (always-allowed, lossless) casts the engine inserts silently,
-/// sorted by `(src, target)` discriminant. These are the widenings an agent can
-/// rely on without writing `CAST(...)`.
 pub fn implicit_casts() -> Vec<(DataType, DataType)> {
     let mut pairs: Vec<(DataType, DataType)> = CAST_CATALOG
         .iter()
@@ -206,7 +140,6 @@ pub fn implicit_casts() -> Vec<(DataType, DataType)> {
     pairs
 }
 
-/// Human label for a [`TypeCategory`], used by the generated map.
 fn category_label(category: TypeCategory) -> &'static str {
     match category {
         TypeCategory::Numeric => "Numeric",
@@ -227,7 +160,6 @@ fn category_label(category: TypeCategory) -> &'static str {
     }
 }
 
-/// The order in which value-type categories are presented in the reference.
 const CATEGORY_ORDER: &[TypeCategory] = &[
     TypeCategory::Numeric,
     TypeCategory::String,
@@ -257,10 +189,6 @@ where
         .join(", ")
 }
 
-/// Generate the canonical type & multi-model reference as Markdown, sourced
-/// entirely from the engine's type-system authorities (for the type catalog)
-/// plus the hand-authored multi-model narrative. This single string is what the
-/// MCP `reddb://knowledge/types` resource serves and what `docs/llms.txt` embeds.
 pub fn type_reference_markdown() -> String {
     let types = catalogued_value_types();
     let operators = operator_symbols();
@@ -277,7 +205,6 @@ config, and RQL-tabular collections) layered over one logical type system.\n\n",
 cast catalogs. Do not edit by hand — regenerate from the engine.\n\n",
     );
 
-    // ── Value types, grouped by category ──
     out.push_str(&format!("## Value types ({})\n\n", types.len()));
     out.push_str(
         "Every concrete value type the engine's type-system authorities reference, \
@@ -298,13 +225,11 @@ grouped by coercion category:\n\n",
         out.push_str("\n\n");
     }
 
-    // ── Operators ──
     out.push_str(&format!("## Operators ({})\n\n", operators.len()));
     out.push_str("The type system resolves these built-in operators:\n\n");
     out.push_str(&render_code_list(&operators));
     out.push_str("\n\n");
 
-    // ── Implicit casts ──
     out.push_str(&format!("## Implicit casts ({})\n\n", casts.len()));
     out.push_str(
         "Lossless widenings the engine inserts silently — usable anywhere without an \
@@ -315,7 +240,6 @@ explicit `CAST`:\n\n",
     }
     out.push('\n');
 
-    // ── Multi-model map, layered over the type catalog ──
     out.push_str("## Multi-model map\n\n");
     out.push_str(
         "RedDB stores several paradigms over the value-type catalog above. Each \
@@ -336,16 +260,12 @@ paradigm's `Type families` point back into that catalog by category:\n\n",
         ));
     }
 
-    // Trim the trailing blank line so the body ends with exactly one newline.
     while out.ends_with("\n\n") {
         out.pop();
     }
     out
 }
 
-/// The type block as embedded in `docs/llms.txt`: the generated reference fenced
-/// by the begin/end markers. Emitting the markers here keeps `docs/llms.txt` and
-/// the MCP resource fed by one source.
 pub fn type_llms_section() -> String {
     format!(
         "{begin}\n{body}\n{end}",
@@ -355,34 +275,10 @@ pub fn type_llms_section() -> String {
     )
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// Active type/cast lookup (ADR 0061 §4 — the `reddb_type_of` MCP tool seam)
-//
-// Where the markdown reference above is the *passive* knowledge resource, the
-// functions below answer a *targeted* question — "what is this value or type
-// name, and what can I cast/operate it to?" — by reading the same three
-// catalogs live. The MCP `reddb_type_of` tool is a thin wrapper over
-// [`type_of_json`]: it owns no type knowledge of its own.
-// ─────────────────────────────────────────────────────────────────────────
-
-/// Resolve a type *name* (canonical reddb spelling or a common SQL alias, both
-/// case-insensitive — e.g. `INTEGER`, `int`, `string`) to its [`DataType`].
-///
-/// Delegates to [`DataType::from_sql_name`] so the accepted spellings stay in
-/// lockstep with the engine's own SQL type parser; returns `None` for names the
-/// engine does not recognise.
 pub fn resolve_type_name(name: &str) -> Option<DataType> {
     DataType::from_sql_name(name)
 }
 
-/// Infer the [`DataType`] of a bare JSON literal as the engine would type it on
-/// the wire: `null → NULLABLE`, booleans → `BOOLEAN`, integral numbers →
-/// `INTEGER`, fractional numbers → `FLOAT`, strings → `TEXT`, arrays → `ARRAY`,
-/// objects → `JSON`.
-///
-/// This is deliberately the *structural* type of the literal, not a re-parse
-/// into a richer domain type (an email-shaped string is still `TEXT` here);
-/// callers wanting the domain type pass the type name explicitly.
 pub fn infer_literal_type(value: &JsonValue) -> DataType {
     match value {
         JsonValue::Null => DataType::Nullable,
@@ -402,7 +298,6 @@ pub fn infer_literal_type(value: &JsonValue) -> DataType {
     }
 }
 
-/// Human label for a [`CastContext`], matching the engine's coercion vocabulary.
 fn cast_context_label(context: CastContext) -> &'static str {
     match context {
         CastContext::Implicit => "implicit",
@@ -411,7 +306,6 @@ fn cast_context_label(context: CastContext) -> &'static str {
     }
 }
 
-/// Human label for an [`OperatorKind`].
 fn operator_kind_label(kind: OperatorKind) -> &'static str {
     match kind {
         OperatorKind::Infix => "infix",
@@ -420,8 +314,6 @@ fn operator_kind_label(kind: OperatorKind) -> &'static str {
     }
 }
 
-/// Every cast *out of* `ty` registered in [`CAST_CATALOG`], in catalog order.
-/// Each tuple is `(target, context, lossy)` read straight from the catalog row.
 pub fn casts_from(ty: DataType) -> Vec<(DataType, CastContext, bool)> {
     CAST_CATALOG
         .iter()
@@ -430,10 +322,6 @@ pub fn casts_from(ty: DataType) -> Vec<(DataType, CastContext, bool)> {
         .collect()
 }
 
-/// Every operator overload in [`OPERATOR_CATALOG`] that accepts `ty` as one of
-/// its operands, in catalog order. The `Nullable` left-operand marker on prefix
-/// operators is treated as "no left operand", so a prefix `-` matches only when
-/// `ty` is its (right) operand, never via the marker.
 pub fn operators_for(ty: DataType) -> Vec<&'static crate::operator_catalog::OperatorEntry> {
     OPERATOR_CATALOG
         .iter()
@@ -444,9 +332,6 @@ pub fn operators_for(ty: DataType) -> Vec<&'static crate::operator_catalog::Oper
         .collect()
 }
 
-/// Build the structured `reddb_type_of` answer for a resolved [`DataType`]: its
-/// canonical name + category, the casts available out of it, and the operator
-/// overloads that accept it — all read live from the catalogs.
 pub fn type_facts_json(ty: DataType) -> JsonValue {
     let casts: Vec<JsonValue> = casts_from(ty)
         .into_iter()
@@ -474,8 +359,6 @@ pub fn type_facts_json(ty: DataType) -> JsonValue {
                 "kind".to_string(),
                 JsonValue::String(operator_kind_label(entry.kind).to_string()),
             );
-            // Prefix operators carry a `Nullable` left-operand marker, not a real
-            // operand — surface that as JSON null rather than leaking the marker.
             let lhs = if entry.kind == OperatorKind::Prefix {
                 JsonValue::Null
             } else {
@@ -512,12 +395,6 @@ pub fn type_facts_json(ty: DataType) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-/// Answer a `reddb_type_of` query. Exactly one of `type_name` or `value` should
-/// carry the lookup subject: a type name (resolved with [`resolve_type_name`])
-/// or a JSON literal whose structural type is inferred with
-/// [`infer_literal_type`]. Returns the structured facts from [`type_facts_json`]
-/// wrapped with the resolved canonical type, or `None` when a supplied type name
-/// is unknown to the engine.
 pub fn type_of_json(type_name: Option<&str>, value: Option<&JsonValue>) -> Option<JsonValue> {
     let ty = match (type_name, value) {
         (Some(name), _) => resolve_type_name(name)?,
@@ -531,10 +408,6 @@ pub fn type_of_json(type_name: Option<&str>, value: Option<&JsonValue>) -> Optio
 mod tests {
     use super::*;
 
-    /// Independently re-derive the concrete value types from the three
-    /// authorities and assert the published catalog equals that set — the
-    /// anti-drift guarantee: the reference stays in sync with the
-    /// function/operator/cast catalogs.
     #[test]
     fn catalog_matches_authorities() {
         let mut expected: Vec<DataType> = Vec::new();
@@ -571,7 +444,6 @@ authorities in reddb-io-types"
         );
     }
 
-    /// The published catalog excludes the catalog sentinels and is non-empty.
     #[test]
     fn catalog_excludes_sentinels() {
         let types = catalogued_value_types();
@@ -586,8 +458,6 @@ authorities in reddb-io-types"
         );
     }
 
-    /// The catalog is sorted by discriminant, so the generated reference is
-    /// stable and reviewable.
     #[test]
     fn catalog_is_sorted_and_unique() {
         let types = catalogued_value_types();
@@ -603,8 +473,6 @@ authorities in reddb-io-types"
         );
     }
 
-    /// authorities ⊆ reference: every catalogued value type appears, by its
-    /// display name, in the generated reference.
     #[test]
     fn reference_lists_every_value_type() {
         let reference = type_reference_markdown();
@@ -617,7 +485,6 @@ reference"
         }
     }
 
-    /// Every operator symbol from the catalog appears in the reference.
     #[test]
     fn reference_lists_every_operator() {
         let reference = type_reference_markdown();
@@ -629,8 +496,6 @@ reference"
         }
     }
 
-    /// The multi-model map enumerates all seven paradigms RedDB stores, and each
-    /// is layered over the type catalog by at least one category family.
     #[test]
     fn multi_model_map_covers_every_paradigm() {
         let names: Vec<&str> = MULTI_MODEL_MAP.iter().map(|m| m.name).collect();
@@ -657,7 +522,6 @@ reference"
         }
     }
 
-    /// Every paradigm and its category families render into the reference.
     #[test]
     fn reference_includes_multi_model_map() {
         let reference = type_reference_markdown();
@@ -678,13 +542,11 @@ reference"
         }
     }
 
-    /// The reference is deterministic (pure function of the catalogs + map).
     #[test]
     fn reference_is_deterministic() {
         assert_eq!(type_reference_markdown(), type_reference_markdown());
     }
 
-    /// The `docs/llms.txt` block wraps exactly the reference between markers.
     #[test]
     fn llms_section_wraps_reference() {
         let section = type_llms_section();
@@ -693,8 +555,6 @@ reference"
         assert!(section.contains(&type_reference_markdown()));
     }
 
-    /// Type names resolve through the engine's own SQL parser — canonical
-    /// spelling and common aliases, case-insensitively.
     #[test]
     fn resolve_type_name_accepts_canonical_and_aliases() {
         assert_eq!(resolve_type_name("INTEGER"), Some(DataType::Integer));
@@ -704,7 +564,6 @@ reference"
         assert_eq!(resolve_type_name("not-a-type"), None);
     }
 
-    /// Bare JSON literals are typed structurally, the way the wire sees them.
     #[test]
     fn infer_literal_type_maps_json_shapes() {
         assert_eq!(infer_literal_type(&JsonValue::Null), DataType::Nullable);
@@ -731,8 +590,6 @@ reference"
         );
     }
 
-    /// `casts_from` reports exactly the catalog rows whose `src` is the type,
-    /// and the catalog says INTEGER widens to FLOAT implicitly and losslessly.
     #[test]
     fn casts_from_reads_catalog_rows() {
         let casts = casts_from(DataType::Integer);
@@ -742,7 +599,6 @@ reference"
             .expect("INTEGER → FLOAT cast present in catalog");
         assert_eq!(widen.1, CastContext::Implicit);
         assert!(!widen.2, "INTEGER → FLOAT must be lossless");
-        // Every returned row genuinely has INTEGER as its source.
         for (target, _, _) in &casts {
             assert!(CAST_CATALOG
                 .iter()
@@ -750,8 +606,6 @@ reference"
         }
     }
 
-    /// `operators_for` matches a type as either operand, and skips the prefix
-    /// `Nullable` left-operand marker.
     #[test]
     fn operators_for_matches_either_operand() {
         let ops = operators_for(DataType::Integer);
@@ -759,10 +613,6 @@ reference"
             ops.iter().any(|e| e.name == "+"),
             "INTEGER should accept the + operator"
         );
-        // The prefix-`-` overload (unary negation) carries a Nullable lhs marker;
-        // it is matched via its (right) operand, never via the marker. So every
-        // matched entry that *does* carry a Nullable lhs must be a prefix whose
-        // right operand is the looked-up type.
         for entry in &ops {
             if entry.lhs_type == DataType::Nullable {
                 assert_eq!(entry.kind, OperatorKind::Prefix);
@@ -773,8 +623,6 @@ reference"
         }
     }
 
-    /// The structured answer carries the canonical type, category, casts and
-    /// operators — all sourced from the catalogs.
     #[test]
     fn type_facts_json_reports_canonical_casts_and_operators() {
         let facts = type_facts_json(DataType::Integer);
@@ -805,25 +653,19 @@ reference"
         );
     }
 
-    /// The query entry point resolves by type name, infers from a value, and
-    /// rejects an unknown type name.
     #[test]
     fn type_of_json_resolves_name_and_value() {
-        // By type name (alias).
         let by_name = type_of_json(Some("int"), None).expect("known type name");
         assert_eq!(
             by_name.get("canonical_type").and_then(JsonValue::as_str),
             Some("INTEGER")
         );
-        // By JSON value literal.
         let by_value = type_of_json(None, Some(&JsonValue::Bool(false))).expect("value");
         assert_eq!(
             by_value.get("canonical_type").and_then(JsonValue::as_str),
             Some("BOOLEAN")
         );
-        // Unknown name → None so the caller can surface a parse error.
         assert!(type_of_json(Some("frobnicate"), None).is_none());
-        // Nothing supplied → None.
         assert!(type_of_json(None, None).is_none());
     }
 }

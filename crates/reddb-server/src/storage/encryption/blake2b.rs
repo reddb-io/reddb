@@ -1,20 +1,7 @@
-//! BLAKE2b Hash Function (RFC 7693)
-//!
-//! BLAKE2b is a cryptographic hash function faster than MD5, SHA-1, SHA-2, and SHA-3,
-//! yet is at least as secure as the latest standard SHA-3.
-//!
-//! This implementation supports:
-//! - Variable output length (1 to 64 bytes)
-//! - Keyed hashing (MAC) up to 64 bytes key
-//!
-//! # References
-//! - [RFC 7693](https://tools.ietf.org/html/rfc7693)
-
 #![allow(clippy::needless_range_loop)]
 
 use std::convert::TryInto;
 
-/// BLAKE2b context state
 #[derive(Clone)]
 pub struct Blake2b {
     h: [u64; 8],
@@ -47,17 +34,15 @@ const SIGMA: [[usize; 16]; 12] = [
     [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
     [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
     [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
-    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], // Duplicate of round 0 for 12 rounds
-    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3], // Duplicate of round 1
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
 ];
 
 impl Blake2b {
-    /// Create a new BLAKE2b context with specified output length (1-64 bytes)
     pub fn new(out_len: usize) -> Self {
         Self::new_keyed(out_len, &[])
     }
 
-    /// Create a new keyed BLAKE2b context
     pub fn new_keyed(out_len: usize, key: &[u8]) -> Self {
         assert!(out_len > 0 && out_len <= 64);
         assert!(key.len() <= 64);
@@ -76,13 +61,12 @@ impl Blake2b {
 
         if !key.is_empty() {
             state.update(key);
-            state.buf_len = 128; // Pad with zeros to block size
+            state.buf_len = 128;
         }
 
         state
     }
 
-    /// Update hash state with input data
     pub fn update(&mut self, data: &[u8]) {
         let mut offset = 0;
         let mut len = data.len();
@@ -109,16 +93,14 @@ impl Blake2b {
         }
     }
 
-    /// Finalize hash and return output
     pub fn finalize(mut self) -> Vec<u8> {
         self.t[0] = self.t[0].wrapping_add(self.buf_len as u64);
         if self.t[0] < self.buf_len as u64 {
             self.t[1] = self.t[1].wrapping_add(1);
         }
 
-        self.f[0] = !0; // Final block flag
+        self.f[0] = !0;
 
-        // Pad with zeros
         for i in self.buf_len..128 {
             self.buf[i] = 0;
         }
@@ -139,12 +121,10 @@ impl Blake2b {
         let mut v = [0u64; 16];
         let mut m = [0u64; 16];
 
-        // Load message into u64 words
         for i in 0..16 {
             m[i] = u64::from_le_bytes(self.buf[i * 8..(i + 1) * 8].try_into().unwrap());
         }
 
-        // Initialize state vector v
         v[0..8].copy_from_slice(&self.h);
         v[8..16].copy_from_slice(&IV);
 
@@ -153,22 +133,18 @@ impl Blake2b {
         v[14] ^= self.f[0];
         v[15] ^= self.f[1];
 
-        // Mixing rounds
         for i in 0..12 {
-            // Column step
             mix(&mut v, 0, 4, 8, 12, m[SIGMA[i][0]], m[SIGMA[i][1]]);
             mix(&mut v, 1, 5, 9, 13, m[SIGMA[i][2]], m[SIGMA[i][3]]);
             mix(&mut v, 2, 6, 10, 14, m[SIGMA[i][4]], m[SIGMA[i][5]]);
             mix(&mut v, 3, 7, 11, 15, m[SIGMA[i][6]], m[SIGMA[i][7]]);
 
-            // Diagonal step
             mix(&mut v, 0, 5, 10, 15, m[SIGMA[i][8]], m[SIGMA[i][9]]);
             mix(&mut v, 1, 6, 11, 12, m[SIGMA[i][10]], m[SIGMA[i][11]]);
             mix(&mut v, 2, 7, 8, 13, m[SIGMA[i][12]], m[SIGMA[i][13]]);
             mix(&mut v, 3, 4, 9, 14, m[SIGMA[i][14]], m[SIGMA[i][15]]);
         }
 
-        // Finalize
         for i in 0..8 {
             self.h[i] ^= v[i] ^ v[i + 8];
         }
@@ -209,7 +185,6 @@ mod tests {
         hasher.update(b"Hello, world!");
         let hash = hasher.finalize();
 
-        // Verified with Python hashlib.blake2b(b"Hello, world!").digest()
         let expected = hex::decode("a2764d133a16816b5847a737a786f2ece4c148095c5faa73e24b4cc5d666c3e45ec271504e14dc6127ddfce4e144fb23b91a6f7b04b53d695502290722953b0f").unwrap();
         assert_eq!(hash, expected);
     }
@@ -221,8 +196,6 @@ mod tests {
         hasher.update(b"Hello, world!");
         let hash = hasher.finalize();
 
-        // Verify with another implementation or just stability
-        // For now just ensure it's different from unkeyed
         let mut unkeyed = Blake2b::new(64);
         unkeyed.update(b"Hello, world!");
         assert_ne!(hash, unkeyed.finalize());

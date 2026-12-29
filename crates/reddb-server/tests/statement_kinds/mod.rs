@@ -1,7 +1,3 @@
-//! Every kind of statement of the parser, with a statement of that kind.
-//!
-//! A new kind doesn't compile here until it has a line. Say with `Server` that
-//! only an administrator without a tenant may use it, otherwise `User`.
 use reddb_rql::ast::{
     ConfigCommand, GraphCommand, KvCommand, MaintenanceCommand, ProbabilisticCommand, QueryExpr,
     QueueCommand, SearchCommand, TreeCommand, TxnControl, VcsCommand,
@@ -37,7 +33,6 @@ macro_rules! kinds {
     };
 }
 
-// A kind without a statement here has a table of its own below.
 kinds!(statement, STATEMENTS, QueryExpr, {
     Function: User [],
     Table: User [
@@ -308,7 +303,6 @@ const COMMANDS: &[(&str, &[Line])] = &[
     ("VcsCommand", VERSION_CONTROL),
 ];
 
-/// The kind that a statement has, and the one of its command.
 fn kind_of(expr: &QueryExpr) -> (&'static str, &'static str) {
     let command = match expr {
         QueryExpr::Function(command) => function(command),
@@ -327,7 +321,6 @@ fn kind_of(expr: &QueryExpr) -> (&'static str, &'static str) {
     (statement(expr), command)
 }
 
-/// Every kind with its command, who may use it, and its statements.
 fn lines() -> Vec<(&'static str, &'static str, &'static Line)> {
     let mut lines = Vec::new();
     for line in STATEMENTS {
@@ -343,7 +336,6 @@ fn lines() -> Vec<(&'static str, &'static str, &'static Line)> {
     lines
 }
 
-/// Every statement, and who may use it.
 pub fn statements() -> Vec<(&'static str, For)> {
     let mut all = Vec::new();
     for (_, _, line) in lines() {

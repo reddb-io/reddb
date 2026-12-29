@@ -229,7 +229,6 @@ fn config_history_is_bounded() {
     assert_eq!(integer(&history.result.records[15], "version"), 18);
 }
 
-/// The quotes would become part of the name, so the setting would not change.
 #[test]
 fn a_setting_in_single_quotes_is_refused_and_not_ignored() {
     let rt = rt();
@@ -247,7 +246,6 @@ fn a_setting_in_single_quotes_is_refused_and_not_ignored() {
     let shown = format!("{:?}", shown.result.records);
     assert!(shown.contains("blue"), "{shown}");
 
-    // A collection of an application keeps such names.
     rt.execute_query("PUT CONFIG app_settings 'theme' = 'dark'")
         .expect("put");
 }

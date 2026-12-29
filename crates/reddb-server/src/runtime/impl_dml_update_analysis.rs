@@ -1,9 +1,3 @@
-//! DML UPDATE analysis helpers (column-reference detection, ordering, dedupe,
-//! CDC item kind) extracted from `impl_dml`.
-//!
-//! Behaviour-preserving move (issue #1633); `pub(super)` visibility keeps the
-//! sibling `impl_dml` call sites unchanged.
-
 use super::record_search::runtime_any_record_from_entity_ref;
 use super::*;
 use reddb_rql::ast::Expr;
@@ -85,31 +79,6 @@ pub(super) fn field_ref_matches_update_column(
     }
 }
 
-/// Reads the rows an UPDATE changes, each in its latest committed version.
-///
-/// A compound assignment (`n = n + 1`) folds the pre-image value into the
-/// written row, so the pre-image MUST be the LATEST COMMITTED version, read
-/// while the per-row RMW locks are held: every earlier same-row writer has
-/// already committed. Two failure modes must both be avoided:
-///   * `get_table_row_by_logical_id` returns whichever physical version
-///     currently carries `xmax == 0`, which under concurrent same-row
-///     writes can be another transaction's still-uncommitted version —
-///     folding a later-aborted write into committed state (dirty read).
-///   * the pinned *statement* snapshot was captured before this statement
-///     acquired the RMW lock, so it can miss a value a peer committed in
-///     the meantime — every concurrent increment then reads the same stale
-///     pre-image and overwrites its predecessor (lost update).
-///
-/// A snapshot taken under the locks, paired with this connection's own
-/// in-flight xids, threads both: it sees the freshest committed version (no
-/// lost update) and this transaction's own writes, while hiding every other
-/// transaction's uncommitted version (no dirty read).
-///
-/// Every row this statement changed holds an xid until the statement ends, so
-/// a snapshot costs as much as the rows changed so far. One snapshot therefore
-/// serves all rows whose version nobody has replaced; no later snapshot could
-/// choose another one for them. Any other row gets a snapshot of its own,
-/// because a transaction can have committed since.
 pub(super) struct UpdatePreImages<'a> {
     runtime: &'a RedDBRuntime,
     table: &'a str,
@@ -119,12 +88,10 @@ pub(super) struct UpdatePreImages<'a> {
 
 #[cfg(test)]
 thread_local! {
-    /// Snapshots this thread took to read the rows of its UPDATEs.
     static PRE_IMAGE_SNAPSHOTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl<'a> UpdatePreImages<'a> {
-    /// The caller holds the RMW locks of every row it will read.
     pub(super) fn under_row_locks(runtime: &'a RedDBRuntime, table: &'a str) -> RedDBResult<Self> {
         Ok(Self {
             runtime,
@@ -134,7 +101,6 @@ impl<'a> UpdatePreImages<'a> {
         })
     }
 
-    /// `None` without a statement snapshot.
     fn latest_committed(
         runtime: &RedDBRuntime,
     ) -> RedDBResult<Option<crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver>>
@@ -159,7 +125,6 @@ impl<'a> UpdatePreImages<'a> {
         ))
     }
 
-    /// `selected` is the physical version that the statement chose as its target.
     pub(super) fn read(
         &self,
         logical_id: EntityId,
@@ -185,9 +150,6 @@ impl<'a> UpdatePreImages<'a> {
         {
             return Ok(Some(entity));
         }
-        // Not a row: a node or an edge. In a graph that keeps old versions each
-        // change stores one under a new number, and `logical_id` stays the
-        // number of the first, which is closed.
         Ok(self
             .store
             .try_get(self.table, selected, usize::MAX)?
@@ -195,10 +157,6 @@ impl<'a> UpdatePreImages<'a> {
     }
 }
 
-/// The rows that the running statement of a transaction can see. An `UPDATE`
-/// that computes its values chooses its rows with a newer snapshot, to work on
-/// the last committed version. A row that nobody had stored when the
-/// transaction took its own snapshot stays as it is (B-1043).
 pub(super) struct RowsOfTransaction<'a> {
     table: &'a str,
     store: Arc<crate::storage::unified::UnifiedStore>,
@@ -206,12 +164,10 @@ pub(super) struct RowsOfTransaction<'a> {
 }
 
 impl<'a> RowsOfTransaction<'a> {
-    /// `None` outside of a transaction, and in one that works on a branch.
     pub(super) fn of(runtime: &RedDBRuntime, table: &'a str) -> Option<Self> {
         runtime.current_xid()?;
         let mut context = crate::runtime::impl_core::capture_current_snapshot()
             .filter(|context| context.branch.is_none())?;
-        // The UPDATE itself notes what it reads.
         context.serializable_reader = None;
         Some(Self {
             table,
@@ -222,14 +178,10 @@ impl<'a> RowsOfTransaction<'a> {
         })
     }
 
-    /// Whether the row of `version`, its last committed one, was not there yet.
     pub(super) fn came_later(&self, version: &UnifiedEntity) -> RedDBResult<bool> {
         if self.seen.resolve_candidate(version).is_some() {
             return Ok(false);
         }
-        // Somebody has changed the row since then, or stored it. The first
-        // version of a row has the number of the row. It is only removed when
-        // no open transaction is older than its successor.
         let row = version.logical_id();
         let Some(mut first) = self.store.try_get(self.table, row, usize::MAX)? else {
             return Ok(false);
@@ -238,7 +190,6 @@ impl<'a> RowsOfTransaction<'a> {
         if self.seen.resolve_candidate(&first).is_some() {
             return Ok(false);
         }
-        // A short UPDATE can have written over the first version.
         Ok(self
             .seen
             .try_resolve_logical_id(&self.store, self.table, row)?
@@ -269,13 +220,6 @@ pub(super) fn update_cdc_item_kind(
     }
 }
 
-/// Keep the top `k` items under `cmp` without a full sort when it pays off.
-/// Output is **bit-identical** to `items.sort_by(cmp); items.truncate(k)` for
-/// any input: the small-`n` branch is exactly that stable sort, and the
-/// quickselect branch appends the original index as the final tie-break so the
-/// unstable partition/sort reproduces the stable sort's first `k` elements,
-/// preserving `cmp`'s own tie-breaks and NaN/None handling. Mirrors
-/// `join_filter::ordering::top_k_records_by_order_by_with_db`.
 fn partial_top_k<T: Clone>(items: &mut Vec<T>, k: usize, cmp: impl Fn(&T, &T) -> Ordering) {
     let n = items.len();
     if k == 0 {
@@ -319,15 +263,12 @@ pub(super) fn ordered_update_target_ids(
     let mut keys = Vec::with_capacity(key_count);
     let mut targets = Vec::with_capacity(entity_ids.len());
     let mut budget_failure = None;
-    // A virtual column was replaced by its expression.
     let computes = order_by.iter().any(|clause| clause.expr.is_some());
     manager.try_for_each_id(entity_ids, usize::MAX, |_, entity| {
         if let Err(error) = super::query_budget::charge(1) {
             budget_failure = Some(error);
             return false;
         }
-        // Borrowed resident visitors retain the compact positional row. Restore
-        // names on one temporary row, as the previous owned batch read did.
         let mut restored;
         let entity = match &entity.data {
             EntityData::Row(row) if row.named.is_none() && row.schema.is_none() => {
@@ -358,9 +299,6 @@ pub(super) fn ordered_update_target_ids(
     if let Some(error) = budget_failure {
         return Err(error);
     }
-    // Sorting itself cannot return an error from its comparator. Check both
-    // sides so cancellation that arrives while extracting or ordering keys is
-    // still observed before the caller begins durable publication.
     super::query_budget::charge(0)?;
     let compare = |left: &Target, right: &Target| {
         for (position, clause) in order_by.iter().enumerate() {
@@ -445,12 +383,6 @@ pub(super) fn update_order_value(entity: &UnifiedEntity, field: &FieldRef) -> Op
         return Some(Value::UnsignedInteger(entity.logical_id().raw()));
     }
     match &entity.data {
-        // After the single-source binary-body cutover (ADR 0063) a DOCUMENT's
-        // top-level fields live only inside the binary `body` container, not as
-        // promoted row fields, so a direct `get_field` misses them and the
-        // claim/UPDATE `ORDER BY <body-field>` would silently fall back to
-        // insertion order. Mirror the filter read-seam: when the field isn't a
-        // direct row field, offset-read it from the binary body.
         EntityData::Row(row) => {
             row.get_field(column)
                 .cloned()
@@ -565,7 +497,6 @@ mod tests {
                         set_current_connection_id(875_400 + writer);
                         let mut committed = Vec::with_capacity(STATEMENTS);
                         for statement in 0..STATEMENTS {
-                            // Every other one commits later than it writes.
                             let transaction = statement % 2 == 0;
                             let run = |sql: &str| runtime.execute_query(sql);
                             if transaction {

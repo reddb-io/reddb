@@ -1,7 +1,3 @@
-//! Relational SELECT/JOIN column authorization extracted from
-//! `impl_core` (issue #1622, PRD #1619). Behaviour-preserving move; the
-//! free policy-column helpers these methods consume live in
-//! [`super::policy_columns`].
 use super::super::execution_context::caller_account;
 use super::super::impl_core::{inject_rls_filters, inject_rls_into_join};
 use super::super::*;
@@ -11,8 +7,6 @@ use crate::auth::UserId;
 use reddb_rql::ast::{Expr, TableSource};
 
 impl RedDBRuntime {
-    /// Apply table-level read authorization and RLS rewriting for a
-    /// relational SELECT leaf.
     pub(crate) fn authorize_relational_table_select(
         &self,
         table: TableQuery,
@@ -34,7 +28,6 @@ impl RedDBRuntime {
             return Ok(Some(table));
         }
 
-        // Before the row policies are added: their columns aren't the caller's.
         if frame.identity().is_some() {
             collect_clause_columns(&table, &mut columns);
         }
@@ -55,8 +48,6 @@ impl RedDBRuntime {
         self.check_join_column_projection_authz(&join, frame)?;
         join.left = Box::new(self.authorize_relational_join_child(*join.left, frame)?);
         if join.lateral {
-            // Each side enters the normal read path before evaluating a
-            // correlated expression, including any row policy on the left.
             return Ok(Some(join));
         }
         join.right = Box::new(self.authorize_relational_join_child(*join.right, frame)?);
@@ -123,11 +114,6 @@ impl RedDBRuntime {
         frame: &dyn super::super::statement_frame::ReadFrame,
         mut columns: BTreeSet<String>,
     ) -> RedDBResult<()> {
-        // A source-free scalar SELECT (`SELECT CURRENT_USER()`, `SELECT 1`,
-        // ...) parses to the synthetic `any` table but reads no user rows,
-        // so table-read authorization does not apply. Secret/KV/CONFIG
-        // scalars carry their own action gates enforced at execution time,
-        // so skipping the table gate here does not weaken those.
         if super::super::query_exec::table_query_is_implicit_scalar_select(table)
             || matches!(
                 table.source,
@@ -148,9 +134,6 @@ impl RedDBRuntime {
         };
         let account = (frame.auth_principal().cloned()).unwrap_or_else(|| caller_account(username));
 
-        // Resolve the projection after deciding whether the principal may
-        // read the table at all: resolving first turned "no such table" into
-        // an existence oracle for principals with no grant on it.
         match self.resolved_table_projection_columns(table) {
             Ok(projected) => {
                 columns.extend(projected);
@@ -212,9 +195,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// Refuse a write that reads a column of its own table that the caller is
-    /// explicitly denied. A write needs no SELECT otherwise, so nothing
-    /// changes for a caller who may not read the table at all.
     pub(in crate::runtime) fn check_write_read_columns(&self, expr: &QueryExpr) -> RedDBResult<()> {
         use reddb_rql::ast::ReturningItem;
 
@@ -233,10 +213,6 @@ impl RedDBRuntime {
         self.check_denied_columns(table, None, &columns, whole, &[])
     }
 
-    /// Refuse a statement that reads a column that a policy denies the caller.
-    /// `whole` stands for `*`. A name can start with the table or its alias, in
-    /// any case, because the executor finds the column under each of them. It
-    /// can also start with one of `sources`, the relations of a join.
     pub(super) fn check_denied_columns(
         &self,
         table: &str,
@@ -265,9 +241,6 @@ impl RedDBRuntime {
         self.check_names_read(table, &read, &exact)
     }
 
-    /// Whether `name` is a column of `source`, a relation of the same join,
-    /// with that relation in front. Such a name reads no other relation, see
-    /// [`super::super::join_own_columns`]. A path inside a column can.
     fn has_column(&self, source: &TableQuery, name: &str) -> bool {
         let Some((first, column)) = name.split_once('.') else {
             return false;
@@ -280,8 +253,6 @@ impl RedDBRuntime {
                 || self.declares_column(&source.table, column))
     }
 
-    /// Whether `column` is a declared column of `table`, so that each row has
-    /// it. A document has only its `body` for certain.
     pub(in crate::runtime) fn declares_column(&self, table: &str, column: &str) -> bool {
         let contract = self.inner.db.snapshot().collection_contract_arc(table);
         contract.is_some_and(|contract| {
@@ -290,9 +261,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Refuse a join in which one name stands for two relations, if a column
-    /// of one of its tables is denied or masked for the caller. The joined row
-    /// can't tell from which of them the value of that name comes.
     fn check_relation_names(&self, join: &JoinQuery) -> RedDBResult<()> {
         let mut sources = Vec::new();
         join_sources(join, &mut sources);
@@ -397,7 +365,6 @@ impl RedDBRuntime {
                 collect_projection_columns_for_table(projection, name, alias, &mut columns);
             }
             collect_join_clause_columns(join, name, alias, &mut columns);
-            // A view or CTE joined by name brings its own projection and clauses.
             if !table.select_items.is_empty() || !table.columns.is_empty() {
                 columns.extend(self.resolved_table_projection_columns(table)?);
                 whole |= reddb_rql::sql_lowering::effective_table_projections(table)
@@ -517,8 +484,6 @@ fn check_select_columns(
     )))
 }
 
-/// The check of the table lets a user whom no policy names through on the role.
-/// The columns follow it, unless a policy denies one of them.
 fn role_opens_columns(
     auth_store: &crate::auth::store::AuthStore,
     account: &UserId,

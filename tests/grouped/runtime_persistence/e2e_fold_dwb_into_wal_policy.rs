@@ -1,13 +1,3 @@
-//! ADR 0038 phase 3: DWB state no longer uses a sidecar.
-//!
-//! Acceptance for this slice:
-//!  - OFF (default): double-write protection writes its recovery frame inside
-//!    the `.rdb` file;
-//!  - ON: WAL FullPageImage records remain a valid higher-tier recovery path;
-//!  - neither path creates a `-dwb` sidecar on fresh stores;
-//!  - WAL `FullPageImage` records round-trip through encode/decode and
-//!    are recoverable via `WalReader::collect_full_page_images`.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -23,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-// Serialise tests that flip the process-global toggle.
 static POLICY_GUARD: Mutex<()> = Mutex::new(());
 
 fn dwb_path(data: &Path) -> PathBuf {
@@ -98,7 +87,6 @@ fn fold_dwb_on_keeps_fresh_store_sidecar_free() {
         "-dwb sidecar must be removed when fold-DWB-into-WAL is ON",
     );
 
-    // Reopen ON and verify data still readable (no DWB needed).
     {
         let rt = open_persistent(path);
         let _ = rt
@@ -125,8 +113,6 @@ fn full_page_image_record_roundtrips_through_wal_file() {
             data: payload.clone(),
         })
         .expect("append fpi #1");
-        // Later FPI for same page id with newer epoch — recovery must
-        // prefer the most recent image.
         let mut newer = payload.clone();
         newer[0] = 0xAA;
         w.append(&WalRecord::FullPageImage {
@@ -136,7 +122,6 @@ fn full_page_image_record_roundtrips_through_wal_file() {
             data: newer.clone(),
         })
         .expect("append fpi #2");
-        // Distinct page id — must appear independently.
         w.append(&WalRecord::FullPageImage {
             tx_id: 3,
             page_id: 99,

@@ -1,12 +1,5 @@
-//! Runtime catalog / stats / maintenance accessors.
-//!
-//! Extracted verbatim from `impl_core.rs` (impl_core slice 8/10, issue #1629).
-//! Houses connection `acquire`, `checkpoint`, the remote-write assertion,
-//! `run_maintenance`, `scan_collection`, and the catalog /
-//! attention-summary / `stats` readers.
 use super::*;
 
-/// The names of the collections that send events, by the name of the queue.
 pub(crate) type EventSources = std::collections::HashMap<String, Vec<String>>;
 
 fn runtime_pool_lock(runtime: &RedDBRuntime) -> std::sync::MutexGuard<'_, PoolState> {
@@ -26,18 +19,8 @@ fn checkpoint_phase(started: std::time::Instant, phase: &'static str) {
     );
 }
 
-/// How long a checkpoint waits for scans before it holds writers, when the
-/// store sets no limit on how long a read may run. A scan that outlasts the
-/// wait is waited for three more seconds with the writers held, and then its
-/// table is published again. A checkpoint that may defer a table a scan
-/// holds waits at most `DEFERRING_READER_PATIENCE` (see
-/// `checkpoint_deferring_read_collections`).
 const CHECKPOINT_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
-/// What a checkpoint that may defer waits for scans, before it holds writers,
-/// once the WAL has stayed uncut for long enough: well inside the 30 s an HTTP
-/// handler gets by default.
 const DEFERRING_READER_PATIENCE_DUE: std::time::Duration = std::time::Duration::from_secs(20);
-/// The wait never exceeds this, whatever the read limit is.
 const CHECKPOINT_READER_PATIENCE_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl RedDBRuntime {
@@ -45,8 +28,6 @@ impl RedDBRuntime {
         self.acquire_connection(true)
     }
 
-    // Transport admission already bounds wire sessions. Share connection IDs
-    // and rollback cleanup without imposing the embedded pool's separate cap.
     pub(crate) fn acquire_wire_connection(&self) -> RedDBResult<RuntimeConnection> {
         self.acquire_connection(false)
     }
@@ -77,8 +58,6 @@ impl RedDBRuntime {
         pool.total_checkouts += 1;
         drop(pool);
 
-        // Issue #1245 — record the connection acquisition after releasing
-        // the pool lock so the lock hold time is unchanged.
         self.inner.node_load_telemetry.record_connect();
 
         Ok(RuntimeConnection {
@@ -92,8 +71,6 @@ impl RedDBRuntime {
     pub fn checkpoint(&self) -> RedDBResult<()> {
         let started = std::time::Instant::now();
         self.checkpoint_and_publish(None)?;
-        // A pressure flush may run synchronously inside INSERT. Never
-        // rescan the growing table on every such flush.
         checkpoint_phase(started, "project_sql_tables");
         let store = self.inner.db.snapshot().store();
         let metadata_rev_before = store
@@ -101,11 +78,6 @@ impl RedDBRuntime {
             .map(|manager| manager.checkpoint_revisions());
         self.project_sql_tables();
         checkpoint_phase(started, "sql_tables_complete");
-        // `project_sql_tables()` persists disposable RDCC manifests into
-        // `red.storage.metadata` after the data cut so it can bind the newly
-        // sealed primary image. Flush that tiny metadata delta immediately so
-        // `checkpoint()` returns with a clean, truncated WAL and catalog-owned
-        // projection extents (`B-120`).
         let metadata_rev_after = store
             .get_collection("red.storage.metadata")
             .map(|manager| manager.checkpoint_revisions());
@@ -116,8 +88,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Rewrite a paged append-only SQL collection as native compressed blocks.
-    /// A hypertable additionally groups rows by its declared event-time chunk.
     pub fn compact_append_only_history(&self, collection: &str) -> RedDBResult<()> {
         self.check_write(super::write_gate::WriteKind::Maintenance)?;
         let contract = self
@@ -142,10 +112,6 @@ impl RedDBRuntime {
         &self,
         repack_collection: Option<&str>,
     ) -> RedDBResult<()> {
-        // Local fsync always allowed — losing the lease shouldn't
-        // prevent us from durably persisting what's already in memory.
-        // The remote upload is the side-effect that risks clobbering a
-        // peer's state, so it's behind the lease gate.
         self.checkpoint_local_with(Default::default(), repack_collection)?;
         if let Err(err) = self.assert_remote_write_allowed("checkpoint") {
             tracing::warn!(
@@ -158,18 +124,6 @@ impl RedDBRuntime {
         self.publish_remote_snapshot()
     }
 
-    /// A periodic maintenance checkpoint, as a scheduler asks for one
-    /// (`POST /checkpoint` with `{"defer_read_collections": true}`). Unlike
-    /// `checkpoint`, it may leave a large table a scan is reading where the
-    /// previous checkpoint published it, instead of copying the whole table
-    /// with every writer waiting: the table's changes stay in the WAL, which
-    /// it then does not cut, and a later checkpoint writes them as a delta
-    /// (bounds in `checkpoint_delta`). Returns the collections it deferred.
-    ///
-    /// Only a store nothing copies the data file of right after a checkpoint
-    /// may do that: with a remote backend, a serverless WAL archive or a
-    /// writer lease, the checkpoint is followed by a snapshot of that file,
-    /// and this is the ordinary `checkpoint`: the answer is then `None`.
     pub fn checkpoint_deferring_read_collections(&self) -> RedDBResult<Option<Vec<String>>> {
         if !self.reader_deferral_available() {
             self.checkpoint()?;
@@ -188,8 +142,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Whether this store's checkpoints may ever defer a collection a reader
-    /// holds: not when a snapshot of the data file follows them.
     pub(super) fn reader_deferral_available(&self) -> bool {
         self.inner.db.snapshot().remote_backend.is_none()
             && self.inner.db.snapshot().remote_backend_atomic.is_none()
@@ -197,13 +149,6 @@ impl RedDBRuntime {
             && self.lease_lifecycle().is_none()
     }
 
-    /// The last checkpoint of a planned stop. Clients are still connected, so
-    /// a statement can hold a large table. The stop waits for it for a moment,
-    /// before it holds the writers. A table that is still read then stays where
-    /// the previous checkpoint published it, with its changes in the WAL, and
-    /// the next start replays them. Copying the whole table instead kept a stop
-    /// waiting for minutes (B-810). With a snapshot of the data file to follow,
-    /// every change must be in that file, and the table is copied as before.
     pub(super) fn flush_local_for_shutdown(&self) -> Result<(), Box<dyn std::error::Error>> {
         let (deferral, patience) = if self.reader_deferral_available() {
             (
@@ -249,19 +194,6 @@ impl RedDBRuntime {
         self.checkpoint_local_with_options(deferral, repack_collection, false, noop as fn())
     }
 
-    /// `deferral`: see `checkpoint_deferring_read_collections`.
-    ///
-    /// When `is_volume_delta` is `true` (a background or inline volume-only
-    /// delta checkpoint), skip eager hypertable columnar chunk sealing and
-    /// whole-table sealed-projection revalidation: unsealed chunks remain exact
-    /// via the row store, and `SqlProjection` already fails closed whenever
-    /// `backing_revision` / `checkpoint_revisions` advance (`B-78d`).
-    ///
-    /// `on_cut_complete` runs immediately inside `finish_cut()` right after the
-    /// paged snapshot cut commits and `vault_publication_lock` is released —
-    /// BEFORE post-cut cleanup (`drop(retired_btrees)`, revalidation, memory
-    /// accounting refresh, allocator trim) — so writers waiting on an in-flight
-    /// volume-delta handoff unblock without stalling behind post-cut work.
     pub(super) fn checkpoint_local_with_options(
         &self,
         deferral: crate::storage::unified::store::ReaderDeferral,
@@ -269,8 +201,6 @@ impl RedDBRuntime {
         is_volume_delta: bool,
         on_cut_complete: impl FnOnce(),
     ) -> RedDBResult<()> {
-        // Before anything is written: a save that fails in the middle ends all
-        // writes until a restart.
         self.inner
             .db
             .snapshot()
@@ -286,20 +216,12 @@ impl RedDBRuntime {
             )?;
         }
         let store = self.inner.db.snapshot().store();
-        // A caller that holds the publication lock copies nothing beside others.
         let _tree_copies = (!store.vault_publication_lock.is_owned_by_current_thread())
             .then(|| self.index_store_ref().tree_copies.read_recursive());
         let accounting = self.memory_accounting();
         let staging_budget = accounting
             .working_set_target((accounting.budget().resolved_bytes / 16).min(32 * 1024 * 1024))
             as usize;
-        // A copy is staged in durable batches so that other statements commit
-        // between them. A caller that already holds the publication lock (a
-        // checkpoint taken at the start of a statement) leaves them no gap:
-        // the staged copy of a 362,000-row table then held every reader and
-        // writer of the store for minutes, at about nine fsyncs per 512 rows,
-        // and began again after each restart. The checkpoint's own copy is
-        // the same wait and many times shorter.
         let staged = if repack_collection.is_some()
             || store.vault_publication_lock.is_owned_by_current_thread()
         {
@@ -315,12 +237,7 @@ impl RedDBRuntime {
             },
             None => (None, None),
         };
-        // Scans of the tables this checkpoint will write are waited for here,
-        // while nobody waits on the checkpoint. A caller that already holds
-        // the publication lock has others waiting on it and does not wait.
         if !store.vault_publication_lock.is_owned_by_current_thread() {
-            // A read is stopped at the store's limit on its duration: a wait
-            // a little longer than that outlasts every scan there is.
             let mut patience = self
                 .resource_limits()
                 .max_query_duration
@@ -329,22 +246,14 @@ impl RedDBRuntime {
                     (limit + std::time::Duration::from_secs(2))
                         .clamp(CHECKPOINT_READER_PATIENCE, CHECKPOINT_READER_PATIENCE_MAX)
                 });
-            // A checkpoint that can leave a scanned table for later waits for
-            // a short scan, which costs nothing, and defers a long one, until
-            // the WAL has stayed uncut for long enough.
             if store.checkpoint_may_defer_without_waiting(deferral) {
                 patience = patience.min(crate::storage::unified::store::DEFERRING_READER_PATIENCE);
             } else if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
-                // Asked for over HTTP, whose handlers are cut at 30 s by
-                // default: past that the request answers 503 and the store
-                // reports itself not ready until the checkpoint ends.
                 patience = patience.min(DEFERRING_READER_PATIENCE_DUE);
             }
             checkpoint_phase(started, "wait_for_readers");
             store.await_readers_of_changed_collections(patience);
         }
-        // Statements that would change rows wait outside from here on: one
-        // that waited inside, on the fence, kept its table's readers scanning.
         checkpoint_phase(started, "wait_for_admission");
         let _admission = self.index_store_ref().admit_checkpoint();
         checkpoint_phase(started, "wait_for_publication");
@@ -355,8 +264,6 @@ impl RedDBRuntime {
         let lock_hold_started = std::time::Instant::now();
         checkpoint_phase(started, "snapshot_indexes");
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
-        // Collections created since startup need the compact visibility
-        // inventory before their first resident-to-disk publication too.
         checkpoint_phase(started, "prepare_paged_counts");
         self.prepare_paged_counts()?;
         checkpoint_phase(started, "persist_probabilistic_snapshots");
@@ -372,8 +279,6 @@ impl RedDBRuntime {
                 deferral,
                 repack_collection,
                 || {
-                    // Rows the checkpoint deferred keep their resident index
-                    // entries: their postings were not published.
                     let deferred = self.inner.db.snapshot().store().checkpoint_deferred_rows();
                     let retired_btrees = btree_checkpoint.publish(&deferred);
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
@@ -395,10 +300,6 @@ impl RedDBRuntime {
                 },
             )
             .map_err(|err| {
-                // Issue #205 — local flush failure is a CheckpointFailed
-                // operator-grade event. The local-flush path also covers
-                // the WAL fsync we depend on, so a failure here doubles as
-                // the WalFsyncFailed signal for the runtime entry point.
                 let msg = err.to_string();
                 crate::telemetry::operator_event::OperatorEvent::CheckpointFailed {
                     lsn: 0,
@@ -415,10 +316,6 @@ impl RedDBRuntime {
         self.inner
             .checkpoint_projection_stats
             .record_checkpoint(checkpoint_lsn, started.elapsed().as_millis() as u64);
-        // Under bounded disk residency, once a collection has paged backing its
-        // authoritative KV tags live in persisted entity metadata on disk; shed
-        // its resident `kv_tag_index` mirror so tagged >RAM KV loads stay
-        // strictly bounded (`B-46`).
         if store.config().resident_memory_bytes_max.is_some() && !self.inner.kv_tag_index.is_empty()
         {
             for name in store.list_collections() {
@@ -430,18 +327,10 @@ impl RedDBRuntime {
                 }
             }
         }
-        // The primary digest is available only after the data cut. Publish
-        // newly verified seals once on explicit/periodic/pressure checkpoints,
-        // never during open, on a cache hit, or on a hot-path volume delta
-        // (where `SqlProjection` already fails closed on `backing_revision`
-        // drift, avoiding O(N^2) whole-table scans under streaming writes).
         if !is_volume_delta && self.revalidate_sealed_projections() {
             if self.inner.db.snapshot().is_paged()
                 && store.checkpoint_deferred_collections().is_empty()
             {
-                // Flush the updated physical metadata in one clean paged cut
-                // so `checkpoint()` never leaves a trailing metadata WAL record
-                // behind after truncating the WAL (`B-120`).
                 self.checkpoint_local_metadata_cut(deferral)?;
             } else {
                 self.db()
@@ -453,10 +342,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Guard remote mutations on replication role and writer lease.
-    /// With a backend configured, replicas cannot publish and other nodes
-    /// require a `NotRequired` or `Held` lease state. Local checkpoints can
-    /// still finish when this guard returns `RedDBError::ReadOnly`.
     pub(crate) fn assert_remote_write_allowed(&self, action: &str) -> RedDBResult<()> {
         if self.inner.db.snapshot().remote_backend.is_none() {
             return Ok(());
@@ -493,8 +378,6 @@ impl RedDBRuntime {
         }
         if let Some(lifecycle) = self.lease_lifecycle() {
             let store = self.inner.db.snapshot().store();
-            // Other snapshot entrypoints already hold this reentrant lock.
-            // Keep a consistent publication -> lease transition lock order.
             let _publication = store.vault_publication_lock.lock();
             if lifecycle.publish_snapshot(|| self.capture_serverless_snapshot())? {
                 return Ok(());
@@ -504,8 +387,6 @@ impl RedDBRuntime {
             && self.inner.db.snapshot().remote_backend.is_some()
             && self.inner.db.snapshot().remote_key.is_some()
         {
-            // Native writers hold a lifetime file lock. Copy through the
-            // pager's own handle before handing the checkpoint to a backend.
             let snapshot = self.capture_serverless_snapshot()?;
             self.assert_remote_write_allowed("checkpoint upload")?;
             return self
@@ -532,8 +413,6 @@ impl RedDBRuntime {
         self.checkpoint_local()?;
         let snapshot = reddb_file::ServerlessWriterLeaseTempFile::new("snapshot-payload");
         if let Some(pager) = store.pager() {
-            // Use the pager's own handle: Windows excludes reads through any
-            // second handle while the native writer owns the file lock.
             pager
                 .with_file(|source| -> std::io::Result<()> {
                     let mut output = std::fs::File::create(snapshot.path())?;
@@ -654,7 +533,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
         self.check_collection_privilege(action, collection)?;
         let mask_output = action == reddb_rql::ast::PolicyAction::Select;
-        // Only a read hands out the row. A write looks at it to change it.
         let denied = match mask_output {
             true => self.check_whole_rows(collection)?,
             false => None,
@@ -673,9 +551,6 @@ impl RedDBRuntime {
             candidate.logical_id() == id
                 && super::impl_core::entity_visible_with_context(Some(&snapshot), candidate)
         });
-        // Public IDs are logical identities. A direct physical lookup can
-        // return a superseded version or miss the version visible to a reader.
-        // The newest version is known without a walk of the collection.
         if entity.is_none() {
             entity = store
                 .try_live_table_row_head(collection, id)?
@@ -768,8 +643,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Whether a listing may name `collection` to the current caller: only if
-    /// that caller could read it, the rule `red.collections` follows.
     pub(crate) fn caller_may_list_collection(&self, collection: &str) -> bool {
         super::red_schema::catalog_collection_visible(
             self,
@@ -778,7 +651,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// Which collections send their events to each queue.
     pub(crate) fn event_sources(&self) -> EventSources {
         let db = self.inner.db.snapshot();
         let mut sources = EventSources::new();
@@ -794,17 +666,12 @@ impl RedDBRuntime {
         sources
     }
 
-    /// Whether `queue` takes only the events of collections that the current
-    /// caller may not read. Its name can hold theirs, so no list shows it. The
-    /// right to read the queue stays as it is.
     pub(crate) fn has_only_hidden_events(
         &self,
         tenant: Option<&str>,
         queue: &str,
         sources: &EventSources,
     ) -> bool {
-        // A tenant's queue has the tenant in front, and events that don't fit
-        // go to a second one.
         let queue = queue.rsplit_once('/').map_or(queue, |(_, queue)| queue);
         let queue = queue.strip_suffix("_outbox_dlq").unwrap_or(queue);
         sources.get(queue).is_some_and(|sources| {
@@ -814,9 +681,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// The collections that no list names to the current caller: those that
-    /// caller may not read, and the queues of their events. With a `tenant`,
-    /// what belongs to another one is hidden too.
     pub(crate) fn hidden_collections(
         &self,
         tenant: Option<&str>,
@@ -830,15 +694,10 @@ impl RedDBRuntime {
         names.into_iter().collect()
     }
 
-    /// [`Self::hidden_collections`] with the tenant of the request.
     pub(crate) fn hidden_collections_for_caller(&self) -> std::collections::HashSet<String> {
         self.hidden_collections(super::execution_context::current_tenant().as_deref())
     }
 
-    /// Whether the current caller may see how the database is laid out on
-    /// disk. That names every collection, so it takes a platform administrator
-    /// from whom none is hidden. Those of the system don't count: some are
-    /// refused to everybody.
     pub(crate) fn caller_may_see_layout(&self) -> bool {
         self.caller_is_platform_admin()
             && self
@@ -847,8 +706,6 @@ impl RedDBRuntime {
                 .all(|name| super::impl_ddl::is_system_schema_name(name))
     }
 
-    /// Drop the entries of collections the current caller may not read.
-    /// Entries without a collection describe the database and stay.
     pub(crate) fn retain_listable<T>(
         &self,
         items: &mut Vec<T>,
@@ -859,14 +716,10 @@ impl RedDBRuntime {
         });
     }
 
-    /// Whether the current caller may see how the whole database is laid out
-    /// on disk: the server itself or an administrator outside any tenant.
     pub(crate) fn caller_is_platform_admin(&self) -> bool {
         super::authz::privilege::caller_is_platform_admin()
     }
 
-    /// Drop the counts of collections of which the caller reads only a part of
-    /// the rows, and the totals that hold them.
     pub(crate) fn leave_out_row_counts(&self, catalog: &mut CatalogModelSnapshot) {
         use crate::catalog::COUNT_LEFT_OUT;
         for item in &mut catalog.collections {
@@ -885,7 +738,6 @@ impl RedDBRuntime {
         self.leave_out_index_counts(&mut catalog.operational_indexes);
     }
 
-    /// The same for the entries of indexes.
     pub(crate) fn leave_out_index_counts(&self, indexes: &mut [crate::PhysicalIndexState]) {
         for index in indexes {
             if index
@@ -898,11 +750,8 @@ impl RedDBRuntime {
         }
     }
 
-    /// [`Self::catalog`] limited to what the current caller may read, with the
-    /// totals of that part.
     pub(crate) fn catalog_for_caller(&self) -> CatalogModelSnapshot {
         let mut catalog = self.catalog();
-        // A platform administrator sees all tenants here, whichever is chosen.
         let tenant =
             super::execution_context::current_tenant().filter(|_| !self.caller_is_platform_admin());
         let hidden = self.hidden_collections(tenant.as_deref());
@@ -944,7 +793,6 @@ impl RedDBRuntime {
             .index_statuses
             .retain(|status| shown(status.collection.as_deref()));
 
-        // A projection reads its source and a job reads its projection.
         catalog
             .graph_projection_statuses
             .retain(|status| shown(status.source.as_deref()));
@@ -998,8 +846,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Fallible catalog for disk-resident databases. The decode workspace shares
-    /// query admission with concurrent reads and is released on every error.
     pub fn try_catalog(&self) -> RedDBResult<CatalogModelSnapshot> {
         if self
             .inner
@@ -1035,10 +881,6 @@ impl RedDBRuntime {
             .try_catalog_model_snapshot(read_bytes)?)
     }
 
-    /// Fallible catalog inventory, optionally scoped to known collection
-    /// names. This keeps `red.collections` queries from decoding collection
-    /// payloads they do not project, and filtered ones from touching
-    /// unrelated collections at all.
     pub(crate) fn try_catalog_for_collections(
         &self,
         collection_names: Option<&std::collections::HashSet<String>>,
@@ -1114,8 +956,6 @@ impl RedDBRuntime {
         crate::catalog::analytics_job_attention(&self.catalog_for_caller())
     }
 
-    /// [`Self::stats`] for the current caller: the totals of all tenants are
-    /// left out for a caller who belongs to one.
     pub(crate) fn stats_for_caller(&self) -> RuntimeStats {
         let mut stats = self.stats();
         if super::authz::privilege::caller_has_tenant() {
@@ -1525,7 +1365,6 @@ pub(super) mod checkpoint_cut_test {
                     assert!(!worker
                         .checkpoint_cluster_delta(CLUSTER_DELTA_ROWS, &mut pending, || None)
                         .unwrap());
-                    // Pressure must still publish at the original threshold.
                     assert!(worker.checkpoint_pending_delta(CLUSTER_DELTA_ROWS).unwrap());
                     let copies = take_republished_collections();
                     assert!(
@@ -1589,9 +1428,6 @@ pub(super) mod checkpoint_cut_test {
             ] {
                 db.execute_query(sql).unwrap();
             }
-            // An interrupted publication: the rows and the sketch were
-            // committed before the checkpoint, which publishes data and
-            // metadata together and dies before or after its catalog root.
             if let Ok(point) = std::env::var(INTERRUPT) {
                 assert_eq!(
                     db.execute_query("INSERT INTO late_rows (v) VALUES (42)")
@@ -1604,8 +1440,6 @@ pub(super) mod checkpoint_cut_test {
                 db.checkpoint().unwrap();
                 std::process::exit(72);
             }
-            // A completed checkpoint: what commits after its cut stays in
-            // the WAL and recovers from it.
             let (ready, cut) = mpsc::channel();
             let (resume, proceed) = mpsc::channel();
             let checkpoint = Arc::clone(&db);
@@ -1727,12 +1561,7 @@ pub(super) mod checkpoint_cut_test {
                 ))
                 .expect("insert rows");
             }
-            // Single `checkpoint()` (no `graceful_shutdown`!) must build the
-            // RDCC projection AND flush `red.storage.metadata` so the WAL is
-            // completely clean immediately on return.
             rt.checkpoint().expect("checkpoint projected table");
-            // A consecutive unchanged `checkpoint()` in the same session must
-            // NOT trigger a redundant follow-up metadata cut.
             let before_noop = rt.db().store().volume_delta_telemetry().checkpoints_total;
             rt.checkpoint().expect("unchanged follow-up checkpoint");
             let after_noop = rt.db().store().volume_delta_telemetry().checkpoints_total;
@@ -1762,8 +1591,6 @@ pub(super) mod checkpoint_cut_test {
             );
         }
 
-        // Immediate offline scrub right after `checkpoint(); drop(rt);` must
-        // pass with 0 pending WAL records and 0 unclassified pages.
         let scrub = crate::storage::compact::scrub_paged(&path)
             .expect("scrub_paged immediately after checkpoint()");
         assert!(
@@ -1774,9 +1601,6 @@ pub(super) mod checkpoint_cut_test {
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
 
-        // Cold reopen must preserve the columnar projection and exact results,
-        // and a post-reopen `checkpoint()` must likewise leave a clean WAL for
-        // immediate offline `scrub_paged`.
         {
             let rt = open(&path);
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")

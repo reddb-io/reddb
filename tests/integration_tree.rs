@@ -136,7 +136,6 @@ fn test_tree_definition_survives_reopen() {
     assert!(uint(&inserted, "node_id") > root_id);
 }
 
-/// Copy the files of an open database, without its lock files.
 fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
     for entry in std::fs::read_dir(from).expect("folder") {
         let entry = entry.expect("entry");
@@ -150,8 +149,6 @@ fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// B-598: after a restart the rows are on disk. Every tree command must see
-/// them, in every preset, after a normal stop and after a crash.
 #[test]
 fn a_tree_works_after_a_restart() {
     const TEAMS: u64 = 4;
@@ -178,7 +175,6 @@ fn a_tree_works_after_a_restart() {
             .expect("forest")
             .try_for_each_entity(usize::MAX, |entity| {
                 match entity.kind {
-                    // A removed row that waits for the next cleaning.
                     _ if entity.xmax != 0 => {}
                     EntityKind::GraphNode(_) => nodes += 1,
                     EntityKind::GraphEdge(_) => edges += 1,
@@ -214,7 +210,6 @@ fn a_tree_works_after_a_restart() {
                 insert(&rt, *team, "member");
             }
         }
-        // Not part of the tree.
         exec(
             &rt,
             "INSERT INTO forest NODE (label, node_type) VALUES ('other', 'Host')",
@@ -222,7 +217,6 @@ fn a_tree_works_after_a_restart() {
         let whole = (1 + TEAMS + TEAMS * MEMBERS + 1, TEAMS + TEAMS * MEMBERS);
         assert_eq!(count(&rt), whole);
         rt.checkpoint().expect("checkpoint");
-        // The state of the disk at this moment is what a crash leaves.
         copy_folder(&live, &crashed);
         drop(rt);
 

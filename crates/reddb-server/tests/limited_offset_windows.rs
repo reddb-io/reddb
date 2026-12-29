@@ -140,8 +140,6 @@ fn snapshot_windows_skip_only_visible_versions() {
     );
     execute(11, "UPDATE page_rows SET id = id + 100");
     execute(11, "INSERT INTO page_rows (id) VALUES (999)");
-    // A write can move physical versions in scan order even when the snapshot
-    // retains the old values. Compare windows with the same post-write scan.
     let before = execute(10, "SELECT id FROM page_rows").result.records;
     assert_eq!(before.len(), 10);
     for record in &before {

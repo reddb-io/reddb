@@ -29,7 +29,6 @@ fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
             .expect("legacy contract");
     }
     let collection = if turbo { "embeddings" } else { "legacy" };
-    // More denied high-score rows than TurboQuant's normal rerank overfetch.
     for index in 0..64 {
         runtime.execute_query(&format!("INSERT INTO {collection} VECTOR (dense,content) VALUES ([1.0,0.0],'bob_{index}') WITH METADATA (owner='bob',eligible=true)")).expect("private candidate");
     }
@@ -168,7 +167,6 @@ fn vector_rls_analysis_preserves_active_transaction_and_excludes_private_scoring
         .expect("analyze");
     let stats = result.result.stats.vector.expect("vector counters");
     assert_eq!(stats.rows_returned, 1);
-    // These would tell Alice how many vectors the policy hides.
     assert_eq!(stats.rls_rejected, 0);
     assert_eq!(stats.exact_distance_evaluations, 0);
     clear_current_auth_identity();
@@ -237,7 +235,6 @@ fn vector_rls_is_enforced_in_hybrid_and_vector_source_subqueries() {
 fn vector_rls_prevents_private_reference_as_query_source() {
     use reddb_rql::ast::{QueryExpr, VectorQuery, VectorSource};
     let (_directory, runtime) = fixture(true);
-    // Bob can obtain a reference to his own vector; Alice cannot resolve it.
     let _identity = IdentityGuard;
     set_current_auth_identity("bob".into(), Role::Read);
     let result = runtime

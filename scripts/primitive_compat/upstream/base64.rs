@@ -1,5 +1,3 @@
-//! Adapted from base64 0.22.1, tests/encode.rs, tests/tests.rs,
-//! src/encode.rs and src/engine/tests.rs. RedDB has two fixed engines.
 use primitive_compat::b64::Base64::{self, Standard, UrlSafeNoPad};
 
 fn check_vector(codec: Base64, raw: &[u8], expected: &str) {
@@ -79,8 +77,6 @@ fn roundtrip_decode_trailing_10_bytes() {
     }
 }
 
-// Keep the upstream sample counts and byte ranges. Use a fixed stream
-// instead of entropy so the same failing input can be replayed in CI.
 fn roundtrip_random(codec: Base64, lengths: std::ops::Range<usize>, max: usize) {
     let mut state = 0x49b26d4c3f7a5d19u64;
     let mut out = String::from("中💻:");
@@ -126,7 +122,6 @@ fn roundtrip_random_no_padding() {
 
 #[test]
 fn decode_malleability_cases() {
-    // Upstream's seven cases from ePrint 2022/361, table 2.
     check_vector(Standard, b"Hello", "SGVsbG8=");
     check_vector(Standard, b"Hell", "SGVsbA==");
     for input in ["SGVsbG9=", "SGVsbG9", "SGVsbA=", "SGVsbA", "SGVsbA===="] {
@@ -199,8 +194,6 @@ fn decode_invalid_byte_at_every_position() {
 
 #[test]
 fn decode_every_two_and_three_symbol_suffix() {
-    // As in the original engine tests, exhaust the suffix space. Derive
-    // canonicality from the bits instead of trusting either encoder.
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for quads in 0..256 {
         let mut bytes = vec![b'A'; 4 * (quads + 1)];
@@ -233,7 +226,6 @@ fn decode_every_two_and_three_symbol_suffix() {
 
 #[test]
 fn decode_rejects_padding_before_the_last_data_symbol() {
-    // Every position up to the last data symbol for all three legal suffixes.
     for quads in 0..=256 {
         for suffix in ["AA==", "AAA=", "AAAA"] {
             let mut encoded = ("AAAA".repeat(quads) + suffix).into_bytes();

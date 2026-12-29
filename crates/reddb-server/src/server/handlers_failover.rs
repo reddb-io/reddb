@@ -1,10 +1,5 @@
-//! Failover and promotion admin HTTP endpoints.
-
 use super::*;
 
-/// PLAN.md Phase 11.6 — default lease holder id when the operator
-/// doesn't pin one in the promotion request body. Mirrors the boot
-/// loop's resolution (`RED_LEASE_HOLDER_ID` → `<hostname>-<pid>`).
 fn default_holder_id() -> String {
     if let Some(explicit) = crate::utils::env_with_file_fallback("RED_LEASE_HOLDER_ID") {
         return explicit;
@@ -16,32 +11,7 @@ fn default_holder_id() -> String {
 }
 
 impl RedDBServer {
-    /// `POST /admin/failover/promote` — manual replica → primary
-    /// promotion (PLAN.md Phase 11.6).
-    ///
-    /// Hard checks before bumping the lease generation:
-    ///   * Caller is currently a replica (role guard) — primaries
-    ///     don't promote themselves.
-    ///   * Remote backend is configured (lease lives there).
-    ///   * Replica apply health is `ok` / `healthy`, or it is reconnecting
-    ///     after observing a primary frontier; its applied LSN must cover
-    ///     that latest observed primary LSN.
-    ///   * Lease can be acquired — `try_acquire` returns success.
-    ///     Failure surfaces the existing holder so the operator
-    ///     understands why.
-    ///
-    /// Body: `{"holder_id": "...", "ttl_ms": <u64>}`. `holder_id`
-    /// defaults to `RED_LEASE_HOLDER_ID` env / `<hostname>-<pid>`.
-    /// `ttl_ms` defaults to 60_000.
-    ///
-    /// On success the response includes the new lease's generation,
-    /// `acquired_at`, promoted `term`, and forked `timeline`, and the running
-    /// process immediately transitions in-process from `Replica` to `Primary`
-    /// (stopping its pull loop, adopting the new term in `FileTermStore`,
-    /// initializing `PrimaryReplication`, and opening `WriteGate`) without a
-    /// restart.
     pub(crate) fn handle_admin_failover_promote(&self, body: Vec<u8>) -> HttpResponse {
-        // Role guard.
         if !matches!(
             self.runtime.write_gate().role(),
             crate::replication::ReplicationRole::Replica { .. }
@@ -60,7 +30,6 @@ impl RedDBServer {
             return json_error(409, reason);
         }
 
-        // Backend guard.
         let Some(backend) = self.runtime.db().options().remote_backend_atomic.clone() else {
             let reason = "promotion requires a CAS-capable remote backend (use s3, fs, or http with RED_HTTP_CONDITIONAL_WRITES=true)";
             if let Err(err) = self.runtime.emit_control_event(
@@ -81,9 +50,6 @@ impl RedDBServer {
             .runtime
             .config_u64("replication.last_seen_primary_lsn", 0);
 
-        // A caught-up replica transitions from `healthy` to `connecting`
-        // when its primary disappears. That state is promotion-ready only
-        // when a non-zero observed frontier proves it previously synced.
         let health = self.runtime.replica_apply_health().unwrap_or_default();
         let reconnecting_after_sync = health == "connecting" && last_seen_primary_lsn > 0;
         if !matches!(health.as_str(), "ok" | "healthy") && !reconnecting_after_sync {
@@ -134,7 +100,6 @@ impl RedDBServer {
             return json_error(409, reason);
         }
 
-        // Body parsing.
         let (holder_id, ttl_ms) = if body.is_empty() {
             (default_holder_id(), 60_000u64)
         } else {
@@ -403,8 +368,6 @@ mod tests {
         let backend = Arc::new(LocalBackend);
         let mut options = RedDBOptions::persistent(data_path)
             .with_replication(ReplicationConfig::replica("http://primary:5050"))
-            // The handler fixture owns replication state; a background pull
-            // loop can race its configured replica identity and applied LSN.
             .with_replica_loop_enabled(false)
             .with_atomic_remote_backend(backend);
         options.remote_key = Some(database_key.to_string());
@@ -655,8 +618,6 @@ mod tests {
             })
         };
 
-        // The handler reads the applied LSN under the checkpoint's publication
-        // lock. Wait for actual contention before checking for an early reply.
         waiting_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("promotion reached the replication progress read");

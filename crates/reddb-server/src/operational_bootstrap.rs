@@ -1,11 +1,3 @@
-//! Operational bootstrap planning for deployment topology and runtime config.
-//!
-//! This module is the CLI/runtime seam for deployment shape. It translates the
-//! human container contract (`REDDB_TOPOLOGY`, `REDDB_NODE_ROLE`,
-//! `REDDB_CONFIG_FILE`, storage preset/profile/env overrides, and explicit CLI
-//! role flags) into the process role, config overlay path, and
-//! [`StorageProfileSelection`] that the server runtime already understands.
-
 use crate::storage::{
     DeployProfile, StorageDeployPreset, StoragePackaging, StorageProfileSelection,
 };
@@ -100,15 +92,9 @@ impl OperationalNodeRole {
 
 #[derive(Debug, Clone, Default)]
 pub struct OperationalBootstrapInput {
-    /// Command-level override. `red replica` sets this to `replica`; it wins
-    /// over all env and flag input.
     pub forced_role: Option<String>,
-    /// `red server --role <role>`, only when the user passed it. It wins over
-    /// `node_role`. See [`without_role_default`].
     pub role_flag: Option<String>,
-    /// Human deployment topology, normally `REDDB_TOPOLOGY`.
     pub topology: Option<String>,
-    /// Human node role, normally `REDDB_NODE_ROLE`.
     pub node_role: Option<String>,
     pub storage_preset: Option<String>,
     pub storage_profile: Option<String>,
@@ -116,7 +102,6 @@ pub struct OperationalBootstrapInput {
     pub replica_count: Option<String>,
     pub managed_backup: bool,
     pub wal_retention: bool,
-    /// Mounted config file path, normally `REDDB_CONFIG_FILE`.
     pub config_file_path: Option<String>,
 }
 
@@ -129,8 +114,6 @@ pub struct OperationalBootstrapPlan {
     pub config_file_path: String,
 }
 
-/// Drop the `--role` default from a flag schema, so a parsed `role` is always
-/// one the user passed. Otherwise the default hides `REDDB_NODE_ROLE`.
 #[cfg(not(target_family = "wasm"))]
 pub fn without_role_default(
     mut flags: Vec<crate::cli::types::FlagSchema>,
@@ -148,12 +131,9 @@ pub fn resolve_operational_bootstrap(
     let env_node_role = parse_optional_node_role(input.node_role.as_deref())?;
     let topology_node_role = topology.map(default_node_role_for_topology);
 
-    // Precedence: command role, `--role`, node role, topology default.
     let node_role = if let Some(forced) = parse_process_role(input.forced_role.as_deref())? {
         forced
     } else if let Some(role) = parse_process_role(input.role_flag.as_deref())? {
-        // Serverless nodes and cluster members also run the `standalone` process
-        // role, so `--role standalone` keeps those more specific node roles.
         [env_node_role, topology_node_role]
             .into_iter()
             .flatten()
@@ -522,7 +502,6 @@ mod tests {
             "standalone"
         );
 
-        // `--role standalone` is also how cluster members and serverless nodes run.
         for (topology, node_role) in [("cluster", "cluster-member"), ("serverless", "serverless")] {
             for env in [Some(node_role), None] {
                 let plan = resolve(Some(topology), Some("standalone"), env).unwrap();

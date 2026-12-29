@@ -1,9 +1,3 @@
-//! MOVED-style stale-ownership redirect payload.
-//!
-//! The shape is shared by transports: a non-owner returns it when routing
-//! metadata says another member currently owns the target range. Clients update
-//! their routing cache from this payload and retry once against `owner_addr`.
-
 use serde_json::{Map, Value};
 
 use crate::redwire::{Frame, MessageKind};

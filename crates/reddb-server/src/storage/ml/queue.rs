@@ -1,16 +1,3 @@
-//! Async ML job queue — FIFO queue + worker pool + job-state registry.
-//!
-//! Callers `submit()` a job and get back an [`MlJobId`] immediately.
-//! Worker threads pick jobs off the queue, invoke the caller-supplied
-//! [`MlWorkFn`] to perform the actual work, and record progress +
-//! terminal status back into the queue's job table.
-//!
-//! Cancellation is cooperative: setting a job to [`MlJobStatus::Cancelled`]
-//! flips a flag that the worker polls between checkpoints. Workers
-//! that never check the flag cannot be forcibly killed — this is a
-//! deliberate trade-off (no unsafe thread termination, clean up is
-//! the algorithm's responsibility).
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,17 +5,8 @@ use std::thread::{self, JoinHandle};
 use super::jobs::{now_ms, MlJob, MlJobId, MlJobKind, MlJobStatus};
 use super::persist::{key, ns, MlPersistence};
 
-/// Callback invoked on a worker thread to perform the actual work.
-///
-/// The closure receives a [`JobHandle`] it uses to update progress
-/// and to check cancellation. It returns `Ok(metrics_json)` on
-/// success (which will be stored on the job record) or `Err(msg)` on
-/// failure (surfaced as `error_message`).
 pub type MlWorkFn = Arc<dyn Fn(JobHandle) -> Result<String, String> + Send + Sync>;
 
-/// Handle passed into an [`MlWorkFn`]. The worker uses it to report
-/// progress and observe cancellation — no other mutations are
-/// possible, which keeps contracts small.
 #[derive(Clone)]
 pub struct JobHandle {
     id: MlJobId,
@@ -40,9 +18,6 @@ impl JobHandle {
         self.id
     }
 
-    /// Update the `progress` field (0..=100). Values > 100 are
-    /// clamped. Non-monotonic updates are allowed — workers that
-    /// retry a checkpoint can move progress backwards.
     pub fn set_progress(&self, progress: u8) {
         let snapshot = {
             let mut guard = match self.shared.state.lock() {
@@ -65,9 +40,6 @@ impl JobHandle {
         }
     }
 
-    /// True when the operator has requested cancellation. Workers
-    /// should poll this at safe boundaries (per batch / per
-    /// generation) and return promptly on a positive.
     pub fn is_cancelled(&self) -> bool {
         let guard = match self.shared.state.lock() {
             Ok(g) => g,
@@ -85,7 +57,6 @@ impl JobHandle {
 struct Shared {
     state: Mutex<QueueState>,
     signal: Condvar,
-    // Serialize backend writes independently of the state lock.
     persistence: Mutex<()>,
     backend: Option<Arc<dyn MlPersistence>>,
 }
@@ -102,10 +73,6 @@ fn persist_job(shared: &Arc<Shared>, job: &MlJob) {
     let Some(backend) = shared.backend.as_ref() else {
         return;
     };
-    // A transition can be superseded before its persistence call runs.
-    // Serialize writes and read the latest state while holding that ordering
-    // lock, so a delayed queued/progress snapshot cannot overwrite a terminal
-    // result. Do not hold the queue state mutex while invoking the backend.
     let _persistence = shared.persistence.lock().unwrap_or_else(|p| p.into_inner());
     let current = {
         let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -123,20 +90,12 @@ fn persist_job(shared: &Arc<Shared>, job: &MlJob) {
 
 #[derive(Debug)]
 struct QueueState {
-    /// Pending job ids ordered FIFO.
     pending: VecDeque<MlJobId>,
-    /// All jobs known to the queue, terminal or not. Callers list /
-    /// inspect through this vec.
     jobs: Vec<MlJob>,
-    /// True once `shutdown()` has been called.
     shutting_down: bool,
-    /// Monotonic id counter. u128 so replicas can eventually mint
-    /// ids without coordination.
     next_id: u128,
 }
 
-/// Queue + worker pool pair. Safe to clone — every clone shares the
-/// underlying queue via `Arc`.
 #[derive(Clone)]
 pub struct MlJobQueue {
     shared: Arc<Shared>,
@@ -156,17 +115,10 @@ impl std::fmt::Debug for MlJobQueue {
 }
 
 impl MlJobQueue {
-    /// Spin up a queue with `worker_count` threads. `worker_fn` is
-    /// invoked once per job. No durable backend — see
-    /// [`Self::start_with_backend`] for the persisted variant.
     pub fn start(worker_count: usize, worker_fn: MlWorkFn) -> Self {
         Self::start_with(worker_count, worker_fn, None)
     }
 
-    /// Spin up a queue that persists every state transition to
-    /// `backend`. On startup the queue rehydrates any non-terminal
-    /// records and re-enqueues them (they were Running when the
-    /// previous process died — treat as Queued on resume).
     pub fn start_with_backend(
         worker_count: usize,
         worker_fn: MlWorkFn,
@@ -180,8 +132,6 @@ impl MlJobQueue {
         worker_fn: MlWorkFn,
         backend: Option<Arc<dyn MlPersistence>>,
     ) -> Self {
-        // Rehydrate first so `next_id` is strictly greater than every
-        // previously-issued id — collision-free across restarts.
         let mut initial_jobs: Vec<MlJob> = Vec::new();
         let mut initial_pending: VecDeque<MlJobId> = VecDeque::new();
         let mut resume_next_id: u128 = 1;
@@ -191,10 +141,6 @@ impl MlJobQueue {
                     let Some(mut job) = MlJob::from_json(&raw) else {
                         continue;
                     };
-                    // A Running job from a prior process is now stuck —
-                    // requeue it so a worker can pick it up. Progress
-                    // resets to zero so the operator can tell it's a
-                    // resumed job from `SELECT * FROM ML_JOBS`.
                     if job.status == MlJobStatus::Running {
                         job.status = MlJobStatus::Queued;
                         job.progress = 0;
@@ -221,8 +167,6 @@ impl MlJobQueue {
             backend,
         });
 
-        // Flush rehydrated pending-state back to the backend so the
-        // status change (Running → Queued) is durable.
         for job in &initial_jobs {
             if job.status == MlJobStatus::Queued {
                 persist_job(&shared, job);
@@ -246,8 +190,6 @@ impl MlJobQueue {
         queue
     }
 
-    /// Enqueue a new job. Returns the assigned id so the caller can
-    /// poll status later.
     pub fn submit(
         &self,
         kind: MlJobKind,
@@ -272,7 +214,6 @@ impl MlJobQueue {
         snapshot.id
     }
 
-    /// Fetch a job by id.
     pub fn get(&self, id: MlJobId) -> Option<MlJob> {
         let guard = match self.shared.state.lock() {
             Ok(g) => g,
@@ -281,8 +222,6 @@ impl MlJobQueue {
         guard.jobs.iter().find(|j| j.id == id).cloned()
     }
 
-    /// Snapshot every job (terminal + live). Callers use this to
-    /// back `SELECT * FROM ML_JOBS`.
     pub fn list(&self) -> Vec<MlJob> {
         let guard = match self.shared.state.lock() {
             Ok(g) => g,
@@ -291,9 +230,6 @@ impl MlJobQueue {
         guard.jobs.clone()
     }
 
-    /// Request cooperative cancellation. Returns `true` if the job
-    /// was still cancellable, `false` if it had already reached a
-    /// terminal state or does not exist.
     pub fn cancel(&self, id: MlJobId) -> bool {
         let snapshot = {
             let mut guard = match self.shared.state.lock() {
@@ -311,8 +247,6 @@ impl MlJobQueue {
             job.finished_at_ms = now_ms();
             let snapshot = job.clone();
             if was_queued {
-                // Drop from pending so no worker picks it up; workers
-                // already running observe `is_cancelled()` themselves.
                 guard.pending.retain(|pid| *pid != id);
             }
             snapshot
@@ -321,8 +255,6 @@ impl MlJobQueue {
         true
     }
 
-    /// Stop every worker thread after it drains the pending queue.
-    /// This waits for running and already queued jobs to finish.
     pub fn shutdown(&self) {
         {
             let mut guard = match self.shared.state.lock() {
@@ -347,8 +279,6 @@ fn find_job_mut(jobs: &mut [MlJob], id: MlJobId) -> Option<&mut MlJob> {
 
 fn worker_loop(shared: Arc<Shared>, worker_fn: MlWorkFn) {
     loop {
-        // Claim the next queued job, marking it running in the same
-        // critical section so two workers can't pick the same one.
         let (next_id, running_snapshot) = {
             let guard = match shared.state.lock() {
                 Ok(g) => g,
@@ -370,8 +300,6 @@ fn worker_loop(shared: Arc<Shared>, worker_fn: MlWorkFn) {
             };
             let mut snapshot = None;
             if let Some(job) = find_job_mut(&mut guard.jobs, id) {
-                // A cancel-while-queued slipped through between the
-                // wait and the pop; skip the work.
                 if job.status == MlJobStatus::Cancelled {
                     continue;
                 }
@@ -397,8 +325,6 @@ fn worker_loop(shared: Arc<Shared>, worker_fn: MlWorkFn) {
                 Err(p) => p.into_inner(),
             };
             if let Some(job) = find_job_mut(&mut guard.jobs, next_id) {
-                // The operator may have cancelled mid-flight — respect
-                // that state rather than overwriting it.
                 if job.status == MlJobStatus::Cancelled {
                     if job.finished_at_ms == 0 {
                         job.finished_at_ms = now_ms();
@@ -490,12 +416,10 @@ mod tests {
     fn cancel_while_queued_prevents_execution() {
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_w = Arc::clone(&ran);
-        // One worker, occupied by a long job to force queueing.
         let q = MlJobQueue::start(
             1,
             Arc::new(move |handle| {
                 if handle.id() == 1 {
-                    // Hold the first job long enough for #2 to sit queued.
                     thread::sleep(Duration::from_millis(100));
                 } else {
                     ran_w.fetch_add(1, Ordering::SeqCst);
@@ -527,11 +451,6 @@ mod tests {
 
     #[test]
     fn cooperative_cancellation_observed_by_worker() {
-        // Uses a barrier-like counter so the main thread can see the
-        // worker actually ran, then cancels and waits for the worker
-        // to observe the flag. `cancel()` flips terminal status
-        // immediately, so we cannot poll `is_terminal()` to prove the
-        // worker co-operated — we poll the observation counter.
         let observed = Arc::new(AtomicUsize::new(0));
         let iters = Arc::new(AtomicUsize::new(0));
         let observed_w = Arc::clone(&observed);
@@ -578,7 +497,6 @@ mod tests {
         let id = q.submit(MlJobKind::Train, "spam", "{}");
         q.shutdown();
 
-        // Raw record must exist and must reflect the completed status.
         let raw = backend
             .get(super::ns::JOBS, &super::key::job(id))
             .unwrap()
@@ -602,8 +520,6 @@ mod tests {
         q.shutdown();
         assert_eq!(q.get(id).unwrap().status, MlJobStatus::Completed);
 
-        // Simulate submit's initial write arriving after the worker's final
-        // write, without relying on thread scheduling to expose the race.
         persist_job(&q.shared, &queued);
         let raw = backend
             .get(super::ns::JOBS, &super::key::job(id))
@@ -619,8 +535,6 @@ mod tests {
         use super::super::persist::InMemoryMlPersistence;
         let backend: Arc<dyn super::MlPersistence> = Arc::new(InMemoryMlPersistence::new());
 
-        // Simulate a prior process: one queued + one running + one
-        // completed job in the store.
         let pending = MlJob {
             id: 5,
             kind: MlJobKind::Train,
@@ -681,13 +595,10 @@ mod tests {
             || ran.load(Ordering::SeqCst) >= 2,
             Duration::from_secs(3),
         ));
-        // Both previously non-terminal jobs were re-run; the completed
-        // one stayed as-is.
         assert_eq!(q.get(5).unwrap().status, MlJobStatus::Completed);
         assert_eq!(q.get(6).unwrap().status, MlJobStatus::Completed);
         assert_eq!(q.get(7).unwrap().status, MlJobStatus::Completed);
 
-        // next_id must have advanced past the largest resumed id.
         let fresh_id = q.submit(MlJobKind::Train, "d", "{}");
         assert!(fresh_id > 7);
 

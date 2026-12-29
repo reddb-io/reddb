@@ -1,78 +1,26 @@
-//! Approximate score sketch for leaderboard rank — the *tail* half of the
-//! hybrid rank (issue #923 / ADR 0035).
-//!
-//! The exact, MVCC-correct rank is served only for the bounded top-K head
-//! (`ranking_descriptor_catalog` + `impl_core::compute_exact_head_rank`).
-//! For an entry below that head a leaderboard wants "you're in the top X%",
-//! not an exact position — and an exact global rank under MVCC is either
-//! wrong-semantics or expensive (ADR 0035). This module is the explicitly
-//! *approximate* aggregate that fills that gap.
-//!
-//! ## Engine: equi-width histogram
-//!
-//! ADR 0035 deliberately leaves the sketch engine (t-digest vs equi-depth
-//! histogram vs count-min) open. We pick the simplest structure that gives
-//! a *documented, testable* error band: a fixed-resolution **equi-width
-//! histogram** over `[min, max]` with [`DEFAULT_BUCKETS`] buckets.
-//!
-//! Each bucket holds the count of scores that fell in its half-open slice
-//! `[min + i·w, min + (i+1)·w)` (the top bucket is inclusive of `max`),
-//! where `w = (max − min) / B`. An approximate rank for score `s` sums the
-//! buckets strictly beyond `s`'s bucket and interpolates linearly *within*
-//! `s`'s bucket (assuming a uniform spread across the bucket width).
-//!
-//! ## Error band (documented — criterion 3)
-//!
-//! The only loss is the within-bucket interpolation, so the absolute rank
-//! error is bounded by the population of the bucket the target lands in,
-//! and therefore by the largest bucket:
-//!
-//! ```text
-//! |approx_rank(s) − exact_rank(s)|  ≤  max_i counts[i]  ≤  total
-//! ```
-//!
-//! For a distribution spread across all `B` buckets the largest bucket is
-//! ≈ `total / B`, so the error band tightens to roughly `total / B`. See
-//! [`ScoreSketch::max_bucket_count`] for the live bound and the unit tests
-//! for the empirical check against a uniform distribution.
-
 use crate::utils::json::{parse_json, JsonValue};
 
-/// Default number of histogram buckets. 256 keeps the error band at
-/// ≈ `total / 256` for a spread distribution while staying tiny to persist.
 pub const DEFAULT_BUCKETS: usize = 256;
 
-/// An approximate score distribution as an equi-width histogram.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoreSketch {
-    /// Lowest observed score.
     min: f64,
-    /// Highest observed score.
     max: f64,
-    /// Per-bucket counts, `counts.len()` == bucket resolution.
     counts: Vec<u64>,
-    /// Total number of scores folded in (`sum(counts)`).
     total: u64,
 }
 
-/// An approximate position within the ranking, derived from the sketch.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ApproxRank {
-    /// 1-based approximate rank (1 == best). Always labeled approximate by
-    /// the surface — never presented as an exact head position.
     pub rank: u64,
-    /// Share of the population this entry ranks at-or-ahead of, in `0..=100`.
-    /// Higher means nearer the top of the board.
     pub percentile: f64,
 }
 
 impl ScoreSketch {
-    /// Build a sketch from raw scores with [`DEFAULT_BUCKETS`] resolution.
     pub fn from_scores(scores: &[f64]) -> Self {
         Self::from_scores_with_buckets(scores, DEFAULT_BUCKETS)
     }
 
-    /// Build a sketch with an explicit bucket resolution (≥ 1).
     pub fn from_scores_with_buckets(scores: &[f64], buckets: usize) -> Self {
         let buckets = buckets.max(1);
         let clean: Vec<f64> = scores.iter().copied().filter(|s| s.is_finite()).collect();
@@ -106,7 +54,6 @@ impl ScoreSketch {
         }
     }
 
-    /// Bucket index a score falls in, clamped to `[0, buckets - 1]`.
     fn bucket_index(min: f64, max: f64, buckets: usize, score: f64) -> usize {
         if max <= min {
             return 0;
@@ -122,29 +69,20 @@ impl ScoreSketch {
         }
     }
 
-    /// Total scores folded into the sketch.
     pub fn total(&self) -> u64 {
         self.total
     }
 
-    /// The largest single-bucket population — the live absolute rank-error
-    /// bound (see the module-level error-band note).
     pub fn max_bucket_count(&self) -> u64 {
         self.counts.iter().copied().max().unwrap_or(0)
     }
 
-    /// Estimated number of scores strictly *better* than `score`, where
-    /// "better" follows `descending` (higher-is-better when `true`). Sums
-    /// the buckets fully beyond `score`'s bucket and interpolates the
-    /// fraction of `score`'s own bucket that lies beyond it.
     fn estimate_better(&self, score: f64, descending: bool) -> f64 {
         if self.total == 0 {
             return 0.0;
         }
         let buckets = self.counts.len();
         if self.max <= self.min {
-            // Degenerate distribution: every score is equal, nobody is
-            // strictly better.
             return 0.0;
         }
         let idx = Self::bucket_index(self.min, self.max, buckets, score);
@@ -154,15 +92,12 @@ impl ScoreSketch {
 
         let mut better = 0.0;
         if descending {
-            // Higher is better: buckets above idx, plus the slice of idx's
-            // bucket above `score`.
             for &c in &self.counts[idx + 1..] {
                 better += c as f64;
             }
             let frac_above = ((bucket_high - score) / width).clamp(0.0, 1.0);
             better += self.counts[idx] as f64 * frac_above;
         } else {
-            // Lower is better: buckets below idx, plus the slice below.
             for &c in &self.counts[..idx] {
                 better += c as f64;
             }
@@ -172,9 +107,6 @@ impl ScoreSketch {
         better
     }
 
-    /// Approximate rank + percentile for `score`. `None` when the sketch is
-    /// empty. RANK semantics: `rank = 1 + round(scores strictly better)`,
-    /// so the best score is rank 1.
     pub fn approx_rank(&self, score: f64, descending: bool) -> Option<ApproxRank> {
         if self.total == 0 {
             return None;
@@ -182,16 +114,11 @@ impl ScoreSketch {
         let better = self.estimate_better(score, descending).round();
         let better = better.clamp(0.0, (self.total - 1) as f64) as u64;
         let rank = better + 1;
-        // Share of the population this entry ranks at-or-ahead of: everyone
-        // except those strictly better. 100 == top of the board.
         let at_or_ahead = self.total - better;
         let percentile = (at_or_ahead as f64 / self.total as f64) * 100.0;
         Some(ApproxRank { rank, percentile })
     }
 
-    // ───────────────────────── persistence ─────────────────────────
-
-    /// Serialize to the compact JSON shape persisted in `red.config`.
     pub fn to_json(&self) -> crate::serde_json::Value {
         let mut obj = crate::serde_json::Map::new();
         obj.insert(
@@ -218,9 +145,6 @@ impl ScoreSketch {
         crate::serde_json::Value::Object(obj)
     }
 
-    /// Parse a sketch from its persisted JSON string. Returns `None` for
-    /// malformed input so a corrupt record degrades to "no sketch" rather
-    /// than poisoning a read.
     pub fn from_json_str(raw: &str) -> Option<Self> {
         let parsed = parse_json(raw).ok()?;
         let obj = parsed.as_object()?;
@@ -266,7 +190,6 @@ mod tests {
 
     #[test]
     fn descending_best_is_rank_one_worst_is_last() {
-        // Scores 1..=100, higher is better.
         let scores: Vec<f64> = (1..=100).map(|n| n as f64).collect();
         let sketch = ScoreSketch::from_scores(&scores);
 
@@ -280,7 +203,6 @@ mod tests {
 
     #[test]
     fn ascending_lower_is_better() {
-        // Latency-style: lower is better.
         let scores: Vec<f64> = (1..=100).map(|n| n as f64).collect();
         let sketch = ScoreSketch::from_scores(&scores);
         let fastest = sketch.approx_rank(1.0, false).expect("rank");
@@ -289,23 +211,18 @@ mod tests {
         assert_eq!(slowest.rank, 100);
     }
 
-    /// Criterion 3 — the estimate falls inside the documented error band
-    /// against a known (uniform) distribution.
     #[test]
     fn uniform_distribution_within_documented_error_band() {
         let n = 1000u64;
         let scores: Vec<f64> = (1..=n).map(|v| v as f64).collect();
-        let sketch = ScoreSketch::from_scores(&scores); // 256 buckets
+        let sketch = ScoreSketch::from_scores(&scores);
 
-        // Documented bound: |approx − exact| ≤ max bucket population.
         let band = sketch.max_bucket_count();
         assert!(
             band <= (n / DEFAULT_BUCKETS as u64) + 2,
             "spread distribution should keep the largest bucket near total/B; got {band}"
         );
 
-        // Check every score: exact descending rank of score v (1..=n) is
-        // (n - v + 1). The sketch estimate must stay within the band.
         for v in 1..=n {
             let exact = n - v + 1;
             let approx = sketch.approx_rank(v as f64, true).expect("rank").rank;

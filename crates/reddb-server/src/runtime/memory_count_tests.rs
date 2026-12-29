@@ -1,7 +1,3 @@
-//! While they fit for sure, reads and writes book their memory without counting
-//! the pools and without waiting for whoever counts them. At the limit every
-//! admission counts, and nothing is booked past the limit.
-
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -10,7 +6,6 @@ use crate::storage::memory_pools::MemoryPool;
 use crate::{RedDBOptions, RedDBRuntime};
 
 const GIB: u64 = 1 << 30;
-/// Just under what counts as a small answer.
 const ANSWER: usize = 60 * 1024;
 
 fn runtime(budget: u64) -> RedDBRuntime {
@@ -31,8 +26,6 @@ fn counts(runtime: &RedDBRuntime) -> usize {
     runtime.inner.memory_reservations.lock().samples
 }
 
-/// A segment lists the ids of its rows. The list doubles when it is full, and
-/// no write books that. It never has room for more than twice the rows.
 fn doubled_list(rows: u64) -> u64 {
     rows * 16
 }
@@ -50,7 +43,6 @@ fn reads_and_writes_do_not_count_the_pools_each_time() {
         drop(runtime.try_reserve_query_buffer_for_result(100));
         drop(runtime.try_reserve_memory_growth(100).expect("a write"));
     }
-    // One for every 10 ms, and one after a break of the whole process.
     let allowed = began.elapsed().as_millis() as usize / 10 + 2;
     let counted = counts(&runtime) - before;
     assert!(counted <= allowed, "{counted} counts, allowed {allowed}");
@@ -81,7 +73,6 @@ fn reads_and_writes_do_not_wait_for_a_count() {
             done.send(()).unwrap();
         });
         let ended = wait.recv_timeout(Duration::from_secs(10));
-        // Before the join, also when the thread waits.
         drop(counting);
         ended.expect("neither may wait for the count");
     });
@@ -106,7 +97,6 @@ fn callers_that_wait_together_share_a_count() {
     );
 }
 
-/// Servers with little memory are always near their limit, also with many tables.
 #[test]
 fn with_little_room_a_count_still_lasts_a_moment() {
     for (budget, used) in [(GIB, GIB / 100 * 85), (GIB / 4, GIB / 4 / 100 * 85)] {
@@ -123,8 +113,6 @@ fn with_little_room_a_count_still_lasts_a_moment() {
     }
 }
 
-/// What an admission takes for used is never less than what is used, but for a
-/// list that has just doubled.
 #[test]
 fn the_last_count_with_all_bookings_hides_nothing() {
     let runtime = runtime(GIB);
@@ -192,7 +180,6 @@ fn the_last_count_with_all_bookings_hides_nothing() {
     assert!(hidden.is_empty(), "{} of 400: {hidden:?}", hidden.len());
 }
 
-/// The rows of a COMMIT count, whether they are in the last count or booked.
 #[test]
 fn the_rows_in_memory_are_never_taken_for_fewer() {
     let runtime = runtime(GIB);
@@ -209,7 +196,6 @@ fn the_rows_in_memory_are_never_taken_for_fewer() {
         let known = runtime.segment_bytes_below(GIB, 0);
         let list = doubled_list(51 + step * 50);
         assert!(known + list >= rows(), "step {step}: {known} of {}", rows());
-        // A limit that the bookings could reach is compared with the exact number.
         assert_eq!(
             runtime.segment_bytes_below(rows(), 0),
             rows(),
@@ -218,11 +204,8 @@ fn the_rows_in_memory_are_never_taken_for_fewer() {
     }
 }
 
-/// The same with a count right before each row, so that nothing else that is
-/// booked hides a list that doubles.
 #[test]
 fn a_list_that_doubles_does_not_hide_the_limit() {
-    // 16 bytes for each row are then at most an eighth of the rows.
     assert!(std::mem::size_of::<crate::storage::UnifiedEntity>() >= 128);
     let runtime = runtime(GIB);
     let rows = || runtime.db().store().segment_memory_bytes();
@@ -237,15 +220,11 @@ fn a_list_that_doubles_does_not_hide_the_limit() {
         assert_eq!(runtime.segment_bytes_below(real, 0), real, "row {id}");
         drop(counting);
     }
-    // Without such a row the test says nothing.
     assert!(hidden > 0);
 }
 
-/// One count at the beginning, so the list doubles many times without another.
 #[test]
 fn a_list_that_doubles_many_times_does_not_hide_the_limit() {
-    // So much that no write asks for a count, which this thread could not wait
-    // for.
     let runtime = runtime(8 * GIB);
     let rows = || runtime.db().store().segment_memory_bytes();
     let _counting = runtime.hold_the_memory_count_for_test();
@@ -300,7 +279,6 @@ fn many_small_answers_at_once_stay_within_the_limit() {
                             }
                         }
                     }
-                    // Nobody gives anything back before all have asked.
                     barrier.wait();
                 });
             }

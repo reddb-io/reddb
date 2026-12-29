@@ -1,42 +1,3 @@
-//! Unified DevX Layer
-//!
-//! The best possible developer experience for working with Tables, Graphs, and Vectors
-//! in a single, unified API. Everything is interconnected with metadata that can
-//! reference any other entity.
-//!
-//! # Design Philosophy
-//!
-//! 1. **Fluent API**: Chain operations naturally
-//! 2. **Type Safety**: Compile-time guarantees where possible
-//! 3. **Zero Ceremony**: Minimal boilerplate for common operations
-//! 4. **Performance by Default**: Automatic indexing and batching
-//!
-//! # Quick Start
-//!
-//! ```rust
-//! use reddb_server::storage::RedDB;
-//!
-//! let db = RedDB::new();
-//! let embedding = vec![0.1, 0.2];
-//! let host = db.node("hosts", "Host")
-//!     .property("ip", "192.168.1.1")
-//!     .property("os", "Linux")
-//!     .embedding("description", embedding.clone())
-//!     .save()?;
-//! let service = db.node("services", "Service")
-//!     .property("port", 443)
-//!     .property("name", "https")
-//!     .save()?;
-//! db.edge("connections", "RUNS").from(host).to(service).save()?;
-//! let results = db.query()
-//!     .similar_to(embedding, 0.8)
-//!     .where_prop("os", "Linux")
-//!     .expand("RUNS", 1)
-//!     .limit(10)
-//!     .execute()?;
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-
 mod batch;
 mod builders;
 mod conversions;
@@ -51,7 +12,6 @@ use std::sync::{Arc, RwLock};
 
 use crate::storage::unified::entity::UnifiedEntity;
 
-/// Preprocessing hook applied to entities before storage.
 pub trait Preprocessor: Send + Sync {
     fn process(&self, entity: &mut UnifiedEntity);
     fn name(&self) -> &str {
@@ -76,7 +36,6 @@ pub(crate) fn run_preprocessors(
     Ok(())
 }
 
-/// Index configuration for the storage engine.
 #[derive(Debug, Clone)]
 pub struct IndexConfig {
     pub hnsw_enabled: bool,
@@ -98,7 +57,6 @@ impl Default for IndexConfig {
     }
 }
 
-// Re-export all public types
 pub use batch::{BatchBuilder, BatchResult};
 pub use builders::{
     DocumentBuilder, EdgeBuilder, KvBuilder, NodeBuilder, RowBuilder, VectorBuilder,
@@ -203,7 +161,6 @@ mod tests {
     fn test_query_builder() {
         let db = RedDB::new();
 
-        // Create some test data
         let _ = db
             .node("hosts", "Host")
             .property("ip", "192.168.1.1")

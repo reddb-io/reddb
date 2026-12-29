@@ -1,11 +1,8 @@
 use super::*;
 use crate::storage::SegmentManager;
 
-// Bound the single per-node slot index separately from the WAL suffix.
 const MAX_PAGED_SLOTS: usize = 128 * 1024;
 
-// One bounded index per coordinator. Never pin the paged source: an extra
-// strong or weak reference would block an in-place checkpoint.
 pub(in crate::cluster::live_coordinator) struct MirrorBase {
     collection: std::sync::Weak<SegmentManager>,
     backing: u64,
@@ -42,8 +39,6 @@ impl LiveClusterCoordinator {
         term: u64,
     ) -> Option<(u64, Vec<u8>)> {
         let coll = store.get_collection(&wire.collection)?;
-        // V11..V14 have identical ordinary table rows after decoding. The
-        // V14 provenance tail is optional and plain_entity rejects branches.
         if !(reddb_file::STORE_VERSION_V11..=reddb_file::STORE_VERSION_V14)
             .contains(&store.format_version())
         {
@@ -55,7 +50,6 @@ impl LiveClusterCoordinator {
         }
 
         if coll.has_backing() {
-            // Never collect all payloads as a fallback for a failed cold scan.
             return self.indexed_digest(runtime, &coll, wire);
         }
         if coll.count() <= MAX_RECORDS as usize {
@@ -64,14 +58,10 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Keep owned copies until the scan releases its locks. Text shares its
-        // backing storage and only the normalized image needs serialization.
         let mut rows = Vec::new();
         self.scan_snapshot_range(&coll, wire, |entity| rows.push(entity.clone()))
             .ok()?;
         let count = rows.len() as u64;
-        // Resolve interned TimeSeries tags once after scan locks release so
-        // nodes with different local series dictionaries compute identical digests.
         let mut series_tags: Option<HashMap<u64, HashMap<String, String>>> = None;
         for entity in &mut rows {
             if let crate::storage::EntityData::TimeSeries(point) = &mut entity.data {
@@ -104,9 +94,6 @@ impl LiveClusterCoordinator {
         Some((count, digest))
     }
 
-    // The ordered physical scan still merges removals and replacements on
-    // every pass. Only skip decoding a payload if both the base generation
-    // and the segment journals prove that exact ID has not changed.
     fn indexed_digest(
         &self,
         runtime: &RedDBRuntime,
@@ -125,7 +112,6 @@ impl LiveClusterCoordinator {
         wire: &WireRangeOwnership,
     ) -> Option<BTreeMap<u64, blake3::Hash>> {
         let large = coll.has_backing() && coll.count() > MAX_RECORDS as usize;
-        // Concurrent repairs share the first cold pass over this base.
         let _scan = large.then(|| self.paged_proof_scan.lock());
         let cache = coll.count() <= MAX_PAGED_SLOTS;
         let mut next = MirrorBase {
@@ -174,8 +160,6 @@ impl LiveClusterCoordinator {
                         && entity.id == id
                         && plain_entity(&entity, &wire.collection)
                     {
-                        // Never re-enter the manager from a borrowed row.
-                        // A seal holds growing before requesting sealed.
                         let std::borrow::Cow::Owned(entity) = entity else {
                             resident.push((id, slot));
                             return true;
@@ -185,8 +169,6 @@ impl LiveClusterCoordinator {
                             crate::storage::EntityData::TimeSeries(point)
                                 if point.series_id.is_some()
                         ) {
-                            // Resolve the local series dictionary after the scan
-                            // releases segment locks so we never nest collection locks.
                             interned_cold.push((id, slot, entity, metadata));
                             return true;
                         }
@@ -258,8 +240,6 @@ impl LiveClusterCoordinator {
                 return None;
             }
         }
-        // Resolve one resident record at a time after dropping the scan guards.
-        // A move into the paged base or a concurrent mutation invalidates the cut.
         for (id, slot) in resident {
             let mut entity = coll.get_with(id, Clone::clone)?;
             if entity.id != id || !plain_entity(&entity, &wire.collection) {
@@ -309,8 +289,6 @@ impl LiveClusterCoordinator {
 
     fn publish_mirror_base(&self, mut next: MirrorBase, scanned: Option<&Arc<MirrorBase>>) {
         let mut shared = self.mirror_base.lock();
-        // Concurrent range scans can finish in either order. Carry forward
-        // only hashes from the same physical image, never rows or slot IDs.
         if let Some(other) = shared.as_ref().filter(|other| {
             !scanned.is_some_and(|base| Arc::ptr_eq(other, base))
                 && other.revisions == next.revisions
@@ -343,15 +321,10 @@ impl LiveClusterCoordinator {
             .take(4)
             .cloned()
             .collect();
-        // The election may end before all four scans finish. A waiting
-        // owner can reuse its result even if a different peer wins.
         ranges.sort_by_cached_key(|r| (!self.batch_waiting(r), r.owner() != &self.local_identity));
         ranges
     }
 
-    // Speculate only on a bounded, plain table. A prepared hash is never
-    // promotion evidence. The normal physical scan rechecks each ID after
-    // the election, including deletions, mutations and backing changes.
     pub(crate) fn prepare_election_ranges(&self, term: u64) {
         for range in self.election_ranges() {
             if self.supervisor.is_stopped() || self.supervisor.current_term() != term {
@@ -392,9 +365,6 @@ impl LiveClusterCoordinator {
                     })
             })
         {
-            // A returning peer can request a vacancy before the first
-            // election scan. Warm only a range with a retained WAL tip.
-            // This is a hint. The owner still has to prove the full suffix.
             let lsn = self.local_range_applied_lsn(&wire.collection, wire.range_id);
             if lsn == 0
                 || !self
@@ -405,8 +375,6 @@ impl LiveClusterCoordinator {
                 return None;
             }
         }
-        // Cold scans validate the backing, journal and schema without
-        // blocking writes. Recheck the cut under the range fence below.
         let cut = || {
             (
                 self.local_range_applied_lsn(&wire.collection, wire.range_id),
@@ -443,8 +411,6 @@ impl LiveClusterCoordinator {
         {
             return None;
         }
-        // A surviving hot mirror may become owner in the next term. It may
-        // populate the cache now, but only the owner can consume the proof.
         if range.owner() == &self.local_identity
             || (preparing && range.role_of(&self.local_identity) == RangeRole::Replica)
         {
@@ -456,9 +422,6 @@ impl LiveClusterCoordinator {
                 return None;
             }
         } else {
-            // A leader can die between durable installation and admission.
-            // Warm the cache for the next owner's proof, without ever using
-            // an unassigned copy as a source or a promotion candidate.
             let state = state.as_ref()?;
             if !preparing || range.role_of(&self.local_identity) != RangeRole::NoCopy {
                 return None;
@@ -666,7 +629,6 @@ mod tests {
             peer.indexed_hashes(&rt, &coll, &WireRangeOwnership::from_range(range))
                 .unwrap()
         };
-        // Both scans start cold. Publish the lower result after the upper.
         let lower_hashes = scan(&lower);
         let late = Arc::try_unwrap(peer.mirror_base.lock().take().unwrap())
             .ok()
@@ -681,7 +643,6 @@ mod tests {
         };
         assert_eq!(count(), 4);
 
-        // An unrelated publication must never resurrect an older row hash.
         let old = peer.mirror_base.lock().take().unwrap();
         let id = EntityId::new(*lower_hashes.first_key_value().unwrap().0);
         let mut metadata = Metadata::new();

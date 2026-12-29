@@ -1,32 +1,3 @@
-//! Transaction-owned row reservations shared by locking reads, updates and deletes.
-//!
-//! `SELECT … FOR UPDATE` keeps a row until its transaction ends, and only its
-//! client can end that. So nobody waits for such a row with a lock in hand that
-//! the owner's next statement needs: the owner would stand still until the wait
-//! runs out (B-1022). This is the order for every write:
-//!
-//! 1. The reservation of its rows.
-//! 2. The locks of `lock_order.rs`: constraint, topology, row, store.
-//!
-//! A call that names a row by its id reserves it first
-//! ([`RedDBRuntime::reserve_row`]). An `UPDATE` or a `DELETE` knows its rows
-//! only after it has looked for them under those locks. When it finds one that
-//! is locked, it gives up what it holds, waits for the row, and runs again from
-//! the start with the row in hand ([`RedDBRuntime::again_after_locked_rows`]).
-//!
-//! That alone would never end beside many clients that each lock one of its
-//! rows for a moment: some row is always locked. So the wait has two parts
-//! ([`EMPTY_HANDED`]). After the first, the statement keeps the rows it wants.
-//! Who has locked one goes on, and nobody locks one anew.
-//!
-//! A waiting statement also lends its execution slot to others
-//! ([`RowReservations::wait`]). There are only as many as the machine has work
-//! for, and the owner's next statement needs one.
-//!
-//! It can't start again once it has changed something. Such a statement, and a
-//! write inside of a function or a migration, waits where it stands. Whoever
-//! changes several rows one after the other reserves all of them before the
-//! first change, or undoes them all ([`undone_on_error`]).
 use super::{EntityId, OpenXid, RedDBError, RedDBResult, RedDBRuntime};
 use crate::transport::execution_admission::LentSlot;
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -36,17 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long a statement waits for locked rows. One that keeps its rows while it
-/// waits starts to count again whenever one of them gets free.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// How long a statement waits for locked rows with nothing in hand, all its
-/// runs together. Whoever has locked one of them can still lock another.
 const EMPTY_HANDED: Duration = Duration::from_secs(1);
-/// After so many runs a statement keeps its rows at once, and also while it
-/// looks for them again.
 const RUNS_EMPTY_HANDED: usize = 3;
-/// [`PATIENCE`] of the server's own cleanup of old rows. It comes again later, and
-/// holds locks of the table meanwhile.
 const CLEANUP_PATIENCE: Duration = Duration::from_millis(100);
 const ROW_LOCKED: &str = "could not obtain row lock";
 
@@ -62,19 +25,14 @@ fn patience() -> Duration {
     }
 }
 
-/// What a statement needs and somebody else has locked.
 struct WantedRows {
     table: Arc<str>,
-    /// `None`: every row.
     rows: Option<Vec<EntityId>>,
 }
 
-/// One run of a statement that can start again.
 #[derive(Default)]
 struct Attempt {
-    /// It has changed something, so it can't.
     changed: bool,
-    /// Whether an error takes back what it changes now.
     undone: usize,
     wanted: Option<WantedRows>,
 }
@@ -83,7 +41,6 @@ thread_local! {
     static ATTEMPT: RefCell<Option<Attempt>> = const { RefCell::new(None) };
 }
 
-/// The running statement has changed something that stays after an error.
 pub(crate) fn statement_has_changed() {
     ATTEMPT.with_borrow_mut(|attempt| {
         if let Some(attempt) = attempt.as_mut().filter(|attempt| attempt.undone == 0) {
@@ -92,7 +49,6 @@ pub(crate) fn statement_has_changed() {
     });
 }
 
-/// Runs a part of a statement whose changes the caller takes back if it fails.
 pub(super) fn undone_on_error<T>(part: impl FnOnce() -> RedDBResult<T>) -> RedDBResult<T> {
     ATTEMPT.with_borrow_mut(|attempt| {
         if let Some(attempt) = attempt {
@@ -111,7 +67,6 @@ pub(super) fn undone_on_error<T>(part: impl FnOnce() -> RedDBResult<T>) -> RedDB
     result
 }
 
-/// Whether the statement gives up now to wait for `wanted` with empty hands.
 fn give_up_for(wanted: impl FnOnce() -> WantedRows) -> bool {
     ATTEMPT.with_borrow_mut(|attempt| match attempt {
         Some(attempt) if !attempt.changed => {
@@ -122,8 +77,6 @@ fn give_up_for(wanted: impl FnOnce() -> WantedRows) -> bool {
     })
 }
 
-/// Whether `query` is a statement that changes rows. A `WITHIN` prefix or a
-/// comment may come first.
 pub(super) fn changes_rows(query: &str) -> bool {
     use crate::runtime::within_clause::try_strip_within_prefix;
     let mut query = query;
@@ -139,15 +92,11 @@ pub(super) fn changes_rows(query: &str) -> bool {
 #[derive(Default)]
 struct RowReservationState {
     owners: HashMap<(Arc<str>, EntityId), Vec<(Owner, bool)>>,
-    /// Bulk autocommit writers (`> 256` rows) register a single table-level
-    /// entry instead of inserting tens of thousands of per-row `Vec` entries.
     table_writers: HashMap<Arc<str>, Vec<Owner>>,
     locking_read_count: usize,
 }
 
 impl RowReservationState {
-    /// Whether somebody else has the row: for a write, with `FOR UPDATE`; for
-    /// a locking read, in any way.
     fn row_is_busy(&self, owner: Owner, row: &(Arc<str>, EntityId), locking_read: bool) -> bool {
         (locking_read || self.locking_read_count > 0)
             && self.owners.get(row).is_some_and(|held| {
@@ -158,8 +107,6 @@ impl RowReservationState {
             && !(locking_read && self.has_locked(owner, row))
     }
 
-    /// Whether `owner` has the row with `FOR UPDATE` already. Then it can lock
-    /// it again: the others that have it wait for `owner`.
     fn has_locked(&self, owner: Owner, row: &(Arc<str>, EntityId)) -> bool {
         self.owners.get(row).is_some_and(|held| {
             held.iter()
@@ -167,7 +114,6 @@ impl RowReservationState {
         })
     }
 
-    /// Which of these rows somebody else has with `FOR UPDATE`.
     fn locked_rows(&self, owner: Owner, rows: &StatementRows<'_>) -> Vec<(Arc<str>, EntityId)> {
         let in_tables = self
             .owners
@@ -181,7 +127,6 @@ impl RowReservationState {
             .collect()
     }
 
-    /// Whether somebody else has any row of `table` with `FOR UPDATE`.
     fn table_is_locked(&self, owner: Owner, table: &str) -> bool {
         self.locking_read_count > 0
             && self.owners.iter().any(|((name, _), held)| {
@@ -228,8 +173,6 @@ impl Owner {
     }
 }
 
-/// What one statement has reserved. The rows of a transaction stay reserved
-/// until that ends, so they are not listed.
 pub(crate) struct StatementRows<'a> {
     locks: &'a RowReservations,
     owner: Owner,
@@ -237,8 +180,6 @@ pub(crate) struct StatementRows<'a> {
     transient_tables: Vec<Arc<str>>,
 }
 
-/// One row, held by a call that names it by its id. As long as it is, nobody
-/// else changes the row, so the version the call reads is the one it changes.
 pub(crate) struct HeldRow<'a> {
     pub(super) locks: super::delete_publication::DeleteRowLocks,
     pub(super) reservation: StatementRows<'a>,
@@ -289,8 +230,6 @@ impl Drop for StatementRows<'_> {
 }
 
 impl RowReservations {
-    /// Waits for a change of the reservations, and returns `false` when the
-    /// time is over. `slot` starts empty and stays for the whole wait.
     fn wait(
         &self,
         state: &mut MutexGuard<'_, RowReservationState>,
@@ -330,8 +269,6 @@ impl RowReservations {
 }
 
 impl RedDBRuntime {
-    /// Whether this connection's open transaction has rows reserved. Other
-    /// statements can be waiting for them until it ends.
     pub(super) fn transaction_has_reserved_rows(&self) -> bool {
         if self.current_xid().is_none() {
             return false;
@@ -353,9 +290,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Runs the statement `query`, and again each time it has found a row that
-    /// somebody has locked, after a wait for that row. The attempt before has
-    /// changed nothing and holds nothing any more.
     pub(super) fn again_after_locked_rows<T>(
         &self,
         query: &str,
@@ -367,8 +301,6 @@ impl RedDBRuntime {
                 ATTEMPT.take();
             }
         }
-        // A statement inside of another one gives up together with that one.
-        // The server's cleanup gives its limits to one run only.
         if ATTEMPT.with_borrow(Option::is_some)
             || !changes_rows(query)
             || super::retention_sweeper::is_cleaning()
@@ -390,7 +322,6 @@ impl RedDBRuntime {
             };
             wanted.push(more);
             if wanted.len() < RUNS_EMPTY_HANDED {
-                // The owner of the next row can be waiting for these.
                 drop(held.take());
             } else {
                 left = Duration::ZERO;
@@ -400,9 +331,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Waits until nobody has locked one of the rows and keeps them for the
-    /// running statement. Other writes can still change them. The first part of
-    /// the wait, at most `left`, is without the rows in hand.
     fn wait_for_rows(
         &self,
         wanted: &[WantedRows],
@@ -429,13 +357,10 @@ impl RedDBRuntime {
         rows.transient.sort_unstable();
         rows.transient.dedup();
         let mut slot = None;
-        // Declared after `rows`, which takes the same lock when it is dropped.
         let mut state = locks.state.lock();
         let started = Instant::now();
         let empty_until = started + *left;
         let mut deadline = started + PATIENCE;
-        // The locked rows, once the statement keeps its own. From then on nobody
-        // locks another one.
         let mut locked: Option<Vec<(Arc<str>, EntityId)>> = None;
         loop {
             let now = Instant::now();
@@ -481,9 +406,6 @@ impl RedDBRuntime {
         Ok(rows)
     }
 
-    /// Table-level non-locking writer reservation for bulk autocommit deletes
-    /// (`> 256` rows): avoids 20,000 per-row `HashMap` + `Vec` allocations while
-    /// preserving full mutual exclusion with `SELECT FOR UPDATE` / `NOWAIT`.
     pub(super) fn reserve_table_bulk_write(&self, table: &str) -> RedDBResult<StatementRows<'_>> {
         debug_assert!(self.current_xid().is_none());
         let owner = Owner::statement();
@@ -512,8 +434,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Reserves the row `id` of `collection` the way an `UPDATE` or a `DELETE`
-    /// does. For a call that names the row, before it takes any lock.
     pub(crate) fn reserve_row(
         &self,
         collection: &str,
@@ -522,9 +442,6 @@ impl RedDBRuntime {
         self.reserve_table_rows(collection, vec![id], false, false)
     }
 
-    /// Holds a row that the caller has reserved. The caller has the topology
-    /// too and no snapshot yet: the one it takes now shows what the last holder
-    /// has written.
     pub(crate) fn hold_row<'a>(
         &self,
         collection: &str,
@@ -591,7 +508,6 @@ impl RedDBRuntime {
 }
 
 impl RedDBRuntime {
-    /// Reserve the projected row identities, then read again under the reservation.
     pub(crate) fn select_for_update(
         &self,
         expr: &reddb_rql::ast::QueryExpr,
@@ -665,7 +581,6 @@ impl RedDBRuntime {
         let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         let table = quote(&query.table);
         let key = quote(&column.name);
-        // It must not read the column, which can be masked or denied.
         let privilege = reddb_rql::modes::parse_multi(&format!("UPDATE {table} SET {key} = NULL"))
             .map_err(|err| RedDBError::Query(err.to_string()))?;
         self.check_query_privilege(&privilege)
@@ -736,7 +651,6 @@ impl RedDBRuntime {
     }
 }
 
-/// Only a non-nullable base table can be reserved by FOR UPDATE OF.
 fn joined_lock_target<'a>(
     expr: &'a reddb_rql::ast::QueryExpr,
     name: &str,

@@ -1,11 +1,3 @@
-//! Issue #523 — runtime-level coverage for `KIND blockchain` collections.
-//!
-//! Exercises kind persistence, auto-genesis at creation, reserved-column
-//! auto-fill on INSERT, mutate-gate rejection on UPDATE/DELETE, and the
-//! "other kinds unaffected" invariant. Hash semantics live in
-//! `storage::blockchain` and `runtime::blockchain_kind` unit tests — this
-//! file is the integration glue.
-
 use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime, RuntimeQueryResult};
 use reddb_types::Value;
 
@@ -126,9 +118,6 @@ fn delete_on_blockchain_returns_immutable_error() {
 
 #[test]
 fn user_supplied_reserved_columns_without_full_set_rejected_with_conflict() {
-    // Issue #524 — once #523's silent-overwrite contract evolved into chain
-    // protocol enforcement, supplying a single reserved column without the
-    // full (prev_hash, block_height, timestamp) triple is a 409.
     let rt = rt();
     rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
         .expect("create");

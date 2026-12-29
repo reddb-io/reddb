@@ -1,7 +1,3 @@
-//! `RED_MAX_QPS_PER_CALLER` limits a caller on every way in, and never the end
-//! of a transaction or a health probe (B-645).
-//!
-//! One test only: the limit comes from the environment of the whole process.
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::grpc::proto::{red_db_client::RedDbClient, Empty, QueryRequest};
 use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
@@ -28,7 +24,6 @@ async fn listener() -> (TcpListener, SocketAddr) {
     (listener, address)
 }
 
-/// The status line and the body.
 async fn over_http(address: SocketAddr, token: &str) -> String {
     let body = serde_json::json!({ "query": READ }).to_string();
     let request = format!(
@@ -92,7 +87,6 @@ impl Postgres {
         (tag, body)
     }
 
-    /// Until the server is ready again.
     async fn answer(&mut self) -> Result<(), String> {
         let mut answer = Ok(());
         loop {
@@ -109,7 +103,6 @@ impl Postgres {
         self.answer().await
     }
 
-    /// The same with `Parse`, `Bind`, `Execute` and `Sync`.
     async fn prepared(&mut self, sql: &str) -> Result<(), String> {
         self.send(b'P', &format!("\0{sql}\0\0\0")).await;
         self.send(b'B', "\0\0\0\0\0\0\0\0").await;
@@ -155,7 +148,6 @@ fn limited(answer: Result<(), String>) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caller_has_one_limit_for_all_connections() {
-    // Three requests, and no new one while the test runs.
     std::env::set_var("RED_MAX_QPS_PER_CALLER", "0.0001");
     std::env::set_var("RED_QPS_BURST", "3");
     let work = tokio::time::timeout(Duration::from_secs(120), limits());
@@ -208,7 +200,6 @@ async fn limits() {
         let _ = start_redwire_listener_on(redwire, served).await;
     });
 
-    // HTTP and gRPC with one token.
     let mut grpc = RedDbClient::connect(format!("http://{grpc_address}"))
         .await
         .expect("connect");
@@ -227,7 +218,6 @@ async fn limits() {
     grpc.health(Request::new(Empty {})).await.expect("a probe");
     over_grpc(&mut grpc, &bob).await.expect("another caller");
 
-    // PostgreSQL and RedWire with one user.
     let mut postgres = Postgres::login(postgres_address, "alice").await;
     let mut redwire = RedWire::login(redwire_address, &alice).await;
     postgres.query("BEGIN").await.expect("the first request");
@@ -243,7 +233,6 @@ async fn limits() {
     }
     let ping = build_ping_frame(4).expect("ping");
     assert_eq!(redwire.ask(ping).await.kind, MessageKind::Pong);
-    // A limited caller can still give its locks back.
     postgres.query("COMMIT").await.expect("the end");
     let mut other = Postgres::login(postgres_address, "bob").await;
     other.query(READ).await.expect("another user");

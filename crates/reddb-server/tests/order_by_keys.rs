@@ -1,12 +1,8 @@
-//! Sort keys that the sort can't compute must be an error. Without one, the
-//! rows keep their stored order and `LIMIT` picks the wrong ones.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 const ROW_NUMBER: &str = "ROW_NUMBER() OVER (ORDER BY n DESC)";
 
-/// `n` is 5, 9, 1, 7, 3 for `id` 1 to 5.
 fn runtime() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -73,7 +69,6 @@ fn a_window_function_as_a_sort_key_is_refused() {
 #[test]
 fn exists_as_a_sort_key_is_refused() {
     let runtime = runtime();
-    // Only a SELECT inside a WHERE accepts EXISTS there.
     let first = "SELECT id FROM t ORDER BY CASE WHEN EXISTS (SELECT 1 FROM o WHERE oid = 1) THEN 0 - id ELSE id END LIMIT 1";
     for sql in [
         format!("SELECT id FROM t WHERE id IN ({first})"),
@@ -132,12 +127,10 @@ fn the_ways_around_and_the_other_sort_keys_stay_right() {
     ] {
         assert_eq!(ids(&runtime, &sql), by_number, "{sql}");
     }
-    // The distance of `n` from 6: 1, 3, 5, 1, 3.
     let by_distance = [1, 4, 2, 5, 3];
     for sql in [
         "SELECT id, n - 6 AS m FROM t ORDER BY ABS(n - 6), id",
         "SELECT id FROM (SELECT id, n - 6 AS m FROM t) s ORDER BY ABS(m), id",
-        // The column of the table wins over the name in the select list.
         "SELECT id, n - 100 AS n FROM t ORDER BY ABS(n - 6), id",
     ] {
         assert_eq!(ids(&runtime, sql), by_distance, "{sql}");
@@ -146,7 +139,6 @@ fn the_ways_around_and_the_other_sort_keys_stay_right() {
         ids(&runtime, "SELECT id, n - 6 AS m FROM t ORDER BY m"),
         [3, 5, 1, 4, 2]
     );
-    // Grouping sorts its own output, so it can read the names in it.
     let groups: Vec<_> = runtime
         .execute_query("SELECT g, SUM(n) AS s FROM t GROUP BY g ORDER BY ABS(s), g")
         .expect("grouped")

@@ -244,7 +244,6 @@ fn cold_audit_rejects_oversized_decode_and_releases_scratch() {
         "{message}"
     );
     assert_no_query_buffers(&runtime);
-    // LIMIT 0 must not decode the oversized row.
     assert!(runtime
         .execute_query("SELECT * FROM red.control_events LIMIT 0")
         .expect("zero limit")
@@ -367,7 +366,6 @@ fn newest_audit_page_reads_only_its_index_candidates() {
         }
     }
     let (_directory, runtime) = cold_fixture(128, 128);
-    // Extra unique-key tie breaker forces the generic scan for the reference.
     let reference = runtime.execute_query("SELECT id, ts, action FROM red.control_events ORDER BY ts DESC, id DESC, action DESC LIMIT 7 OFFSET 3").expect("reference scan");
     let store = runtime.db().store();
     let root = store
@@ -575,7 +573,7 @@ fn crash_reopen_with_new_collection_keeps_prepared_audit_roots() {
             .execute_query("KV PUT audit_recovery_pending_count.marker = 'acknowledged'")
             .expect("acknowledged KV");
         emit(&runtime, "cold.after-crash".into(), Some("tenant-a"), 128);
-        std::process::exit(71); // No destructor checkpoint after acknowledged writes.
+        std::process::exit(71);
     }
     let (directory, runtime) = cold_fixture(2048, 2048);
     runtime

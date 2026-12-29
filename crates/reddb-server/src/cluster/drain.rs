@@ -1,38 +1,3 @@
-//! Cluster drain and force-remove flows (issue #1000, PRD #987, ADR 0037).
-//!
-//! Removing a data member from a multi-writer cluster is not a single catalog
-//! edit — a member may own ranges (it is the sole writer) and replicate others (it
-//! holds required copies). Dropping it from membership while a range still depends
-//! on it would orphan write authority or lose a copy. This module is the policy
-//! that moves those dependencies off a member *first*, in the two shapes the
-//! glossary names:
-//!
-//! * **Cluster drain** — the *planned* removal of a live, cooperating member. The
-//!   member is marked [`Draining`](super::membership::MemberState::Draining) so it
-//!   stops receiving new range placements, then every range it owns is handed off
-//!   to a caught-up replica through the ordinary fenced transition machine
-//!   ([`super::ownership_transition`]) and every range it replicates is evacuated
-//!   to another member. Only once it owns and replicates nothing is membership
-//!   removal allowed — a removal that still has a dependency is *refused*, not
-//!   forced.
-//! * **Force remove** — the *unplanned* removal of a dead or unrecoverable member.
-//!   The member cannot cooperate (it is gone), so ordinary safety checks cannot be
-//!   satisfied. Under the ADR 0037 forced-ownership rules a `FORCE` order — a
-//!   special administrative capability plus an explicit operator reason — promotes
-//!   the most-caught-up surviving replica even when it cannot prove it covers the
-//!   commit watermark, recording the possible committed-write loss as durable
-//!   audit evidence, and bumps the ownership epoch so the dead owner is fenced if
-//!   it ever reappears. A range with no surviving replica at all is surfaced as
-//!   *unrecoverable* rather than silently dropped.
-//!
-//! ## Purity
-//!
-//! Like the supervisor ([`super::supervisor`]), everything here is a pure policy
-//! over the membership and ownership catalogs plus the [`ClusterSignals`] the
-//! caller injects (per-range commit watermarks and per-candidate catch-up
-//! evidence). There is no clock, network, or engine, so the whole drain /
-//! force-remove / refusal / audit story is exercised deterministically.
-
 use super::identity::NodeIdentity;
 use super::membership::{ClusterMember, MembershipCatalog};
 use super::ownership::{CollectionId, RangeId, RangeOwnership, ShardOwnershipCatalog};
@@ -42,29 +7,12 @@ use super::ownership_transition::{
 };
 use super::supervisor::ClusterSignals;
 
-// =============================================================================
-// Planned drain
-// =============================================================================
-
-/// One scheduled step that moves a single range's dependency off the draining
-/// member. A complete [`DrainPlan`] is a list of these plus any [`DrainBlock`]s
-/// that could not be scheduled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DrainStep {
-    /// The draining member *owns* this range: hand write authority off to a
-    /// caught-up replica through a fenced [`Handoff`](TransitionKind::Handoff)
-    /// transition.
     Handoff(OwnedHandoff),
-    /// The draining member *replicates* this range: drop its copy from the owner's
-    /// replica set, moving the copy to a `replacement` member if one is needed to
-    /// keep the range at its replication factor.
     Evacuate(ReplicaEvacuation),
 }
 
-/// A scheduled hand-off of an owned range away from the draining member to a
-/// safe, caught-up replica. The [`TransitionRequest`] already carries the
-/// three-part CAS, the commit watermark, and the target's catch-up evidence, so
-/// it runs through [`run_transition`] unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedHandoff {
     pub collection: CollectionId,
@@ -73,11 +21,6 @@ pub struct OwnedHandoff {
     pub request: TransitionRequest,
 }
 
-/// A scheduled evacuation of the draining member's *replica* copy of a range.
-/// `replacement` is `Some` when a new host was assigned to preserve the range's
-/// replication factor, or `None` when the range is already replicated enough to
-/// drop the copy outright. `next` is the catalog entry the evacuation installs
-/// (a replica-set change — no epoch bump, since write authority does not move).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaEvacuation {
     pub collection: CollectionId,
@@ -86,18 +29,9 @@ pub struct ReplicaEvacuation {
     pub next: RangeOwnership,
 }
 
-/// Why a range could not be scheduled off the draining member. Surfaced rather
-/// than silently skipped, so an operator sees exactly which range is holding the
-/// drain open (and removal blocked).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainBlockReason {
-    /// An *owned* range has no safe hand-off target — no replica is an active data
-    /// member with catch-up evidence covering the commit watermark. Handing off to
-    /// a node that has not caught up could lose committed writes.
     NoSafeHandoffTarget,
-    /// A *replicated* range cannot shed the draining member's copy without dropping
-    /// below its replication factor, and no eligible member is free to host a
-    /// replacement copy.
     NoReplacementReplica,
 }
 
@@ -114,8 +48,6 @@ impl DrainBlockReason {
     }
 }
 
-/// A range that blocks the drain: it still depends on the draining member and
-/// could not be moved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrainBlock {
     pub collection: CollectionId,
@@ -123,11 +55,6 @@ pub struct DrainBlock {
     pub reason: DrainBlockReason,
 }
 
-/// The planned drain of one member: the steps that move its ranges off it, and
-/// the ranges that could not be moved. A member that owns and replicates nothing
-/// yields an empty plan ([`is_empty`](Self::is_empty)); a plan with no
-/// [`blocked`](Self::blocked) entries is [`complete`](Self::is_complete) and the
-/// member becomes removable once the steps are applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrainPlan {
     pub member: NodeIdentity,
@@ -136,23 +63,15 @@ pub struct DrainPlan {
 }
 
 impl DrainPlan {
-    /// Nothing to move and nothing blocked — the member already holds no ranges.
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty() && self.blocked.is_empty()
     }
 
-    /// Every dependency could be scheduled (no [`blocked`](Self::blocked) ranges),
-    /// so applying the steps fully drains the member and removal will be allowed.
     pub fn is_complete(&self) -> bool {
         self.blocked.is_empty()
     }
 }
 
-/// Plan a member's drain **without** mutating either catalog. For every range the
-/// member owns, schedule a fenced hand-off to the safest caught-up replica; for
-/// every range it replicates, schedule an evacuation (with a replacement host
-/// when the replication factor requires one). Ranges that cannot be moved become
-/// [`DrainBlock`]s.
 pub fn plan_drain(
     member: &NodeIdentity,
     membership: &MembershipCatalog,
@@ -167,7 +86,6 @@ pub fn plan_drain(
         let range_id = range.range_id();
 
         if range.owner() == member {
-            // Owned range: hand authority off to a caught-up replica.
             let watermark = signals.commit_watermark(&collection, range_id);
             match select_handoff_target(range, member, membership, watermark, signals) {
                 Some((target, evidence)) => {
@@ -197,10 +115,7 @@ pub fn plan_drain(
                 }),
             }
         } else if range.replicas().contains(member) {
-            // Replicated range: drop the member's copy, adding a replacement host
-            // if dropping it would take the range below its replication factor.
             let remaining = without(range.replicas(), member);
-            // copies after dropping = owner (1) + remaining replicas.
             let copies_after = 1 + remaining.len();
             let required = range.placement().replication_factor();
             if copies_after >= required {
@@ -239,34 +154,20 @@ pub fn plan_drain(
     }
 }
 
-/// The outcome of running a drain: the result of each scheduled step (a hand-off
-/// outcome or an evacuation), and the ranges that stayed blocked. The membership
-/// catalog is untouched — removal is the separate, gated
-/// [`commit_drain_removal`] step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrainOutcome {
     pub member: NodeIdentity,
-    /// Each owned-range hand-off's transition result, in plan order.
     pub handoffs: Vec<Result<TransitionOutcome, TransitionError>>,
-    /// Each replica evacuation that was applied, in plan order.
     pub evacuations: Vec<ReplicaEvacuation>,
-    /// Ranges that could not be scheduled and still block the drain.
     pub blocked: Vec<DrainBlock>,
 }
 
 impl DrainOutcome {
-    /// Did every scheduled step apply cleanly and nothing stay blocked? When true,
-    /// the member now owns and replicates nothing and [`commit_drain_removal`]
-    /// will succeed.
     pub fn is_drained(&self) -> bool {
         self.blocked.is_empty() && self.handoffs.iter().all(Result::is_ok)
     }
 }
 
-/// Plan a drain and apply its steps to the ownership catalog. Owned-range
-/// hand-offs run through the fenced transition machine; replica evacuations are
-/// applied as replica-set updates. Membership is **not** changed here — finishing
-/// the removal is the gated [`commit_drain_removal`].
 pub fn run_drain(
     member: &NodeIdentity,
     membership: &MembershipCatalog,
@@ -283,10 +184,6 @@ pub fn run_drain(
                 handoffs.push(run_transition(ownership, &handoff.request));
             }
             DrainStep::Evacuate(evac) => {
-                // A replica-set update strictly advances the entry version, so it
-                // cannot fail the catalog's monotonicity check; surface any
-                // catalog error by leaving the catalog untouched is unnecessary —
-                // apply and record.
                 if ownership.apply_update(evac.next.clone()).is_ok() {
                     evacuations.push(evac);
                 }
@@ -302,25 +199,18 @@ pub fn run_drain(
     }
 }
 
-/// Why a membership removal was refused. Every variant leaves both catalogs
-/// untouched — a planned removal fails closed while any dependency remains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemovalRejection {
-    /// The node is not a member of this cluster.
-    NotAMember { member: NodeIdentity },
-    /// The member has not been marked draining. Planned removal must mark a member
-    /// [`Draining`](super::membership::MemberState::Draining) first (use
-    /// [`MembershipCatalog::begin_drain`]); force-remove is the path for a member
-    /// that was never drained.
-    NotDraining { member: NodeIdentity },
-    /// The member still owns these ranges — removing it would orphan their write
-    /// authority. Drain must hand them off first.
+    NotAMember {
+        member: NodeIdentity,
+    },
+    NotDraining {
+        member: NodeIdentity,
+    },
     StillOwnsRanges {
         member: NodeIdentity,
         ranges: Vec<(CollectionId, RangeId)>,
     },
-    /// The member still holds replica copies of these ranges — removing it would
-    /// drop required copies. Drain must evacuate them first.
     StillReplicaFor {
         member: NodeIdentity,
         ranges: Vec<(CollectionId, RangeId)>,
@@ -350,10 +240,6 @@ impl std::fmt::Display for RemovalRejection {
 
 impl std::error::Error for RemovalRejection {}
 
-/// Finish a planned drain by removing the member from the catalog — but only if
-/// it is a draining member that no longer owns or replicates any range. Refuses
-/// (leaving membership untouched) on any remaining dependency, so a member is
-/// never removed out from under a range that still needs it.
 pub fn commit_drain_removal(
     member: &NodeIdentity,
     membership: &mut MembershipCatalog,
@@ -392,22 +278,12 @@ pub fn commit_drain_removal(
         .expect("membership presence checked above"))
 }
 
-// =============================================================================
-// Force remove (dead / unrecoverable member)
-// =============================================================================
-
-/// Proof that the caller holds the special administrative `FORCE` capability that
-/// ADR 0037 requires for forced ownership transitions. Constructing one *is* the
-/// capability check at the call boundary; the policy here only proceeds when given
-/// one, so a forced removal can never be requested without it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForceCapability {
     holder: String,
 }
 
 impl ForceCapability {
-    /// Mint a capability for `holder` (an operator/identity the audit trail
-    /// records as the authority behind the forced removal).
     pub fn granted(holder: impl Into<String>) -> Self {
         Self {
             holder: holder.into(),
@@ -419,11 +295,8 @@ impl ForceCapability {
     }
 }
 
-/// Why a [`ForceRemoveOrder`] could not be built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForceRemoveOrderError {
-    /// ADR 0037 requires an *explicit operator reason*; a blank reason is refused
-    /// so the audit trail can never record an unexplained forced removal.
     EmptyReason,
 }
 
@@ -437,10 +310,6 @@ impl std::fmt::Display for ForceRemoveOrderError {
 
 impl std::error::Error for ForceRemoveOrderError {}
 
-/// A fully authorized order to force-remove a dead/unrecoverable member: the
-/// administrative capability, the target member, and the explicit operator
-/// reason. Built with [`ForceRemoveOrder::new`], which enforces the non-empty
-/// reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForceRemoveOrder {
     capability: ForceCapability,
@@ -478,30 +347,17 @@ impl ForceRemoveOrder {
     }
 }
 
-/// A forced promotion of one owned range away from the dead member to the
-/// best-available surviving replica. Unlike a planned hand-off this proceeds even
-/// when the target cannot prove it covers the commit watermark — `covers_watermark`
-/// records whether it could, so the audit trail captures any possible
-/// committed-write loss. `next` is the fenced catalog entry (epoch bumped) that
-/// activation installs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForcedPromotion {
     pub collection: CollectionId,
     pub range_id: RangeId,
     pub dead_owner: NodeIdentity,
     pub new_owner: NodeIdentity,
-    /// Whether the promoted replica's applied log covers the commit watermark. When
-    /// `false`, writes past the replica's applied point may be lost — the price of
-    /// recovering a range whose owner is gone.
     pub covers_watermark: bool,
-    /// The promoted replica's catch-up evidence, if any was known.
     pub evidence: Option<CatchUpEvidence>,
     pub next: RangeOwnership,
 }
 
-/// An owned range that could **not** be force-recovered: the dead member was its
-/// owner and no surviving replica exists to promote. The range's data is lost
-/// with the member — recorded so the operator sees exactly what was unrecoverable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForcedBlock {
     pub collection: CollectionId,
@@ -509,28 +365,16 @@ pub struct ForcedBlock {
     pub dead_owner: NodeIdentity,
 }
 
-/// The plan for a forced removal: the owned ranges to force-promote, the
-/// replicated ranges whose dead copy is dropped, and the owned ranges that are
-/// unrecoverable. Produced by [`plan_force_remove`] without mutating any catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForceRemovePlan {
     pub member: NodeIdentity,
     pub reason: String,
     pub capability_holder: String,
     pub promotions: Vec<ForcedPromotion>,
-    /// Ranges where the dead member was only a replica: its copy is dropped from
-    /// the live owner's replica set (no epoch bump). Each entry is the catalog
-    /// update to apply.
     pub replica_drops: Vec<RangeOwnership>,
     pub unrecoverable: Vec<ForcedBlock>,
 }
 
-/// Plan the forced removal of a dead/unrecoverable member **without** mutating any
-/// catalog, under the ADR 0037 forced-ownership rules. For each owned range, pick
-/// the best surviving replica (preferring one that covers the commit watermark,
-/// then the furthest-applied) and force-promote it; a range with no surviving
-/// replica is recorded as unrecoverable. For each replicated range, drop the dead
-/// member's copy.
 pub fn plan_force_remove(
     order: &ForceRemoveOrder,
     membership: &MembershipCatalog,
@@ -583,26 +427,17 @@ pub fn plan_force_remove(
     }
 }
 
-/// The durable audit evidence of a forced removal: who authorized it, why, which
-/// ranges moved (and whether each may have lost writes), which were unrecoverable,
-/// and how many stale replica copies were dropped. ADR 0037 requires a forced
-/// transition to leave exactly this trail; its [`Display`](std::fmt::Display) is a
-/// single audit line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForceRemoveAudit {
     pub member: NodeIdentity,
     pub capability_holder: String,
     pub reason: String,
-    /// `(collection, range_id, new_owner, covers_watermark)` for each forced
-    /// promotion. A `false` flag marks a range that may have lost committed writes.
     pub promotions: Vec<(CollectionId, RangeId, NodeIdentity, bool)>,
     pub unrecoverable: Vec<(CollectionId, RangeId)>,
     pub replica_copies_dropped: usize,
 }
 
 impl ForceRemoveAudit {
-    /// Whether any forced promotion could not prove it covered the commit
-    /// watermark — i.e. the forced removal may have lost committed writes.
     pub fn has_potential_write_loss(&self) -> bool {
         self.promotions.iter().any(|(_, _, _, covers)| !covers) || !self.unrecoverable.is_empty()
     }
@@ -627,11 +462,6 @@ impl std::fmt::Display for ForceRemoveAudit {
     }
 }
 
-/// The result of running a forced removal: the audit evidence, the activated
-/// promotion outcomes, the unrecoverable ranges, and the removed member (if it was
-/// a member). The dead member is removed from the catalog regardless of
-/// unrecoverable ranges — it is gone; the unrecoverable ranges are recorded for
-/// the operator, not a reason to keep a dead member listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForceRemoveResult {
     pub audit: ForceRemoveAudit,
@@ -640,11 +470,6 @@ pub struct ForceRemoveResult {
     pub removed: Option<ClusterMember>,
 }
 
-/// Plan and execute a forced removal: force-promote each owned range's surviving
-/// replica (fencing the dead owner via the epoch bump), drop the dead member's
-/// stale replica copies, then remove it from membership. Returns the audit
-/// evidence and outcomes. Unlike a planned drain, this never refuses — a dead
-/// member is removed even when some of its ranges are unrecoverable.
 pub fn run_force_remove(
     order: &ForceRemoveOrder,
     membership: &mut MembershipCatalog,
@@ -720,14 +545,6 @@ pub fn run_force_remove(
     }
 }
 
-// =============================================================================
-// Status reporting
-// =============================================================================
-
-/// A snapshot of one member's drain posture for operator/status reporting: its
-/// draining flag, the ranges it still owns and replicates, the count of steps a
-/// drain would schedule, the ranges currently blocking it, and whether it is
-/// removable right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrainStatus {
     pub member: NodeIdentity,
@@ -737,13 +554,9 @@ pub struct DrainStatus {
     pub replicated_ranges: Vec<(CollectionId, RangeId)>,
     pub planned_steps: usize,
     pub blocked: Vec<DrainBlock>,
-    /// True when the member is draining and depends on no range — a
-    /// [`commit_drain_removal`] would succeed.
     pub removable: bool,
 }
 
-/// Report a member's current drain status without mutating anything — the read
-/// side of the drain flow an operator surface renders.
 pub fn drain_status(
     member: &NodeIdentity,
     membership: &MembershipCatalog,
@@ -769,12 +582,6 @@ pub fn drain_status(
     }
 }
 
-// =============================================================================
-// Internal helpers
-// =============================================================================
-
-/// `(owned, replicated)` ranges for `member`, each in `(collection, range_id)`
-/// order — the dependencies that must be cleared before removal.
 fn range_dependencies(
     member: &NodeIdentity,
     ownership: &ShardOwnershipCatalog,
@@ -791,16 +598,10 @@ fn range_dependencies(
     (owned, replicated)
 }
 
-/// `replicas` without `node`, preserving order.
 fn without(replicas: &[NodeIdentity], node: &NodeIdentity) -> Vec<NodeIdentity> {
     replicas.iter().filter(|r| *r != node).cloned().collect()
 }
 
-/// The safest caught-up hand-off target for an owned range: a current replica that
-/// is an active data member (so not the draining member, not a witness, not
-/// another draining member) and whose catch-up evidence covers the commit
-/// watermark. Prefers the furthest-applied candidate, breaking ties by stable
-/// identity order. `None` when no replica is a safe target.
 fn select_handoff_target(
     range: &RangeOwnership,
     member: &NodeIdentity,
@@ -842,13 +643,6 @@ fn select_handoff_target(
     best.map(|(evidence, id)| (id, evidence))
 }
 
-/// The best surviving replica to force-promote for a dead owner's range, under the
-/// forced-ownership rules: any current replica that is still an active data member
-/// (other than the dead member). Prefers a replica that covers the commit
-/// watermark, then the furthest-applied, then stable identity order — so the
-/// forced promotion minimises loss even though it does not *require* coverage.
-/// Returns `(target, covers_watermark, evidence)`, or `None` when no replica
-/// survives.
 fn select_force_target(
     range: &RangeOwnership,
     member: &NodeIdentity,
@@ -856,9 +650,6 @@ fn select_force_target(
     watermark: CommitWatermark,
     signals: &impl ClusterSignals,
 ) -> Option<(NodeIdentity, bool, Option<CatchUpEvidence>)> {
-    // Rank key: (covers_watermark, (applied_term, applied_lsn)). A replica with no
-    // evidence ranks at (false, (0, 0)) — still eligible (the owner is dead), just
-    // least preferred.
     let mut best: Option<(bool, (u64, u64), NodeIdentity, Option<CatchUpEvidence>)> = None;
     for candidate in range.replicas() {
         if candidate == member {
@@ -890,11 +681,6 @@ fn select_force_target(
     best.map(|(covers, _, id, evidence)| (id, covers, evidence))
 }
 
-/// An eligible host for a replacement replica copy when evacuating the draining
-/// member would otherwise drop a range below its replication factor: an active
-/// data member that is not the draining member and does not already hold the range
-/// (as owner or replica). Lowest stable identity wins, for determinism. `None`
-/// when no member is free to take a copy.
 fn select_replacement_replica(
     range: &RangeOwnership,
     member: &NodeIdentity,
@@ -935,8 +721,6 @@ mod tests {
         )
     }
 
-    /// A single full-keyspace range `orders/1` owned by `owner` with `replicas` and
-    /// the given replication factor.
     fn catalog_with_rf(
         owner: &str,
         replicas: &[&str],
@@ -962,9 +746,6 @@ mod tests {
         catalog_with_rf(owner, replicas, 3)
     }
 
-    /// A scripted [`ClusterSignals`]: one shared watermark and per-candidate
-    /// catch-up evidence keyed by CN. Health signals are not consulted by the drain
-    /// flows, so only the watermark/catch-up surface is scripted.
     struct FakeSignals {
         watermark: CommitWatermark,
         catch_up: HashMap<NodeIdentity, CatchUpEvidence>,
@@ -1013,8 +794,6 @@ mod tests {
         }
     }
 
-    // --- membership drain state -------------------------------------------
-
     #[test]
     fn begin_drain_marks_member_and_excludes_from_placement() {
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
@@ -1026,9 +805,7 @@ mod tests {
         let changed = members.begin_drain(&ident("CN=node-a"));
         assert_eq!(changed, Some(true));
         assert!(members.member(&ident("CN=node-a")).unwrap().is_draining());
-        // Idempotent: marking again reports no change.
         assert_eq!(members.begin_drain(&ident("CN=node-a")), Some(false));
-        // A draining member is no longer a placement target.
         assert!(!members
             .member(&ident("CN=node-a"))
             .unwrap()
@@ -1038,20 +815,14 @@ mod tests {
             .map(|m| m.identity().clone())
             .collect();
         assert_eq!(eligible, vec![ident("CN=node-b")]);
-        // A non-member cannot be drained.
         assert_eq!(members.begin_drain(&ident("CN=ghost")), None);
     }
 
-    // --- successful drain --------------------------------------------------
-
     #[test]
     fn successful_drain_moves_all_ranges_then_allows_removal() {
-        // node-a owns orders/1 and replicates a second range; both must move before
-        // it can be removed.
         let mut members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
-        // orders/1 owned by node-a, replicated by node-b and node-c.
         catalog
             .apply_update(RangeOwnership::establish(
                 orders.clone(),
@@ -1063,7 +834,6 @@ mod tests {
                 PlacementMetadata::with_replication_factor(2),
             ))
             .unwrap();
-        // events/1 owned by node-b, replicated by node-a (over-replicated: rf 1).
         let events = collection("events");
         catalog
             .apply_update(RangeOwnership::establish(
@@ -1088,22 +858,17 @@ mod tests {
         assert!(outcome.handoffs[0].is_ok());
         assert_eq!(outcome.evacuations.len(), 1);
 
-        // orders/1 is now owned by a caught-up replica (node-b, identity tie-break),
-        // and node-a is fenced from public writes.
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-b"));
         assert!(r1.epoch().value() > 1, "epoch bumped to fence old owner");
-        // events/1 no longer lists node-a as a replica.
         let r2 = catalog.range(&events, RangeId::new(1)).unwrap();
         assert!(!r2.replicas().contains(&ident("CN=node-a")));
 
-        // node-a now depends on no range: removal is allowed.
         let removed = commit_drain_removal(&ident("CN=node-a"), &mut members, &catalog)
             .expect("drained member is removable");
         assert_eq!(removed.identity(), &ident("CN=node-a"));
         assert!(!members.is_authorized(&ident("CN=node-a")));
 
-        // The fenced old owner is rejected if it still tries to write orders/1.
         let err = catalog
             .admit_public_write(
                 &ident("CN=node-a"),
@@ -1118,18 +883,13 @@ mod tests {
         ));
     }
 
-    // --- drain blocked by an unmoved range --------------------------------
-
     #[test]
     fn drain_blocked_by_unmoved_range_refuses_removal() {
-        // node-a owns orders/1 whose only replica node-b has NOT caught up to the
-        // watermark, so there is no safe hand-off target. The range stays, and
-        // removal is refused.
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         members.begin_drain(&ident("CN=node-a")).unwrap();
         let signals =
-            FakeSignals::new(CommitWatermark::new(2, 50)).with_catch_up("CN=node-b", 2, 49); // one LSN short
+            FakeSignals::new(CommitWatermark::new(2, 50)).with_catch_up("CN=node-b", 2, 49);
 
         let outcome = run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
         assert!(!outcome.is_drained());
@@ -1140,12 +900,10 @@ mod tests {
             DrainBlockReason::NoSafeHandoffTarget
         );
 
-        // Ownership is untouched — node-a still owns orders/1.
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-a"));
         assert_eq!(r1.epoch(), OwnershipEpoch::initial());
 
-        // Removal is refused while the range still depends on node-a.
         let err = commit_drain_removal(&ident("CN=node-a"), &mut members, &catalog).unwrap_err();
         match err {
             RemovalRejection::StillOwnsRanges { ranges, .. } => {
@@ -1158,8 +916,6 @@ mod tests {
 
     #[test]
     fn drain_blocked_when_replica_evac_would_drop_below_rf() {
-        // node-a replicates orders/1 (owner node-b) at exactly rf 2, and there is no
-        // free member to host a replacement copy — evacuation is blocked.
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
         let (mut catalog, _orders) = catalog_with_rf("CN=node-b", &["CN=node-a"], 2);
         members.begin_drain(&ident("CN=node-a")).unwrap();
@@ -1175,8 +931,6 @@ mod tests {
 
     #[test]
     fn replica_evac_assigns_replacement_to_preserve_rf() {
-        // node-a replicates orders/1 (owner node-b) at rf 2; node-c is free to take
-        // a replacement copy, so the evacuation moves the copy rather than blocking.
         let mut members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
         let (mut catalog, orders) = catalog_with_rf("CN=node-b", &["CN=node-a"], 2);
         members.begin_drain(&ident("CN=node-a")).unwrap();
@@ -1195,17 +949,12 @@ mod tests {
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert!(!r1.replicas().contains(&ident("CN=node-a")));
         assert!(r1.replicas().contains(&ident("CN=node-c")));
-        // Owner unchanged and epoch not bumped — only the replica set moved.
         assert_eq!(r1.owner(), &ident("CN=node-b"));
         assert_eq!(r1.epoch(), OwnershipEpoch::initial());
     }
 
-    // --- no new placements to a draining member ---------------------------
-
     #[test]
     fn draining_member_is_never_a_handoff_or_replacement_target() {
-        // node-a (draining) owns orders/1 with replicas node-b (also draining) and
-        // node-c. The hand-off must skip the draining node-b and choose node-c.
         let mut members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
         members.begin_drain(&ident("CN=node-a")).unwrap();
@@ -1229,11 +978,8 @@ mod tests {
         assert_eq!(r1.owner(), &ident("CN=node-c"));
     }
 
-    // --- force remove recovery --------------------------------------------
-
     #[test]
     fn force_remove_promotes_surviving_replica_and_fences_dead_owner() {
-        // node-a is dead; it owned orders/1 with a caught-up replica node-b.
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let signals =
@@ -1250,17 +996,14 @@ mod tests {
         assert_eq!(result.promotions[0].new_owner, ident("CN=node-b"));
         assert!(result.promotions[0].fenced_old_owner());
         assert!(result.unrecoverable.is_empty());
-        // The dead member is removed.
         assert!(result.removed.is_some());
         assert!(!members.is_authorized(&ident("CN=node-a")));
 
-        // node-b owns orders/1 at a bumped epoch; node-a is fenced.
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-b"));
         assert_eq!(r1.role_of(&ident("CN=node-b")), RangeRole::Owner);
         assert!(r1.epoch().value() > 1);
 
-        // The audit covers the watermark — no write loss here.
         assert!(!result.audit.has_potential_write_loss());
         let line = result.audit.to_string();
         assert!(line.contains("FORCE remove"));
@@ -1270,13 +1013,10 @@ mod tests {
 
     #[test]
     fn force_remove_proceeds_with_behind_replica_and_records_write_loss() {
-        // node-a is dead; its only replica node-b is BEHIND the watermark. Ordinary
-        // failover would block, but a forced removal promotes it anyway and records
-        // the potential committed-write loss as audit evidence.
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let signals =
-            FakeSignals::new(CommitWatermark::new(2, 50)).with_catch_up("CN=node-b", 2, 49); // one LSN short
+            FakeSignals::new(CommitWatermark::new(2, 50)).with_catch_up("CN=node-b", 2, 49);
         let order = ForceRemoveOrder::new(
             ForceCapability::granted("ops:bob"),
             ident("CN=node-a"),
@@ -1290,15 +1030,12 @@ mod tests {
         assert!(result.audit.has_potential_write_loss());
         assert!(result.audit.to_string().contains("POTENTIAL WRITE LOSS"));
 
-        // It still moved authority and fenced the dead owner.
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-b"));
     }
 
     #[test]
     fn force_remove_records_unrecoverable_range_with_no_replica() {
-        // node-a is dead and owned orders/1 with NO replica — the range is
-        // unrecoverable, recorded in the audit, but node-a is still removed.
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
         let (mut catalog, orders) = catalog_with("CN=node-a", &[]);
         let signals = FakeSignals::new(CommitWatermark::new(1, 10));
@@ -1317,16 +1054,12 @@ mod tests {
         assert!(result.removed.is_some());
         assert!(!members.is_authorized(&ident("CN=node-a")));
 
-        // The orphaned range still names node-a (it is unrecoverable, not silently
-        // reassigned).
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-a"));
     }
 
     #[test]
     fn force_remove_drops_dead_members_stale_replica_copies() {
-        // node-a is dead and was only a replica of orders/1 (owner node-b). Force
-        // remove drops its stale copy and removes it; the live owner is untouched.
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
         let (mut catalog, orders) = catalog_with("CN=node-b", &["CN=node-a"]);
         let signals = FakeSignals::new(CommitWatermark::new(1, 10));
@@ -1357,8 +1090,6 @@ mod tests {
         assert_eq!(err, ForceRemoveOrderError::EmptyReason);
     }
 
-    // --- audit / status reporting -----------------------------------------
-
     #[test]
     fn drain_status_reports_dependencies_and_removability() {
         let mut members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
@@ -1367,7 +1098,6 @@ mod tests {
             .with_catch_up("CN=node-b", 1, 10)
             .with_catch_up("CN=node-c", 1, 10);
 
-        // Before draining: a member, owns one range, not draining, not removable.
         let status = drain_status(&ident("CN=node-a"), &members, &catalog, &signals);
         assert!(status.is_member);
         assert!(!status.is_draining);
@@ -1376,7 +1106,6 @@ mod tests {
         assert_eq!(status.planned_steps, 1);
         assert!(!status.removable);
 
-        // After marking draining and running the drain: no dependencies, removable.
         members.begin_drain(&ident("CN=node-a")).unwrap();
         run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
         let status = drain_status(&ident("CN=node-a"), &members, &catalog, &signals);
@@ -1391,12 +1120,9 @@ mod tests {
         let mut members = membership(&["CN=node-a"]);
         let catalog = ShardOwnershipCatalog::new();
 
-        // Not a member.
         let err = commit_drain_removal(&ident("CN=ghost"), &mut members, &catalog).unwrap_err();
         assert!(matches!(err, RemovalRejection::NotAMember { .. }));
 
-        // A member that was never marked draining cannot be removed via the planned
-        // path (force-remove is the path for that).
         let err = commit_drain_removal(&ident("CN=node-a"), &mut members, &catalog).unwrap_err();
         assert!(matches!(err, RemovalRejection::NotDraining { .. }));
     }

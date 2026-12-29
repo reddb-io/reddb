@@ -1,8 +1,3 @@
-//! Differential semantic inventory for the scalar and filter evaluators.
-//!
-//! This is intentionally a report generator, not a semantic oracle. The test
-//! fails only when evaluator behavior drifts from the committed v1 matrix.
-
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -81,8 +76,6 @@ fn evaluator_divergence_matrix_matches_v1_report() {
         return;
     }
 
-    // Normalize line endings so a CRLF checkout (e.g. Windows autocrlf)
-    // cannot fail the drift check spuriously.
     let committed = COMMITTED_MATRIX.replace("\r\n", "\n");
     assert_eq!(
         produced, committed,
@@ -416,9 +409,6 @@ fn eval_compiled_filter(case: &Case) -> String {
     let Some(fixture) = storage_filter_fixture(case) else {
         return "unsupported".to_string();
     };
-    // A missing column stays out of the schema so the matrix records the
-    // compiler's real missing-column behavior (an UnknownColumn compile
-    // error), not NULL-slot semantics.
     let present = fixture
         .columns
         .iter()

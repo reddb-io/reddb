@@ -1,11 +1,3 @@
-//! Streaming `COPY ... FROM STDIN` and `COPY (...) TO STDOUT` over PGWire.
-//!
-//! Supports PostgreSQL `FORMAT text` (default, tab-delimited with `\N` NULLs
-//! and standard backslash escapes) and `FORMAT csv` (RFC-4180 / PG quoting,
-//! custom `DELIMITER`, `NULL`, `HEADER`, `QUOTE`, `ESCAPE`, `ENCODING`), both
-//! modern parenthesized `WITH (...)` / `(...)` syntax and legacy `psql` syntax.
-//! Filesystem `COPY` keeps its existing native SQL handler.
-
 use super::protocol::{
     read_copy_frame_into, write_frame, BackendMessage, CopyFrameKind, PgWireError,
 };
@@ -20,9 +12,6 @@ use reddb_rql::{Lexer, Token};
 use reddb_types::{DataType, Value};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-/// Upper bound on streamed payload bytes for a single COPY FROM STDIN call
-/// (128 MiB). Memory admission still bounds live resident memory below the
-/// server budget.
 const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,7 +260,6 @@ fn parse_copy_options(
             }
         }
     } else {
-        // Legacy PostgreSQL syntax: `[CSV] [HEADER] [DELIMITER [AS] 'c'] [NULL [AS] 's'] ...`
         let mut idx = 0;
         while idx < slice.len() {
             let name = keyword_or_ident(sql, &slice[idx]).ok_or("invalid legacy COPY option")?;
@@ -391,7 +379,7 @@ fn parse(sql: &str) -> Option<Result<CopyCommand<'_>, &'static str>> {
         return None;
     }
     let tokens = Lexer::new(sql).tokenize().ok()?;
-    let (_, tokens) = tokens.split_last()?; // EOF
+    let (_, tokens) = tokens.split_last()?;
     let marker = |name: &str, t: &Token| matches!(t, Token::Ident(value) if value.eq_ignore_ascii_case(name));
     let last = tokens
         .iter()
@@ -486,8 +474,6 @@ pub(super) async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(true)
 }
 
-/// Fast ASCII integer parser for plain unpadded `COPY` integer cells (falls
-/// back to `str::parse::<i64>` for leading/trailing whitespace or edge values).
 #[inline]
 fn parse_copy_i64(s: &str) -> Result<i64, std::num::ParseIntError> {
     let bytes = s.as_bytes();
@@ -516,9 +502,6 @@ fn parse_copy_i64(s: &str) -> Result<i64, std::num::ParseIntError> {
     s.trim().parse::<i64>()
 }
 
-/// Convert a single parsed COPY cell directly into the column's declared
-/// `Value` type from a borrowed `&str` / `Cow<str>` slice so numeric, boolean,
-/// and NULL cells incur ZERO intermediate `String` allocations.
 fn coerce_copy_cell(
     raw: std::borrow::Cow<'_, str>,
     target_type: Option<DataType>,
@@ -570,8 +553,6 @@ fn coerce_copy_cell(
     }
 }
 
-/// Unescape a single PostgreSQL `FORMAT text` field. Borrows directly when no
-/// backslash is present (zero heap allocation for numeric/bool/plain-text cells).
 fn unescape_pg_text_field(raw: &str) -> Result<std::borrow::Cow<'_, str>, &'static str> {
     if !raw.as_bytes().contains(&b'\\') {
         return Ok(std::borrow::Cow::Borrowed(raw));
@@ -658,10 +639,6 @@ fn unescape_pg_text_field(raw: &str) -> Result<std::borrow::Cow<'_, str>, &'stat
         .map_err(|_| "COPY text escape produced invalid UTF-8")
 }
 
-/// Incremental streaming decoder for `COPY ... FROM STDIN` (`text` and `csv`).
-/// Decodes cells directly into columnar `Vec<Value>` rows sharing one
-/// `Arc<Vec<String>>` schema — zero per-row `CreateRowInput` or column-name
-/// `String` clones.
 struct StreamingCopyDecoder {
     options: CopyOptions,
     column_names: std::sync::Arc<Vec<String>>,
@@ -702,8 +679,6 @@ impl StreamingCopyDecoder {
         self.consume_appended(start)
     }
 
-    /// Validate and drain bytes freshly appended into `self.carry[start..]`
-    /// (zero-copy direct read from PGWire `CopyData` frames).
     fn consume_appended(&mut self, start: usize) -> Result<(), (&'static str, String)> {
         if self.eof_marker_seen {
             self.carry.truncate(start);
@@ -788,9 +763,6 @@ impl StreamingCopyDecoder {
                 Vec::with_capacity(expected_cols)
             };
             let mut col_idx = 0usize;
-            // Split on unescaped `delim` bytes so custom delimiters escaped with
-            // `\` (e.g. `azul\|verde` under `DELIMITER '|'`) stay inside a
-            // single field while `azul\\|verde` splits cleanly after `\\`.
             let mut field_start = 0usize;
             let mut idx = 0usize;
             while idx <= line_bytes.len() {
@@ -814,8 +786,6 @@ impl StreamingCopyDecoder {
                     idx += 1;
                     field_start = idx;
                 } else if line_bytes[idx] == b'\\' {
-                    // Skip the backslash and its escaped byte so an escaped
-                    // delimiter never terminates the field prematurely.
                     idx = (idx + 2).min(line_bytes.len());
                 } else {
                     idx += 1;
@@ -848,7 +818,6 @@ impl StreamingCopyDecoder {
 
         while consumed < self.carry.len() {
             let slice = &self.carry[consumed..];
-            // Legacy `\.` end-of-data marker at start of an unquoted record.
             if slice.starts_with(b"\\.") {
                 match slice.get(2) {
                     None if eof => {
@@ -879,7 +848,6 @@ impl StreamingCopyDecoder {
                 }
             }
 
-            // Try to parse one complete CSV record starting at `slice[0]`.
             let mut pos = 0usize;
             let skip_header = self.header_pending;
             let mut row: Vec<Value> = if skip_header {
@@ -893,9 +861,6 @@ impl StreamingCopyDecoder {
             loop {
                 if pos < slice.len() && slice[pos] == quote {
                     pos += 1;
-                    // Fast zero-copy path for standard unescaped quoted CSV
-                    // fields (e.g. `"note-12345"`): scan straight to closing
-                    // quote without copying byte-by-byte into `quoted_buf`.
                     let mut fast_slice: Option<&[u8]> = None;
                     let mut closed = false;
                     if escape == quote {
@@ -926,7 +891,6 @@ impl StreamingCopyDecoder {
                                             closed = true;
                                             break;
                                         } else {
-                                            // Need next byte to disambiguate `""` vs end-of-field.
                                             break;
                                         }
                                     }
@@ -953,9 +917,6 @@ impl StreamingCopyDecoder {
                                         break;
                                     }
                                     let next = slice[pos + 1];
-                                    // Per PostgreSQL 18 `copyfromparse.c`, CSV ESCAPE
-                                    // only escapes QUOTE or ESCAPE itself; before any
-                                    // other byte the ESCAPE character stays literal.
                                     if next == quote || next == escape {
                                         quoted_buf.push(next);
                                         pos += 2;
@@ -1491,7 +1452,6 @@ mod tests {
             ("active", Some(DataType::Boolean)),
             ("note", Some(DataType::Text)),
         ];
-        // Split right in the middle of a row, escape sequence, and `\N` NULL.
         let chunks: &[&[u8]] = &[
             b"42\thello\\tworld\\n",
             b"line2\tt\t\\N\n99\tback\\\\slash\tf\t\\x41\\102\n\\.\n",
@@ -1605,7 +1565,6 @@ mod tests {
         )
         .expect("create table");
 
-        // 1. Default FORMAT text with split frames + NULLs + escapes.
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let handle_task = tokio::spawn(async move {
@@ -1627,7 +1586,6 @@ mod tests {
         assert_eq!(&body, b"COPY 2\0");
         assert!(handle_task.await.unwrap().unwrap());
 
-        // 2. FORMAT csv with HEADER true.
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let handle_task = tokio::spawn(async move {
@@ -1647,7 +1605,6 @@ mod tests {
         assert_eq!(&body, b"COPY 1\0");
         assert!(handle_task.await.unwrap().unwrap());
 
-        // 3. CopyFail must roll back atomically (0 rows added).
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let handle_task = tokio::spawn(async move {
@@ -1661,8 +1618,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&body).contains("57014"));
         assert!(handle_task.await.unwrap().unwrap());
 
-        // 4. Mid-stream parse error must drain trailing CopyData until CopyDone
-        //    and leave 0 rows inserted from the failed COPY.
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let handle_task = tokio::spawn(async move {
@@ -1680,7 +1635,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&body).contains("22P04"));
         assert!(handle_task.await.unwrap().unwrap());
 
-        // Verify only the 3 rows from the two successful COPYs exist.
         let res = rt
             .execute_query("SELECT id, label, active FROM ledger ORDER BY id ASC")
             .expect("select after copy");
@@ -1727,7 +1681,6 @@ mod tests {
         let mut opts = CopyOptions::defaults_for(CopyFormat::Text);
         opts.delimiter = b'|';
 
-        // Export must escape `|` as `\|` and `\` as `\\`.
         let mut escaped = Vec::new();
         escape_pg_text_bytes(b"azul|verde", b'|', &mut escaped);
         assert_eq!(escaped, b"azul\\|verde");
@@ -1735,7 +1688,6 @@ mod tests {
         escape_pg_text_bytes(b"azul\\", b'|', &mut escaped);
         assert_eq!(escaped, b"azul\\\\");
 
-        // Import must keep `azul\|verde` in a single column and split `azul\\|verde` into two.
         let rows = decode_with(
             &[b"1|azul\\|verde|ok\n2|azul\\\\|verde\n3|\\N|tail\\|end\n"],
             &cols,
@@ -1777,7 +1729,6 @@ mod tests {
         )
         .expect("seed rows");
 
-        // 1. Export TEXT with DELIMITER '|' and re-import into a copy table.
         rt.execute_query(
             "CREATE TABLE items_text_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)",
         )
@@ -1854,7 +1805,6 @@ mod tests {
         );
         assert_eq!(got.result.records[2].get("note"), Some(&Value::Null));
 
-        // 2. Import CSV with ESCAPE '!' containing quoted `"literal!x"` and `"quote!"and!!bang"`.
         rt.execute_query(
             "CREATE TABLE items_csv_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)",
         )

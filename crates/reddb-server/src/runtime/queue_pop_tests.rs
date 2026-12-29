@@ -1,7 +1,3 @@
-//! POP takes its messages from the list in memory that READ uses, so that its
-//! cost doesn't grow with the queue (B-900). It must give the same messages in
-//! the same order as reading the whole queue, and each message to one consumer.
-
 use super::mvcc::{clear_current_connection_id, set_current_connection_id};
 use super::primary_queue_store::{BEFORE_TAKE, POP_READS_THE_QUEUE};
 use crate::api::DurabilityMode;
@@ -15,7 +11,6 @@ use std::time::{Duration, Instant};
 
 const CREATE: &str = "CREATE QUEUE q MAX_ATTEMPTS 3 LOCK_DEADLINE_MS 3600000";
 
-/// The columns `names` of every row of the answer, separated by `|`.
 fn rows(rt: &RedDBRuntime, connection: u64, sql: &str, names: &[&str]) -> Vec<String> {
     set_current_connection_id(connection);
     let result = rt.execute_query(sql);
@@ -59,7 +54,6 @@ impl Random {
     }
 }
 
-/// Rows about messages in `red.queue.meta`. None may stay behind.
 fn message_rows(rt: &RedDBRuntime) -> usize {
     let Some(meta) = rt.db().store().get_collection("red.queue.meta") else {
         return 0;
@@ -76,7 +70,6 @@ fn message_rows(rt: &RedDBRuntime) -> usize {
     count
 }
 
-/// A server and its deliveries that are not finished.
 struct Server {
     rt: RedDBRuntime,
     reads_the_queue: bool,
@@ -98,7 +91,6 @@ impl Server {
         }
     }
 
-    /// Runs one command and returns what a client sees.
     fn step(&mut self, sql: &str, delivery: usize) -> Vec<String> {
         POP_READS_THE_QUEUE.set(self.reads_the_queue);
         let seen = if sql.starts_with("QUEUE READ") {
@@ -155,7 +147,6 @@ fn pop_gives_the_same_messages_as_reading_the_whole_queue() {
             let mut random = Random(seed * 7919 + case as u64);
             for step in 0..400 {
                 let count = random.below(4) + 1;
-                // The queue grows first, and is then used up.
                 let sql = match random.below(if step < 200 { 20 } else { 30 }) {
                     0..=4 => format!("QUEUE PUSH q 'm{step}'"),
                     5..=6 => format!("QUEUE LPUSH q 'm{step}'"),
@@ -205,7 +196,6 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-/// The files of a running server are what a kill leaves.
 #[test]
 fn the_order_survives_kills_between_pops() {
     let directory = tempfile::tempdir().expect("directory");
@@ -300,7 +290,6 @@ fn many_consumers_get_every_message_once() {
             count.fetch_add(messages.len(), Ordering::Relaxed);
             taken.lock().expect("taken").extend(messages);
         };
-        // A failed client must not keep the others waiting.
         let client = |work: &dyn Fn()| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
                 failed.store(true, Ordering::Relaxed);
@@ -367,7 +356,6 @@ fn many_consumers_get_every_message_once() {
     }
 }
 
-/// A READ that comes when a POP has chosen its message, but not removed it.
 #[test]
 fn a_read_during_a_pop_does_not_get_the_same_message() {
     let mut wrong = Vec::new();
@@ -404,7 +392,6 @@ fn a_read_during_a_pop_does_not_get_the_same_message() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Below its limit, a queue doesn't count its messages. The limit holds.
 #[test]
 fn a_limited_queue_takes_no_message_too_many() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");

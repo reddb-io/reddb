@@ -1,12 +1,3 @@
-//! End-to-end tests for the VCS ("Git for Data") surface.
-//!
-//! Exercises commit / branch / tag / checkout / log / status / lca /
-//! resolve_commitish / resolve_as_of / fast-forward merge / non-FF
-//! merge (creates merge_state) / reset --soft / --mixed.
-//!
-//! Phase 3 scope — cherry-pick / revert / hard reset / data merge
-//! remain stubbed and their tests live in Phase 4.
-
 use std::sync::Arc;
 
 use reddb::application::vcs::{
@@ -66,7 +57,6 @@ fn commit_and_log_linear_history() {
         })
         .expect("log");
     assert_eq!(log.len(), 3);
-    // Most recent first (height desc).
     assert_eq!(log[0].hash, c3.hash);
     assert_eq!(log[1].hash, c2.hash);
     assert_eq!(log[2].hash, c1.hash);
@@ -103,7 +93,6 @@ fn branches_and_checkout() {
     let c2 = vcs(&rt).commit(commit_input(1, "on-feature")).unwrap();
     assert_eq!(c2.parents, vec![c1.hash.clone()]);
 
-    // feature-x advanced, main stayed.
     let refs = vcs(&rt).branch_list().unwrap();
     let feature_target = refs
         .iter()
@@ -144,14 +133,10 @@ fn resolve_commitish_multiple_forms() {
     let rt = rt();
     let c1 = vcs(&rt).commit(commit_input(1, "only")).unwrap();
 
-    // Full hash.
     assert_eq!(vcs(&rt).resolve_commitish(&c1.hash).unwrap(), c1.hash);
-    // Short prefix (first 10 chars — unique with only one commit).
     let prefix = &c1.hash[..10];
     assert_eq!(vcs(&rt).resolve_commitish(prefix).unwrap(), c1.hash);
-    // Branch name short form.
     assert_eq!(vcs(&rt).resolve_commitish("main").unwrap(), c1.hash);
-    // Full ref.
     assert_eq!(
         vcs(&rt).resolve_commitish("refs/heads/main").unwrap(),
         c1.hash
@@ -192,7 +177,6 @@ fn resolve_as_of_by_snapshot_and_commit_and_branch() {
 fn lca_finds_common_ancestor() {
     let rt = rt();
     let c1 = vcs(&rt).commit(commit_input(1, "root")).unwrap();
-    // Branch off; checkout returns to main via branch_list / checkout.
     vcs(&rt)
         .branch_create(CreateBranchInput {
             name: "alpha".to_string(),
@@ -208,7 +192,6 @@ fn lca_finds_common_ancestor() {
         })
         .unwrap();
     let c2 = vcs(&rt).commit(commit_input(1, "alpha-1")).unwrap();
-    // Second connection on main.
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 2,
@@ -243,7 +226,6 @@ fn fast_forward_merge_advances_branch() {
     let c2 = vcs(&rt).commit(commit_input(1, "feat-1")).unwrap();
     let c3 = vcs(&rt).commit(commit_input(1, "feat-2")).unwrap();
 
-    // Switch back to main, then fast-forward merge feature.
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -289,7 +271,6 @@ fn non_fast_forward_merge_creates_commit_without_pending_state() {
         })
         .unwrap();
 
-    // Divergent commits on both branches.
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -458,7 +439,6 @@ fn status_reflects_checkout() {
     assert_eq!(status.head_ref.as_deref(), Some("refs/heads/side"));
 }
 
-/// `main` one commit behind `feature`, and a table without history.
 fn branch_ahead() -> Arc<RedDBRuntime> {
     let rt = rt();
     for sql in [
@@ -498,7 +478,6 @@ fn a_finished_insert_does_not_stop_a_merge() {
         rt.execute_query("MERGE 'feature'").expect("merge");
         let rows = if diverge { 3 } else { 2 };
         assert_eq!(count(&rt, "kept"), rows, "diverge {diverge}");
-        // Later rows belong to the merged branch, and the merge is still clean.
         for sql in [
             "INSERT INTO plain (id) VALUES (2)",
             "INSERT INTO kept (id) VALUES (4)",

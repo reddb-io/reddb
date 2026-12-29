@@ -1,5 +1,3 @@
-//! Reads of one key while many other rows changed since the last checkpoint.
-
 use super::*;
 use crate::storage::btree::BTree;
 use crate::storage::collection_key_read::tests::Pages;
@@ -28,7 +26,6 @@ fn row(id: u64, key: &str) -> UnifiedEntity {
     entity
 }
 
-/// Six rows before the checkpoint, and changes to them and to `others` after it.
 fn collection(saved: Saved, others: u64) -> SegmentManager {
     let manager = SegmentManager::new("keys");
     let first = [
@@ -100,7 +97,6 @@ fn see_everything() -> SnapshotContext {
     }
 }
 
-/// The rows of `key`, and how many rows in memory were gone through for them.
 fn read_visible(manager: &SegmentManager, key: &str) -> (Vec<u64>, u64) {
     let before = manager.rows_walked_in_memory();
     let rows = manager
@@ -136,7 +132,6 @@ fn a_key_is_found_without_reading_the_other_changed_rows() {
         }
     }
 
-    // The same for readers of every stored version.
     let manager = collection(Saved::WithKeyIndex, 10_000);
     for (key, ids) in EXPECTED {
         let before = manager.rows_walked_in_memory();
@@ -174,7 +169,6 @@ fn a_row_without_column_names_is_found_by_its_key() {
             )
         };
         let id = if replaced {
-            // The row had no key before, so no key changes.
             let mut without_key = row(1_000_100, "");
             without_key.data = EntityData::Row(RowData::with_names(
                 vec![Value::Integer(1)],

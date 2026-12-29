@@ -1,9 +1,3 @@
-//! Unit tests for [`super::AggregateQueryPlanner`].
-//!
-//! Each test owns its own `Vec<ScanRow>` and a trivial iterator
-//! adapter so the planner is exercised end-to-end without any of
-//! the surrounding entity-scan machinery.
-
 use std::sync::atomic::Ordering;
 
 use super::accumulator::MATERIALIZED_COUNT;
@@ -12,8 +6,6 @@ use super::planner::AggregateQueryPlanner;
 use super::scan::{ScanIterator, ScanRow};
 use reddb_types::Value;
 
-/// Minimal `ScanIterator` over a `Vec`. The fixture builders below
-/// shove their rows into one of these and pass it to the planner.
 struct VecScan(std::vec::IntoIter<ScanRow>);
 
 impl VecScan {
@@ -222,7 +214,6 @@ fn integer_count_does_not_allocate_an_accumulator_per_group() {
                 .expect("admitted group");
         }
     });
-    // Only the hash table grows as keys arrive.
     assert!(allocations.allocs < 32, "{allocations:?}");
     assert_eq!(planner.finish().len(), 1024);
 }
@@ -342,8 +333,6 @@ fn single_row_group() {
 
 #[test]
 fn null_grouping_key_collapses_into_one_group() {
-    // Two NULL group keys should land in the same bucket — SQL
-    // treats NULL as comparable-with-itself for grouping purposes.
     let plan = ast("k", vec![agg(AggregateOp::CountStar, 0, "n")]);
     let rows = vec![
         ScanRow {
@@ -364,8 +353,6 @@ fn null_grouping_key_collapses_into_one_group() {
 
 #[test]
 fn hashable_keys_collide_across_int_text_bool() {
-    // Different families never hash-collide into the same group.
-    // This guards against a "lossy stringification" key strategy.
     let plan = ast("k", vec![agg(AggregateOp::CountStar, 0, "n")]);
     let rows = vec![
         ScanRow {
@@ -385,15 +372,6 @@ fn hashable_keys_collide_across_int_text_bool() {
     assert_eq!(stream.len(), 3);
 }
 
-/// The headline assertion for issue #161: the planner materialises
-/// **one row per group**, not per scanned row. We feed 10_000 rows
-/// across 50 groups and check the bumper afterwards.
-///
-/// `MATERIALIZED_COUNT` is a process-global atomic; other tests in
-/// this binary may bump it concurrently. To avoid flakes we assert
-/// the bound that actually matters — `delta < total_rows` by a wide
-/// margin — rather than equality. The "exactly one per group" claim
-/// is checked through `stream.len()` against the call we control.
 #[test]
 fn materializes_one_row_per_group_not_per_input() {
     let before = MATERIALIZED_COUNT.load(Ordering::Relaxed);
@@ -424,9 +402,6 @@ fn materializes_one_row_per_group_not_per_input() {
         groups,
     );
 
-    // Validate aggregates so this isn't just a row-count assertion.
-    // Each group sees `total_rows / groups = 200` inputs (i values
-    // `g, g+50, g+100, … , g+9950`) — sum = 200*g + 50*(0+50+…+9950).
     let mut by_group: Vec<(i64, i64, f64)> = stream
         .into_iter()
         .map(|r| match (r.group_key, &r.aggregate_values[..]) {
@@ -442,12 +417,6 @@ fn materializes_one_row_per_group_not_per_input() {
 
     let after = MATERIALIZED_COUNT.load(Ordering::Relaxed);
     let delta = after - before;
-    // The delta should be at most `groups` rows attributed to *this*
-    // call. Other tests running in parallel may bump the counter
-    // independently — that pushes `delta` up, never down — so we
-    // bound it loosely: way under `total_rows`. The strict "exactly
-    // one per group" invariant for the call under test is already
-    // covered by `stream.len() == groups` above.
     assert!(
         delta < total_rows / 2,
         "regression: push-down materialised {delta} rows across all parallel callers; \

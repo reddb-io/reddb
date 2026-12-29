@@ -1,64 +1,18 @@
-//! Columnar analytics projection — first end-to-end tracer (ADR 0069, #1766).
-//!
-//! This module is the initial vertical slice of the *columnar analytics
-//! projection*: a **derived, disposable** columnar representation of one
-//! append-only collection with a minimal scalar type set. It composes the
-//! authorities that already exist rather than inventing new persistence:
-//!
-//! * columnar segments are the native `RDCC` column-block
-//!   ([`write_column_block`]/[`read_column_block`]), so every segment carries
-//!   the standard CRC-32 checksum baked into that frame;
-//! * each segment is sealed under the crypto **page envelope**
-//!   ([`reddb_crypto::encrypt_page`]/[`reddb_crypto::decrypt_page`], ADR 0054);
-//! * the [`ProjectionManifest`] records every segment as *derived* — so
-//!   backup/restore skip or rebuild them and recovery never depends on them.
-//!
-//! The contract this slice fixes (ADR 0069):
-//!
-//! 1. **Derived on the checkpoint path.** [`ColumnarProjection::emit_at_checkpoint`]
-//!    is the *only* producer of columnar segments. The write path
-//!    ([`AppendOnlyCollection::append`]) never dual-writes columnar.
-//! 2. **Transcoding budget.** A checkpoint that cannot afford to transcode the
-//!    whole un-materialized tail transcodes a prefix within budget and *always
-//!    completes*; the deferred rows are picked up by the next checkpoint.
-//! 3. **One consistency class — the LSN-pinned analytical scan.**
-//!    [`ColumnarProjection::analytical_scan`] reads columnar segments up to the
-//!    last materialized LSN and concatenates the un-materialized tail through
-//!    the normal row read path ([`AppendOnlyCollection::row_scan`]), all under a
-//!    single pinned LSN. A row committed after the last checkpoint is therefore
-//!    immediately visible; `AS OF` composes by pinning a historical LSN.
-//!
-//! Scope is deliberately narrow: one append-only collection, the full storable
-//! [`Value`] type set, in-process segment store. Wiring the emitter into the
-//! live `SegmentManager` checkpoint and the query executor's scan is the
-//! follow-up slice; the equivalence/freshness/budget oracles here prove the
-//! loop is correct end to end first.
-
 use crate::storage::unified::{
     read_column_block, write_column_block, ColumnBlockError, ColumnInput, ColumnSemantics,
 };
 use reddb_types::types::{DataType, Value};
 
-/// Rows per sparse granule mark inside a sealed segment. Mirrors the default
-/// the timeseries seal path uses; the exact value only affects skip-index
-/// granularity, never correctness of the round-trip.
 const GRANULE_SIZE: u32 = 128;
 
-/// A single append-only row: one scalar [`Value`] per projected column, in
-/// schema order. This is the source-of-truth shape the row read path yields
-/// and the columnar scan must reproduce bit-for-bit.
 pub type Row = Vec<Value>;
 
-/// One projected column's identity and declared scalar type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionColumn {
-    /// Stable column id — the key the `RDCC` directory addresses columns by.
     pub column_id: u32,
-    /// Declared value type.
     pub data_type: DataType,
 }
 
-/// The scalar schema of the projected append-only collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionSchema {
     pub columns: Vec<ProjectionColumn>,
@@ -74,26 +28,23 @@ impl ProjectionSchema {
     }
 }
 
-/// Errors from projection emit/scan. Every variant fails closed — a corrupt
-/// or unsupported input is rejected, never silently mis-decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectionError {
-    /// A value's runtime type did not match the column's declared type.
     TypeMismatch {
         column: usize,
         expected: DataType,
         found: &'static str,
     },
-    /// A row's arity did not match the schema width.
-    RowWidth { expected: usize, found: usize },
-    /// LSNs must be strictly increasing on the append-only log.
-    NonMonotonicLsn { last: u64, next: u64 },
-    /// The sealed `RDCC` frame failed to decode (bad magic, CRC, directory…).
+    RowWidth {
+        expected: usize,
+        found: usize,
+    },
+    NonMonotonicLsn {
+        last: u64,
+        next: u64,
+    },
     Block(ColumnBlockError),
-    /// The crypto page envelope failed to open (wrong key, tampering, clip).
     Envelope(String),
-    /// A decoded column stream was ragged for its fixed-width type, or a
-    /// column expected by the schema was absent from the segment.
     CorruptSegment(&'static str),
 }
 
@@ -141,16 +92,12 @@ impl From<ColumnBlockError> for ProjectionError {
     }
 }
 
-/// One append-only row stamped with its commit LSN.
 #[derive(Debug, Clone, PartialEq)]
 struct LsnRow {
     lsn: u64,
     row: Row,
 }
 
-/// The append-only collection: the **sole source of truth** for this slice.
-/// Rows are appended in strictly increasing LSN order; the write path only
-/// ever grows this log and never touches columnar state (ADR 0069 §2).
 #[derive(Debug, Clone)]
 pub struct AppendOnlyCollection {
     schema: ProjectionSchema,
@@ -171,14 +118,10 @@ impl AppendOnlyCollection {
         &self.schema
     }
 
-    /// The highest LSN committed so far (0 when empty). A caller pins this to
-    /// scan "as of now".
     pub fn latest_lsn(&self) -> u64 {
         self.last_lsn
     }
 
-    /// Append one row at `lsn`. This is the transactional write path: it grows
-    /// the row log only — never the columnar projection.
     pub fn append(&mut self, lsn: u64, row: Row) -> Result<(), ProjectionError> {
         if row.len() != self.schema.width() {
             return Err(ProjectionError::RowWidth {
@@ -200,9 +143,6 @@ impl AppendOnlyCollection {
         Ok(())
     }
 
-    /// The row read path — the equivalence oracle. Returns every row visible
-    /// at `pinned_lsn` (lsn ≤ pinned), in commit order. This is what an
-    /// ordinary MVCC snapshot scan would yield.
     pub fn row_scan(&self, pinned_lsn: u64) -> Vec<Row> {
         self.rows
             .iter()
@@ -211,7 +151,6 @@ impl AppendOnlyCollection {
             .collect()
     }
 
-    /// Rows in the half-open LSN window `(after, up_to]`, in commit order.
     fn rows_between(&self, after: u64, up_to: u64) -> impl Iterator<Item = &LsnRow> {
         self.rows
             .iter()
@@ -223,25 +162,16 @@ impl AppendOnlyCollection {
     }
 }
 
-/// A manifest record for one emitted columnar segment. Always `derived`:
-/// backup/restore skip these and recovery rebuilds rather than restores them
-/// (ADR 0069 §1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionSegmentEntry {
     pub segment_id: u64,
-    /// Inclusive LSN range this segment materializes.
     pub first_lsn: u64,
     pub last_lsn: u64,
     pub row_count: u64,
-    /// CRC-32 over the sealed (post-envelope) bytes — the "standard checksum"
-    /// that guards the segment file before it is ever decrypted.
     pub sealed_crc32: u32,
-    /// Always true: a projection segment is never source of truth.
     pub derived: bool,
 }
 
-/// The projection's operational manifest: the ordered set of derived segment
-/// entries plus the materialization watermark (the last LSN a segment covers).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectionManifest {
     segments: Vec<ProjectionSegmentEntry>,
@@ -249,9 +179,6 @@ pub struct ProjectionManifest {
 }
 
 impl ProjectionManifest {
-    /// The materialization watermark: columnar segments cover every LSN up to
-    /// and including this value; everything past it is the un-materialized
-    /// tail served by the row path.
     pub fn last_materialized_lsn(&self) -> u64 {
         self.last_materialized_lsn
     }
@@ -260,31 +187,19 @@ impl ProjectionManifest {
         &self.segments
     }
 
-    /// Every projection entry is derived — this is an invariant, asserted so a
-    /// future edit that forgets to mark an entry derived fails a test.
     pub fn all_derived(&self) -> bool {
         self.segments.iter().all(|s| s.derived)
     }
 
-    /// What backup/restore must persist: nothing. Projection segments are
-    /// rebuildable, so a backup that skips them loses no truth (ADR 0069 §1).
     pub fn durable_entries(&self) -> impl Iterator<Item = &ProjectionSegmentEntry> {
         self.segments.iter().filter(|s| !s.derived)
     }
 }
 
-/// Knobs for a checkpoint emission.
 #[derive(Debug, Clone, Copy)]
 pub struct TranscodeBudget {
-    /// Maximum rows this checkpoint may transcode into columnar segments.
-    /// A checkpoint always completes: rows beyond the budget are deferred.
     pub max_rows: u64,
-    /// Rows per emitted segment (the last segment may be shorter).
     pub segment_rows: u64,
-    /// Size floor: if the un-materialized tail up to the checkpoint boundary is
-    /// smaller than this, materialization is skipped this round — the tail
-    /// stays visible through the row path, so correctness is unaffected while
-    /// bookkeeping is saved (ADR 0069 §6).
     pub size_floor_rows: u64,
 }
 
@@ -298,29 +213,21 @@ impl Default for TranscodeBudget {
     }
 }
 
-/// Outcome of one [`ColumnarProjection::emit_at_checkpoint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmitOutcome {
     pub segments_emitted: usize,
     pub rows_materialized: u64,
-    /// Rows within the checkpoint boundary the budget could not afford; the
-    /// next checkpoint picks them up.
     pub rows_deferred: u64,
-    /// True when the budget stopped emission before draining the tail.
     pub budget_exhausted: bool,
-    /// True when the size floor skipped materialization this round.
     pub floor_skipped: bool,
 }
 
-/// A sealed segment kept in the projection's in-process store: its manifest
-/// entry plus the sealed (enveloped) bytes.
 #[derive(Debug, Clone)]
 struct StoredSegment {
     entry: ProjectionSegmentEntry,
     sealed: Vec<u8>,
 }
 
-/// The columnar analytics projection for one append-only collection.
 #[derive(Debug, Clone)]
 pub struct ColumnarProjection {
     schema: ProjectionSchema,
@@ -331,7 +238,6 @@ pub struct ColumnarProjection {
 }
 
 impl ColumnarProjection {
-    /// Create a projection over `schema`, sealing segments under `key`.
     pub fn new(schema: ProjectionSchema, key: [u8; 32]) -> Self {
         Self {
             schema,
@@ -346,17 +252,11 @@ impl ColumnarProjection {
         &self.manifest
     }
 
-    /// Drop every materialized segment. Repair is always "regenerate": after a
-    /// drop, the next `emit_at_checkpoint` rebuilds the projection from the row
-    /// log, and reads keep working meanwhile (served entirely by the row tail).
     pub fn drop_projection(&mut self) {
         self.segments.clear();
         self.manifest = ProjectionManifest::default();
     }
 
-    /// Rebuild the derived projection from the row log. This is the repair
-    /// primitive for missing or corrupt projection artifacts: truth stays in
-    /// [`AppendOnlyCollection`], so repair is drop-and-regenerate.
     pub fn rebuild_from_truth(
         &mut self,
         collection: &AppendOnlyCollection,
@@ -367,10 +267,6 @@ impl ColumnarProjection {
         self.emit_at_checkpoint(collection, checkpoint_lsn, budget)
     }
 
-    /// Emit columnar segments for the un-materialized tail up to `checkpoint_lsn`,
-    /// bounded by `budget`. Never fails for lack of budget: it transcodes a
-    /// prefix and defers the rest. This is the *only* producer of columnar
-    /// segments (ADR 0069 §2).
     pub fn emit_at_checkpoint(
         &mut self,
         collection: &AppendOnlyCollection,
@@ -412,8 +308,6 @@ impl ColumnarProjection {
         })
     }
 
-    /// Transcode one contiguous run of rows into a sealed columnar segment and
-    /// record its derived manifest entry.
     fn seal_segment(
         &mut self,
         rows: &[&LsnRow],
@@ -423,7 +317,6 @@ impl ColumnarProjection {
         let first_lsn = rows.first().map(|r| r.lsn).unwrap_or(0);
         let last_lsn = rows.last().map(|r| r.lsn).unwrap_or(0);
 
-        // Transpose rows → per-column raw little-endian byte streams.
         let mut column_bytes: Vec<Vec<u8>> = vec![Vec::new(); self.schema.columns.len()];
         for lsn_row in rows {
             for (idx, value) in lsn_row.row.iter().enumerate() {
@@ -446,7 +339,6 @@ impl ColumnarProjection {
             })
             .collect();
 
-        // The RDCC frame carries its own CRC-32 (checksum coverage).
         let frame = write_column_block(
             segment_id,
             self.schema.columns.len() as u64,
@@ -457,8 +349,6 @@ impl ColumnarProjection {
             &inputs,
         )?;
 
-        // Seal under the crypto page envelope (ADR 0054); bind the segment id
-        // as the page-id AAD so a swapped segment fails the tag check.
         let sealed = reddb_crypto::encrypt_page(&self.key, segment_id as u32, &frame)
             .map_err(|e| ProjectionError::Envelope(e.to_string()))?;
         let sealed_crc32 = crc32fast::hash(&sealed);
@@ -478,12 +368,6 @@ impl ColumnarProjection {
         Ok(entry)
     }
 
-    /// The LSN-pinned analytical scan (ADR 0069 §4). Under a single pinned LSN:
-    /// decode columnar segments up to the last materialized LSN, then
-    /// concatenate the un-materialized tail through the row read path. The
-    /// result is identical, row-for-row and in order, to
-    /// [`AppendOnlyCollection::row_scan`] at the same `pinned_lsn` — one
-    /// consistency class, always fresh; `AS OF` is just a historical pin.
     pub fn analytical_scan(
         &self,
         collection: &AppendOnlyCollection,
@@ -505,24 +389,12 @@ impl ColumnarProjection {
             tail_start = tail_start.max(stored.entry.last_lsn);
         }
 
-        // Un-materialized tail: everything past the last included segment up to
-        // the pin, straight from the row path. Fresh rows land here.
         for lsn_row in collection.rows_between(tail_start, pinned_lsn) {
             out.push(lsn_row.row.clone());
         }
         Ok(out)
     }
 
-    /// Morsel-driven parallel counterpart to [`Self::analytical_scan`] (`M-14`
-    /// Pillar 5). Decodes multiple sealed/encrypted `RDCC` segments in parallel
-    /// across `plan.workers` scoped threads using an `AtomicUsize` work-stealing
-    /// cursor while preserving exact commit-LSN row order and appending the
-    /// un-materialized tail.
-    ///
-    /// Automatically stays single-threaded when `plan.workers <= 1`, when the
-    /// materialized row count is below `plan.min_parallel_rows` (or under
-    /// `HardwareGreedMode::Yielding`), when fewer than 2 segments are eligible,
-    /// or on `wasm32`.
     pub fn morsel_analytical_scan(
         &self,
         collection: &AppendOnlyCollection,
@@ -613,10 +485,6 @@ impl ColumnarProjection {
         }
     }
 
-    /// Analytical scan with projection repair. Missing derived segment bytes
-    /// or checksum/envelope/frame failures never make the query depend on a
-    /// bad projection: the projection is dropped, rebuilt from the row log, and
-    /// scanned again under the same LSN pin.
     pub fn repairing_analytical_scan(
         &mut self,
         collection: &AppendOnlyCollection,
@@ -652,8 +520,6 @@ impl ColumnarProjection {
             .any(|(manifest, stored)| manifest != &stored.entry)
     }
 
-    /// Verify a sealed segment (envelope + `RDCC` CRC), decode it, and push its
-    /// rows onto `out` in stored order.
     fn verify_and_decode_segment(
         &self,
         stored: &StoredSegment,
@@ -665,11 +531,9 @@ impl ColumnarProjection {
         let frame =
             reddb_crypto::decrypt_page(&self.key, stored.entry.segment_id as u32, &stored.sealed)
                 .map_err(|e| ProjectionError::Envelope(e.to_string()))?;
-        // `read_column_block` verifies the RDCC CRC before handing back streams.
         let block = read_column_block(&frame)?;
         let row_count = block.row_count as usize;
 
-        // Decode each schema column, matched by stable column id.
         let mut decoded_columns: Vec<Vec<Value>> = Vec::with_capacity(self.schema.columns.len());
         for col in &self.schema.columns {
             let decoded = block
@@ -680,18 +544,11 @@ impl ColumnarProjection {
             decoded_columns.push(decode_column(col.data_type, &decoded.data, row_count)?);
         }
 
-        // Transpose column-major decode into row-major output by *moving* each
-        // cell out of `decoded_columns` (which is local and dies here) instead
-        // of cloning it. Rows are pre-allocated, then every column is drained in
-        // lockstep into the matching cell, preserving schema column order.
         let base = out.len();
         for _ in 0..row_count {
             out.push(Vec::with_capacity(self.schema.columns.len()));
         }
         for column in decoded_columns {
-            // `decode_column` yields exactly `row_count` values; the drain below
-            // relies on that to keep rows rectangular. Fail loud in debug if the
-            // decoder ever breaks the invariant.
             debug_assert_eq!(
                 column.len(),
                 row_count,
@@ -705,8 +562,6 @@ impl ColumnarProjection {
     }
 }
 
-/// The full storable value set this slice materializes. Runtime values must
-/// match the declared column type; nothing is coerced through the projection.
 fn check_value_type(column: usize, dt: &DataType, value: &Value) -> Result<(), ProjectionError> {
     if value_matches_declared_type(dt, value) {
         return Ok(());
@@ -787,7 +642,6 @@ fn value_kind(value: &Value) -> &'static str {
     }
 }
 
-/// Append one typed value's canonical bytes to its column stream.
 fn encode_cell(dt: DataType, value: &Value, out: &mut Vec<u8>) -> Result<(), ProjectionError> {
     check_value_type(0, &dt, value)?;
     let encoded = value.to_bytes();
@@ -796,8 +650,6 @@ fn encode_cell(dt: DataType, value: &Value, out: &mut Vec<u8>) -> Result<(), Pro
     Ok(())
 }
 
-/// Decode a column's raw stream back into `row_count` values, the exact
-/// inverse of [`encode_cell`].
 fn decode_column(
     dt: DataType,
     data: &[u8],
@@ -1036,7 +888,6 @@ mod tests {
         (ProjectionSchema::new(columns), row)
     }
 
-    /// Fill a collection with rows at lsn = 1..=n.
     fn filled(n: i64) -> AppendOnlyCollection {
         let mut c = AppendOnlyCollection::new(schema());
         for i in 1..=n {
@@ -1047,19 +898,15 @@ mod tests {
 
     #[test]
     fn write_path_never_dual_writes_columnar() {
-        // AC1: appending rows produces no columnar segments; only an explicit
-        // checkpoint emit does.
         let collection = filled(10);
         let projection = ColumnarProjection::new(schema(), KEY);
         assert_eq!(projection.manifest().segments().len(), 0);
         assert_eq!(projection.manifest().last_materialized_lsn(), 0);
-        // The collection scan still returns everything via the row path.
         assert_eq!(collection.row_scan(collection.latest_lsn()).len(), 10);
     }
 
     #[test]
     fn equivalence_oracle_scan_matches_row_scan() {
-        // AC2: projection scan == row scan under the same pinned snapshot.
         let collection = filled(500);
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
@@ -1081,8 +928,6 @@ mod tests {
 
     #[test]
     fn columnar_segments_are_actually_exercised() {
-        // Guard: the equivalence must come from a real columnar decode, not an
-        // empty projection that falls entirely through the row tail.
         let collection = filled(300);
         let mut projection = ColumnarProjection::new(schema(), KEY);
         let outcome = projection
@@ -1090,7 +935,6 @@ mod tests {
             .expect("emit");
         assert!(outcome.segments_emitted >= 1);
         assert_eq!(projection.manifest().last_materialized_lsn(), 300);
-        // Scanning exactly at the materialized ceiling uses only columnar rows.
         let scan = projection.analytical_scan(&collection, 300).expect("scan");
         assert_eq!(scan, collection.row_scan(300));
     }
@@ -1120,8 +964,6 @@ mod tests {
 
     #[test]
     fn freshness_row_after_checkpoint_is_immediately_visible() {
-        // AC3: a row inserted after the last checkpoint is visible to the
-        // analytical scan with no re-materialization — one consistency class.
         let mut collection = filled(100);
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
@@ -1129,19 +971,16 @@ mod tests {
             .expect("emit");
         assert_eq!(projection.manifest().last_materialized_lsn(), 100);
 
-        // Commit one more row *after* the checkpoint.
         collection.append(101, row(101)).expect("append fresh");
 
         let scan = projection.analytical_scan(&collection, 101).expect("scan");
         assert_eq!(scan.len(), 101, "fresh row must be visible immediately");
         assert_eq!(scan.last().cloned().unwrap(), row(101));
-        // And the projection was NOT re-materialized to make it visible.
         assert_eq!(projection.manifest().last_materialized_lsn(), 100);
     }
 
     #[test]
     fn as_of_composes_by_pinning_a_historical_lsn() {
-        // AC (ADR §4): AS OF is just a historical pin.
         let collection = filled(200);
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
@@ -1161,10 +1000,6 @@ mod tests {
 
     #[test]
     fn historical_pin_before_projection_coverage_falls_back_to_row_path() {
-        // Issue #1770: a projection can retain only newer columnar coverage.
-        // An AS OF pin whose visible history starts before that coverage must
-        // answer from the row/time-travel path rather than returning only the
-        // retained columnar suffix plus tail.
         let collection = filled(300);
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
@@ -1196,7 +1031,6 @@ mod tests {
 
     #[test]
     fn manifest_entries_are_derived_and_checksummed_and_enveloped() {
-        // AC4: entries marked derived; chunks carry checksums + crypto envelope.
         let collection = filled(50);
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
@@ -1215,8 +1049,6 @@ mod tests {
             assert_ne!(entry.sealed_crc32, 0);
         }
 
-        // The stored bytes are the crypto envelope, not the raw RDCC frame:
-        // a wrong key fails the GCM tag check (envelope is real).
         let seg = &projection.segments[0];
         let wrong = ColumnarProjection::new(schema(), [9u8; 32]);
         let err = wrong
@@ -1232,7 +1064,6 @@ mod tests {
         projection
             .emit_at_checkpoint(&collection, 20, TranscodeBudget::default())
             .expect("emit");
-        // Flip a byte in the sealed segment; the manifest crc must catch it.
         let mut tampered = projection.segments[0].clone();
         tampered.sealed[0] ^= 0xFF;
         let err = projection
@@ -1246,8 +1077,6 @@ mod tests {
 
     #[test]
     fn transcoding_budget_completes_and_defers() {
-        // AC5: checkpoint completes even when the budget is exhausted;
-        // deferred rows are picked up by the next checkpoint.
         let collection = filled(1000);
         let mut projection = ColumnarProjection::new(schema(), KEY);
 
@@ -1264,15 +1093,10 @@ mod tests {
         assert_eq!(first.rows_deferred, 600);
         assert_eq!(projection.manifest().last_materialized_lsn(), 400);
 
-        // Even mid-budget, the scan is still complete and correct: the deferred
-        // tail is served by the row path.
         let mid = projection.analytical_scan(&collection, 1000).expect("scan");
         assert_eq!(mid, collection.row_scan(1000));
         assert_eq!(mid.len(), 1000);
 
-        // Each subsequent checkpoint transcodes another budget's worth; the
-        // deferred tail shrinks monotonically until it is drained. Every round
-        // completes, and the scan stays correct throughout.
         let mut rounds = 1;
         loop {
             let out = projection
@@ -1288,7 +1112,6 @@ mod tests {
                 break;
             }
         }
-        // 1000 rows / 400 per round → 3 checkpoints total.
         assert_eq!(rounds, 3);
         assert_eq!(projection.manifest().last_materialized_lsn(), 1000);
 
@@ -1298,7 +1121,6 @@ mod tests {
 
     #[test]
     fn size_floor_skips_tiny_materialization() {
-        // ADR §6: a tail below the floor is skipped, still fully visible.
         let collection = filled(3);
         let mut projection = ColumnarProjection::new(schema(), KEY);
         let budget = TranscodeBudget {
@@ -1312,7 +1134,6 @@ mod tests {
         assert!(outcome.floor_skipped);
         assert_eq!(outcome.segments_emitted, 0);
         assert_eq!(projection.manifest().last_materialized_lsn(), 0);
-        // Still correct: everything served by the row path.
         assert_eq!(
             projection.analytical_scan(&collection, 3).expect("scan"),
             collection.row_scan(3)
@@ -1321,7 +1142,6 @@ mod tests {
 
     #[test]
     fn drop_and_rebuild_is_repair() {
-        // ADR §1: repair is regenerate, not restore.
         let collection = filled(300);
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
@@ -1331,13 +1151,11 @@ mod tests {
 
         projection.drop_projection();
         assert_eq!(projection.manifest().segments().len(), 0);
-        // Reads keep working while un-materialized (pure row tail).
         assert_eq!(
             projection.analytical_scan(&collection, 300).expect("scan"),
             collection.row_scan(300)
         );
 
-        // Rebuild from the row log → identical scan.
         projection
             .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
             .expect("rebuild");
@@ -1354,8 +1172,6 @@ mod tests {
             .expect("emit");
         assert!(!projection.segments.is_empty());
 
-        // Simulate a backup/restore or operator cleanup that preserves truth
-        // but omits the derived segment files.
         projection.segments.clear();
 
         let scan = projection
@@ -1411,8 +1227,6 @@ mod tests {
         let total = 10_000u64;
         let collection = filled(total as i64);
         let mut projection = ColumnarProjection::new(schema(), KEY);
-        // Materialize 9,000 rows into 9 sealed segments of 1,000 rows, leaving
-        // 1,000 rows in the un-materialized tail to exercise both paths.
         projection
             .emit_at_checkpoint(
                 &collection,
@@ -1436,7 +1250,6 @@ mod tests {
             .expect("morsel analytical scan");
         assert_eq!(par, oracle);
 
-        // Historical AS OF pin mid-way through sealed segments also matches exactly.
         let as_of = 4_500u64;
         let par_hist = projection
             .morsel_analytical_scan(

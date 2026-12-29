@@ -1,5 +1,3 @@
-//! A cached answer belongs to the user and tenant who got it, and it ends when
-//! their rights change.
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
@@ -17,7 +15,6 @@ const ROOT: Caller = (None, "root", Role::Admin);
 const ANA: Caller = (None, "ana", Role::Write);
 const SECRET: &str = "SECRET77";
 
-/// The records as text, or the error.
 fn run(runtime: &RedDBRuntime, caller: Option<Caller>, sql: &str) -> Result<String, String> {
     struct Reset;
     impl Drop for Reset {
@@ -99,7 +96,6 @@ fn a_cached_answer_stays_with_its_user_and_tenant() {
         let runtime = runtime(&setup);
         let hits = runtime.result_cache_metrics().0;
         for sql in READS {
-            // Twice each, so the second answer can come from the cache.
             for (caller, own, other) in [
                 (first, "FIRST-ROW", "SECOND-ROW"),
                 (first, "FIRST-ROW", "SECOND-ROW"),
@@ -121,8 +117,6 @@ fn a_cached_answer_stays_with_its_user_and_tenant() {
     }
 }
 
-/// `WITHIN` is taken off before the statement runs, so two callers whom it
-/// names send the same text.
 #[test]
 fn a_cached_answer_stays_with_the_user_and_role_named_by_within() {
     for (using, named) in [
@@ -166,8 +160,6 @@ fn a_cached_answer_stays_with_the_user_and_role_named_by_within() {
     }
 }
 
-/// The key of a cached answer holds the text of the statement and the caller.
-/// Both are kept apart, whatever the text contains.
 #[test]
 fn every_caller_has_its_own_cached_answers() {
     for with_store in [false, true] {
@@ -202,8 +194,6 @@ fn every_caller_has_its_own_cached_answers() {
             ] {
                 for head in [String::new(), format!("{}\u{1e}", sql.len())] {
                     let imitation = format!("{head}{sql}{tail}");
-                    // A text that starts with a number can count as a
-                    // question that finds nothing.
                     let answer = run(&runtime, None, &imitation);
                     assert!(
                         !answer.as_ref().is_ok_and(|rows| rows.contains("-ROW")),
@@ -215,7 +205,6 @@ fn every_caller_has_its_own_cached_answers() {
     }
 }
 
-/// `ana` may read everything until the change.
 fn with_rights(mode: PolicyEnforcementMode, grants: &[&str]) -> RedDBRuntime {
     let runtime = runtime(&[
         "CREATE TABLE pay (id INT, salary TEXT)",
@@ -279,7 +268,6 @@ fn a_change_of_rights_counts_on_the_next_read() {
             TABLE,
             &["REVOKE SELECT ON TABLE pay FROM ana"],
         ),
-        // A first row policy, and a stricter one in its place.
         (
             PolicyOnly,
             by_policy,
@@ -300,7 +288,6 @@ fn a_change_of_rights_counts_on_the_next_read() {
             TABLE,
             &["DROP POLICY open ON pay"],
         ),
-        // The policy stays, and the table that it reads changes.
         (
             PolicyOnly,
             &[
@@ -312,7 +299,6 @@ fn a_change_of_rights_counts_on_the_next_read() {
             TABLE,
             &["INSERT INTO block (b_id) VALUES (1)"],
         ),
-        // A new mask on a field that already has values.
         (
             PolicyOnly,
             by_policy,

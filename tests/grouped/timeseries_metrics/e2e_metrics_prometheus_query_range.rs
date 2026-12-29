@@ -196,12 +196,10 @@ fn check_scrape_space_and_roundtrip() {
         })
         .unwrap();
     assert!(expected.is_empty());
-    // Include page allocation slack. The ungrouped fixture uses 448 bytes/sample.
     assert!(
         bytes > 0 && bytes <= count * 192,
         "{bytes} bytes for {count} samples"
     );
-    // Only a calibrated runner can enforce an absolute wall-clock floor.
     if let Some(minimum) = std::env::var_os("REDDB_METRICS_SCRAPE_MIN_SPS") {
         let minimum: u64 = minimum
             .to_str()
@@ -312,7 +310,6 @@ fn seed_sensors(rt: &RedDBRuntime) {
 
 fn write_late_sample(rt: &RedDBRuntime) {
     write_sensors(rt, "lab", vec![sample(21.5, SENSOR_START_MS + 1_000)]);
-    // A worker writes the replication log a moment after the answer.
     if let Some(primary) = rt.primary_replication() {
         primary
             .sync_durable_projections()
@@ -380,8 +377,6 @@ fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
 
     let dir = tempfile::tempdir().expect("temporary metrics directory");
     let path = dir.path().join("metrics.rdb");
-    // Exit the writer process so the reader opens the exact same paged file
-    // with no inherited locks, caches or runtime references.
     let writer = spawn_sealed_writer(&path);
     assert!(writer.success(), "writer process failed: {writer}");
     let reopened =
@@ -653,7 +648,6 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
         assert_eq!(lab_query(&primary), lab_expected("20"));
         primary.checkpoint().expect("release retired row root");
         if pager.validate_owned_pages(&[row_root]).is_ok() {
-            // Checkpoint metadata can consume the page again after retirement.
             let reclaimed = pager.read_page(row_root).expect("reused page");
             let kind = reclaimed.page_type().expect("reused page type");
             assert!(
@@ -810,8 +804,6 @@ fn prometheus_retention_retires_affected_sealed_batches() {
         let (pending, published) = pager.deferred_reclamation_pages().unwrap();
         for id in mixed_pages {
             if pending.contains(&id) || published.contains(&id) {
-                // Released by the first checkpoint, used by a tree, and
-                // replaced by the second: it waits again, as another page.
                 let page = pager.read_page(id).expect("page awaiting retirement");
                 assert_ne!(
                     page.page_type().unwrap(),
@@ -821,7 +813,6 @@ fn prometheus_retention_retires_affected_sealed_batches() {
                 continue;
             }
             if pager.validate_owned_pages(&[id]).is_ok() {
-                // The checkpoint can immediately reuse a released page for a tree.
                 let page = pager.read_page(id).expect("reused page");
                 let kind = page.page_type().unwrap();
                 assert!(

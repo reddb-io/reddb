@@ -1,5 +1,3 @@
-//! Legacy sidecar toggles cannot override the runtime single-database contract.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -10,7 +8,6 @@ use reddb::{
 };
 use std::sync::Mutex;
 
-// Serialises the two tests because they mutate a process-global toggle.
 static POLICY_GUARD: Mutex<()> = Mutex::new(());
 
 fn persistent_path(prefix: &str) -> support::TempDbFile {

@@ -1,16 +1,3 @@
-//! ADR 0046 / ADR 0089 edge synchronization engine.
-//!
-//! Provides the core server and device synchronization primitives shared across
-//! offline devices, optional redundant gateways, forwarding mesh peers, and
-//! receiving cloud nodes:
-//! - [`custody`]: Ed25519 custody receipt signing ([`CustodyAuthority`]) and
-//!   tier-separated eviction verification ([`CustodyTrustPolicy`]).
-//! - [`receiver`]: Atomic deduplicating, gap-tracking receiver state machine
-//!   ([`EdgeStreamStore`], [`InMemoryEdgeStore`], [`EdgeReceiver`]).
-//! - [`uploader`]: Resumable bounded uploader ([`EdgeUploader`]), Step 9
-//!   redundant gateway cluster ([`RedundantGatewayCluster`]), and Step 9
-//!   non-authorizing mesh peer relay ([`MeshPeerRelay`]).
-
 pub mod custody;
 pub mod receiver;
 pub mod uploader;

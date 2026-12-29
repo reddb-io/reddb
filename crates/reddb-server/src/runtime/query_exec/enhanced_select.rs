@@ -18,7 +18,6 @@ use super::{
 use crate::runtime::index_store::IndexStore;
 use crate::runtime::join_filter::ExistsEvaluator;
 
-/// The rows that `FROM` and `WHERE` give.
 pub(super) fn relational_inputs(
     db: &RedDB,
     query: &TableQuery,

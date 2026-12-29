@@ -1,43 +1,6 @@
-//! Red UI cluster status snapshot (#738).
-//!
-//! Aggregates deployment shape, runtime health, storage, WAL, system
-//! resources, and replication facts behind one stable contract so the
-//! UI can render a cluster status page from a single payload.
-//!
-//! Per the #738 thread-discussion decision, telemetry RedDB cannot
-//! reliably measure today is exposed as a structured
-//! `{ "available": false, "reason": "..." }` object — never fabricated
-//! and never silently absent. Renderers know the field exists and why
-//! it is empty without probing every other endpoint.
-//!
-//! The builder is a pure function over `ClusterStatusInputs` so
-//! handler wiring is trivial and contract tests can pin shape against
-//! synthetic fixtures (standalone, degraded primary, ...).
-//!
-//! ## Honesty rules
-//!
-//! * Fields whose value the engine *cannot* observe in this build are
-//!   `{ "available": false, "reason": "<short-token>" }`. Examples:
-//!   CPU%, RAM%, WAL bytes, request throughput / latency aggregates,
-//!   process container metadata, last-error capture — see #738 brief.
-//! * Fields the engine *can* observe but which are 0/missing for a
-//!   legitimate reason (e.g. `replica_count = 0` on a standalone)
-//!   keep their natural type, not `unavailable`. Absence of data is
-//!   different from inability to measure.
-//! * `replication.degraded` is `true` when apply health is one of
-//!   `stalled_gap`, `divergence`, `apply_error`. `false` on healthy /
-//!   standalone. `"unknown"` only when the apply pump has not run
-//!   yet (replica fresh attach with no health label).
-
 use crate::json::{Map, Value as JsonValue};
 use crate::runtime::node_load_telemetry::NodeLoadSnapshot;
 
-/// What the snapshot can see at one moment in time.
-///
-/// All fields are either captured values or `None` to mean
-/// "engine cannot measure". The presentation layer turns `None` into
-/// an `unavailable` envelope with a stable reason so the UI never
-/// sees a fabricated default.
 #[derive(Debug, Clone)]
 pub(crate) struct ClusterStatusInputs {
     pub(crate) snapshot_at_unix_ms: u64,
@@ -63,27 +26,16 @@ pub(crate) struct ClusterStatusInputs {
 
     pub(crate) replication: ReplicationSnapshot,
 
-    /// Query latency percentiles derived from the recorded histogram
-    /// substrate (#1241). `None` when no query has been sampled yet —
-    /// the field stays an honest `unavailable` envelope (§6) rather than
-    /// reporting a fabricated zero.
     pub(crate) latency: Option<LatencySample>,
 
-    /// Per-node load signals (#1245): active query gauge + connection churn
-    /// counters. `None` when no connection has been seen yet — the field
-    /// stays an honest `unavailable` envelope (§6).
     pub(crate) load: Option<NodeLoadSnapshot>,
 }
 
-/// Overall query latency percentiles for `/cluster/status`, derived from
-/// the cross-kind histogram rollup. Seconds.
 #[derive(Debug, Clone)]
 pub(crate) struct LatencySample {
     pub(crate) p50_seconds: f64,
     pub(crate) p95_seconds: f64,
     pub(crate) p99_seconds: f64,
-    /// Number of samples behind the percentiles, so the UI can show how
-    /// much the window is backed by.
     pub(crate) sample_count: u64,
 }
 
@@ -128,17 +80,9 @@ pub(crate) struct ConnectionSnapshot {
 
 #[derive(Debug, Clone)]
 pub(crate) struct StorageSnapshot {
-    /// `Some(bytes)` for file-backed runtimes where `fs::metadata`
-    /// returned a length, `None` for remote / in-memory or when the
-    /// runtime has no on-disk file at all.
     pub(crate) db_size_bytes: Option<u64>,
-    /// Total and caller-available bytes on the local volume, sampled together.
-    /// Other databases may share this volume.
     pub(crate) volume_bytes: Option<(u64, u64)>,
-    /// Bytes on disk per kind of file. Empty without a local database file.
     pub(crate) disk_used_bytes: Vec<(&'static str, u64)>,
-    /// Remote backend identifier (`s3`, `fs`, `http`, ...) when one
-    /// is configured. `None` for purely local storage.
     pub(crate) remote_backend: Option<String>,
     pub(crate) encryption_state: String,
     pub(crate) encryption_error: Option<String>,
@@ -158,33 +102,17 @@ pub(crate) struct SystemSnapshot {
     pub(crate) os: String,
     pub(crate) arch: String,
     pub(crate) hostname: String,
-    /// `Some(bytes)` only on platforms where the engine reads it
-    /// reliably (Linux). `None` everywhere else — the JSON envelope
-    /// will mark it `unavailable` with a `reason` rather than report
-    /// `0`.
     pub(crate) total_memory_bytes: Option<u64>,
     pub(crate) available_memory_bytes: Option<u64>,
-    /// Issue #1244 — whole-node CPU utilisation occupancy. `Measured` once
-    /// two samples establish a delta; `NotSampled` on a supported platform
-    /// before then; `Unsupported` where the engine cannot probe it.
     pub(crate) cpu_usage: OccupancyView,
-    /// Issue #1244 — whole-node RAM utilisation occupancy (used/total).
     pub(crate) ram_usage: OccupancyView,
 }
 
-/// Presentation-side view of a node occupancy gauge (#1244). Mirrors the
-/// runtime sampler's three honest states without coupling the presentation
-/// layer to the sampler type; the handler maps one to the other.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) enum OccupancyView {
-    /// Measured utilisation ratio in `0.0..=1.0`.
     Measured(f64),
-    /// Supported platform, but no measured value yet (CPU needs a delta).
-    /// The honest default — a snapshot built without an occupancy reading
-    /// reports "not sampled", never a fabricated zero.
     #[default]
     NotSampled,
-    /// Platform cannot measure this field.
     Unsupported,
 }
 
@@ -193,17 +121,8 @@ pub(crate) struct ReplicationSnapshot {
     pub(crate) role: ProcessRoleView,
     pub(crate) commit_policy: String,
     pub(crate) replicas: Vec<ReplicaView>,
-    /// Replica-side apply pump health label. `None` on standalone /
-    /// primary or when the apply pump has not run yet — the JSON
-    /// envelope distinguishes "ok" / "degraded" / "unknown".
     pub(crate) apply_health: Option<String>,
-    /// `(kind, count)` pairs sourced from
-    /// `runtime.replica_apply_error_counts()`.
     pub(crate) apply_errors: Vec<(String, u64)>,
-    /// Issue #1243 (PRD #1237 Phase B) — primary<->replica reconnects since
-    /// process start, from `runtime.replication_reconnects_count()`. Lets
-    /// the UI explain link instability instead of a last-error snapshot.
-    /// Rendered as a number on a replica; `not_applicable` elsewhere.
     pub(crate) reconnects_total: u64,
 }
 
@@ -217,9 +136,6 @@ pub(crate) struct ReplicaView {
     pub(crate) region: Option<String>,
 }
 
-/// Render a structured "cannot measure" envelope. Keeping the shape
-/// stable lets the UI write one renderer for every unavailable field
-/// instead of guessing per-call.
 pub(crate) fn unavailable_json(reason: &str) -> JsonValue {
     let mut object = Map::new();
     object.insert("available".to_string(), JsonValue::Bool(false));
@@ -227,10 +143,6 @@ pub(crate) fn unavailable_json(reason: &str) -> JsonValue {
     JsonValue::Object(object)
 }
 
-/// Render the query latency field (#1241). Honest by construction: with
-/// no recorded sample the field is the same `unavailable` envelope it was
-/// before this slice (`latency_not_sampled`); once real samples exist it
-/// carries the P50/P95/P99 derived from the histogram rollup.
 fn latency_json(sample: Option<&LatencySample>) -> JsonValue {
     let Some(sample) = sample else {
         return unavailable_json("latency_not_sampled");
@@ -257,10 +169,6 @@ fn latency_json(sample: Option<&LatencySample>) -> JsonValue {
     JsonValue::Object(object)
 }
 
-/// Render the node load field (#1245). Honest by construction: before any
-/// connection is seen the field is an `unavailable` envelope
-/// (`load_not_sampled`); once real samples exist it carries the three
-/// occupancy signals.
 fn load_json(snap: Option<&NodeLoadSnapshot>) -> JsonValue {
     let Some(snap) = snap else {
         return unavailable_json("load_not_sampled");
@@ -282,7 +190,6 @@ fn load_json(snap: Option<&NodeLoadSnapshot>) -> JsonValue {
     JsonValue::Object(object)
 }
 
-/// Build the `/cluster/status` payload from a captured snapshot.
 pub(crate) fn cluster_status_json(inputs: &ClusterStatusInputs) -> JsonValue {
     let mut object = Map::new();
 
@@ -321,9 +228,6 @@ pub(crate) fn cluster_status_json(inputs: &ClusterStatusInputs) -> JsonValue {
     object.insert("wal".to_string(), wal_json(&inputs.wal));
     object.insert("system".to_string(), system_json(&inputs.system));
 
-    // Fields that have no carrier in this build go through the
-    // honest `unavailable` envelope. Reasons are short stable tokens
-    // — change them only if you also change the renderer.
     object.insert(
         "throughput".to_string(),
         unavailable_json("throughput_not_sampled"),
@@ -364,8 +268,6 @@ fn deployment_json(inputs: &ClusterStatusInputs) -> JsonValue {
             ProcessRoleView::Unknown => unavailable_json("process_role_unknown"),
         },
     );
-    // Container / orchestrator metadata is not probed yet — the brief
-    // explicitly forbids fabricating it.
     object.insert(
         "container".to_string(),
         unavailable_json("container_metadata_not_probed"),
@@ -560,10 +462,6 @@ fn system_json(system: &SystemSnapshot) -> JsonValue {
     JsonValue::Object(object)
 }
 
-/// Render a node occupancy gauge (#1244). A measured value carries both the
-/// raw ratio (`0..=1`) and a convenience percent; the unmeasured states fall
-/// through to the stable `unavailable` envelope (§6) with a reason that
-/// distinguishes "no sample yet" from "platform cannot measure".
 fn occupancy_json(
     view: OccupancyView,
     not_sampled_reason: &str,
@@ -572,8 +470,6 @@ fn occupancy_json(
     match view {
         OccupancyView::Measured(ratio) => {
             let ratio = ratio.clamp(0.0, 1.0);
-            // Round the ratio to 4 decimals; percent is derived from the
-            // same rounded value so the two never disagree.
             let ratio = (ratio * 10_000.0).round() / 10_000.0;
             let mut object = Map::new();
             object.insert("available".to_string(), JsonValue::Bool(true));
@@ -646,11 +542,6 @@ fn replication_json(repl: &ReplicationSnapshot, current_lsn: u64) -> JsonValue {
         .collect();
     object.insert("replicas".to_string(), JsonValue::Array(replicas));
 
-    // apply_health: distinguish "ok", a known-degraded label, and
-    // the "no apply pump observed yet" case. Per-thread #738 we will
-    // not fabricate a green health on a non-replica process — return
-    // `"not_applicable"` so the UI knows the field is intentionally
-    // empty rather than measurement-unreachable.
     let (apply_health_json, degraded_json) = match repl.role {
         ProcessRoleView::Replica => match repl.apply_health.as_deref() {
             Some(label) => {
@@ -683,9 +574,6 @@ fn replication_json(repl: &ReplicationSnapshot, current_lsn: u64) -> JsonValue {
     }
     object.insert("apply_errors".to_string(), JsonValue::Object(errors_obj));
 
-    // Issue #1243 — reconnect count. Honest by role: a number on a replica
-    // (the loop that produces it ran), `not_applicable` on standalone /
-    // primary where there is no upstream link to reconnect to.
     let reconnects_json = match repl.role {
         ProcessRoleView::Replica => JsonValue::Number(repl.reconnects_total as f64),
         ProcessRoleView::Standalone | ProcessRoleView::Primary => {
@@ -700,11 +588,6 @@ fn replication_json(repl: &ReplicationSnapshot, current_lsn: u64) -> JsonValue {
 
 #[cfg(test)]
 mod tests {
-    //! #738 — contract tests for the Red UI cluster status snapshot.
-    //!
-    //! Each test pins the public envelope shape against a synthetic
-    //! `ClusterStatusInputs`. The two acceptance scenarios — standalone
-    //! and a degraded/partial-data fixture — both live here.
     use super::*;
 
     fn base_inputs() -> ClusterStatusInputs {
@@ -790,7 +673,6 @@ mod tests {
         let json = cluster_status_json(&base_inputs());
         let root = obj(&json);
 
-        // Top-level envelope shape.
         for key in [
             "snapshot_at_unix_ms",
             "version",
@@ -817,17 +699,14 @@ mod tests {
         assert_eq!(s(root.get("phase").unwrap()), "ready");
         assert_eq!(s(root.get("version").unwrap()), "0.0.0-test");
 
-        // Deployment shape + process role are known.
         let dep = obj(root.get("deployment").unwrap());
         assert_eq!(s(dep.get("shape").unwrap()), "server");
         assert_eq!(s(dep.get("process_role").unwrap()), "standalone");
-        // Container metadata is honestly unavailable.
         assert_eq!(
             unavail_reason(dep.get("container").unwrap()),
             "container_metadata_not_probed"
         );
 
-        // Transports.
         let tr = obj(root.get("transports").unwrap());
         let active = tr.get("active").and_then(JsonValue::as_array).unwrap();
         assert_eq!(active.len(), 1);
@@ -835,12 +714,10 @@ mod tests {
         assert_eq!(s(listener.get("transport").unwrap()), "http");
         assert_eq!(s(listener.get("bind_addr").unwrap()), "127.0.0.1:5000");
 
-        // Connections — measurable values keep their natural type.
         let conn = obj(root.get("connections").unwrap());
         assert_eq!(n(conn.get("active").unwrap()), 1.0);
         assert_eq!(n(conn.get("max").unwrap()), 50.0);
 
-        // Storage — file-backed, encryption_at_rest object present.
         let st = obj(root.get("storage").unwrap());
         assert_eq!(n(st.get("db_size_bytes").unwrap()), 4096.0);
         assert_eq!(n(st.get("volume_total_bytes").unwrap()), 50_000_000_000.0);
@@ -856,7 +733,6 @@ mod tests {
             "off"
         );
 
-        // WAL — current/last_archived numeric, bytes unavailable.
         let wal = obj(root.get("wal").unwrap());
         assert_eq!(n(wal.get("current_lsn").unwrap()), 100.0);
         assert_eq!(n(wal.get("archive_lag_records").unwrap()), 0.0);
@@ -865,7 +741,6 @@ mod tests {
             "wal_bytes_not_tracked"
         );
 
-        // System — total/available memory measurable, cpu/ram usage not.
         let sys = obj(root.get("system").unwrap());
         assert_eq!(n(sys.get("cpu_cores").unwrap()), 8.0);
         assert!(matches!(
@@ -881,7 +756,6 @@ mod tests {
             "ram_usage_not_sampled"
         );
 
-        // Throughput / latency / last_error are honest "unavailable".
         assert_eq!(
             unavail_reason(root.get("throughput").unwrap()),
             "throughput_not_sampled"
@@ -895,9 +769,6 @@ mod tests {
             "last_error_not_tracked"
         );
 
-        // Replication — standalone, zero replicas, apply_health
-        // "not_applicable" (the role-doesn't-have-an-apply-pump case),
-        // degraded=false.
         let repl = obj(root.get("replication").unwrap());
         assert_eq!(s(repl.get("role").unwrap()), "standalone");
         assert_eq!(s(repl.get("commit_policy").unwrap()), "local");
@@ -929,9 +800,6 @@ mod tests {
 
     #[test]
     fn cluster_status_degraded_replica_reports_degraded_true_and_unavailable_memory() {
-        // Replica with `stalled_gap` apply health, no memory probe
-        // (non-linux host), one observed replica peer with lag, and
-        // failed transport listener.
         let mut inputs = base_inputs();
         inputs.process_role = ProcessRoleView::Replica;
         inputs.system.total_memory_bytes = None;
@@ -964,22 +832,17 @@ mod tests {
         let json = cluster_status_json(&inputs);
         let root = obj(&json);
 
-        // Deployment / process role reflect the replica.
         let dep = obj(root.get("deployment").unwrap());
         assert_eq!(s(dep.get("process_role").unwrap()), "replica");
 
-        // Transports: failed listener carries a reason.
         let tr = obj(root.get("transports").unwrap());
         let failed = tr.get("failed").and_then(JsonValue::as_array).unwrap();
         assert_eq!(failed.len(), 1);
         assert_eq!(s(obj(&failed[0]).get("reason").unwrap()), "port_in_use");
 
-        // WAL — archive lag is non-zero.
         let wal = obj(root.get("wal").unwrap());
         assert_eq!(n(wal.get("archive_lag_records").unwrap()), 50.0);
 
-        // System — memory probe was unavailable on this host; the
-        // envelope reports it as `unavailable`, never `0`.
         let sys = obj(root.get("system").unwrap());
         assert_eq!(
             unavail_reason(sys.get("total_memory_bytes").unwrap()),
@@ -990,8 +853,6 @@ mod tests {
             "memory_probe_not_supported"
         );
 
-        // Replication — degraded apply health, real replicas array
-        // with lag, apply_errors map exposes both counters.
         let repl = obj(root.get("replication").unwrap());
         assert_eq!(s(repl.get("role").unwrap()), "replica");
         assert_eq!(s(repl.get("apply_health").unwrap()), "stalled_gap");
@@ -1003,22 +864,16 @@ mod tests {
         assert_eq!(replicas.len(), 1);
         let r0 = obj(&replicas[0]);
         assert_eq!(s(r0.get("id").unwrap()), "replica-a");
-        // lag_records = current_lsn - last_acked_lsn = 200 - 180 = 20.
         assert_eq!(n(r0.get("lag_records").unwrap()), 20.0);
         assert_eq!(s(r0.get("region").unwrap()), "us-east-1");
         let errs = obj(repl.get("apply_errors").unwrap());
         assert_eq!(n(errs.get("gap").unwrap()), 3.0);
         assert_eq!(n(errs.get("apply").unwrap()), 0.0);
-        // Issue #1243 — reconnect count rendered as a number on a replica.
         assert_eq!(n(repl.get("reconnects_total").unwrap()), 4.0);
     }
 
     #[test]
     fn cluster_status_unknown_role_marks_role_and_apply_health_unavailable() {
-        // Defensive: if the runtime cannot classify the process role
-        // (future "unknown" state) the envelope must surface
-        // `unavailable` for both `role` and `apply_health`, not silently
-        // default to "standalone".
         let mut inputs = base_inputs();
         inputs.process_role = ProcessRoleView::Unknown;
         inputs.replication.role = ProcessRoleView::Unknown;
@@ -1042,14 +897,12 @@ mod tests {
 
     #[test]
     fn latency_flips_from_unavailable_to_percentiles_once_sampled() {
-        // #1241 — with no sample the field stays the honest envelope.
         let json = cluster_status_json(&base_inputs());
         assert_eq!(
             unavail_reason(obj(&json).get("latency").unwrap()),
             "latency_not_sampled"
         );
 
-        // With a recorded sample it carries P50/P95/P99 + count.
         let mut inputs = base_inputs();
         inputs.latency = Some(LatencySample {
             p50_seconds: 0.01,
@@ -1071,8 +924,6 @@ mod tests {
 
     #[test]
     fn occupancy_measured_carries_ratio_and_percent() {
-        // #1244 — supported platform with real samples: cpu/ram flip from
-        // the honest envelope to measured values.
         let mut inputs = base_inputs();
         inputs.system.cpu_usage = OccupancyView::Measured(0.4237);
         inputs.system.ram_usage = OccupancyView::Measured(0.75);
@@ -1098,8 +949,6 @@ mod tests {
 
     #[test]
     fn occupancy_not_sampled_is_honest_envelope() {
-        // #1244 — supported platform, no measured value yet (CPU needs a
-        // delta; the no-sample-yet branch).
         let json = cluster_status_json(&base_inputs());
         let sys = obj(obj(&json).get("system").unwrap());
         assert_eq!(
@@ -1114,8 +963,6 @@ mod tests {
 
     #[test]
     fn occupancy_unsupported_platform_is_honest_envelope() {
-        // #1244 — platform that cannot probe occupancy keeps the
-        // `{ available: false, reason }` envelope with a distinct reason.
         let mut inputs = base_inputs();
         inputs.system.cpu_usage = OccupancyView::Unsupported;
         inputs.system.ram_usage = OccupancyView::Unsupported;
@@ -1133,15 +980,12 @@ mod tests {
 
     #[test]
     fn load_flips_from_unavailable_to_counters_once_connected() {
-        // #1245 — with no activity the field stays the honest envelope.
         let json = cluster_status_json(&base_inputs());
         assert_eq!(
             unavail_reason(obj(&json).get("load").unwrap()),
             "load_not_sampled"
         );
 
-        // With recorded connects/disconnects + active queries it carries
-        // the three occupancy signals.
         let mut inputs = base_inputs();
         inputs.load = Some(NodeLoadSnapshot {
             active_queries: 3,

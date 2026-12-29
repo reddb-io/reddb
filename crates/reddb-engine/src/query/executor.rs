@@ -1,18 +1,9 @@
-//! Query Executor for RedDB
-//!
-//! Executes query plans against the storage engine, applying filters,
-//! sorting, and limits to produce results.
-
 use super::filter::Filter;
 use super::filter_compiled::CompiledFilter;
 use super::sort::{OrderBy, QueryLimits};
 use reddb_types::{Row, Value};
 use std::collections::HashMap;
 
-/// Build a `column name → slot index` map from the executor's
-/// columns Vec. Used by [`MemoryExecutor`] to compile filters once
-/// per query against the table's schema instead of doing a linear
-/// `columns.iter().position()` per predicate per row.
 #[inline]
 fn build_schema_index(columns: &[String]) -> HashMap<String, usize> {
     columns
@@ -22,21 +13,15 @@ fn build_schema_index(columns: &[String]) -> HashMap<String, usize> {
         .collect()
 }
 
-/// Query result set
 #[derive(Debug, Clone)]
 pub struct QueryResult {
-    /// Column names
     pub columns: Vec<String>,
-    /// Result rows
     pub rows: Vec<Row>,
-    /// Total rows before limits (if known)
     pub total_count: Option<usize>,
-    /// Execution statistics
     pub stats: QueryStats,
 }
 
 impl QueryResult {
-    /// Create empty result
     pub fn empty() -> Self {
         Self {
             columns: Vec::new(),
@@ -46,7 +31,6 @@ impl QueryResult {
         }
     }
 
-    /// Create from rows
     pub fn from_rows(columns: Vec<String>, rows: Vec<Row>) -> Self {
         let count = rows.len();
         Self {
@@ -57,28 +41,23 @@ impl QueryResult {
         }
     }
 
-    /// Get row count
     pub fn len(&self) -> usize {
         self.rows.len()
     }
 
-    /// Check if empty
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 
-    /// Get a column index by name
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c == name)
     }
 
-    /// Get value from a row by column name
     pub fn get_value(&self, row_idx: usize, column: &str) -> Option<&Value> {
         let col_idx = self.column_index(column)?;
         self.rows.get(row_idx)?.get(col_idx)
     }
 
-    /// Iterate over rows with column access
     pub fn iter_rows(&self) -> impl Iterator<Item = RowView<'_>> {
         self.rows.iter().map(|row| RowView {
             columns: &self.columns,
@@ -87,64 +66,46 @@ impl QueryResult {
     }
 }
 
-/// View of a single row with column name access
 pub struct RowView<'a> {
     columns: &'a [String],
     row: &'a Row,
 }
 
 impl<'a> RowView<'a> {
-    /// Get value by column name
     pub fn get(&self, column: &str) -> Option<&Value> {
         let idx = self.columns.iter().position(|c| c == column)?;
         self.row.get(idx)
     }
 
-    /// Get value by index
     pub fn get_index(&self, idx: usize) -> Option<&Value> {
         self.row.get(idx)
     }
 
-    /// Get all values
     pub fn values(&self) -> &[Value] {
         self.row.values()
     }
 }
 
-/// Query execution statistics
 #[derive(Debug, Clone, Default)]
 pub struct QueryStats {
-    /// Rows scanned
     pub rows_scanned: usize,
-    /// Rows matched filter
     pub rows_matched: usize,
-    /// Rows returned
     pub rows_returned: usize,
-    /// Execution time in microseconds
     pub execution_time_us: u64,
-    /// Index used (if any)
     pub index_used: Option<String>,
 }
 
-/// Query plan representing a query to execute
 #[derive(Debug, Clone)]
 pub struct QueryPlan {
-    /// Table to query
     pub table: String,
-    /// Columns to select (empty = all)
     pub columns: Vec<String>,
-    /// Filter conditions
     pub filter: Option<Filter>,
-    /// Ordering
     pub order_by: OrderBy,
-    /// Limits
     pub limits: QueryLimits,
-    /// Whether to count total rows
     pub count_total: bool,
 }
 
 impl QueryPlan {
-    /// Create a new query plan for a table
     pub fn new(table: impl Into<String>) -> Self {
         Self {
             table: table.into(),
@@ -156,13 +117,11 @@ impl QueryPlan {
         }
     }
 
-    /// Select specific columns
     pub fn select(mut self, columns: Vec<String>) -> Self {
         self.columns = columns;
         self
     }
 
-    /// Add a filter
     pub fn filter(mut self, filter: Filter) -> Self {
         self.filter = Some(match self.filter {
             Some(existing) => existing.and_filter(filter),
@@ -171,122 +130,96 @@ impl QueryPlan {
         self
     }
 
-    /// Add ordering
     pub fn order_by(mut self, order: OrderBy) -> Self {
         self.order_by = order;
         self
     }
 
-    /// Set limit
     pub fn limit(mut self, n: usize) -> Self {
         self.limits = self.limits.limit(n);
         self
     }
 
-    /// Set offset
     pub fn offset(mut self, n: usize) -> Self {
         self.limits = self.limits.offset(n);
         self
     }
 
-    /// Enable total count
     pub fn with_total_count(mut self) -> Self {
         self.count_total = true;
         self
     }
 }
 
-/// Query builder for fluent API
 #[derive(Debug, Clone)]
 pub struct Query {
     plan: QueryPlan,
 }
 
 impl Query {
-    /// Create SELECT query for a table
     pub fn select(table: impl Into<String>) -> Self {
         Self {
             plan: QueryPlan::new(table),
         }
     }
 
-    /// Select specific columns
     pub fn columns(mut self, columns: Vec<impl Into<String>>) -> Self {
         self.plan.columns = columns.into_iter().map(|c| c.into()).collect();
         self
     }
 
-    /// Add WHERE filter
     pub fn filter(mut self, filter: Filter) -> Self {
         self.plan = self.plan.filter(filter);
         self
     }
 
-    /// Add ORDER BY ascending
     pub fn order_by_asc(mut self, column: impl Into<String>) -> Self {
         self.plan.order_by = self.plan.order_by.asc(column);
         self
     }
 
-    /// Add ORDER BY descending
     pub fn order_by_desc(mut self, column: impl Into<String>) -> Self {
         self.plan.order_by = self.plan.order_by.desc(column);
         self
     }
 
-    /// Set LIMIT
     pub fn limit(mut self, n: usize) -> Self {
         self.plan = self.plan.limit(n);
         self
     }
 
-    /// Set OFFSET
     pub fn offset(mut self, n: usize) -> Self {
         self.plan = self.plan.offset(n);
         self
     }
 
-    /// Enable total count
     pub fn with_total_count(mut self) -> Self {
         self.plan = self.plan.with_total_count();
         self
     }
 
-    /// Get the query plan
     pub fn plan(self) -> QueryPlan {
         self.plan
     }
 }
 
-/// Query executor trait
 pub trait QueryExecutor {
-    /// Execute a query plan
     fn execute(&self, plan: &QueryPlan) -> Result<QueryResult, QueryError>;
 
-    /// Count rows matching filter
     fn count(&self, table: &str, filter: Option<&Filter>) -> Result<usize, QueryError>;
 
-    /// Check if table exists
     fn table_exists(&self, table: &str) -> bool;
 
-    /// Get table column names
     fn table_columns(&self, table: &str) -> Option<Vec<String>>;
 }
 
-/// Query execution error
 #[derive(Debug, Clone)]
 pub enum QueryError {
-    /// Table not found
     TableNotFound(String),
-    /// Column not found
     ColumnNotFound(String),
-    /// Invalid filter
     InvalidFilter(String),
-    /// Type mismatch
     TypeMismatch(String),
-    /// Storage error
     StorageError(String),
-    /// Query timeout
     Timeout,
 }
 
@@ -305,26 +238,21 @@ impl std::fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
-/// In-memory query executor for testing and simple use cases
 pub struct MemoryExecutor {
-    /// Tables: name -> (columns, rows)
     tables: HashMap<String, (Vec<String>, Vec<Row>)>,
 }
 
 impl MemoryExecutor {
-    /// Create a new memory executor
     pub fn new() -> Self {
         Self {
             tables: HashMap::new(),
         }
     }
 
-    /// Add a table
     pub fn add_table(&mut self, name: impl Into<String>, columns: Vec<String>, rows: Vec<Row>) {
         self.tables.insert(name.into(), (columns, rows));
     }
 
-    /// Insert a row
     pub fn insert(&mut self, table: &str, row: Row) -> bool {
         if let Some((_, rows)) = self.tables.get_mut(table) {
             rows.push(row);
@@ -334,7 +262,6 @@ impl MemoryExecutor {
         }
     }
 
-    /// Get value from row by column index
     fn get_row_value(&self, row: &Row, columns: &[String], column: &str) -> Value {
         if let Some(idx) = columns.iter().position(|c| c == column) {
             row.get(idx).cloned().unwrap_or(Value::Null)
@@ -354,7 +281,6 @@ impl QueryExecutor for MemoryExecutor {
     fn execute(&self, plan: &QueryPlan) -> Result<QueryResult, QueryError> {
         let start = crate::clock::Instant::now();
 
-        // Get table
         let (columns, rows) = self
             .tables
             .get(&plan.table)
@@ -365,20 +291,11 @@ impl QueryExecutor for MemoryExecutor {
             ..Default::default()
         };
 
-        // Compile the filter ONCE before the row loop. This resolves
-        // every `column name → slot index` lookup at compile time
-        // (no per-row `columns.iter().position(|c| c == col)` linear
-        // scan) and produces a flat opcode list that the hot loop
-        // walks without recursion or closure indirection. Falls
-        // back to the legacy walker only when the filter references
-        // a column that isn't in the table — which is a query bug
-        // the executor would have surfaced anyway.
         let compiled_filter = plan.filter.as_ref().and_then(|f| {
             let schema = build_schema_index(columns);
             CompiledFilter::compile(f, &schema).ok()
         });
 
-        // Filter rows
         let mut matched_rows: Vec<Row> = rows
             .iter()
             .filter(|row| match (&compiled_filter, &plan.filter) {
@@ -402,29 +319,24 @@ impl QueryExecutor for MemoryExecutor {
             None
         };
 
-        // Sort
         if !plan.order_by.is_empty() {
             plan.order_by.sort_rows(&mut matched_rows, |row, col| {
                 self.get_row_value(row, columns, col)
             });
         }
 
-        // Apply limits
         let result_rows = plan.limits.apply(matched_rows);
         stats.rows_returned = result_rows.len();
 
-        // Select columns
         let result_columns = if plan.columns.is_empty() {
             columns.clone()
         } else {
-            // Validate columns exist
             for col in &plan.columns {
                 if !columns.contains(col) {
                     return Err(QueryError::ColumnNotFound(col.clone()));
                 }
             }
 
-            // Project rows to selected columns
             let col_indices: Vec<usize> = plan
                 .columns
                 .iter()
@@ -469,8 +381,6 @@ impl QueryExecutor for MemoryExecutor {
             .get(table)
             .ok_or_else(|| QueryError::TableNotFound(table.to_string()))?;
 
-        // Compile once before the count loop — same pattern as
-        // execute(). See filter_compiled.rs for the algorithm.
         let compiled = filter.and_then(|f| {
             let schema = build_schema_index(columns);
             CompiledFilter::compile(f, &schema).ok()
@@ -588,7 +498,7 @@ mod tests {
 
         let result = executor.execute(&plan).unwrap();
 
-        assert_eq!(result.len(), 3); // Alice, Charlie, Eve
+        assert_eq!(result.len(), 3);
     }
 
     #[test]
@@ -599,7 +509,7 @@ mod tests {
 
         let result = executor.execute(&plan).unwrap();
 
-        assert_eq!(result.len(), 2); // Charlie (35), Eve (32)
+        assert_eq!(result.len(), 2);
     }
 
     #[test]
@@ -615,7 +525,7 @@ mod tests {
 
         let result = executor.execute(&plan).unwrap();
 
-        assert_eq!(result.len(), 3); // Alice (30), Charlie (35), Eve (32)
+        assert_eq!(result.len(), 3);
     }
 
     #[test]
@@ -626,7 +536,6 @@ mod tests {
 
         let result = executor.execute(&plan).unwrap();
 
-        // Should be ordered: Bob (25), Diana (28), Alice (30), Eve (32), Charlie (35)
         assert_eq!(
             result.get_value(0, "name"),
             Some(&Value::text("Bob".to_string()))
@@ -676,7 +585,7 @@ mod tests {
 
         let result = executor.execute(&plan).unwrap();
 
-        assert_eq!(result.len(), 3); // Skip first 2
+        assert_eq!(result.len(), 3);
         assert_eq!(result.get_value(0, "id"), Some(&Value::Integer(3)));
     }
 

@@ -1,14 +1,3 @@
-//! Repro for `mixed_workload_indexed` mini-duel failure: post-CREATE-INDEX
-//! inserts go missing from filtered queries.
-//!
-//! Scenario:
-//!   1. Insert N rows
-//!   2. CREATE INDEX
-//!   3. Insert N more rows (single-row INSERT)
-//!   4. Query WHERE col = X AND col2 > Y
-//!
-//! Expect: all 2N rows considered; bench reports about half are missing.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -18,9 +7,6 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use std::sync::Arc;
 
-/// Insert one row through the same `create_rows_batch` entry that the
-/// wire layer's MSG_BULK_INSERT_BINARY (0x06) reaches. This is the
-/// path `mixed_workload_indexed`'s `insert_one` exercises.
 fn create_one_via_port(rt: &RedDBRuntime, id: u32, age: u32, city: &str) {
     let collection = "users".to_string();
     let row = CreateRowInput {
@@ -108,9 +94,6 @@ fn post_create_index_inserts_visible_to_filtered_query() {
         .unwrap();
     }
 
-    // Ground truth: 100 rows total, all city=NYC.
-    // age > 30 → ages 31..=49 → for each i, age = 20 + (i%30).
-    //   age > 30 means (i%30) > 10, i.e. (i%30) in 11..=29 → 19 values per 30.
     let mut expected = 0u32;
     for i in 0..100u32 {
         let age = 20 + (i % 30);
@@ -210,13 +193,6 @@ fn post_create_index_update_keeps_index_in_sync() {
     );
 }
 
-/// Closer mirror of the bench `mixed_workload_indexed` shape: bulk-
-/// seed N/2 rows via the prevalidated columnar path, CREATE INDEX,
-/// then drip-feed N/2 single rows via `create_rows_batch` (the entry
-/// for MSG_BULK_INSERT_BINARY non-prevalidated, which is what the
-/// adapter's `insert_one` uses). Larger N exercises segment rotation
-/// boundaries where the position-based `flat_entities` access used
-/// to corrupt post-CREATE-INDEX entity lookups.
 #[test]
 fn post_create_index_inserts_at_scale_keeps_index_fresh() {
     let p = support::temp_db_file("scale-repro");
@@ -231,7 +207,6 @@ fn post_create_index_inserts_at_scale_keeps_index_fresh() {
     let city_for = |i: u32| CITIES[(i as usize) % CITIES.len()];
     let age_for = |i: u32| 20 + (i % 30);
 
-    // Bench seeds in 1000-row chunks via prevalidated.
     const CHUNK: u32 = 1000;
     let mut next_id = 0u32;
     while next_id < N / 2 {
@@ -267,8 +242,6 @@ fn post_create_index_inserts_at_scale_keeps_index_fresh() {
     let total = rt.execute_query("SELECT * FROM users").unwrap();
     assert_eq!(total.result.records.len(), N as usize, "all rows present");
 
-    // Per-city counts must match — the bench generates queries per
-    // city + min_age and validates against the full dataset.
     for city in CITIES {
         let mut expected_eq = 0u32;
         let mut expected_filtered = 0u32;
@@ -305,10 +278,6 @@ fn post_create_index_inserts_at_scale_keeps_index_fresh() {
     }
 }
 
-/// Mirror of the bench `reddb_wire` `insert_one` path: single-row
-/// MSG_BULK_INSERT_BINARY_PREVALIDATED via
-/// `create_rows_batch_prevalidated_columnar`. This is the path
-/// `mixed_workload_indexed` exercises.
 #[test]
 fn post_create_index_inserts_via_prevalidated_columnar_keeps_index_fresh() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();

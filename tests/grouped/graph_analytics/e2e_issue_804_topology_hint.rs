@@ -1,15 +1,3 @@
-//! End-to-end tests for the Tier-3 spectral layout hint on
-//! `GET /v1/topology/graph` (#804).
-//!
-//! Covers the acceptance criteria layered on top of #803:
-//!   - `build_graph_doc(.., include_hint = true)` surfaces a normalised
-//!     `hint.{x,y}` per node, and the JSON document carries it (AC2);
-//!   - identical clusters across a server restart produce byte-identical hints
-//!     — the embedding is deterministic, no random initialisation (AC1/AC3);
-//!   - the hint is non-authoritative and optional: with `include_hint = false`
-//!     no node carries a hint and the JSON `hint` field is omitted entirely
-//!     (AC5 — clients may ignore it).
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -26,8 +14,6 @@ fn member(addr: &str, role: topo::MemberRole, healthy: bool, lsn: u64) -> topo::
     }
 }
 
-/// 4-node cluster with a real layout to exercise: primary + two reachable
-/// replicas + one unreachable replica (its own island).
 fn cluster() -> Vec<topo::ClusterMember> {
     vec![
         member("primary:5050", topo::MemberRole::Primary, true, 100),
@@ -39,7 +25,6 @@ fn cluster() -> Vec<topo::ClusterMember> {
 
 #[test]
 fn hint_is_surfaced_per_node_and_normalised() {
-    // AC2: every node carries a normalised [0,1]² hint when enabled.
     let db = PersistentDbPath::new("issue_804_surface");
     let rt = db.open_runtime();
     let outcome = topo::refresh(&rt, &cluster()).expect("refresh topology");
@@ -59,7 +44,6 @@ fn hint_is_surfaced_per_node_and_normalised() {
         );
     }
 
-    // The JSON document exposes the hint object too.
     let json = doc.to_json();
     let node0 = json["nodes"].as_array().expect("nodes array")[0]
         .as_object()
@@ -69,9 +53,6 @@ fn hint_is_surfaced_per_node_and_normalised() {
 
 #[test]
 fn identical_cluster_across_reload_yields_identical_hints() {
-    // AC1/AC3: determinism — reopen the same persistent path, re-materialise the
-    // same topology, and the per-node hints must be byte-identical (no random
-    // initialisation; same seed every time).
     let db = PersistentDbPath::new("issue_804_determinism");
 
     let first: Vec<(String, (f64, f64))> = {
@@ -88,7 +69,6 @@ fn identical_cluster_across_reload_yields_identical_hints() {
             .collect()
     };
 
-    // Restart: a fresh runtime over the same WAL-backed store.
     let rt = db.open_runtime();
     let outcome = topo::refresh(&rt, &cluster()).expect("second refresh");
     let doc = topo::build_graph_doc(&rt, outcome.cache_status(), true).expect("second graph doc");
@@ -109,9 +89,6 @@ fn identical_cluster_across_reload_yields_identical_hints() {
 
 #[test]
 fn hint_is_optional_and_omitted_when_disabled() {
-    // AC5: the hint is non-authoritative and optional. With it disabled, no node
-    // carries a hint and the JSON `hint` field is absent — a client that ignores
-    // hints sees the unchanged PRD #794 shape.
     let db = PersistentDbPath::new("issue_804_optional");
     let rt = db.open_runtime();
     let outcome = topo::refresh(&rt, &cluster()).expect("refresh topology");

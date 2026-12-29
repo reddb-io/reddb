@@ -1,8 +1,3 @@
-//! End-to-end coverage for non-recursive CTEs (#41).
-//!
-//! Verifies that `WITH x AS (...) SELECT ... FROM x` returns the same
-//! rows as the equivalent un-CTE'd query.
-
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -64,7 +59,6 @@ fn cte_single_reference_filters_through_inlined_subquery() {
         )
         .unwrap();
 
-    // 3 active users (alice, carol, dave)
     assert_eq!(
         r.result.records.len(),
         3,
@@ -87,7 +81,6 @@ fn cte_chained_definitions_resolve_in_declaration_order() {
         )
         .unwrap();
 
-    // active = {alice (30), carol (41), dave (22)}; age<30 → dave
     assert_eq!(
         r.result.records.len(),
         1,
@@ -118,11 +111,6 @@ fn cte_referenced_from_inside_join() {
         )
         .unwrap();
 
-    // active = {alice, carol, dave}; the JOIN ANY here is just to
-    // exercise the parser plumbing — we only assert that the CTE
-    // resolves into the join's left side and the query parses.
-    // Recordset shape varies by JOIN ANY semantics; no row count
-    // assertion past "did not error".
     let _ = r;
 }
 
@@ -138,7 +126,6 @@ fn explain_renders_cte_marker_node_per_named_cte() {
         )
         .unwrap();
 
-    // Find the synthetic CteScan row prepended by `explain_as_rows`.
     let cte_row = r
         .result
         .records

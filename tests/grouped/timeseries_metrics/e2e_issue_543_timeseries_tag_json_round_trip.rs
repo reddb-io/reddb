@@ -1,19 +1,3 @@
-//! Issue #543 — Time-series: tag JSON round-trip.
-//!
-//! Tags on a time-series point must come back out of the engine as
-//! real JSON values, not stringified placeholders. The brief asks for
-//! parity between the SQL surface and the HTTP `/query` envelope, and
-//! a regression test covering a representative tag payload (mixed
-//! scalars + nested object + array).
-//!
-//! Prior to this slice the runtime collapsed every tag value into a
-//! `String` on the way in and re-wrapped each one as a JSON string on
-//! the way out, so a payload like `{port: 8080, active: true,
-//! roles: ['edge', 'cache']}` came back as
-//! `{"port":"8080","active":"true","roles":"[\"edge\",\"cache\"]"}`.
-//! Those quoted-number and stringified-array shapes are exactly the
-//! "placeholder strings" user-story 26 calls out as broken.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -187,15 +171,12 @@ fn http_query_tags_match_sql_shape() {
     assert_eq!(records.len(), 1, "expected one row, got {records:?}");
     let row = &records[0];
 
-    // HTTP exposes the per-row fields under `values`.
     let tags_value = row
         .get("values")
         .and_then(|v| v.get("tags"))
         .or_else(|| row.get("tags"))
         .unwrap_or_else(|| panic!("tags column missing from HTTP row: {row}"));
 
-    // Re-parse through reddb::json so the type-level assertion helper
-    // in this file can run against both surfaces.
     let parsed: JsonValue = reddb::json::from_str(&tags_value.to_string())
         .unwrap_or_else(|err| panic!("HTTP tags must be valid JSON: {err}"));
     assert_representative_payload(&parsed);

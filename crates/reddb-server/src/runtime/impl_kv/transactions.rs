@@ -16,8 +16,6 @@ impl KvAtomicOps<'_> {
         Ok(())
     }
 
-    /// Callbacks run under the pending-write read guard and must not re-enter
-    /// transaction writes. Selectors retain one payload instead of cloning a Vec.
     pub(super) fn visit_pending_vault_entries(
         &self,
         collection: &str,
@@ -65,7 +63,6 @@ impl KvAtomicOps<'_> {
         }
         entity.ensure_table_logical_id();
         let manager = self.runtime.snapshot_manager();
-        // `prepare_pending_vault_writes` stores the rows and reports the change.
         let transaction_xid = self.runtime.current_xid().map(OpenXid::for_bookkeeping);
         let writer_xid = transaction_xid.unwrap_or_else(|| manager.begin());
         entity.set_xmin(writer_xid);
@@ -95,9 +92,6 @@ impl KvAtomicOps<'_> {
             return Ok(entry);
         }
 
-        // Publication stays under vault_publication_lock until the WAL batch and
-        // MVCC commit both complete. A reader with an earlier snapshot sees
-        // the previous version even while these records are being inserted.
         crate::storage::UnifiedStore::begin_deferred_store_wal_capture();
         let stored = self.runtime.store_vault_write(&mut write);
         let actions = crate::storage::UnifiedStore::take_deferred_store_wal_capture();
@@ -198,8 +192,6 @@ impl RedDBRuntime {
         if writes.is_empty() {
             return Ok(());
         }
-        // TransactionState removes the context before prepare, so this is a
-        // fresh committed view without the connection's staged overlay.
         let _snapshot_guard = CurrentSnapshotGuard::install(self.vault_write_snapshot()?);
         let mut checked = std::collections::HashSet::new();
         let mut write_set = std::collections::HashSet::new();
@@ -245,8 +237,6 @@ impl RedDBRuntime {
                 self.snapshot_manager()
                     .will_change(context.xid, &write.collection);
                 write.entity.set_xmin(context.xid);
-                // Track partial application too: an insert can fail after its
-                // in-memory update and still needs removing on commit failure.
                 self.inner
                     .pending_vault_writes
                     .write()
@@ -309,7 +299,6 @@ impl RedDBRuntime {
     }
 
     fn remove_applied_vault_writes(&self, writes: &[PendingVaultWrite]) -> RedDBResult<()> {
-        // These live-only rows never entered pager trees or a committed WAL.
         let store = self.inner.db.snapshot().store();
         for write in writes.iter().filter(|write| write.applied) {
             if let Some(manager) = store.get_collection(&write.collection) {
@@ -445,8 +434,6 @@ mod tests {
                     .transaction_state
                     .commit(121, |context| -> RedDBResult<()> {
                         runtime.prepare_pending_vault_writes(121, context)?;
-                        // Exercise both an incidental pager flush and a full checkpoint
-                        // exactly after materialization, before COMMIT's WAL append.
                         runtime
                             .inner
                             .db

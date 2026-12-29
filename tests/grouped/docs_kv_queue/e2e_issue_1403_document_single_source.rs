@@ -1,14 +1,3 @@
-// Issue #1403 — DOCUMENT single source of truth (PRD-1398 / ADR-0063).
-//
-// With the `storage.binary_document_body` flag on, the body IS the document:
-//   - Document writes no longer materialise promoted columns (only `body`).
-//   - A `WHERE` on a top-level field resolves via the index (when one exists)
-//     or by reading the body; projections offset-read the field from the body.
-//   - Versioned (MVCC, ADR-0014) documents stay correct, including `AS OF`.
-//
-// Everything here is exercised through the high-level RQL seam
-// (`RedDBRuntime::execute_query`), the same surface every client speaks.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -20,7 +9,6 @@ use reddb::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
-/// In-memory runtime with the single-source binary body enabled.
 fn binary_runtime() -> RedDBRuntime {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     rt.execute_query("SET CONFIG storage.binary_document_body = true")
@@ -35,8 +23,6 @@ fn insert(rt: &RedDBRuntime, collection: &str, body_json: &str) {
     .unwrap_or_else(|err| panic!("insert {body_json}: {err:?}"));
 }
 
-/// The set of distinct stored column names across every row of `collection`.
-/// Promoted columns, if materialised, would show up here next to `body`.
 fn stored_columns(rt: &RedDBRuntime, collection: &str) -> BTreeSet<String> {
     let page = rt
         .scan_collection(collection, None, 10_000)
@@ -67,7 +53,6 @@ fn as_int(value: Option<&Value>) -> i64 {
     }
 }
 
-/// Run `sql` and collect the text column `col` from every record, in order.
 fn texts(rt: &RedDBRuntime, sql: &str, col: &str) -> Vec<String> {
     rt.execute_query(sql)
         .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
@@ -88,10 +73,6 @@ fn body_bytes(rt: &RedDBRuntime, collection: &str) -> Vec<u8> {
         other => panic!("expected document body bytes, got {other:?}"),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Acceptance: writes no longer materialise promoted columns.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn default_writes_binary_single_source_documents() {
@@ -168,11 +149,6 @@ fn live_predicates_read_binary_body_not_stale_materialised_columns() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Acceptance: WHERE resolves from the body (no index needed); projections
-// offset-read the field from the body.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn bare_filter_and_projection_resolve_through_the_body() {
     let rt = binary_runtime();
@@ -181,8 +157,6 @@ fn bare_filter_and_projection_resolve_through_the_body() {
     insert(&rt, "docs", r#"{"name":"bob","score":10}"#);
     insert(&rt, "docs", r#"{"name":"carol","score":50}"#);
 
-    // Equality filter on a bare promoted field, with NO index — must read the
-    // value straight from the body.
     assert_eq!(
         texts(&rt, "SELECT name FROM docs WHERE score = 30", "name"),
         vec!["alice"],
@@ -192,7 +166,6 @@ fn bare_filter_and_projection_resolve_through_the_body() {
         "a non-matching predicate returns nothing"
     );
 
-    // Projection of bare promoted fields comes from the body by offset-read.
     let rows = rt
         .execute_query("SELECT name, score FROM docs WHERE name = 'carol'")
         .expect("project");
@@ -200,7 +173,6 @@ fn bare_filter_and_projection_resolve_through_the_body() {
     assert_eq!(as_text(rows.result.records[0].get("name")), "carol");
     assert_eq!(as_int(rows.result.records[0].get("score")), 50);
 
-    // SELECT * expands the promoted columns back out of the body.
     let star = rt
         .execute_query("SELECT * FROM docs WHERE name = 'alice'")
         .expect("star");
@@ -208,11 +180,6 @@ fn bare_filter_and_projection_resolve_through_the_body() {
     assert_eq!(as_text(row.get("name")), "alice");
     assert_eq!(as_int(row.get("score")), 30);
 }
-
-// ---------------------------------------------------------------------------
-// Acceptance: range / ORDER BY route through the ordered (BTREE) index, which
-// is backed by the body — and the body stays the single source of truth.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn range_and_order_by_route_through_the_ordered_index() {
@@ -253,18 +220,11 @@ fn range_and_order_by_route_through_the_ordered_index() {
         vec!["carol", "alice", "dave", "bob"],
     );
 
-    // The index is an accelerator, not a second copy of the data: still no
-    // promoted columns on disk.
     assert!(
         !stored_columns(&rt, "docs").contains("score"),
         "indexed field must still live only in the body"
     );
 }
-
-// ---------------------------------------------------------------------------
-// Acceptance: UPDATE keeps the body the single source of truth and refreshes
-// the body-backed index.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn update_keeps_single_source_and_refreshes_index() {
@@ -277,13 +237,11 @@ fn update_keeps_single_source_and_refreshes_index() {
     rt.execute_query("UPDATE docs SET score = 80 WHERE name = 'alice'")
         .expect("update");
 
-    // Still no promoted columns after the update.
     assert!(
         !stored_columns(&rt, "docs").contains("score"),
         "update must not re-materialise the promoted column"
     );
 
-    // The new value is found via the refreshed index; the old key is gone.
     assert_eq!(
         texts(
             &rt,
@@ -297,17 +255,11 @@ fn update_keeps_single_source_and_refreshes_index() {
         "the stale index key must be removed on update"
     );
 
-    // The projected value reflects the update too.
     let rows = rt
         .execute_query("SELECT score FROM docs WHERE name = 'alice'")
         .expect("read");
     assert_eq!(as_int(rows.result.records[0].get("score")), 80);
 }
-
-// ---------------------------------------------------------------------------
-// Acceptance: versioned (MVCC) documents stay correct, including AS OF — the
-// historical version is projected from its own body.
-// ---------------------------------------------------------------------------
 
 fn commit(rt: &RedDBRuntime, conn: u64, message: &str) -> String {
     VcsUseCases::new(rt)
@@ -344,7 +296,6 @@ fn versioned_document_as_of_projects_the_historical_body() {
         .expect("update");
     let _p2 = commit(&rt, conn, "p2");
 
-    // Live read: newest version, projected from its body.
     let live = rt
         .execute_query("SELECT score FROM vdocs WHERE name = 'alice'")
         .expect("live");
@@ -354,7 +305,6 @@ fn versioned_document_as_of_projects_the_historical_body() {
         "live is newest"
     );
 
-    // AS OF P1: the prior version, projected from the prior body.
     let historical = rt
         .execute_query(&format!(
             "SELECT score FROM vdocs AS OF COMMIT '{p1}' WHERE name = 'alice'"
@@ -371,7 +321,6 @@ fn versioned_document_as_of_projects_the_historical_body() {
         "AS OF P1 must project the historical body value"
     );
 
-    // History keeps the body as the single source of truth too.
     assert!(
         !stored_columns(&rt, "vdocs").contains("score"),
         "versioned writes must not materialise promoted columns"

@@ -1,29 +1,10 @@
-//! Persisted SQL table-definition payload codec (`RTBL`).
-//!
-//! [`reddb_types`] owns the logical table vocabulary and validation. This
-//! module owns only the durable byte layout of a serialized table definition.
-//!
-//! `reddb-file` already owns this table definition as the opaque
-//! `table_def_hex` field of `PhysicalCollectionContract`; this codec gives that
-//! hex blob a structured home.
-//!
-//! Strings are varint-length-prefixed UTF-8; counts are LEB128 varints; fixed
-//! integers are little-endian. DO NOT change magic/order/width — these bytes
-//! live in existing `.rdb` files.
-
 use reddb_types::{
     ColumnDef, Constraint, ConstraintType, DataType, IndexDef, IndexType, TableDef, TableDefError,
 };
 use std::collections::HashMap;
 
-/// Magic prefix for a serialized table definition.
 pub const TABLE_DEF_MAGIC: [u8; 4] = *b"RTBL";
 
-// ============================================================================
-// Encode
-// ============================================================================
-
-/// Serialize a table-definition payload to bytes.
 pub fn encode_table_def(table: &TableDef) -> Vec<u8> {
     let mut buf = Vec::new();
 
@@ -93,8 +74,6 @@ fn write_column(buf: &mut Vec<u8>, col: &ColumnDef) {
     }
 
     write_varint(buf, col.metadata.len() as u64);
-    // A map has another order in each copy. Equal definitions need equal bytes,
-    // they are compared by them.
     let mut metadata: Vec<_> = col.metadata.iter().collect();
     metadata.sort_unstable();
     for (k, v) in metadata {
@@ -138,11 +117,6 @@ fn write_constraint(buf: &mut Vec<u8>, constraint: &Constraint) {
     }
 }
 
-// ============================================================================
-// Decode
-// ============================================================================
-
-/// Deserialize a table-definition payload from bytes.
 pub fn decode_table_def(data: &[u8]) -> Result<TableDef, TableDefError> {
     if data.len() < 4 {
         return Err(TableDefError::TruncatedData);
@@ -427,10 +401,6 @@ fn read_constraint(data: &[u8]) -> Result<(Constraint, usize), TableDefError> {
         offset,
     ))
 }
-
-// ============================================================================
-// Varint + string primitives (LEB128, varint-prefixed UTF-8)
-// ============================================================================
 
 fn write_varint(buf: &mut Vec<u8>, mut value: u64) {
     loop {

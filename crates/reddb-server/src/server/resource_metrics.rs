@@ -1,22 +1,13 @@
-//! Live hardware resource-saturation, `HardwareEnvelope` / `AutoTuningPlan`,
-//! and replication projection-efficiency telemetry rendered on `GET /metrics`.
-//!
-//! Single-source cgroup CPU quota & hardware envelope detection is delegated to
-//! [`RedDBRuntime::hardware_envelope`] / [`crate::utils::cgroup_cpu`]. Zero
-//! unsafe code; best-effort Linux cgroup v2/v1 and `/proc/self` sampling.
-
 use std::fmt::Write as _;
 
 use crate::runtime::RedDBRuntime;
 
-/// Parsed live cgroup CPU usage & throttle counters (seconds).
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(crate) struct CgroupCpuUsageSample {
     pub usage_seconds: Option<f64>,
     pub throttled_seconds: Option<f64>,
 }
 
-/// Parsed Linux `/proc/self/io` counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProcessIoSample {
     pub read_bytes: u64,
@@ -24,7 +15,6 @@ pub(crate) struct ProcessIoSample {
     pub write_syscalls: u64,
 }
 
-/// Parse cgroup v2 `cpu.stat` (`usage_usec`, `throttled_usec`).
 pub(crate) fn parse_cgroup_v2_cpu_stat(content: &str) -> CgroupCpuUsageSample {
     let mut usage_seconds = None;
     let mut throttled_seconds = None;
@@ -48,7 +38,6 @@ pub(crate) fn parse_cgroup_v2_cpu_stat(content: &str) -> CgroupCpuUsageSample {
     }
 }
 
-/// Parse Linux `/proc/self/io` (`read_bytes`, `write_bytes`, `syscw`).
 pub(crate) fn parse_proc_self_io(content: &str) -> Option<ProcessIoSample> {
     let mut sample = ProcessIoSample::default();
     let mut found = false;
@@ -78,7 +67,6 @@ pub(crate) fn parse_proc_self_io(content: &str) -> Option<ProcessIoSample> {
     found.then_some(sample)
 }
 
-/// Parse `VmRSS:` (in KiB) from `/proc/self/status` into bytes.
 pub(crate) fn parse_proc_self_vm_rss_bytes(content: &str) -> Option<u64> {
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
@@ -160,9 +148,6 @@ fn sample_process_io() -> Option<ProcessIoSample> {
     None
 }
 
-/// Render live hardware-saturation, `HardwareEnvelope` / `AutoTuningPlan`,
-/// memory-pool, and primary projection metrics in Prometheus / OpenMetrics
-/// text format.
 pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime) {
     runtime.refresh_memory_accounting();
     let accounting = runtime.memory_accounting();
@@ -350,7 +335,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         enforcement.pressure_bytes_reclaimed
     );
 
-    // Boot-probed HardwareEnvelope and derived AutoTuningPlan (single source of truth).
     let envelope = runtime.hardware_envelope();
     let plan = runtime.auto_tuning_plan();
 
@@ -1994,7 +1978,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         );
     }
 
-    // M-14 Stage 2/3 elastic slab pool & SQL projection telemetry (c5 observability).
     let slab = accounting.elastic_slab_pool_stats().unwrap_or_default();
     let _ = writeln!(
         body,
@@ -2423,7 +2406,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         );
     }
 
-    // M-14 c3 checkpoint volume-delta & unconditional phase-hold telemetry (no 200ms threshold blind spots).
     let store = runtime.db().store();
     let vd = store.volume_delta_telemetry();
     let fp = store.first_publication_telemetry();
@@ -2811,7 +2793,6 @@ mod tests {
     fn runtime_wires_page_cache_override_read_stream_and_live_metrics() {
         use crate::utils::hardware_governor::HardwareGreedMode;
 
-        // 1. Explicit user `with_cache_pages` override is preserved verbatim at PageCache construction.
         let dir_override = tempfile::tempdir().expect("override dir");
         let override_opts = RedDBOptions::persistent(dir_override.path().join("override.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
@@ -2827,8 +2808,6 @@ mod tests {
         );
         drop(rt_override);
 
-        // 2. Default runtime wires HardwareEnvelope PageCache construction capacity +
-        //    read_stream config + live hit-decay + nonzero `/metrics` counters.
         let dir = tempfile::tempdir().expect("paged runtime dir");
         let db_path = dir.path().join("wired.rdb");
         let opts = RedDBOptions::persistent(&db_path)
@@ -2852,8 +2831,6 @@ mod tests {
             }
             seed.flush().expect("flush pages to disk");
         }
-        // Without the list of recently used pages, none is loaded at the start:
-        // only pages outside the page cache get a read-ahead.
         let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
             &db_path,
         ));
@@ -2884,16 +2861,11 @@ mod tests {
             "Pager combine_distance must be wired from HardwareEnvelope at runtime boot"
         );
 
-        // Cold full table scan over multi-leaf paged B-tree exercises live BTreeCursor ->
-        // Pager::prefetch_hint -> ReadStreamPlanner/Executor! (Use a predicate so we
-        // walk the paged B-tree leaves rather than taking the O(1) metadata count path.)
         let count1 = runtime
             .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
             .expect("cold scan");
         assert_eq!(count1.result.records.len(), 1);
 
-        // A read from disk leaves a longer lookahead behind. The second, warm scan asks for
-        // no read-ahead, and its hits in the page cache shorten the lookahead again.
         pager.prefetch_pages(&[1]);
         pager.prefetch_pages(&[2]);
         assert!(pager.read_stream_snapshot().current_distance > 1);
@@ -2966,8 +2938,6 @@ mod tests {
 
         let runtime = RedDBRuntime::with_options(opts).expect("reopen runtime");
 
-        // Exercise live multi-leaf paged B-tree sequential scan (cold + warm)
-        // to drive `BufferAccessStrategy::BulkRead` counters on `/metrics`.
         let _ = runtime
             .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
             .expect("cold scan");
@@ -2975,9 +2945,6 @@ mod tests {
             .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
             .expect("warm scan");
 
-        // Exercise live L1 BlobCache retarget eviction of a >= 64 KiB blob
-        // (same code path invoked by `AllocatorPressure` under `HardwareGovernor`
-        // `Yielding` pressure) so `pagegive` runs in production too.
         let blob_cache = runtime.result_blob_cache();
         let big_payload = vec![0x5Au8; 128 * 1024];
         let _ = blob_cache.put(
@@ -2990,7 +2957,6 @@ mod tests {
         let mut metrics = String::new();
         render_resource_metrics(&mut metrics, &runtime);
 
-        // 1. Write governor wired into live NativePagerFile writes.
         assert_eq!(
             parse_prometheus_u64(&metrics, "reddb_write_governor_enabled"),
             1
@@ -3001,7 +2967,6 @@ mod tests {
         );
         assert!(metrics.contains("reddb_write_governor_bytes_kicked_total "));
 
-        // 2. BufferAccessStrategy scan rings wired into live BTreeCursor scans.
         assert_eq!(parse_prometheus_u64(&metrics, "reddb_scan_ring_enabled"), 1);
         assert!(
             parse_prometheus_u64(&metrics, "reddb_scan_ring_bulk_read_reads_total") > 0,
@@ -3014,7 +2979,6 @@ mod tests {
         assert!(metrics.contains("reddb_scan_ring_bulk_write_pages_total "));
         assert!(metrics.contains("reddb_scan_ring_recycled_pages_total "));
 
-        // 3. PMD-safe pagegive telemetry exported cleanly (and nonzero on Linux).
         assert_eq!(parse_prometheus_u64(&metrics, "reddb_pagegive_enabled"), 1);
         assert!(metrics.contains("reddb_pagegive_calls_total "));
         assert!(metrics.contains("reddb_pagegive_pmd_splits_total "));
@@ -3035,8 +2999,6 @@ mod tests {
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
 
-        // 1. Seed a paged table + flush so reopen performs live warm B-tree lookups
-        //    through borrowed PageCache::with_page hits.
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
             seed.execute_query("CREATE TABLE kv_items (id INTEGER PRIMARY KEY, val TEXT)")
@@ -3055,7 +3017,6 @@ mod tests {
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable result cache");
 
-        // Warm paged primary-key lookups exercise live borrowed PageCache::with_page hits.
         for i in 0..32i64 {
             let _ = runtime
                 .execute_query(&format!("SELECT val FROM kv_items WHERE id = {i}"))
@@ -3065,7 +3026,6 @@ mod tests {
                 .expect("warm pk lookup");
         }
 
-        // 2. Seed and seal a columnar hypertable with regular/jittered ticks and run COUNT(*).
         runtime
             .execute_query("CREATE HYPERTABLE metrics_clock TIME_COLUMN ts CHUNK_INTERVAL '1s'")
             .expect("create columnar hypertable");
@@ -3106,7 +3066,6 @@ mod tests {
         let mut metrics = String::new();
         render_resource_metrics(&mut metrics, &runtime);
 
-        // Borrowed PageCache hot read hit telemetry on /metrics.
         assert_eq!(
             parse_prometheus_u64(&metrics, "reddb_borrowed_page_enabled"),
             1
@@ -3123,7 +3082,6 @@ mod tests {
         );
         assert!(metrics.contains("reddb_borrowed_page_miss_fallbacks_total "));
 
-        // One-Bit Clock sealed TimeSeries COUNT(*) telemetry on /metrics.
         assert_eq!(
             parse_prometheus_u64(&metrics, "reddb_ts_clock_count_enabled"),
             1
@@ -3143,7 +3101,6 @@ mod tests {
         assert!(metrics.contains("reddb_ts_clock_count_fallback_total "));
         assert!(metrics.contains("reddb_ts_clock_count_proofs_evicted_total "));
 
-        // Independent pressure eviction zeroes proof_bytes and increments proofs_evicted_total.
         let freed = runtime.db().hypertables().evict_clock_proofs();
         assert!(freed > 0);
         let mut metrics_after = String::new();
@@ -3185,7 +3142,6 @@ mod tests {
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable result cache");
 
-        // 1st query: passive repeat gate; 2nd: learn; 3rd: live bit-slice hit!
         for _ in 0..3 {
             let res = runtime
                 .execute_query("SELECT COUNT(*) AS n FROM docs_metrics WHERE score < 5")
@@ -3214,7 +3170,6 @@ mod tests {
         assert!(metrics.contains("reddb_doc_bitmap_dense_fallbacks_total "));
         assert!(metrics.contains("reddb_doc_bitmap_evictions_total "));
 
-        // Pressure shed drops retained bytes cleanly on /metrics.
         let freed = runtime.db().shed_doc_bitmap_cache_under_pressure(1);
         assert!(freed > 0);
         let mut after = String::new();
@@ -3257,7 +3212,6 @@ mod tests {
             "VECTOR SEARCH vec_metrics SIMILAR TO [{}] LIMIT 5",
             qvals.join(", ")
         );
-        // 1st query builds SQ8 inline; 2nd query hits 4-way tiled SQ8 + exact-bound pruning!
         for _ in 0..2 {
             let res = runtime.execute_query(&search_sql).expect("vector search");
             assert_eq!(res.result.records.len(), 5);
@@ -3291,7 +3245,6 @@ mod tests {
         assert!(parse_prometheus_u64(&metrics, "reddb_vector_sq8_candidates_pruned_total") > 0);
         assert!(parse_prometheus_u64(&metrics, "reddb_vector_sq8_exact_reranks_total") > 0);
 
-        // Pressure shed drops SQ8 retained bytes cleanly to 0 on /metrics.
         let freed = runtime.db().shed_vector_sq8_cache_under_pressure(1);
         assert!(freed > 0);
         let mut after = String::new();
@@ -3324,7 +3277,6 @@ mod tests {
                 .expect("insert row");
             }
             seed.checkpoint().expect("checkpoint warmup_items");
-            // Warm read so SIEVE marks pages hot before graceful drop persists the manifest.
             let res = seed
                 .execute_query("SELECT COUNT(*) AS n FROM warmup_items")
                 .expect("warm query");
@@ -3417,7 +3369,6 @@ mod tests {
             .expect("disable result cache");
 
         let before = crate::storage::geo_envelope::geo_envelope_stats_snapshot();
-        // Exercise lazy 8-sided envelope build + probe.
         for _ in 0..3 {
             let res = runtime
                 .execute_query(
@@ -3429,7 +3380,6 @@ mod tests {
                 Some(&reddb_types::Value::Integer(20))
             );
         }
-        // Exercise hollow/non-selective fallback.
         let all = runtime
             .execute_query(
                 "SELECT COUNT(*) AS n FROM geo_metrics WHERE GEO_WITHIN(loc, POLYGON((-24.0 -47.0), (-23.0 -47.0), (-23.0 -46.0), (-24.0 -46.0)))",
@@ -3439,7 +3389,6 @@ mod tests {
             all.result.records[0].get("n"),
             Some(&reddb_types::Value::Integer(320))
         );
-        // Exercise stored H3 cell Bloom reuse.
         let h3_sql = format!("SELECT COUNT(*) AS n FROM geo_metrics WHERE h3_r7 = {cell_ne}");
         for _ in 0..3 {
             let res = runtime.execute_query(&h3_sql).expect("h3 cell count");
@@ -3508,7 +3457,6 @@ mod tests {
                 .expect("insert batch");
         }
         runtime.checkpoint().expect("checkpoint");
-        // Trigger warming observation + build + cached hit.
         for _ in 0..3 {
             let res = runtime
                 .execute_query("SELECT grp, COUNT(*), SUM(amt) FROM orders GROUP BY grp")

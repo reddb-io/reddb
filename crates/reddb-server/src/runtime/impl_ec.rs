@@ -171,7 +171,6 @@ impl RedDBRuntime {
         drop(publication);
         self.send_logged_records(last_lsn)?;
 
-        // Sync mode: consolidate immediately
         if config.mode == EcMode::Sync {
             let result = self.consolidate_counter(&config, Some(target_id))?;
             if let Some(error) = result.error {
@@ -486,8 +485,6 @@ impl RedDBRuntime {
         statuses
     }
 
-    /// Graceful EC shutdown: consolidate all pending, stop worker, flush.
-    /// Call during serverless reclaim or application shutdown.
     pub fn ec_shutdown(&self) -> RedDBResult<u64> {
         let _cutover = self.inner.replication_state.swap_cutover_lock.write();
         self.inner.ec_worker.stop();

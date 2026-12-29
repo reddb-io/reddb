@@ -1,5 +1,3 @@
-//! `INSERT ... ON CONFLICT DO UPDATE` changes rows that exist, so it needs the
-//! rights of that UPDATE, whether or not a row conflicts.
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
@@ -12,8 +10,6 @@ use std::sync::Arc;
 const NOTE: &str = "DO UPDATE SET note = EXCLUDED.note";
 const SALARY: &str = "DO UPDATE SET note = EXCLUDED.note, salary = EXCLUDED.salary";
 
-/// The table `pay` and the documents `docs` hold the key 1. The names of the
-/// users say what they may do; `noter` may not update `salary`.
 fn runtime() -> (RedDBRuntime, Arc<AuthStore>) {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     root(
@@ -54,7 +50,6 @@ fn runtime() -> (RedDBRuntime, Arc<AuthStore>) {
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
             .expect("attach policy");
     }
-    // A role, but no policy.
     store.create_user("role", "p", Role::Write).expect("user");
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(Arc::clone(&store));
@@ -92,7 +87,6 @@ fn upserts(id: u32, action: &str) -> [String; 2] {
     ]
 }
 
-/// Every stored row, as `id note salary`.
 fn stored(runtime: &RedDBRuntime) -> Vec<String> {
     let mut rows = Vec::new();
     for collection in ["pay", "docs"] {
@@ -121,7 +115,6 @@ fn an_upsert_needs_the_rights_of_the_update() {
     ] {
         let (runtime, _store) = runtime();
         let before = stored(&runtime);
-        // The second key is new: the answer must not tell the two apart.
         for (existing, new) in upserts(1, action).iter().zip(&upserts(9, action)) {
             let answers = [existing, new].map(|sql| run(&runtime, user, sql).map(drop));
             assert_eq!(answers[0], answers[1], "{user}: {existing}");
@@ -166,7 +159,6 @@ fn an_upsert_from_a_select_needs_the_rights_of_the_update() {
     assert_ne!(stored(&runtime), before);
 }
 
-/// The row that RETURNING shows can hold what others stored.
 #[test]
 fn an_upsert_that_returns_the_row_needs_the_right_to_read_it() {
     let (runtime, _store) = runtime();
@@ -187,7 +179,6 @@ fn an_upsert_that_returns_the_row_needs_the_right_to_read_it() {
     }
 }
 
-/// With roles in force next to policies, an upsert gets the answer of UPDATE.
 #[test]
 fn an_upsert_follows_the_update_where_roles_decide() {
     let (runtime, store) = runtime();
@@ -202,8 +193,6 @@ fn an_upsert_follows_the_update_where_roles_decide() {
     }
 }
 
-/// A document that was updated before has another physical version. Its upsert
-/// goes through the same checks as an UPDATE.
 #[test]
 fn an_upsert_of_an_updated_document_obeys_row_policies_and_masks() {
     let (runtime, _store) = runtime();

@@ -1,65 +1,32 @@
-//! Lazy 256-row closed-block `(min_ts, max_ts, prefix_max_ts)` Top-K primitive (`B-79a`).
-//!
-//! Designed for zero write/append tax on time-series and hypertable segments:
-//! - Writes and appends perform **zero** summary maintenance.
-//! - On the first Top-K query, summaries are built lazily for **closed** 256-row
-//!   physical blocks only; subsequent queries incrementally extend only newly
-//!   closed blocks (`~9.4 KiB` for `100,500` rows).
-//! - Open partial tail blocks and dirty overlay/delta mutations are always
-//!   inspected directly, so late-arriving out-of-order events and uncommitted
-//!   overlays never produce stale or dropped Top-K results.
-//! - Block occlusion and prefix early-stop use **strict `<`** against the
-//!   current k-th best timestamp so ties (`==`) are always examined for
-//!   deterministic tie-breaking.
-//! - Auto-disables on low-selectivity/shuffled generations where prefix occlusion
-//!   cannot skip blocks, reverting automatically when the generation changes.
-
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-/// Fixed closed-block width in rows.
 pub const TS_BLOCK_ROWS: usize = 256;
 
-/// Minimum closed blocks required before evaluating the auto-disable heuristic.
 const AUTO_DISABLE_MIN_CLOSED_BLOCKS: usize = 8;
 
-/// Consecutive low-skip queries over the same generation before auto-disabling.
 const AUTO_DISABLE_STREAK_THRESHOLD: u32 = 2;
 
-/// Compact 24-byte summary for one closed [`TS_BLOCK_ROWS`]-row physical block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClosedBlockSummary {
-    /// Minimum timestamp present in this closed block (`i64::MAX` if all rows
-    /// lack a timestamp).
     pub min_ts: i64,
-    /// Maximum timestamp present in this closed block (`i64::MIN` if all rows
-    /// lack a timestamp).
     pub max_ts: i64,
-    /// Cumulative maximum timestamp across all strictly earlier closed blocks
-    /// `0..block_idx` (`i64::MIN` for block `0`).
     pub prefix_max_ts: i64,
 }
 
-/// Tie-breaking direction on [`TsTopKEntry::tie_key`] when two rows share the
-/// exact same timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TieBreakOrder {
-    /// Smaller `tie_key` ranks ahead on timestamp ties.
     Asc,
-    /// Larger `tie_key` ranks ahead on timestamp ties.
     Desc,
 }
 
-/// Candidate entry for Top-K latest timestamp queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TsTopKEntry<V> {
     pub ts: i64,
-    /// Deterministic tie-breaker (e.g. physical row index or `EntityId::raw()`).
     pub tie_key: u64,
     pub value: V,
 }
 
-/// Phase-local execution telemetry for one [`LazyTsBlockSummary::top_k_latest_desc`] call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TsBlockTopKStats {
     pub closed_blocks_total: usize,
@@ -73,16 +40,12 @@ pub struct TsBlockTopKStats {
     pub auto_disabled: bool,
 }
 
-/// Wrapper implementing min-heap ordering so the weakest (k-th best) entry sits
-/// at the heap root for O(1) threshold checks.
 struct MinHeapItem<V> {
     entry: TsTopKEntry<V>,
     tie_order: TieBreakOrder,
 }
 
 impl<V> MinHeapItem<V> {
-    /// Returns `true` when `lhs` ranks strictly BETTER than `rhs` in the final
-    /// descending Top-K output.
     #[inline]
     fn ranks_better(
         lhs_ts: i64,
@@ -118,7 +81,6 @@ impl<V> PartialOrd for MinHeapItem<V> {
 
 impl<V> Ord for MinHeapItem<V> {
     fn cmp(&self, other: &Self) -> Ordering {
-        // BinaryHeap is a max-heap, so invert rank so the WORST entry sits at `peek()`.
         if self.entry.ts == other.entry.ts && self.entry.tie_key == other.entry.tie_key {
             Ordering::Equal
         } else if Self::ranks_better(
@@ -159,11 +121,6 @@ fn push_bounded<V>(
     }
 }
 
-/// Lazily maintained closed-block timestamp summary cache for a single physical
-/// generation of append-only rows.
-///
-/// Any non-append rewrite, in-place mutation, compaction, or truncation MUST
-/// advance `generation` (or call [`Self::invalidate`]).
 #[derive(Debug, Default)]
 pub struct LazyTsBlockSummary {
     generation: Option<u64>,
@@ -177,7 +134,6 @@ impl LazyTsBlockSummary {
         Self::default()
     }
 
-    /// Drop all cached summaries and clear auto-disable state.
     pub fn invalidate(&mut self) {
         self.generation = None;
         self.closed_blocks.clear();
@@ -185,34 +141,26 @@ impl LazyTsBlockSummary {
         self.auto_disabled = false;
     }
 
-    /// Number of closed 256-row blocks currently summarized.
     #[inline]
     pub fn closed_block_count(&self) -> usize {
         self.closed_blocks.len()
     }
 
-    /// Approximate heap footprint of cached block summaries in bytes.
     #[inline]
     pub fn memory_bytes(&self) -> usize {
         self.closed_blocks.len() * std::mem::size_of::<ClosedBlockSummary>()
     }
 
-    /// Whether summary occlusion has auto-disabled for the active generation.
     #[inline]
     pub fn is_auto_disabled(&self) -> bool {
         self.auto_disabled
     }
 
-    /// Borrow the cached closed-block summaries (ordered `0..closed_block_count`).
     #[inline]
     pub fn closed_blocks(&self) -> &[ClosedBlockSummary] {
         &self.closed_blocks
     }
 
-    /// Lazily build or incrementally extend summaries for newly closed 256-row
-    /// blocks in `0..(total_rows / TS_BLOCK_ROWS)`.
-    ///
-    /// Returns `(newly_built, reused)`.
     pub fn sync_closed_blocks<F>(
         &mut self,
         generation: u64,
@@ -268,16 +216,6 @@ impl LazyTsBlockSummary {
         (target_closed - reused, reused)
     }
 
-    /// Compute exact Top-K latest entries across `overlay` mutations + the open
-    /// partial tail + closed 256-row physical blocks (`0..total_rows`).
-    ///
-    /// - `overlay_count` / `eval_overlay`: dirty overlay / delta rows (e.g.
-    ///   uncommitted or updated versions not yet compacted into the base array).
-    /// - `ts_at`: fast timestamp extractor used only when summarizing newly
-    ///   closed 256-row blocks.
-    /// - `eval_row`: evaluates visibility, tombstones/shadowing, and filter
-    ///   predicates for base row `row_idx`, returning `Some(TsTopKEntry)` when
-    ///   the row matches.
     #[allow(clippy::too_many_arguments)]
     pub fn top_k_latest_desc<V, FTs, FRow, FOverlay>(
         &mut self,
@@ -302,8 +240,6 @@ impl LazyTsBlockSummary {
 
         let mut heap: BinaryHeap<MinHeapItem<V>> = BinaryHeap::with_capacity(k);
 
-        // 1. Always inspect dirty overlay / delta rows first so their timestamps
-        //    tighten the Top-K threshold before touching closed blocks.
         for ov_idx in 0..overlay_count {
             stats.overlay_rows_inspected += 1;
             if let Some(entry) = eval_overlay(ov_idx) {
@@ -311,7 +247,6 @@ impl LazyTsBlockSummary {
             }
         }
 
-        // 2. Always inspect the open partial tail block newest-to-oldest.
         let closed_count = total_rows / TS_BLOCK_ROWS;
         let closed_rows = closed_count * TS_BLOCK_ROWS;
         for row_idx in (closed_rows..total_rows).rev() {
@@ -322,8 +257,6 @@ impl LazyTsBlockSummary {
             }
         }
 
-        // 3. Synchronize closed-block summaries (resetting auto-disable on any
-        //    new generation or truncation) and scan closed blocks newest-to-oldest.
         let (built, reused) = self.sync_closed_blocks(generation, total_rows, &mut ts_at);
         stats.closed_blocks_total = closed_count;
         stats.closed_blocks_built = built;
@@ -342,7 +275,6 @@ impl LazyTsBlockSummary {
                 let summary = self.closed_blocks[block_idx];
                 if heap.len() == k {
                     let kth_ts = heap.peek().expect("non-empty heap").entry.ts;
-                    // Strict `<` only: ties (`==`) must still be examined!
                     if summary.max_ts < kth_ts {
                         stats.blocks_skipped += 1;
                         if summary.prefix_max_ts < kth_ts {
@@ -374,9 +306,6 @@ impl LazyTsBlockSummary {
             }
 
             if closed_count >= AUTO_DISABLE_MIN_CLOSED_BLOCKS && heap.len() == k {
-                // Auto-disable when summary pruning skips fewer than 25% of closed
-                // blocks across consecutive queries on the same generation (e.g.
-                // uniformly shuffled data where linear scan avoids summary overhead).
                 if stats.blocks_skipped.saturating_mul(4) < closed_count {
                     self.consecutive_no_prune_queries =
                         self.consecutive_no_prune_queries.saturating_add(1);
@@ -499,10 +428,8 @@ mod tests {
             });
         }
         match disorder_mode {
-            0 => {} // strictly chronological
+            0 => {}
             1 => {
-                // 5% late arrivals: every 20th row swapped with an earlier row
-                // within the previous 2,000 rows so naive arrival-order stop fails.
                 let mut state = 0x9E37_79B9_7F4A_7C15u64;
                 for i in 20..total_rows {
                     if i % 20 == 0 {
@@ -515,7 +442,6 @@ mod tests {
                 }
             }
             2 => {
-                // Uniform Fisher-Yates shuffle across the full dataset.
                 let mut state = 0xD1B5_4A32_D192_ED03u64;
                 for i in (1..total_rows).rev() {
                     state = state
@@ -536,7 +462,6 @@ mod tests {
         let empty = std::collections::HashSet::new();
         let mut summary = LazyTsBlockSummary::new();
 
-        // Warm + all 16 devices match full-scan oracle identically.
         for dev in 0..16u32 {
             let expected = oracle_top_k(&rows, &[], &empty, dev, 10, TieBreakOrder::Desc);
             let (got, stats) = run_summary_top_k(
@@ -566,7 +491,6 @@ mod tests {
                 assert_eq!(stats.closed_blocks_reused, 100_500 / TS_BLOCK_ROWS);
             }
         }
-        // Summary memory stays compact (~9.4 KiB for 100.5k rows).
         assert!(
             summary.memory_bytes() <= 10_000,
             "bytes={}",
@@ -601,12 +525,10 @@ mod tests {
             );
         }
 
-        // Incremental append of 269 new rows (1 newly closed block + partial tail),
-        // including late timestamps and brand-new maxima.
         let before_blocks = summary.closed_block_count();
         for j in 0..269usize {
             let ts = if j % 10 == 0 {
-                50_000_000 // late arrival
+                50_000_000
             } else {
                 200_000_000 + (j as i64) * 1_000
             };
@@ -666,8 +588,6 @@ mod tests {
         }
         assert!(summary.is_auto_disabled());
 
-        // Generation change resets auto-disable cleanly so a compacted chronological
-        // generation resumes pruning immediately.
         let ordered = build_dataset(10_000, 0);
         let expected = oracle_top_k(&ordered, &[], &empty, 5, 10, TieBreakOrder::Desc);
         let (got, stats) = run_summary_top_k(
@@ -688,11 +608,10 @@ mod tests {
 
     #[test]
     fn b79a_ties_sparse_windows_overlay_and_generation_invalidation() {
-        // 1. Exact timestamp ties across closed block boundaries (must NEVER skip ties!).
         let mut rows = Vec::new();
         for i in 0..(TS_BLOCK_ROWS * 4 + 17) {
             rows.push(SampleRow {
-                ts: 1_000_000, // every row has identical timestamp!
+                ts: 1_000_000,
                 device: 0,
                 metric: (i as i64) * 10,
                 row_id: i as u64,
@@ -707,7 +626,6 @@ mod tests {
             assert_eq!(got, expected, "exact tie order {tie_order:?} mismatch");
         }
 
-        // 2. Sparse window (< K matches across entire dataset).
         let sparse_expected = oracle_top_k(&rows, &[], &empty, 99, 10, TieBreakOrder::Desc);
         assert!(sparse_expected.is_empty());
         let (sparse_got, _) = run_summary_top_k(
@@ -722,10 +640,8 @@ mod tests {
         );
         assert!(sparse_got.is_empty());
 
-        // 3. Dirty overlay + shadowed base rows (updates & tombstones).
         let mut base = build_dataset(2_000, 0);
         let mut shadowed = std::collections::HashSet::new();
-        // Shadow the newest base rows for device 0 and place an even newer overlay row.
         for r in base.iter().rev().filter(|r| r.device == 0).take(5) {
             shadowed.insert(r.row_id);
         }
@@ -758,7 +674,6 @@ mod tests {
         assert_eq!(got_ov, expected_ov);
         assert_eq!(stats_ov.overlay_rows_inspected, 2);
 
-        // 4. In-place base mutation + generation bump invalidates stale closed summary.
         base[1] = SampleRow {
             ts: 2_000_000_000,
             device: 0,

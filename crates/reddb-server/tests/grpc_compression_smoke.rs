@@ -1,4 +1,3 @@
-//! Preserve real gRPC negotiation when updating the runtime compression binding.
 use reddb_server::grpc::{proto, GrpcServerOptions, RedDBGrpcServer};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use std::{net::TcpListener, sync::Arc, time::Duration};
@@ -99,7 +98,6 @@ async fn grpc_rejects_malformed_compressed_frames_and_keeps_serving() {
         std::future::poll_fn(|context| channel.poll_ready(context))
             .await
             .expect("channel ready");
-        // A complete compressed gRPC frame with an invalid codec payload.
         let bytes = bytes::Bytes::from_static(&[1, 0, 0, 0, 4, b'b', b'a', b'd', b'!']);
         let request = http::Request::builder()
             .method("POST")

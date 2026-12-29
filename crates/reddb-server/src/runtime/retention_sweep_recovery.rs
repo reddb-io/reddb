@@ -5,7 +5,6 @@ const SWEEP_COMPLETE: i32 = 72;
 
 fn open(options: RedDBOptions) -> RedDBRuntime {
     let mut runtime = RedDBRuntime::with_options(options).unwrap();
-    // Only explicit ticks may delete rows, including during setup and WAL recovery.
     runtime.stop_background_tasks_for_test();
     runtime
 }
@@ -71,7 +70,6 @@ fn retention_wal_child() {
     };
     let rt = open(RedDBOptions::persistent(path));
     rt.sweep_retention_tick(2);
-    // Exit without destructors or an explicit checkpoint after the sweep.
     std::process::exit(SWEEP_COMPLETE);
 }
 
@@ -114,9 +112,6 @@ fn bounded_sweep_replays_committed_deletes_after_process_exit() {
         );
         rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
             .unwrap();
-        // Recovery can leave deleted physical versions before live rows. Each
-        // position consumes the scan budget; later ticks must still reach the
-        // remaining live rows.
         for _ in 0..10 {
             rt.sweep_retention_tick(2);
         }

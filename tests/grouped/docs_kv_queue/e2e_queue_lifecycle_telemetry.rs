@@ -1,11 +1,3 @@
-//! Slice 10 of issue #527 — QueueLifecycle telemetry.
-//!
-//! Drives a NACK→DLQ scenario through the user-facing
-//! `QUEUE PUSH / READ / NACK` surface and asserts both the
-//! Prometheus exposition (`queue_*_total`, `queue_pending_gauge`)
-//! and the audit log (`operator/queue_dlq_promoted`) reflect the
-//! promotion.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -38,14 +30,9 @@ fn message_id_of(result: &reddb::runtime::RuntimeQueryResult) -> String {
 
 #[test]
 fn nack_to_dlq_emits_audit_event_and_increments_prom_counters() {
-    // The operator event sink is process-global and first-runtime-wins.
-    // Queue DLQ promotion must still persist to the runtime that performed
-    // the NACK, not whichever runtime first installed the global sink.
     let _global_sink_owner = rt("queue-lifecycle-global-sink");
     let rt = rt("queue-lifecycle-audit");
 
-    // Build a queue with a DLQ target + a low max_attempts so the
-    // second NACK promotes immediately.
     exec(
         &rt,
         "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 2",
@@ -53,7 +40,6 @@ fn nack_to_dlq_emits_audit_event_and_increments_prom_counters() {
     exec(&rt, "QUEUE GROUP CREATE tasks workers");
     exec(&rt, "QUEUE PUSH tasks 'job-dlq'");
 
-    // Read 1 → pending gauge must report 1 while in-flight, then clear after NACK 1.
     let first = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
@@ -78,7 +64,6 @@ fn nack_to_dlq_emits_audit_event_and_increments_prom_counters() {
         "expected pending gauge to clear after NACK 1. body:\n{after_nack1}"
     );
 
-    // Read 2 → pending gauge returns to 1, then NACK 2 promotes to DLQ.
     let _ = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
@@ -94,9 +79,6 @@ fn nack_to_dlq_emits_audit_event_and_increments_prom_counters() {
         &format!("QUEUE NACK tasks GROUP workers '{}'", message_id),
     );
 
-    // -------------------------------------------------------------
-    // Audit log assertion — DLQ promotion is forensic, must persist.
-    // -------------------------------------------------------------
     let audit_path = rt.audit_log().path().to_path_buf();
     assert!(
         rt.audit_log().wait_idle(Duration::from_secs(2)),
@@ -128,33 +110,25 @@ fn nack_to_dlq_emits_audit_event_and_increments_prom_counters() {
         "audit line missing dlq field: {promotion_line}"
     );
 
-    // -------------------------------------------------------------
-    // Prometheus assertion — scrape via the public /metrics endpoint
-    // -------------------------------------------------------------
     let (status, body) = get(rt.clone_runtime(), "/metrics");
     assert_eq!(status, 200, "metrics endpoint should return 200");
 
-    // deliver fired twice (one per READ).
     assert!(
         body.contains("queue_delivered_total{queue=\"tasks\",group=\"workers\",mode=\"work\"} 2"),
         "missing delivered counter line. body:\n{body}"
     );
-    // First NACK was a retry.
     assert!(
         body.contains(
             "queue_nacked_total{queue=\"tasks\",group=\"workers\",mode=\"work\",outcome=\"retry\"} 1"
         ),
         "missing retry-nack counter line. body:\n{body}"
     );
-    // Second NACK promoted to DLQ.
     assert!(
         body.contains(
             "queue_nacked_total{queue=\"tasks\",group=\"workers\",mode=\"work\",outcome=\"dlq\"} 1"
         ),
         "missing dlq-nack counter line. body:\n{body}"
     );
-    // After both NACKs the pending row is gone, so no active
-    // queue_pending_gauge sample remains for (tasks, workers).
     assert!(
         !body
             .lines()
@@ -196,7 +170,6 @@ fn pending_gauge_tracks_read_cold_reopen_and_ack_end_to_end() {
             id
         };
 
-    // Cold reopen forces red.queue.meta to be backed by paged storage.
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(db_file.path()))
         .expect("reopen persistent runtime");
     let (status, after_reopen) = get(reopened.clone(), "/metrics");

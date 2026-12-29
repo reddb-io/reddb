@@ -184,8 +184,6 @@ async fn blocked_output_stream_retains_result_admission_until_cancelled() {
             charged(&runtime) >= 16 * 8192,
             "the blocked producer must retain admission for all materialized rows, not just its encoded chunk"
         );
-        // A disconnected session cancels its worker future. The retained
-        // result and not-yet-queued response must both return their budget.
     }
     assert_eq!(charged(&runtime), 0);
     assert!(rx.recv().await.is_none());
@@ -267,7 +265,6 @@ async fn cancelling_a_full_queue_send_releases_only_its_own_buffer() {
             charged(&runtime),
             original_charge + 8192 + FRAME_HEADER_SIZE as u64
         );
-        // Dropping this blocked producer must preserve the first queue owner.
     }
     assert_eq!(charged(&runtime), original_charge);
     drop(rx.recv().await.unwrap());
@@ -283,8 +280,6 @@ async fn cancelling_a_full_queue_send_releases_only_its_own_buffer() {
 #[tokio::test]
 async fn socket_blocked_by_slow_reader_retains_charge_then_drains_on_clean_close() {
     let runtime = runtime();
-    // A one-byte duplex requires over 131,000 reader/writer handoffs. Measure
-    // the original five-second budget only on the controlled host.
     let budget = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
         Duration::from_secs(5)
     } else {

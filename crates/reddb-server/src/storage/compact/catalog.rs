@@ -99,8 +99,6 @@ impl Catalog {
         for _ in 0..count {
             references.push(f::decode_native_paged_cross_ref(&data, &mut position)?);
         }
-        // Offline ownership has no reader pins. Retired generations and deferred
-        // frees are physical garbage, not MVCC versions in the current trees.
         let retired_roots = f::decode_native_paged_retired_trees(&data, &mut position)?;
         let deferred_pages = f::decode_native_paged_deferred_pages(&data, &mut position)?;
         let epoch = f::native_store::decode_native_paged_ownership_epoch(&data, &mut position)?;
@@ -174,8 +172,6 @@ impl Catalog {
         })
     }
 
-    /// Offline readers have no pins, but retired pages still need an explicit
-    /// ownership proof. Never treat arbitrary unclassified pages as garbage.
     pub fn claim_retired(&self, source: &Arc<Source>) -> Result<()> {
         for root in &self.retired_roots {
             let tree = source.tree(*root)?;
@@ -305,7 +301,6 @@ mod b99_tests {
             rt.graceful_shutdown(true).expect("shutdown v14 db");
         }
 
-        // 1. Offline scrub must accept STORE_VERSION_CURRENT (V14) cleanly.
         let scrub = scrub_paged(&src_path).expect("scrub fresh V14 db");
         assert!(
             scrub.trees.findings.is_empty(),
@@ -315,7 +310,6 @@ mod b99_tests {
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
 
-        // 2. Offline compact must succeed and produce a clean V14 output.
         let compact_dir = dir.path().join("compacted");
         let report = compact_paged(&src_path, &compact_dir).expect("compact fresh V14 db");
         assert!(report.records > 0);
@@ -331,7 +325,6 @@ mod b99_tests {
         assert!(scrub_out.assets_verified);
         assert_eq!(scrub_out.unclassified_pages, 0);
 
-        // 3. Reopen compacted DB and verify table rows + timeseries custom fields + V14 format.
         let reopened_opts = RedDBOptions::persistent(&compacted_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
@@ -402,9 +395,6 @@ mod b99_tests {
                 rt.graceful_shutdown(true).expect("shutdown");
             }
 
-            // Re-encode the catalog with an unsupported format_version while
-            // preserving a valid catalog digest proof so rejection MUST come
-            // from the format_version check itself.
             let mut catalog = {
                 let source = Source::open(&path).expect("open source");
                 Catalog::read(&source).expect("read valid v14 catalog")

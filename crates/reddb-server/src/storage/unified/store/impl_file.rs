@@ -5,7 +5,6 @@ impl UnifiedStore {
         Self::with_config(UnifiedStoreConfig::default())
     }
 
-    /// Get the current storage format version
     pub fn format_version(&self) -> u32 {
         self.format_version.load(Ordering::SeqCst)
     }
@@ -14,20 +13,15 @@ impl UnifiedStore {
         self.format_version.store(version, Ordering::SeqCst);
     }
 
-    /// Allocate a global entity ID
     pub fn next_entity_id(&self) -> EntityId {
         self.resident.next_entity_id()
     }
 
-    /// Lock-free atomic snapshot of the current entity-ID counter (for
-    /// read-path memory-accounting staleness detection).
     #[inline]
     pub(crate) fn next_entity_id_snapshot(&self) -> u64 {
         self.resident.next_entity_id.load(Ordering::Acquire)
     }
 
-    /// Reserve `n` contiguous global entity IDs with one fetch_add.
-    /// Caller assigns `id = EntityId::new(start + i)` per entity.
     pub fn reserve_entity_ids(&self, n: u64) -> std::ops::Range<u64> {
         self.resident.reserve_entity_ids(n)
     }
@@ -55,23 +49,10 @@ impl UnifiedStore {
         self.resident.observe_cluster_entity_seq(seq_next)
     }
 
-    /// Assign a 16-bit node prefix (`1..=65535`) so concurrent cluster writers
-    /// allocate globally collision-free `EntityId`s.
     pub fn set_cluster_entity_id_prefix(&self, node_tag: u16) {
         self.resident.set_cluster_entity_id_prefix(node_tag);
     }
 
-    /// Load store from binary file
-    ///
-    /// Binary dump framing is defined by `reddb_file::native_store`.
-    ///
-    /// Store payload shape:
-    /// ```text
-    /// [collection_count: varu32]
-    /// [collections...]
-    /// [cross_ref_count: varu32]
-    /// [cross_refs...]
-    /// ```
     pub fn load_from_file(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
@@ -99,18 +80,12 @@ impl UnifiedStore {
         let mut store = Self::with_config(config);
         store.resident = resident;
         store.note_result_cache_snapshot_version(version);
-        // The snapshot envelope has its own version. New logical records
-        // (including WAL and Vault exports) use the current entity schema.
         store.set_format_version(STORE_VERSION_CURRENT);
         store.load_result_cache_epoch()?;
 
         Ok(store)
     }
 
-    /// Save store to binary file
-    ///
-    /// Uses compact binary encoding with varint for efficient storage.
-    /// No JSON - pure binary with pages and indices.
     pub fn save_to_file(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let buf = self.to_binary_dump_bytes()?;
         reddb_file::write_native_store_bytes_atomically(path, &buf)?;
@@ -129,8 +104,6 @@ impl UnifiedStore {
     }
 
     pub(crate) fn basebackup_dump_bytes(&self) -> Result<Vec<u8>, StoreError> {
-        // A backup has its own format header. Exporting it must not change the
-        // codec of the live pager or the stream already sent to other replicas.
         self.encode_binary_dump(None, || {})
     }
 
@@ -162,7 +135,6 @@ impl UnifiedStore {
         )
     }
 
-    /// Read entity using the canonical native/browser logical codec.
     pub(crate) fn read_entity_binary(
         buf: &[u8],
         pos: &mut usize,
@@ -175,7 +147,6 @@ impl UnifiedStore {
         )?)
     }
 
-    /// Write entity using the canonical native/browser logical codec.
     pub(crate) fn write_entity_binary(
         buf: &mut Vec<u8>,
         entity: &UnifiedEntity,

@@ -1,5 +1,3 @@
-//! Append-only log collection backed by UnifiedStore.
-
 use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -10,21 +8,15 @@ use crate::storage::unified::entity::{EntityData, EntityId, EntityKind, RowData,
 use crate::storage::unified::store::{StoreError, UnifiedStore};
 use reddb_types::Value;
 
-/// Retention policy for log collections.
 #[derive(Debug, Clone, Default)]
 pub enum LogRetention {
-    /// Keep entries for N days, then auto-delete.
     Days(u64),
-    /// Keep at most N entries (oldest evicted first).
     MaxEntries(u64),
-    /// Keep total size under N bytes (oldest evicted first).
     MaxBytes(u64),
-    /// Keep forever (no automatic cleanup).
     #[default]
     Forever,
 }
 
-/// Configuration for a log collection.
 #[derive(Debug, Clone)]
 pub struct LogCollectionConfig {
     pub name: String,
@@ -44,14 +36,12 @@ impl LogCollectionConfig {
     }
 }
 
-/// A single log entry with timestamp-based ID and user fields.
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     pub id: LogId,
     pub fields: HashMap<String, Value>,
 }
 
-/// Append-only log collection.
 pub struct LogCollection {
     config: LogCollectionConfig,
     id_gen: LogIdGenerator,
@@ -63,7 +53,6 @@ impl LogCollection {
     pub fn new(store: Arc<UnifiedStore>, config: LogCollectionConfig) -> Self {
         let _ = store.get_or_create_collection(&config.name);
 
-        // Restore ID generator from highest existing entry
         let id_gen = LogIdGenerator::new();
         if let Some(manager) = store.get_collection(&config.name) {
             let mut max_id = 0u64;
@@ -90,7 +79,6 @@ impl LogCollection {
         }
     }
 
-    /// Append a single log entry. Returns the assigned ID.
     pub fn append(&self, fields: HashMap<String, Value>) -> LogId {
         let (id, entity) = self.make_entry(fields);
         let batch_size = self.config.batch_size;
@@ -107,8 +95,6 @@ impl LogCollection {
         id
     }
 
-    /// Write one entry before returning its ID. Used by the per-request HTTP
-    /// log collection, which has no previously buffered entries.
     pub(crate) fn append_checked(
         &self,
         fields: HashMap<String, Value>,
@@ -143,7 +129,6 @@ impl LogCollection {
         (id, entity)
     }
 
-    /// Append a log entry from (key, value) pairs.
     pub fn append_fields(&self, fields: Vec<(&str, Value)>) -> LogId {
         let map: HashMap<String, Value> = fields
             .into_iter()
@@ -152,7 +137,6 @@ impl LogCollection {
         self.append(map)
     }
 
-    /// Flush the write buffer to storage.
     pub fn flush_buffer(&self) {
         let entities = {
             let mut buf = self.write_buffer.lock().unwrap_or_else(|e| e.into_inner());
@@ -168,12 +152,10 @@ impl LogCollection {
         }
     }
 
-    /// Query recent entries (newest first).
     pub fn recent(&self, limit: usize) -> Vec<LogEntry> {
         self.or_empty(self.try_recent(limit))
     }
 
-    /// Query entries within a time range (by ID boundaries), oldest first.
     pub fn range(&self, from_id: LogId, to_id: LogId, limit: usize) -> Vec<LogEntry> {
         self.or_empty(self.try_range(from_id, to_id, limit))
     }
@@ -185,14 +167,12 @@ impl LogCollection {
         })
     }
 
-    /// Like [`Self::recent`], with the error when the log can't be read.
     pub(crate) fn try_recent(&self, limit: usize) -> Result<Vec<LogEntry>, StoreError> {
         let mut entries = self.select(0..=u64::MAX, limit, true)?;
         entries.reverse();
         Ok(entries)
     }
 
-    /// Like [`Self::range`], with the error when the log can't be read.
     pub(crate) fn try_range(
         &self,
         from_id: LogId,
@@ -202,9 +182,6 @@ impl LogCollection {
         self.select(from_id.raw()..=to_id.raw(), limit, false)
     }
 
-    /// The `limit` newest or oldest visible entries of an ID range, oldest
-    /// first. Reads one row at a time, from disk and memory, and keeps only
-    /// the entries of the answer.
     fn select(
         &self,
         range: RangeInclusive<u64>,
@@ -217,7 +194,6 @@ impl LogCollection {
             _ => return Ok(Vec::new()),
         };
 
-        // `limit` comes from the request, so it must not size an allocation.
         let mut kept: BTreeMap<(u64, u64), LogEntry> = BTreeMap::new();
         manager.try_for_each_entity(usize::MAX, |entity| {
             let Some(row) = entity.data.as_row() else {
@@ -259,7 +235,6 @@ impl LogCollection {
         Ok(kept.into_values().collect())
     }
 
-    /// Apply retention policy: delete entries older than the threshold.
     pub fn apply_retention(&self) -> u64 {
         match &self.config.retention {
             LogRetention::Forever => 0,
@@ -312,7 +287,6 @@ impl LogCollection {
                     None => return 0,
                 };
 
-                // Collect (log_id, entity_id, approx_size) sorted by time
                 let mut entries: Vec<(u64, EntityId, u64)> = Vec::new();
                 manager.for_each_entity(|entity| {
                     if let Some(row) = entity.data.as_row() {
@@ -324,8 +298,7 @@ impl LogCollection {
                             })
                             .unwrap_or(0);
 
-                        // Approximate entry size: 8 bytes per field + value sizes
-                        let mut size = 8u64; // id field
+                        let mut size = 8u64;
                         for (key, value) in row.iter_fields() {
                             size += key.len() as u64 + estimate_value_size(value);
                         }
@@ -341,7 +314,6 @@ impl LogCollection {
                     return 0;
                 }
 
-                // Delete oldest entries until under budget
                 let mut to_free = total_size - max_bytes;
                 let mut deleted = 0u64;
                 for (_, entity_id, size) in &entries {
@@ -393,7 +365,6 @@ impl LogCollection {
         deleted
     }
 
-    /// Total number of entries.
     pub fn len(&self) -> usize {
         self.flush_buffer();
         self.store
@@ -402,7 +373,6 @@ impl LogCollection {
             .unwrap_or(0)
     }
 
-    /// Config reference.
     pub fn config(&self) -> &LogCollectionConfig {
         &self.config
     }
@@ -417,7 +387,7 @@ fn estimate_value_size(value: &Value) -> u64 {
         Value::Blob(b) => b.len() as u64,
         Value::Vector(v) => v.len() as u64 * 4,
         Value::Array(a) => a.iter().map(estimate_value_size).sum::<u64>() + 8,
-        _ => 16, // conservative default for other types
+        _ => 16,
     }
 }
 
@@ -453,7 +423,7 @@ mod tests {
 
         let recent = log.recent(10);
         assert_eq!(recent.len(), 2);
-        assert_eq!(recent[0].id, id2); // newest first
+        assert_eq!(recent[0].id, id2);
         assert_eq!(recent[1].id, id1);
     }
 
@@ -485,7 +455,6 @@ mod tests {
 
         let log = LogCollection::new(store, config);
 
-        // Insert entries with known sizes (~30-50 bytes each)
         for i in 0..10 {
             log.append_fields(vec![("msg", Value::text(format!("entry-{}", i)))]);
         }
@@ -509,13 +478,10 @@ mod tests {
 
         let log = LogCollection::new(store.clone(), config);
 
-        // Insert 3 — should stay in buffer (batch_size = 4)
         for _ in 0..3 {
             log.append_fields(vec![("msg", Value::text("buffered"))]);
         }
 
-        // Buffer not flushed yet — store might be empty
-        // But recent() flushes first
         let entries = log.recent(10);
         assert_eq!(entries.len(), 3);
     }

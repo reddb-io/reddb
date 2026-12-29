@@ -90,7 +90,6 @@ fn canonical_signing_bytes_matches_golden_layout_and_domain() {
 
     assert_eq!(signing_bytes, expected);
 
-    // Changing any signed field changes the canonical signing input.
     let mut altered = payload.clone();
     altered.contiguous_seq = 103;
     assert_ne!(
@@ -141,7 +140,6 @@ fn rejects_mismatched_payload_hash_and_conflicting_payload() {
         Err(EdgeSyncError::PayloadHashMismatch { sequence: 101 })
     );
 
-    // Corrupt a single payload byte in the encoded wire stream and verify decode catches it.
     let mut wire = encode_sync_batch(&sample_batch()).expect("valid encode");
     let last_idx = wire.len() - 1;
     wire[last_idx] ^= 0x01;
@@ -317,7 +315,6 @@ fn rejects_truncated_trailing_bad_magic_and_bad_version_wire_inputs() {
         })
     );
 
-    // Receipt wire: truncated, trailing, and gateway replica_count < 2 crafted on wire.
     let mut receipt_wire = encode_custody_receipt(&sample_receipt()).expect("valid receipt encode");
     assert_eq!(
         decode_custody_receipt(&receipt_wire[..10]),
@@ -337,8 +334,6 @@ fn rejects_truncated_trailing_bad_magic_and_bad_version_wire_inputs() {
         .expect("valid gateway receipt"),
     )
     .expect("valid encode");
-    // Mutate durable_replica_count (right before issued_at_ms(8) + sig_len(4) + sig(64))
-    // from 2 down to 1 to prove decode enforces the gateway >= 2 rule on wire input.
     let replica_offset = gw_wire.len() - 64 - 4 - 8 - 2;
     gw_wire[replica_offset..replica_offset + 2].copy_from_slice(&1u16.to_le_bytes());
     assert_eq!(

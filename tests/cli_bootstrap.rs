@@ -1,8 +1,3 @@
-//! Integration tests for `red bootstrap` and the `*_FILE` env-var
-//! expansion. These spawn the real `red` binary via `CARGO_BIN_EXE_red`
-//! so they exercise the full main() path including the boot-time
-//! secret expansion.
-
 #[allow(dead_code)]
 mod support;
 
@@ -14,12 +9,9 @@ fn red_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_red"))
 }
 
-/// Run `red bootstrap ...` with the password fed via stdin. Returns the
-/// (status, stdout, stderr) triple.
 fn run_bootstrap(args: &[&str], password: Option<&str>) -> (i32, String, String) {
     let mut cmd = Command::new(red_binary());
     cmd.args(args)
-        // Strip any inherited values so the run is hermetic.
         .env_remove("REDDB_CERTIFICATE")
         .env_remove("REDDB_USERNAME")
         .env_remove("REDDB_PASSWORD")
@@ -32,7 +24,6 @@ fn run_bootstrap(args: &[&str], password: Option<&str>) -> (i32, String, String)
     let mut child = cmd.spawn().expect("spawn red bootstrap");
     if let Some(pw) = password {
         let stdin = child.stdin.as_mut().expect("stdin");
-        // A run that is refused ends without reading the password.
         if let Err(error) = writeln!(stdin, "{pw}") {
             assert_eq!(error.kind(), ErrorKind::BrokenPipe, "{error}");
         }
@@ -86,7 +77,6 @@ fn bootstrap_fails_when_already_bootstrapped() {
     let path = dir.join("x.rdb");
     let path_str = path.display().to_string();
 
-    // First run: success.
     let (code1, _, _) = run_bootstrap(
         &[
             "bootstrap",
@@ -102,7 +92,6 @@ fn bootstrap_fails_when_already_bootstrapped() {
     );
     assert_eq!(code1, 0);
 
-    // Second run: must fail.
     let (code2, _, stderr2) = run_bootstrap(
         &[
             "bootstrap",
@@ -147,8 +136,6 @@ fn bootstrap_json_output_has_required_keys() {
         .lines()
         .find(|l| l.trim_start().starts_with('{'))
         .unwrap_or_else(|| panic!("no JSON line in stdout: {stdout}"));
-    // Cheap structural check — we don't have serde_json in dev-deps,
-    // so look for the three documented keys.
     assert!(line.contains("\"username\":\"admin\""), "got: {line}");
     assert!(line.contains("\"token\":\""), "got: {line}");
     assert!(line.contains("\"certificate\":\""), "got: {line}");
@@ -180,11 +167,6 @@ fn bootstrap_requires_vault_flag() {
 
 #[test]
 fn password_file_env_expanded_into_password_var() {
-    // Verifies the *_FILE expansion pipeline end-to-end: write a
-    // password into a tmpfile, point REDDB_PASSWORD_FILE at it,
-    // and run bootstrap WITHOUT --password-stdin or --password.
-    // Bootstrap should pull the password out of REDDB_PASSWORD,
-    // which was filled by the boot-time expander.
     let dir = support::temp_data_dir("cli-bootstrap-file-expand");
     let path = dir.join("x.rdb");
     let path_str = path.display().to_string();
@@ -225,8 +207,6 @@ fn password_file_env_expanded_into_password_var() {
 
 #[test]
 fn password_file_and_password_var_conflict_fails_boot() {
-    // When both REDDB_PASSWORD and REDDB_PASSWORD_FILE are set the
-    // process must refuse to start (exit 2 from main).
     let dir = support::temp_data_dir("cli-bootstrap-conflict");
     let pwfile = dir.join("pw");
     std::fs::write(&pwfile, "from-file").unwrap();

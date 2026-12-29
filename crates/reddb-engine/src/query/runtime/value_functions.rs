@@ -1,4 +1,3 @@
-//! Native value-argument scalar dispatch shared by server and WASM hosts.
 use super::json_functions::*;
 use super::temporal::{
     bucket_start_ns, time_bucket_duration, time_ms_since_midnight, value_to_bucket_timestamp_ns,
@@ -10,8 +9,6 @@ use super::text::{
 use super::values::value_as_i64;
 use reddb_types::Value;
 
-/// Arguments are already resolved/admitted by the caller. The host supplies
-/// time and retains identity, advisory locks, H3/password and unknown functions.
 pub trait ValueFunctionHost {
     fn current_unix_ms(&self) -> i64;
     fn fallback_function(&self, name: &str, arguments: &[Value]) -> Option<Value>;
@@ -277,10 +274,6 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             let (lat1, lon1, lat2, lon2) = geo_args(args)?;
             Some(Value::Float(crate::geo::bearing(lat1, lon1, lat2, lon2)))
         }
-        // `POLYGON((lat lon), …)` — a flat `[lat0, lon0, lat1, lon1, …]`
-        // array. The parser guarantees an even argument count of at least
-        // three pairs; a coordinate that does not evaluate to a number
-        // collapses the whole polygon to NULL.
         "POLYGON" => {
             let coords = args
                 .iter()
@@ -288,10 +281,6 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
                 .collect::<Option<Vec<_>>>()?;
             Some(Value::Array(coords))
         }
-        // `GEO_WITHIN(col, POLYGON(...))` — the composable form of the
-        // `SEARCH SPATIAL WITHIN POLYGON` verb, sharing its exact even-odd
-        // inside-test. A row whose column holds no recognizable geo value
-        // is outside every polygon, exactly as the verb skips it.
         "GEO_WITHIN" => {
             let vertices = polygon_vertices(args.get(1)?)?;
             let Some((lat, lon)) = geo_point(args.first()?) else {
@@ -323,16 +312,8 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             Value::Money(money) => Some(Value::Integer(i64::from(money.scale))),
             _ => Some(Value::Null),
         },
-        // ─────────────────────────────────────────────────────────────
-        // JSON functions (Phase 1.4 PG parity).
-        //
-        // Accepts Value::Json, Value::Text (parsed as JSON), or returns
-        // Value::Null when the input is not valid JSON.
-        // ─────────────────────────────────────────────────────────────
-        "JSON_EXTRACT" => json_extract_impl(args.first()?, args.get(1)?, /*as_text=*/ false),
-        "JSON_EXTRACT_TEXT" => {
-            json_extract_impl(args.first()?, args.get(1)?, /*as_text=*/ true)
-        }
+        "JSON_EXTRACT" => json_extract_impl(args.first()?, args.get(1)?, false),
+        "JSON_EXTRACT_TEXT" => json_extract_impl(args.first()?, args.get(1)?, true),
         "JSON_PARSE" => json_parse_impl(args.first()?),
         "JSON_SET" => json_set_impl(args.first()?, args.get(1)?, args.get(2)?),
         "JSON_ARRAY_LENGTH" => {
@@ -362,7 +343,6 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             Some(Value::Json(json.to_string_compact().into_bytes()))
         }
         "JSON_OBJECT" => {
-            // Args come as interleaved (key, value, key, value, ...).
             if !args.len().is_multiple_of(2) {
                 return Some(Value::Null);
             }
@@ -381,8 +361,6 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
     }
 }
 
-/// `None` also for an invalid call. A caller that can report an error asks
-/// `reddb_types::rounding` first.
 pub(super) fn round_value(name: &str, args: &[Value]) -> Option<Value> {
     if let Some(result) = reddb_types::rounding::evaluate(name, args) {
         return result.ok();

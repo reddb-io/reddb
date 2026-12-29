@@ -326,8 +326,6 @@ fn runtime_hydrates_current_serverless_collection_from_verified_pointer() {
         cache_path.exists(),
         "cached hydrate should persist a validated range"
     );
-    // A partial cache write plus an interrupted source transfer cannot be
-    // returned as a successful hydration; retry only after the source recovers.
     let request = &hydration.requests[0];
     let pack_path = current_plan.generation_dir().join(&request.relative_path);
     let pack = fs::read(&pack_path).expect("read source pack");

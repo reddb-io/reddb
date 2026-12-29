@@ -1,6 +1,3 @@
-//! Reads after `ALTER TABLE`: the column list of a table keeps its first form
-//! until a restart, so every reader must check the columns of the row itself.
-
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -35,7 +32,6 @@ fn rows(runtime: &RedDBRuntime, sql: &str, columns: &[&str]) -> Vec<Row> {
     rows
 }
 
-/// Every form of a read that selects columns by name and has a condition.
 fn assert_reads(runtime: &RedDBRuntime, table: &str, columns: &[&str], expected: &[Row]) {
     let list = columns.join(", ");
     for form in [
@@ -125,7 +121,6 @@ fn a_row_shows_every_added_column_before_and_after_a_restart() {
     ]);
     assert_reads(&runtime, "t", &columns, &expected);
 
-    // An update of another column, and of the new one in an old row.
     run(
         &runtime,
         &[
@@ -173,7 +168,6 @@ fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
             "INSERT INTO dropped (id, a, b) VALUES (1, 10, 100)",
             "ALTER TABLE dropped DROP COLUMN a",
             "ALTER TABLE dropped ADD COLUMN c INT",
-            // `c` now has the position that `b` had in the first row.
             "INSERT INTO dropped (id, b, c) VALUES (2, 200, 2000)",
             "INSERT INTO dropped (id, b, c) VALUES (3, 300, 3000), (4, 400, 4000)",
             "CREATE TABLE renamed (id INT, a INT)",
@@ -195,7 +189,6 @@ fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
     expected.remove(2);
     assert_reads(&runtime, "dropped", &["id", "b", "c"], &expected);
 
-    // A row from before a rename keeps its value under the old name.
     let sql = "SELECT id, a, c FROM renamed WHERE id > 2";
     assert_eq!(
         rows(&runtime, sql, &["id", "a", "c"]),

@@ -1,5 +1,3 @@
-//! Two ENUM columns with different lists of values (B-424). A row holds the
-//! place in the list, so `a.s = b.s` matched `new` with `paid`.
 use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
@@ -136,7 +134,6 @@ fn the_same_list_still_works() {
             "WITH q AS (SELECT s FROM same) SELECT a.id AS id FROM a JOIN q ON a.s = q.s",
             vec![1, 2],
         ),
-        // What the error advises.
         (
             "SELECT a.id AS id FROM a JOIN b ON a.id = b.id WHERE (a.s = 'new' AND b.s = 'new') \
              OR (a.s = 'sent' AND b.s = 'sent')",
@@ -177,8 +174,6 @@ fn the_same_list_still_works() {
     );
 }
 
-/// Versions before B-424 accepted such a definition. Its table still opens,
-/// reads and writes as before.
 #[test]
 fn a_table_from_before_the_refusal_still_opens() {
     let folder = tempfile::tempdir().expect("folder");

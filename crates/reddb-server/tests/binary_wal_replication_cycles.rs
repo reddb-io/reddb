@@ -115,7 +115,6 @@ fn child_replica_cycle() {
     let expected_state = std::env::var(EXPECTED_STATE_ENV).ok();
 
     let mut replication = ReplicationConfig::replica(endpoint);
-    // Exercise singleton publication in phase 2 and multi-record replay in phase 1.
     replication.max_batch_size = if phase == 2 { 1 } else { 2 };
     replication.poll_interval_ms = 20;
     let replica = RedDBRuntime::with_options(
@@ -332,9 +331,6 @@ fn assert_persisted_replica(path: &Path, phase: u8, first_replayed_lsn: u64, tar
     assert_eq!(manifest.received_lsn, target_lsn);
     assert_eq!(manifest.flushed_lsn, target_lsn);
     assert_eq!(manifest.applied_lsn, target_lsn);
-    // The number of segments is not part of the contract: a replica may persist
-    // several received batches as one. Every replayed position must be in
-    // exactly one of them, and the stored bytes must match the manifest.
     let mut next_lsn = first_replayed_lsn;
     for segment in &manifest.segments {
         assert_eq!(
@@ -551,7 +547,6 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
             .with_replication(ReplicationConfig::primary()),
     )
     .expect("behind primary runtime");
-    // A primary sends its access rules when it opens, so its log is not empty.
     let behind_head = behind_primary.primary_logical_head_lsn();
     assert!(behind_head < phase2_target);
     let behind_listener =

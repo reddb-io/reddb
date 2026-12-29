@@ -1,21 +1,3 @@
-//! In-RAM adjunct subtree aggregation summary and bounded repair-on-read ring
-//! over existing covering paged BTREE indexes (`B-74a`).
-//!
-//! Design invariants:
-//! - Strictly in-RAM and zero disk bytes: never persisted to `.rdb` or WAL.
-//! - Zero automatic index creation: attaches only to existing covering paged
-//!   BTREE indexes when explicitly opted in.
-//! - Zero inline tree updates on the write path: writes only push `(EntityId)`
-//!   into a fixed `1,024`-entry (`8 KiB`) circular ring on `OverlayBtree` and
-//!   pass the already-computed `old_key` pre-image on `DELETE`/`UPDATE`.
-//! - Repair-on-read coalesces dirty `EntityId`s from the ring outside locks,
-//!   invalidates `MIN`/`MAX` strictly on the affected leaf when an extreme is
-//!   removed, and fails closed on ring overflow (`> 1,024` revisions),
-//!   generation mismatch, high churn, or unsupported key types.
-//! - Deferred-row checkpoint invariant: seeding a new generation ALWAYS applies
-//!   ALL retained `overlay.touched` rows (including deferred `DELETE`/`UPDATE`
-//!   entries with `revision <= cut`).
-
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
@@ -32,26 +14,15 @@ use super::{
     successor, DecodedOrderedNumeric,
 };
 
-/// Fixed circular delta ring capacity on `OverlayBtree` (~8 KiB per active index).
 pub(crate) const OVERLAY_DELTA_RING_CAPACITY: usize = 1_024;
-/// Default postings per sealed leaf span (~16 KiB B-tree leaf equivalent).
 pub(crate) const DEFAULT_SUBTREE_SPAN_CAPACITY: usize = 512;
-/// Minimum covered leaf spans required before engaging subtree folding;
-/// small ranges (`<= 2` spans) use direct scan without tree overhead.
 pub(crate) const MIN_SPANS_FOR_SUBTREE_FOLD: usize = 3;
-/// Maximum dirty overlay entries tolerated before failing closed under high churn.
 pub(crate) const DEFAULT_MAX_OVERLAY_CHURN: usize = 1_024;
 
-/// Pre-image of a dirty row relative to the immutable published base generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BasePriorKey {
-    /// Row was freshly inserted in this generation (not present in `base_root`).
     Absent,
-    /// Row existed in `base_root` with this exact ordered key.
     Known(Vec<u8>),
-    /// Row's base image could not be proven on the write path (e.g. legacy
-    /// `remove(id)` without `old_key`, or retained `rev > cut` across a
-    /// concurrent checkpoint). Forces fail-closed fallback on incremental repair.
     Unknown,
 }
 
@@ -64,23 +35,14 @@ impl BasePriorKey {
     }
 }
 
-/// Fixed `1,024`-entry (`8 KiB`) circular ring of modified `EntityId`s indexed
-/// by `overlay.revision % 1024` (`B-74f`).
-///
-/// Allocated lazily on first write so unused indexes pay `0` bytes.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OverlayDeltaRing {
     entries: Vec<EntityId>,
     latest_revision: u64,
-    /// Earliest revision still safely readable from `entries`. Any caller with
-    /// `applied_revision < floor_revision` has overflowed the ring and must
-    /// fail closed.
     floor_revision: u64,
 }
 
 impl OverlayDeltaRing {
-    /// Record `(revision, entity_id)` in O(1) with zero per-write allocation
-    /// after initial lazy allocation of the 8 KiB ring.
     #[inline]
     pub(crate) fn record(&mut self, revision: u64, id: EntityId) {
         if self.entries.is_empty() {
@@ -96,8 +58,6 @@ impl OverlayDeltaRing {
         }
     }
 
-    /// Return coalesced `EntityId`s modified strictly after `applied_revision`,
-    /// or `None` if the ring overflowed or `applied_revision` is inconsistent.
     pub(crate) fn coalesced_ids_since(&self, applied_revision: u64) -> Option<Vec<EntityId>> {
         if self.latest_revision == applied_revision {
             return Some(Vec::new());
@@ -135,8 +95,6 @@ impl OverlayDeltaRing {
     }
 }
 
-/// Ordered numeric scalar preserving exact `Value` variant (`Integer`, `BigInt`,
-/// `UnsignedInteger`, `Float`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum NumericOrderedValue {
     Integer(i64),
@@ -190,7 +148,6 @@ impl NumericOrderedValue {
     }
 }
 
-/// Exact integer sum (`i128`) or finite float sum (`f64`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum NumericSum {
     Int(i128),
@@ -259,10 +216,6 @@ impl NumericSum {
         }
     }
 
-    /// Subtract a previously added value. Returns `Some(true)` on exact
-    /// subtraction (`Int`), `Some(false)` when float subtraction requires a
-    /// targeted leaf-only sum recompute to avoid cancellation drift, or `None`
-    /// on overflow.
     fn sub_value(&mut self, value: NumericOrderedValue) -> Option<bool> {
         match (*self, value) {
             (Self::Int(acc), NumericOrderedValue::Integer(v) | NumericOrderedValue::BigInt(v)) => {
@@ -300,7 +253,6 @@ impl NumericSum {
     }
 }
 
-/// Exact numeric aggregation summary over one sealed leaf span or interior subtree.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct NumericSummaryCell {
     pub(crate) count: u64,
@@ -308,11 +260,7 @@ pub(crate) struct NumericSummaryCell {
     pub(crate) sum: NumericSum,
     pub(crate) min: Option<NumericOrderedValue>,
     pub(crate) max: Option<NumericOrderedValue>,
-    /// True when an extreme (`min` or `max`) was deleted/replaced in this leaf
-    /// or a descendant, requiring targeted leaf-only repair if `MIN`/`MAX` is requested.
     pub(crate) extremes_dirty: bool,
-    /// True when a float value was deleted/replaced in this leaf or a descendant,
-    /// requiring targeted leaf-only sum recompute if `SUM`/`AVG` is requested.
     pub(crate) sum_dirty: bool,
 }
 
@@ -419,8 +367,6 @@ impl NumericSummaryCell {
     }
 }
 
-/// Reason a subtree range aggregation skipped the adjunct summary and fell back
-/// cleanly to the standard scan path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SubtreeFallbackReason {
     SmallGroup,
@@ -448,7 +394,6 @@ impl SubtreeFallbackReason {
     }
 }
 
-/// Per-query execution telemetry proving leaf-skipping and repair behavior.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SubtreeAggTelemetry {
     pub(crate) leaves_total: usize,
@@ -460,8 +405,6 @@ pub(crate) struct SubtreeAggTelemetry {
     pub(crate) fallback_reason: Option<SubtreeFallbackReason>,
 }
 
-/// Lock-free process-wide observability counters for opt-in covering BTREE
-/// subtree aggregation (`B-74c`).
 pub struct SubtreeSummaryCounters {
     pub hits: AtomicU64,
     pub grouped_hits: AtomicU64,
@@ -498,8 +441,6 @@ static SUBTREE_SUMMARY_COUNTERS: SubtreeSummaryCounters = SubtreeSummaryCounters
     fallback_active_transaction: AtomicU64::new(0),
 };
 
-/// Point-in-time snapshot of process-wide covering BTREE subtree summary
-/// observability counters (`B-74c`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SubtreeSummaryStatsSnapshot {
     pub hits: u64,
@@ -520,7 +461,6 @@ pub struct SubtreeSummaryStatsSnapshot {
 }
 
 impl SubtreeSummaryStatsSnapshot {
-    /// Returns all fallback counts keyed by stable reason name.
     pub fn fallbacks_by_reason(&self) -> [(&'static str, u64); 8] {
         [
             (
@@ -570,7 +510,6 @@ impl SubtreeSummaryStatsSnapshot {
     }
 }
 
-/// Capture a lock-free snapshot of covering BTREE subtree summary counters.
 pub fn subtree_summary_stats() -> SubtreeSummaryStatsSnapshot {
     SubtreeSummaryStatsSnapshot {
         hits: SUBTREE_SUMMARY_COUNTERS.hits.load(Ordering::Relaxed),
@@ -698,22 +637,18 @@ pub(crate) fn record_subtree_fallback(reason: SubtreeFallbackReason) {
     }
 }
 
-/// Result returned by a range aggregation over an existing covering paged BTREE.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SubtreeAggResult {
     pub(crate) summary: NumericSummaryCell,
     pub(crate) telemetry: SubtreeAggTelemetry,
 }
 
-/// Result returned by a grouped `GROUP BY k` aggregation over an existing
-/// covering paged BTREE (`B-74c`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SubtreeGroupedResult {
     pub(crate) groups: Vec<(Value, NumericSummaryCell)>,
     pub(crate) telemetry: SubtreeAggTelemetry,
 }
 
-/// Configuration knobs for an adjunct subtree summary instance.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SubtreeSummaryConfig {
     pub(crate) span_capacity: usize,
@@ -731,29 +666,19 @@ impl Default for SubtreeSummaryConfig {
 
 #[derive(Debug, Clone)]
 struct SealedLeafSpan {
-    /// Immutable ordered key bounds of the base postings in this span.
     base_first_key: Vec<u8>,
     base_last_key: Vec<u8>,
-    /// Live ordered key bounds (may extend beyond base bounds at span 0 or L-1).
     eff_first_key: Vec<u8>,
     eff_last_key: Vec<u8>,
-    /// Current exact summary of base (minus overridden) + `overlay_added` in this span.
     summary: NumericSummaryCell,
-    /// Live dirty rows inserted or moved into this span since `base_root`.
     overlay_added: BTreeMap<(Vec<u8>, EntityId), Option<NumericOrderedValue>>,
 }
 
 #[derive(Debug, Clone)]
 struct AppliedRowOverride {
-    /// `Some((span_idx, key, value))` if the row is currently live in the index;
-    /// `None` if the row is currently deleted.
     live: Option<(usize, Vec<u8>, Option<NumericOrderedValue>)>,
 }
 
-/// Decode the numeric value at column position `agg_col_pos` inside a complete
-/// ordered secondary index key.
-/// Returns `Ok(None)` for SQL NULL, `Ok(Some(v))` for finite numeric, or
-/// `Err(())` for unsupported / malformed / non-finite values.
 pub(crate) fn decode_ordered_numeric_column(
     key: &[u8],
     agg_col_pos: usize,
@@ -780,8 +705,6 @@ pub(crate) fn decode_ordered_numeric_column(
     }
 }
 
-/// Pure in-RAM adjunct binary segment tree over sealed leaf spans of a single
-/// immutable published generation (`generation`, `root_page_id`, `agg_col_pos`).
 #[derive(Debug, Clone)]
 pub(crate) struct SubtreeSummaryTree {
     generation: u64,
@@ -790,10 +713,8 @@ pub(crate) struct SubtreeSummaryTree {
     applied_revision: u64,
     config: SubtreeSummaryConfig,
     leaf_spans: Vec<SealedLeafSpan>,
-    /// Iterative binary segment tree (`len = 2 * tree_size`), 1-indexed.
     tree_size: usize,
     nodes: Vec<NumericSummaryCell>,
-    /// Tracks every `EntityId` overridden relative to `base_root` in this generation.
     applied_overrides: HashMap<EntityId, AppliedRowOverride>,
 }
 
@@ -846,9 +767,6 @@ impl SubtreeSummaryTree {
         std::mem::size_of::<Self>() + spans_bytes + nodes_bytes + overrides_bytes
     }
 
-    /// Build a fresh adjunct subtree summary for `(generation, root_page_id)`
-    /// by scanning `index` ONCE and seeding ALL retained `touched_seed` rows
-    /// (CRITICAL P0 INVARIANT: includes deferred rows with `revision <= cut`!).
     pub(crate) fn build<P: PageStore>(
         index: &SecondaryIndexRead<P>,
         generation: u64,
@@ -869,8 +787,6 @@ impl SubtreeSummaryTree {
             if unsupported {
                 return Ok(());
             }
-            // Never split identical keys across adjacent spans so every base
-            // key maps uniquely via `route_span_for_key` (`base_last_key[i] < base_first_key[i+1]`).
             if cur_raw_postings >= span_cap && cur_first.is_some() && key != cur_last.as_slice() {
                 let first = cur_first.take().unwrap_or_default();
                 let last = std::mem::take(&mut cur_last);
@@ -892,8 +808,6 @@ impl SubtreeSummaryTree {
             cur_last.extend_from_slice(key);
             cur_raw_postings += 1;
 
-            // CRITICAL P0 INVARIANT: skip ANY base row present in `touched_seed`
-            // (including deferred DELETE/UPDATE rows with `revision <= cut`!).
             if !touched_seed.contains_key(&eid) {
                 match decode_ordered_numeric_column(key, agg_col_pos) {
                     Ok(val) => {
@@ -940,8 +854,6 @@ impl SubtreeSummaryTree {
             applied_overrides: HashMap::with_capacity(touched_seed.len()),
         };
 
-        // Seed ALL retained `touched_seed` rows (both `rev <= cut` deferred
-        // rows and `rev > cut` newer rows) into the appropriate spans!
         for (&eid, key_opt) in touched_seed {
             match key_opt {
                 None => {
@@ -953,7 +865,6 @@ impl SubtreeSummaryTree {
                         return Ok(None);
                     };
                     if tree.leaf_spans.is_empty() {
-                        // Empty base tree with live dirty rows: create 1 synthetic span.
                         tree.leaf_spans.push(SealedLeafSpan {
                             base_first_key: key.clone(),
                             base_last_key: key.clone(),
@@ -1026,11 +937,6 @@ impl SubtreeSummaryTree {
         true
     }
 
-    /// Deterministically route any ordered key `key` to the unique leaf span
-    /// responsible for it:
-    /// - span `i` owns `[base_first_key[i], base_first_key[i+1])`
-    /// - span `0` absorbs keys `< base_first_key[0]`
-    /// - span `L-1` absorbs keys `>= base_first_key[L-1]`
     fn route_span_for_key(&self, key: &[u8]) -> usize {
         debug_assert!(!self.leaf_spans.is_empty());
         let pos = self
@@ -1039,9 +945,6 @@ impl SubtreeSummaryTree {
         pos.saturating_sub(1).min(self.leaf_spans.len() - 1)
     }
 
-    /// Apply a coalesced batch of `(entity_id, current_key_opt, base_prior_key)`
-    /// captured from `OverlayBtree::delta_ring` + `touched` up to `new_revision`.
-    /// Returns `Ok(repaired_count)` or `Err(reason)` if fail-closed fallback is required.
     pub(crate) fn apply_repair_batch(
         &mut self,
         new_revision: u64,
@@ -1061,7 +964,6 @@ impl SubtreeSummaryTree {
         let mut repaired = 0usize;
 
         for (eid, new_key_opt, base_prior) in deltas {
-            // Step 1: Determine previous state currently folded into `self`.
             let prev_live: Option<(usize, Option<Vec<u8>>, Option<NumericOrderedValue>, bool)> =
                 if let Some(existing) = self.applied_overrides.get(eid) {
                     existing
@@ -1083,7 +985,6 @@ impl SubtreeSummaryTree {
                     }
                 };
 
-            // Step 2: Subtract previous state from its span.
             if let Some((old_span_idx, old_key_opt, old_val, was_in_overlay)) = prev_live {
                 let span = &mut self.leaf_spans[old_span_idx];
                 if was_in_overlay {
@@ -1097,7 +998,6 @@ impl SubtreeSummaryTree {
                 dirty_leaves.push(old_span_idx);
             }
 
-            // Step 3: Add new state (if live) into its target span.
             let new_override = match new_key_opt {
                 None => AppliedRowOverride { live: None },
                 Some(new_key) => {
@@ -1137,9 +1037,6 @@ impl SubtreeSummaryTree {
         Ok(repaired)
     }
 
-    /// Targeted single-leaf repair when an extreme `MIN`/`MAX` or float value
-    /// was removed from `leaf_idx`. Scans ONLY that one span's base key slice
-    /// merged with `span.overlay_added` and updates `O(log L)` ancestors.
     fn repair_single_leaf<P: PageStore>(
         &mut self,
         index: &SecondaryIndexRead<P>,
@@ -1154,9 +1051,6 @@ impl SubtreeSummaryTree {
         let mut rebuilt = NumericSummaryCell::default();
         while let Some((len, eid)) = cursor.next_posting(&mut scratch)? {
             let key = &scratch[..len];
-            // Disambiguate ties across adjacent spans that share a boundary key:
-            // route strictly to this span if `route_span_for_key(key) == leaf_idx`
-            // or key lies within this span's exact posting range.
             if self.applied_overrides.contains_key(&eid) {
                 continue;
             }
@@ -1176,9 +1070,6 @@ impl SubtreeSummaryTree {
         Ok(self.update_node_path(leaf_idx))
     }
 
-    /// Evaluate exact numeric range aggregate over `[lower, upper]` using
-    /// `O(log L)` interior subtree nodes and scanning at most `<= 2` boundary
-    /// leaf spans!
     pub(crate) fn query_range<P: PageStore>(
         &mut self,
         index: &SecondaryIndexRead<P>,
@@ -1202,7 +1093,6 @@ impl SubtreeSummaryTree {
             }));
         }
 
-        // Locate candidate span range `[first_span ..= last_span]` via binary search.
         let first_span = match lower {
             Bound::Unbounded => 0,
             Bound::Included(lo) => self
@@ -1240,8 +1130,6 @@ impl SubtreeSummaryTree {
         let last_span = last_span_excl - 1;
         let covered_spans = last_span - first_span + 1;
 
-        // Small-group skip: ranges touching `<= 2` leaves use direct scan without
-        // subtree summary overhead (`subtree-agg` falsification rule!).
         if covered_spans < MIN_SPANS_FOR_SUBTREE_FOLD {
             let Some(direct) = self.eval_direct_range(index, lower, upper)? else {
                 return Ok(None);
@@ -1260,8 +1148,6 @@ impl SubtreeSummaryTree {
             }));
         }
 
-        // Check whether first_span and last_span are strictly fully covered by
-        // `[lower, upper]` (and don't share boundary keys with outside neighbors).
         let left_fully_covered = self.span_fully_above_lower(first_span, lower)
             && self.span_strictly_below_upper(first_span, upper)
             && (first_span == 0
@@ -1273,8 +1159,6 @@ impl SubtreeSummaryTree {
                 || self.leaf_spans[last_span].base_last_key
                     < self.leaf_spans[last_span + 1].base_first_key);
 
-        // Determine the strictly-interior span range `[full_lo ..= full_hi]`
-        // that can be answered directly from the O(log L) segment tree!
         let mut full_lo = if left_fully_covered {
             first_span
         } else {
@@ -1286,8 +1170,6 @@ impl SubtreeSummaryTree {
             last_span.saturating_sub(1)
         };
 
-        // Guard against duplicate keys split across the exact boundary between
-        // a partial boundary span and its neighbor interior span.
         while !left_fully_covered
             && full_lo <= full_hi
             && self.leaf_spans[full_lo - 1].base_last_key >= self.leaf_spans[full_lo].base_first_key
@@ -1323,8 +1205,6 @@ impl SubtreeSummaryTree {
             }));
         }
 
-        // Targeted leaf-only repair ONLY for interior leaves that actually have
-        // dirty extremes (when MIN/MAX is requested) or dirty float sum (when SUM/AVG is requested).
         let mut repaired_extreme_leaves = 0usize;
         if need_extremes || need_sum {
             let mut dirty_interior = Vec::new();
@@ -1335,7 +1215,6 @@ impl SubtreeSummaryTree {
                 }
             }
             for leaf_idx in dirty_interior {
-                // Only repair if this leaf has no duplicate key straddling neighbors.
                 let clean_left = leaf_idx == 0
                     || self.leaf_spans[leaf_idx - 1].base_last_key
                         < self.leaf_spans[leaf_idx].base_first_key;
@@ -1352,14 +1231,12 @@ impl SubtreeSummaryTree {
             }
         }
 
-        // 1. Fold all strictly-interior spans `[full_lo ..= full_hi]` in O(log L)!
         let Some(mut acc) = self.fold_tree_range(full_lo, full_hi) else {
             return Ok(None);
         };
         let leaves_skipped = full_hi - full_lo + 1;
         let mut leaves_visited = 0usize;
 
-        // 2. Scan ONLY the partial left boundary range (if any): `[lower, base_first_key[full_lo])`
         if full_lo > first_span {
             let left_upper = Bound::Excluded(self.leaf_spans[full_lo].base_first_key.as_slice());
             if super::admits_a_key(lower, left_upper) {
@@ -1376,7 +1253,6 @@ impl SubtreeSummaryTree {
             }
         }
 
-        // 3. Scan ONLY the partial right boundary range (if any): `[base_first_key[full_hi + 1], upper]`
         if full_hi < last_span {
             let right_lower =
                 Bound::Included(self.leaf_spans[full_hi + 1].base_first_key.as_slice());
@@ -1430,7 +1306,6 @@ impl SubtreeSummaryTree {
         }
     }
 
-    /// Standard iterative segment-tree range fold over inclusive `[left, right]` in `O(log L)`.
     fn fold_tree_range(&self, left: usize, right: usize) -> Option<NumericSummaryCell> {
         let mut l = left + self.tree_size;
         let mut r = right + self.tree_size;
@@ -1514,10 +1389,6 @@ impl SubtreeSummaryTree {
         Ok(Some(acc))
     }
 
-    /// Locate the smallest live ordered key satisfying `seek` across the
-    /// merged `(base_index - applied_overrides) U overlay_added` view by
-    /// walking monotonically partitioned leaf spans and skipping empty spans
-    /// in O(1) (`B-74c`).
     fn next_live_key_ge<P: PageStore>(
         &self,
         index: &SecondaryIndexRead<P>,
@@ -1542,7 +1413,6 @@ impl SubtreeSummaryTree {
             if span.summary.count == 0 {
                 continue;
             }
-            // 1. Smallest live overlay key in this span satisfying `seek`.
             let overlay_cand: Option<&[u8]> = if span.overlay_added.is_empty() {
                 None
             } else {
@@ -1561,7 +1431,6 @@ impl SubtreeSummaryTree {
                 }
             };
 
-            // 2. Smallest live base key in this span satisfying `seek`.
             let base_lo = match seek {
                 Bound::Unbounded => Bound::Included(span.base_first_key.as_slice()),
                 Bound::Included(lo) => {
@@ -1609,11 +1478,6 @@ impl SubtreeSummaryTree {
         Ok(None)
     }
 
-    /// Evaluate grouped `GROUP BY k` numeric aggregation (with optional
-    /// column-1 inclusive `v_range = Some((lo, hi))`, `ORDER BY k ASC/DESC`,
-    /// `NULLS FIRST/LAST`, `OFFSET`, and `LIMIT`) by skipping interior leaves
-    /// of large groups in `O(log L)` while cleanly bypassing `<= 2`-leaf small
-    /// groups via direct boundary scans (`B-74c`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn query_grouped<P: PageStore>(
         &mut self,
@@ -1655,8 +1519,6 @@ impl SubtreeSummaryTree {
             }));
         }
 
-        // Verify non-NULL group-key family homogeneity in O(log L) (2 seeks):
-        // mixed non-NULL families fail closed so SQL ordering/equality stays exact.
         let first_non_null = self
             .next_live_key_ge(index, Bound::Included(&[1u8]))
             .map_err(crate::RedDBError::from)?;
@@ -1680,7 +1542,6 @@ impl SubtreeSummaryTree {
         let mut total_leaves_visited = 0usize;
         let mut total_repaired_extreme = 0usize;
 
-        // Helper closure: evaluate one group prefix `[g_bytes]` with optional `v_range`.
         let eval_group = |tree: &mut Self,
                           g_bytes: &[u8],
                           next_g: Option<&[u8]>,
@@ -1728,7 +1589,6 @@ impl SubtreeSummaryTree {
             Ok(Some(res.summary))
         };
 
-        // Check whether a NULL group (`tag == 0`) exists before iterating non-NULL groups.
         let has_null_key = self
             .next_live_key_ge(index, Bound::Included(&[0u8]))
             .map_err(crate::RedDBError::from)?
@@ -1810,7 +1670,6 @@ impl SubtreeSummaryTree {
                     let g_bytes = &first_key[..prefix_len];
                     let next_g = successor(g_bytes.to_vec());
 
-                    // Fast O(log L) OFFSET skip when no `v_range` can filter a group empty.
                     if v_range.is_none() && groups_seen < offset {
                         groups_seen += 1;
                         crate::runtime::materialization_limit::check(
@@ -1874,8 +1733,6 @@ impl SubtreeSummaryTree {
                 }
             }
         } else {
-            // Descending `ORDER BY k DESC`: fold every group in O(log L), reverse,
-            // position NULL per `effective_nulls_first`, then apply `OFFSET`/`LIMIT`.
             let mut non_null_groups: Vec<(Value, NumericSummaryCell)> = Vec::new();
             if let Some(fam) = first_non_null_tag {
                 let mut seek_key: Option<Vec<u8>> = Some(vec![fam]);

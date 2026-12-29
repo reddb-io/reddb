@@ -1,58 +1,9 @@
-//! First-cut cross-range transaction and read behaviour (issue #1002, PRD #987).
-//!
-//! Once a collection is split into independently-owned ranges (issue #989's
-//! catalog, routed by [`plan_route`](ShardOwnershipCatalog::plan_route)), a
-//! single client operation can touch keys that land in *different* ranges — and,
-//! in a multi-writer cluster, those ranges can be owned by *different writers*.
-//! This module is the request-layer gate that decides what the first multi-writer
-//! cut is allowed to do with such an operation. It deliberately refuses to
-//! pretend a cross-writer operation is globally atomic or globally
-//! snapshot-consistent when nothing underneath guarantees it.
-//!
-//! Three decisions live here, all pure reads of the [`ShardOwnershipCatalog`]:
-//!
-//! * **Write transactions** ([`plan_write_transaction`]). Resolve every targeted
-//!   key to its owning range and group by writer. A transaction confined to a
-//!   *single* writer (even one that spans several of that writer's own ranges)
-//!   commits on that owner and is admitted. A transaction whose keys span ranges
-//!   owned by *different* writers has no atomic-commit path in this cut, so it is
-//!   rejected with [`WriteTransactionReject::CrossRange`] naming every writer
-//!   involved — a clear "unsupported" contract rather than a silent partial
-//!   commit.
-//!
-//! * **Explicit bounded read fanout** ([`plan_read_fanout`]). A best-effort read
-//!   may span range owners only when the caller opts into fanout and supplies a
-//!   budget. The plan collects one [`ReadLeg`] per owner and returns
-//!   [`ReadFanoutTrace`] metadata so the transport can expose participating
-//!   owners/ranges instead of hiding a scatter query. This is explicitly *not* a
-//!   globally consistent snapshot — each leg observes its owner at whatever point
-//!   it happens to be at — and the type name says so.
-//!
-//! * **Consistent / transactional reads** ([`plan_consistent_read`]). A read that
-//!   must look globally consistent needs a safe snapshot point that covers every
-//!   range it touches. The caller supplies a [`GlobalReadWatermark`]; the plan
-//!   pins each leg to that range's watermark. With no snapshot the request fails
-//!   with [`ConsistentReadReject::NoSafeSnapshot`]; with a snapshot that is
-//!   missing a targeted range it fails with [`ConsistentReadReject::WatermarkGap`].
-//!   Either way the caller learns it cannot get a consistent answer rather than
-//!   getting an inconsistent one dressed up as consistent.
-//!
-//! Like the rest of the cluster module this is a pure decision layer with no I/O:
-//! it maps a catalog plus a set of [`KeyTarget`]s to an intent, so the
-//! cross-range contract is exercised deterministically. The transport that
-//! actually fans the legs out and the storage that admits each write are layered
-//! on top.
-
 use std::collections::BTreeMap;
 
 use super::identity::NodeIdentity;
 use super::ownership::{CollectionId, OwnershipEpoch, RangeId, ShardOwnershipCatalog};
 use super::ownership_transition::CommitWatermark;
 
-/// One `(collection, key)` a cross-range operation touches.
-///
-/// A transaction or multi-key read is just a set of these; the catalog resolves
-/// each to its owning range to decide whether the operation crosses writers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyTarget {
     collection: CollectionId,
@@ -76,8 +27,6 @@ impl KeyTarget {
     }
 }
 
-/// A targeted key resolved to the range that owns it — the catalog read every
-/// cross-range decision is built from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedTarget {
     collection: CollectionId,
@@ -109,9 +58,6 @@ impl ResolvedTarget {
     }
 }
 
-/// A range a writer owns that an operation touches, with the epoch the caller
-/// must fence each write under (the same epoch
-/// [`admit_public_write`](ShardOwnershipCatalog::admit_public_write) checks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeParticipant {
     collection: CollectionId,
@@ -133,10 +79,6 @@ impl RangeParticipant {
     }
 }
 
-/// One writer's participation in a cross-range write transaction: the writer and
-/// the distinct ranges of theirs the transaction touches. Used both as the
-/// admitted single-writer plan and, in the rejection, to name each writer the
-/// transaction would have had to coordinate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriterParticipation {
     writer: NodeIdentity,
@@ -153,62 +95,46 @@ impl WriterParticipation {
     }
 }
 
-/// An admitted single-writer write transaction: every targeted key resolves to a
-/// range owned by the *same* writer, so the transaction commits atomically on
-/// that owner. Carries each participating range so the caller fences every write
-/// at the right epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteTransactionPlan {
     participation: WriterParticipation,
 }
 
 impl WriteTransactionPlan {
-    /// The single writer that owns every range the transaction touches.
     pub fn writer(&self) -> &NodeIdentity {
         self.participation.writer()
     }
 
-    /// The distinct ranges (with fencing epochs) the transaction writes.
     pub fn ranges(&self) -> &[RangeParticipant] {
         self.participation.ranges()
     }
 }
 
-/// An admitted exact claim: every candidate key resolves to one writer, so that
-/// owner is the only member allowed to choose the winners.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExactClaimPlan {
     participation: WriterParticipation,
 }
 
 impl ExactClaimPlan {
-    /// The single writer that owns every candidate range.
     pub fn writer(&self) -> &NodeIdentity {
         self.participation.writer()
     }
 
-    /// The distinct ranges (with fencing epochs) the claim may inspect.
     pub fn ranges(&self) -> &[RangeParticipant] {
         self.participation.ranges()
     }
 }
 
-/// Why a write transaction could not be planned in the first multi-writer cut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteTransactionReject {
-    /// The transaction named no targets — there is nothing to commit.
     Empty,
-    /// A targeted key resolves to no range of its collection; routing is stale or
-    /// the collection is not yet placed. The caller must refresh its catalog.
     Unroutable {
         collection: CollectionId,
         key: Vec<u8>,
     },
-    /// The transaction's keys span ranges owned by **different writers**. There is
-    /// no atomic cross-writer commit path in this cut, so the transaction is
-    /// rejected rather than committed partially. Carries every writer involved (in
-    /// identity order) so the caller sees exactly which owners it straddled.
-    CrossRange { writers: Vec<WriterParticipation> },
+    CrossRange {
+        writers: Vec<WriterParticipation>,
+    },
 }
 
 impl std::fmt::Display for WriteTransactionReject {
@@ -246,20 +172,16 @@ impl std::fmt::Display for WriteTransactionReject {
 
 impl std::error::Error for WriteTransactionReject {}
 
-/// Why an exact claim could not be planned in the first cluster contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExactClaimReject {
-    /// The claim named no candidate keys.
     Empty,
-    /// A candidate key resolves to no range of its collection.
     Unroutable {
         collection: CollectionId,
         key: Vec<u8>,
     },
-    /// Candidate keys span ranges owned by different writers. Exact claim needs
-    /// one authority to decide all winners, so this is explicitly unsupported in
-    /// the first cluster contract.
-    CrossOwner { writers: Vec<WriterParticipation> },
+    CrossOwner {
+        writers: Vec<WriterParticipation>,
+    },
 }
 
 impl std::fmt::Display for ExactClaimReject {
@@ -297,7 +219,6 @@ impl std::fmt::Display for ExactClaimReject {
 
 impl std::error::Error for ExactClaimReject {}
 
-/// One owner's leg of a read: the owner and the resolved targets to read there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadLeg {
     owner: NodeIdentity,
@@ -314,20 +235,10 @@ impl ReadLeg {
     }
 }
 
-/// The explicit policy a caller supplies before a read may fan out.
-///
-/// The default posture is [`SingleOwnerOnly`](Self::SingleOwnerOnly): a read that
-/// would cross owners is rejected before execution. To scatter, a caller must
-/// choose [`ExplicitFanout`](Self::ExplicitFanout) and provide a
-/// [`ReadFanoutBudget`]. That is the ADR 0055 contract in code: no hidden,
-/// unbounded fanout path for cold-cache or missing-shard-key query shapes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ReadFanoutPolicy {
-    /// Only reads that resolve to one owner are admitted.
     #[default]
     SingleOwnerOnly,
-    /// Cross-owner fanout is allowed, bounded, and marked with partial-result
-    /// policy for the executor/transport.
     ExplicitFanout {
         budget: ReadFanoutBudget,
         allow_partial: bool,
@@ -358,7 +269,6 @@ impl ReadFanoutPolicy {
     }
 }
 
-/// Hard caps for one explicit best-effort read fanout plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadFanoutBudget {
     max_owners: usize,
@@ -398,7 +308,6 @@ impl Default for ReadFanoutBudget {
     }
 }
 
-/// Observable metadata for a best-effort fanout plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadFanoutTrace {
     target_count: usize,
@@ -425,12 +334,6 @@ impl ReadFanoutTrace {
     }
 }
 
-/// A simple, best-effort cross-range read split into one [`ReadLeg`] per owner.
-///
-/// **Not** a globally consistent snapshot: each leg observes its owner at
-/// whatever point that owner is at when it answers, so two legs may reflect
-/// different moments in time. For a globally consistent answer use
-/// [`plan_consistent_read`](ShardOwnershipCatalog::plan_consistent_read).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadFanout {
     legs: Vec<ReadLeg>,
@@ -438,41 +341,41 @@ pub struct ReadFanout {
 }
 
 impl ReadFanout {
-    /// One leg per distinct owner, in identity order.
     pub fn legs(&self) -> &[ReadLeg] {
         &self.legs
     }
 
-    /// Observable fanout metadata the executor/transport should trace.
     pub fn trace(&self) -> ReadFanoutTrace {
         self.trace
     }
 
-    /// Whether the read touches more than one range.
     pub fn is_cross_range(&self) -> bool {
         self.trace.range_count > 1
     }
 }
 
-/// Why a simple read fanout could not be planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadFanoutReject {
-    /// The read named no targets.
     Empty,
-    /// A targeted key resolves to no range of its collection.
     Unroutable {
         collection: CollectionId,
         key: Vec<u8>,
     },
-    /// The read would cross owners, but the caller did not explicitly opt into
-    /// fanout.
-    FanoutNotExplicit { owners: Vec<NodeIdentity> },
-    /// The request named more targets than the fanout budget permits.
-    TargetBudgetExceeded { requested: usize, max: usize },
-    /// The plan would contact more owners than the fanout budget permits.
-    OwnerBudgetExceeded { requested: usize, max: usize },
-    /// The plan would touch more ranges than the fanout budget permits.
-    RangeBudgetExceeded { requested: usize, max: usize },
+    FanoutNotExplicit {
+        owners: Vec<NodeIdentity>,
+    },
+    TargetBudgetExceeded {
+        requested: usize,
+        max: usize,
+    },
+    OwnerBudgetExceeded {
+        requested: usize,
+        max: usize,
+    },
+    RangeBudgetExceeded {
+        requested: usize,
+        max: usize,
+    },
 }
 
 impl std::fmt::Display for ReadFanoutReject {
@@ -516,13 +419,6 @@ impl std::fmt::Display for ReadFanoutReject {
 
 impl std::error::Error for ReadFanoutReject {}
 
-/// A safe snapshot point for a globally consistent cross-range read: a commit
-/// watermark per `(collection, range)` that the read pins itself to.
-///
-/// This is the "explicit safe snapshot/watermark path" the issue requires before
-/// a cross-range read may claim to be consistent. A consistent read must find a
-/// watermark here for **every** range it touches; a missing entry means the
-/// snapshot does not cover that range and the read cannot be served consistently.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GlobalReadWatermark {
     marks: BTreeMap<(CollectionId, RangeId), CommitWatermark>,
@@ -533,7 +429,6 @@ impl GlobalReadWatermark {
         Self::default()
     }
 
-    /// Pin `range`'s safe read point to `watermark` (builder form).
     pub fn with(
         mut self,
         collection: CollectionId,
@@ -544,7 +439,6 @@ impl GlobalReadWatermark {
         self
     }
 
-    /// Record `range`'s safe read point.
     pub fn insert(
         &mut self,
         collection: CollectionId,
@@ -554,15 +448,11 @@ impl GlobalReadWatermark {
         self.marks.insert((collection, range_id), watermark);
     }
 
-    /// The pinned watermark for a range, or `None` if the snapshot does not cover
-    /// it.
     pub fn covers(&self, collection: &CollectionId, range_id: RangeId) -> Option<CommitWatermark> {
         self.marks.get(&(collection.clone(), range_id)).copied()
     }
 }
 
-/// One owner's leg of a consistent read: each resolved target paired with the
-/// safe watermark its range is pinned to for this snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsistentReadLeg {
     owner: NodeIdentity,
@@ -579,7 +469,6 @@ impl ConsistentReadLeg {
     }
 }
 
-/// A resolved target pinned to the safe read watermark of its range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedTarget {
     target: ResolvedTarget,
@@ -596,37 +485,25 @@ impl PinnedTarget {
     }
 }
 
-/// A globally consistent cross-range read, pinned to a safe snapshot covering
-/// every range it touches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsistentReadPlan {
     legs: Vec<ConsistentReadLeg>,
 }
 
 impl ConsistentReadPlan {
-    /// One leg per distinct owner, in identity order, each pinned to its range's
-    /// safe watermark.
     pub fn legs(&self) -> &[ConsistentReadLeg] {
         &self.legs
     }
 }
 
-/// Why a consistent cross-range read could not be planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsistentReadReject {
-    /// The read named no targets.
     Empty,
-    /// A targeted key resolves to no range of its collection.
     Unroutable {
         collection: CollectionId,
         key: Vec<u8>,
     },
-    /// No safe snapshot was supplied. A cross-range read cannot be served
-    /// consistently without a global watermark, so the request fails clearly
-    /// rather than silently degrading to a best-effort fanout.
     NoSafeSnapshot,
-    /// The supplied snapshot does not cover a targeted range, so the read cannot
-    /// be pinned to a single safe point across all of its ranges.
     WatermarkGap {
         collection: CollectionId,
         range_id: RangeId,
@@ -659,7 +536,6 @@ impl std::fmt::Display for ConsistentReadReject {
 
 impl std::error::Error for ConsistentReadReject {}
 
-/// Hex-ish key rendering for error messages — keys are arbitrary bytes.
 struct DisplayKey<'a>(&'a [u8]);
 
 impl std::fmt::Display for DisplayKey<'_> {
@@ -673,8 +549,6 @@ impl std::fmt::Display for DisplayKey<'_> {
 }
 
 impl ShardOwnershipCatalog {
-    /// Resolve every target to its owning range, preserving caller order.
-    /// `Err` on the first key no range covers.
     fn resolve_targets(
         &self,
         targets: &[KeyTarget],
@@ -695,22 +569,6 @@ impl ShardOwnershipCatalog {
         Ok(resolved)
     }
 
-    /// Plan a write transaction over `targets` in the first multi-writer cut
-    /// (issue #1002).
-    ///
-    /// Resolves every targeted key to its owning range and groups by writer:
-    ///
-    /// * all targets owned by one writer → [`WriteTransactionPlan`] (the
-    ///   transaction commits atomically on that owner, even across several of its
-    ///   own ranges);
-    /// * targets span ranges of different writers →
-    ///   [`WriteTransactionReject::CrossRange`] naming every writer — this cut has
-    ///   no atomic cross-writer commit;
-    /// * a target routes nowhere → [`WriteTransactionReject::Unroutable`].
-    ///
-    /// Pure: it reads the catalog and returns intent. Each admitted write still
-    /// passes [`admit_public_write`](Self::admit_public_write) at the owner's
-    /// current epoch, so a stale plan cannot smuggle a write past fencing.
     pub fn plan_write_transaction(
         &self,
         targets: &[KeyTarget],
@@ -738,13 +596,6 @@ impl ShardOwnershipCatalog {
         }
     }
 
-    /// Plan an exact claim over `targets` in the first cluster contract.
-    ///
-    /// A claim winner is a non-deterministic write decision, so only one write
-    /// authority may inspect the candidate set and choose winners. Claims whose
-    /// candidates all route to one owner are admitted for that owner. Claims
-    /// whose candidates require multiple owners are rejected explicitly; later
-    /// cluster contracts can add coordinated claims without weakening this one.
     pub fn plan_exact_claim(
         &self,
         targets: &[KeyTarget],
@@ -772,14 +623,6 @@ impl ShardOwnershipCatalog {
         }
     }
 
-    /// Plan a simple, best-effort read over `targets` (issue #1002, ADR 0055).
-    ///
-    /// A read that resolves to one owner is admitted under
-    /// [`ReadFanoutPolicy::SingleOwnerOnly`]. A read that would contact multiple
-    /// owners must use [`ReadFanoutPolicy::ExplicitFanout`] and fit inside the
-    /// supplied budget. The returned [`ReadFanoutTrace`] records target, owner,
-    /// range, and partial-result policy so a later executor can surface fanout
-    /// rather than making it invisible.
     pub fn plan_read_fanout(
         &self,
         targets: &[KeyTarget],
@@ -842,21 +685,6 @@ impl ShardOwnershipCatalog {
         })
     }
 
-    /// Plan a globally consistent cross-range read over `targets`, pinned to
-    /// `snapshot` (issue #1002).
-    ///
-    /// A consistent read must pin every range it touches to a single safe point:
-    ///
-    /// * `snapshot` is `None` → [`ConsistentReadReject::NoSafeSnapshot`]; the
-    ///   caller must obtain a global watermark first;
-    /// * a targeted range is absent from `snapshot` →
-    ///   [`ConsistentReadReject::WatermarkGap`];
-    /// * a target routes nowhere → [`ConsistentReadReject::Unroutable`];
-    /// * otherwise → a [`ConsistentReadPlan`] with each leg pinned to its range's
-    ///   watermark.
-    ///
-    /// This is the explicit safe-snapshot path: without it a cross-range read may
-    /// only be served as a best-effort [`ReadFanout`], never as a consistent one.
     pub fn plan_consistent_read(
         &self,
         targets: &[KeyTarget],
@@ -871,8 +699,6 @@ impl ShardOwnershipCatalog {
 
         let snapshot = snapshot.ok_or(ConsistentReadReject::NoSafeSnapshot)?;
 
-        // Every targeted range must be covered by the snapshot before any leg is
-        // built — a partial pin is not a consistent read.
         let mut pinned = Vec::with_capacity(resolved.len());
         for target in resolved {
             let watermark = snapshot
@@ -890,8 +716,6 @@ impl ShardOwnershipCatalog {
     }
 }
 
-/// Group resolved targets by owner into `(writer, distinct ranges)` pairs, in
-/// identity order. Ranges within a writer are deduplicated and ordered by id.
 fn group_by_owner(resolved: &[ResolvedTarget]) -> Vec<(NodeIdentity, Vec<RangeParticipant>)> {
     let mut by_owner: BTreeMap<NodeIdentity, BTreeMap<RangeId, RangeParticipant>> = BTreeMap::new();
     for t in resolved {
@@ -911,7 +735,6 @@ fn group_by_owner(resolved: &[ResolvedTarget]) -> Vec<(NodeIdentity, Vec<RangePa
         .collect()
 }
 
-/// Group resolved targets into one [`ReadLeg`] per owner, in identity order.
 fn group_targets_by_owner(resolved: Vec<ResolvedTarget>) -> Vec<ReadLeg> {
     let mut by_owner: BTreeMap<NodeIdentity, Vec<ResolvedTarget>> = BTreeMap::new();
     for t in resolved {
@@ -944,8 +767,6 @@ fn distinct_range_count(resolved: &[ResolvedTarget]) -> usize {
         .len()
 }
 
-/// Group pinned targets into one [`ConsistentReadLeg`] per owner, in identity
-/// order.
 fn group_pinned_by_owner(pinned: Vec<PinnedTarget>) -> Vec<ConsistentReadLeg> {
     let mut by_owner: BTreeMap<NodeIdentity, Vec<PinnedTarget>> = BTreeMap::new();
     for p in pinned {
@@ -977,7 +798,6 @@ mod tests {
         RangeBounds::new(RangeBound::key(lower), RangeBound::key(upper)).unwrap()
     }
 
-    /// A range over `[lower, upper)` of `coll` owned by `owner`.
     fn range(
         coll: &CollectionId,
         id: u64,
@@ -995,8 +815,6 @@ mod tests {
         )
     }
 
-    /// Catalog with `orders` split into two ranges: [a,m) owned by node-a,
-    /// [m,Max) owned by node-b.
     fn two_range_catalog() -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -1018,13 +836,10 @@ mod tests {
         KeyTarget::new(coll.clone(), key.to_vec())
     }
 
-    // AC #5: a write transaction whose keys all land in one writer's ranges is
-    // admitted — even when it spans several of that writer's ranges.
     #[test]
     fn single_writer_transaction_succeeds() {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
-        // Two ranges both owned by node-a.
         catalog
             .apply_update(range(&orders, 1, bounds(b"a", b"m"), "CN=node-a"))
             .unwrap();
@@ -1041,13 +856,11 @@ mod tests {
             .plan_write_transaction(&[target(&orders, b"alice"), target(&orders, b"zeb")])
             .expect("single-writer transaction is admitted");
         assert_eq!(plan.writer(), &ident("CN=node-a"));
-        // Both of node-a's ranges participate, deduplicated and id-ordered.
         let ids: Vec<u64> = plan.ranges().iter().map(|r| r.range_id().value()).collect();
         assert_eq!(ids, vec![1, 2]);
         assert_eq!(plan.ranges()[0].epoch(), OwnershipEpoch::initial());
     }
 
-    // AC #5: keys that all land in a single range are trivially single-writer.
     #[test]
     fn single_range_transaction_succeeds() {
         let (catalog, orders) = two_range_catalog();
@@ -1059,8 +872,6 @@ mod tests {
         assert_eq!(plan.ranges()[0].range_id(), RangeId::new(1));
     }
 
-    // AC #1 + #2: a transaction straddling ranges owned by different writers is
-    // detected and rejected, naming both writers.
     #[test]
     fn cross_range_write_transaction_is_rejected() {
         let (catalog, orders) = two_range_catalog();
@@ -1101,7 +912,6 @@ mod tests {
         }
     }
 
-    // AC #3: a simple read fanout collects one leg per owner across ranges.
     #[test]
     fn explicit_read_fanout_collects_per_owner_legs() {
         let (catalog, orders) = two_range_catalog();
@@ -1121,7 +931,6 @@ mod tests {
         assert_eq!(fanout.trace().owner_count(), 2);
         assert_eq!(fanout.trace().range_count(), 2);
         assert!(fanout.trace().partial_allowed());
-        // node-a leg gets alice + bob (range 1); node-b leg gets zeb (range 2).
         let a = &fanout.legs()[0];
         assert_eq!(a.owner(), &ident("CN=node-a"));
         assert_eq!(a.targets().len(), 2);
@@ -1248,7 +1057,6 @@ mod tests {
         }
     }
 
-    // AC #4: a consistent cross-range read with no snapshot fails clearly.
     #[test]
     fn consistent_read_without_snapshot_is_rejected() {
         let (catalog, orders) = two_range_catalog();
@@ -1259,11 +1067,9 @@ mod tests {
         );
     }
 
-    // AC #4: a snapshot missing a targeted range fails with a watermark gap.
     #[test]
     fn consistent_read_with_incomplete_snapshot_is_rejected() {
         let (catalog, orders) = two_range_catalog();
-        // Snapshot covers range 1 but not range 2.
         let snapshot = GlobalReadWatermark::new().with(
             orders.clone(),
             RangeId::new(1),
@@ -1284,8 +1090,6 @@ mod tests {
         }
     }
 
-    // AC #4: with a snapshot covering every targeted range, the consistent read
-    // is planned and each leg is pinned to its range's watermark.
     #[test]
     fn consistent_read_with_full_snapshot_succeeds() {
         let (catalog, orders) = two_range_catalog();
@@ -1324,7 +1128,6 @@ mod tests {
         );
     }
 
-    // The rejection contract renders a readable, writer-naming message.
     #[test]
     fn cross_range_rejection_message_names_writers() {
         let (catalog, orders) = two_range_catalog();

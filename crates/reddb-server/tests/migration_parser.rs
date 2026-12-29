@@ -1,14 +1,3 @@
-//! Parser hardening test suite for the migration DSL (issue #88).
-//!
-//! Reuses the `tests/support/parser_hardening` harness from #87 to
-//! cover the `CREATE MIGRATION`, `APPLY MIGRATION`,
-//! `ROLLBACK MIGRATION`, and `EXPLAIN MIGRATION` shapes. The
-//! migration parser is reached through the standard
-//! `reddb_rql::parser::parse` entry point, so
-//! `ParserLimits` (max_depth / max_input_bytes /
-//! max_identifier_chars) cascade automatically — this test file
-//! pins the contract.
-
 mod support {
     pub mod parser_hardening;
 }
@@ -20,12 +9,6 @@ use support::parser_hardening::{
     HardenedParser,
 };
 
-/// `HardenedParser` shim around the migration DSL surface. The
-/// migration parser shares the top-level entry point with the rest
-/// of the SQL grammar, so the shim simply funnels into
-/// `parser::parse` — what makes this distinct from the SQL shim is
-/// the property + snapshot suites below, which only feed migration-
-/// shaped inputs.
 pub struct MigrationParser;
 
 impl HardenedParser for MigrationParser {
@@ -40,8 +23,6 @@ impl HardenedParser for MigrationParser {
         p.parse().map(|_| ())
     }
 }
-
-// ---- panic-safety on adversarial corpus -------------------------
 
 #[test]
 fn migration_parser_does_not_panic_on_adversarial_corpus() {
@@ -61,8 +42,6 @@ fn migration_parser_does_not_panic_on_adversarial_corpus() {
     handle.join().expect("corpus thread panic");
 }
 
-// ---- property tests ---------------------------------------------
-
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 128,
@@ -70,7 +49,6 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// Generated CREATE MIGRATION shapes parse cleanly.
     #[test]
     fn proptest_create_migration_roundtrips(s in migration_grammar::create_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -80,7 +58,6 @@ proptest! {
         );
     }
 
-    /// Generated APPLY MIGRATION shapes parse cleanly.
     #[test]
     fn proptest_apply_migration_roundtrips(s in migration_grammar::apply_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -90,7 +67,6 @@ proptest! {
         );
     }
 
-    /// Generated ROLLBACK MIGRATION shapes parse cleanly.
     #[test]
     fn proptest_rollback_migration_roundtrips(s in migration_grammar::rollback_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -100,7 +76,6 @@ proptest! {
         );
     }
 
-    /// Generated EXPLAIN MIGRATION shapes parse cleanly.
     #[test]
     fn proptest_explain_migration_roundtrips(s in migration_grammar::explain_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -110,8 +85,6 @@ proptest! {
         );
     }
 
-    /// Arbitrary bytes prefixed with a migration keyword never
-    /// panic — Err is fine, panic is not.
     #[test]
     fn proptest_migration_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -126,7 +99,6 @@ proptest! {
         harness::roundtrip_property::<MigrationParser>(&s);
     }
 
-    /// Tighter limits always refuse oversized migration bodies.
     #[test]
     fn proptest_migration_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {
@@ -139,15 +111,6 @@ proptest! {
         prop_assert!(r.is_err(), "oversized migration body must error");
     }
 }
-
-// ---- happy-path regression tests for issue #92 ------------------
-//
-// `DEPENDS ON`, `FOR TENANT`, and the `MIGRATION` keyword in
-// `APPLY MIGRATION` were each broken by `consume_ident_ci` calls
-// against reserved-keyword tokens (or by silent-on-miss semantics).
-// These tests pin the post-fix behaviour: the formerly-broken shapes
-// now parse, and `APPLY <name>` without `MIGRATION` errors instead of
-// silently succeeding.
 
 use reddb_rql::ast::{ApplyMigrationTarget, QueryExpr};
 

@@ -1,9 +1,3 @@
-//! Application-level `create_table` parity with the SQL parser path.
-//!
-//! Previously the app-level DTO could not express `PARTITION BY` or
-//! `TENANT BY`, so callers that needed either feature were forced
-//! through raw SQL. This pins the parity fix.
-
 use reddb::application::{
     CreateTableColumnInput, CreateTableInput, CreateTablePartitionKind, CreateTablePartitionSpec,
     SchemaUseCases,

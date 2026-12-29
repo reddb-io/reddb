@@ -1,5 +1,3 @@
-//! An open gRPC `KvWatch` follows changes of its user's rights.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +16,6 @@ use super::grpc_bulk_insert_permissions::{connect, with_token};
 
 const PASSWORD: &str = "test-password";
 
-/// The next item of an open watch, as the key or the error.
 async fn next(watch: &mut Streaming<KvWatchEvent>) -> Result<String, Status> {
     let item = tokio::time::timeout(Duration::from_secs(10), watch.message())
         .await
@@ -72,7 +69,6 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
     let mut client = connect(port).await;
 
     let mut watches = Vec::new();
-    // The first two watch one key, the others every key.
     for (name, key) in [
         ("loses_right", "open"),
         ("gets_deleted", "open"),
@@ -103,7 +99,6 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
         assert_eq!(next(watch).await.expect("a change"), "open");
     }
 
-    // Without the right, the watch ends and does not send the next change.
     auth.detach_policy(user("loses_right"), "may_read")
         .expect("detach");
     auth.delete_user("gets_deleted").expect("delete");
@@ -116,7 +111,6 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
     assert_eq!(error.code(), Code::Unauthenticated, "{error}");
     assert_eq!(next(&mut stays).await.expect("a change"), "open");
 
-    // A new row policy hides the other keys, and the watch goes on.
     run("CREATE POLICY only_open ON cache USING (key = 'open')");
     run("ALTER TABLE cache ENABLE ROW LEVEL SECURITY");
     run("KV PUT cache.secret = 'hidden'");

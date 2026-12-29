@@ -1,4 +1,3 @@
-//! Physical reclamation must not recycle a root still named by the durable catalog.
 use std::path::Path;
 use std::process::{Child, Command};
 use std::thread;
@@ -41,8 +40,6 @@ fn child(path: &Path) {
         ids
     );
 
-    // An unrelated allocation and incidental pager sync are allowed before
-    // the next store checkpoint. They must not overwrite an on-disk root.
     let pager = store.pager().expect("paged fixture");
     let mut page = pager.allocate_page(PageType::Overflow).expect("allocation");
     page.update_checksum();

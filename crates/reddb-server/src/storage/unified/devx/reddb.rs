@@ -1,7 +1,3 @@
-//! RedDB - Main Entry Point
-//!
-//! Unified Database with best-in-class developer experience for Tables, Graphs, and Vectors.
-
 use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
@@ -49,97 +45,37 @@ use crate::storage::unified::store::{
 };
 use reddb_types::Value;
 
-/// RedDB - Unified Database with Best-in-Class DevX
-///
-/// Single entry point for Tables, Graphs, and Vectors with full
-/// metadata support and cross-referencing.
 pub struct RedDB {
     store: Arc<UnifiedStore>,
     pub(crate) runtime: std::sync::OnceLock<crate::runtime::WeakRuntime>,
-    /// Preprocessing hooks
     preprocessors: SharedPreprocessors,
-    /// Index configuration
     index_config: IndexConfig,
-    /// Persistence path
     path: Option<PathBuf>,
-    /// Construction/runtime options
     options: RedDBOptions,
-    /// Whether the current persistence backend is page-based.
     paged_mode: bool,
-    /// Why the start could not write the header that an interrupted checkpoint
-    /// left behind.
     unwritten_header: std::sync::OnceLock<String>,
-    /// Per-collection HNSW vector index cache for fast approximate nearest neighbor search.
-    /// Lazily built on first vector similarity query per collection.
     vector_indexes: RwLock<HashMap<String, CachedVectorIndex>>,
-    /// Default TTL policy declared at the collection level, in milliseconds.
     collection_ttl_defaults_ms: RwLock<HashMap<String, u64>>,
-    /// In-memory cache of collection contracts keyed by collection name.
-    /// Populated lazily from `physical_metadata()` and invalidated on
-    /// `save_collection_contract` / `remove_collection_contract`.
-    /// Avoids reparsing the whole PhysicalMetadataFile JSON on every
-    /// `collection_contract(name)` lookup — which happens 3× per insert
-    /// (ensure_model, enforce_uniqueness, normalize_fields) and dominated
-    /// the insert hot path at ~30%.
     collection_contract_cache: contract_cache::CollectionContractCache,
     index_view_cache: index_view::IndexViewCache,
-    /// The stored `PhysicalMetadataFile`, decoded. Used only while the store
-    /// holds the text it was made from.
     pub(crate) catalog_copy: crate::physical::CatalogCopy,
-    /// Optional remote storage backend for snapshot transport.
     pub(crate) remote_backend: Option<Arc<dyn crate::storage::backend::RemoteBackend>>,
-    /// Optional CAS-capable handle for backends that implement
-    /// `AtomicRemoteBackend`. Mirrors `RedDBOptions::remote_backend_atomic`
-    /// — see that field for semantics.
     pub(crate) remote_backend_atomic: Option<Arc<dyn crate::storage::backend::AtomicRemoteBackend>>,
-    /// Remote object key used by the remote backend.
     pub(crate) remote_key: Option<String>,
-    /// Primary replication state (only present when role is Primary).
     pub(crate) replication: Option<Arc<PrimaryReplication>>,
-    /// Quorum coordinator for multi-region commits (Phase 2.6 PG parity).
-    ///
-    /// Only present when role is Primary. Write path calls
-    /// `quorum.wait_for_quorum(lsn)` after appending to the primary WAL
-    /// to block until the configured quorum of replicas has acked. When
-    /// the config is `Async` (default), this returns instantly — same
-    /// semantics as pre-Phase-2.6 RedDB.
     pub(crate) quorum: Option<Arc<crate::replication::quorum::QuorumCoordinator>>,
-    /// Eventual consistency registry (embedded mode support).
     pub(crate) ec_registry: Arc<crate::ec::config::EcRegistry>,
-    /// Lazily-initialised ML runtime (model registry + job queue +
-    /// semantic cache). Created on first access by the SQL layer so
-    /// `ML_CLASSIFY`, `SEMANTIC_CACHE_GET/PUT`, and friends have a
-    /// shared handle without forcing every instantiation path to
-    /// know about it.
     pub(crate) ml_runtime: std::sync::OnceLock<crate::storage::ml::MlRuntime>,
-    /// Shared semantic cache used by `SEMANTIC_CACHE_*` scalars.
-    /// Separate from `MlRuntime` because cache config is runtime-only
-    /// and doesn't need the job queue — keep it a standalone `Arc`.
     pub(crate) semantic_cache: std::sync::OnceLock<Arc<crate::storage::ml::SemanticCache>>,
-    /// Hypertable registry — populated by `CREATE HYPERTABLE` DDL,
-    /// consumed by chunk routing, retention sweeps, and `SHOW
-    /// HYPERTABLES`. Lazy so startup stays cheap when no hypertables
-    /// exist.
     pub(crate) hypertables:
         std::sync::OnceLock<Arc<crate::storage::timeseries::HypertableRegistry>>,
-    /// Frozen RDOC / Document Bitmap-Cache registry — lazily initialised on
-    /// first paged Document scan so non-document workloads pay zero cost.
     pub(crate) doc_bitmap_cache:
         std::sync::OnceLock<Arc<crate::storage::doc_bitmap_cache::DocBitmapCache>>,
-    /// Exact-reranked `SQ8` quantized vector index cache — lazily initialised on
-    /// first qualifying vector similarity scan and governed by `IndexMemory`.
     pub(crate) vector_sq8_cache:
         std::sync::OnceLock<Arc<crate::storage::engine::vector_sq8::VectorSq8Cache>>,
-    /// Continuous-aggregate engine — populated by `CA_REGISTER` and
-    /// queried by `CA_REFRESH` / `CA_STATE` scalars. Same lazy shape
-    /// as the other engine handles.
     pub(crate) continuous_aggregates: std::sync::OnceLock<
         Arc<crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine>,
     >,
-    /// Per-collection `vector.turbo` runtime state (issue #693, PRD
-    /// #668). Lazily initialised: the entire map allocation is
-    /// deferred until the first turbo collection is created. Each
-    /// entry owns the in-memory `TurboQuantIndex` for the collection.
     pub(crate) turbo_collections: std::sync::OnceLock<
         Arc<
             parking_lot::Mutex<
@@ -150,21 +86,8 @@ pub struct RedDB {
             >,
         >,
     >,
-    /// Join handles for `vector.turbo` background-rebuild workers
-    /// (issue #673). Each call to `turbo_state` that materialises a
-    /// fresh `TurboCollectionState` registers a handle here; the
-    /// `Drop` impl below joins every handle before releasing
-    /// `store`, so a runtime restart on the same database path is
-    /// not racy with an in-flight rebuild holding the file lock.
     pub(crate) turbo_rebuild_workers: parking_lot::Mutex<Vec<std::thread::JoinHandle<()>>>,
-    /// Fences an embedded single-file store to this one writer process for
-    /// as long as it is open. Declared before `_ephemeral_cleanup` so it is
-    /// released before an ephemeral store's directory is removed.
     _embedded_writer_lock: Option<reddb_file::EmbeddedRdbWriterLock>,
-    /// Set by embedded callers (such as `reddb-ffi`) right before drop when the
-    /// on-disk single-file `.rdb` snapshot is already clean (either immediately
-    /// after an explicit `checkpoint()` or on a read-only session with zero
-    /// pending WAL records), avoiding a duplicate full snapshot rewrite+fsync.
     skip_embedded_drop_snapshot: std::sync::atomic::AtomicBool,
     _ephemeral_cleanup: Option<EphemeralDataPathCleanup>,
 }
@@ -188,9 +111,6 @@ impl Drop for EphemeralDataPathCleanup {
                 let _ = fs::remove_file(path);
             }
         }
-        // Each ephemeral runtime owns a dedicated `reddb-ephemeral-*`
-        // directory (see `RedDBOptions::in_memory`); remove it wholesale so
-        // temp does not accumulate empty per-instance directories.
         if let Some(parent) = self.path.parent() {
             if is_ephemeral_owner_dir(parent) {
                 let _ = fs::remove_dir_all(parent);
@@ -199,8 +119,6 @@ impl Drop for EphemeralDataPathCleanup {
     }
 }
 
-/// True when `dir` is a per-instance `reddb-ephemeral-*` directory created
-/// directly under the temp dir by [`crate::api::RedDBOptions::in_memory`].
 fn is_ephemeral_owner_dir(dir: &Path) -> bool {
     let Some(dir_name) = dir.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -214,10 +132,6 @@ fn is_ephemeral_owner_dir(dir: &Path) -> bool {
 }
 
 pub(super) fn is_ephemeral_data_path(path: &Path) -> bool {
-    // Ephemeral runtimes place their data file inside a dedicated
-    // `reddb-ephemeral-*` directory under the temp dir, so the data file
-    // plus every sibling (audit log, WAL, snapshots) is isolated per
-    // instance and cleanup never clobbers another live runtime's artifacts.
     path.parent().map(is_ephemeral_owner_dir).unwrap_or(false)
 }
 
@@ -272,9 +186,6 @@ fn ephemeral_data_artifacts(data_path: &Path) -> Vec<PathBuf> {
 }
 
 impl RedDB {
-    /// Mark the on-disk embedded single-file `.rdb` snapshot as already clean
-    /// right before close/drop so `Drop` skips a redundant full snapshot
-    /// rewrite and `fsync`.
     pub fn mark_embedded_snapshot_clean_for_close(&self) {
         self.skip_embedded_drop_snapshot
             .store(true, std::sync::atomic::Ordering::Release);
@@ -298,20 +209,10 @@ impl Drop for RedDB {
             }
         }
 
-        // Issue #673 — wait for every `vector.turbo` background
-        // rebuild worker to exit before our `Arc<UnifiedStore>` is
-        // released. The worker holds a strong handle to the store
-        // during its work phase, so without this join a fast
-        // `RedDBRuntime` restart on the same path observes the
-        // file lock as still held by the soon-to-exit worker.
         let handles: Vec<_> = self.turbo_rebuild_workers.lock().drain(..).collect();
         for h in handles {
             let _ = h.join();
         }
-        // Issue #674 — also join any in-flight `.tv` snapshot dump
-        // so the on-disk file is complete and renamed before a
-        // restart observes it. Without this, a fast reopen can race
-        // and see the `<path>.tv.tmp` before the atomic rename.
         if let Some(map) = self.turbo_collections.get() {
             let states: Vec<_> = map.lock().values().cloned().collect();
             for state in states {
@@ -321,9 +222,6 @@ impl Drop for RedDB {
     }
 }
 
-/// A cached HNSW index together with the entity count at build time.
-/// When the live entity count diverges the cache is considered stale and
-/// is rebuilt on the next query.
 pub(crate) struct CachedVectorIndex {
     pub index: Arc<RwLock<HnswIndex>>,
     pub entity_count: usize,
@@ -459,7 +357,7 @@ fn estimate_index_memory(entries: usize, kind: IndexKind) -> u64 {
     let per_entry = match kind {
         IndexKind::BTree => 64,
         IndexKind::Hash => 48,
-        IndexKind::Bitmap => 2, // Roaring bitmaps are very compact
+        IndexKind::Bitmap => 2,
         IndexKind::GraphAdjacency => 96,
         IndexKind::VectorHnsw => 256,
         IndexKind::VectorInverted => 128,
@@ -509,7 +407,6 @@ fn fnv1a_hash_value<T: Debug>(hash: &mut u64, value: &T) {
         }
     }
 
-    // Preserve the legacy Debug byte stream without a payload-sized String.
     write!(HashWriter(hash), "{value:?}")
         .expect("Debug must format into an infallible hash writer");
 }

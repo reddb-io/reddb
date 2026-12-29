@@ -1,15 +1,6 @@
-//! Durable filesystem abstraction.
-//!
-//! [`Vfs`] and [`VfsFile`] define the filesystem operations required by
-//! RedDB's durable write paths. [`StdVfs`] is the production implementation and
-//! preserves the behavior of direct `std::fs` calls. Test crates can provide
-//! alternate implementations without introducing a product-to-test dependency.
-
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// How a file is opened. Mirrors the subset of `OpenOptions` used by durable
-/// writers.
 #[derive(Debug, Clone, Copy)]
 pub struct OpenMode {
     pub read: bool,
@@ -17,15 +8,10 @@ pub struct OpenMode {
     pub create: bool,
     pub truncate: bool,
     pub create_new: bool,
-    /// Open with OS write-through / data-sync flags (`FILE_FLAG_WRITE_THROUGH`
-    /// on Windows, `O_DSYNC` on Linux) so non-extending writes into
-    /// preallocated zeroed files reach non-volatile media without a separate
-    /// volume-wide flush syscall.
     pub write_through: bool,
 }
 
 impl OpenMode {
-    /// Create or truncate a file for writing.
     pub fn create_truncate() -> Self {
         Self {
             read: false,
@@ -37,8 +23,6 @@ impl OpenMode {
         }
     }
 
-    /// Create a file if absent and open it for reading and writing without
-    /// truncating its contents.
     pub fn create_keep() -> Self {
         Self {
             read: true,
@@ -50,8 +34,6 @@ impl OpenMode {
         }
     }
 
-    /// Create or open a preallocated WAL file with OS write-through semantics
-    /// (`FILE_FLAG_WRITE_THROUGH` on Windows, `O_DSYNC` on Linux).
     pub fn wal_write_through() -> Self {
         Self {
             read: true,
@@ -63,7 +45,6 @@ impl OpenMode {
         }
     }
 
-    /// Open an existing file for reading.
     pub fn read_only() -> Self {
         Self {
             read: true,
@@ -75,7 +56,6 @@ impl OpenMode {
         }
     }
 
-    /// Create a new file for writing, failing when it already exists.
     pub fn create_new() -> Self {
         Self {
             read: false,
@@ -87,7 +67,6 @@ impl OpenMode {
         }
     }
 
-    /// Create a file if absent and open it for writing without truncation.
     pub fn create_keep_write() -> Self {
         Self {
             read: false,
@@ -100,7 +79,6 @@ impl OpenMode {
     }
 }
 
-/// One directory entry returned by [`Vfs::read_dir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VfsDirEntry {
     pub path: PathBuf,
@@ -109,32 +87,21 @@ pub struct VfsDirEntry {
     pub is_dir: bool,
 }
 
-/// A handle to one open file.
 pub trait VfsFile: Sized {
-    /// Maximum size of one owned read buffer. Native backends retain an
-    /// unlimited default; constrained hosts should return their RAM budget.
     fn max_read_buffer_bytes(&self) -> usize {
         usize::MAX
     }
-    /// Duplicate this handle while retaining access to the same file.
     fn try_clone(&self) -> io::Result<Self>;
-    /// Compare two still-open handles to the same immutable file generation.
-    /// Backends that cannot establish identity must fail closed.
     fn same_file(&self, _other: &Self) -> io::Result<bool> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "file identity is unavailable",
         ))
     }
-    /// Return the file's logical length.
     fn file_len(&self) -> io::Result<u64>;
-    /// Change the file's logical length.
     fn set_len(&self, len: u64) -> io::Result<()>;
-    /// Write the entire buffer, looping over short writes like `Write::write_all`.
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()>;
-    /// Read up to `buf.len()` bytes at the current position.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
-    /// Fill the buffer, tolerating short reads and interrupted operations.
     fn read_exact(&mut self, mut buf: &mut [u8]) -> io::Result<()> {
         while !buf.is_empty() {
             match self.read(buf) {
@@ -146,88 +113,52 @@ pub trait VfsFile: Sized {
         }
         Ok(())
     }
-    /// Read exactly `buf.len()` bytes starting at `offset` through a shared
-    /// handle without relying on the file's implicit seek cursor.
-    ///
-    /// Returns `Some(result)` when the backend supports concurrent positional
-    /// reads (`pread` on Unix, `seek_read` loop on Windows), or `None` when
-    /// the caller must fall back to exclusive `&mut self` `seek` + `read_exact`.
     fn read_exact_at(&self, _offset: u64, _buf: &mut [u8]) -> Option<io::Result<()>> {
         None
     }
-    /// Reposition the cursor.
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64>;
-    /// Force the file's contents durable.
     fn sync_all(&self) -> io::Result<()>;
-    /// Force file contents durable without requiring metadata when supported.
     fn sync_data(&self) -> io::Result<()> {
         self.sync_all()
     }
-    /// Whether this handle was opened with OS write-through / `O_DSYNC` so
-    /// non-extending overwrites within a synced preallocated file are durable
-    /// on non-volatile media as soon as `write_all` returns.
     fn is_write_through(&self) -> bool {
         false
     }
-    /// Best-effort request to disable Copy-on-Write (`FS_NOCOW_FL` on Linux
-    /// Btrfs) on a brand-new empty WAL file before writing its first bytes.
     fn try_disable_cow(&self) -> bool {
         false
     }
-    /// Best-effort block reservation that does not grow logical length.
-    /// Flash backends must implement this when `set_len` alone does not prove
-    /// that later writes in the range cannot fail solely for lack of capacity.
     fn reserve(&self, _offset: u64, _len: u64) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "file preallocation is not supported by this VFS",
         ))
     }
-    /// Return the underlying Linux file descriptor when backed by a native OS
-    /// file, enabling single-syscall `io_uring` linked `WRITE + FSYNC` WAL I/O.
     #[cfg(target_os = "linux")]
     fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
         None
     }
 }
 
-/// A durable-I/O namespace for files and directory entries.
 pub trait Vfs: Clone {
-    /// The per-file handle this backend produces.
     type File: VfsFile;
 
-    /// Open or create a file at `path`.
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File>;
-    /// Atomically rename `from` to `to`.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
-    /// Force a directory's entries durable.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
-    /// Create a directory and all missing parents.
     fn create_dir_all(&self, dir: &Path) -> io::Result<()>;
-    /// List the immediate children of a directory.
     fn read_dir(&self, dir: &Path) -> io::Result<Vec<VfsDirEntry>>;
-    /// Remove one file.
     fn remove_file(&self, path: &Path) -> io::Result<()>;
-    /// Remove a directory tree.
     fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
-    /// Return whether a path exists.
     fn exists(&self, path: &Path) -> bool;
-    /// Return whether a path names a regular file.
     fn is_file(&self, path: &Path) -> bool;
-    /// Probe the filesystem hosting `path` so storage layers can adapt
-    /// preallocation, write-through FUA, CoW handling, and group-commit
-    /// coalescing to the real storage medium.
     fn fs_profile(&self, _path: &Path) -> crate::fs_probe::FsProfile {
         crate::fs_probe::FsProfile::unknown()
     }
 }
 
-/// The production filesystem backend.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StdVfs;
 
-/// Best-effort directory sync after replacing a file. As in `Vfs::sync_dir`,
-/// Windows has no directory flush for this operation.
 pub(crate) fn fsync_parent_dir(_path: &Path) {
     #[cfg(not(windows))]
     if let Some(parent) = _path.parent() {
@@ -235,7 +166,6 @@ pub(crate) fn fsync_parent_dir(_path: &Path) {
     }
 }
 
-/// A real `std::fs::File` implementing [`VfsFile`].
 #[derive(Debug)]
 pub struct StdFile {
     #[cfg(not(target_os = "wasi"))]
@@ -253,8 +183,6 @@ pub(crate) fn windows_file_id(file: &std::fs::File) -> io::Result<(u64, [u8; 16]
     };
 
     let mut info = FILE_ID_INFO::default();
-    // SAFETY: `file` owns a live handle and `info` is a correctly
-    // sized, writable FILE_ID_INFO buffer for the duration of the call.
     let result = unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle() as _,
@@ -275,17 +203,6 @@ pub(crate) fn windows_file_id(file: &std::fs::File) -> io::Result<(u64, [u8; 16]
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
-/// Read exactly `buf.len()` bytes at `offset` from an OS [`std::fs::File`]
-/// using positional I/O (`pread` on Unix, `seek_read` loop on Windows).
-///
-/// Returns `None` on targets without OS positional file I/O (e.g. WASI/WASM)
-/// so callers fall back to exclusive `seek` + `read_exact`.
-///
-/// Note: on Windows, `FileExt::seek_read` updates the synchronous handle's
-/// implicit file pointer, so callers must still ensure exclusive `&mut`
-/// `seek` + `read`/`write` sequences do not overlap with concurrent
-/// `file_read_exact_at` calls (e.g. via an `RwLock`) and always seek
-/// explicitly before cursor-based operations.
 pub fn file_read_exact_at(
     file: &std::fs::File,
     offset: u64,
@@ -331,8 +248,6 @@ pub fn file_read_exact_at(
 
 impl VfsFile for StdFile {
     fn try_clone(&self) -> io::Result<Self> {
-        // WASI preview 1 cannot duplicate a descriptor. Sharing it retains
-        // the file identity, cursor and lock until its last owner closes.
         #[cfg(target_os = "wasi")]
         return Ok(Self {
             file: std::sync::Arc::clone(&self.file),
@@ -419,8 +334,6 @@ impl VfsFile for StdFile {
         if len == 0 {
             return Ok(());
         }
-        // SAFETY: `self.file` owns a valid fd for this call; fallocate only
-        // changes block reservations for that fd, never process memory.
         let result = unsafe {
             libc::fallocate(
                 self.file.as_raw_fd(),
@@ -443,8 +356,6 @@ impl VfsFile for StdFile {
     }
 }
 
-/// Borrow an already-locked native file without duplicating or releasing it.
-/// Cloning is unsupported: the owner retains the handle and its lock lifetime.
 pub struct BorrowedStdFile<'a>(pub &'a mut std::fs::File);
 
 impl VfsFile for BorrowedStdFile<'_> {
@@ -522,15 +433,6 @@ impl Vfs for StdVfs {
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
-        // Fsyncing a directory is how POSIX makes a rename durable: the entry
-        // is only guaranteed on disk once the *directory* is synced.
-        //
-        // Windows has no equivalent and no need for one — `File::open` on a
-        // directory fails outright with `ERROR_ACCESS_DENIED`, and
-        // `MoveFileEx` metadata is committed by the filesystem rather than
-        // being flushed by the caller. Returning that error would fail every
-        // rename-durability barrier on Windows for an operation that is not
-        // required there, so it is a documented no-op instead.
         #[cfg(windows)]
         {
             let _ = dir;

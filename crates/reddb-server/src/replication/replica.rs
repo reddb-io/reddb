@@ -1,5 +1,3 @@
-//! Replica-side replication: connects to primary, consumes WAL records.
-
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
@@ -10,7 +8,6 @@ use crate::telemetry::admin_intent_log::{
     IntentProgress, IntentSummary,
 };
 
-/// Replica replication state.
 pub struct ReplicaReplication {
     pub primary_addr: String,
     pub last_applied_lsn: u64,
@@ -18,7 +15,6 @@ pub struct ReplicaReplication {
     pub connected: bool,
 }
 
-/// Result of staging one basebackup response from `replication_snapshot`.
 #[derive(Debug, Clone)]
 pub struct StagedBaseBackupChunk {
     pub manifest: reddb_file::PrimaryReplicaBaseBackupManifest,
@@ -81,11 +77,6 @@ impl From<reddb_wire::replication::ReplicationPayloadError> for ReplicaBaseBacku
     }
 }
 
-/// Stage the basebackup chunk carried by one `replication_snapshot` response.
-///
-/// The wire payload carries a binary manifest plus at most one matching chunk
-/// for the requested snapshot offset. This helper centralizes the validation:
-/// manifest checksum, relative paths, per-chunk CRC, and atomic chunk write.
 pub fn stage_basebackup_snapshot_chunk(
     payload: &reddb_wire::replication::BaseBackupChunk,
     parts_root: impl AsRef<Path>,
@@ -136,20 +127,12 @@ pub fn recover_staged_basebackup_chunks(
         .map_err(Into::into)
 }
 
-/// Bytes of the image in one message of the first copy.
 #[cfg(not(target_family = "wasm"))]
 const FIRST_COPY_PIECE_BYTES: usize = 4 * 1024 * 1024;
 
-/// How long a new replica waits while the primary serves other new replicas.
 #[cfg(not(target_family = "wasm"))]
 const FIRST_COPY_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// Fetch the primary's image into `image`, for a replica that has no data yet.
-///
-/// Returns the last answer's description of the copy with the side files of the
-/// first one, or `None` when the primary has no image. The image comes in
-/// pieces, so its size is not limited by the size of one message (B-508). A
-/// primary that can't do this for a new replica sends it in one message.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) async fn fetch_first_copy(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
@@ -158,7 +141,6 @@ pub(crate) async fn fetch_first_copy(
     image: &mut std::fs::File,
 ) -> Result<Option<reddb_wire::replication::BaseBackupChunk>, Box<dyn std::error::Error>> {
     use std::io::Write;
-    // Hex doubles a piece; the first one shares its message with the side files.
     let piece_bytes = FIRST_COPY_PIECE_BYTES.min(crate::transport::grpc_max_message_bytes() / 4);
     let mut first: Option<reddb_wire::replication::BaseBackupChunk> = None;
     let (mut offset, mut checksum) = (0u64, 0u32);
@@ -232,7 +214,6 @@ pub(crate) async fn fetch_first_copy(
     }
 }
 
-/// The first copy from a primary that sends the whole image in one message.
 #[cfg(not(target_family = "wasm"))]
 async fn fetch_first_copy_at_once(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
@@ -266,11 +247,6 @@ impl ReplicaReplication {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Bootstrap resumability via AdminIntentLog
-// ---------------------------------------------------------------------------
-
-/// Resume point recovered from a previously checkpointed bootstrap intent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumePoint {
     pub last_applied_lsn: u64,
@@ -278,14 +254,6 @@ pub struct ResumePoint {
     pub snapshot_offset: u64,
 }
 
-/// Manages bootstrap lifecycle using [`AdminIntentLog`] for crash-resumability.
-///
-/// # Single-resumer policy
-///
-/// Each node only resumes its own intents (`args.replica_id == node_id`).
-/// If multiple unfinished intents exist for this node (unexpected), none is
-/// resumed — a fresh bootstrap is started and the dangling intents are left for
-/// operator investigation via [`crate::telemetry::operator_event::OperatorEvent::DanglingAdminIntent`].
 pub struct ReplicaBootstrapper {
     node_id: String,
 }
@@ -297,13 +265,6 @@ impl ReplicaBootstrapper {
         }
     }
 
-    /// Scan `log` for unfinished bootstrap intents.
-    ///
-    /// Calls [`AdminIntentLog::scan_and_report`] first — this emits a
-    /// `DanglingAdminIntent` operator event for every unfinished intent.
-    /// Then applies the single-resumer policy: returns a [`ResumePoint`] only
-    /// if exactly one unfinished `ReplicaBootstrap` intent for this `node_id`
-    /// exists with at least one checkpoint record carrying `last_applied_lsn`.
     pub fn scan_for_resume(&self, log: &AdminIntentLog) -> Option<ResumePoint> {
         log.scan_and_report();
         let mut mine: Vec<_> = log
@@ -326,8 +287,6 @@ impl ReplicaBootstrapper {
             .and_then(resume_point_from_progress)
     }
 
-    /// Resume one unfinished bootstrap intent and return a handle that appends
-    /// progress to the original intent id.
     pub fn resume<'a>(
         &self,
         log: &'a AdminIntentLog,
@@ -395,10 +354,6 @@ fn resume_point_from_progress(
 }
 
 impl ReplicaBootstrapper {
-    /// Begin a fresh bootstrap intent.
-    ///
-    /// `source_lsn`: LSN at the primary when bootstrap starts.
-    /// `target_lsn_hint`: expected completion LSN (informational).
     pub fn begin<'a>(
         &self,
         log: &'a AdminIntentLog,
@@ -418,11 +373,6 @@ impl ReplicaBootstrapper {
     }
 }
 
-/// Active bootstrap handle. Call [`BootstrapHandle::checkpoint`] periodically
-/// during catchup. Call [`BootstrapHandle::complete`] on success.
-///
-/// Dropping without calling `complete` writes `aborted` to the intent log
-/// (guaranteed by [`IntentHandle`]'s `Drop` impl).
 pub struct BootstrapHandle<'a> {
     handle: IntentHandle<'a>,
     checkpoint_n: u32,
@@ -434,7 +384,6 @@ impl<'a> BootstrapHandle<'a> {
         self.last_applied_lsn
     }
 
-    /// Write a checkpoint with current progress. Checkpoint number auto-increments.
     pub fn checkpoint(
         &mut self,
         last_applied_lsn: u64,
@@ -452,14 +401,6 @@ impl<'a> BootstrapHandle<'a> {
         Ok(())
     }
 
-    /// Checkpoint an in-flight snapshot transfer so an interrupted bootstrap
-    /// can resume from the last persisted byte offset instead of restarting
-    /// from zero (issue #830).
-    ///
-    /// The snapshot token is stored under `snapshot_cursor` because
-    /// [`AdminIntentLog`] redacts progress keys containing `token`; the public
-    /// [`ResumePoint`] still surfaces it as `snapshot_token` to callers, which
-    /// also read the legacy `snapshot_token` key as a fallback.
     pub fn checkpoint_snapshot_transfer(
         &mut self,
         snapshot_token: impl Into<String>,
@@ -481,7 +422,6 @@ impl<'a> BootstrapHandle<'a> {
         Ok(())
     }
 
-    /// Mark bootstrap complete. Consumes the handle.
     pub fn complete(self, total_records: u64, duration_ms: u64) -> Result<(), IntentLogError> {
         let summary = IntentSummary::new()
             .insert("total_records", JsonValue::Number(total_records as f64))
@@ -489,10 +429,6 @@ impl<'a> BootstrapHandle<'a> {
         self.handle.complete(Some(summary))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -559,9 +495,6 @@ mod tests {
         let _ = fs::remove_file(&tmp_path);
     }
 
-    // -----------------------------------------------------------------------
-    // 1. From-scratch: no unfinished intent → scan_for_resume returns None
-    // -----------------------------------------------------------------------
     #[test]
     fn bootstrap_from_scratch_when_no_unfinished_intent() {
         let path = tmp_path("fresh");
@@ -573,22 +506,17 @@ mod tests {
         let handle = bootstrapper.begin(&log, 0, 1000).unwrap();
         handle.complete(500, 100).unwrap();
 
-        // Completed intent → no resume point on next boot
         let log2 = open_log(&path);
         assert!(bootstrapper.scan_for_resume(&log2).is_none());
 
         let _ = std::fs::remove_file(&path);
     }
 
-    // -----------------------------------------------------------------------
-    // 2. Crash mid-catchup (mem::forget simulates no-Drop) → resume from lsn
-    // -----------------------------------------------------------------------
     #[test]
     fn resume_from_checkpoint_after_crash() {
         let path = tmp_path("resume");
         let bootstrapper = ReplicaBootstrapper::new("replica-A");
 
-        // Phase 1: start, checkpoint at lsn=500, then "crash" (no Drop)
         {
             let log = open_log(&path);
             let mut handle = bootstrapper.begin(&log, 0, 1000).unwrap();
@@ -596,7 +524,6 @@ mod tests {
             std::mem::forget(handle);
         }
 
-        // Phase 2: restart — resume at lsn=500, then continue to completion
         {
             let log2 = open_log(&path);
             let resume = bootstrapper.scan_for_resume(&log2).expect("should resume");
@@ -610,9 +537,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    // -----------------------------------------------------------------------
-    // 3. Multi-replica isolation: each node sees only its own intent
-    // -----------------------------------------------------------------------
     #[test]
     fn multi_replica_isolation() {
         let path = tmp_path("multi");
@@ -703,9 +627,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    // -----------------------------------------------------------------------
-    // 4. Drop without complete → aborted (terminal) → list_unfinished empty
-    // -----------------------------------------------------------------------
     #[test]
     fn drop_without_complete_writes_aborted() {
         let path = tmp_path("abort");
@@ -715,7 +636,6 @@ mod tests {
         {
             let mut handle = bootstrapper.begin(&log, 0, 1000).unwrap();
             handle.checkpoint(100, 2).unwrap();
-            // drop → aborted written by IntentHandle::Drop
         }
 
         let log2 = open_log(&path);
@@ -724,9 +644,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    // -----------------------------------------------------------------------
-    // 5. Success path: complete writes completed phase → no unfinished intents
-    // -----------------------------------------------------------------------
     #[test]
     fn bootstrap_success_completes_intent() {
         let path = tmp_path("success");
@@ -744,16 +661,12 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    // -----------------------------------------------------------------------
-    // 6. No resume when intent crashed before any checkpoint
-    // -----------------------------------------------------------------------
     #[test]
     fn no_resume_when_no_checkpoint_progress() {
         let path = tmp_path("no-progress");
         let log = open_log(&path);
         let bootstrapper = ReplicaBootstrapper::new("replica-Z");
 
-        // Crash before any checkpoint — no progress in the intent log
         let handle = bootstrapper.begin(&log, 0, 1000).unwrap();
         std::mem::forget(handle);
 

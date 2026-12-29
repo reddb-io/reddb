@@ -1,5 +1,3 @@
-//! File-backed commit diagnostic. Run in release with `persistent_commit_matrix -- --ignored --nocapture`.
-
 use crate::api::DurabilityMode;
 use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::{RedDBOptions, RedDBRuntime};
@@ -215,7 +213,6 @@ fn child(case_path: &Path) -> ! {
         serde_json::to_vec(&measurement).expect("encode measurement"),
     )
     .expect("save acknowledged operations and metrics");
-    // Simulate abrupt process exit without database destructors or a closing checkpoint.
     std::process::exit(CRASH_EXIT);
 }
 
@@ -259,7 +256,6 @@ fn persistent_commit_matrix() {
     let directory = tempfile::tempdir().expect("commit benchmark workspace");
     for writers in [1, 8, 32, 64] {
         for (shared_key, independent_tables) in [(false, false), (true, false), (false, true)] {
-            // With one writer, one key and one table are enough.
             if writers == 1 && (shared_key || independent_tables) {
                 continue;
             }

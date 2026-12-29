@@ -1,34 +1,3 @@
-//! gh-464 — ASK + SEARCH CONTEXT multi-model grounding conformance.
-//!
-//! Pins eight acceptance rows from issue #464 (rows 7–8 added in iter 2
-//! to close the "missing / unsupported analytics" gap):
-//!   1. SEARCH CONTEXT surfaces hits across every model bucket
-//!      (table rows, documents, KV, graph nodes, vectors) when the
-//!      backing collection exists.
-//!   2. A query with no overlap returns empty buckets — the contract
-//!      is "ground or fall silent", never invent rows.
-//!   3. ASK against a mock provider receives the prompt-rendered
-//!      context and the response carries `sources_count > 0` with the
-//!      seeded URN in `sources_flat`.
-//!   4. ASK's mock-provider answer surfaces verbatim in the result —
-//!      the provider boundary is honored, no fabrication overlay.
-//!   5. Deterministic aggregates run on the SQL engine, so an
-//!      AI-disabled runtime still returns the exact COUNT(*).
-//!   6. A literal-bearing ASK question routes through Stage 4
-//!      `filter_values`, proving the AI prompt only ever sees rows
-//!      the engine actually matched.
-//!   7. ASK with a question that yields no usable tokens short-circuits
-//!      with a clear structured error and never calls the LLM —
-//!      the "missing analytics → clear limitation" contract from the
-//!      docs table in `docs/guides/ask-your-database.md`.
-//!   8. Unsupported SQL surface (unknown function) errors
-//!      deterministically on the engine path — no fabricated row, no
-//!      silent hand-off to the LLM.
-//!
-//! No external AI provider is contacted: all ASK paths point at an
-//! inline `MockOpenAiStub` TCP listener via the standard
-//! `REDDB_OPENAI_API_*` env vars.
-
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -54,8 +23,6 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
 }
 
 fn seed_multi_model(rt: &RedDBRuntime) {
-    // Table — context-indexed columns so `search_context`'s field
-    // index tier surfaces the row without a global scan fallback.
     exec(
         rt,
         "CREATE TABLE incidents (id TEXT PRIMARY KEY, title TEXT, status TEXT) \
@@ -68,7 +35,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
            ('INC-002', 'database failover drill', 'closed')",
     );
 
-    // Documents — JSON body with searchable fields.
     exec(
         rt,
         "INSERT INTO runbooks DOCUMENT VALUES \
@@ -80,11 +46,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
          ({\"title\":\"db rotation\",\"summary\":\"rotate database credentials\"})",
     );
 
-    // KV — the value text carries the search term so the global-scan
-    // token index hits. (`push_text_tokens` only splits on whitespace,
-    // so a dotted key like `gateway.timeout_ms` would NOT tokenise into
-    // `gateway`; we use a space-separated key + value-text pair so the
-    // token index actually produces the `gateway` token.)
     exec(
         rt,
         "INSERT INTO settings KV (key, value) VALUES ('gateway timeout', '5000ms')",
@@ -94,7 +55,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
         "INSERT INTO settings KV (key, value) VALUES ('cache ttl', '60s')",
     );
 
-    // Graph — nodes labelled with the search term.
     exec(
         rt,
         "INSERT INTO topology NODE (label, node_type, role) VALUES \
@@ -106,7 +66,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
            ('database', 'Host', 'storage')",
     );
 
-    // Vectors — `content` tokenised on global scan tier.
     exec(
         rt,
         "INSERT INTO notes VECTOR (dense, content) VALUES \
@@ -137,11 +96,6 @@ fn search(rt: &RedDBRuntime, query: &str) -> reddb::runtime::ContextSearchResult
     })
     .expect("search_context")
 }
-
-// ===========================================================================
-// Acceptance rows 1 + 2 — SEARCH CONTEXT multi-model coverage + missing
-// query grounding.
-// ===========================================================================
 
 #[test]
 fn search_context_returns_each_model_bucket() {
@@ -177,9 +131,6 @@ fn search_context_no_match_yields_empty_grounded_response() {
     let rt = open_rt();
     seed_multi_model(&rt);
 
-    // Term that exists nowhere in the corpus. Pipeline must report
-    // zero matches rather than fall back on the closest row — the
-    // grounding contract for downstream ASK callers.
     let result = search(&rt, "supercalifragilistic-nonesuch-term-z9");
 
     let total = result.tables.len()
@@ -195,17 +146,8 @@ fn search_context_no_match_yields_empty_grounded_response() {
     assert_eq!(result.summary.total_entities, 0, "summary must agree");
 }
 
-// ===========================================================================
-// Acceptance row 5 — deterministic aggregates do NOT route through the
-// AI provider.
-// ===========================================================================
-
 #[test]
 fn deterministic_sql_aggregate_skips_ai_provider() {
-    // No env-var manipulation, no mock stub. If the SELECT path ever
-    // called out to an AI provider it would attempt to hit the real
-    // OpenAI endpoint (or fail to resolve a key) — both of which would
-    // surface in this test as a non-deterministic result or an error.
     let rt = open_rt();
     seed_multi_model(&rt);
 
@@ -228,12 +170,9 @@ fn column_as_i64(
     columns: &[String],
     name: &str,
 ) -> Option<i64> {
-    // Try the named slot first (covers schema-bearing records).
     if let Some(value) = record.get(name) {
         return value_to_i64(value);
     }
-    // Fall back to positional lookup for engines that emit anonymous
-    // aggregate columns.
     let idx = columns.iter().position(|col| col == name)?;
     let value = record.schema_values().get(idx)?;
     value_to_i64(value)
@@ -248,11 +187,6 @@ fn value_to_i64(value: &Value) -> Option<i64> {
     }
 }
 
-// ===========================================================================
-// Acceptance rows 3 + 4 + 6 — ASK against a mock provider, grounded on
-// the Stage 4 literal filter, citations index into `sources_flat`.
-// ===========================================================================
-
 #[test]
 fn ask_with_mock_provider_cites_grounded_sources() {
     let _env = env_lock().lock().expect("env lock");
@@ -266,24 +200,9 @@ fn ask_with_mock_provider_cites_grounded_sources() {
     let rt = open_rt();
     exec(&rt, "SET CONFIG ai.ask.planner = false");
     seed_multi_model(&rt);
-    // Disable transport retries so a single mock request is enough to
-    // satisfy the test; default retry behaviour would otherwise wait
-    // on a non-existent backoff window when assertions fail.
     rt.execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
         .expect("disable transport retries");
 
-    // STRICT OFF: keeps the test focused on retrieval grounding +
-    // citation wiring without coupling to the strict-validator's
-    // citation-syntax invariants. The mock answer still embeds
-    // `[^1]` so a future tightening to STRICT ON keeps passing.
-    // Question is engineered so the AskPipeline funnel grounds without
-    // an embedding API:
-    //   - "incidents" / "status" hit `schema_vocabulary` (collection +
-    //     column names) so Stage 2 produces a non-empty candidate set.
-    //   - "INC-001" matches the literal pattern
-    //     (`[A-Z0-9-]{3,}` with at least one digit) so Stage 4
-    //     `filter_values` runs an exact-equality scan over the
-    //     `incidents` columns and emits at least one filtered row.
     let result = rt
         .execute_query("ASK 'show incidents matching INC-001 with status' STRICT OFF LIMIT 5")
         .expect("ASK should succeed against the mock provider");
@@ -294,8 +213,6 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         .first()
         .expect("ASK returns one canonical row");
 
-    // Acceptance row 4 — answer comes from the mock verbatim. No
-    // post-hoc rewriting between provider and caller.
     let answer = record
         .get("answer")
         .and_then(|v| match v {
@@ -308,8 +225,6 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         "answer should be the mock-provider response verbatim, got: {answer:?}"
     );
 
-    // Provider boundary respected — no auto-failover to a different
-    // backend, no silent retargeting at the LLM layer.
     let provider = record
         .get("provider")
         .and_then(|v| match v {
@@ -319,10 +234,6 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         .expect("provider column must be Text");
     assert_eq!(provider, "openai");
 
-    // Acceptance row 3 — context was wired in. `sources_count > 0`
-    // proves the AskPipeline funnel produced at least one grounded
-    // source; if Stage 1-4 had emptied the bag the ASK call would have
-    // short-circuited with a structured error before reaching the LLM.
     let sources_count = record
         .get("sources_count")
         .and_then(|v| match v {
@@ -335,11 +246,6 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         "ASK must ship at least one grounded source to the provider, got {sources_count}"
     );
 
-    // sources_flat carries the URN payload the prompt template
-    // rendered into `[^N]` slots. We don't pin the exact JSON shape
-    // (it's covered by `build_sources_flat_orders_rows_before_vectors_with_urns`
-    // in impl_search.rs), but we DO require it to mention the seeded
-    // collection so the citation route is real, not stubbed.
     let sources_flat = record
         .get("sources_flat")
         .and_then(|v| match v {
@@ -353,29 +259,16 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         "sources_flat must reference the grounded incident, got: {sources_flat}"
     );
 
-    // Acceptance row 6 — provider was actually called. If the funnel
-    // had been silently bypassed (or routed to a different mock), the
-    // request count would stay at zero.
     assert!(
         stub.request_count() >= 1,
         "mock provider should have received at least one request"
     );
 }
 
-// ===========================================================================
-// Acceptance row 7 — ASK without grounding surfaces a clear limitation
-// and never calls the LLM.
-// ===========================================================================
-
 #[test]
 fn ask_without_grounding_yields_clear_limitation() {
     let _env = env_lock().lock().expect("env lock");
 
-    // Provider stub wired in, but the pipeline must short-circuit BEFORE
-    // any LLM round-trip when no usable tokens / candidates can be
-    // produced. If the request counter is non-zero at the end, the
-    // funnel leaked an empty context to the provider — exactly the
-    // failure mode the docs claim cannot happen.
     let stub = MockOpenAiStub::start("UNEXPECTED — should never be invoked");
     let _provider = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
     let _api_base = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -387,9 +280,6 @@ fn ask_without_grounding_yields_clear_limitation() {
     rt.execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
         .expect("disable transport retries");
 
-    // Punctuation-only question — heuristic NER yields no keywords AND
-    // no literals, so Stage 1 produces an empty `TokenSet` and the
-    // funnel short-circuits with a structured error.
     let err = rt
         .execute_query("ASK '??? ...' STRICT OFF LIMIT 5")
         .expect_err(
@@ -408,13 +298,8 @@ fn ask_without_grounding_yields_clear_limitation() {
     );
 }
 
-// ===========================================================================
-// Acceptance row 8 — unsupported SQL surface errors deterministically.
-// ===========================================================================
-
 #[test]
 fn unsupported_sql_function_resolves_deterministically() {
-    // Unknown SQL functions fail during binding, before any provider call.
     let rt = open_rt();
     seed_multi_model(&rt);
     let error = rt
@@ -426,13 +311,6 @@ fn unsupported_sql_function_resolves_deterministically() {
             if message == "Parse error: function bogus_nonexistent_fn does not exist"
     ));
 }
-
-// ---------------------------------------------------------------------------
-// Mock provider — minimal OpenAI-compatible HTTP/1.1 stub that returns
-// a fixed chat-completion body. The shape matches the
-// SequenceOpenAiStub in `crates/reddb-server/src/server/handlers_query.rs`
-// but lives here so the integration-test binary can stand alone.
-// ---------------------------------------------------------------------------
 
 struct MockOpenAiStub {
     addr: SocketAddr,
@@ -556,10 +434,6 @@ fn write_chat_response(stream: &mut TcpStream, answer: &str) {
     );
     let _ = stream.write_all(response.as_bytes());
 }
-
-// ---------------------------------------------------------------------------
-// EnvVarGuard — restores the previous value (or absence) on drop.
-// ---------------------------------------------------------------------------
 
 struct EnvVarGuard {
     name: &'static str,

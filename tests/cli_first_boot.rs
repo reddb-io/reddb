@@ -1,11 +1,3 @@
-//! Integration tests for #1587 — first-boot self-bootstrap.
-//!
-//! These spawn the real `red` binary via `CARGO_BIN_EXE_red` so they
-//! exercise the full `main()` boot path: a single `red server` on a
-//! fresh volume with a bootstrap intent must create the paged vault in
-//! place, apply the preset, and serve — no separate `red bootstrap` and
-//! no "vault requires a paged database" abort.
-
 #[allow(dead_code)]
 mod support;
 
@@ -50,8 +42,6 @@ fn official_dockerfiles_default_to_durable_authenticated_bootstrap() {
 mod free_port;
 use free_port::free_port;
 
-/// A spawned `red server` that is killed + reaped on drop, with its
-/// stderr captured to a file for post-mortem assertions.
 struct ServerChild {
     child: Child,
     stderr_path: PathBuf,
@@ -70,8 +60,6 @@ impl Drop for ServerChild {
     }
 }
 
-/// Spawn `red server` with a hermetic environment. `stderr_path` receives
-/// the child's stderr so the caller can grep it after the child exits.
 fn spawn_server(args: &[&str], stderr_path: &Path) -> ServerChild {
     let stderr_file = File::create(stderr_path).expect("create stderr file");
     let child = Command::new(red_binary())
@@ -102,9 +90,6 @@ fn spawn_server(args: &[&str], stderr_path: &Path) -> ServerChild {
     }
 }
 
-/// Spawn `red server` like [`spawn_server`], but with `REDDB_CERTIFICATE_FILE`
-/// pointed at `cert_file` so a reboot can unseal the existing vault from the
-/// certificate written by an earlier `--bootstrap-cert-out` boot (issue #1589).
 fn spawn_server_with_cert_file(args: &[&str], stderr_path: &Path, cert_file: &Path) -> ServerChild {
     let stderr_file = File::create(stderr_path).expect("create stderr file");
     let child = Command::new(red_binary())
@@ -135,13 +120,11 @@ fn spawn_server_with_cert_file(args: &[&str], stderr_path: &Path, cert_file: &Pa
     }
 }
 
-/// Wait for a TCP listener. HTTP binds before opening the database, so HTTP
-/// tests must use `wait_until_http_ready` instead of treating SYN as readiness.
 fn wait_until_serving(server: &mut ServerChild, addr: &str, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
         if let Ok(Some(_status)) = server.child.try_wait() {
-            return false; // exited before serving — boot failed
+            return false;
         }
         if TcpStream::connect(addr).is_ok() {
             return true;
@@ -164,7 +147,6 @@ fn http_ready(addr: &str, timeout: Duration) -> bool {
     {
         return false;
     }
-    // Read the entire status prefix, including when TCP splits the response.
     let mut status = [0_u8; 13];
     stream.read_exact(&mut status).is_ok() && matches!(&status, b"HTTP/1.1 200 " | b"HTTP/1.0 200 ")
 }
@@ -187,7 +169,6 @@ fn wait_until_http_ready(server: &mut ServerChild, addr: &str, timeout: Duration
 fn http_readiness_rejects_bound_socket_without_ready_service() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    // A listener accepts TCP handshakes even before an application handles it.
     assert!(TcpStream::connect(&addr).is_ok());
     assert!(!http_ready(&addr, Duration::from_millis(50)));
 }
@@ -218,11 +199,6 @@ fn http_readiness_requires_successful_health_response() {
     }
 }
 
-/// Poll until `path` contains data (the spawned server is still alive), or
-/// the process exits / the timeout elapses. Returns `true` only when the file
-/// was written while the server was running. More robust than a bare TCP
-/// probe: it ties the wait to the artifact under test and cannot be fooled
-/// by a stale listener on the same ephemeral port.
 fn wait_for_file(server: &mut ServerChild, path: &Path, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -237,8 +213,6 @@ fn wait_for_file(server: &mut ServerChild, path: &Path, timeout: Duration) -> bo
     std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0)
 }
 
-/// Poll the server's stderr until it contains `needle` (proof the boot
-/// reached that log line), the process exits, or the timeout elapses.
 fn wait_for_stderr_contains(server: &mut ServerChild, needle: &str, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -253,8 +227,6 @@ fn wait_for_stderr_contains(server: &mut ServerChild, needle: &str, timeout: Dur
     server.stderr().contains(needle)
 }
 
-/// Wait for the process to exit, returning its exit code (or `None` on
-/// timeout). Used by the negative test where boot must fail fast.
 fn wait_for_exit(server: &mut ServerChild, timeout: Duration) -> Option<i32> {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -266,11 +238,6 @@ fn wait_for_exit(server: &mut ServerChild, timeout: Duration) -> Option<i32> {
     None
 }
 
-/// A paged store carries either the `RDDB` magic at the start of page 0's
-/// payload (after the 32-byte page header) or, in the zoned single-file
-/// layout, the `RDBSBLK1` superblock magic at offset 0 (ADR 0038 §2). Either
-/// in-file magic is the marker that the paged vault was created in place —
-/// the `-hdr` sidecar that used to serve this role is retired.
 fn paged_vault_created(db_path: &Path) -> bool {
     let Ok(mut file) = File::open(db_path) else {
         return false;
@@ -283,8 +250,6 @@ fn paged_vault_created(db_path: &Path) -> bool {
         || (bytes_read >= 8 && header[0..8] == *b"RDBSBLK1")
 }
 
-/// Page 0 (or the superblock zone) is flushed by the engine's own cadence,
-/// not synchronously with "serving" — poll instead of racing it.
 fn wait_for_paged_vault(db_path: &Path) -> bool {
     for _ in 0..100 {
         if paged_vault_created(db_path) {
@@ -323,10 +288,6 @@ fn cloud_server_args<'a>(
     ]
 }
 
-/// First boot on a fresh volume with a `cloud` bootstrap intent creates
-/// the paged vault in place, applies the preset, and serves — and a
-/// re-boot against the now-existing vault serves again without
-/// re-bootstrapping (idempotent).
 #[test]
 fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
     let dir = support::temp_data_dir("first-boot-cloud");
@@ -342,7 +303,6 @@ fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
     let http_addr = format!("127.0.0.1:{port}");
     let stderr_path = dir.join("server.stderr");
 
-    // Sanity: the database does not exist yet.
     assert!(!db_path.exists(), "fresh volume precondition");
 
     let mut server = spawn_server_with_envs(
@@ -357,7 +317,6 @@ fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
         serving,
         "server never came up — first boot did not serve.\nstderr:\n{stderr}"
     );
-    // Said while the database is opened, before the settings of the log are known.
     let log = server.stderr();
     let opening = log.find("probed backing filesystem");
     let started = log.find("telemetry initialised");
@@ -366,11 +325,8 @@ fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
         !stderr.contains("vault requires a paged database"),
         "first boot must NOT abort at the vault gate.\nstderr:\n{stderr}"
     );
-    // Windows byte-range locks prevent even a header read while the
-    // writer owns the file. Reap it after readiness, before verification.
     #[cfg(windows)]
     drop(server);
-    // The paged vault was created in place (operational-directory layout).
     assert!(
         wait_for_paged_vault(&db_path),
         "expected paged vault created in place ({} lacks the page-0/superblock magic).\nstderr:\n{stderr}",
@@ -379,11 +335,6 @@ fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
     #[cfg(not(windows))]
     drop(server);
 
-    // ---- Idempotent re-boot against the now-existing paged vault. ----
-    // If the preset were re-applied, re-creating the head/customer admins
-    // would fail ("already exists") and boot would abort — so a clean
-    // second serve is itself proof that the bootstrap-completed marker
-    // short-circuited preset re-application (no re-bootstrap, no new cert).
     let stderr_path2 = dir.join("server2.stderr");
     let mut server2 = spawn_server_with_envs(
         &cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s),
@@ -403,9 +354,6 @@ fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
     );
 }
 
-/// No bootstrap intent + non-existent path keeps today's behaviour: the
-/// vault gate aborts with a clear error rather than silently creating an
-/// empty vault. (`--vault true` with no preset/credentials = no intent.)
 #[test]
 fn no_intent_fresh_path_keeps_vault_gate_error() {
     let dir = support::temp_data_dir("first-boot-no-intent");
@@ -429,8 +377,6 @@ fn no_intent_fresh_path_keeps_vault_gate_error() {
         &stderr_path,
     );
 
-    // Without an intent the boot must fail fast at the vault gate — it
-    // must exit non-zero and never come up as a listener.
     let code = wait_for_exit(&mut server, Duration::from_secs(15));
     let stderr = server.stderr();
     assert_eq!(
@@ -442,18 +388,8 @@ fn no_intent_fresh_path_keeps_vault_gate_error() {
         stderr.contains("vault requires a paged database"),
         "expected the clear vault-gate error; stderr:\n{stderr}"
     );
-    // No vault was silently created: the gate error above fires BEFORE any
-    // bootstrap provisioning runs, and exit 1 proves the boot stopped there.
-    // (A file-shape probe can no longer carry this property — the zoned
-    // single-file layout writes its superblock zone on mere store creation,
-    // vault or not.)
 }
 
-/// Issue #1589 — first boot with `--bootstrap-cert-out <path>` writes the
-/// freshly minted unseal certificate to `<path>` without emitting it to
-/// stdout/stderr. The written file is consumable via
-/// `REDDB_CERTIFICATE_FILE` to unseal on a subsequent boot, and a re-boot
-/// against the existing vault does not rewrite/churn the file.
 #[test]
 fn first_boot_cert_out_writes_cert_then_unseal_roundtrip_no_churn() {
     let dir = support::temp_data_dir("first-boot-cert-out");
@@ -481,11 +417,8 @@ fn first_boot_cert_out_writes_cert_then_unseal_roundtrip_no_churn() {
     cloud_with_cert_out.push("--bootstrap-cert-out");
     cloud_with_cert_out.push(cert_out_s);
 
-    // ---- First boot: mint the vault + write the certificate file. ----
     let stderr_path = dir.join("server.stderr");
     let mut server = spawn_server(&cloud_with_cert_out, &stderr_path);
-    // The cert file is written during preset application, before listeners
-    // come up; poll for it directly rather than probing the port.
     let wrote_cert = wait_for_file(&mut server, &cert_out, Duration::from_secs(30));
     let stderr = server.stderr();
     assert!(
@@ -497,13 +430,12 @@ fn first_boot_cert_out_writes_cert_then_unseal_roundtrip_no_churn() {
         "first boot did not reach its listener.\nstderr:\n{}",
         server.stderr()
     );
-    drop(server); // kill + reap so Windows releases and flushes the DB file
+    drop(server);
     assert!(
         wait_for_paged_vault(&db_path),
         "first boot must create the paged vault in place.\nstderr:\n{stderr}"
     );
 
-    // The certificate holds a usable 32-byte (64 hex chars) unseal cert.
     let cert_first = std::fs::read_to_string(&cert_out).expect("read cert-out");
     let cert_trimmed = cert_first.trim();
     assert_eq!(
@@ -521,10 +453,6 @@ fn first_boot_cert_out_writes_cert_then_unseal_roundtrip_no_churn() {
         .and_then(|m| m.modified())
         .expect("cert-out mtime");
 
-    // ---- Round-trip + no churn: the saved certificate unseals the existing
-    // vault while the unchanged bootstrap intent is ignored. Re-passing
-    // --bootstrap-cert-out proves the completion marker prevents both preset
-    // re-application and certificate replacement. ----
     let stderr_path2 = dir.join("server2.stderr");
     let mut server2 = spawn_server_with_cert_file(&cloud_with_cert_out, &stderr_path2, &cert_out);
     let serving2 = wait_until_http_ready(&mut server2, &http_addr, Duration::from_secs(30));
@@ -549,8 +477,6 @@ fn first_boot_cert_out_writes_cert_then_unseal_roundtrip_no_churn() {
     );
 }
 
-/// Issue #1592 — first-boot flags and idempotency are documented in
-/// `red server --help`.
 #[test]
 fn server_help_documents_first_boot_flags_and_idempotency() {
     let output = Command::new(red_binary())
@@ -581,14 +507,10 @@ fn server_help_documents_first_boot_flags_and_idempotency() {
     );
 }
 
-/// Spawn `red server` like [`spawn_server`], but with extra env vars laid
-/// over the hermetic baseline. Used to reproduce the release Docker
-/// image's baked-in env defaults (e.g. `REDDB_WIRE_BIND_ADDR`).
 fn spawn_server_with_envs(args: &[&str], stderr_path: &Path, envs: &[(&str, &str)]) -> ServerChild {
     spawn_server_in(Path::new("."), args, stderr_path, envs)
 }
 
-/// [`spawn_server_with_envs`] with `folder` as the server's current folder.
 fn spawn_server_in(
     folder: &Path,
     args: &[&str],
@@ -656,9 +578,6 @@ async fn password_bootstrap_restart_contract(bounded_disk_residency: bool) {
         (2, "", false),
         (3, password, true),
     ] {
-        // Failed boots release their endpoints before the next phase. Reusing
-        // those ports leaves a long window for another parallel test to claim
-        // one, while endpoint identity is not part of this restart contract.
         let http = format!("127.0.0.1:{}", free_port());
         let wire_port = free_port();
         let wire = format!("127.0.0.1:{wire_port}");
@@ -777,14 +696,6 @@ async fn password_bootstrap_restart_contract(bounded_disk_residency: bool) {
     }
 }
 
-/// reddb-io/rio-lair#255 catch-22 regression — a static cloud-init config
-/// points `REDDB_CERTIFICATE_FILE` at the SAME path as
-/// `--bootstrap-cert-out` on EVERY boot. On the very first boot the file
-/// does not exist yet (the bootstrap that mints it hasn't run), so the
-/// `*_FILE` expansion at the top of `main()` must degrade to "no cert
-/// yet" instead of `exit(2)`; the boot then self-bootstraps and writes
-/// the file. On the next boot the file exists and unseals the vault —
-/// one immutable config serves both boots.
 #[test]
 fn first_boot_tolerates_cert_file_env_pointing_at_absent_bootstrap_cert_out() {
     let dir = support::temp_data_dir("first-boot-cert-catch22");
@@ -811,7 +722,6 @@ fn first_boot_tolerates_cert_file_env_pointing_at_absent_bootstrap_cert_out() {
     args.push("--bootstrap-cert-out");
     args.push(cert_out_s);
 
-    // ---- First boot: env points at the not-yet-existing file. ----
     let stderr_path = dir.join("server.stderr");
     let mut server = spawn_server_with_cert_file(&args, &stderr_path, &cert_out);
     let serving = wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(30));
@@ -829,9 +739,8 @@ fn first_boot_tolerates_cert_file_env_pointing_at_absent_bootstrap_cert_out() {
         wait_for_file(&mut server, &cert_out, Duration::from_secs(10)),
         "self-bootstrap must write the cert to --bootstrap-cert-out.\nstderr:\n{stderr}"
     );
-    drop(server); // kill + reap
+    drop(server);
 
-    // ---- Second boot: SAME config, file now exists → unseal. ----
     let stderr_path2 = dir.join("server2.stderr");
     let mut server2 = spawn_server_with_cert_file(&args, &stderr_path2, &cert_out);
     let serving2 = wait_until_http_ready(&mut server2, &http_addr, Duration::from_secs(30));
@@ -846,18 +755,6 @@ fn first_boot_tolerates_cert_file_env_pointing_at_absent_bootstrap_cert_out() {
     );
 }
 
-/// reddb-io/rio-lair#255 port-collision regression — the release Docker
-/// image bakes `REDDB_WIRE_BIND_ADDR=0.0.0.0:5050`, so a container run
-/// with `--wire-tls-bind` on the same port (and no `--wire-bind`) used to
-/// boot an env-derived PLAINTEXT listener that won the port and
-/// non-fatally killed the TLS listener. The explicit TLS flag must own
-/// the port: the plaintext default is suppressed and the TLS listener
-/// comes up.
-// Issue #2055: with `--http-bind` and no gRPC the server bootstrap detects the
-// HTTP-only shape, which attaches the wire listeners (plaintext + TLS) to its
-// node like the gRPC-only and dual shapes do. Before the fix neither wire
-// listener came up in the HTTP-only path while `red.rs` still suppressed the
-// env-derived plaintext default, orphaning the port.
 #[test]
 fn wire_tls_flag_owns_port_over_env_plaintext_default() {
     let dir = support::temp_data_dir("wire-tls-owns-port");
@@ -876,9 +773,6 @@ fn wire_tls_flag_owns_port_over_env_plaintext_default() {
     let env_wire_addr = format!("0.0.0.0:{wire_port}");
 
     let mut args = cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s);
-    // No --wire-tls-cert/key: the listener auto-generates a self-signed
-    // cert (opted into via `RED_WIRE_TLS_DEV`) — the collision under test
-    // is independent of the material.
     args.extend_from_slice(&["--wire-tls-bind", &wire_tls_addr]);
 
     let stderr_path = dir.join("server.stderr");
@@ -907,11 +801,6 @@ fn wire_tls_flag_owns_port_over_env_plaintext_default() {
     );
 }
 
-/// reddb-io/rio-lair#255 silent-degradation regression — `--wire-tls-bind`
-/// is always operator-explicit, so per the #545 readiness contract a
-/// failed bind must be FATAL. Before this fix the failure was a
-/// `tracing::error!` inside a spawned task: the server kept serving HTTP
-/// (looking healthy) while the customer-facing TLS port was dead.
 #[test]
 fn explicit_wire_tls_bind_failure_is_fatal() {
     let dir = support::temp_data_dir("wire-tls-bind-fatal");
@@ -926,11 +815,8 @@ fn explicit_wire_tls_bind_failure_is_fatal() {
     let http_port = free_port();
     let http_addr = format!("127.0.0.1:{http_port}");
 
-    // Hold the port so the child's TLS bind loses.
     let blocker = TcpListener::bind("127.0.0.1:0").expect("bind blocker");
     let wire_tls_addr = blocker.local_addr().expect("blocker addr").to_string();
-    // Add a gRPC bind so dispatch lands in the multi-transport path that
-    // spawns the wire listeners alongside HTTP/gRPC (the production shape).
     let grpc_port = free_port();
     let grpc_addr = format!("127.0.0.1:{grpc_port}");
 
@@ -944,8 +830,6 @@ fn explicit_wire_tls_bind_failure_is_fatal() {
     ]);
 
     let stderr_path = dir.join("server.stderr");
-    // Opt into self-signed dev certs so TLS config resolves and the boot
-    // reaches the bind — the stage this test targets.
     let mut server = spawn_server_with_envs(
         &args,
         &stderr_path,
@@ -967,11 +851,6 @@ fn explicit_wire_tls_bind_failure_is_fatal() {
     drop(blocker);
 }
 
-/// Issue #2055 — the DaaS provisioning shape: the release container image
-/// bakes `REDDB_WIRE_BIND_ADDR=0.0.0.0:5050`, and a run with `--http-bind`
-/// and no gRPC used to route to an HTTP-only runner that never spawned any
-/// wire listener. The env-derived plaintext RedWire listener must come up in
-/// the HTTP-only path and accept a connection on its port.
 #[test]
 fn http_only_env_plaintext_wire_listener_accepts_connections() {
     let dir = support::temp_data_dir("http-only-env-wire");
@@ -988,8 +867,6 @@ fn http_only_env_plaintext_wire_listener_accepts_connections() {
     let wire_port = free_port();
     let wire_addr = format!("127.0.0.1:{wire_port}");
 
-    // HTTP-only dispatch (no gRPC bind), plaintext wire taken from the
-    // baked-in container env var — exactly the shape that used to vanish.
     let args = cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s);
     let stderr_path = dir.join("server.stderr");
     let mut server = spawn_server_with_envs(
@@ -1007,7 +884,6 @@ fn http_only_env_plaintext_wire_listener_accepts_connections() {
         serving,
         "HTTP-only boot with an env plaintext wire default must serve.\nstderr:\n{stderr}"
     );
-    // The plaintext RedWire listener must accept a connection on its port.
     let wire_up = wait_until_serving(&mut server, &wire_addr, Duration::from_secs(30));
     let stderr = server.stderr();
     assert!(
@@ -1021,8 +897,6 @@ fn http_only_env_plaintext_wire_listener_accepts_connections() {
     );
 }
 
-/// A database can be named without a folder (B-303): the server creates it in
-/// the current folder, saves it there and opens it again.
 #[test]
 fn server_accepts_a_database_file_name_without_a_folder() {
     let dir = support::temp_data_dir("bare-file-name");
@@ -1067,10 +941,6 @@ fn server_accepts_a_database_file_name_without_a_folder() {
     }
 }
 
-/// Issue #2055 (acceptance) — the HTTP-only path must record the wire
-/// transport in `TransportReadiness`, the same `active("wire", …)` state the
-/// dual shape records, so the HTTP `/health` snapshot enumerates it
-/// as ready rather than silently omitting a live listener.
 #[test]
 fn http_only_reports_wire_transport_ready_on_health() {
     let dir = support::temp_data_dir("http-only-wire-ready");
@@ -1087,7 +957,6 @@ fn http_only_reports_wire_transport_ready_on_health() {
     let wire_port = free_port();
     let wire_addr = format!("127.0.0.1:{wire_port}");
 
-    // Explicit `--wire-bind` alongside `--http-bind`, no gRPC.
     let mut args = cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s);
     args.extend_from_slice(&["--wire-bind", &wire_addr]);
     let stderr_path = dir.join("server.stderr");
@@ -1104,8 +973,6 @@ fn http_only_reports_wire_transport_ready_on_health() {
         "HTTP-only boot with --wire-bind must serve.\nstderr:\n{stderr}"
     );
 
-    // `/health` is public; its `transport_listeners.active` must list the
-    // wire transport as an explicit, ready listener.
     let mut answer = ureq::get(&format!("http://{http_addr}/health"))
         .config()
         .http_status_as_error(false)
@@ -1137,16 +1004,9 @@ fn http_only_reports_wire_transport_ready_on_health() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// `--no-create-if-missing` on the cloud boot line: a database that must
-// already exist refuses to start instead of being recreated empty.
-// ---------------------------------------------------------------------------
-
 const MISSING_DATA_EXIT: i32 = 66;
 const CUSTOMER_PASSWORD: &str = "customer-secret";
 
-/// Secrets live outside the data directory so "nothing was created" can be
-/// checked on the data directory as a whole.
 struct CloudBoot {
     root: support::TempDataDir,
     head_pw: PathBuf,
@@ -1169,8 +1029,6 @@ impl CloudBoot {
         }
     }
 
-    /// Boot `red server` with the exact flags the cloud pods use, plus
-    /// `extra` flags and `envs`.
     fn spawn(
         &self,
         data_dir: &Path,
@@ -1191,15 +1049,12 @@ impl CloudBoot {
         );
         args.extend(["--bootstrap-cert-out", cert_s, "--no-log-file"]);
         args.extend_from_slice(extra);
-        // The assertions below distinguish provisioning from reopen by
-        // the info-level preset event, independent of the parent's log level.
         let mut all_envs = vec![("REDDB_CERTIFICATE_FILE", cert_s), ("RUST_LOG", "info")];
         all_envs.extend_from_slice(envs);
         spawn_server_with_envs(&args, &self.root.join(stderr_name), &all_envs)
     }
 }
 
-/// Every entry under `dir`, relative and sorted, with file sizes.
 fn tree(dir: &Path) -> Vec<String> {
     fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1275,9 +1130,6 @@ fn query(addr: &str, token: &str, sql: &str) -> String {
     text
 }
 
-/// An empty data directory (the cloud volume after the cold tier deleted it)
-/// is refused, by the flag and by its environment variable, and the refused
-/// boot creates nothing: no data file, vault, certificate or support dir.
 #[test]
 fn no_create_if_missing_refuses_empty_data_dir_and_creates_nothing() {
     let boot = CloudBoot::new("must-exist-empty");
@@ -1319,7 +1171,6 @@ fn no_create_if_missing_refuses_empty_data_dir_and_creates_nothing() {
     );
 }
 
-/// A missing data directory is refused and is not created.
 #[test]
 fn no_create_if_missing_refuses_missing_data_dir() {
     let boot = CloudBoot::new("must-exist-missing");
@@ -1340,9 +1191,6 @@ fn no_create_if_missing_refuses_missing_data_dir() {
     );
 }
 
-/// Leftovers that are not a store (a lone certificate, an empty WAL, an
-/// empty support directory, a zero-length data file left by a lock) are
-/// refused and left exactly as they were.
 #[test]
 fn no_create_if_missing_refuses_leftover_only_data_dir() {
     let boot = CloudBoot::new("must-exist-leftovers");
@@ -1382,8 +1230,6 @@ fn no_create_if_missing_refuses_leftover_only_data_dir() {
     assert_eq!(tree(&data_dir), before, "leftovers must stay untouched");
 }
 
-/// Without the flag the cloud first boot still creates and bootstraps the
-/// database; every later boot with the flag reopens it with its data.
 #[test]
 fn no_create_if_missing_reopens_existing_store_with_its_data() {
     let boot = CloudBoot::new("must-exist-reopen");
@@ -1391,7 +1237,6 @@ fn no_create_if_missing_reopens_existing_store_with_its_data() {
     std::fs::create_dir_all(&data_dir).unwrap();
     let http_addr = format!("127.0.0.1:{}", free_port());
 
-    // First provisioning: no flag.
     let mut server = boot.spawn(&data_dir, &http_addr, &[], &[], "first.stderr");
     assert!(
         wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
@@ -1412,7 +1257,6 @@ fn no_create_if_missing_reopens_existing_store_with_its_data() {
     );
     drop(server);
 
-    // Later start: the store must exist, and does.
     let mut server = boot.spawn(
         &data_dir,
         &http_addr,
@@ -1438,9 +1282,6 @@ fn no_create_if_missing_reopens_existing_store_with_its_data() {
     );
 }
 
-/// Each of these ways to create the first admin gives it the same rights: before
-/// and after the first `GRANT`, after `REVOKE`, and after a restart. Until the
-/// first `GRANT`, other users keep the access of their role.
 #[test]
 fn first_admin_has_the_same_rights_from_bootstrap_and_environment() {
     const PASSWORD: &str = "first-admin-secret";
@@ -1514,7 +1355,6 @@ fn first_admin_has_the_same_rights_from_bootstrap_and_environment() {
         assert_eq!(status, 201, "{way}: {text}");
         query(&http_addr, &token, "CREATE TABLE items (id INTEGER)");
         check_admin("created");
-        // The production preset checks policies from the start.
         let role_decides = way != "production";
         assert_eq!(writer_may_insert(), role_decides, "{way}: first start");
         drop(server);
@@ -1539,8 +1379,6 @@ fn first_admin_has_the_same_rights_from_bootstrap_and_environment() {
     }
 }
 
-/// A server with login off still accepts new accounts, so it must say that they
-/// are lost. It has nothing to warn about before that.
 #[test]
 fn server_with_login_off_warns_when_an_account_is_created() {
     const WARNING: &str = "the vault is off, so users, passwords";
@@ -1578,8 +1416,6 @@ fn server_with_login_off_warns_when_an_account_is_created() {
     );
 }
 
-/// With login on and no vault, accounts exist only in memory. The server says
-/// so at startup and when an account changes, and stops once the vault is on.
 #[test]
 fn server_warns_about_unsaved_accounts_until_the_vault_saves_them() {
     const WARNING: &str = "the vault is off, so users, passwords";
@@ -1618,7 +1454,6 @@ fn server_warns_about_unsaved_accounts_until_the_vault_saves_them() {
             );
         }
 
-        // Only the vault keeps the account that the previous boot created.
         let (status, text) = http_post(&http_addr, "/auth/login", None, ANN);
         assert_eq!(status == 200, boot == 2, "boot {boot}: {status} {text}");
 

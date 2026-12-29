@@ -1,9 +1,3 @@
-//! Byte-oriented Blob Cache.
-//!
-//! L1 is a sharded, byte-bounded in-process cache with SIEVE eviction. L2 can
-//! use either the legacy standalone pager or RedDB's internal single-file
-//! collection backend.
-
 use super::config::{BlobCacheConfig, L2Compression, L2PromotionPolicy};
 use super::entry::{effective_expires_at_unix_ms, jitter_seed, Entry};
 use super::l2::BlobCacheL2;
@@ -28,10 +22,6 @@ use super::super::promotion_pool::{
     AsyncPromotionPool, PoolOpts, PromotionExecutor, PromotionRequest,
 };
 
-// Test-only thread-local counter of how many times
-// `EffectiveExpiry::compute` is invoked from `Shard::get`. Thread-local
-// (rather than a global atomic) so the off-fast-path test does not race
-// with other tests in the harness's parallel executor.
 #[cfg(test)]
 thread_local! {
     static PROMOTION_DECODED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -124,9 +114,6 @@ pub struct BlobCacheHit {
     pub(super) content_metadata: Option<Arc<BTreeMap<String, String>>>,
     pub(super) version: Option<u64>,
     pub(super) expires_at_unix_ms: Option<u64>,
-    /// `Some(remaining_ms)` when the hit came from the stale-while-revalidate
-    /// window of an `ExtendedTtlPolicy`; `None` when the entry was fresh.
-    /// Boolean staleness is just `.is_some()`.
     pub(super) stale_window_remaining_ms: Option<u64>,
 }
 
@@ -162,47 +149,36 @@ impl BlobCacheHit {
         }
     }
 
-    /// Cached payload, refcounted so duplicate readers share the buffer.
     pub fn bytes(&self) -> &Arc<[u8]> {
         &self.bytes
     }
 
-    /// Convenience accessor returning a `&[u8]` view into [`bytes`](Self::bytes).
     pub fn value(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// Opaque content metadata captured on `put`.
     pub fn content_metadata(&self) -> &BTreeMap<String, String> {
         static EMPTY: BTreeMap<String, String> = BTreeMap::new();
         self.content_metadata.as_deref().unwrap_or(&EMPTY)
     }
 
-    /// Optional CAS / freshness version stamped on `put`.
     pub fn version(&self) -> Option<u64> {
         self.version
     }
 
-    /// Absolute hard-expiry deadline attached to this value, if any.
     pub fn expires_at_unix_ms(&self) -> Option<u64> {
         self.expires_at_unix_ms
     }
 
-    /// Remaining hard TTL at `now_ms`. `None` means the entry does not expire.
     pub fn remaining_ttl_ms_at(&self, now_ms: u64) -> Option<u64> {
         self.expires_at_unix_ms
             .map(|expires_at| expires_at.saturating_sub(now_ms))
     }
 
-    /// `true` when the hit was served from the stale-while-revalidate window
-    /// of an `ExtendedTtlPolicy`. Always `false` when the extended policy is
-    /// `off()` or the entry was within its hard expiry.
     pub fn is_stale(&self) -> bool {
         self.stale_window_remaining_ms.is_some()
     }
 
-    /// Remaining stale-window milliseconds when [`is_stale`](Self::is_stale)
-    /// is `true`; `None` when the hit was fresh.
     pub fn stale_window_remaining_ms(&self) -> Option<u64> {
         self.stale_window_remaining_ms
     }
@@ -259,21 +235,10 @@ pub enum L1Admission {
     Never,
 }
 
-/// Three-valued answer for [`BlobCache::exists`].
-///
-/// Today the implementation always returns [`Present`](Self::Present) or
-/// [`Absent`](Self::Absent) — it tracks the answer authoritatively. The
-/// [`MaybePresent`](Self::MaybePresent) variant exists in the type so the
-/// upcoming Bloom synopsis (#146) can answer "probably yes" without forcing
-/// a metadata read, all without breaking the `exists` contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachePresence {
-    /// The cache holds a live entry for this key.
     Present,
-    /// The cache definitely does not hold this key (negative cache hit).
     Absent,
-    /// A probabilistic synopsis cannot rule the key out without a deeper
-    /// lookup. Treat as a hit prospect: the caller should fetch.
     MaybePresent,
 }
 
@@ -295,11 +260,6 @@ pub struct BlobCachePolicy {
     l1_admission: L1Admission,
     priority: u8,
     version: Option<u64>,
-    /// Extended TTL knobs (idle / stale-while-revalidate / jitter).
-    /// Defaults to [`ExtendedTtlPolicy::off`] so existing call sites and
-    /// stored entries continue to behave with hard-expiry-only semantics.
-    /// Wired into [`BlobCache::get`] behind the
-    /// `cache.blob.policy.extended` config knob (#194).
     extended: ExtendedTtlPolicy,
 }
 
@@ -318,8 +278,6 @@ impl Default for BlobCachePolicy {
 }
 
 impl BlobCachePolicy {
-    // ----- builder-style setters (consuming) -----------------------------
-
     pub fn ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.ttl_ms = Some(ttl_ms);
         self
@@ -350,20 +308,10 @@ impl BlobCachePolicy {
         self
     }
 
-    /// Replace the extended TTL knobs in one chainable call. Defaults to
-    /// [`ExtendedTtlPolicy::off`]; setting an active policy turns on the
-    /// idle / stale-serve / jitter behaviours in [`BlobCache::get`] and
-    /// [`BlobCache::put`] for entries written with this policy.
     pub fn extended(mut self, extended: ExtendedTtlPolicy) -> Self {
         self.extended = extended;
         self
     }
-
-    // ----- read-back accessors -------------------------------------------
-    //
-    // Setter methods consume `self` and return `Self`, so they cannot share
-    // a name with `&self` getters. The `*_value` suffix keeps both surfaces
-    // available without renaming the public builder API.
 
     pub fn ttl_ms_value(&self) -> Option<u64> {
         self.ttl_ms
@@ -389,9 +337,6 @@ impl BlobCachePolicy {
         self.version
     }
 
-    /// Read-back accessor for the extended TTL knobs. Mirrors the
-    /// `*_value` getter pattern used by every other [`BlobCachePolicy`]
-    /// field (#151 — fields are private; readers go through getters).
     pub fn extended_value(&self) -> ExtendedTtlPolicy {
         self.extended
     }
@@ -416,47 +361,27 @@ pub struct BlobCacheStats {
     pub(super) l2_full_rejections: u64,
     pub(super) l2_metadata_reads: u64,
     pub(super) l2_negative_skips: u64,
-    /// Times the per-namespace Bloom synopsis answered `MaybePresent` but the
-    /// authoritative L2 metadata B+ tree said `Absent` (the false-positive
-    /// cost of the probabilistic synopsis).
     pub(super) synopsis_metadata_reads: u64,
-    /// Total bytes used by all per-namespace Bloom synopsis filters.
     pub(super) synopsis_bytes: u64,
     pub(super) namespaces: usize,
     pub(super) max_namespaces: usize,
-    /// Async promotion pool counters (issue #193). All zero when the
-    /// pool is not enabled (default — `cache.blob.async_promotion = "off"`).
     pub(super) promotion_queued: u64,
     pub(super) promotion_dropped: u64,
     pub(super) promotion_completed: u64,
     pub(super) promotion_queue_depth: usize,
-    /// Numerator of the L2 compression ratio: sum of `original_len` over
-    /// entries that actually compressed (#192). Stored as the ratio's
-    /// component so [`BlobCacheStats`] stays `Eq` (avoids `f64` fields).
     pub(super) l2_compression_original_bytes: u64,
-    /// Denominator of the L2 compression ratio: sum of `stored_len` over
-    /// entries that actually compressed.
     pub(super) l2_compression_stored_bytes: u64,
-    /// Counter of L2 entries the compressor returned as `Raw` (any reason).
     pub(super) l2_compression_skipped_total: u64,
-    /// Cumulative `(original_len - stored_len)` across compressed entries.
     pub(super) l2_bytes_saved_total: u64,
-    /// Counter — L1 hits that served a stale entry from the SWR window of
-    /// an `ExtendedTtlPolicy` (#194). Stays 0 when extended is off.
     pub(super) l1_stale_serves_total: u64,
-    /// Counter — L1 entries evicted by the idle-TTL gate of an
-    /// `ExtendedTtlPolicy` (#194). Stays 0 when extended is off.
     pub(super) l1_idle_evicts_total: u64,
 }
 
 impl BlobCacheStats {
-    /// Number of `get`/`exists` calls that resolved to `Present` /
-    /// `MaybePresent`. Both count as hit prospects.
     pub fn hits(&self) -> u64 {
         self.hits
     }
 
-    /// Number of `get`/`exists` calls that resolved to `Absent`.
     pub fn misses(&self) -> u64 {
         self.misses
     }
@@ -489,8 +414,6 @@ impl BlobCacheStats {
         self.entries
     }
 
-    /// Bytes resident in L1. Returned as `u64` for symmetry with
-    /// [`l2_bytes_in_use`](Self::l2_bytes_in_use); upcast is lossless.
     pub fn bytes_in_use(&self) -> u64 {
         self.bytes_in_use as u64
     }
@@ -523,16 +446,10 @@ impl BlobCacheStats {
         self.l2_negative_skips
     }
 
-    /// Times the Bloom synopsis answered `MaybePresent` but the authoritative
-    /// L2 metadata B+ tree said `Absent`. This is the cost of the
-    /// probabilistic synopsis: a counter for the false-positive rate in
-    /// production. Negative answers from the filter never trigger a metadata
-    /// read (see [`l2_negative_skips`](Self::l2_negative_skips)).
     pub fn synopsis_metadata_reads(&self) -> u64 {
         self.synopsis_metadata_reads
     }
 
-    /// Total bytes used by all per-namespace Bloom synopsis filters.
     pub fn synopsis_bytes(&self) -> u64 {
         self.synopsis_bytes
     }
@@ -545,36 +462,22 @@ impl BlobCacheStats {
         self.max_namespaces
     }
 
-    /// Total promotion requests successfully enqueued by `get` since boot.
-    /// `0` when async promotion is disabled.
     pub fn promotion_queued(&self) -> u64 {
         self.promotion_queued
     }
 
-    /// Total promotion requests dropped on queue saturation since boot.
-    /// `0` when async promotion is disabled.
     pub fn promotion_dropped(&self) -> u64 {
         self.promotion_dropped
     }
 
-    /// Total promotion requests executed by workers since boot.
-    /// `0` when async promotion is disabled.
     pub fn promotion_completed(&self) -> u64 {
         self.promotion_completed
     }
 
-    /// Snapshot of pending requests in the promotion queue.
-    /// `0` when async promotion is disabled.
     pub fn promotion_queue_depth(&self) -> usize {
         self.promotion_queue_depth
     }
 
-    /// Running average of `original_len / stored_len` for L2 entries that
-    /// the compressor actually shrank (#192). Returns `1.0` when no
-    /// compressed entry has been observed yet, regardless of how many
-    /// `Raw` entries have passed through (callers should pair this with
-    /// [`l2_compression_skipped_total`](Self::l2_compression_skipped_total)
-    /// to interpret).
     pub fn l2_compression_ratio_observed(&self) -> f64 {
         if self.l2_compression_stored_bytes == 0 {
             return 1.0;
@@ -582,30 +485,18 @@ impl BlobCacheStats {
         self.l2_compression_original_bytes as f64 / self.l2_compression_stored_bytes as f64
     }
 
-    /// Number of L2 entries the compressor returned as `Raw` since boot —
-    /// any reason: payload below `min_bytes`, content type already
-    /// compressed, ratio gate fired, or `cache.blob.l2_compression = "off"`.
     pub fn l2_compression_skipped_total(&self) -> u64 {
         self.l2_compression_skipped_total
     }
 
-    /// Cumulative `(original_len - stored_len)` across all L2 entries the
-    /// compressor shrank. Operators read this to size the L2 budget
-    /// multiplier from real workloads.
     pub fn l2_bytes_saved_total(&self) -> u64 {
         self.l2_bytes_saved_total
     }
 
-    /// Counter — L1 hits served as stale by the SWR window of an
-    /// `ExtendedTtlPolicy` (#194). `0` when no entry was written with an
-    /// active extended policy.
     pub fn l1_stale_serves_total(&self) -> u64 {
         self.l1_stale_serves_total
     }
 
-    /// Counter — L1 entries evicted by the idle-TTL gate of an
-    /// `ExtendedTtlPolicy` (#194). `0` when no entry was written with an
-    /// active extended policy.
     pub fn l1_idle_evicts_total(&self) -> u64 {
         self.l1_idle_evicts_total
     }
@@ -628,13 +519,7 @@ struct AtomicStats {
     namespace_flushes: AtomicU64,
     version_mismatches: AtomicU64,
     l2_full_rejections: AtomicU64,
-    /// Counter incremented every time `BlobCache::get` returns a stale
-    /// entry from the SWR window of an `ExtendedTtlPolicy`. Stays at 0
-    /// when extended is `off()` for every entry.
     l1_stale_serves: AtomicU64,
-    /// Counter incremented every time the idle-TTL gate of an
-    /// `ExtendedTtlPolicy` evicts an L1 entry. Stays at 0 when extended
-    /// is `off()` for every entry.
     l1_idle_evicts: AtomicU64,
 }
 
@@ -656,24 +541,6 @@ impl AtomicStats {
     }
 }
 
-/// Sharded, byte-bounded blob cache with optional durable L2 backing.
-///
-/// # Concurrency
-///
-/// `BlobCache` is `Send + Sync`. All public methods are safe to call from
-/// multiple threads concurrently. Internal sharding ensures disjoint-key
-/// contention does not serialize: independent keys land on independent
-/// `RwLock<Shard>` instances, and the global indexes (namespace set, tag /
-/// dependency maps) are read-mostly behind their own `RwLock`s.
-///
-/// `BlobCache` is **not** `Clone` — share ownership via `Arc<BlobCache>`.
-///
-/// # Blocking
-///
-/// All methods are synchronous. `put` may perform L2 disk I/O on the
-/// calling thread when an L2 path is configured; tokio callers should wrap
-/// `put` in `spawn_blocking`. `get`, `exists`, and the `invalidate_*`
-/// family touch L2 only on rehydrate / delete paths.
 pub struct BlobCache {
     config: BlobCacheConfig,
     internal_store: RwLock<Option<Arc<crate::storage::UnifiedStore>>>,
@@ -691,39 +558,23 @@ pub struct BlobCache {
     namespace_flush_epoch: AtomicU64,
     namespace_reclaimed_epoch: AtomicU64,
     stats: AtomicStats,
-    /// Optional async L2->L1 promotion pool (issue #193). When `None`,
-    /// `get` performs the L1 promotion synchronously on the read path.
-    /// When set via `enable_async_promotion`, L2 hits return bytes to
-    /// the caller immediately and the L1 install runs on a worker.
     promotion_pool: OnceLock<Arc<AsyncPromotionPool>>,
 }
 
-// Compile-time guarantee that the documented `Send + Sync` contract above
-// stays in lockstep with the struct's interior. If this ever fails to
-// compile, the docstring is lying — fix the field that broke it, do not
-// remove this assertion.
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<BlobCache>();
 };
 
 impl BlobCache {
-    /// Infallible constructor. Panics if `config.l2_path` is set and the L2
-    /// file cannot be opened — use [`BlobCache::open_with_l2`] instead for
-    /// configs that include an L2 path so boot errors are handled gracefully.
     pub fn new(config: BlobCacheConfig) -> Self {
         Self::try_new(config).expect("open blob-cache L2")
     }
 
-    /// Fallible constructor for configs that include an L2 path.
-    /// Returns `Err(CacheError::L2Io(...))` on invalid path, corrupt control
-    /// sidecar, or any other recoverable I/O failure — the process stays alive.
     pub fn open_with_l2(config: BlobCacheConfig) -> Result<Self, CacheError> {
         Self::try_new(config)
     }
 
-    /// Open L2 inside the owning RedDB store. The cache rows, byte counter,
-    /// WAL records, and checkpoints remain in the same `.rdb` artifact.
     pub fn open_with_internal_l2(
         config: BlobCacheConfig,
         store: Arc<crate::storage::UnifiedStore>,
@@ -783,11 +634,6 @@ impl BlobCache {
         Self::new(BlobCacheConfig::default())
     }
 
-    /// Path to the legacy standalone L2 pager, when that backend is enabled.
-    ///
-    /// The server's internal L2 is part of the owning `.rdb` and therefore
-    /// returns `None` here. The backup orchestrator only needs this path for
-    /// callers that explicitly selected the compatibility file backend.
     pub fn l2_path(&self) -> Option<&std::path::Path> {
         self.config.l2_path.as_deref()
     }
@@ -802,8 +648,6 @@ impl BlobCache {
         self.internal_store.read().as_ref().map(Arc::clone)
     }
 
-    /// Detach the internal store L2 backend and clear L1 entries before an
-    /// online rebootstrap database swap so the old `UnifiedStore` can drop.
     pub(crate) fn detach_internal_l2(&self) {
         *self.l2.write() = None;
         *self.internal_store.write() = None;
@@ -819,8 +663,6 @@ impl BlobCache {
         self.namespace_bytes_in_use.write().clear();
     }
 
-    /// Rebind the internal L2 backend to a freshly swapped `UnifiedStore` after
-    /// online rebootstrap.
     pub(crate) fn rebind_internal_l2(
         &self,
         store: Arc<crate::storage::UnifiedStore>,
@@ -857,9 +699,6 @@ impl BlobCache {
         self.validate_metadata(&input.content_metadata)?;
         let l2_backend = self.l2_handle();
         let compressed = if l2_backend.is_some() {
-            // Compress before the store publication fence. The result is not
-            // visible until the fenced publication below, so CPU-heavy zstd
-            // work must not serialize unrelated database writes.
             Some(match self.config.l2_compression {
                 L2Compression::Off => Compressed::Raw(input.bytes.clone()),
                 L2Compression::On => {
@@ -874,10 +713,6 @@ impl BlobCache {
         } else {
             None
         };
-        // The internal L2 publishes through the owning store. Enter that
-        // store's publication fence before any Blob Cache lock so database
-        // writes that invalidate the cache cannot form an AB/BA cycle with a
-        // concurrent cache publication. The standalone L2 has no such fence.
         let internal_store = self.internal_store_handle();
         let _publication = internal_store
             .as_ref()
@@ -913,8 +748,6 @@ impl BlobCache {
             hook();
         }
         let mut shard = self.shards[shard_idx].write();
-        // Another writer may have published while compression ran. Recheck
-        // under the publication guard before changing either cache tier.
         self.check_version(
             &shard,
             &key,
@@ -1032,17 +865,10 @@ impl BlobCache {
                 drop(shard);
                 let cache_key = BlobCacheKey::new(namespace, key);
                 if let Some(pool) = self.promotion_pool.get() {
-                    // Async path: do the L2 read (we owe the bytes to the
-                    // caller right now) but defer the L1 install onto the
-                    // worker pool. Caller does not pay promotion bookkeeping.
                     if let Some(l2) = self.l2_handle() {
                         if let Some(entry) = l2.get(&cache_key, now_ms, namespace_generation) {
                             let hit = entry.hit();
                             if self.should_promote_l2_hit(&cache_key, shard_idx, &entry) {
-                                // Drop the freshly-fetched Entry — the worker will
-                                // re-fetch it. Cost: one extra L2 metadata read +
-                                // blob read per promoted L2 hit while async mode is on.
-                                // Acceptable trade-off for opt-in mode.
                                 drop(entry);
                                 let request = PromotionRequest {
                                     namespace: cache_key.namespace.clone(),
@@ -1072,34 +898,15 @@ impl BlobCache {
         }
     }
 
-    /// Probe whether `(namespace, key)` is cached.
-    ///
-    /// Returns a three-valued [`CachePresence`]:
-    ///
-    /// - `Present` when an L1-resident entry is held for the key.
-    /// - `Absent` when the cache can authoritatively rule the key out: either
-    ///   no L2 is configured, or the per-namespace Bloom synopsis
-    ///   (no-false-negatives) says the key was never inserted into L2.
-    /// - `MaybePresent` when L1 missed but the Bloom synopsis cannot rule the
-    ///   key out. Callers that need an exact answer must follow up with
-    ///   [`get`](Self::get), which performs the authoritative metadata read
-    ///   and either rehydrates a hit or surfaces a genuine miss.
-    ///
-    /// `exists` deliberately does NOT touch the L2 metadata B+ tree on a
-    /// `MaybePresent` answer — that is the whole reason the synopsis exists
-    /// (#146). The probabilistic answer is the cheap fast path; pay the
-    /// metadata-read cost only when you actually need the bytes.
     pub fn exists(&self, namespace: &str, key: &str) -> CachePresence {
         self.exists_at(namespace, key, unix_now_ms())
     }
 
-    /// Replace a live entry's expiry with a relative TTL.
     pub fn expire(&self, namespace: &str, key: &str, ttl_ms: u64) -> Result<bool, CacheError> {
         let now_ms = unix_now_ms();
         self.update_expiry(namespace, key, Some(now_ms.saturating_add(ttl_ms)), now_ms)
     }
 
-    /// Replace a live entry's expiry with an absolute Unix-millisecond deadline.
     pub fn expire_at(
         &self,
         namespace: &str,
@@ -1109,7 +916,6 @@ impl BlobCache {
         self.update_expiry(namespace, key, Some(expires_at_unix_ms), unix_now_ms())
     }
 
-    /// Remove expiry from a live entry without rewriting its value or tags.
     pub fn persist(&self, namespace: &str, key: &str) -> Result<bool, CacheError> {
         self.update_expiry(namespace, key, None, unix_now_ms())
     }
@@ -1191,13 +997,9 @@ impl BlobCache {
                     return CachePresence::Absent;
                 };
                 if l2.synopsis_may_contain(namespace, key) {
-                    // Filter says maybe — the cheap fast path defers the
-                    // authoritative read to `get`. Count as a hit prospect.
                     self.stats.hits.fetch_add(1, Ordering::Relaxed);
                     CachePresence::MaybePresent
                 } else {
-                    // Filter says no — definitively absent (no
-                    // false-negatives).
                     self.stats.misses.fetch_add(1, Ordering::Relaxed);
                     CachePresence::Absent
                 }
@@ -1206,11 +1008,6 @@ impl BlobCache {
         }
     }
 
-    /// Node-local invalidation for one exact cache key.
-    ///
-    /// This does not propagate to replicas. Cluster-wide invalidation is a
-    /// future contract; callers that need cross-node coherence must rely on the
-    /// underlying write reaching each node and triggering local eviction there.
     pub fn invalidate_key(&self, namespace: &str, key: &str) -> usize {
         let internal_store = self.internal_store_handle();
         let _publication = internal_store
@@ -1240,7 +1037,6 @@ impl BlobCache {
         }
     }
 
-    /// Node-local invalidation for keys with a namespace-local prefix.
     pub fn invalidate_prefix(&self, namespace: &str, prefix: &str) -> usize {
         let internal_store = self.internal_store_handle();
         let _publication = internal_store
@@ -1274,21 +1070,14 @@ impl BlobCache {
         count.max(l2_count)
     }
 
-    /// Node-local batched invalidation for all entries carrying any of `tags`.
-    ///
-    /// Locks each affected shard once per call, so a batched invalidation
-    /// from a downstream adapter (#143) does not multiply lock acquisitions
-    /// the way N singular calls would.
     pub fn invalidate_tags(&self, namespace: &str, tags: &[&str]) -> usize {
         self.invalidate_indexed_many(namespace, tags, IndexedKind::Tag)
     }
 
-    /// Node-local batched invalidation for all entries carrying any of `dependencies`.
     pub fn invalidate_dependencies(&self, namespace: &str, dependencies: &[&str]) -> usize {
         self.invalidate_indexed_many(namespace, dependencies, IndexedKind::Dependency)
     }
 
-    /// Node-local invalidation for all entries carrying `tag`.
     #[deprecated(
         since = "0.1.0",
         note = "use `invalidate_tags(namespace, &[tag])` for batched callers"
@@ -1297,7 +1086,6 @@ impl BlobCache {
         self.invalidate_indexed_many(namespace, &[tag], IndexedKind::Tag)
     }
 
-    /// Node-local invalidation for all entries carrying `dependency`.
     #[deprecated(
         since = "0.1.0",
         note = "use `invalidate_dependencies(namespace, &[dependency])` for batched callers"
@@ -1306,8 +1094,6 @@ impl BlobCache {
         self.invalidate_indexed_many(namespace, &[dependency], IndexedKind::Dependency)
     }
 
-    /// Flush a namespace by advancing its generation and removing L2 entries.
-    /// L1 entries become invisible immediately and are reclaimed lazily.
     pub fn invalidate_namespace(&self, namespace: &str) -> bool {
         match self.try_invalidate_namespace(namespace) {
             Ok(flushed) => flushed,
@@ -1322,8 +1108,6 @@ impl BlobCache {
         }
     }
 
-    /// Fence existing entries without publishing to L2. The caller must
-    /// persist the namespace invalidation after its WAL capture ends.
     pub(crate) fn invalidate_namespace_in_memory(&self, namespace: &str) {
         if !self.namespace_exists(namespace) {
             return;
@@ -1370,10 +1154,6 @@ impl BlobCache {
         persisted.map(|()| true)
     }
 
-    /// RAM this cache occupies right now (ADR 0073 §2, the `blob_cache_l1`
-    /// pool): L1 entry payloads plus L2's resident metadata — its B+ tree
-    /// pages and Bloom synopsis filters. L2's *disk* extent is not memory and
-    /// is excluded; `BlobCacheStats::l2_bytes_in_use` reports it separately.
     pub fn ram_bytes_in_use(&self) -> u64 {
         let l1 = self.bytes_in_use.load(Ordering::Relaxed) as u64;
         let l2 = self
@@ -1439,12 +1219,6 @@ impl BlobCache {
         }
     }
 
-    /// Remove a bounded set of due L1 entries.
-    ///
-    /// This is the storage primitive behind the cache sweeper. It never
-    /// locks more than one shard at a time. TTL work comes from each shard's
-    /// deadline index; a rotating scan runs only while a namespace-generation
-    /// flush is awaiting physical reclamation.
     pub(crate) fn sweep_expired_l1(
         &self,
         entries_limit: Option<usize>,
@@ -1485,10 +1259,6 @@ impl BlobCache {
                 started,
                 time_limit,
             );
-            // Finish removal bookkeeping under the shard publication lock.
-            // Otherwise a concurrent put could publish a fresh value for the
-            // same key before the old tag/dependency indexes or L2 record are
-            // removed, making the cleanup erase the fresh entry's metadata.
             completed_all_shards &= sweep.completed_cycle;
             self.record_sweep(sweep, &mut outcome);
 
@@ -1496,8 +1266,6 @@ impl BlobCache {
                 && outcome.entries_scanned < hard_entries_limit
                 && time_limit.is_none_or(|limit| started.elapsed() < limit)
             {
-                // Keep generations stable while this shard is inspected. A
-                // flush cannot then make a fresh generation look stale.
                 let namespace_generations = self.namespace_generations.read();
                 let stale_sweep = shard.sweep_stale_generations(
                     &namespace_generations,
@@ -1533,9 +1301,6 @@ impl BlobCache {
         outcome
     }
 
-    /// Remove a bounded set of due L2-only entries from the persistent
-    /// deadline projection. The internal backend resolves due ids without a
-    /// collection scan; the compatibility file backend reports no work.
     pub(crate) fn sweep_expired_l2(
         &self,
         entries_limit: usize,
@@ -1593,22 +1358,9 @@ impl BlobCache {
         }
     }
 
-    // -- Async promotion (issue #193) ---------------------------------------
-
-    /// Initialize the async L2->L1 promotion pool. Must be called on an
-    /// `Arc<Self>` so the executor closure can hold a `Weak<Self>` (no
-    /// reference cycle).
-    ///
-    /// Idempotent on first call only — `OnceLock` semantics: a second call
-    /// returns the previously-installed pool unchanged. The returned `Arc`
-    /// can be used by callers that want to inspect metrics directly; most
-    /// callers should ignore it and read metrics via `stats()`.
     pub fn enable_async_promotion(self: &Arc<Self>, opts: PoolOpts) -> Arc<AsyncPromotionPool> {
         let weak: Weak<Self> = Arc::downgrade(self);
         let executor: PromotionExecutor = Arc::new(move |req| {
-            // Upgrade only at execution time. If the cache has been
-            // dropped, the worker silently no-ops (executor never holds
-            // a strong ref between calls).
             let Some(cache) = weak.upgrade() else {
                 return Ok(());
             };
@@ -1617,9 +1369,6 @@ impl BlobCache {
         let pool = AsyncPromotionPool::new_with_executor(opts, executor);
         match self.promotion_pool.set(Arc::clone(&pool)) {
             Ok(()) => pool,
-            // Race: another caller already initialized. Drain ours and
-            // return the winner. The losing pool's workers are spawned;
-            // shutdown drains them out gracefully.
             Err(losing_pool) => {
                 losing_pool.shutdown();
                 Arc::clone(
@@ -1631,25 +1380,17 @@ impl BlobCache {
         }
     }
 
-    /// Drain and stop the async promotion pool, if enabled. Safe to call
-    /// from `Drop` impls / test teardown — no-op when the pool was never
-    /// initialized.
     pub fn shutdown_async_promotion(&self) {
         if let Some(pool) = self.promotion_pool.get() {
             Arc::clone(pool).shutdown();
         }
     }
 
-    /// Test-only escape hatch: schedule outcome of the most recent attempt
-    /// is internal; tests assert on `stats()` counters instead.
     #[cfg(test)]
     fn promotion_pool_handle(&self) -> Option<Arc<AsyncPromotionPool>> {
         self.promotion_pool.get().cloned()
     }
 
-    /// Test-only: install a custom executor (e.g. one that sleeps to
-    /// expose the hot-path / worker-path latency split). Used by the
-    /// async-promotion wiring tests in this file.
     #[cfg(test)]
     fn enable_async_promotion_with_executor(
         self: &Arc<Self>,
@@ -1679,9 +1420,6 @@ impl BlobCache {
             .inject_synopsis_maybe_present(namespace, key);
     }
 
-    /// Test-only escape hatch (#192 lane 2/5): synthesise a legacy
-    /// `V1Raw` L2 entry on disk so the forward-compat read test can
-    /// verify pre-compression entries still rehydrate.
     #[cfg(test)]
     fn inject_l2_v1_entry(
         &self,
@@ -1751,7 +1489,6 @@ impl BlobCache {
     }
 
     fn should_promote_l2_hit(&self, key: &BlobCacheKey, shard_idx: usize, entry: &Entry) -> bool {
-        // An entry that cannot fit even in an empty L1 would only cause evictions.
         if !self.fits_l1(entry) {
             return false;
         }
@@ -1763,7 +1500,6 @@ impl BlobCache {
         }
     }
 
-    /// Install a decoded L2 hit for the synchronous or worker promotion path.
     fn do_l1_promotion_sync(
         &self,
         key: &BlobCacheKey,
@@ -1776,10 +1512,6 @@ impl BlobCache {
         if let Some(hook) = PROMOTION_DECODED_HOOK.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
-        // An overlapping GET may return the old bytes, but must never install
-        // them after a replacement, TTL change, or invalidation. Promotion is
-        // optional; skip it if a publication is in flight.
-        // Keep detach/rebind from swapping the L2 between validation and install.
         let backend = self.l2.read();
         if backend
             .as_ref()
@@ -1821,11 +1553,6 @@ impl BlobCache {
         self.evict_until_within_budget(shard_idx);
     }
 
-    /// Worker-side promotion path: re-fetch the entry from L2 and run the
-    /// L1 install bookkeeping. Idempotent — re-promoting a key that the
-    /// hot path already promoted (race with another reader) is harmless.
-    /// Returns `Err` only when L2 is unavailable or the key is no longer
-    /// present at L2 (silently treated as a no-op upstream).
     fn promote_from_l2(&self, req: &PromotionRequest) -> Result<(), String> {
         let l2 = self
             .l2_handle()
@@ -1835,7 +1562,6 @@ impl BlobCache {
         let namespace_generation = self.current_generation(req.namespace.as_str());
         let epoch = l2.publication_epoch();
         if let Some(entry) = l2.get(&cache_key, now_ms, namespace_generation) {
-            // A queued key may have been replaced with a larger value.
             if !self.fits_l1(&entry) {
                 return Ok(());
             }
@@ -1994,10 +1720,6 @@ impl BlobCache {
             return 0;
         }
 
-        // Snapshot the candidate keys for every label up front so the
-        // shard-locking pass below sees a stable set. We deduplicate by
-        // BlobCacheKey so a key tagged with multiple invalidated labels is
-        // still removed (and counted) exactly once.
         let mut candidates: HashMap<BlobCacheKey, HashSet<String>> = HashMap::new();
         {
             let index = match kind {
@@ -2017,8 +1739,6 @@ impl BlobCache {
             }
         }
 
-        // Group candidates by shard so each shard lock is taken at most
-        // once per call.
         let mut by_shard: HashMap<usize, Vec<(BlobCacheKey, HashSet<String>)>> = HashMap::new();
         for (key, matched_labels) in candidates {
             let shard_idx = self.shard_index(&key);
@@ -2046,10 +1766,6 @@ impl BlobCache {
                 }
             }
         }
-        // L2's stable record format predates tag/dependency metadata. Never
-        // allow an L2-only entry to survive a label invalidation and later
-        // resurrect. Until that format grows label indexes, conservatively
-        // flush the remaining L2 namespace while retaining unrelated L1 hits.
         let l2_count = self
             .l2_handle()
             .map_or(0, |l2| l2.delete_namespace(namespace));
@@ -2105,8 +1821,6 @@ impl BlobCache {
     }
 
     fn evict_until_within_budget(&self, preferred_start: usize) {
-        // A foreground put must respect the hard limit, but should not pay
-        // the entire backlog from a maintenance resize.
         self.evict_to_target(preferred_start, 2);
     }
 
@@ -2127,10 +1841,6 @@ impl BlobCache {
                     self.stats.evictions.fetch_add(1, Ordering::Relaxed);
                     self.record_removed_entry(&key, &entry);
                     drop(shard);
-                    // Return large (`>= 64 KiB`) exclusively-owned evicted L1
-                    // blobs back to Linux via PMD-safe `MADV_DONTNEED` splitting
-                    // (triggered by `AllocatorPressure` / `HardwareGovernor`
-                    // retargeting and cache evictions; respects `REDDB_DISABLE_PAGEGIVE=1`).
                     const PAGEGIVE_EVICT_MIN_BYTES: usize = 64 * 1024;
                     if entry.bytes.len() >= PAGEGIVE_EVICT_MIN_BYTES {
                         if let Some(slice) = Arc::get_mut(&mut entry.bytes) {

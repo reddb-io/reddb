@@ -1,35 +1,6 @@
-//! Centralized CollectionContract enforcement for the DML path.
-//!
-//! Lifts the per-mutation contract checks (`APPEND ONLY` rejection of
-//! UPDATE/DELETE, future versioned/vault rules) out of inline DML
-//! dispatch into a single Module that INSERT, UPDATE, and DELETE all
-//! consult via one call.
-//!
-//! Behaviour preservation
-//! ----------------------
-//! Today the only contract flag enforced on the DML path is
-//! `append_only`, which rejects UPDATE and DELETE with a fixed error
-//! string and a hint pointing at the DDL.  This module reproduces
-//! those error strings byte-for-byte so the operator-facing diagnostic
-//! (and any callers grepping for it) keeps working.
-//!
-//! INSERT is still allowed against `APPEND ONLY` collections — that is
-//! the whole point of the flag — so calling `check` on the INSERT path
-//! is a no-op for the only contract bit currently defined.  Routing
-//! INSERT through the gate now means future contract bits (versioned,
-//! vault-only writes, …) can plug in here without touching every DML
-//! entry point again.
-//!
-//! The Interface is intentionally tiny: a `MutationKind` discriminator
-//! and a single `check(runtime, table, kind)` associated function.
-
 use super::RedDBRuntime;
 use crate::api::{RedDBError, RedDBResult};
 
-/// Which DML verb is being dispatched.
-///
-/// Carried into the contract gate so a single shape covers INSERT,
-/// UPDATE, and DELETE without one-off helpers per verb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MutationKind {
     Insert,
@@ -38,7 +9,6 @@ pub(super) enum MutationKind {
 }
 
 impl MutationKind {
-    /// Human-readable verb for error messages.
     fn verb(self) -> &'static str {
         match self {
             Self::Insert => "INSERT",
@@ -48,22 +18,9 @@ impl MutationKind {
     }
 }
 
-/// Gate that consolidates CollectionContract enforcement for DML.
 pub(super) struct CollectionContractGate;
 
 impl CollectionContractGate {
-    /// Run all collection-contract checks for `table` under
-    /// mutation verb `kind`.
-    ///
-    /// Returns `Ok(())` when the mutation is permitted (the common
-    /// case — collections without a contract or contracts whose flags
-    /// don't restrict `kind`).  Returns `Err(RedDBError::Query(..))`
-    /// with the same operator-facing message the inline check used to
-    /// produce.
-    ///
-    /// Tables without a registered contract are treated as
-    /// unrestricted, matching the previous inline `if let Some(..)`
-    /// behaviour.
     pub(super) fn check(
         runtime: &RedDBRuntime,
         table: &str,
@@ -100,27 +57,17 @@ impl CollectionContractGate {
                         table
                     )));
                 }
-                MutationKind::Insert => {
-                    // APPEND ONLY explicitly permits INSERT — that's
-                    // the whole point of the flag.
-                }
+                MutationKind::Insert => {}
             }
         }
 
-        // Future contract bits (versioned, vault-only, ...) plug in
-        // here.  Each new rule should branch on `kind` so the
-        // semantics are explicit per verb.
-        let _ = kind.verb(); // Reserved for future error strings.
+        let _ = kind.verb();
 
         Ok(())
     }
 }
 
 impl RedDBRuntime {
-    /// The rules of `UPDATE` and `DELETE` for a call that names the row by its
-    /// id (HTTP, gRPC, MCP). No call of a client changes or removes a row of a
-    /// ledger or of an append-only table. The privilege comes first: the refusal
-    /// must not tell what kind of table it is.
     pub(crate) fn check_change_by_id(
         &self,
         action: reddb_rql::ast::PolicyAction,
@@ -138,7 +85,6 @@ impl RedDBRuntime {
                 kind.verb()
             )));
         }
-        // These two have commands of their own, which keep versions and secrets.
         let model = self
             .db()
             .collection_contract_arc(collection)
@@ -162,7 +108,6 @@ mod tests {
     use crate::storage::EntityId;
     use crate::RedDBRuntime;
 
-    /// Row id and value of each row, by row id.
     fn rows(runtime: &RedDBRuntime, table: &str, value: &str) -> Vec<(u64, String)> {
         runtime.invalidate_result_cache();
         let answer = runtime
@@ -229,7 +174,6 @@ mod tests {
                 let fields = format!(r#"{{"fields": {{"{value}": "x"}}}}"#);
                 for answer in [
                     patch(&runtime, table, id, &fields).map(|()| true),
-                    // With a lifetime the row would go away by itself.
                     patch(&runtime, table, id, r#"{"ttl_ms": 1}"#).map(|()| true),
                     remove(&runtime, table, id),
                 ] {
@@ -262,7 +206,6 @@ mod tests {
         assert!(rows(&runtime, "plain", "v").is_empty());
     }
 
-    /// The server writes what it finds in a row's image back into that row.
     #[test]
     fn derived_fields_still_reach_an_append_only_table() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");

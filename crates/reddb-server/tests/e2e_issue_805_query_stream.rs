@@ -1,21 +1,3 @@
-//! Issue #805 / PRD #750 — `/query/stream` NDJSON streaming transport.
-//!
-//! First tracer-bullet of the #750 split: a dedicated streaming-read
-//! transport for read-only SELECT queries. These tests pin the wire
-//! contract end-to-end through `RedDBServer` over real HTTP:
-//!
-//!   1. A representative SELECT streams NDJSON: a descriptor frame
-//!      FIRST (columns + types + schema_fingerprint), then one `row`
-//!      frame per record, then an `end` frame — over chunked encoding.
-//!   2. A non-read-only statement (INSERT) is refused with a structured
-//!      error naming the statement kind, with NO streamed body.
-//!   3. Backpressure: a deliberately slow reader still receives the
-//!      complete, correctly-ordered stream, and the body is delivered
-//!      in multiple HTTP chunks (the writer flushes incrementally at the
-//!      row cap rather than buffering the whole result).
-//!   4. Existing `/query` behaviour is untouched: a plain POST /query
-//!      still returns a single buffered JSON envelope.
-
 use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -57,7 +39,6 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// Buffered POST /query (the legacy path) — returns `(status, body)`.
 fn post_query(addr: std::net::SocketAddr, sql: &str) -> (u16, String) {
     let body = format!("{{\"query\": {}}}", json_string(sql));
     let request = format!(
@@ -83,9 +64,6 @@ fn post_query(addr: std::net::SocketAddr, sql: &str) -> (u16, String) {
     (status, body.to_string())
 }
 
-/// Raw POST to `/query/stream`. Returns the full raw HTTP response
-/// bytes (head + chunked body). `read_chunk_size` throttles the reader
-/// to exercise backpressure — `None` reads as fast as the OS allows.
 fn post_stream_raw(
     addr: std::net::SocketAddr,
     sql: &str,
@@ -129,7 +107,6 @@ fn post_stream_raw(
     out
 }
 
-/// Split a raw HTTP response into `(head, body_bytes)`.
 fn split_head_body(raw: &[u8]) -> (String, Vec<u8>) {
     let sep = b"\r\n\r\n";
     let pos = raw
@@ -141,15 +118,11 @@ fn split_head_body(raw: &[u8]) -> (String, Vec<u8>) {
     (head, body)
 }
 
-/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body into
-/// `(payload, chunk_count)`. The chunk count is the number of non-empty
-/// wire chunks — it reflects how many times the server flushed.
 fn dechunk(body: &[u8]) -> (Vec<u8>, usize) {
     let mut payload = Vec::new();
     let mut chunks = 0usize;
     let mut i = 0usize;
     loop {
-        // chunk size line: <hex>\r\n
         let line_end = body[i..]
             .windows(2)
             .position(|w| w == b"\r\n")
@@ -163,12 +136,11 @@ fn dechunk(body: &[u8]) -> (Vec<u8>, usize) {
         }
         payload.extend_from_slice(&body[i..i + size]);
         chunks += 1;
-        i += size + 2; // skip data + trailing \r\n
+        i += size + 2;
     }
     (payload, chunks)
 }
 
-/// Decode the chunked NDJSON body into one trimmed line per frame.
 fn stream_lines(raw: &[u8]) -> (String, Vec<String>, usize) {
     let (head, body) = split_head_body(raw);
     let (payload, chunks) = dechunk(&body);
@@ -220,7 +192,6 @@ fn query_stream_emits_descriptor_first_then_rows_then_end() {
         lines.len()
     );
 
-    // Frame 1 — descriptor, BEFORE any row.
     let descriptor = &lines[0];
     assert!(
         descriptor.starts_with("{\"descriptor\":"),
@@ -237,7 +208,6 @@ fn query_stream_emits_descriptor_first_then_rows_then_end() {
         "descriptor must name the columns for UI init, got: {descriptor}"
     );
 
-    // Frames 2..N-1 — rows.
     let rows: Vec<&String> = lines
         .iter()
         .filter(|l| l.starts_with("{\"row\":"))
@@ -249,7 +219,6 @@ fn query_stream_emits_descriptor_first_then_rows_then_end() {
         "row payloads should round-trip, rows={rows:?}"
     );
 
-    // Final frame — end with row_count.
     let end = lines.last().unwrap();
     assert!(
         end.starts_with("{\"end\":") && end.contains("\"row_count\":2"),
@@ -262,8 +231,6 @@ fn query_stream_refuses_non_read_only_with_named_kind() {
     let h = start_server();
     seed_users(h.addr);
 
-    // An INSERT is a mutation — must be refused with a non-streaming,
-    // structured error naming the statement kind.
     let raw = post_stream_raw(
         h.addr,
         "INSERT INTO users (id, name) VALUES (3, 'carol')",
@@ -292,7 +259,6 @@ fn query_stream_refuses_non_read_only_with_named_kind() {
         "refusal must name the rejected statement kind, body={body}"
     );
 
-    // The refused INSERT must NOT have run.
     let (_s, after) = post_query(h.addr, "SELECT id FROM users");
     assert!(
         !after.contains("carol") && !after.contains("\"id\":3"),
@@ -305,9 +271,6 @@ fn query_stream_backpressure_slow_reader_gets_full_stream_in_multiple_chunks() {
     let h = start_server();
     let (s, b) = post_query(h.addr, "CREATE TABLE big (id INT)");
     assert_eq!(s, 200, "create: {b}");
-    // > chunk_max_rows (default 1000) guarantees the producer flushes at
-    // the row cap, so the body is delivered in multiple chunks rather
-    // than buffered whole — the bounded-buffer backpressure property.
     let mut values = String::new();
     for i in 0..1500 {
         if i > 0 {
@@ -318,7 +281,6 @@ fn query_stream_backpressure_slow_reader_gets_full_stream_in_multiple_chunks() {
     let (s, b) = post_query(h.addr, &format!("INSERT INTO big (id) VALUES {values}"));
     assert_eq!(s, 200, "bulk insert: {b}");
 
-    // Deliberately slow reader: 256-byte reads with a small delay.
     let raw = post_stream_raw(
         h.addr,
         "SELECT id FROM big",
@@ -355,8 +317,6 @@ fn legacy_query_endpoint_is_untouched() {
     let h = start_server();
     seed_users(h.addr);
 
-    // A plain POST /query must still return a single buffered JSON
-    // envelope (Content-Length, not chunked NDJSON frames).
     let (status, body) = post_query(h.addr, "SELECT id, name FROM users");
     assert_eq!(status, 200, "body={body}");
     assert!(

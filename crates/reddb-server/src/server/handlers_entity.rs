@@ -8,9 +8,6 @@ use crate::runtime::write_gate::WriteKind;
 use crate::server::header_escape_guard::HeaderEscapeGuard;
 
 impl RedDBServer {
-    /// These HTTP endpoints read local storage directly, bypassing SQL routing.
-    /// Discard hits and misses if a range install overlaps the read, even if
-    /// it finishes in that interval. Keep authorization and validation errors.
     pub(super) fn local_collection_read(
         &self,
         collection: &str,
@@ -190,10 +187,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// Fast bulk insert for rows through the canonical runtime batch path.
-    /// When the body contains `auto_embed`, embeddings are generated in a single
-    /// provider round-trip before any rows are inserted (so a provider failure
-    /// leaves the collection untouched).
     pub(crate) fn handle_bulk_create_rows_fast(
         &self,
         collection: &str,
@@ -203,7 +196,6 @@ impl RedDBServer {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-        // The client libraries send `rows` and need the IDs of the new rows.
         let (name, wants_ids) = match payload.get("items") {
             Some(_) => ("items", false),
             None if payload.get("rows").is_some() => ("rows", true),
@@ -263,8 +255,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// Bulk insert with AUTO EMBED: embed all rows in one provider batch call,
-    /// then insert rows. Provider failure aborts before any row is written.
     fn handle_bulk_rows_with_embed(
         &self,
         collection: &str,
@@ -310,7 +300,6 @@ impl RedDBServer {
                 Err(e) => return json_error(400, e.to_string()),
             };
 
-        // Collect one text per row by joining the requested fields.
         let texts: Vec<String> = rows
             .iter()
             .map(|row| {
@@ -330,7 +319,6 @@ impl RedDBServer {
             })
             .collect();
 
-        // Embed BEFORE insert so a provider failure leaves the collection untouched.
         let batch_client =
             crate::runtime::ai::batch_client::AiBatchClient::from_runtime(&self.runtime);
         let embeddings = match tokio::runtime::Handle::try_current() {
@@ -362,7 +350,6 @@ impl RedDBServer {
             return json_error(400, err.to_string());
         }
 
-        // Store vectors for rows with non-empty embeddings.
         let mut embedded_count = 0usize;
         for (combined, dense) in texts.iter().zip(embeddings) {
             if dense.is_empty() || combined.trim().is_empty() {
@@ -391,21 +378,10 @@ impl RedDBServer {
             "embedded_count".to_string(),
             JsonValue::Number(embedded_count as f64),
         );
-        // One batch call regardless of row count — the whole point of this slice.
         object.insert("provider_requests".to_string(), JsonValue::Number(1.0));
         json_response(200, JsonValue::Object(object))
     }
 
-    /// Issue #582 — Analytics slice 4. `POST /collections/:name/batch`.
-    /// All-or-nothing commit of a JSON array of rows under a single
-    /// Statement frame, with `AnalyticsSchemaRegistry` validation up
-    /// front and `Idempotency-Key` replay served from the durable
-    /// `red.batch.idempotency` receipts.
-    ///
-    /// The core ingest pipeline lives in [`process_batch_insert`] so
-    /// the RedWire (#587) and gRPC (#585) mirrors can call the same
-    /// path and share the dedup cache. This wrapper only does the
-    /// HTTP-shaped body parse + response packaging.
     pub(crate) fn handle_batch_insert(
         &self,
         collection: &str,
@@ -466,9 +442,6 @@ impl RedDBServer {
             Err(err) => return patch_error_response(400, &err),
         };
 
-        // Dry-run validates the request (well-formed operations + paths) and
-        // never reaches the engine; #751 needs Red UI to surface patch errors
-        // before sending a mutation.
         if parsed.dry_run {
             return patch_dry_run_response(parsed.operations.len());
         }
@@ -518,7 +491,6 @@ impl RedDBServer {
             Ok((body, _)) => body,
             Err(err) => return json_error(400, err.to_string()),
         };
-        // What stands beside `body`: the lifetime and the metadata.
         let mut beside = Map::new();
         if let (Some(object), true) = (payload.as_object(), payload.get("body").is_some()) {
             beside.clone_from(object);
@@ -547,11 +519,6 @@ impl RedDBServer {
         }
     }
 
-    /// `PATCH /collections/:name/kvs/:key` — issue #751. Apply structured
-    /// JSON Patch operations against a KV value when the stored value is
-    /// JSON-compatible (object/array, or a JSON-encoded value). Non-JSON
-    /// KV values produce a structured `KV_VALUE_NOT_JSON` error so Red UI
-    /// can surface the limitation instead of replacing the value blindly.
     pub(crate) fn handle_patch_kv(
         &self,
         collection: &str,
@@ -632,8 +599,6 @@ impl RedDBServer {
             Err(err) => patch_apply_error_response(400, &parsed.operations, err.to_string()),
         }
     }
-
-    // ── KV endpoints ─────────────────────────────────────────────────
 
     pub(crate) fn handle_get_kv(&self, collection: &str, key: &str) -> HttpResponse {
         self.local_collection_read(collection, || self.get_kv_response(collection, key))
@@ -829,8 +794,6 @@ impl RedDBServer {
             ],
         }
     }
-
-    // ── Document endpoint ───────────────────────────────────────────
 
     pub(crate) fn handle_create_document(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
@@ -1116,15 +1079,6 @@ impl RedDBServer {
     }
 }
 
-/// Transport-agnostic outcome of a batch insert: the HTTP-shaped status
-/// and body, ready to be served verbatim either as an HTTP response or
-/// as the payload of a RedWire `BulkOk` / `Error` frame. The body is
-/// always a compact JSON object so a downstream consumer can decode it
-/// once and present whichever fields the client cares about.
-///
-/// Sharing this representation across transports lets the durable
-/// `(collection, key)` receipt replay byte-for-byte across HTTP, gRPC,
-/// and RedWire.
 #[derive(Debug, Clone)]
 pub(crate) struct BatchOutcome {
     pub status: u16,
@@ -1168,10 +1122,6 @@ impl BatchOutcome {
     }
 
     fn from_runtime_error(err: &crate::api::RedDBError) -> Self {
-        // Non-typed failures (storage write rejection, etc.) keep the
-        // existing 400-shape envelope so the HTTP test that asserts
-        // `json_error` body shape ({"ok":false,"error":...}) still
-        // passes without changes.
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(false));
         let message = err.to_string();
@@ -1195,23 +1145,6 @@ fn batch_outcome_to_http(outcome: BatchOutcome) -> HttpResponse {
     }
 }
 
-/// Shared analytics batch-insert pipeline. Mirrored on every transport
-/// (HTTP slice 4, gRPC slice 5, RedWire slice 6) so the validation
-/// contract, the dedup window, and the all-or-nothing commit all agree.
-///
-/// Reads:
-/// - Durable receipts in `red.batch.idempotency`.
-/// - `RED_BATCH_MAX_ROWS` and `RED_BATCH_IDEMPOTENCY_WINDOW_SECS` via
-///   `BatchInsertConfig::from_env()`.
-/// - The `AnalyticsSchemaRegistry` for any row carrying a registered
-///   `event_name`.
-///
-/// Writes (only on full validation success):
-/// - The batch via `EntityUseCases::create_rows_batch`, which already
-///   threads CDC through `MutationEngine::commit_rows` so events fire
-///   for every row in caller order.
-/// - The successful response receipt in the same transaction as the rows,
-///   so a retry after response loss replays the exact same body bytes.
 pub(crate) fn process_batch_insert(
     runtime: &crate::runtime::RedDBRuntime,
     collection: &str,
@@ -1226,8 +1159,6 @@ pub(crate) fn process_batch_insert(
     let config = BatchInsertConfig::from_env();
     let now_ms = unix_time_ms();
 
-    // Idempotency replay short-circuits before any work so a misshapen
-    // retry of an earlier success still returns the committed success.
     let cache_key = idempotency_key.filter(|k| !k.is_empty());
     if cache_key.is_some()
         && runtime
@@ -1257,10 +1188,6 @@ pub(crate) fn process_batch_insert(
         });
     }
 
-    // Two-phase: parse + schema-validate every row BEFORE any storage
-    // write. All-or-nothing requires that row K's failure leave the
-    // collection untouched, so we refuse to start the commit until
-    // every row clears the gate.
     let mut row_inputs = Vec::with_capacity(items.len());
     let store = runtime.db().store();
     for (index, item) in items.iter().enumerate() {
@@ -1289,9 +1216,6 @@ pub(crate) fn process_batch_insert(
 
     let count = row_inputs.len();
     if let Some(key) = cache_key {
-        // Validation can overlap across unrelated requests. Serialize only the
-        // durable check+commit window, then re-check because another request
-        // with this key may have committed while this one was validating.
         let _commit = lock_durable_commit(collection, key);
         match lookup_durable_receipt(runtime, collection, key, unix_time_ms()) {
             Ok(Some(receipt)) => {
@@ -1317,18 +1241,13 @@ pub(crate) fn process_batch_insert(
         );
         return match result {
             Ok(()) => outcome,
-            Err(error) => {
-                // COMMIT can report a post-durability publication failure. If
-                // the receipt is visible, the rows and receipt committed in
-                // the same WAL batch and replaying success is authoritative.
-                match lookup_durable_receipt(runtime, collection, key, unix_time_ms()) {
-                    Ok(Some(receipt)) => BatchOutcome {
-                        status: receipt.status,
-                        body: receipt.body,
-                    },
-                    _ => BatchOutcome::from_runtime_error(&error),
-                }
-            }
+            Err(error) => match lookup_durable_receipt(runtime, collection, key, unix_time_ms()) {
+                Ok(Some(receipt)) => BatchOutcome {
+                    status: receipt.status,
+                    body: receipt.body,
+                },
+                _ => BatchOutcome::from_runtime_error(&error),
+            },
         };
     }
 
@@ -1375,10 +1294,6 @@ fn commit_batch_with_durable_receipt(
     transaction.commit().map(|_| ())
 }
 
-/// Run `AnalyticsSchemaRegistry::validate` against a single row's
-/// `payload` when its `event_name` field names a registered schema.
-/// Returns `None` when the row passes (or no schema is registered)
-/// and `Some(reason)` when the registry rejects.
 fn schema_validate_row(
     store: &crate::storage::unified::UnifiedStore,
     input: &crate::application::CreateRowInput,
@@ -1642,7 +1557,6 @@ mod tests {
 
     type Create = fn(&RedDBServer, &str, Vec<u8>) -> HttpResponse;
 
-    /// The collection, how it is made, two good items, and one that is refused.
     const LISTS: [(&str, &str, Create, &str, &str); 4] = [
         (
             "people",
@@ -1684,7 +1598,6 @@ mod tests {
         rows.expect(name).result.records.len()
     }
 
-    /// B-1074: the items before the refused one stayed.
     #[test]
     fn a_list_is_stored_whole_or_not_at_all() {
         let directory = tempfile::tempdir().expect("directory");
@@ -1707,7 +1620,6 @@ mod tests {
             assert!(text.contains(r#""count":2"#), "{name}: {text}");
             assert_eq!(how_many(&server.runtime, name), 2, "{name}");
 
-            // A list makes its collection, as one item does.
             let new = format!("new_{name}");
             assert_eq!(bulk(&server, &new, create, good).status, 200, "{new}");
         }
@@ -1845,7 +1757,6 @@ mod tests {
         assert_eq!(response.status, 400);
         assert!(String::from_utf8_lossy(&response.body).contains("does not allow 'kv' reads"));
 
-        // Legacy implicit dynamic contracts remain permissive for REST reads.
         server
             .runtime
             .execute_query("KV PUT legacy.'key' = 'value'")
@@ -1907,8 +1818,6 @@ mod tests {
         let db = server.runtime.db();
         let store = db.store();
         let manager = store.get_collection("snapshots").expect("manager");
-        // Allocate real transaction IDs. A snapshot from a different
-        // manager cannot describe visibility after the runtime's pooled XIDs.
         let tx = server.runtime.snapshot_manager();
         let initial = tx.begin();
         tx.commit(initial);
@@ -1965,8 +1874,6 @@ mod tests {
         assert_eq!(server.handle_get_kv("snapshots", "deleted").status, 404);
     }
 
-    /// A refused edge refuses its node, as a refused node does: the items
-    /// before it stay, this one and the later ones are not stored.
     #[test]
     fn a_bulk_call_stops_at_a_node_whose_edge_is_refused() {
         let server = make_server();
@@ -1995,7 +1902,6 @@ mod tests {
         assert_eq!(stored, 1);
     }
 
-    /// One field of a key is changed through `PATCH`.
     fn patch_key(server: &RedDBServer, field: usize, value: usize) -> HttpResponse {
         let body = format!(
             r#"{{"operations": [{{"op": "set", "path": "/f{field}", "value": {value}}}]}}"#
@@ -2003,7 +1909,6 @@ mod tests {
         server.handle_patch_kv("keys", "a", body.into_bytes())
     }
 
-    /// Keys in memory, on disk, and with a history.
     fn servers_with_keys(test: impl Fn(&RedDBServer, &str)) {
         let folder = tempfile::tempdir().expect("folder");
         for (name, options, versioned) in [
@@ -2068,7 +1973,6 @@ mod tests {
                 assert_eq!(field("x"), Some(1.0), "{name}");
             }
 
-            // A patch that is only tried changes nothing.
             let tried = br#"{"dry_run": true,
                 "operations": [{"op": "set", "path": "/f0", "value": 9}]}"#;
             let tried = server.handle_patch_kv("keys", "a", tried.to_vec());
@@ -2076,7 +1980,6 @@ mod tests {
             assert_eq!(kept(), before, "{name}");
             assert_eq!(field("f0"), Some(2.0), "{name}");
 
-            // Nor does one that can't be done: a list has no field.
             let list = "KV PUT keys.b = [1, 2]";
             server.runtime.execute_query(list).expect(list);
             let read = kv_response(server, "keys", "b");
@@ -2142,7 +2045,6 @@ mod tests {
     #[test]
     fn bulk_create_rows_legacy_path_unchanged() {
         let server = make_server();
-        // CREATE the collection first
         let ddl = r#"{"query": "CREATE TABLE articles (id INTEGER, title TEXT)"}"#;
         let r = server.handle_query(ddl.as_bytes().to_vec());
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
@@ -2152,7 +2054,6 @@ mod tests {
         assert_eq!(r.status, 200);
         let parsed = crate::json::parse_json(std::str::from_utf8(&r.body).unwrap()).unwrap();
         assert_eq!(parsed.get("count").and_then(|v| v.as_f64()), Some(2.0));
-        // legacy response has no embedded_count field
         assert!(parsed.get("embedded_count").is_none());
     }
 
@@ -2276,8 +2177,6 @@ mod tests {
         assert_eq!(r.status, 400);
     }
 
-    // ── Issue #582 — BatchInsertEndpoint ──────────────────────────────
-
     fn post_batch(
         server: &RedDBServer,
         collection: &str,
@@ -2319,9 +2218,6 @@ mod tests {
         let server = make_server();
         create_table(&server, "CREATE TABLE events (id INTEGER, name TEXT)");
 
-        // Build a body one row over the documented default ceiling so
-        // we don't touch the process-wide env, which other tests in
-        // this module read.
         let max = 10_000;
         let mut body = String::from("[");
         for i in 0..(max + 1) {
@@ -2337,7 +2233,6 @@ mod tests {
         assert!(text.contains("BatchTooLarge"), "body={text}");
         assert!(text.contains("\"code\":\"BatchTooLarge\""), "body={text}");
 
-        // Storage should be untouched — a scan returns zero rows.
         let scan = server.handle_scan("events", &Default::default());
         let scan_text = String::from_utf8_lossy(&scan.body);
         assert!(
@@ -2351,8 +2246,6 @@ mod tests {
         let server = make_server();
         create_table(&server, "CREATE TABLE events (id INTEGER, name TEXT)");
 
-        // Row 1 omits the required `fields` object — the row-parse
-        // step rejects before any commit fires.
         let body = r#"[
             {"fields": {"id": 1, "name": "a"}},
             {"not_fields": {"id": 2}},
@@ -2364,8 +2257,6 @@ mod tests {
         assert!(text.contains("\"row_index\":1"), "body={text}");
         assert!(text.contains("RowParseFailure"), "body={text}");
 
-        // Storage is untouched (row 0 was never committed even
-        // though it would have parsed cleanly on its own).
         let scan = server.handle_scan("events", &Default::default());
         let scan_text = String::from_utf8_lossy(&scan.body);
         assert!(
@@ -2384,8 +2275,6 @@ mod tests {
         assert_eq!(r1.status, 200);
         let body1 = String::from_utf8_lossy(&r1.body).to_string();
 
-        // Replay with the same key + DIFFERENT body should still
-        // return the committed prior result and NOT execute again.
         let other_body = r#"[{"fields": {"id": 2, "name": "second"}}]"#;
         let r2 = post_batch(&server, "events", other_body, Some("replay-token-1"));
         assert_eq!(r2.status, 200);
@@ -2395,8 +2284,6 @@ mod tests {
             "replay must return the committed body byte-for-byte"
         );
 
-        // Storage holds only the first row, proving the replay did
-        // not re-execute.
         let scan = server.handle_scan("events", &Default::default());
         assert_eq!(scan.status, 200);
         let page = crate::json::parse_json(std::str::from_utf8(&scan.body).unwrap()).unwrap();
@@ -2404,7 +2291,6 @@ mod tests {
             page.get("total").and_then(|value| value.as_f64()),
             Some(1.0)
         );
-        // Resolve the fields by name for both named and positional storage.
         let stored = server.runtime.scan_collection("events", None, 2).unwrap();
         assert_eq!(stored.items.len(), 1);
         let row = stored.items[0].data.as_row().unwrap();
@@ -2479,14 +2365,11 @@ mod tests {
             "CREATE TABLE events (event_name TEXT, payload TEXT)",
         );
 
-        // Register a schema that only allows {"url"}.
         let schema =
             r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
         reg::register(server.runtime().db().store().as_ref(), "click", schema)
             .expect("register schema");
 
-        // Row 1 carries an unknown `extra` field — registry must
-        // reject before any commit.
         let body = r#"[
             {"fields": {"event_name": "click", "payload": "{\"url\":\"/a\"}"}},
             {"fields": {"event_name": "click", "payload": "{\"url\":\"/b\",\"extra\":1}"}}
@@ -2497,7 +2380,6 @@ mod tests {
         assert!(text.contains("RowSchemaRejected"), "body={text}");
         assert!(text.contains("\"row_index\":1"), "body={text}");
 
-        // Storage is untouched.
         let scan = server.handle_scan("events", &Default::default());
         let scan_text = String::from_utf8_lossy(&scan.body);
         assert!(
@@ -2510,8 +2392,6 @@ mod tests {
         String::from_utf8_lossy(&response.body).replace(['\\', ' '], "")
     }
 
-    /// A server with the collection `t`, filled by `setup`, and the id of the
-    /// first entity in it.
     fn server_with(setup: &[&str]) -> (RedDBServer, u64) {
         let server = make_server();
         for sql in setup {
@@ -2522,7 +2402,6 @@ mod tests {
         (server, first.logical_id().raw())
     }
 
-    /// Everything in `t`, as a query answers it.
     fn read_all(server: &RedDBServer) -> String {
         let query = br#"{"query": "SELECT * FROM t"}"#;
         text(&server.handle_query(query.to_vec()))
@@ -2533,7 +2412,6 @@ mod tests {
         read.expect("read").expect("the entity")
     }
 
-    /// Whether the entity has a lifetime of its own.
     fn has_lifetime(server: &RedDBServer, id: u64) -> bool {
         let store = server.runtime.db().store();
         let metadata = store
@@ -2548,7 +2426,6 @@ mod tests {
     const LIFETIME_FIELDS: &str = r#"{"id": 1, "ttl": 3, "ttl_ms": 4, "expires_at": 5,
         "_ttl": 6, "_ttl_ms": 7, "_expires_at": 8, "note": "a"}"#;
 
-    /// The fields of a document can have the names that set a lifetime.
     #[test]
     fn a_document_comes_back_as_it_was_read() {
         let insert = format!("INSERT INTO t DOCUMENT VALUES ({LIFETIME_FIELDS})");
@@ -2579,7 +2456,6 @@ mod tests {
             (r#"{"body": {"ttl": 9}, "ttl_ms": 60000}"#, 9),
         ] {
             let (server, id) = server_with(&["CREATE DOCUMENT t", &insert]);
-            // The second time, the document has a lifetime already.
             for _ in 0..2 {
                 let answer = server.handle_patch_entity("t", id, change.as_bytes().to_vec());
                 assert_eq!(answer.status, 200, "{change}: {}", text(&answer));
@@ -2599,7 +2475,6 @@ mod tests {
         let (server, id) = server_with(&["CREATE DOCUMENT t", insert]);
         for (change, reason) in [
             (r#"{"note": "b", "ttl": "gold"}"#, "inside'body'"),
-            // Beside `operations` there is no place for a field.
             (
                 r#"{"operations": [{"op": "set", "path": "/body/note", "value": "c"}], "x": 1}"#,
                 "'x'",
@@ -2618,7 +2493,6 @@ mod tests {
         assert!(!has_lifetime(&server, id));
     }
 
-    /// A value that the server would drop is refused, and nothing changes.
     #[test]
     fn a_patch_with_unknown_names_is_refused() {
         for setup in [
@@ -2678,7 +2552,6 @@ mod tests {
         assert_eq!(accepted.status, 200, "{}", text(&accepted));
     }
 
-    /// The names beside `body` set the lifetime of a document, or are refused.
     #[test]
     fn a_new_document_gets_the_lifetime_that_stands_beside_it() {
         let server = make_server();
@@ -2698,7 +2571,6 @@ mod tests {
         let first = page.items[0].logical_id().raw();
         assert!(has_lifetime(&server, first));
 
-        // Without `body` every name is a field.
         assert_eq!(post(r#"{"id": 2, "ttl": 3, "title": "x"}"#).status, 200);
         let page = server.runtime.scan_collection("t", None, 10).expect("scan");
         let mut ids = page.items.iter().map(|item| item.logical_id().raw());
@@ -2706,7 +2578,6 @@ mod tests {
         assert!(!has_lifetime(&server, second));
         assert!(read_all(&server).contains(r#""ttl":3"#));
 
-        // A document that is replaced as a whole.
         let put =
             |body: &str| server.handle_replace_document("t", second, body.as_bytes().to_vec());
         assert_eq!(put(r#"{"body": {"id": 3}, "title": "x"}"#).status, 400);
@@ -2715,7 +2586,6 @@ mod tests {
         assert!(has_lifetime(&server, second));
     }
 
-    /// The names beside `value` set the lifetime of a key, or are refused.
     #[test]
     fn a_key_gets_the_lifetime_that_stands_beside_its_value() {
         let server = make_server();
@@ -2740,7 +2610,6 @@ mod tests {
         assert_eq!(server.handle_get_kv("keys", "a").status, 404, "it is over");
     }
 
-    /// `_ttl` sets a lifetime, unless the table has a column with this name.
     #[test]
     fn a_declared_column_can_have_the_name_of_a_lifetime() {
         for (columns, is_column) in [("id INT", false), ("id INT, _ttl INT", true)] {

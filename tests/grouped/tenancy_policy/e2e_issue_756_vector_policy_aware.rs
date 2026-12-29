@@ -1,17 +1,3 @@
-//! Issue #756 — vector operations are policy-aware.
-//!
-//! Pins the granular action names exposed for Red UI (`vector:read`,
-//! `vector:search`, `vector:artifact:read`, `vector:artifact:rebuild`,
-//! `vector:admin`) and the structured UI-safe denial envelope
-//! (`principal=… action=vector:… resource=vector:… denied by IAM
-//! policy`).
-//!
-//! The tests run under `PolicyOnly` enforcement so the IAM evaluator
-//! is exercised directly — `LegacyRbac` would let the role-based
-//! fallback mask a missing grant.
-//!
-//! Refs #756 — child of PRD #735.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -68,8 +54,6 @@ fn setup_vector_collection(rt: &RedDBRuntime, name: &str) {
     as_user("admin", Role::Admin, || {
         rt.execute_query(&format!("CREATE VECTOR {name} DIM 2 METRIC cosine"))
             .unwrap();
-        // Seed one row so SEARCH has data to operate on; if the IAM
-        // gate denies first the row is irrelevant.
         rt.execute_query(&format!(
             "INSERT INTO {name} VECTOR (dense, content) VALUES ([1.0, 0.0], 'hello')"
         ))
@@ -81,8 +65,6 @@ fn setup_vector_collection(rt: &RedDBRuntime, name: &str) {
 fn catalog_advertises_granular_vector_actions() {
     use reddb::auth::action_catalog::{is_valid_action, lookup};
 
-    // The contract Red UI builds against: every granular verb is in
-    // the catalog and validates as a policy action.
     for action in &[
         "vector:read",
         "vector:search",
@@ -104,10 +86,6 @@ fn catalog_advertises_granular_vector_actions() {
 fn search_allowed_with_vector_search_grant() {
     let (_dir, rt, store) = runtime_with_auth();
     setup_vector_collection(&rt, "embeddings");
-    // The vector executor checks a `select` projection on the
-    // implicit `content` column (the snippet text shown alongside
-    // similarity results) — grant it so this test pins the
-    // `vector:search` gate rather than the unrelated column check.
     attach_alice_policy(
         &store,
         "vector-search-embeddings",
@@ -127,8 +105,6 @@ fn search_allowed_with_vector_search_grant() {
 fn search_denied_returns_structured_reason() {
     let (_dir, rt, store) = runtime_with_auth();
     setup_vector_collection(&rt, "embeddings");
-    // Grant an unrelated vector verb so iam_authorization_enabled
-    // flips on and the evaluator runs end-to-end.
     attach_alice_policy(
         &store,
         "vector-read-only",
@@ -150,9 +126,6 @@ fn search_denied_when_grant_is_on_different_collection() {
     let (_dir, rt, store) = runtime_with_auth();
     setup_vector_collection(&rt, "embeddings");
     setup_vector_collection(&rt, "other_vecs");
-    // Grant only on `other_vecs` — the IAM gate must scope per
-    // collection so a Red UI grant on one vector collection does not
-    // leak into another.
     attach_alice_policy(
         &store,
         "vector-search-other",
@@ -170,10 +143,6 @@ fn search_denied_when_grant_is_on_different_collection() {
 
 #[test]
 fn search_similar_text_form_uses_vector_search_action() {
-    // `SEARCH SIMILAR [..] COLLECTION <c>` parses to the same
-    // `QueryExpr::Vector` shape as `VECTOR SEARCH <c> SIMILAR TO […]`
-    // so the IAM envelope must mention the same `vector:search` verb
-    // — pin that contract for Red UI.
     let (_dir, rt, store) = runtime_with_auth();
     setup_vector_collection(&rt, "embeddings");
     attach_alice_policy(
@@ -212,15 +181,6 @@ fn vector_wildcard_grants_search() {
 
 #[test]
 fn search_grant_does_not_unlock_artifact_admin_verbs() {
-    // Granting `vector:search` must not implicitly grant the
-    // operational verbs `vector:artifact:read`,
-    // `vector:artifact:rebuild`, or `vector:admin`. This is the
-    // separation Red UI's blocker review pinned: artifact / admin
-    // operations remain dedicated grants. We assert it through the
-    // policy evaluator directly since the artifact / admin HTTP
-    // surfaces have not yet been wired through the IAM gate (the
-    // catalog entries land first; per-surface enforcement is a later
-    // slice).
     use reddb::auth::policies::ResourceRef;
 
     let (_dir, _rt, store) = runtime_with_auth();
@@ -244,7 +204,6 @@ fn search_grant_does_not_unlock_artifact_admin_verbs() {
     };
     let principal = reddb::auth::UserId::platform("alice");
 
-    // The granted verb is honoured.
     assert!(store.check_policy_authz_with_role(
         &principal,
         "vector:search",
@@ -253,7 +212,6 @@ fn search_grant_does_not_unlock_artifact_admin_verbs() {
         Role::Write
     ));
 
-    // The other vector verbs are NOT honoured by a vector:search grant.
     for verb in &[
         "vector:artifact:read",
         "vector:artifact:rebuild",
@@ -268,11 +226,6 @@ fn search_grant_does_not_unlock_artifact_admin_verbs() {
 
 #[test]
 fn vector_admin_verb_is_independently_grantable() {
-    // Mirror of the queue ack/nack independence test (#755): a Red UI
-    // toolbar that maps to `vector:admin` (clustering, maintenance)
-    // must be grantable on its own without dragging search rights
-    // along, and a grant that lacks it must reject the verb at the
-    // policy evaluator.
     use reddb::auth::policies::ResourceRef;
 
     let (_dir, _rt, store) = runtime_with_auth();

@@ -1,99 +1,30 @@
-//! GraphBinary Serialization
-//!
-//! Binary serialization format for graph traversal components.
-//!
-//! # Format
-//!
-//! Each value is serialized as:
-//! ```text
-//! ┌──────────┬───────────┬────────────┬─────────┐
-//! │ type_code│ type_info │ value_flag │  value  │
-//! │  (1 byte)│ (optional)│  (1 byte)  │(variable│
-//! └──────────┴───────────┴────────────┴─────────┘
-//! ```
-//!
-//! # Type Codes
-//!
-//! - 0x00: Custom
-//! - 0x01: Int32
-//! - 0x02: Int64
-//! - 0x03: Float
-//! - 0x04: Double
-//! - 0x05: String
-//! - 0x06: List
-//! - 0x07: Map
-//! - 0x08: Set
-//! - 0x09: UUID
-//! - 0x0A: Edge
-//! - 0x0B: Vertex
-//! - 0x0C: Path
-//! - 0x0D: Property
-//! - 0x0E: Traverser
-//! - 0x0F: Bytecode (traversal plan)
-//! - 0x10: Binding
-//! - 0x11: Step (custom step type)
-//!
-//! # Value Flags
-//!
-//! - 0x00: Value present
-//! - 0x01: Null value
-//! - 0x02: Bulk value (for Traverser)
-//!
-//! # References
-//!
-//! - TinkerPop GraphBinary specification
-//! - Gremlin bytecode format
-
-/// Type codes for GraphBinary serialization
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TypeCode {
-    /// Custom type with type-info
     Custom = 0x00,
-    /// 32-bit signed integer
     Int32 = 0x01,
-    /// 64-bit signed integer
     Int64 = 0x02,
-    /// 32-bit float
     Float = 0x03,
-    /// 64-bit double
     Double = 0x04,
-    /// UTF-8 string
     String = 0x05,
-    /// List of values
     List = 0x06,
-    /// Key-value map
     Map = 0x07,
-    /// Set of unique values
     Set = 0x08,
-    /// UUID (16 bytes)
     Uuid = 0x09,
-    /// Graph edge
     Edge = 0x0A,
-    /// Graph vertex
     Vertex = 0x0B,
-    /// Traversal path
     Path = 0x0C,
-    /// Property (key-value)
     Property = 0x0D,
-    /// Traverser (value + bulk + path)
     Traverser = 0x0E,
-    /// Bytecode (traversal plan)
     Bytecode = 0x0F,
-    /// Binding (variable -> value)
     Binding = 0x10,
-    /// Step type
     Step = 0x11,
-    /// Boolean
     Boolean = 0x12,
-    /// Null type
     Null = 0x13,
-    /// Bytes
     Bytes = 0x14,
 }
 
 impl TypeCode {
-    /// Convert from byte
     pub fn from_byte(b: u8) -> Option<Self> {
         match b {
             0x00 => Some(TypeCode::Custom),
@@ -121,7 +52,6 @@ impl TypeCode {
         }
     }
 
-    /// Get type name
     pub fn name(&self) -> &'static str {
         match self {
             TypeCode::Custom => "Custom",
@@ -149,20 +79,15 @@ impl TypeCode {
     }
 }
 
-/// Value flags for null/bulk handling
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ValueFlag {
-    /// Value is present
     Present = 0x00,
-    /// Value is null
     Null = 0x01,
-    /// Value has bulk count (for Traverser)
     Bulk = 0x02,
 }
 
 impl ValueFlag {
-    /// Convert from byte
     pub fn from_byte(b: u8) -> Self {
         match b {
             0x01 => ValueFlag::Null,
@@ -172,17 +97,13 @@ impl ValueFlag {
     }
 }
 
-/// Type information for custom types
 #[derive(Debug, Clone)]
 pub struct TypeInfo {
-    /// Custom type name
     pub name: String,
-    /// Schema version
     pub version: u16,
 }
 
 impl TypeInfo {
-    /// Create type info
     pub fn new(name: impl Into<String>, version: u16) -> Self {
         Self {
             name: name.into(),
@@ -190,19 +111,15 @@ impl TypeInfo {
         }
     }
 
-    /// Serialize type info
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
-        // Length-prefixed name
         let name_bytes = self.name.as_bytes();
         buf.extend(&(name_bytes.len() as u16).to_le_bytes());
         buf.extend(name_bytes);
-        // Version
         buf.extend(&self.version.to_le_bytes());
         buf
     }
 
-    /// Deserialize type info
     pub fn from_bytes(data: &[u8]) -> Option<(Self, usize)> {
         if data.len() < 4 {
             return None;
@@ -220,60 +137,49 @@ impl TypeInfo {
     }
 }
 
-/// Binary value representation
 #[derive(Debug, Clone)]
 pub enum BinaryValue {
-    /// Null value
     Null,
-    /// Boolean
     Boolean(bool),
-    /// 32-bit integer
     Int32(i32),
-    /// 64-bit integer
     Int64(i64),
-    /// Float
     Float(f32),
-    /// Double
     Double(f64),
-    /// String
     String(String),
-    /// Bytes
     Bytes(Vec<u8>),
-    /// List of values
     List(Vec<BinaryValue>),
-    /// Map of key-value pairs
     Map(Vec<(BinaryValue, BinaryValue)>),
-    /// UUID (16 bytes)
     Uuid([u8; 16]),
-    /// Vertex with ID and label
-    Vertex { id: Box<BinaryValue>, label: String },
-    /// Edge with ID, label, in/out vertices
+    Vertex {
+        id: Box<BinaryValue>,
+        label: String,
+    },
     Edge {
         id: Box<BinaryValue>,
         label: String,
         in_v: Box<BinaryValue>,
         out_v: Box<BinaryValue>,
     },
-    /// Property (key, value)
     Property {
         key: String,
         value: Box<BinaryValue>,
     },
-    /// Traverser (value, bulk, path)
-    Traverser { value: Box<BinaryValue>, bulk: u64 },
-    /// Bytecode instruction
+    Traverser {
+        value: Box<BinaryValue>,
+        bulk: u64,
+    },
     Bytecode(Bytecode),
-    /// Binding (name -> value)
     Binding {
         name: String,
         value: Box<BinaryValue>,
     },
-    /// Custom type
-    Custom { type_info: TypeInfo, data: Vec<u8> },
+    Custom {
+        type_info: TypeInfo,
+        data: Vec<u8>,
+    },
 }
 
 impl BinaryValue {
-    /// Get type code for this value
     pub fn type_code(&self) -> TypeCode {
         match self {
             BinaryValue::Null => TypeCode::Null,
@@ -297,23 +203,18 @@ impl BinaryValue {
         }
     }
 
-    /// Check if value is null
     pub fn is_null(&self) -> bool {
         matches!(self, BinaryValue::Null)
     }
 }
 
-/// Bytecode representation for traversal plans
 #[derive(Debug, Clone)]
 pub struct Bytecode {
-    /// Source instructions (start of traversal)
     pub sources: Vec<Instruction>,
-    /// Step instructions
     pub steps: Vec<Instruction>,
 }
 
 impl Bytecode {
-    /// Create empty bytecode
     pub fn new() -> Self {
         Self {
             sources: Vec::new(),
@@ -321,12 +222,10 @@ impl Bytecode {
         }
     }
 
-    /// Add source instruction (e.g., V(), E())
     pub fn add_source(&mut self, name: &str, args: Vec<BinaryValue>) {
         self.sources.push(Instruction::new(name, args));
     }
 
-    /// Add step instruction
     pub fn add_step(&mut self, name: &str, args: Vec<BinaryValue>) {
         self.steps.push(Instruction::new(name, args));
     }
@@ -338,17 +237,13 @@ impl Default for Bytecode {
     }
 }
 
-/// Single bytecode instruction
 #[derive(Debug, Clone)]
 pub struct Instruction {
-    /// Step name (e.g., "V", "out", "has", "select")
     pub name: String,
-    /// Arguments
     pub args: Vec<BinaryValue>,
 }
 
 impl Instruction {
-    /// Create new instruction
     pub fn new(name: impl Into<String>, args: Vec<BinaryValue>) -> Self {
         Self {
             name: name.into(),
@@ -357,20 +252,16 @@ impl Instruction {
     }
 }
 
-/// Binary serializer
 pub struct BinarySerializer;
 
 impl BinarySerializer {
-    /// Serialize value to bytes
     pub fn serialize(value: &BinaryValue) -> Vec<u8> {
         let mut buf = Vec::new();
         Self::write_value(&mut buf, value);
         buf
     }
 
-    /// Write value to buffer
     fn write_value(buf: &mut Vec<u8>, value: &BinaryValue) {
-        // Write type code
         buf.push(value.type_code() as u8);
 
         match value {
@@ -470,29 +361,24 @@ impl BinarySerializer {
         }
     }
 
-    /// Write length-prefixed string
     fn write_string(buf: &mut Vec<u8>, s: &str) {
         let bytes = s.as_bytes();
         buf.extend(&(bytes.len() as u32).to_le_bytes());
         buf.extend(bytes);
     }
 
-    /// Write bytecode
     fn write_bytecode(buf: &mut Vec<u8>, bc: &Bytecode) {
-        // Sources count
         buf.extend(&(bc.sources.len() as u32).to_le_bytes());
         for inst in &bc.sources {
             Self::write_instruction(buf, inst);
         }
 
-        // Steps count
         buf.extend(&(bc.steps.len() as u32).to_le_bytes());
         for inst in &bc.steps {
             Self::write_instruction(buf, inst);
         }
     }
 
-    /// Write single instruction
     fn write_instruction(buf: &mut Vec<u8>, inst: &Instruction) {
         Self::write_string(buf, &inst.name);
         buf.extend(&(inst.args.len() as u32).to_le_bytes());
@@ -502,16 +388,13 @@ impl BinarySerializer {
     }
 }
 
-/// Binary deserializer
 pub struct BinaryDeserializer;
 
 impl BinaryDeserializer {
-    /// Deserialize value from bytes
     pub fn deserialize(data: &[u8]) -> Option<(BinaryValue, usize)> {
         Self::read_value(data)
     }
 
-    /// Read value from buffer
     fn read_value(data: &[u8]) -> Option<(BinaryValue, usize)> {
         if data.len() < 2 {
             return None;
@@ -520,7 +403,6 @@ impl BinaryDeserializer {
         let type_code = TypeCode::from_byte(data[0])?;
         let flag = ValueFlag::from_byte(data[1]);
 
-        // Handle null
         if flag == ValueFlag::Null {
             return Some((BinaryValue::Null, 2));
         }
@@ -629,13 +511,11 @@ impl BinaryDeserializer {
                 BinaryValue::Uuid(bytes)
             }
             TypeCode::Traverser => {
-                // Bulk count
                 if data.len() < offset + 8 {
                     return None;
                 }
                 let bulk = u64::from_le_bytes(data[offset..offset + 8].try_into().ok()?);
                 offset += 8;
-                // Value
                 let (value, len) = Self::read_value(&data[offset..])?;
                 offset += len;
                 BinaryValue::Traverser {
@@ -648,13 +528,12 @@ impl BinaryDeserializer {
                 offset += len;
                 BinaryValue::Bytecode(bc)
             }
-            _ => return None, // Other types not fully implemented
+            _ => return None,
         };
 
         Some((value, offset))
     }
 
-    /// Read length-prefixed string
     fn read_string(data: &[u8]) -> Option<(String, usize)> {
         if data.len() < 4 {
             return None;
@@ -667,11 +546,9 @@ impl BinaryDeserializer {
         Some((s, 4 + len))
     }
 
-    /// Read bytecode
     fn read_bytecode(data: &[u8]) -> Option<(Bytecode, usize)> {
         let mut offset = 0;
 
-        // Sources
         if data.len() < 4 {
             return None;
         }
@@ -685,7 +562,6 @@ impl BinaryDeserializer {
             sources.push(inst);
         }
 
-        // Steps
         if data.len() < offset + 4 {
             return None;
         }
@@ -702,7 +578,6 @@ impl BinaryDeserializer {
         Some((Bytecode { sources, steps }, offset))
     }
 
-    /// Read single instruction
     fn read_instruction(data: &[u8]) -> Option<(Instruction, usize)> {
         let mut offset = 0;
 

@@ -1,13 +1,3 @@
-//! Composite logical partitioning (`LIST -> RANGE -> HASH`), point routing,
-//! query pruning, late-arrival handling, and co-location verification (ADR 0089).
-//!
-//! Logical partition identity ([`LogicalPartitionId`]) is explicitly separate
-//! from physical ownership ranges (`RangeId` / [`PhysicalRangeBinding`]) and
-//! local time-series hypertable chunks. Hashing uses the canonical BLAKE3 slot
-//! map ([`reddb_wire::routing::hash_shard_key_to_slot`] over `0..16_384`).
-//!
-//! This module is pure (no filesystem, clock, or network I/O).
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -18,7 +8,6 @@ use super::ownership::{RangeBound, RangeBounds, RangeBoundsError};
 use super::placement_policy::EffectivePlacementPolicy;
 use super::slot::PRODUCTION_HASH_SLOT_COUNT;
 
-/// Canonical group name for unmapped `LIST` values when `allow_default` is true.
 pub const DEFAULT_LIST_GROUP: &str = "__default__";
 
 const MAX_PARTITION_LEVELS: usize = 3;
@@ -27,7 +16,6 @@ const _: () = assert!(HASH_SLOT_COUNT == PRODUCTION_HASH_SLOT_COUNT);
 const _: () = assert!(PRODUCTION_HASH_SLOT_COUNT == 16_384);
 const _: () = assert!(MAX_PARTITION_LEVELS == 3);
 
-/// Logical partition identity, distinct from physical `RangeId` and local chunks.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LogicalPartitionId(pub String);
 
@@ -53,7 +41,6 @@ impl fmt::Display for LogicalPartitionId {
     }
 }
 
-/// One level in a [`CompositePartitionScheme`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PartitionLevel {
@@ -91,7 +78,6 @@ impl PartitionLevel {
     }
 }
 
-/// Validation failure when constructing a [`CompositePartitionScheme`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartitionSchemeError {
     InvalidLevelCount(usize),
@@ -120,8 +106,6 @@ impl fmt::Display for PartitionSchemeError {
 
 impl std::error::Error for PartitionSchemeError {}
 
-/// Ordered 1..=3 level composite partition scheme (e.g.
-/// `LIST(source_region) -> RANGE(observed_at) -> HASH(resource_id)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompositePartitionScheme {
     levels: Vec<PartitionLevel>,
@@ -194,7 +178,6 @@ impl CompositePartitionScheme {
     }
 }
 
-/// Typed key value extracted from a write row or point predicate.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PartitionKeyValue {
     Text(String),
@@ -202,7 +185,6 @@ pub enum PartitionKeyValue {
     Bytes(Vec<u8>),
 }
 
-/// Half-open `[window_start_ns, window_end_ns)` disposition relative to `now_ns`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LateArrivalDisposition {
     CurrentWindow {
@@ -219,7 +201,6 @@ pub enum LateArrivalDisposition {
     },
 }
 
-/// Logical partition coordinate prefix across composite levels.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CompositeKeyPrefix {
     pub list_group: Option<String>,
@@ -228,7 +209,6 @@ pub struct CompositeKeyPrefix {
     pub hash_slot: Option<u16>,
 }
 
-/// Physical ownership range backing `[slot_start, slot_end)` of a partition.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PhysicalRangeBinding {
     pub range_id: u64,
@@ -238,7 +218,6 @@ pub struct PhysicalRangeBinding {
     pub slot_end: u16,
 }
 
-/// Catalog entry binding a logical partition to prefix, policy, and ranges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionEntry {
     pub logical_partition_id: LogicalPartitionId,
@@ -247,7 +226,6 @@ pub struct PartitionEntry {
     pub ranges: Vec<PhysicalRangeBinding>,
 }
 
-/// Resolved write target produced by [`PartitionCatalog::route_point_write`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutedPartitionTarget {
     pub logical_partition_id: LogicalPartitionId,
@@ -260,7 +238,6 @@ pub struct RoutedPartitionTarget {
     pub late_arrival: Option<LateArrivalDisposition>,
 }
 
-/// Query predicates evaluated by [`PartitionCatalog::prune_for_query`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionPredicates {
     pub list_in: Option<BTreeSet<String>>,
@@ -269,7 +246,6 @@ pub struct PartitionPredicates {
     pub hash_eq: Option<Vec<u8>>,
 }
 
-/// One physical range selected by query pruning.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PrunedRangeTarget {
     pub logical_partition_id: LogicalPartitionId,
@@ -280,7 +256,6 @@ pub struct PrunedRangeTarget {
     pub slot_end: u16,
 }
 
-/// Deterministic query pruning plan over a [`PartitionCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrunedPartitionPlan {
     pub targets: Vec<PrunedRangeTarget>,
@@ -292,7 +267,6 @@ pub struct PrunedPartitionPlan {
     pub requires_scatter: bool,
 }
 
-/// Errors returned during catalog registration, routing, or pruning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartitionRouteError {
     InvalidPartition(String),
@@ -367,7 +341,6 @@ impl fmt::Display for PartitionRouteError {
 
 impl std::error::Error for PartitionRouteError {}
 
-/// Typed mismatch explaining why two collections are not co-location compatible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColocationMismatch {
     SchemeMismatch {
@@ -436,8 +409,6 @@ impl fmt::Display for ColocationMismatch {
 
 impl std::error::Error for ColocationMismatch {}
 
-/// Classify a timestamp into half-open `[window_start_ns, window_end_ns)`
-/// relative to `now_ns` and optional `retention_cutoff_ns` using `div_euclid`.
 pub fn classify_time_window(
     observed_at_ns: i64,
     now_ns: i64,
@@ -474,14 +445,12 @@ pub fn classify_time_window(
     }
 }
 
-/// Canonical BLAKE3 hash-slot mapping over `0..16_384`.
 pub fn hash_key_to_slot(key: &[u8]) -> u16 {
     let slot = hash_shard_key_to_slot(key);
     assert!(slot < PRODUCTION_HASH_SLOT_COUNT);
     slot
 }
 
-/// Deterministically map a canonical `0..16_384` slot to `0..bucket_count`.
 pub fn hash_slot_to_bucket(slot: u16, bucket_count: u16) -> Result<u16, PartitionRouteError> {
     if slot >= PRODUCTION_HASH_SLOT_COUNT {
         return Err(PartitionRouteError::InvalidHashCoordinate(format!(
@@ -501,7 +470,6 @@ pub fn hash_slot_to_bucket(slot: u16, bucket_count: u16) -> Result<u16, Partitio
     Ok(bucket)
 }
 
-/// Compute contiguous half-open `[slot_start, slot_end)` over `0..16_384`.
 pub fn hash_bucket_slot_span(
     bucket_index: u16,
     bucket_count: u16,
@@ -524,7 +492,6 @@ pub fn hash_bucket_slot_span(
     Ok((lo, hi))
 }
 
-/// Build contiguous physical range bindings covering `0..16_384`.
 pub fn uniform_slot_bindings(
     bucket_count: u16,
     start_range_id: u64,
@@ -560,8 +527,6 @@ pub fn uniform_slot_bindings(
         .collect()
 }
 
-/// Canonical order-preserving byte-prefix encoding:
-/// `LIST` (null-escaped UTF-8) -> `RANGE` (sign-flipped BE `i64`) -> `HASH` (BE `u16`).
 pub fn encode_partition_key_prefix(
     list_group: Option<&str>,
     window_start_ns: Option<i64>,
@@ -588,7 +553,6 @@ pub fn encode_partition_key_prefix(
     out
 }
 
-/// Order-preserving half-open [`RangeBounds`] for one physical range binding.
 pub fn range_bounds_for_binding(
     prefix: &CompositeKeyPrefix,
     binding: &PhysicalRangeBinding,
@@ -606,7 +570,6 @@ pub fn range_bounds_for_binding(
     RangeBounds::new(lo, hi)
 }
 
-/// Catalog mapping logical partitions to prefix, placement policy, and ranges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionCatalog {
     scheme: CompositePartitionScheme,
@@ -645,7 +608,6 @@ impl PartitionCatalog {
         self.partitions.values()
     }
 
-    /// Register one logical partition and its contiguous `[0, 16_384)` ranges.
     pub fn register_partition(
         &mut self,
         logical_partition_id: LogicalPartitionId,
@@ -698,7 +660,6 @@ impl PartitionCatalog {
         Ok(())
     }
 
-    /// Route a point write to its exact logical partition and physical range.
     pub fn route_point_write(
         &self,
         key_values: &BTreeMap<String, PartitionKeyValue>,
@@ -754,7 +715,6 @@ impl PartitionCatalog {
         })
     }
 
-    /// Prune logical partitions and physical ranges for query predicates.
     pub fn prune_for_query(
         &self,
         predicates: &PartitionPredicates,
@@ -813,8 +773,6 @@ impl PartitionCatalog {
     }
 }
 
-/// Verify two collections (e.g. `orders` and `payments`) share compatible
-/// partition structure, slot boundaries, and identical owner placement per range.
 pub fn verify_colocation_compatible(
     left: &CompositePartitionScheme,
     right: &CompositePartitionScheme,

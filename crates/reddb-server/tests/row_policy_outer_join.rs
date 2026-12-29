@@ -1,5 +1,3 @@
-//! Row policies in outer joins. A row that a policy hides must look exactly
-//! like a row that does not exist: the other side stays, with `NULL` columns.
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
@@ -30,7 +28,6 @@ fn as_clerk(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
     root(runtime, sql)
 }
 
-/// The columns `a` and `b` of every row, sorted.
 fn pairs(result: RuntimeQueryResult) -> Vec<Row> {
     let number = |value: Option<&Value>| match value {
         None | Some(Value::Null) => None,
@@ -48,8 +45,6 @@ fn pairs(result: RuntimeQueryResult) -> Vec<Row> {
     rows
 }
 
-/// `l` holds 1 to 4, `r` holds 2 to 5 and `x` holds 2 and 3. The rows that a
-/// policy of `hidden` names are missing altogether when `delete` is set.
 fn database(index: bool, hidden: &[(&str, &str)], delete: bool) -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for (table, ids) in [("l", 1..=4), ("r", 2..=5), ("x", 2..=3)] {
@@ -187,7 +182,6 @@ fn a_table_without_a_policy_for_the_caller_is_an_empty_side() {
     }
 }
 
-/// The four joins of `l` with `r`, when the caller sees only row 3 of `r`.
 fn assert_only_row_3(runtime: &RedDBRuntime, read: impl Fn(&str) -> RuntimeQueryResult) {
     let left = vec![
         (Some(1), None),
@@ -265,7 +259,6 @@ fn a_masked_column_of_the_optional_side_stays_masked() {
             let rows = format!("{:?}", as_clerk(&runtime, &sql).result.records);
             assert!(!rows.contains("S3"), "{sql}: {rows}");
         }
-        // A right guess must look like a wrong one.
         let guess = |pin: &str| {
             pairs(as_clerk(
                 &runtime,

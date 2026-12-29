@@ -1,17 +1,3 @@
-//! gRPC backend — wraps the workspace-internal connector
-//! ([`crate::connector::RedDBClient`]) under the `grpc` feature.
-//!
-//! Design note: the connector itself is engine-free (tonic-only),
-//! but the published `grpc` feature still pulls `reddb` as an
-//! `optional` dep so downstream callers can use `JsonValue` shapes
-//! interchangeably between embedded and remote builds. A leaner
-//! proto-only path is tracked in `PLAN_DRIVERS.md`.
-//!
-//! All methods are genuinely async — they `.await` directly on tonic
-//! futures. Callers must be in a tokio runtime (any runtime actually,
-//! as long as tonic's transport stack is happy there). This crate
-//! does not spin up its own runtime.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -31,48 +17,16 @@ use crate::types::{
 };
 use tokio::sync::Mutex as AsyncMutex;
 
-/// Default per-endpoint pool size when callers don't specify one.
-/// Each pooled `RedDBClient` is a clone of the same tonic channel,
-/// so this controls client-side dispatch parallelism, not the
-/// number of TCP connections (tonic multiplexes internally).
 pub const DEFAULT_POOL_SIZE: usize = 4;
 
-/// Async handle to a remote RedDB server over gRPC.
-///
-/// Internally either a single-endpoint client or a primary +
-/// read-replica cluster. Writes and arbitrary queries always go to the
-/// primary. Explicitly local reads use health-aware replica selection (or the
-/// primary when the replica pool is empty / `force_primary` is set).
 pub struct GrpcClient {
-    /// Active primary, replica pools, and the membership that names them.
-    /// They move under one lock so a request cannot observe a promoted
-    /// primary paired with the previous membership (or vice versa).
     topology: RwLock<TopologyState>,
-    /// URI seed retained for the backwards-compatible `endpoint()` diagnostic.
     seed_endpoint: String,
-    /// Serializes endpoint dialing and topology publication. No synchronous
-    /// topology lock is held while a new endpoint is being connected.
     topology_update: AsyncMutex<()>,
-    /// Round-robin counter for replica selection. Wraps cleanly
-    /// (`Relaxed` is fine — exact ordering doesn't matter; spreading
-    /// load across replicas does).
-    ///
-    /// Retained as a fallback for the all-equal-weight cold-start
-    /// path; the primary selection logic now lives in
-    /// [`crate::router::HealthAwareRouter`].
     #[allow(dead_code)]
     next_replica: AtomicUsize,
-    /// `?route=primary` opt-out. When true, every operation hits the
-    /// primary regardless of method type.
     force_primary: bool,
-    /// Per-endpoint pool size, threaded through topology discovery so
-    /// newly-discovered replicas inherit the same `Endpoint::connect`
-    /// pool size the original cluster was built with.
     pool_size: usize,
-    /// Health-aware routing state (issue #171). Replaces the dumb
-    /// modulo round-robin with EWMA-RTT + circuit breaker per
-    /// endpoint. Behind an `RwLock` so [`update_membership`] can
-    /// swap the membership snapshot without poisoning hot reads.
     router: RwLock<HealthAwareRouter>,
 }
 
@@ -82,13 +36,6 @@ struct TopologyState {
     membership: ClusterMembership,
 }
 
-/// One remote endpoint plus a fixed pool of `RedDBClient` clones.
-///
-/// Each call picks `pool[next.fetch_add(1) % pool.len()]` and
-/// dispatches against a fresh clone of that slot. Tonic clients are
-/// cheap to clone (just an `Arc`-bumped channel handle), so the per-
-/// call clone is effectively free; the pool gives N-way client-side
-/// parallelism that the legacy `Mutex<RedDBClient>` couldn't.
 struct Endpoint {
     url: String,
     pool: Vec<RedDBClient>,
@@ -105,9 +52,6 @@ impl Endpoint {
         pool_size: usize,
         tls: Option<tonic::transport::ClientTlsConfig>,
     ) -> Result<Self> {
-        // `pool_size == 0` is a misconfiguration; clamp to 1 so we
-        // still return a working client (matches the legacy single-
-        // mutex path).
         let n = pool_size.max(1);
         let head = if let Some(tls) = tls {
             let endpoint = tonic::transport::Endpoint::from_shared(url.clone())
@@ -135,10 +79,7 @@ impl Endpoint {
         })
     }
 
-    /// Round-robin pick + clone. Returns an owned `RedDBClient` so
-    /// callers can `&mut` it without holding any lock.
     fn pick(&self) -> RedDBClient {
-        // Length is >= 1 by construction (see `connect`).
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.pool.len();
         self.pool[idx].clone()
     }
@@ -215,19 +156,10 @@ impl GrpcClient {
             .map_err(|error| ClientError::new(ErrorCode::Protocol, error.to_string()))
     }
 
-    /// Single-host gRPC client. Equivalent to
-    /// `connect_cluster(endpoint, &[], false)` with the default pool
-    /// size.
     pub async fn connect(endpoint: String) -> Result<Self> {
         Self::connect_with_pool_size(endpoint, DEFAULT_POOL_SIZE).await
     }
 
-    /// Single-host gRPC client with an explicit per-endpoint pool
-    /// size. `pool_size = 1` is kept as a sanity fallback that
-    /// disables the round-robin pool (one client clone per
-    /// endpoint); the underlying tonic channel still multiplexes
-    /// requests, so it behaves like the legacy single-channel path
-    /// without the legacy `Mutex` serialization.
     pub async fn connect_with_pool_size(endpoint: String, pool_size: usize) -> Result<Self> {
         Self::connect_with_tls(endpoint, pool_size, None).await
     }
@@ -259,10 +191,6 @@ impl GrpcClient {
         })
     }
 
-    /// Multi-host gRPC client. Writes and arbitrary queries go to `primary`;
-    /// explicitly local reads use health-aware selection across `replicas`
-    /// unless `force_primary` is set (equivalent to passing
-    /// `?route=primary` in the URI).
     pub async fn connect_cluster(
         primary: String,
         replicas: Vec<String>,
@@ -272,9 +200,6 @@ impl GrpcClient {
             .await
     }
 
-    /// Multi-host gRPC client with an explicit per-endpoint pool
-    /// size. The same `pool_size` is applied to every endpoint
-    /// (primary + replicas).
     pub async fn connect_cluster_with_pool_size(
         primary: String,
         replicas: Vec<String>,
@@ -310,23 +235,14 @@ impl GrpcClient {
         })
     }
 
-    /// Diagnostic: URI seed used to create this client.
-    ///
-    /// Use [`Self::active_endpoint`] when topology refresh may have promoted a
-    /// different primary. This method retains its borrowed return type for
-    /// source compatibility with existing callers.
     pub fn endpoint(&self) -> &str {
         &self.seed_endpoint
     }
 
-    /// Diagnostic: primary URL from the latest applied topology.
     pub fn active_endpoint(&self) -> String {
         self.topology.read().unwrap().primary.url.clone()
     }
 
-    /// Diagnostic: replica URLs in declaration order. Cloned because
-    /// the inner pool sits behind an `RwLock` that we don't want to
-    /// hand out a borrow of.
     pub fn replica_endpoints(&self) -> Vec<String> {
         self.topology
             .read()
@@ -337,7 +253,6 @@ impl GrpcClient {
             .collect()
     }
 
-    /// Pick a healthy endpoint for an explicitly declared local read.
     fn read_endpoint(&self) -> (RedDBClient, usize) {
         let idx = self.router.read().unwrap().pick_read_index();
         let topology = self.topology.read().unwrap();
@@ -346,8 +261,6 @@ impl GrpcClient {
         }
         match topology.replicas.get(idx - 1) {
             Some(endpoint) => (endpoint.pick(), idx),
-            // Topology and health publication use separate locks. A reader in
-            // the narrow hand-off window fails safe to the active primary.
             None => (topology.primary.pick(), 0),
         }
     }
@@ -372,7 +285,6 @@ impl GrpcClient {
         self.topology.read().unwrap().primary.pick()
     }
 
-    /// Refresh routing state from a new canonical cluster membership.
     pub fn update_membership(&self, new_membership: ClusterMembership) {
         self.router
             .write()
@@ -381,20 +293,6 @@ impl GrpcClient {
         self.topology.write().unwrap().membership = new_membership;
     }
 
-    /// Refresh the live replica pool from a topology advertisement.
-    ///
-    /// Walks `addrs` (the canonical "primary-first, then replicas"
-    /// order from `crate::topology::ClusterMembership`), opens any
-    /// new endpoints that aren't already in the pool, and drops the
-    /// ones that disappeared. Existing endpoints keep their pool +
-    /// connection state untouched. The router is then updated in
-    /// lockstep so `pick_read_index()` only returns indices that map
-    /// onto live `Endpoint`s.
-    ///
-    /// This is the only hook the topology refresh loop needs: the
-    /// caller decodes `TopologyReply.topology_bytes` via
-    /// [`crate::topology::TopologyConsumer`] and hands the resulting
-    /// [`ClusterMembership`] straight in here.
     pub async fn apply_membership(&self, membership: &ClusterMembership) -> Result<()> {
         let _update = self.topology_update.lock().await;
         let replica_addrs = membership.replica_addrs();
@@ -413,7 +311,6 @@ impl GrpcClient {
                 Endpoint::connect(membership.primary.addr.clone(), self.pool_size).await?
             };
 
-        // Preserve existing tonic channels and dial only new addresses.
         let mut next: Vec<Endpoint> = Vec::with_capacity(replica_addrs.len());
         for url in &replica_addrs {
             if let Some(endpoint) = take_endpoint(&mut existing, url) {
@@ -422,8 +319,6 @@ impl GrpcClient {
                 next.push(Endpoint::connect(url.clone(), self.pool_size).await?);
             }
         }
-        // Publish the endpoint pools and the membership that names them as one
-        // snapshot. In-flight RPCs already own a channel clone and may finish.
         {
             let mut topology = self.topology.write().unwrap();
             *topology = TopologyState {
@@ -432,8 +327,6 @@ impl GrpcClient {
                 membership: membership.clone(),
             };
         }
-        // Sync the router's view of membership so its index space
-        // matches the pool's index space.
         self.router
             .write()
             .unwrap()
@@ -441,18 +334,12 @@ impl GrpcClient {
         Ok(())
     }
 
-    /// Backwards-compatible adapter for callers that still hand the
-    /// topology in split string form. The canonical path is
-    /// [`Self::apply_membership`].
     pub async fn apply_topology(&self, primary_addr: &str, replica_addrs: &[String]) -> Result<()> {
         let membership =
             ClusterMembership::from_uri_addresses(primary_addr.to_string(), replica_addrs.to_vec());
         self.apply_membership(&membership).await
     }
 
-    /// Fetch a topology snapshot from the primary and apply it via
-    /// [`Self::apply_membership`]. Convenience for tests and the
-    /// background refresh loop.
     pub async fn refresh_topology(&self) -> Result<()> {
         let mut client = self.primary_client();
         let bytes = client
@@ -466,19 +353,10 @@ impl GrpcClient {
         self.apply_membership(&membership).await
     }
 
-    /// Record an observation against an endpoint by index. Exposed
-    /// for the probe loop and integration tests.
     pub(crate) fn observe(&self, idx: usize, outcome: Outcome) {
         self.router.read().unwrap().observe_index(idx, outcome);
     }
 
-    /// Execute SQL against the primary.
-    ///
-    /// RedDB permits effectful statements whose first token is `SELECT`
-    /// (for example operational registration and refresh functions), so a
-    /// thin client cannot safely infer whether arbitrary SQL is read-only.
-    /// Call [`Self::query_with_options`] to explicitly opt a read into replica
-    /// routing.
     pub async fn query(&self, sql: &str) -> Result<QueryResult> {
         let mut client = self.primary_client();
         self.query_on_endpoint(&mut client, 0, sql).await
@@ -626,12 +504,6 @@ impl GrpcClient {
                 r
             }
             Err(e) => {
-                // Treat any RPC error as a wire-level failure for
-                // the circuit breaker. Tonic does not expose a
-                // dedicated timeout variant we can match on without
-                // pulling more deps; the breaker's K=3 threshold
-                // tolerates the occasional false positive (a
-                // QueryError that happens to be application-level).
                 self.observe(idx, Outcome::Timeout);
                 return Err(query_rpc_error(e));
             }
@@ -644,9 +516,6 @@ impl GrpcClient {
             return self.query(sql).await;
         }
         let grpc_params = params_to_grpc_values(params);
-        // Parameter binding does not make arbitrary SQL safe to classify as a
-        // read. Keep the same primary-only contract as `query`; callers that
-        // need replica routing use `query_with_options`.
         let mut client = self.primary_client();
         let started = Instant::now();
         let reply = match client.query_reply_with_params(sql, grpc_params).await {
@@ -727,13 +596,7 @@ impl GrpcClient {
                 "insert payload must be a JSON object".to_string(),
             ));
         }
-        // The `create_row` RPC expects the row columns under a top-level
-        // `fields` object (server: `parse_create_row_input`). The embedded
-        // path wraps implicitly via the columnar port; wrap here so both
-        // transports honour the same `db.insert(collection, {col: val})`
-        // contract (spec §3.3).
         let json_payload = JsonValue::object([("fields", payload.clone())]).to_json_string();
-        // Writes always go to the primary.
         let mut client = self.primary_client();
         let reply = client
             .create_row_entity(collection, &json_payload)
@@ -751,8 +614,6 @@ impl GrpcClient {
         collection: &str,
         payloads: &[JsonValue],
     ) -> Result<BulkInsertResult> {
-        // Spec §3.4: empty input is a local no-op; never hit the wire (the
-        // server rejects an empty payload list).
         if payloads.is_empty() {
             return Ok(BulkInsertResult {
                 affected: 0,
@@ -768,8 +629,6 @@ impl GrpcClient {
                     "bulk_insert payloads must be JSON objects".to_string(),
                 ));
             }
-            // Same `fields` wrapper the server's per-row create path requires
-            // (`bulk_create_reply` delegates to `create_row_reply`).
             encoded.push(JsonValue::object([("fields", payload.clone())]).to_json_string());
         }
         let mut client = self.primary_client();
@@ -831,27 +690,9 @@ impl GrpcClient {
     }
 
     pub async fn close(&self) -> Result<()> {
-        // The tonic channels close when the inner clients drop with
-        // `self`. Nothing explicit to do here.
         Ok(())
     }
 
-    /// Topology refresh hook (issue #168, ADR 0008).
-    ///
-    /// Single integration point between `GrpcClient` and the
-    /// [`crate::topology`] deep module. Callers pass topology bytes
-    /// straight in here and get back a merged
-    /// [`crate::topology::ClusterMembership`] that can be handed to
-    /// [`HealthAwareRouter`] or [`Self::apply_membership`].
-    ///
-    /// `uri_seed` is the parsed `grpc://primary,replica1,...` host
-    /// list from the connection string. It's a hint, not a
-    /// constraint: advertised topology wins on every collision
-    /// (see [`crate::topology::TopologyConsumer::consume`]).
-    ///
-    /// Recoverable errors (`UnknownVersion`, `MalformedEnvelope`)
-    /// are surfaced typed; the caller is expected to log a one-line
-    /// warning and fall back to URI-only routing per ADR 0008 §4.
     pub fn ingest_topology_bytes(
         &self,
         bytes: &[u8],
@@ -897,8 +738,6 @@ impl BookmarkWaiter for MembershipFrontierWaiter<'_> {
 
 fn decode_query_reply(reply: reddb_grpc_proto::QueryReply) -> Result<QueryResult> {
     let mut result = parse_query_json(&reply.result_json)?;
-    // QueryReply.result_json carries the records. DML's affected-row count
-    // travels in the dedicated protobuf field.
     if result.affected == 0 {
         result.affected = reply.affected_rows;
     }
@@ -1104,7 +943,6 @@ mod tests {
 
     #[test]
     fn parse_query_json_tolerates_missing_fields() {
-        // If server omits fields we fall back to empty defaults.
         let qr = parse_query_json("{}").unwrap();
         assert_eq!(qr.affected, 0);
         assert!(qr.rows.is_empty());

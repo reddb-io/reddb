@@ -1,4 +1,3 @@
-//! Reopened positional rows must retain untouched fields during SQL updates.
 use std::path::Path;
 
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
@@ -331,8 +330,6 @@ fn ordered_update_uses_reopened_positional_keys_and_preserves_other_fields() {
             true
         });
         assert!(positional > 0, "fixture must exercise positional rows");
-        // Reinserted id=0 has a newer logical identity than id=2. Missing
-        // ordering keys would choose id=2 through the identity tie-break.
         let updated = runtime
             .execute_query(
                 "UPDATE updated_rows SET n = 2 ORDER BY id ASC LIMIT 1 RETURNING id,payload",

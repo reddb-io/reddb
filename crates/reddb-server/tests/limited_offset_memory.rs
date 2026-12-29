@@ -1,4 +1,3 @@
-//! A small result window must not clone the skipped rows or the whole table.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17,8 +16,6 @@ fn account_allocated(bytes: usize) {
     PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
 }
 
-// Test-only accounting delegates every allocation to System with its original
-// layout; it never allocates bookkeeping objects or changes pointer ownership.
 unsafe impl GlobalAlloc for TrackedAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc(layout) };
@@ -86,8 +83,6 @@ fn limited_offset_scan_keeps_materialization_bounded() {
             eprintln!("seeded_rows={}", start + 100);
         }
     }
-    // Capture the storage scan's own order, without imposing a sort that would
-    // legitimately require materializing input outside the requested window.
     let all = runtime
         .execute_query("SELECT id FROM wide_rows")
         .expect("read fixture identifiers");

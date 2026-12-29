@@ -1,19 +1,3 @@
-//! Issue #753 — SQL DDL operations are policy-aware for Red UI.
-//!
-//! These tests pin the public contract carved out by the issue:
-//!
-//! 1. DDL actions used by Red UI have stable authorization action names
-//!    (`create`, `alter`, `drop`, plus the broader fallback verbs
-//!    `schema:write` / `schema:admin`). All five appear in the action
-//!    catalog (and therefore in the `red.policy.actions` virtual table
-//!    used by Red UI's policy authoring surface).
-//! 2. Allowed DDL proceeds when the principal has the required grant.
-//! 3. Denied DDL returns a structured `principal=… action=… resource=…
-//!    denied by IAM policy` reason that Red UI can render directly.
-//! 4. Both the specific per-collection verbs and the broader
-//!    `schema:write` / `schema:admin` fallbacks gate their respective
-//!    operations.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -29,7 +13,6 @@ fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>, support::TempDataDir) {
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb")))
         .expect("runtime");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
-    // Strict posture so DDL policies must explicitly Allow.
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
     store.create_user("admin", "p", Role::Admin).unwrap();
     store.create_user("alice", "p", Role::Write).unwrap();
@@ -103,7 +86,6 @@ fn denied_create_table_returns_structured_ui_safe_reason() {
     let err = err_of(as_user("alice", Role::Write, || {
         rt.execute_query("CREATE TABLE accounts (id INT)")
     }));
-    // The error format is the public Red UI contract — keep it parseable.
     assert!(err.contains("action=`create`"), "got {err}");
     assert!(err.contains("resource=`collection:accounts`"), "got {err}");
     assert!(err.contains("denied by IAM policy"), "got {err}");
@@ -118,8 +100,6 @@ fn allowed_alter_proceeds_and_explicit_deny_is_structured() {
     let (rt, store, _dir) = runtime_with_auth();
     rt.execute_query("CREATE TABLE accounts (id INT)").unwrap();
 
-    // Two policies: one that allows alter on accounts, one that denies it.
-    // The principal carries both, so explicit Deny wins.
     attach(
         &store,
         "alice-alter-and-deny",
@@ -134,13 +114,11 @@ fn allowed_alter_proceeds_and_explicit_deny_is_structured() {
     assert!(err.contains("action=`alter`"), "got {err}");
     assert!(err.contains("resource=`collection:accounts`"), "got {err}");
 
-    // Now flip to a clean allow — same operation should succeed.
     attach(
         &store,
         "alice-alter-only",
         r#"[{"effect":"allow","actions":["alter"],"resources":["collection:accounts"]}]"#,
     );
-    // Remove the deny policy so the second invocation sees only the allow.
     store.delete_policy("alice-alter-and-deny").unwrap();
 
     as_user("alice", Role::Write, || {
@@ -163,16 +141,12 @@ fn denied_create_index_returns_structured_reason_on_the_indexed_table() {
     let err = err_of(as_user("alice", Role::Write, || {
         rt.execute_query("CREATE INDEX orders_status_idx ON orders (status)")
     }));
-    // The resource the policy is checked against is the parent table,
-    // because that is the unit Red UI hands to operators when they
-    // author a fine-grained DDL policy.
     assert!(err.contains("action=`create`"), "got {err}");
     assert!(err.contains("resource=`collection:orders`"), "got {err}");
 }
 
 #[test]
 fn schema_admin_fallback_gates_create_schema() {
-    // No allow → DefaultDeny under PolicyOnly → structured reason.
     let (rt, store, _dir) = runtime_with_auth();
     attach(
         &store,

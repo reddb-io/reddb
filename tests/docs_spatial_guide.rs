@@ -1,22 +1,3 @@
-//! `docs/legacy/guides/spatial-search.md` is executable documentation (issue #1938).
-//!
-//! The guide is the single authoritative page for the H3 spatial surface, so it
-//! carries three kinds of claim that can rot independently:
-//!
-//!   * **SQL examples.** Every ` ```sql ` fence is extracted, in document order,
-//!     and run against one fresh in-memory RedDB — the guide reads as a single
-//!     coherent session, so it must execute as one.
-//!   * **Quoted engine messages.** The coverage message, the zero-geo notice,
-//!     and the `USING RTREE` removal error are quoted verbatim in the prose.
-//!     Each is re-derived from a live runtime here and matched against the file,
-//!     so a reworded message fails the docs lane instead of misleading a reader.
-//!   * **The recognized/rejected shape matrix.** Each example shape in the two
-//!     tables is fed through the real recognition seam via the `K of N` coverage
-//!     count, so the tables cannot drift from behaviour.
-//!
-//! A ` ```sql ` fence whose first content line is `-- doctest:skip` is shown to
-//! readers but not executed.
-
 use reddb::runtime::RuntimeQueryResult;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -26,7 +7,6 @@ use std::path::PathBuf;
 const SKIP_MARKER: &str = "-- doctest:skip";
 
 fn guide_path() -> PathBuf {
-    // CARGO_MANIFEST_DIR is the umbrella crate root == repo root.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("docs/legacy")
         .join("guides")
@@ -38,7 +18,6 @@ fn guide() -> String {
     fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
 }
 
-/// Extract the bodies of every ` ```sql ` fenced block, in document order.
 fn sql_fences(markdown: &str) -> Vec<String> {
     let mut fences = Vec::new();
     let mut in_fence = false;
@@ -46,8 +25,6 @@ fn sql_fences(markdown: &str) -> Vec<String> {
     for line in markdown.lines() {
         let trimmed = line.trim_start();
         if !in_fence {
-            // Open only on a bare ```sql fence — the ```text / ```json blocks
-            // are illustrative output, not statements.
             if trimmed == "```sql" {
                 in_fence = true;
                 current.clear();
@@ -65,8 +42,6 @@ fn sql_fences(markdown: &str) -> Vec<String> {
     fences
 }
 
-/// Split a fence into individual RQL statements: drop whole-line `--` comments,
-/// split on `;`, and trim. The guide's SQL never embeds a `;` in a literal.
 fn statements(fence: &str) -> Vec<String> {
     let without_comments: String = fence
         .lines()
@@ -104,7 +79,6 @@ fn fresh() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open in-memory RedDB")
 }
 
-/// Assert the guide quotes `text` verbatim somewhere in its prose.
 fn assert_guide_quotes(text: &str) {
     let markdown = guide();
     assert!(
@@ -114,9 +88,6 @@ fn assert_guide_quotes(text: &str) {
     );
 }
 
-/// Build a one-document collection around `body` and report how the H3 index
-/// build over `column` counted it — the recognition seam, observed through the
-/// coverage message.
 fn indexed_count_for(body: &str, column: &str) -> usize {
     let rt = fresh();
     rt.execute_query("CREATE DOCUMENT probe").expect("create");
@@ -128,7 +99,6 @@ fn indexed_count_for(body: &str, column: &str) -> usize {
         ))
         .expect("create index");
     let msg = message(&res);
-    // "... using H3 (K of 1 entities indexed...)"
     let marker = " using H3 (";
     let tail = &msg[msg.find(marker).expect("coverage detail") + marker.len()..];
     let k: usize = tail
@@ -139,8 +109,6 @@ fn indexed_count_for(body: &str, column: &str) -> usize {
         .unwrap_or_else(|_| panic!("unparsable coverage in {msg}"));
     k
 }
-
-// ── The SQL examples run ─────────────────────────────────────────────────────
 
 #[test]
 fn every_sql_example_in_the_guide_executes() {
@@ -173,8 +141,6 @@ fn every_sql_example_in_the_guide_executes() {
     assert!(produced_row, "no statement in the guide returned a row");
 }
 
-// ── The quoted engine messages are the engine's ──────────────────────────────
-
 #[test]
 fn guide_quotes_the_real_coverage_messages() {
     let rt = fresh();
@@ -196,7 +162,6 @@ fn guide_quotes_the_real_coverage_messages() {
         .unwrap();
     assert_guide_quotes(&message(&res));
 
-    // Zero coverage over a non-empty collection elaborates with the shape hint.
     let rt = fresh();
     rt.execute_query("CREATE DOCUMENT sensors").unwrap();
     rt.execute_query(
@@ -234,7 +199,6 @@ fn guide_quotes_the_real_zero_geo_notice() {
     let notice = res.notice.expect("shape mismatch must carry a notice");
     assert_guide_quotes(&notice);
 
-    // ...and the guide's two "absent" cases really are absent.
     let empty = fresh();
     empty.execute_query("CREATE DOCUMENT sensors").unwrap();
     let res = empty
@@ -267,7 +231,6 @@ fn guide_quotes_the_real_rtree_removal_error() {
         rendered.contains("USING RTREE was removed"),
         "unexpected rejection: {rendered}"
     );
-    // The guide reproduces the didactic message; pin its load-bearing halves.
     for fragment in [
         "USING RTREE was removed: the in-RAM R-tree indexed nothing and served no queries.",
         "Use USING H3 — same SEARCH SPATIAL surface, disk-resident, maintained on every write.",
@@ -280,19 +243,14 @@ fn guide_quotes_the_real_rtree_removal_error() {
     }
 }
 
-// ── The shape matrix matches the recognition seam ────────────────────────────
-
 #[test]
 fn guide_recognized_shapes_table_matches_the_seam() {
-    // Every example is quoted in the guide's "Recognized shapes" table and is
-    // accepted by the seam.
     for body in [
         r#"{"lat":38.76,"lon":-77.15}"#,
         r#"{"latitude":38.76,"longitude":-77.15}"#,
         r#"{"lat":38.76,"lng":-77.15}"#,
         r#"{"lat":39,"lon":-77}"#,
         r#"{"lat":38.76,"lon":-77.15,"accuracy":5}"#,
-        // GeoJSON Point, longitude-first per RFC 7946 (gh-1943).
         r#"{"type":"Point","coordinates":[-77.15,38.76]}"#,
     ] {
         assert_guide_quotes(body);
@@ -303,7 +261,6 @@ fn guide_recognized_shapes_table_matches_the_seam() {
         );
     }
 
-    // A GEOPOINT column is the row-table entry point.
     let rt = fresh();
     rt.execute_query("CREATE TABLE places (id INT, location GEOPOINT)")
         .unwrap();
@@ -317,9 +274,6 @@ fn guide_recognized_shapes_table_matches_the_seam() {
 
 #[test]
 fn guide_rejected_shapes_table_matches_the_seam() {
-    // Object-shaped rejects, quoted in the guide's "Rejected shapes" table.
-    // GeoJSON `Point` moved to the recognized table (gh-1943); non-`Point`
-    // GeoJSON geometries stay out.
     for body in [
         r#"{"lat":"38.76","lon":"-77.15"}"#,
         r#"{"type":"LineString","coordinates":[[-77.15,38.76],[-77.2,38.8]]}"#,
@@ -336,7 +290,6 @@ fn guide_rejected_shapes_table_matches_the_seam() {
         );
     }
 
-    // Non-object rejects.
     for body in [r#""38.76,-77.15""#, r#"[38.76,-77.15]"#] {
         assert_eq!(
             indexed_count_for(&format!(r#"{{"spot":{body}}}"#), "spot"),
@@ -345,7 +298,6 @@ fn guide_rejected_shapes_table_matches_the_seam() {
         );
     }
 
-    // Key matching is case-sensitive, as the guide states.
     assert_eq!(
         indexed_count_for(r#"{"spot":{"Lat":38.76,"Lon":-77.15}}"#, "spot"),
         0,
@@ -353,11 +305,8 @@ fn guide_rejected_shapes_table_matches_the_seam() {
     );
 }
 
-// ── The resolution guidance matches the grid ─────────────────────────────────
-
 #[test]
 fn guide_resolution_table_matches_h3_edge_lengths() {
-    // (resolution, the "~X km" edge the guide prints)
     const ROWS: &[(u8, f64)] = &[(5, 9.9), (7, 1.4), (9, 0.20), (11, 0.029), (13, 0.0041)];
     for &(res, shown) in ROWS {
         let actual = reddb::geo::h3::edge_length_km(res);
@@ -369,7 +318,6 @@ fn guide_resolution_table_matches_h3_edge_lengths() {
     }
     assert_guide_quotes("| `9` (default) | ~0.20 km |");
 
-    // The default the guide names is the default the parser applies.
     let rt = fresh();
     rt.execute_query("CREATE TABLE places (id INT, location GEOPOINT)")
         .unwrap();
@@ -383,8 +331,6 @@ fn guide_resolution_table_matches_h3_edge_lengths() {
         .expect_err("resolution 16 is out of range");
 }
 
-// ── Discoverability ──────────────────────────────────────────────────────────
-
 #[test]
 fn guide_is_cross_linked_both_ways() {
     let docs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/legacy");
@@ -396,8 +342,6 @@ fn guide_is_cross_linked_both_ways() {
         "docs/legacy/_sidebar.md must link the spatial guide"
     );
 
-    // The guide is reachable from the Documents walkthrough and the index/DDL
-    // docs, and links back to both (issue #1938 acceptance).
     for (page, back_link) in [
         ("data-models/documents.md", "/data-models/documents.md"),
         ("query/create-index.md", "/query/create-index.md"),
@@ -413,10 +357,6 @@ fn guide_is_cross_linked_both_ways() {
     }
 }
 
-// ── The worked example prints what the engine prints ─────────────────────────
-
-/// Seed the guide's `stores` table, exactly as its first fence does, and retain
-/// the engine-assigned identities instead of assuming a bootstrap offset.
 fn seeded_stores() -> (RedDBRuntime, [u64; 4]) {
     let rt = fresh();
     rt.execute_query("CREATE TABLE stores (id INT, name TEXT, location GEOPOINT)")
@@ -476,7 +416,6 @@ fn guide_worked_example_prints_the_real_output() {
         &rt,
         "SEARCH SPATIAL RADIUS 48.8566 2.3522 3.0 COLLECTION stores COLUMN location",
     );
-    // The guide prints stable semantic placeholders and the real distances.
     assert_eq!(
         radius.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
         vec![rids[0], rids[3]],
@@ -486,19 +425,16 @@ fn guide_worked_example_prints_the_real_output() {
         assert_guide_quotes(&dist.expect("RADIUS returns a distance").to_string());
     }
     assert_eq!(radius.len(), 2, "the guide shows two hits within 3 km");
-    // ...and the two the guide names as absent really are.
     assert!(!radius
         .iter()
         .any(|(id, _)| *id == rids[1] || *id == rids[2]));
 
-    // NEAREST K 2 is the same two rows, as the guide claims.
     let nearest = rows(
         &rt,
         "SEARCH SPATIAL NEAREST 48.8566 2.3522 K 2 COLLECTION stores COLUMN location",
     );
     assert_eq!(nearest, radius);
 
-    // BBOX carries no distance and comes back in scan order.
     let bbox = rows(
         &rt,
         "SEARCH SPATIAL BBOX 48.85 2.30 48.89 2.40 COLLECTION stores COLUMN location LIMIT 10",
@@ -531,15 +467,10 @@ fn guide_promise_that_the_index_is_a_pure_optimization_holds() {
     for query in QUERIES {
         let mut without = rows(&scan, query);
         let mut with = rows(&indexed, query);
-        // BBOX promises the same row SET, not an order — it has no centre to
-        // sort by, and the scan path inherits map iteration order. RADIUS and
-        // NEAREST do promise distance-ascending order, so only BBOX may be
-        // normalized before the strict comparison.
         if query.contains("BBOX") {
             without.sort_by_key(|row| row.0);
             with.sort_by_key(|row| row.0);
         }
-        // Same rows, same order, bit-for-bit identical distances.
         assert_eq!(without.len(), with.len(), "{query}: row count diverged");
         for (a, b) in without.iter().zip(with.iter()) {
             assert_eq!(a.0, b.0, "{query}: entity_id or ordering diverged");

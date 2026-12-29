@@ -1,4 +1,3 @@
-//! A checkpoint must not commit an unfinished transaction across a process crash.
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};

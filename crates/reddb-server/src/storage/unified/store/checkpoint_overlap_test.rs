@@ -180,8 +180,6 @@ fn checkpoint_keeps_the_read_source_of_an_untouched_cold_table() {
     assert!(overlay.is_empty());
     db.execute_query("UPDATE changed_table SET v = 2 WHERE v = 1")
         .unwrap();
-    // Hold B's base read guard on an actual row until A finishes. A regression
-    // reaches the timeout, then releases the reader so the threads can join.
     thread::scope(|scope| {
         let (ready, reading) = mpsc::channel();
         let (resume, released) = mpsc::channel();
@@ -232,8 +230,6 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
     const CHILD: &str = "REDDB_TEST_PAUSED_PRIMARY_DATABASE";
     const ACKNOWLEDGED: i32 = 72;
     const BLOCKED: i32 = 73;
-    // More rows than a delta takes, so the checkpoint copies table A in
-    // staged batches, and a budget whose staging share holds them.
     const ROWS: usize = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX + 1024;
     let open = |path: &Path| open_with_budget(path, 256 * 1024 * 1024);
     if let Some(path) = std::env::var_os(CHILD) {
@@ -384,9 +380,6 @@ pub(super) fn pause_catalog_publication() {
     });
 }
 
-/// An SQL statement is admitted after a checkpoint and appends under its
-/// publication fence: with the publication paused it waits, and a process
-/// that dies then recovers without its row.
 #[test]
 fn an_sql_insert_waits_for_a_paused_sparse_publication_and_recovery_drops_it() {
     sparse_catalog_recovery(
@@ -409,8 +402,6 @@ fn unrelated_wal_commit_recovers_while_sparse_catalog_publication_is_paused() {
         |db| {
             use super::{EntityId, StoreWalAction, UnifiedEntity};
             let store = db.db().store();
-            // Exercise the actual strict WAL barrier independently of SQL admission.
-            // Only recovery can make this row visible to the subsequent SQL SELECT.
             let row = UnifiedEntity::table_row(
                 EntityId::new(4_000_000),
                 "sparse_b",
@@ -487,12 +478,6 @@ fn sparse_catalog_recovery(
         .env(CHILD, &path)
         .output()
         .unwrap();
-    // A strict WAL append does not wait for the publication; an SQL
-    // statement does, by design: it is admitted after the checkpoint
-    // (`admit_checkpoint`) and appends under the publication fence
-    // (`insert_auto`). What matters here is recovery after the process dies
-    // with the publication half done: the row is there if and only if its
-    // statement returned.
     let committed = match child.status.code() {
         Some(72) if !sql_waits_for_publication => true,
         Some(73) if sql_waits_for_publication => false,

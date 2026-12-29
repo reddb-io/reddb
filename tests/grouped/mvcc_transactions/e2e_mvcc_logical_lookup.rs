@@ -1,5 +1,3 @@
-//! MVCC-correct logical table-row lookups.
-
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;

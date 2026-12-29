@@ -54,7 +54,6 @@ impl ReplicaRelayLogSegment {
         write_bytes_atomically(path.as_ref(), &self.encode()?)
     }
 
-    /// Publish the segment durably, then verify the exact bytes used for the relay ACK.
     pub fn write_verified_to_path(&self, path: &Path) -> RdbFileResult<u32> {
         let bytes = self.encode()?;
         write_bytes_atomically(path, &bytes)?;

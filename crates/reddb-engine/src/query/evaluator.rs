@@ -1,65 +1,3 @@
-//! Scalar expression evaluator — single owner of value-level
-//! evaluation for SQL scalar `Expr` trees.
-//!
-//! Today scalar expression evaluation is fragmented:
-//!
-//! - `query::filter::Predicate::evaluate` runs comparison predicates
-//!   against a single column value.
-//! - `query::filter_compiled::CompiledFilter::evaluate` runs the
-//!   compiled filter opcode tape over a row slot, but still defers to
-//!   `Predicate::evaluate` per opcode for the actual comparison logic.
-//! - Several inlined arms in `query::core` and `query::executor`
-//!   compute projections, DEFAULT / CHECK expressions, RETURNING
-//!   columns, COMPUTED columns, and ON CONFLICT updates by walking
-//!   the AST and dispatching arithmetic / function calls inline.
-//! - `query::expr_typing` knows how to type an `Expr` against a
-//!   `Scope` but never produces a `Value` — it stops at `TypedExpr`.
-//!
-//! Operator / function / cast resolution is centralised in
-//! `schema::coercion_spine`, but **value-level dispatch** is not — so
-//! adding a new operator overload, a new implicit cast edge, or a
-//! new built-in function requires synchronised edits across each of
-//! the inline evaluators above.
-//!
-//! This module is the first vertical slice of the deep evaluator
-//! interface tracked by `draft-53-scalar-expression-evaluator`. It
-//! exposes:
-//!
-//! - [`Row`]: pluggable column-binding lookup so callers can wire
-//!   either a planner-resolved slot vector or a flat column-name map.
-//! - [`evaluate`]: the single entry point. Walks an `Expr`, resolves
-//!   operators / functions / casts through `coercion_spine`, applies
-//!   the implicit casts the spine asks for, and produces a `Value`.
-//! - [`EvalError`]: typed diagnostic surface — every failure mode the
-//!   evaluator can encounter at runtime is enumerated here so callers
-//!   don't have to parse strings.
-//!
-//! The slice is intentionally additive: callers in `filter.rs`,
-//! `filter_compiled.rs`, and `executor.rs` still own their own
-//! evaluation paths. Subsequent slices migrate those callers onto
-//! `evaluate` once the dispatch surface has proven out under the
-//! focused test set in this module.
-//!
-//! ## Semantics summary
-//!
-//! - **NULL propagation.** Arithmetic, comparison, concat, and CAST
-//!   propagate `Value::Null` — any `Null` operand short-circuits to
-//!   `Null`. `AND` / `OR` follow SQL three-valued logic.
-//! - **Arithmetic overflow.** Signed checked arithmetic; overflow
-//!   surfaces as [`EvalError::ArithmeticOverflow`] rather than wrap
-//!   or panic.
-//! - **Division.** Division by zero surfaces as
-//!   [`EvalError::DivisionByZero`]. Integer `/` truncates towards zero
-//!   and returns an integer, as does integer `%`.
-//! - **Implicit cast triggers.** When the operator catalog has no
-//!   exact-type overload, the spine returns the per-operand
-//!   coercions; this evaluator applies them via
-//!   [`coerce::coerce_via_catalog`] before dispatch.
-//! - **Unknown function rejection.** Calls that don't resolve in the
-//!   built-in function catalog produce
-//!   [`EvalError::UnknownFunction`]. Variadic / catalog-resolved
-//!   functions still return through the same dispatch.
-
 use std::sync::Arc;
 
 use super::runtime::text::{regex_is_match, RegexCache};
@@ -72,11 +10,6 @@ use reddb_types::operator_catalog::OperatorEntry;
 use reddb_types::rounding::OUT_OF_RANGE;
 use reddb_types::{DataType, Value};
 
-/// Pluggable row-binding lookup. The evaluator stays agnostic of
-/// whether the caller has a slot vector indexed by planner-assigned
-/// position, a flat `HashMap<String, Value>`, or a graph binding —
-/// every consumer just provides a `Row` impl that resolves a
-/// `FieldRef` to a `Value`.
 pub trait Row {
     fn document_source(
         &self,
@@ -84,14 +17,8 @@ pub trait Row {
         None
     }
 
-    /// Resolve a column / property reference. Returns `None` when the
-    /// reference is unknown (the evaluator surfaces this as
-    /// [`EvalError::UnknownColumn`]) or `Some(Value::Null)` when the
-    /// column exists but the row's value is null.
     fn get(&self, field: &FieldRef) -> Option<Value>;
 
-    /// Hosts which decode stored values can report operating failures instead
-    /// of treating a denied read as an unknown or NULL column.
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
         Ok(self.get(field))
     }
@@ -111,9 +38,6 @@ pub trait Row {
     }
 }
 
-/// Trivial `Row` impl over a flat `(table, column) -> Value` closure
-/// — useful for tests and for callers that only have a column-name
-/// map.
 impl<F> Row for F
 where
     F: Fn(&FieldRef) -> Option<Value>,
@@ -123,64 +47,41 @@ where
     }
 }
 
-/// Errors surfaced by [`evaluate`]. Every variant is a runtime
-/// failure shape — type-resolution failures live in
-/// `expr_typing::TypeError`, not here.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EvalError {
-    /// Column / property not present in the row binding.
     UnknownColumn(FieldRef),
-    /// Query parameter placeholders are not resolved at this layer
-    /// — the bind phase substitutes a concrete value before
-    /// evaluation.
     UnboundParameter(usize),
-    /// Operator catalog has no overload that accepts these operand
-    /// types, even after considering implicit coercions.
     OperatorMismatch {
         op: BinOp,
         lhs: DataType,
         rhs: DataType,
     },
-    /// Unary operator doesn't accept the operand type.
     UnaryMismatch {
         op: UnaryOp,
         operand: DataType,
     },
-    /// Function catalog has no overload matching this call's
-    /// argument types. Includes user-defined functions because
-    /// today's catalog is the static built-in table only.
     UnknownFunction {
         name: String,
         args: Vec<DataType>,
     },
-    /// Implicit cast required by the spine failed at runtime — the
-    /// catalog said the conversion was legal at `Implicit` context
-    /// but the value's bytes couldn't be converted (e.g. overflow on
-    /// `BigInt` → `Integer`).
     ImplicitCastFailed {
         from: DataType,
         to: DataType,
         reason: String,
     },
-    /// Explicit `CAST(x AS T)` failed at runtime.
     CastFailed {
         from: DataType,
         to: DataType,
         reason: String,
     },
-    /// Signed-integer overflow during arithmetic.
     ArithmeticOverflow {
         op: BinOp,
     },
-    /// `n / 0` or `n % 0`.
     DivisionByZero,
-    /// Numeric scalar evaluation produced an undefined or non-finite
-    /// float result (domain error, overflow, NaN, or infinity).
     InvalidNumericResult {
         function: String,
         reason: String,
     },
-    /// JSON_PARSE input was not valid JSON text.
     JsonParseFailed {
         reason: String,
     },
@@ -191,21 +92,15 @@ pub enum EvalError {
     RegexArgumentType,
     CronFailed(String),
     ExistsFailed(String),
-    /// Decoding an expression input would exceed the host's read allowance.
     ReadLimitExceeded {
         required_bytes: usize,
         limit_bytes: usize,
     },
-    /// `IN (...)` against an empty value list — preserves the legacy
-    /// "always false" semantic but recorded explicitly so the
-    /// optimiser can fold it.
     EmptyInList,
 }
 
 impl EvalError {
-    /// Whether a value of another type could have worked.
     pub fn is_wrong_type(&self) -> bool {
-        // An overflow is none.
         if matches!(self, Self::InvalidRoundingArgument(message) if *message != OUT_OF_RANGE) {
             return true;
         }
@@ -221,7 +116,6 @@ impl EvalError {
         )
     }
 
-    /// What failed, without any part of the value.
     pub fn without_value(&self) -> String {
         match self {
             Self::ImplicitCastFailed { from, to, .. } => {
@@ -234,7 +128,6 @@ impl EvalError {
             Self::JsonParseFailed { .. } => "JSON_PARSE failed to parse JSON".to_string(),
             Self::CronFailed(_) => "a CRON function failed".to_string(),
             Self::ExistsFailed(_) => "a nested SELECT failed".to_string(),
-            // These name types, functions and columns.
             Self::UnknownColumn(_)
             | Self::UnboundParameter(_)
             | Self::OperatorMismatch { .. }
@@ -306,16 +199,10 @@ impl std::fmt::Display for EvalError {
 
 impl std::error::Error for EvalError {}
 
-/// Evaluate a scalar `Expr` against a row binding. Single entry
-/// point for the deep evaluator interface — every recursive call
-/// folds back through this function so the resolution surface stays
-/// uniform.
 pub fn evaluate(expr: &Expr, row: &dyn Row) -> Result<Value, EvalError> {
     evaluate_with_literal_decoder(expr, row, &|value| Ok(value.clone()))
 }
 
-/// Decode only literals reached by the typed walk. Hosts retain resource and
-/// secret policy without cloning the AST or eagerly expanding unused branches.
 pub fn evaluate_with_literal_decoder(
     expr: &Expr,
     row: &dyn Row,
@@ -354,8 +241,6 @@ pub fn evaluate_with_literal_decoder(
             negated,
             ..
         } => eval_between(target, low, high, *negated, row, decode_literal),
-        // Not an unknown function: callers retry those with an evaluator that
-        // reads a subquery as "no value", and NOT would accept the row.
         Expr::Subquery { .. } => Err(EvalError::ExistsFailed(
             "a subquery reached a row test before it ran".into(),
         )),
@@ -413,9 +298,6 @@ fn eval_binary(
     row: &dyn Row,
     decode_literal: &impl Fn(&Value) -> Result<Value, EvalError>,
 ) -> Result<Value, EvalError> {
-    // Logical ops use SQL three-valued logic so we eval both sides
-    // and short-circuit on Null *after* type-checking; arithmetic /
-    // comparison / concat short-circuit before dispatch.
     let mut l = evaluate_with_literal_decoder(lhs, row, decode_literal)?;
     if op == BinOp::Eq {
         if let Some(array) = rhs.any_array_operand() {
@@ -456,8 +338,6 @@ fn eval_binary(
         return Ok(Value::Null);
     }
 
-    // Compare exact numerics before promotion can round large values or
-    // reject an unsigned integer outside the signed range.
     if matches!(
         op,
         BinOp::Eq
@@ -486,9 +366,6 @@ fn eval_binary(
         return result;
     }
 
-    // Projected || used CONCAT's plain text conversion before it gained its
-    // own NULL semantics. Convert here, after NULL and before TEXT || TEXT
-    // resolution, without adding implicit casts to unrelated operators.
     if op == BinOp::Concat {
         prepare_concat_operand(&mut l);
         prepare_concat_operand(&mut r);
@@ -517,7 +394,6 @@ fn eval_binary(
 
 fn prepare_concat_operand(value: &mut Value) {
     match value {
-        // Reuse existing text. Raw protected inputs still require host handling.
         Value::Text(_) | Value::Secret(_) | Value::Password(_) => {}
         _ => *value = Value::text(value.plain_text()),
     }
@@ -558,10 +434,6 @@ fn dispatch_binop(
     }
 }
 
-/// `+`, `-`, `*` and `%` of whole numbers, whatever their types. The operator
-/// catalog has no entry for `BIGINT` with `INTEGER` and would take `FLOAT`,
-/// which rounds above 2^53. A result above the `i64` range needs an unsigned
-/// operand, otherwise it doesn't fit.
 fn whole_number_arith(op: BinOp, l: &Value, r: &Value) -> Option<Result<Value, EvalError>> {
     let whole = |value: &Value| match value {
         Value::Integer(n) | Value::BigInt(n) => Some(i128::from(*n)),
@@ -790,10 +662,6 @@ where
     Ok(Value::Boolean(pick(ord)))
 }
 
-/// Total ordering for the numeric and text families that the
-/// catalog declares comparison overloads for. Returns `None` when
-/// the values aren't comparable — callers surface this as
-/// [`EvalError::OperatorMismatch`].
 fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     if let Some(order) = runtime_exact_numeric_cmp(a, b) {
         return Some(order);
@@ -811,9 +679,6 @@ fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         (Value::Time(x), Value::Time(y)) => Some(x.cmp(y)),
         (Value::Uuid(x), Value::Uuid(y)) => Some(x.cmp(y)),
         (Value::Decimal(x), Value::Decimal(y)) => Some(x.cmp(y)),
-        // Cross-numeric — operand coercion should have homogenised
-        // these but if a caller invokes the evaluator with mixed
-        // numerics directly, fall back to f64 ordering.
         (
             Value::Integer(_) | Value::Float(_) | Value::BigInt(_),
             Value::Integer(_)
@@ -982,11 +847,6 @@ fn eval_function(
             "cron_occurrences requires a top-level SELECT projection".into(),
         ));
     }
-    // COALESCE has SQL-special semantics that the catalog can't
-    // express (variadic + uniform arg type unifies poorly with
-    // first-non-null). Handle it before catalog dispatch so we
-    // preserve `COALESCE(int, int) -> int` rather than coercing
-    // every argument to Text.
     if name.eq_ignore_ascii_case("COALESCE") {
         for arg in args {
             let v = evaluate_with_literal_decoder(arg, row, decode_literal)?;
@@ -1121,10 +981,6 @@ fn eval_function(
     }
     let arg_types: Vec<DataType> = arg_values.iter().map(|v| v.data_type()).collect();
 
-    // Strict NULL propagation applies only to non-variadic built-ins.
-    // Variadic functions such as CONCAT own their NULL semantics.
-    // Unknown functions with NULL arguments must still surface as
-    // `UnknownFunction` rather than silently returning NULL.
     if arg_values.iter().any(Value::is_null)
         && FUNCTION_CATALOG
             .iter()
@@ -1145,7 +1001,6 @@ fn eval_function(
             }
         })?;
 
-    // Apply per-arg implicit casts.
     let mut coerced: Vec<Value> = Vec::with_capacity(arg_values.len());
     for (idx, value) in arg_values.into_iter().enumerate() {
         let src = arg_types[idx];
@@ -1157,9 +1012,6 @@ fn eval_function(
         }
     }
 
-    // NULL propagation for built-ins: if any non-variadic argument
-    // is null, return null. Variadic / aggregate semantics handle
-    // null differently and aren't in scope for this slice.
     if !entry.variadic && coerced.iter().any(|v| v.is_null()) {
         return Ok(Value::Null);
     }
@@ -1368,10 +1220,6 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
             }
         }
         "PI" => checked_math_result(name, std::f64::consts::PI),
-        // Functions whose runtime body the slice doesn't yet cover
-        // surface as UnknownFunction with the resolved arg types so
-        // callers can see the catalog matched but the dispatch
-        // didn't. Subsequent slices fill in CONCAT, time functions, …
         other => Err(EvalError::UnknownFunction {
             name: other.to_string(),
             args: args.iter().map(|v| v.data_type()).collect(),
@@ -1521,11 +1369,6 @@ fn json_value_contains(value: &crate::serde_json::Value, needle: &str) -> bool {
         crate::serde_json::Value::Array(values) => values
             .iter()
             .any(|value| json_value_contains(value, needle)),
-        // Recurse into object *values* so a needle nested inside a JSON
-        // object matches — e.g. `CONTAINS(vision_detections, 'person')`
-        // over a derived `[{"label":"person",...}]` array (#1275). Keys
-        // are deliberately not matched: containment is about the data, not
-        // the field names.
         crate::serde_json::Value::Object(map) => {
             map.values().any(|value| json_value_contains(value, needle))
         }
@@ -1541,9 +1384,6 @@ fn json_value_contains(value: &crate::serde_json::Value, needle: &str) -> bool {
 fn value_to_json(value: &Value) -> Option<crate::serde_json::Value> {
     match value {
         Value::Null => Some(crate::serde_json::Value::Null),
-        // A document body may be the native binary container (PRD-1398); decode
-        // it to JSON so json_extract / CONTAINS see the same shape as a plain
-        // JSON body.
         Value::Json(bytes) => reddb_types::document_body_codec::decode_container_to_json(bytes)
             .or_else(|| crate::serde_json::from_slice(bytes).ok()),
         Value::Text(value) => crate::serde_json::from_str(value).ok(),
@@ -1666,8 +1506,6 @@ fn eval_in_list(
     Ok(Value::Boolean(negated))
 }
 
-/// The equality of `IN` in a filter: `7` equals `7.0`, and a date equals its
-/// text. With `NOT IN`, a value that is not found selects the row.
 fn equals_list_value(needle: &Value, candidate: Value) -> Result<bool, EvalError> {
     let is_hidden = |value: &Value| matches!(value, Value::Secret(_) | Value::Password(_));
     if is_hidden(needle) || is_hidden(&candidate) {
@@ -1680,8 +1518,6 @@ fn equals_list_value(needle: &Value, candidate: Value) -> Result<bool, EvalError
     ))
 }
 
-/// An ENUM value is a place in the list of its type. Without the names, `NOT IN`
-/// would select every row.
 fn refuse_unnamed_variant(left: &Value, right: &Value) -> Result<(), EvalError> {
     let is_variant = |value: &Value| matches!(value, Value::EnumValue(_));
     if is_variant(left) == is_variant(right) {
@@ -1694,7 +1530,6 @@ fn refuse_unnamed_variant(left: &Value, right: &Value) -> Result<(), EvalError> 
     })
 }
 
-/// Text next to a number, as the number that it says.
 fn text_beside_number(number: &Value, value: Value) -> Value {
     let read = match (number, &value) {
         (
@@ -1791,16 +1626,12 @@ mod tests {
 
     #[test]
     fn contains_descends_into_json_object_values() {
-        // A derived component-detections array (#1275): CONTAINS must find
-        // a label nested inside the object elements, not just top-level
-        // array strings.
         let detections = br#"[{"label":"person","confidence":0.9,"bbox":[0,0,1,1]},
                               {"label":"car","confidence":0.7,"bbox":[1,1,2,2]}]"#;
         let json = Value::Json(detections.to_vec());
         assert!(value_contains(&json, "person"));
         assert!(value_contains(&json, "car"));
         assert!(!value_contains(&json, "bicycle"));
-        // Keys are not matched — only the data.
         assert!(!value_contains(&json, "label"));
     }
 
@@ -1896,14 +1727,6 @@ mod tests {
 
     #[test]
     fn implicit_cast_triggers_for_decimal_plus_integer() {
-        // Operator catalog has +(Decimal, Decimal) -> Decimal as
-        // the only overload that survives coercion (no Decimal ->
-        // numeric implicit casts exist in the cast catalog). The
-        // spine therefore inserts an Integer -> Decimal cast on
-        // the rhs and dispatches the Decimal addition.
-        // parse_decimal scales by 10^4, so Integer(2) coerces to
-        // Decimal(20000) and Decimal(10000) + Decimal(20000) =
-        // Decimal(30000) (fixed-point 3.0000).
         let expr = binop(
             BinOp::Add,
             lit(Value::Decimal(10000)),
@@ -2014,9 +1837,6 @@ mod tests {
 
     #[test]
     fn implicit_cast_promotes_integer_to_float_for_float_addition() {
-        // The catalog has +(Integer, Float) -> Float as a direct
-        // entry, so no actual coercion is inserted, but the result
-        // must still be Float.
         let expr = binop(BinOp::Add, lit(Value::Integer(2)), lit(Value::Float(0.5)));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Float(2.5));

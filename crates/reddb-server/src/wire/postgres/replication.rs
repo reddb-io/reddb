@@ -1,4 +1,3 @@
-//! Startup and introspection of a PostgreSQL logical replication connection.
 pub(super) mod output;
 mod subscription_catalog;
 use super::protocol::{write_frame, BackendMessage, ColumnDescriptor, PgWireError, StartupParams};
@@ -240,7 +239,6 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
         return Ok(true);
     }
     if norm == "show data_directory_mode" {
-        // libpq uses this mode to choose restrictive permissions for local output files.
         rows(
             stream,
             &["data_directory_mode"],

@@ -1,5 +1,3 @@
-//! Time-series DDL execution
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -22,8 +20,6 @@ thread_local! {
     static TIME_BLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// How many values wait in memory while the rows are sorted into time blocks,
-/// 16 bytes each. A single block may have more.
 const TIME_BLOCK_BUFFER_POINTS: usize = 1 << 20;
 
 #[cfg(test)]
@@ -36,8 +32,6 @@ pub(super) fn verified_projection_full_scans_for_test() -> u64 {
     VERIFIED_PROJECTION_FULL_SCANS.with(std::cell::Cell::get)
 }
 
-/// Sorting a block can reorder additions. Prove that every subset sum is
-/// exact by bounding the absolute sum in common power-of-two units.
 struct ExactSumBound {
     scale: f64,
     units: f64,
@@ -86,7 +80,6 @@ impl ExactSumBound {
             scaled *= 2.0;
             self.units *= 2.0;
         }
-        // 2^53 itself is out: larger whole numbers are rounded to it.
         if scaled >= (1u64 << 53) as f64 - self.units {
             return false;
         }
@@ -142,11 +135,6 @@ impl RedDBRuntime {
                 .snapshot()
                 .set_collection_default_ttl_ms(&query.name, ttl_ms);
         }
-        // CREATE HYPERTABLE declares the collection as a Table so
-        // INSERT goes through the row path (which now includes
-        // automatic chunk routing). Plain CREATE TIMESERIES keeps
-        // the native TimeSeries contract with its metric/value/tags
-        // column convention.
         let contract = if query.hypertable.is_some() {
             hypertable_collection_contract(query)
         } else {
@@ -193,9 +181,6 @@ impl RedDBRuntime {
             .snapshot()
             .persist_metadata()
             .map_err(|e| RedDBError::Internal(e.to_string()))?;
-        // Issue #120 — surface timeseries / hypertable in the
-        // schema-vocabulary. The hypertable variant carries the
-        // declared time column.
         let columns: Vec<String> = query
             .hypertable
             .as_ref()
@@ -275,9 +260,6 @@ impl RedDBRuntime {
         }
         self.publish_collection_drop(&query.name)?;
         self.clear_sealed_timeseries(&query.name)?;
-        // Remove from the hypertable registry before dropping the
-        // underlying collection — the registry lookup is cheap and
-        // staying consistent is the point of having a separate call.
         let _ = self
             .inner
             .db
@@ -303,8 +285,6 @@ impl RedDBRuntime {
             .snapshot()
             .persist_metadata()
             .map_err(|e| RedDBError::Internal(e.to_string()))?;
-        // Issue #120 — invalidate the schema-vocabulary entry for the
-        // dropped timeseries / hypertable.
         self.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::DropCollection {
                 collection: query.name.clone(),
@@ -317,27 +297,11 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Seal every still-open chunk of a hypertable, routing each seal
-    /// through [`seal_chunk_with_config`](crate::storage::timeseries::chunk::seal_chunk_with_config)
-    /// — the production caller PRD #850 lacked (#911). For a collection
-    /// whose contract carries `analytical_storage.columnar = true`, the
-    /// chunk's rows are materialised from the entity store into a
-    /// `TimeSeriesChunk`, sealed columnar, and the resulting RDCC
-    /// `ColumnBlock` recorded in `ChunkMeta.columnar_page` (bytes stashed
-    /// for read-back). Columnar-eligible chunks below the projection size
-    /// floor stay open and are picked up by a later seal once they grow.
-    /// Opted-out chunks fall to the row seal and `columnar_page` stays
-    /// `None`. Returns the number of chunks sealed columnar.
     pub fn seal_hypertable_chunks(&self, collection: &str) -> RedDBResult<usize> {
         self.seal_hypertable_chunks_internal(collection, usize::MAX, true)
             .map(|outcome| outcome.columnar_chunks_sealed)
     }
 
-    /// Earlier versions kept a hypertable in the metadata after `DROP TABLE`.
-    /// Forget it when the name is free, or when `CREATE TABLE` made a new table
-    /// with it: only that statement saves a table definition before the first
-    /// `ALTER TABLE`. The rows of the new table stay. In every other case the
-    /// hypertable stays too.
     pub(super) fn forget_dropped_hypertables(&self) {
         let db = self.db();
         let hypertables = db.hypertables();
@@ -417,8 +381,6 @@ impl RedDBRuntime {
             .windows(2)
             .all(|pair| pair[0].end_ns_exclusive <= pair[1].id.start_ns);
 
-        // A projection can replace a SQL scan only if the entire resident
-        // collection is sealed in one stable pass over disjoint windows.
         let mut proof = (analytical.as_ref().is_some_and(|cfg| cfg.columnar)
             && !manager.has_backing()
             && chunks.len() <= max_chunks
@@ -450,7 +412,6 @@ impl RedDBRuntime {
             .filter(|meta| !meta.sealed && Some(meta.id.start_ns) != tail_chunk_start)
             .collect();
         while !pending.is_empty() && outcome.chunks_sealed < max_chunks {
-            // A row can belong to two windows if they overlap.
             let size = if disjoint {
                 pending.len().min(max_chunks - outcome.chunks_sealed)
             } else {
@@ -527,7 +488,6 @@ impl RedDBRuntime {
                     }
                 }
                 locations = pages.write(&blocks, &[])?;
-                // The registry shows them to others from here on.
                 pages.offer();
             }
             let mut locations = locations.into_iter();
@@ -538,7 +498,6 @@ impl RedDBRuntime {
                 };
                 match routed {
                     crate::storage::timeseries::chunk::SealedChunkStorage::Columnar(bytes) => {
-                        // Without a paged file there is no page.
                         let page = locations.next().unwrap_or_else(|| {
                             let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
                             crate::storage::engine::PageLocation::new(0, 0, length)
@@ -582,9 +541,6 @@ impl RedDBRuntime {
         Ok(outcome)
     }
 
-    /// A checkpoint can replace the resident segments with an immutable
-    /// backing. At boot the WAL can have changed rows since the block was
-    /// written. Neither page locations nor row counts alone prove equivalence.
     pub(super) fn revalidate_sealed_projections(&self) -> bool {
         #[cfg(test)]
         REVALIDATE_SEALED_PROJECTIONS_CALLS.with(|c| c.set(c.get().saturating_add(1)));
@@ -642,9 +598,6 @@ impl RedDBRuntime {
         changed
     }
 
-    /// The seal of an older version has no value types, so a SUM over whole
-    /// numbers reads the rows. The first one asks for this: read them once in
-    /// the background, with no lock held, and save the types with the seal.
     pub(super) fn find_wanted_value_types(&self, stopped: &std::sync::atomic::AtomicBool) {
         let db = self.db();
         let registry = db.hypertables();
@@ -663,7 +616,6 @@ impl RedDBRuntime {
                 }
             }
         }
-        // A server that may not write finds them again after a restart.
         if found
             && self
                 .check_write(super::write_gate::WriteKind::Maintenance)
@@ -675,9 +627,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// The value types of exactly the rows that `projection` describes. They
-    /// are read from its immutable base, so a change of the table meanwhile
-    /// can't make the answer wrong: it needs another projection anyway.
     fn sealed_value_types(
         &self,
         name: &str,
@@ -709,9 +658,6 @@ impl RedDBRuntime {
         (read == projection.rows).then(|| sum.types())
     }
 
-    /// Read-only snapshot of hypertable zone-map block pruning and projection
-    /// cache counters for Prometheus `/metrics` exposition (`B-113`):
-    /// `(zone_blocks_total, zone_blocks_candidate_total, projection_hits, projection_rebuilds)`.
     pub(crate) fn hypertable_metrics_counters(&self) -> (u64, u64, u64, u64) {
         let snap = hypertable_block_cache::telemetry_snapshot();
         (
@@ -722,9 +668,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// Count this hypertable's chunks that were sealed columnar — i.e.
-    /// whose `ChunkMeta.columnar_page` is set (#911). Lets a caller assert
-    /// the columnar arm fired without exposing the registry's chunk type.
     pub fn columnar_chunk_count(&self, collection: &str) -> usize {
         self.inner
             .db
@@ -736,11 +679,6 @@ impl RedDBRuntime {
             .count()
     }
 
-    /// Read back a columnar-sealed chunk's points over `[start_ns, end_ns]`
-    /// (inclusive) via the #856 column-block range scan, decoding the RDCC
-    /// `ColumnBlock` recorded by [`seal_hypertable_chunks`](Self::seal_hypertable_chunks).
-    /// `None` when the chunk was not sealed columnar (or its bytes are not
-    /// RAM-resident). Points come back as `(timestamp_ns, value)`.
     pub fn columnar_chunk_points(
         &self,
         collection: &str,
@@ -802,25 +740,6 @@ impl RedDBRuntime {
         crate::storage::timeseries::chunk::query_column_block_value_eq(&bytes, target).ok()
     }
 
-    /// Read-bridge (#861): read every point of `collection` in the
-    /// inclusive range `[start_ns, end_ns]`, dispatching **per chunk** on
-    /// its storage format so row-stored and columnar (`RDCC`) chunks
-    /// coexist after `COLUMNAR` is enabled — with no mass rewrite of the
-    /// pre-existing row data.
-    ///
-    /// Each chunk's [`ChunkMeta::format`](crate::storage::timeseries::ChunkMeta::format)
-    /// is the format-version gate:
-    /// - [`ChunkFormat::ColumnarV1`] → decode the chunk's RDCC `ColumnBlock`
-    ///   through the granule-pruned column-block range scan, after
-    ///   confirming the block's embedded `format_version` is one this build
-    ///   understands ([`peek_column_block_version`]).
-    /// - [`ChunkFormat::Row`] → materialise the chunk's rows from the
-    ///   entity/row store, the same reader the seal sources from.
-    ///
-    /// Points come back merged and timestamp-ordered, so a caller sees one
-    /// logical series regardless of how each chunk is physically stored.
-    /// Chunk windows are disjoint, so a columnar chunk is read only through
-    /// its RDCC block and never double-counted via the row path.
     pub fn read_bridge_points(
         &self,
         collection: &str,
@@ -836,8 +755,6 @@ impl RedDBRuntime {
         let registry = db.hypertables();
         let spec = registry.get(collection);
 
-        // Shared column blocks have no branch lineage or MVCC stamps. Read
-        // canonical versions instead, including chunks sealed before opt-in.
         if self.vcs_is_versioned(collection)? {
             let mut points: Vec<_> = self
                 .scan_collection(collection, None, usize::MAX)?
@@ -865,20 +782,14 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let mut out: Vec<(u64, f64)> = Vec::new();
         for meta in registry.show_chunks(collection) {
-            // Skip chunks whose observed window cannot intersect the query.
-            // An empty chunk has min_ts_ns == u64::MAX, so it is skipped.
             if meta.max_ts_ns < start_ns || meta.min_ts_ns > end_ns {
                 continue;
             }
             match meta.format() {
                 ChunkFormat::ColumnarV1 => {
-                    // RDCC reader. Bytes may be absent post-restart (pending
-                    // the durable page-write bridge); nothing to read then.
                     let Some(bytes) = registry.columnar_block(&meta.id) else {
                         continue;
                     };
-                    // Format-version gate: reject a block this build cannot
-                    // read rather than mis-decode it.
                     match peek_column_block_version(&bytes) {
                         Some(COLUMN_BLOCK_VERSION_V1) => {}
                         Some(v) => {
@@ -903,9 +814,6 @@ impl RedDBRuntime {
                     out.extend(scan.points.iter().map(|p| (p.timestamp_ns, p.value)));
                 }
                 ChunkFormat::Row => {
-                    // Row reader: materialise the chunk window, then filter
-                    // to the inclusive query range (mirrors the columnar
-                    // scan's `[start_ns, end_ns]` contract).
                     let Some(manager) = store.get_collection(collection) else {
                         continue;
                     };
@@ -924,8 +832,6 @@ impl RedDBRuntime {
     }
 }
 
-// query_all only sees resident segments. A checkpoint can move a series
-// dictionary or a tag posting to the paged base while newer rows stay resident.
 fn series_catalog_rows(
     manager: &crate::storage::SegmentManager,
     matches: impl Fn(&UnifiedEntity) -> bool,
@@ -942,13 +848,6 @@ fn series_catalog_rows(
     Ok(rows)
 }
 
-/// Per-batch cache for [`intern_timeseries_series`] used inside
-/// `LogicalChangeApplier::apply_batch` while `store.vault_publication_lock` is
-/// already held for the entire batch.
-///
-/// Turns O(N * S) full scans of `red.timeseries.series` + O(S * K * T) full
-/// scans of `red.timeseries.tag_index` + O(S) full scans of `red.config` into
-/// O(1) hash lookups after a single lazy scan per collection.
 #[derive(Default)]
 pub(crate) struct TimeseriesBatchInterner {
     collections: HashMap<String, CollectionSeriesCache>,
@@ -1176,13 +1075,6 @@ impl TimeseriesBatchInterner {
     }
 }
 
-/// Live in-memory `red.timeseries.series` dictionary cache stored on
-/// [`crate::storage::unified::UnifiedStore`] (B-23).
-///
-/// Self-validated by `stamp` (`ConfigStamp` of `red.timeseries.series`) so any
-/// external mutation, drop, delete, rollback, checkpoint, or WAL replay
-/// automatically invalidates it. Existing-series lookups hit the read lock in
-/// O(1) without touching `vault_publication_lock` or scanning the collection.
 pub(crate) struct TimeseriesSeriesCache {
     generation: Arc<()>,
     stamp: crate::storage::unified::store::ConfigStamp,
@@ -1342,8 +1234,6 @@ pub(super) fn intern_timeseries_insert(
         &encoded
     };
 
-    // Fast path (B-23): existing series lookup under read lock only — zero
-    // `vault_publication_lock` contention and zero `red.timeseries.series` scans.
     if let Some(manager) = store.get_collection(TIMESERIES_SERIES_COLLECTION) {
         let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
         if let Some(cache) = store.timeseries_series_cache.read().as_ref() {
@@ -1376,12 +1266,9 @@ pub(super) fn intern_timeseries_insert(
         .get_collection(TIMESERIES_SERIES_COLLECTION)
         .ok_or_else(|| RedDBError::Internal("timeseries series dictionary missing".to_string()))?;
 
-    // Replay already holds this reentrant lock. A separate dictionary lock
-    // would invert the order when a local insert publishes the new series.
     let _publication = store.vault_publication_lock.lock();
     let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
 
-    // Ensure the cache matches the current `red.timeseries.series` stamp.
     let (next_id, current_count) = {
         let mut cache_guard = store.timeseries_series_cache.write();
         let needs_rebuild = cache_guard
@@ -1447,8 +1334,6 @@ pub(super) fn intern_timeseries_insert(
 
     maintain_timeseries_tag_index(store, collection, series_id, tags)?;
 
-    // Update cache in-place and advance its stamp to match the post-insert
-    // state so the very next point hits the O(1) read-lock fast path.
     let post_stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
     let mut cache_guard = store.timeseries_series_cache.write();
     if let Some(cache) = cache_guard.as_mut() {
@@ -1573,8 +1458,6 @@ fn maintain_timeseries_tag_index(
                 manager
                     .update(entity.clone())
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                // The segment update alone disappears on crash. Capture the
-                // expanded posting list in the same WAL as the new series.
                 store
                     .persist_entity_refs_to_pager_wal_only(
                         TIMESERIES_TAG_INDEX_COLLECTION,
@@ -1748,9 +1631,6 @@ fn lookup_timeseries_tag_index(
     tag_key: &str,
     tag_values: &[String],
 ) -> Option<HashSet<u64>> {
-    // Legacy postings may contain only the first series for a shared tag.
-    // There is no completeness marker. Derive candidates once per predicate
-    // from the dictionary, including its paged base, without rewriting it.
     let wanted = tag_values
         .iter()
         .map(String::as_str)
@@ -1873,7 +1753,6 @@ fn set_row_field(row: &mut crate::storage::RowData, name: &str, value: Value) {
     }
 }
 
-/// Ordinary rows and already hydrated points require no owned entity copy.
 pub(crate) fn hydrate_timeseries_entity_ref<'a>(
     store: &crate::storage::unified::UnifiedStore,
     entity: &'a UnifiedEntity,
@@ -1897,12 +1776,8 @@ pub(crate) fn hydrate_timeseries_entity_ref<'a>(
     std::borrow::Cow::Owned(hydrated)
 }
 
-/// The most series whose tags a thread keeps.
 const KEPT_SERIES_MAX: usize = 4096;
 
-/// The tags of a stored point, which keeps only the number of its series.
-/// `None` when that series is not known. A condition is tested row by row, so
-/// the answers are kept until the list of series changes.
 pub(crate) fn kept_series_tags(
     store: &crate::storage::unified::UnifiedStore,
     collection: &str,
@@ -1922,8 +1797,6 @@ pub(crate) fn kept_series_tags(
     }
 
     let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
-    // In this order: a checkpoint empties the list first and then raises the
-    // number, both under one lock.
     let revisions = SeriesRevision::of(&manager);
     let known = KEPT.with_borrow_mut(|kept| {
         if !kept.as_ref().is_some_and(|kept| {
@@ -1952,9 +1825,6 @@ pub(crate) fn kept_series_tags(
     Some(tags)
 }
 
-/// Load `series_id -> tags` for a single time-series collection in one pass
-/// over `red.timeseries.series` so snapshot/digest/replication paths avoid
-/// O(N * S) full dictionary scans.
 pub(crate) fn load_timeseries_series_tags_map(
     store: &crate::storage::unified::UnifiedStore,
     collection: &str,
@@ -2092,8 +1962,6 @@ fn value_as_usize(value: &Value) -> Option<usize> {
     usize::try_from(value).ok()
 }
 
-/// The timestamp, the row and the value of one stored point. `time_col` names
-/// the time axis; the value column follows the `value` convention.
 fn stored_point<'a>(
     entity: &'a UnifiedEntity,
     time_col: &str,
@@ -2109,9 +1977,6 @@ fn stored_point<'a>(
     }
 }
 
-/// Materialise `(timestamp_ns, value)` rows from the entity/row store for
-/// the half-open chunk window `[start, end)`, timestamp-ordered. The
-/// read-bridge serves row-stored chunks through it (#861).
 fn materialize_row_points(
     manager: &crate::storage::unified::SegmentManager,
     time_col: &str,
@@ -2119,8 +1984,6 @@ fn materialize_row_points(
     end: u64,
 ) -> RedDBResult<Vec<(u64, f64)>> {
     let mut points = Vec::new();
-    // The same reconciled base + overlay stream as a SQL scan. query_all
-    // only visits resident segments after a paged checkpoint.
     manager.try_for_each_entity(usize::MAX, |entity| {
         if let Some((ts, _, value)) = stored_point(entity, time_col) {
             if (start..end).contains(&ts) {
@@ -2139,14 +2002,6 @@ enum TimeBlock<T> {
     NextRead,
 }
 
-/// Read the rows once and call `build` with the timestamp-ordered points of
-/// each block. `metas` are in time order and do not overlap.
-///
-/// Rows usually arrive in time order, so a block is built and its points are
-/// released as soon as it has the rows that its counter promises. Only a few
-/// blocks wait in memory. If more than `buffer_points` values wait, the newest
-/// blocks are left for another read. Returns how many reads it took; `observe`
-/// sees every row exactly once only if it took one.
 fn build_time_blocks<T>(
     manager: &crate::storage::unified::SegmentManager,
     time_col: &str,
@@ -2171,7 +2026,6 @@ fn build_time_blocks<T>(
         let mut waiting = 0;
         let mut limit = buffer_points;
         let mut failed = None;
-        // The same reconciled base + overlay stream as a SQL scan.
         manager.try_for_each_entity(usize::MAX, |entity| {
             let Some((ts, row, value)) = stored_point(entity, time_col) else {
                 return true;
@@ -2186,9 +2040,7 @@ fn build_time_blocks<T>(
             }
             let points = match &mut blocks[index] {
                 TimeBlock::Reading(points) => points,
-                // An earlier read has all its rows.
                 TimeBlock::Built(_) if reads > 1 => return true,
-                // It has more rows than its counter says.
                 block => {
                     *block = TimeBlock::NextRead;
                     return true;
@@ -2199,8 +2051,6 @@ fn build_time_blocks<T>(
             }
             points.push((ts, value.unwrap_or(0.0)));
             waiting += 1;
-            // Another read builds a block only at its end: the counter of a
-            // block that is read again can be wrong.
             if reads == 1 && points.len() as u64 == meta.row_count {
                 waiting -= points.len();
                 match build(meta, std::mem::take(points)) {
@@ -2215,7 +2065,6 @@ fn build_time_blocks<T>(
                     TimeBlock::Reading(points) if !points.is_empty() => Some((points.len(), block)),
                     _ => None,
                 });
-                // The oldest one stays, so that every read builds a block.
                 open.next();
                 match open.next_back() {
                     Some((points, block)) => {
@@ -2254,8 +2103,6 @@ fn build_time_blocks<T>(
     Ok((blocks.collect(), reads))
 }
 
-// A seal is valid only for the exact verified primary image, row layout,
-// query semantics and ordered blocks (including their pruning marks).
 fn projection_seal(
     image: (u32, [u8; 32]),
     spec: &crate::storage::timeseries::HypertableSpec,
@@ -2266,8 +2113,6 @@ fn projection_seal(
     let mut hash = blake3::Hasher::new_derive_key("RedDB paged SQL projection v1");
     hash.update(&image.0.to_le_bytes());
     hash.update(&image.1);
-    // Paged records carry their own names. The manager's inferred column
-    // cache is populated by writes and can be empty on a clean reopen.
     hash.update(&contract.version.to_le_bytes());
     hash.update(&(contract.declared_columns.len() as u64).to_le_bytes());
     let fields = contract
@@ -2309,8 +2154,6 @@ fn projection_seal(
     })
 }
 
-/// Pin the same source throughout validation. Only a full comparison can
-/// issue a new seal. Old databases and unverified trees take that path too.
 fn verified_projection(
     runtime: &RedDBRuntime,
     registry: &crate::storage::timeseries::HypertableRegistry,
@@ -2382,7 +2225,6 @@ fn verified_projection(
         proof.writer_range = None;
         proof.sum_exact = true;
     }
-    // Only a miss needs scratch for the source pairs, chunk and codec buffers.
     #[cfg(test)]
     VERIFIED_PROJECTION_FULL_SCANS.with(|c| c.set(c.get().saturating_add(1)));
     hypertable_block_cache::note_projection_rebuild();
@@ -2473,8 +2315,6 @@ fn verified_projection(
     Some((proof, seal))
 }
 
-/// Read a row field as a non-negative `u64` timestamp, accepting the
-/// integer shapes the INSERT path stores for a time column (#911).
 fn field_as_u64(value: &Value) -> Option<u64> {
     match value {
         Value::Integer(n) | Value::BigInt(n) | Value::Timestamp(n) if *n >= 0 => Some(*n as u64),
@@ -2483,7 +2323,6 @@ fn field_as_u64(value: &Value) -> Option<u64> {
     }
 }
 
-/// Read a row field as `f64` for the columnar value column (#911).
 fn field_as_f64(value: &Value) -> Option<f64> {
     match value {
         Value::Float(f) => Some(*f),
@@ -2614,11 +2453,6 @@ fn remove_timeseries_tag_index(store: &crate::storage::unified::UnifiedStore, co
     }
 }
 
-/// Build the contract's [`AnalyticalStorageConfig`] for the automatic
-/// projection policy. `time_key` is the column carrying the time axis —
-/// the hypertable's declared time column, or the timeseries `timestamp`
-/// convention. `None` means the collection explicitly opted out and keeps
-/// the row engine.
 fn analytical_storage_for(
     columnar: bool,
     time_key: &str,
@@ -2644,10 +2478,6 @@ fn hypertable_collection_contract(
         name: query.name.clone(),
         description: None,
         description_generated: false,
-        // Table model — rows go through the normal INSERT path,
-        // which now calls HypertableRegistry::route after each row
-        // lands. Hypertable-specific behaviour (chunk bounds, TTL
-        // sweeps) lives on the registry, not the contract.
         declared_model: crate::catalog::CollectionModel::TABLE,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
@@ -2668,9 +2498,6 @@ fn hypertable_collection_contract(
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
-        // Hypertable data is conceptually immutable once the chunk
-        // seals. Reject UPDATE / DELETE at parse time and give the
-        // operator a clear message instead of silent coalescing.
         append_only: true,
         subscriptions: Vec::new(),
         analytics_config: Vec::new(),
@@ -2713,23 +2540,13 @@ fn timeseries_collection_contract(
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
-        // Time-series collections are append-only by nature — the
-        // storage model forbids in-place UPDATE already, so the flag
-        // makes the catalog honest rather than changing semantics.
         append_only: true,
         subscriptions: Vec::new(),
         analytics_config: Vec::new(),
-        // `WITH SESSION_KEY <col> SESSION_GAP <duration>` from the
-        // CREATE TIMESERIES DDL becomes the default partition/gap
-        // pairing for the SESSIONIZE operator (slice 2+). Stored on
-        // the contract so a restart preserves the values without an
-        // extra metadata side-table.
         session_key: query.session_key.clone(),
         session_gap_ms: query.session_gap_ms,
         retention_duration_ms: None,
         retention_column: None,
-        // Plain timeseries store points under the `timestamp` axis
-        // convention (the `value` column carries the measurement).
         analytical_storage: analytical_storage_for(query.columnar, "timestamp"),
 
         ai_policy: None,
@@ -2743,16 +2560,6 @@ fn current_unix_ms() -> u128 {
         .as_millis()
 }
 
-/// Generation-keyed 256-row physical block fences for backed Hypertables (`B-79b`).
-///
-/// - Zero eager write/append tax: fences are learned inline during the first
-///   eligible scan or lazily on the first Top-K query.
-/// - Stores ONLY copied value-type cut metadata (never holds an `Arc` or `Weak`
-///   reference to `backing.source`, because `Arc::get_mut` requires both
-///   `strong_count == 1` and `weak_count == 0`), so `backing_is_free() == true`
-///   and incremental delta checkpoints remain completely unimpeded.
-/// - Strictly uses `i64` timestamps (never `f64`) so nanosecond timestamps
-///   around `1.7e18` never suffer precision loss.
 pub(crate) mod hypertable_block_cache {
     use crate::storage::query::planner::hypertable_pruning::{
         necessary_time_bounds, pruning_time_filter, NecessaryTimeBounds,
@@ -2774,8 +2581,6 @@ pub(crate) mod hypertable_block_cache {
     const TOPK_AUTO_DISABLE_MIN_BLOCKS: usize = 8;
     const TOPK_AUTO_DISABLE_STREAK: u32 = 2;
 
-    /// Compact 32-byte physical block summary covering up to `TS_BLOCK_ROWS`
-    /// contiguous physical records in a backed Hypertable base tree.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct PhysicalTimeBlock {
         pub first_id: EntityId,
@@ -2876,8 +2681,6 @@ pub(crate) mod hypertable_block_cache {
         }
     }
 
-    /// Copied value-type cache identity for one immutable backed Hypertable cut.
-    /// Never holds `Arc` or `Weak` references to `backing.source`.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct HypertableFenceKey {
         source_addr: usize,
@@ -2970,14 +2773,10 @@ pub(crate) mod hypertable_block_cache {
     }
 
     impl TelemetrySnapshot {
-        /// Total physical time blocks evaluated across hypertable aggregate and
-        /// top-K zone-map pruning runs (`B-79` / `B-113`).
         pub(crate) fn zone_blocks_total(&self) -> u64 {
             self.agg_blocks_total.saturating_add(self.topk_blocks_total)
         }
 
-        /// Surviving candidate physical blocks scanned after zone-map skipping
-        /// (`B-79` / `B-113`).
         pub(crate) fn zone_blocks_candidate_total(&self) -> u64 {
             self.agg_blocks_total
                 .saturating_sub(self.agg_blocks_skipped)
@@ -3051,8 +2850,6 @@ pub(crate) mod hypertable_block_cache {
         }
     }
 
-    /// Derive a pruning-only [`SealedTimeFilter`] from `WHERE` (safe whenever
-    /// callers re-evaluate the full residual predicate on surviving rows).
     pub(crate) fn pruning_time_filter_for_query<'a>(
         spec: &'a HypertableSpec,
         query: &TableQuery,
@@ -3087,10 +2884,6 @@ pub(crate) mod hypertable_block_cache {
         pruning_time_filter(spec, alias, filter).map(|pf| pf.filter)
     }
 
-    /// Extract exact `i64` inclusive `[low, high]` necessary time bounds from
-    /// `filter` for block skipping. Returns `Some(None)` if the bounds are
-    /// proven empty (`low > high` or completely outside `i64`), `Some(Some((lo, hi)))`
-    /// for a non-empty `i64` window, or `None` when no safe time bound exists.
     pub(crate) fn necessary_i64_time_window(
         filter: &Filter,
         time_column: &str,
@@ -3106,8 +2899,6 @@ pub(crate) mod hypertable_block_cache {
         Some(Some((lo, hi)))
     }
 
-    /// Strictly extract an exact `i64` timestamp from `entity` without ever
-    /// converting through `f64` (preserving exact ±1 ns fidelity at `1.7e18`).
     #[inline]
     pub(crate) fn extract_exact_i64_timestamp(
         entity: &UnifiedEntity,
@@ -3139,7 +2930,6 @@ pub(crate) mod hypertable_block_cache {
         }
     }
 
-    /// Inline 256-row physical block learner used during the first eligible scan.
     pub(crate) struct HypertableFenceLearner<'a> {
         time_column: &'a str,
         blocks: Vec<PhysicalTimeBlock>,
@@ -3353,8 +3143,6 @@ pub(crate) mod hypertable_block_cache {
         arc
     }
 
-    /// Lazily build a [`HypertableBlockFence`] from an immutable pinned backing
-    /// base tree (zero eager write tax; called on cache miss for Top-K).
     pub(crate) fn get_or_build_fence_for_topk(
         table_name: &str,
         time_column: &str,
@@ -3388,7 +3176,6 @@ pub(crate) mod hypertable_block_cache {
         )))
     }
 
-    /// Coalesced physical ID ranges selected by a time window `[low_ts, high_ts]`.
     pub(crate) struct WindowedBlockPlan {
         pub spans: Vec<(EntityId, EntityId)>,
         pub counted_rows: u64,
@@ -3397,8 +3184,6 @@ pub(crate) mod hypertable_block_cache {
         pub skipped_blocks: usize,
     }
 
-    /// Pre-committed admission gate (`4 * intersected <= 3 * total`) and
-    /// adjacent-block range coalescing for windowed `GROUP BY` scans.
     pub(crate) fn plan_windowed_block_spans(
         fence: &HypertableBlockFence,
         low_ts: i64,
@@ -3497,7 +3282,6 @@ mod hydration_tests {
                 )
                 .unwrap();
             assert_eq!(posted_ids(&runtime), [0, 1]);
-            // Reproduce an old file with only the first posting persisted.
             let store = runtime.db().store();
             store
                 .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
@@ -3555,7 +3339,6 @@ mod hydration_tests {
             let runtime = open();
             runtime.execute_query("CREATE TIMESERIES latency").unwrap();
             if cluster {
-                // Keep only the schema in the checkpoint and recover both points from WAL.
                 runtime.checkpoint().unwrap();
             }
             runtime
@@ -3816,15 +3599,12 @@ mod hydration_tests {
 
         let id_a = intern_timeseries_series(&store, "cpu", "usage", &tags_a).unwrap();
         assert_eq!(id_a, 0);
-        // Second call must hit the live cache and return the same ID.
         assert_eq!(
             intern_timeseries_series(&store, "cpu", "usage", &tags_a).unwrap(),
             0
         );
         assert!(store.timeseries_series_cache.read().is_some());
 
-        // External write bypassing `intern_timeseries_series` (e.g. batch replay)
-        // must move `ConfigStamp` and force cache rebuild automatically.
         let mut batch = TimeseriesBatchInterner::default();
         let id_b = batch.intern(&store, "cpu", "usage", &tags_b).unwrap();
         assert_eq!(id_b, 1);
@@ -3833,7 +3613,6 @@ mod hydration_tests {
             1
         );
 
-        // Removing the dictionary invalidates the cache so IDs start fresh at 0.
         remove_timeseries_series_dictionary(&store, "cpu");
         assert!(store.timeseries_series_cache.read().is_none());
         let id_after_drop = intern_timeseries_series(&store, "cpu", "usage", &tags_b).unwrap();
@@ -4001,8 +3780,8 @@ mod hydration_tests {
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
 
-        const CHUNK_NS: u64 = 1_000_000_000; // 1s chunks
-        const PERIOD_NS: u64 = 1_000_000; // 1ms ticks
+        const CHUNK_NS: u64 = 1_000_000_000;
+        const PERIOD_NS: u64 = 1_000_000;
         const BASE_NS: u64 = 1_700_000_000 * CHUNK_NS;
 
         let mut all_points: Vec<(u64, f64)> = Vec::new();
@@ -4011,12 +3790,9 @@ mod hydration_tests {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            (seed % 41) as i64 - 20 // ±20 ns jitter around 1ms period
+            (seed % 41) as i64 - 20
         };
 
-        // 2 chunks × 200 jittered points = 400 rows (triggers multi-block morsel path too).
-        // Start each chunk 10 periods after the chunk boundary so ±20 ns jitter stays
-        // strictly inside `[chunk_base, chunk_base + CHUNK_NS)`.
         for chunk_idx in 0..2u64 {
             let chunk_base = BASE_NS + chunk_idx * CHUNK_NS + 10 * PERIOD_NS;
             for i in 0..200u64 {
@@ -4073,7 +3849,6 @@ mod hydration_tests {
                 "expected active SqlProjection after sealing all chunks"
             );
 
-            // Derived clock proofs must be resident and charged into IndexMemory.
             let proof_bytes = rt.db().hypertables().clock_proof_bytes_in_use();
             assert!(
                 proof_bytes > 0,
@@ -4087,14 +3862,13 @@ mod hydration_tests {
 
             let before = ts_clock_count_stats_snapshot();
 
-            // Tick-aligned, cross-chunk, reversed, and SUM queries must match oracle 100%.
             let windows = [
                 (BASE_NS + 10 * PERIOD_NS, BASE_NS + 90 * PERIOD_NS - 1),
                 (
                     BASE_NS + 50 * PERIOD_NS,
                     BASE_NS + CHUNK_NS + 120 * PERIOD_NS - 1,
                 ),
-                (BASE_NS + 100 * PERIOD_NS, BASE_NS + 20 * PERIOD_NS), // reversed
+                (BASE_NS + 100 * PERIOD_NS, BASE_NS + 20 * PERIOD_NS),
             ];
             for (lo, hi) in windows {
                 let res = rt
@@ -4115,7 +3889,6 @@ mod hydration_tests {
                 "expected One-Bit Clock proof to resolve SQL COUNT(*) without LZ4 decode: before={before:?} after={after_clock:?}"
             );
 
-            // SUM(value) stays strictly on stock exact path (unchanged order/semantics).
             let (sum_lo, sum_hi) = (BASE_NS + 10 * PERIOD_NS, BASE_NS + 90 * PERIOD_NS - 1);
             let sum_res = rt
                 .execute_query(&format!(
@@ -4137,7 +3910,6 @@ mod hydration_tests {
                 oracle_sum(sum_lo, sum_hi)
             );
 
-            // Rollback switch (`REDDB_DISABLE_TS_CLOCK_COUNT=1` equivalent) bypasses clock path cleanly.
             {
                 let _disabled = ScopedTsClockCountOverride::force(false);
                 let snap_pre = ts_clock_count_stats_snapshot();
@@ -4163,7 +3935,6 @@ mod hydration_tests {
                 );
             }
 
-            // Independent pressure eviction drops derived proofs without breaking SqlProjection.
             let evict_before = ts_clock_count_stats_snapshot();
             let freed = rt.db().hypertables().evict_clock_proofs();
             assert_eq!(freed as u64, proof_bytes);
@@ -4178,7 +3949,6 @@ mod hydration_tests {
                 "evicting derived clock proofs must keep SqlProjection intact"
             );
 
-            // Query still succeeds via stock LZ4 fallback after eviction.
             let res_after_evict = rt
                 .execute_query(&format!(
                     "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {} AND ts <= {}",
@@ -4197,7 +3967,6 @@ mod hydration_tests {
             rt.checkpoint().expect("checkpoint sealed hypertable");
         }
 
-        // Cold reopen: verify exact counts survive restart and clock proof re-engages cleanly.
         {
             let reopened = RedDBRuntime::with_options(opts).expect("reopen sealed hypertable");
             reopened
@@ -4256,8 +4025,8 @@ mod hydration_tests {
             .with_auto_checkpoint(0);
 
         const CHUNKS: u64 = 10;
-        const CHUNK_NS: u64 = 10_000_000_000; // 10s
-        const TICKS_PER_CHUNK: u64 = 100; // 100ms ticks
+        const CHUNK_NS: u64 = 10_000_000_000;
+        const TICKS_PER_CHUNK: u64 = 100;
         const PERIOD_NS: u64 = CHUNK_NS / TICKS_PER_CHUNK;
         const DEVICES: u64 = 10;
         const BASE_NS: u64 = 1_700_000_000_000_000_000;
@@ -4316,7 +4085,6 @@ mod hydration_tests {
                 );
             }
 
-            // Range overlapping the open tail chunk must fall back cleanly to exact row count.
             let res_tail = rt
                 .execute_query(&format!(
                     "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {tail_lo} AND ts <= {tail_hi}"
@@ -4332,7 +4100,6 @@ mod hydration_tests {
                 Some(&Value::Integer(expected_tail))
             );
 
-            // GROUP BY device_id over sealed range (untyped hypertable: declared_schema == false).
             let res_group = rt
                 .execute_query(&format!(
                     "SELECT device_id, COUNT(*) AS cnt, AVG(val) AS avg_v FROM bench_ts WHERE ts >= {sealed_lo} AND ts <= {sealed_hi} GROUP BY device_id ORDER BY device_id"
@@ -4363,7 +4130,6 @@ mod hydration_tests {
                 }
             }
 
-            // Streaming Top-K DESC / ASC / OFFSET over all 10,000 rows.
             let max_ts = BASE_NS + (CHUNKS - 1) * CHUNK_NS + (TICKS_PER_CHUNK - 1) * PERIOD_NS;
             let res_desc = rt
                 .execute_query("SELECT ts, device_id, val FROM bench_ts ORDER BY ts DESC LIMIT 10")
@@ -4395,7 +4161,6 @@ mod hydration_tests {
             }
         };
 
-        // Phase 1: ingest + ordinary checkpoint() (NO manual seal_hypertable_chunks).
         {
             let rt = RedDBRuntime::with_options(opts.clone()).expect("open phase 1");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -4418,7 +4183,6 @@ mod hydration_tests {
             rt.checkpoint().expect("checkpoint seals 9 non-tail chunks");
             let after_ckpt = ts_clock_count_stats_snapshot();
 
-            // 9 older chunks sealed columnar, 10th tail chunk left open.
             assert_eq!(rt.columnar_chunk_count("bench_ts"), 9);
             assert!(
                 after_ckpt.proofs_built_total >= before_ckpt.proofs_built_total + 9,
@@ -4444,8 +4208,6 @@ mod hydration_tests {
             );
         }
 
-        // Phase 2: cold reopen must hit persisted ProjectionSeal with 0 row scans,
-        // lazily learn multi-device ClockScheduleProofs on query #1, and resolve in O(1) on query #2.
         {
             let (rt, boot_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
                 RedDBRuntime::with_options(opts.clone()).expect("cold reopen phase 2")
@@ -4477,7 +4239,6 @@ mod hydration_tests {
                 "cold reopen query #2 must resolve COUNT(*) via multi-device clock proof: before={before_warm:?} after={after_warm:?}"
             );
 
-            // Late write into sealed chunk 2 invalidates projection immediately and across reopen.
             let late_ts = BASE_NS + 2 * CHUNK_NS + 5 * PERIOD_NS;
             rt.execute_query(&format!(
                 "INSERT INTO bench_ts (ts, device_id, val) VALUES ({late_ts}, 'dev_00', 42.0)"
@@ -4495,7 +4256,6 @@ mod hydration_tests {
             rt.checkpoint().expect("checkpoint with stale sealed chunk");
         }
 
-        // Phase 3: reopen after late write into sealed chunk must reject stale block and return exact count.
         {
             let rt = RedDBRuntime::with_options(opts).expect("reopen phase 3");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -4599,7 +4359,6 @@ mod hydration_tests {
         );
     }
 
-    /// B-601: a checkpoint read the whole table again for each finished block.
     #[test]
     fn a_checkpoint_reads_the_rows_once_for_all_finished_blocks() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4621,7 +4380,6 @@ mod hydration_tests {
             rt.checkpoint().expect("checkpoint");
             assert_eq!(reads() - before, 1);
             assert_eq!(rt.columnar_chunk_count("cpu"), finished);
-            // Published only after every block matched the rows byte by byte.
             let projection = rt.db().hypertables().sql_projection("cpu");
             assert_eq!(projection.expect("projection").blocks.len(), finished);
             rt.checkpoint().expect("checkpoint without a change");
@@ -4634,7 +4392,6 @@ mod hydration_tests {
         let rt = RedDBRuntime::in_memory().expect("in_memory");
         rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '10s'")
             .expect("create");
-        // Six blocks of eight rows, one row of each block at a time.
         for i in 0..8u64 {
             for block in 0..6u64 {
                 let ts = (block * 10 + 7 - i) * 1_000_000_000;
@@ -4651,8 +4408,6 @@ mod hydration_tests {
                     .collect()
             })
             .collect();
-        // Rows in memory come in any order, so with a small buffer the number
-        // of reads differs. Every read builds at least one of the six blocks.
         for (buffer_points, wrong_counter, expected_reads) in [
             (48, false, 1..=1),
             (48, true, 2..=2),
@@ -4682,10 +4437,6 @@ mod hydration_tests {
         }
     }
 
-    /// B-588: a seal of an older version has no value types. The start and the
-    /// checkpoints trust its blocks and compare no rows. The first SUM asks
-    /// for the types of its table. Until they are found, a SUM over the blocks
-    /// is a FLOAT, as in that version.
     #[test]
     fn the_first_sum_finds_the_value_types_of_an_older_seal() {
         use reddb_engine::storage::scan_metrics::capture;
@@ -4771,7 +4522,6 @@ mod hydration_tests {
                     .expect("count");
             }
             assert!(rt.db().hypertables().take_wanted_value_types().is_empty());
-            // Nobody asked before this start, so this one has to find them.
             check(&rt, [None, None]);
             wait(&rt, "whole");
             wait(&rt, "floats");
@@ -4782,8 +4532,6 @@ mod hydration_tests {
         check(&rt, known);
     }
 
-    /// B-588: the types are read without a lock, so the table can change in
-    /// the meantime. An answer about older rows must not be used for new ones.
     #[test]
     fn value_types_read_before_a_change_are_not_used_after_it() {
         const TABLE: &str = "CREATE HYPERTABLE m TIME_COLUMN ts CHUNK_INTERVAL '1h'";
@@ -4792,7 +4540,6 @@ mod hydration_tests {
             rt.execute_query(sql)
                 .unwrap_or_else(|e| panic!("{sql}: {e}"))
         };
-        // Name, statements, checkpoint, are the old rows still the base?
         let changes: [(&str, &[&str], bool, bool); 4] = [
             ("a new row in an old block", &[ROW], false, false),
             ("a new row and a checkpoint", &[ROW], true, false),
@@ -4837,8 +4584,6 @@ mod hydration_tests {
                 db.hypertables().remember_projection_seal("m", seal);
                 db.persist_metadata().expect("metadata");
             }
-            // The second question can't use the blocks, so it reads the rows.
-            // The type can come later than the value, but never a wrong one.
             let check = |rt: &RedDBRuntime, when: &str| {
                 let ask = |filter| {
                     let answer = run(rt, &format!("SELECT SUM(value) AS s FROM m{filter}"));
@@ -4937,7 +4682,6 @@ mod hydration_tests {
         assert_eq!(stats["shadow_checks"].as_u64(), Some(0));
         assert_eq!(stats["hits"].as_u64(), Some(0));
 
-        // Exact COUNT(DISTINCT) must return exact cardinality (30) untouched.
         let cd = rt
             .execute_query(&format!(
                 "SELECT COUNT(DISTINCT user_id) AS d FROM ts_ref WHERE series = 0 AND ts >= {BASE} AND ts < {}",
@@ -4972,7 +4716,6 @@ mod hydration_tests {
             }
         }
 
-        // Control 1: pairs-only visits (each series visited only 2 consecutive steps -> NEVER admitted).
         for step in 0u64..8 {
             let pair = ((step / 2) * 2) as i64;
             let lo = BASE + step * 15_000_000_000;
@@ -4995,8 +4738,6 @@ mod hydration_tests {
         assert_eq!(pair_stats["admissions"].as_u64(), Some(0));
         assert_eq!(pair_stats["hits"].as_u64(), Some(0));
 
-        // Control 2: stable (0, 1) + exploratory series changing every 2 steps.
-        // Only (0, 1) must be admitted on step 2 (3rd tick), exploratory series NEVER admitted!
         rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
             .expect("reset");
         for step in 0u64..8 {
@@ -5042,19 +4783,15 @@ mod hydration_tests {
         rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable cache");
 
-        // Source 1: CREATE TIMESERIES (native columns timestamp, metric, value).
         rt.execute_query("CREATE TIMESERIES ts_native")
             .expect("ts_native");
-        // Source 2: CREATE HYPERTABLE (append-only + late arrivals).
         rt.execute_query("CREATE HYPERTABLE ts_hyper TIME_COLUMN ts CHUNK_INTERVAL '1h'")
             .expect("ts_hyper");
-        // Source 3: Mutable CREATE TABLE (supports late arrivals + UPDATE + DELETE).
         rt.execute_query(
             "CREATE TABLE ts_mutable (id INT PRIMARY KEY, series INT, ts BIGINT, val BIGINT)",
         )
         .expect("ts_mutable");
 
-        // Seed 6 minutes across 2 series (4 rows/min per series = 15s apart).
         let mut id = 1i64;
         for m in 0u64..6 {
             for q in 0u64..4 {
@@ -5078,8 +4815,6 @@ mod hydration_tests {
             }
         }
 
-        // Verify shadow mode (0 divergences!) and candidate opt_in mode exact parity with raw SQL
-        // across steady advances, late arrivals, and mutable UPDATE/DELETE corrections!
         for mode in ["shadow", "opt_in"] {
             rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
                 .expect("reset");
@@ -5094,7 +4829,6 @@ mod hydration_tests {
                 let lo = BASE + step * STEP;
                 let hi = lo + WIN;
 
-                // On step 4: inject late arrivals into minute 2 across all 3 sources!
                 if step == 4 {
                     let late_ts = BASE + 2 * MIN + 3_000_000_000;
                     rt.execute_query(&format!(
@@ -5112,7 +4846,6 @@ mod hydration_tests {
                     id += 1;
                 }
 
-                // On step 6: apply destructive UPDATE + DELETE corrections on mutable table!
                 if step == 6 && mode == "shadow" {
                     rt.execute_query("UPDATE ts_mutable SET val = val + 50 WHERE id = 17")
                         .expect("update mutable");
@@ -5159,7 +4892,6 @@ mod hydration_tests {
 
                 assert_eq!(r_native.get("n"), r_hyper.get("n"));
                 assert_eq!(r_native.get("av"), r_hyper.get("av"));
-                // Native TimeSeries stores `value` as Float while Hypertable BIGINT is Integer.
                 let as_f64 = |v: Option<&Value>| match v {
                     Some(Value::Integer(n)) => Some(*n as f64),
                     Some(Value::Float(f)) => Some(*f),
@@ -5203,7 +4935,6 @@ mod hydration_tests {
             }
         }
 
-        // Cross-check final window of `ts_mutable` in `opt_in` vs `off` (raw reference).
         let final_lo = BASE + 7 * STEP;
         let final_hi = final_lo + WIN;
         let check_sql = format!(
@@ -5246,7 +4977,6 @@ mod hydration_tests {
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2")
             .expect("slots=2");
 
-        // 1. Collection with default TTL must ALWAYS fail closed (`fallback = true`, `served = "raw"`).
         rt.execute_query("CREATE TIMESERIES ts_ttl RETENTION 1h")
             .expect("create ts_ttl");
         rt.execute_query(&format!(
@@ -5267,7 +4997,6 @@ mod hydration_tests {
             assert_eq!(out["source_revision_confirmed"].as_bool(), Some(false));
         }
 
-        // 2. Active explicit BEGIN transaction must ALWAYS fail closed (`fallback = true`).
         rt.execute_query("CREATE TABLE ts_tx (series INT, ts BIGINT, val BIGINT)")
             .expect("create ts_tx");
         for s in 0..3i64 {
@@ -5292,7 +5021,6 @@ mod hydration_tests {
         assert_eq!(tx_out["fallback"].as_bool(), Some(true));
         rt.execute_query("ROLLBACK").expect("rollback");
 
-        // 3. Non-integer (float) values fall back cleanly to general SQL aggregate executor.
         rt.execute_query("CREATE TABLE ts_float (series INT, ts BIGINT, val DOUBLE)")
             .expect("create float");
         rt.execute_query(&format!(
@@ -5312,7 +5040,6 @@ mod hydration_tests {
             Some(&Value::Float(3.75))
         );
 
-        // 4. Bounded slot + bytes budget eviction (`2 -> 1` slots).
         rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
             .expect("reset");
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2")
@@ -5333,7 +5060,6 @@ mod hydration_tests {
         assert!(st2["active_slots"].as_u64().unwrap() <= 2);
         assert!(st2["evictions"].as_u64().unwrap() >= 1);
 
-        // Shrink budget to 1 slot -> must evict down to <= 1.
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 1")
             .expect("slots=1");
         let _ = b78_parse_json_scalar(
@@ -5357,7 +5083,6 @@ mod hydration_tests {
         rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable cache");
 
-        // 1. SQL `TS_HLL_MERGE_EVAL` register-for-register parity across all 15 precisions p4..=18.
         for p in 4u8..=18u8 {
             let out = b78_parse_json_scalar(
                 &rt,
@@ -5382,10 +5107,8 @@ mod hydration_tests {
             assert_eq!(out["estimate"].as_u64(), Some(expected.count()));
         }
 
-        // 2. HLL moving window requires explicit `hll_enabled = true` AND `>= hll_min_rows`.
         rt.execute_query("CREATE TABLE ts_hll (series INT, ts BIGINT, user_id BIGINT)")
             .expect("create ts_hll");
-        // Seed 60 rows (sparse < default 8,192 threshold).
         for m in 0u64..3 {
             let mut vals = Vec::new();
             for i in 0u64..20 {
@@ -5401,7 +5124,6 @@ mod hydration_tests {
 
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'")
             .expect("opt_in");
-        // With `hll_enabled = false` (default): must fail closed (`fallback = true`).
         let disabled_out = b78_parse_json_scalar(
             &rt,
             &format!(
@@ -5412,7 +5134,6 @@ mod hydration_tests {
         assert_eq!(disabled_out["served"].as_str(), Some("raw"));
         assert_eq!(disabled_out["fallback"].as_bool(), Some(true));
 
-        // Enable HLL with default `hll_min_rows = 8192`: sparse 60 rows must be skipped (`hll_sparse_skips > 0`).
         rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
             .expect("reset");
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.hll_enabled = true")
@@ -5436,7 +5157,6 @@ mod hydration_tests {
         assert!(sparse_stats["hll_sparse_skips"].as_u64().unwrap() >= 1);
         assert_eq!(sparse_stats["hll_hits"].as_u64(), Some(0));
 
-        // Dense HLL test: verify shadow (0 divergences) + opt_in candidate hit + exact digest match!
         rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
             .expect("reset");
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.hll_min_rows = 20")
@@ -5534,7 +5254,6 @@ mod hydration_tests {
                 .collect()
         };
 
-        // 1. Chronological + 5% late-arrival + uniform-shuffle hypertables (2,600 rows = 11 blocks).
         let mut chrono_rows: Vec<(i64, u32, i64)> = Vec::new();
         let mut late_rows: Vec<(i64, u32, i64)> = Vec::new();
         let mut shuffle_rows: Vec<(i64, u32, i64)> = Vec::new();
@@ -5544,7 +5263,6 @@ mod hydration_tests {
             late_rows.push(row);
             shuffle_rows.push(row);
         }
-        // 5% late arrivals
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         for i in 20..late_rows.len() {
             if i % 20 == 0 {
@@ -5553,7 +5271,6 @@ mod hydration_tests {
                 late_rows.swap(i, i - back);
             }
         }
-        // Uniform Fisher-Yates shuffle
         let mut srng = 0xD1B5_4A32_D192_ED03u64;
         for i in (1..shuffle_rows.len()).rev() {
             srng = srng
@@ -5589,7 +5306,6 @@ mod hydration_tests {
             seed_ht(&rt, "ht_late", &late_rows);
             seed_ht(&rt, "ht_shuf", &shuffle_rows);
 
-            // Exact ties spanning block boundaries.
             let mut tie_rows = Vec::new();
             for i in 0..1_200usize {
                 let ts = if i >= 900 {
@@ -5601,7 +5317,6 @@ mod hydration_tests {
             }
             seed_ht(&rt, "ht_ties", &tie_rows);
 
-            // Checkpoint to paged backing storage.
             rt.checkpoint().expect("checkpoint");
             assert!(
                 rt.db()
@@ -5612,7 +5327,6 @@ mod hydration_tests {
                 "ht_chrono must be backed after checkpoint"
             );
 
-            // Verify chronological Top-10 skips blocks and matches oracle for all 16 devices.
             let before = ht_cache::telemetry_snapshot();
             for dev in 0..16u32 {
                 let res = rt
@@ -5636,7 +5350,6 @@ mod hydration_tests {
                 "chronological Top-10 must prefix early-stop"
             );
 
-            // Verify 5% late arrivals match oracle for all 16 devices.
             for dev in 0..16u32 {
                 let res = rt
                     .execute_query(&format!(
@@ -5646,7 +5359,6 @@ mod hydration_tests {
                 assert_eq!(extract_pairs(&res), run_oracle(&late_rows, dev, 10));
             }
 
-            // Verify uniform shuffle auto-disables and preserves exact parity.
             let before_shuf = ht_cache::telemetry_snapshot();
             for dev in 0..6u32 {
                 let res = rt
@@ -5662,7 +5374,6 @@ mod hydration_tests {
                 "uniform shuffle must trigger Top-K auto-disable"
             );
 
-            // Verify exact ts ties across block boundaries with secondary tie-breaker.
             let tie_res = rt
                 .execute_query(
                     "SELECT ts, metric_val FROM ht_ties WHERE device_id = 1 ORDER BY ts DESC, metric_val ASC LIMIT 10",
@@ -5677,7 +5388,6 @@ mod hydration_tests {
             expected_ties.truncate(10);
             assert_eq!(extract_pairs(&tie_res), expected_ties);
 
-            // Sparse window (< K rows).
             let sparse_res = rt
                 .execute_query(&format!(
                     "SELECT ts, metric_val FROM ht_chrono WHERE device_id = 3 AND ts >= {} ORDER BY ts DESC LIMIT 10",
@@ -5693,7 +5403,6 @@ mod hydration_tests {
             assert!(expected_sparse.len() < 10);
             assert_eq!(extract_pairs(&sparse_res), expected_sparse);
 
-            // Dirty overlay write AFTER checkpoint (uncheckpointed new latest row!) must appear first.
             let overlay_ts = BASE_NS + 9_999_000_000;
             rt.execute_query(&format!(
                 "INSERT INTO ht_chrono (ts, device_id, metric_val) VALUES ({overlay_ts}, 7, 999999)"
@@ -5711,7 +5420,6 @@ mod hydration_tests {
             rt.checkpoint().expect("checkpoint before reopen");
         }
 
-        // Cold reopen: exact Top-10 parity and zero leaked strong refs to backing.source!
         let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
         rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable result cache");
@@ -5757,8 +5465,6 @@ mod hydration_tests {
         }
         rt.checkpoint().expect("checkpoint");
 
-        // Two devices share identical timestamps in [t1, t2): COUNT(*) with device_id = 1
-        // MUST return 20 (never 40!).
         let t1 = base + 20 * 1_000_000_000;
         let t2 = base + 40 * 1_000_000_000;
         let res = rt
@@ -5817,7 +5523,6 @@ mod hydration_tests {
                 out
             };
 
-        // 16 devices, 3,200 rows (13 blocks), nanosecond precision boundaries including +/- 1 ns.
         let t_lo = BASE_NS + 1_000_000_000;
         let t_hi = BASE_NS + 1_800_000_000;
         let mut rows: Vec<(i64, i64, i64)> = Vec::new();
@@ -5825,7 +5530,6 @@ mod hydration_tests {
             let ts = BASE_NS + i * 1_000_000;
             rows.push((ts, i % 16, (i * 17) % 10_000 - 5_000));
         }
-        // Boundary precision test points at exact +/- 1 ns around t_lo and t_hi (fails if compared via f64!).
         rows.push((t_lo - 1, 0, 77_777));
         rows.push((t_lo, 0, 111));
         rows.push((t_hi, 0, 222));
@@ -5867,9 +5571,6 @@ mod hydration_tests {
 
         {
             let mut rt = RedDBRuntime::with_options(make_opts()).expect("open");
-            // The clean-up of the row deleted below can meet one of the reads.
-            // It then leaves that row in memory, and the read can't learn the
-            // limits of the block.
             rt.stop_background_tasks_for_test();
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
                 .expect("disable result cache");
@@ -5886,7 +5587,6 @@ mod hydration_tests {
                 ))
                 .expect("insert");
             }
-            // Also test xmax != 0 dead MVCC versions surviving in backing tree!
             rt.execute_query("ALTER TABLE ht_agg SET APPEND_ONLY = false")
                 .expect("disable append_only");
             rt.execute_query(&format!(
@@ -5895,7 +5595,6 @@ mod hydration_tests {
             .expect("delete one boundary row");
             rows.retain(|&(ts, d, v)| !(ts == t_lo && d == 0 && v == 111));
 
-            // Mixed-type timestamp fallback table (must NEVER corrupt fence or drop rows).
             rt.execute_query("CREATE HYPERTABLE ht_mixed TIME_COLUMN ts CHUNK_INTERVAL '10s'")
                 .expect("create mixed");
             rt.execute_query(&format!(
@@ -5908,7 +5607,6 @@ mod hydration_tests {
             let expected_narrow = compute_oracle(&rows, t_lo, t_hi);
             let expected_wide = compute_oracle(&rows, wide_lo, wide_hi);
 
-            // Read #1: learns block fence inline during canonical scan.
             let t0 = ht_cache::telemetry_snapshot();
             let r1 = rt.execute_query(&narrow_sql).expect("agg read 1");
             let t1 = ht_cache::telemetry_snapshot();
@@ -5922,7 +5620,6 @@ mod hydration_tests {
                 "first eligible windowed GROUP BY must learn block fence inline"
             );
 
-            // Read #2: admits block-skipping cursor (<= 75% blocks intersected) and matches read #1 bit-for-bit!
             let r2 = rt.execute_query(&narrow_sql).expect("agg read 2");
             let t2 = ht_cache::telemetry_snapshot();
             assert_eq!(
@@ -5939,7 +5636,6 @@ mod hydration_tests {
                 "narrow window must skip out-of-window blocks"
             );
 
-            // Wide window (> 75% blocks): selectivity gate MUST reject block-skipping and still match bit-for-bit!
             let r_wide = rt.execute_query(&wide_sql).expect("agg wide");
             let t3 = ht_cache::telemetry_snapshot();
             assert_eq!(
@@ -5952,8 +5648,6 @@ mod hydration_tests {
                 "wide window > 75% blocks must be rejected by pre-committed selectivity gate"
             );
 
-            // Post-checkpoint dirty overlay write inside [t_lo, t_hi] must still admit block-skipping
-            // via the ascending EntityId 2-way merge and match the exact oracle bit-for-bit!
             let overlay_ts = t_lo + 123_456;
             rt.execute_query(&format!(
                 "INSERT INTO ht_agg (ts, device_id, metric_val) VALUES ({overlay_ts}, 5, 4242)"
@@ -5974,14 +5668,12 @@ mod hydration_tests {
             );
             rt.checkpoint().expect("checkpoint before reopen");
 
-            // Mixed-type timestamp collection falls back cleanly without failing.
             let mixed = rt
                 .execute_query("SELECT COUNT(*) AS n FROM ht_mixed")
                 .expect("mixed count");
             assert_eq!(mixed.result.records[0].get("n"), Some(&Value::Integer(2)));
         }
 
-        // Cold reopen: learns fresh fence on read #1, admits on read #2, bit-exact parity + backing_is_free!
         let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
         rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable result cache");
@@ -6065,7 +5757,6 @@ mod hydration_tests {
         let before_total_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_total");
         let before_cand_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_candidate_total");
 
-        // Query #1 learns and caches the block fence (projection rebuild).
         let r1 = rt.execute_query(&narrow_agg).expect("narrow agg 1");
         assert_eq!(r1.result.records[0].get("n"), Some(&Value::Integer(127)));
         let after1_rebuilds = scrape_metric(&rt, "reddb_hypertable_projection_rebuilds_total");
@@ -6074,7 +5765,6 @@ mod hydration_tests {
             "first query must increment reddb_hypertable_projection_rebuilds_total (before={before_rebuilds}, after={after1_rebuilds})"
         );
 
-        // Query #2 hits the cached block fence and skips non-overlapping physical blocks!
         let r2 = rt.execute_query(&narrow_agg).expect("narrow agg 2");
         assert_eq!(r2.result.records[0].get("n"), Some(&Value::Integer(127)));
         let after2_hits = scrape_metric(&rt, "reddb_hypertable_projection_hits_total");

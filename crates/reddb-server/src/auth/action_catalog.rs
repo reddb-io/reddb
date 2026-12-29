@@ -1,101 +1,27 @@
-//! Action catalog — the single source of truth for policy action names.
-//!
-//! Historically two hand-rolled slices duplicated the list of recognised
-//! policy actions: `ACTION_ALLOWLIST` in [`crate::auth::policies`] (used to
-//! validate policy documents) and `ACTIONS` in
-//! [`crate::runtime::red_schema`] (used to populate the
-//! `red.control_capabilities` virtual table). Drift between the two was a
-//! latent bug — a typo in one but not the other meant either an action
-//! advertised through the catalog could not be put into a policy, or a
-//! policy could grant an action that the catalog never advertised.
-//!
-//! This module consolidates the list into a single static slice. Both
-//! consumers now read from [`ACTIONS`]. Each entry carries:
-//!
-//! * `name` — the action verb (e.g. `policy:put`, `*`, `admin:*`).
-//! * `category` — coarse grouping ([`ActionCategory`]).
-//! * `lifecycle_state` — [`LifecycleState::Active`],
-//!   [`LifecycleState::Deprecated`] (with a `replacement` and
-//!   `since_version`), or [`LifecycleState::Removed`].
-//! * `gates_description` — short human-readable note about what the action
-//!   gates. Used by the (forthcoming) `red.policy.actions` virtual table.
-//!
-//! Lifecycle semantics:
-//! * `Active` and `Deprecated` entries are both accepted by policy
-//!   validation. Deprecated entries will (in the linter slice) produce a
-//!   diagnostic with the `replacement` hint, but they still validate.
-//! * `Removed` entries are rejected by validation. Keeping them in the
-//!   catalog (rather than just deleting them) lets the linter produce a
-//!   "this action was removed in version X, use Y instead" diagnostic
-//!   rather than a generic "unknown action" error.
-
-/// Coarse category for an action verb. Used by the (forthcoming) admin
-/// virtual table; the policy evaluator does not consult it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionCategory {
-    /// Data-manipulation verbs (`select`, `insert`, `update`, ...).
     Dml,
-    /// Data-definition verbs (`create`, `drop`, `alter`).
     Ddl,
-    /// Schema-level grants (`references`, `usage`).
     Schema,
-    /// Stored function execution.
     Function,
-    /// Privilege-management verbs (`grant`, `revoke`).
     Mgmt,
-    /// Policy lifecycle verbs (`policy:put`, ...).
     Policy,
-    /// User lifecycle verbs (`user:create`, `user:delete`, ...).
     User,
-    /// Admin verbs (`admin:bootstrap`, ...).
     Admin,
-    /// Runtime config verbs (`config:read`, ...).
     Config,
-    /// Vault verbs (`vault:read`, ...).
     Vault,
-    /// Wildcard / namespace-wildcard entries (`*`, `admin:*`).
     Wildcard,
-    /// AI / analytics-facing actions (none today; reserved).
     Ai,
-    /// Ephemeral notification verbs (`notify`, `notify:cross-tenant`).
-    /// Gates the pub/sub primitive defined in `crate::notifications`.
     Notification,
-    /// Durable stream verbs (`stream`, `stream:cross-tenant`). Gates
-    /// the append-only event-log primitive defined in
-    /// `crate::streams`.
     Stream,
-    /// Queue verbs (`queue:enqueue`, `queue:read`, ...). Gates the
-    /// producer / consumer / ack-lifecycle / DLQ / destructive-admin
-    /// surface so Red UI can grant toolbar actions independently.
     Queue,
-    /// Graph verbs (`graph:read`, `graph:traverse`,
-    /// `graph:algorithm:run`). Gates the graph explorer's read /
-    /// traversal / analytics surface so Red UI can grant the algorithm
-    /// runner independently of plain metadata reads or pattern matching.
     Graph,
-    /// Operational read verbs (`ops:read:self`, `ops:read:tenant`,
-    /// `ops:read:cluster`, `ops:admin`). Scoped read levels for the
-    /// admin / metrics / cluster / security HTTP surfaces so Red UI
-    /// can expose tenant-aggregate observability without leaking
-    /// cluster topology, collection names, or per-tenant load to
-    /// principals that should not see them. See `crate::server::
-    /// handlers_ops_policy`.
     Ops,
-    /// Vector verbs (`vector:read`, `vector:search`,
-    /// `vector:artifact:read`, ...). Gates vector metadata reads,
-    /// similarity / text / hybrid search, operational artifact
-    /// introspection, and rebuild / admin operations so Red UI can
-    /// grant toolbar actions independently.
     Vector,
-    /// Catch-all for actions that don't fit a tighter category yet
-    /// (`evidence:export`, `red.registry:register`, `kv:invalidate`).
     Other,
 }
 
 impl ActionCategory {
-    /// Stable lowercase identifier used by the SQL virtual table and
-    /// the `GET /admin/policies/actions` HTTP surface. Operators read
-    /// these strings, so they are part of the public contract.
     pub fn as_str(&self) -> &'static str {
         match self {
             ActionCategory::Dml => "dml",
@@ -121,25 +47,16 @@ impl ActionCategory {
     }
 }
 
-/// Lifecycle state for a catalog entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleState {
-    /// Currently the canonical name for this capability.
     Active,
-    /// Still accepted by validation, but a newer name is preferred.
     Deprecated {
-        /// Recommended replacement action verb, if one exists.
         replacement: Option<&'static str>,
-        /// Version at which the action was deprecated.
         since_version: &'static str,
     },
-    /// No longer accepted. Kept in the catalog so the linter can produce
-    /// a targeted "removed in version X" diagnostic instead of a generic
-    /// "unknown action" error.
     Removed,
 }
 
-/// One entry in the action catalog.
 #[derive(Debug, Clone)]
 pub struct ActionEntry {
     pub name: &'static str,
@@ -148,14 +65,6 @@ pub struct ActionEntry {
     pub gates_description: &'static str,
 }
 
-/// Canonical action catalog. Order matters: the control-capabilities
-/// virtual table emits rows in this order, so tests that assert
-/// row-order parity with the prior hand-rolled slice depend on it.
-///
-/// To add a new action: append (or insert) an entry here. To deprecate
-/// one: change its `lifecycle_state` to `Deprecated { … }` — do not
-/// delete the row. To remove one: change it to `Removed` (and only
-/// delete after a release cycle).
 pub const ACTIONS: &[ActionEntry] = &[
     ActionEntry {
         name: "cache:read",
@@ -175,7 +84,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "invalidate or flush a native Blob Cache namespace",
     },
-    // -- DML / DDL / privilege management --------------------------------
     ActionEntry {
         name: "select",
         category: ActionCategory::Dml,
@@ -260,14 +168,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "alter a database object",
     },
-    // Hybrid DDL fallback verbs (#753). The specific `create`/`drop`/
-    // `alter` entries above remain the preferred targets for fine-grained
-    // policies; `schema:write` covers grouped DDL that does not have an
-    // obvious per-collection target (foreign tables, migration steps),
-    // and `schema:admin` covers namespace-level operations (CREATE
-    // SCHEMA, CREATE SERVER). Both surface stable action names through
-    // `red.policy.actions` so Red UI can gate toolbar visibility without
-    // waiting on a perfect DDL taxonomy.
     ActionEntry {
         name: "schema:write",
         category: ActionCategory::Schema,
@@ -280,7 +180,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "namespace-level DDL (CREATE SCHEMA, CREATE SERVER)",
     },
-    // -- Policy lifecycle ------------------------------------------------
     ActionEntry {
         name: "policy:put",
         category: ActionCategory::Policy,
@@ -311,7 +210,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "run the policy simulator",
     },
-    // -- User lifecycle --------------------------------------------------
     ActionEntry {
         name: "user:create",
         category: ActionCategory::User,
@@ -372,7 +270,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "read or write Prometheus data for another tenant",
     },
-    // -- KV --------------------------------------------------------------
     ActionEntry {
         name: "kv:invalidate",
         category: ActionCategory::Other,
@@ -391,7 +288,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "write or delete user-managed plain KV entries",
     },
-    // -- Admin -----------------------------------------------------------
     ActionEntry {
         name: "admin:bootstrap",
         category: ActionCategory::Admin,
@@ -416,7 +312,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "promote a standby instance via lease handoff",
     },
-    // -- Runtime config --------------------------------------------------
     ActionEntry {
         name: "config:read",
         category: ActionCategory::Config,
@@ -435,7 +330,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "any runtime configuration verb",
     },
-    // -- Vault -----------------------------------------------------------
     ActionEntry {
         name: "vault:read_metadata",
         category: ActionCategory::Vault,
@@ -496,7 +390,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "unseal the vault master key for this session",
     },
-    // Previous historical reveal capability, retained for existing policies.
     ActionEntry {
         name: "vault:unseal_history",
         category: ActionCategory::Vault,
@@ -512,7 +405,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "purge (destructively remove) vault entries",
     },
-    // -- Evidence --------------------------------------------------------
     ActionEntry {
         name: "evidence:export",
         category: ActionCategory::Other,
@@ -525,7 +417,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "any evidence-pipeline verb",
     },
-    // -- Registry --------------------------------------------------------
     ActionEntry {
         name: "red.registry:register",
         category: ActionCategory::Other,
@@ -544,12 +435,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "any registry verb",
     },
-    // -- AI provider gate (S3 / #711) ------------------------------------
-    // The `ai:provider:<token>` namespace lets operators express "role X
-    // cannot use AI provider Y" without denying `insert` on entire
-    // collections. The gate runs at the SQL planner before the AI
-    // credential resolver — see `runtime::ai::provider_gate`. Tokens
-    // mirror `AiProvider::token()` exactly.
     ActionEntry {
         name: "ai:provider:openai",
         category: ActionCategory::Ai,
@@ -622,11 +507,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "any AI-namespace verb",
     },
-    // -- Ephemeral notifications (#720 / PRD #718) -----------------------
-    // RedDB-native pub/sub primitive. `notify` gates publish/subscribe
-    // inside the principal's own tenant; `notify:cross-tenant` is the
-    // explicit capability required to address another tenant's channel
-    // or the platform-global namespace. See `crate::notifications`.
     ActionEntry {
         name: "notify",
         category: ActionCategory::Notification,
@@ -647,12 +527,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "any ephemeral notification verb",
     },
-    // -- Durable streams (#721 / PRD #718) -------------------------------
-    // RedDB-native append-only event-log primitive. `stream` gates
-    // append / read / offset save inside the principal's own tenant;
-    // `stream:cross-tenant` is the explicit capability required to
-    // address another tenant's stream or the platform-global
-    // namespace. See `crate::streams`.
     ActionEntry {
         name: "stream",
         category: ActionCategory::Stream,
@@ -673,13 +547,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "any durable stream verb",
     },
-    // -- Queue operations (#755 / PRD #735) ------------------------------
-    // Red UI needs to grant queue toolbar actions independently —
-    // producer, consumer, ack lifecycle, DLQ admin, destructive purge,
-    // and consumer-presence reads each fall under their own verb so
-    // dangerous operations are not over-granted by a single broad
-    // `queue:write`. Wired at the SQL runtime (`check_query_privilege`)
-    // for `QueueCommand` / `QueueSelect` variants.
     ActionEntry {
         name: "queue:enqueue",
         category: ActionCategory::Queue,
@@ -740,16 +607,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "any queue verb",
     },
-    // -- Graph operations (#757 / PRD #735) ------------------------------
-    // Red UI needs to grant graph explorer toolbar actions
-    // independently — metadata/property reads, pattern/path traversal,
-    // and analytics algorithm execution each fall under their own verb.
-    // Gated at the SQL runtime (`check_query_privilege`) for
-    // `QueryExpr::Graph` (MATCH), `QueryExpr::Path`, and
-    // `QueryExpr::GraphCommand` variants. The resource is
-    // `graph:<name>` scoped to the current tenant — the runtime today
-    // operates on a singleton graph so the name is `*`, matched by a
-    // `graph:*` policy resource pattern.
     ActionEntry {
         name: "graph:read",
         category: ActionCategory::Graph,
@@ -774,20 +631,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "any graph verb",
     },
-    // -- Operational reads (#758 / PRD #735) -----------------------------
-    // Scoped read levels so Red UI's cluster, security, and observability
-    // pages expose only the operational state the current principal is
-    // allowed to inspect. The scope tokens (`self`, `tenant`, `cluster`,
-    // `admin`) deliberately mirror the visibility radius of the read:
-    //   * `ops:read:self`    — single-instance health / lifecycle for the
-    //     principal's own surface (no cross-tenant or cross-node data).
-    //   * `ops:read:tenant`  — tenant-aggregate observability (metrics
-    //     scoped to caller's tenant, not the platform).
-    //   * `ops:read:cluster` — full cluster topology / replication /
-    //     backup / metrics exposition.
-    //   * `ops:admin`        — security-sensitive operational reads
-    //     (audit log, vault posture, IAM-config snapshots).
-    // Wired at the HTTP layer in `crate::server::handlers_ops_policy`.
     ActionEntry {
         name: "ops:read:self",
         category: ActionCategory::Ops,
@@ -820,10 +663,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "any operational read verb",
     },
-    // -- Replication control (#820 / PRD #819) ---------------------------
-    // Dedicated replication capabilities. These are intentionally not
-    // covered by generic data reads: WAL streaming exposes the change set,
-    // and replica acks can move synchronous-commit watermarks.
     ActionEntry {
         name: "cluster:replication:stream",
         category: ActionCategory::Other,
@@ -842,17 +681,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "any cluster-scoped capability",
     },
-    // -- Vector operations (#756 / PRD #735) -----------------------------
-    // Red UI needs to grant vector toolbar actions independently —
-    // metadata / data reads, similarity / text / hybrid search,
-    // operational artifact introspection, rebuild / status, and
-    // clustering / admin operations each fall under their own verb so a
-    // single broad `vector:write` cannot over-grant artifact rebuilds
-    // or destructive admin surfaces. Wired at the SQL runtime
-    // (`check_query_privilege`) for `QueryExpr::Vector` and
-    // `QueryExpr::Hybrid` today; the remaining entries (artifact /
-    // admin) are advertised through the catalog for /auth/can probing
-    // and will be enforced as their HTTP / SQL surfaces land.
     ActionEntry {
         name: "vector:read",
         category: ActionCategory::Vector,
@@ -889,7 +717,6 @@ pub const ACTIONS: &[ActionEntry] = &[
         lifecycle_state: LifecycleState::Active,
         gates_description: "any vector verb",
     },
-    // -- Wildcards (kept last for legacy ordering) -----------------------
     ActionEntry {
         name: "*",
         category: ActionCategory::Wildcard,
@@ -922,16 +749,12 @@ pub const ACTIONS: &[ActionEntry] = &[
     },
 ];
 
-/// Returns `true` if `name` is recognised by the catalog and is not in
-/// the `Removed` lifecycle state. `Active` and `Deprecated` entries both
-/// validate.
 pub fn is_valid_action(name: &str) -> bool {
     ACTIONS
         .iter()
         .any(|e| e.name == name && !matches!(e.lifecycle_state, LifecycleState::Removed))
 }
 
-/// Lookup an entry by exact name. Returns `None` for unknown names.
 pub fn lookup(name: &str) -> Option<&'static ActionEntry> {
     ACTIONS.iter().find(|e| e.name == name)
 }
@@ -941,10 +764,6 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// The pre-catalog allowlist that lived in `auth::policies`. The
-    /// catalog must accept every one of these (modulo any explicit
-    /// `Removed` entries) so existing policies that used to validate
-    /// continue to validate.
     const HISTORICAL_ALLOWLIST: &[&str] = &[
         "select",
         "write",
@@ -1043,8 +862,6 @@ mod tests {
 
     #[test]
     fn removed_entries_are_rejected() {
-        // No `Removed` entries today, but the predicate must enforce the
-        // rule if/when one is added.
         for entry in ACTIONS {
             if matches!(entry.lifecycle_state, LifecycleState::Removed) {
                 assert!(

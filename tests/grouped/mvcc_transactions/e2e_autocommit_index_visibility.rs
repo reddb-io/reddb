@@ -1,4 +1,3 @@
-//! Concurrent autocommit reads must retain a visible row while it is updated.
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
 use std::sync::{Arc, Barrier};

@@ -1,10 +1,3 @@
-//! Serverless multi-instance writer drill.
-//!
-//! RedDB serverless is deliberately lease-fenced rather than multi-WAL: many
-//! instances may race to become the writer, but only one may mutate or publish
-//! the shared remote database at a time. This test composes the real runtime,
-//! write gate, CAS lease store, remote snapshot transport, and cold reopen.
-
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 
@@ -167,8 +160,6 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
         "winner published the shared remote database"
     );
 
-    // A losing contender may checkpoint its local cache, but it must not
-    // overwrite the winner's remote object while its lease gate is closed.
     let loser = nodes
         .iter()
         .enumerate()

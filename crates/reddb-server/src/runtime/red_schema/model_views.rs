@@ -1,16 +1,6 @@
-//! Per-model collection view `red.*` snapshot builders.
-//!
-//! Extracted from the `red_schema` dispatcher (issue #1639). Serves
-//! `red.tables`, `red.documents`, `red.kv`, `red.vectors`, `red.graphs`,
-//! `red.timeseries`, `red.metrics`, `red.hypertable_chunks`, and
-//! `red.timeseries_writes`.
-
 use super::helpers::*;
 use super::*;
 
-/// Issue #745 — typed `red.tables` projection. Model-shaped view over
-/// `red.collections` filtered to `model = table`, joined with the
-/// declared column contract for `has_primary_key` and `column_count`.
 pub(super) fn tables_snapshot(
     runtime: &RedDBRuntime,
     tenant: Option<&str>,
@@ -75,10 +65,6 @@ pub(super) fn tables_snapshot(
         })
         .collect())
 }
-/// Issue #745 — typed `red.documents` projection. Filtered to
-/// `model = document`. `inferred_field_count` reuses the same
-/// inference path that `red.columns` uses for document collections,
-/// so the two surfaces cannot drift.
 pub(super) fn documents_snapshot(
     runtime: &RedDBRuntime,
     tenant: Option<&str>,
@@ -131,11 +117,6 @@ pub(super) fn documents_snapshot(
         })
         .collect()
 }
-/// Issue #745 — typed `red.kv` projection. Filtered to
-/// `model = kv`. `supports_prefix_scan` is a stable capability
-/// indicator (true — KV always supports `KEYS WITH PREFIX`). The
-/// declared key/value shape is reported as text-keyed with a
-/// mixed-value hint when no declared contract pins it down.
 pub(super) fn kv_snapshot(
     runtime: &RedDBRuntime,
     tenant: Option<&str>,
@@ -166,9 +147,6 @@ pub(super) fn kv_snapshot(
         })
         .map(|collection| {
             let contract = db.collection_contract(&collection.name);
-            // KV defaults to text keys. Value shape can be pinned by a
-            // declared `value` column; otherwise it's `mixed` (any
-            // value type is accepted).
             let key_type = contract
                 .as_ref()
                 .and_then(|c| {
@@ -219,15 +197,6 @@ pub(super) fn kv_snapshot(
         })
         .collect())
 }
-/// Issue #746 — typed `red.vectors` projection. Filtered to
-/// `model = vector`. `dimensions` / `metric` come from the catalog
-/// contract — both are NULL when undeclared (e.g. dynamic-mode
-/// vector collection). `artifact_state` / `search_capable` come
-/// from the vector introspection registry (#743). The registry is
-/// populated lazily by the engine; when there is no published row
-/// for this collection, `artifact_state` defaults to `unavailable`
-/// and `search_capable` defaults to `false`, per the thread-
-/// discussion decision on #746 (stable explicit values, not NULL).
 pub(super) fn vectors_snapshot(
     runtime: &RedDBRuntime,
     tenant: Option<&str>,
@@ -295,11 +264,6 @@ pub(super) fn vectors_snapshot(
         })
         .collect())
 }
-/// Issue #747 — typed `red.timeseries` projection. Filtered to
-/// `model = time_series`. When the underlying collection was created
-/// via `CREATE HYPERTABLE`, chunk-derived columns are populated from
-/// the live `HypertableRegistry`; standalone timeseries report
-/// `is_hypertable = false` and `NULL` for those columns.
 pub(super) fn timeseries_snapshot(
     runtime: &RedDBRuntime,
     tenant: Option<&str>,
@@ -320,13 +284,7 @@ pub(super) fn timeseries_snapshot(
     snapshot
         .collections
         .into_iter()
-        .filter(|c| {
-            // `model = time_series` covers plain `CREATE TIMESERIES`;
-            // `CREATE HYPERTABLE` declares a Table contract but
-            // registers a hypertable spec — pick those up too so the
-            // chart UI doesn't have to query two surfaces.
-            c.model == CollectionModel::TIME_SERIES || registry.get(&c.name).is_some()
-        })
+        .filter(|c| c.model == CollectionModel::TIME_SERIES || registry.get(&c.name).is_some())
         .filter(|c| collection_is_visible(&c.name, visible_collections))
         .filter(|c| {
             tenant.is_none_or(|tenant| {
@@ -344,18 +302,12 @@ pub(super) fn timeseries_snapshot(
             };
             let is_hypertable = spec.is_some();
             let time_column = spec.as_ref().map(|s| s.time_column.clone());
-            // Chunk widths are nanoseconds in the registry; expose
-            // milliseconds so the UI doesn't have to convert.
             let chunk_interval_ms = spec.as_ref().map(|s| s.chunk_interval_ns / 1_000_000);
             let chunk_count = chunks.len() as u64;
             let (oldest_ns, newest_ns) =
                 chunks
                     .iter()
                     .fold((None::<u64>, None::<u64>), |(oldest, newest), chunk| {
-                        // Empty chunks have `min_ts_ns = u64::MAX`;
-                        // skip those when computing the overall min so
-                        // an empty hypertable shows `NULL` rather than
-                        // `u64::MAX`.
                         let next_oldest = if chunk.row_count == 0 {
                             oldest
                         } else {
@@ -384,14 +336,6 @@ pub(super) fn timeseries_snapshot(
             let owner_tenant = collection_tenant(store.as_ref(), &collection.name);
             let visible_tenant = owner_tenant.as_deref().or(tenant);
             let internal = internal_registry.is_internal(&collection.name);
-            // Issue #748 — downsample / continuous-aggregate / sweep
-            // indicators. `downsample_policies` is the comma-joined
-            // list of policy specs stored at CREATE TIMESERIES time;
-            // `continuous_aggregate_*` reflect aggregates whose
-            // declared `source` is this collection. `last_sweep_ms` is
-            // pinned `NULL` (unavailable) because the retention
-            // registry tracks a global `last_sweep_unix_ns` rather
-            // than per-collection sweep state — see AC #3.
             let downsample_policies = read_downsample_policies(store.as_ref(), &collection.name)?;
             let downsample_policies_value = if downsample_policies.is_empty() {
                 Value::Null
@@ -423,9 +367,6 @@ pub(super) fn timeseries_snapshot(
                         .map(Value::UnsignedInteger)
                         .unwrap_or(Value::Null),
                     Value::UnsignedInteger(chunk_count),
-                    // Retention is stored in the runtime's default-TTL
-                    // map, not on the catalog descriptor — read it
-                    // back the same way the retention sweeper does.
                     db.collection_default_ttl_ms(&collection.name)
                         .or(collection.retention_duration_ms)
                         .map(Value::UnsignedInteger)
@@ -459,11 +400,6 @@ pub(super) fn timeseries_snapshot(
         })
         .collect()
 }
-/// Issue #748 — read the `downsample_policies` array persisted in
-/// the `red.timeseries.meta` collection by
-/// `super::impl_timeseries::save_timeseries_metadata`. Returns the
-/// sorted list of policy spec strings (empty when none / collection
-/// is not a timeseries).
 fn read_downsample_policies(store: &UnifiedStore, collection: &str) -> RedDBResult<Vec<String>> {
     const META: &str = "red.timeseries.meta";
     let Some(manager) = store.get_collection(META) else {
@@ -494,11 +430,6 @@ fn read_downsample_policies(store: &UnifiedStore, collection: &str) -> RedDBResu
     out.dedup();
     Ok(out)
 }
-/// Issue #748 — per-chunk hypertable metadata. One row per
-/// `(hypertable, chunk_start_ns)` covering every registered
-/// hypertable visible under the active tenant / scope. Empty chunks
-/// report `NULL` for `min_ts_ms` / `max_ts_ms` rather than leaking
-/// the registry's `u64::MAX` sentinel.
 pub(super) fn hypertable_chunks_snapshot(
     runtime: &RedDBRuntime,
     tenant: Option<&str>,
@@ -523,7 +454,6 @@ pub(super) fn hypertable_chunks_snapshot(
 
     let mut rows: Vec<UnifiedRecord> = Vec::new();
     for name in hypertables {
-        // A block exists because of its rows.
         if !collection_is_visible(&name, visible_collections)
             || crate::runtime::rls_injection::caller_reads_a_part(runtime, &name)
         {
@@ -563,8 +493,6 @@ pub(super) fn hypertable_chunks_snapshot(
             let effective_ttl_ms = effective_ttl_ns
                 .map(|ns| Value::UnsignedInteger(ns / 1_000_000))
                 .unwrap_or(Value::Null);
-            // `expiry_ns` is `max_ts_ns + effective_ttl_ns`; only
-            // meaningful when the chunk has actually observed a row.
             let expiry_ms = match (has_rows, chunk.expiry_ns(spec.default_ttl_ns)) {
                 (true, Some(ns)) => Value::UnsignedInteger(ns / 1_000_000),
                 _ => Value::Null,
@@ -591,22 +519,6 @@ pub(super) fn hypertable_chunks_snapshot(
     }
     rows
 }
-/// Issue #748 — writes-by-cohort bucketing. For each hypertable
-/// visible under the active scope, scans rows from the backing
-/// segment manager, reads the time column, and accumulates a count
-/// per `(bucket_size_ms, bucket_start_ms)` for each of the three
-/// canonical cohort sizes (1m / 5m / 10m). Empty buckets are not
-/// emitted. `writes_count` is held at `NULL` until reliable
-/// WAL/operation telemetry exists — the thread-discussion decision
-/// requires we distinguish event-time row counts from actual write
-/// throughput, and not paper over the gap by labelling the former.
-///
-/// Filters: an optional `WHERE collection = 'x'` narrows to a single
-/// hypertable; an optional `WHERE bucket_size_ms = N` narrows to a
-/// single cohort size. Both are evaluated by inspecting the
-/// `TableQuery` filter — heavier filters fall through (the row set
-/// is filtered by the normal execution path after this snapshot
-/// runs).
 pub(super) fn timeseries_writes_snapshot(
     runtime: &RedDBRuntime,
     tenant: Option<&str>,
@@ -659,13 +571,11 @@ pub(super) fn timeseries_writes_snapshot(
         let time_col = spec.time_column.clone();
         let mut active_sizes: Vec<u64> = match bucket_filter {
             Some(size) if BUCKET_SIZES_MS.contains(&size) => vec![size],
-            Some(_) => continue, // unsupported bucket size — skip silently
+            Some(_) => continue,
             None => BUCKET_SIZES_MS.to_vec(),
         };
         active_sizes.sort();
 
-        // Scan the backing collection once, fold every row's time
-        // column into every active cohort.
         let buckets: BTreeMap<(u64, u64), u64> = manager.fold_entities_parallel(
             BTreeMap::new,
             |mut local, entity| {
@@ -705,11 +615,6 @@ pub(super) fn timeseries_writes_snapshot(
                     Value::UnsignedInteger(bucket_size_ms),
                     Value::UnsignedInteger(bucket_start_ms),
                     Value::UnsignedInteger(events_count),
-                    // `writes_count` — actual write throughput is
-                    // unavailable until WAL/operation telemetry
-                    // exists; AC #3 + thread-discussion require we
-                    // surface NULL rather than inferring it from the
-                    // event-time row count.
                     Value::Null,
                 ],
             ));
@@ -717,9 +622,6 @@ pub(super) fn timeseries_writes_snapshot(
     }
     rows
 }
-/// Extract `WHERE <column> = '<text>'` from a TableQuery filter for
-/// snapshot-time pushdown. Returns `None` if the filter is missing,
-/// not an equality, or compares a different column.
 fn extract_text_eq(query: &TableQuery, column: &str) -> Option<String> {
     match query.filter.as_ref()? {
         Filter::Compare {
@@ -730,9 +632,6 @@ fn extract_text_eq(query: &TableQuery, column: &str) -> Option<String> {
         _ => None,
     }
 }
-/// Extract `WHERE <column> = <unsigned int>` (accepting Int / BigInt
-/// / Unsigned variants). Returns `None` if the filter is missing or
-/// not an integer equality on the requested column.
 fn extract_uint_eq(query: &TableQuery, column: &str) -> Option<u64> {
     match query.filter.as_ref()? {
         Filter::Compare {
@@ -747,9 +646,6 @@ fn extract_uint_eq(query: &TableQuery, column: &str) -> Option<u64> {
         _ => None,
     }
 }
-/// Convert a `Value` representing a unix-nanosecond timestamp into a
-/// `u64`. Mirrors the loose acceptance the hypertable INSERT path
-/// already applies (`Value::Integer | BigInt | UnsignedInteger`).
 fn value_to_unsigned_ns(value: &Value) -> Option<u64> {
     match value {
         Value::UnsignedInteger(n) => Some(*n),
@@ -757,15 +653,6 @@ fn value_to_unsigned_ns(value: &Value) -> Option<u64> {
         _ => None,
     }
 }
-/// Issue #746 — typed `red.graphs` projection. Filtered to
-/// `model = graph`. Per-collection node / edge counts are produced by
-/// a single scan over the collection's segment manager (the catalog
-/// snapshot's `entities` total lumps nodes and edges together for
-/// graph collections, which the UI cannot split). `node_labels` /
-/// `edge_labels` are deterministic sorted arrays so test assertions
-/// and the toolbar both see a stable shape. `supports_viewport` is
-/// the stable indicator the explorer keys on; the viewport contract
-/// itself landed in #744.
 pub(super) fn graphs_snapshot(
     runtime: &RedDBRuntime,
     tenant: Option<&str>,
@@ -820,10 +707,6 @@ pub(super) fn graphs_snapshot(
         })
         .collect()
 }
-/// Issue #746 — single-pass scan over a graph collection's segment
-/// manager that returns `(node_count, edge_count, node_labels,
-/// edge_labels)`. Labels are deduplicated and returned in sorted
-/// order so the typed projection has a stable shape across calls.
 fn graph_counts(
     store: &UnifiedStore,
     collection: &str,
@@ -860,16 +743,6 @@ fn graph_counts(
         edge_labels.into_iter().collect(),
     ))
 }
-/// Issue #747 — typed `red.metrics` projection. One row per metric
-/// descriptor registered through `CREATE METRIC`. `labels` / `unit` /
-/// `retention_ms` columns exist for schema stability but are populated
-/// as `NULL` until the descriptor catalog tracks them. Descriptors
-/// are not tenant-owned today, so the visibility behavior matches
-/// `red.analytics.metrics`: cluster admins and tenant sessions both
-/// see the full catalog. `_tenant` and `_visible_collections` arguments
-/// are accepted for shape parity with the other typed-relation
-/// snapshots and to leave room for future tenant scoping without
-/// breaking callers.
 pub(super) fn metrics_snapshot(
     runtime: &RedDBRuntime,
     _tenant: Option<&str>,
@@ -901,10 +774,6 @@ pub(super) fn metrics_snapshot(
         })
         .collect()
 }
-/// Issue #745 — count the rows that look like documents (have a JSON
-/// or text `body` field) and the distinct top-level field names seen
-/// across them. Mirrors `infer_document_columns` so the two surfaces
-/// cannot drift.
 fn document_counts(runtime: &RedDBRuntime, collection: &str) -> RedDBResult<(u64, u64)> {
     let mut document_count: u64 = 0;
     let mut field_names: HashSet<String> = HashSet::new();
@@ -925,9 +794,6 @@ fn document_counts(runtime: &RedDBRuntime, collection: &str) -> RedDBResult<(u64
         for (name, _) in row.iter_fields() {
             field_names.insert(name.to_string());
         }
-        // Post-cutover (PRD-1398) the canonical document lives only in the
-        // binary `body` container; offset-read its top-level fields so the
-        // count matches the columns surfaced by `infer_document_columns`.
         if let Some(Value::Json(bytes)) = row.get_field("body") {
             if let Some(body_fields) = crate::document_body::body_fields(bytes) {
                 for (name, _) in body_fields {

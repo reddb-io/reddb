@@ -29,7 +29,6 @@ fn on(runtime: &RedDBRuntime, connection: u64, sql: &str) {
 const SET: &str = "ALTER TABLE t ALTER COLUMN n SET NOT NULL";
 const DROP: &str = "ALTER TABLE t ALTER COLUMN n DROP NOT NULL";
 
-/// Rows in memory, on disk, and partly on both.
 #[test]
 fn set_not_null_counts_the_rows_without_a_value() {
     let directory = tempfile::tempdir().expect("directory");
@@ -54,7 +53,6 @@ fn set_not_null_counts_the_rows_without_a_value() {
         }
         let error = refusal(&runtime, SET);
         assert!(error.contains("2 rows have no value"), "{when}: {error}");
-        // Nothing of the statement stays.
         let both = "ALTER TABLE t ADD COLUMN extra INT, ALTER COLUMN n SET NOT NULL";
         assert!(refusal(&runtime, both).contains("2 rows"), "{when}");
         run(&runtime, "INSERT INTO t (id, m) VALUES (4, 1)");
@@ -121,7 +119,6 @@ fn rows_of_open_transactions_count_only_when_they_matter() {
             assert!(error.contains("1 row has"), "{change}, {end}: {error}");
         }
     }
-    // A row with a value stops nobody.
     on(&runtime, 7, "BEGIN");
     on(&runtime, 7, "INSERT INTO t (id, n) VALUES (9, 9)");
     run(&runtime, SET);
@@ -153,7 +150,6 @@ fn a_new_not_null_column_needs_a_value_for_every_row() {
         let error = refusal(&runtime, ADD);
         assert!(error.contains("2 rows have no value"), "{when}: {error}");
         assert!(error.contains("with a DEFAULT"), "{when}: {error}");
-        // Nothing of the statement stays.
         let both = "ALTER TABLE t ADD COLUMN extra INT, ADD COLUMN n INT NOT NULL";
         assert!(refusal(&runtime, both).contains("2 rows"), "{when}");
         let key = "ALTER TABLE t ADD COLUMN n INT PRIMARY KEY";
@@ -161,7 +157,6 @@ fn a_new_not_null_column_needs_a_value_for_every_row() {
         for name in ["n", "extra"] {
             assert!(!has_column(&runtime, name), "{when}: {name}");
         }
-        // Rules that need no value.
         let name = when.replace(' ', "_");
         run(&runtime, &format!("ALTER TABLE t ADD COLUMN {name} INT"));
         let default = format!("ALTER TABLE t ADD COLUMN {name}_7 INT NOT NULL DEFAULT 7");
@@ -175,7 +170,6 @@ fn a_new_not_null_column_needs_a_value_for_every_row() {
     let insert = "INSERT INTO t (id, m) VALUES (1, 1)";
     assert!(refusal(&runtime, insert).contains("'n'"));
 
-    // Documents can have the field already.
     run(&runtime, "CREATE DOCUMENT d");
     run(
         &runtime,
@@ -188,8 +182,6 @@ fn a_new_not_null_column_needs_a_value_for_every_row() {
     run(&runtime, add);
 }
 
-/// Older versions let `SET NOT NULL` through. Such a table can still be
-/// changed, and its rows can be read.
 #[test]
 fn a_column_that_already_is_not_null_stays() {
     let directory = tempfile::tempdir().expect("directory");

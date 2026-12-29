@@ -1,8 +1,3 @@
-//! Transaction WAL record envelope.
-//!
-//! The runtime owns transaction semantics; this module owns the persisted
-//! record envelope: fixed header, payload length, and checksum.
-
 use crate::{RdbFileError, RdbFileResult};
 
 pub const TRANSACTION_WAL_RECORD_HEADER_LEN: usize = 32;

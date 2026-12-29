@@ -1,16 +1,3 @@
-//! Cache-line-padded (`#[repr(align(64))]`) even/odd work-stealing striped
-//! queue partitions and zero-fsync volatile delivery leases (`M-11`).
-//!
-//! Used when a Work queue is configured with `LEASE_DURABILITY VOLATILE`:
-//! - `QUEUE PUSH` / `QUEUE PUSH BATCH` remain 100% WAL/`fdatasync`-durable.
-//! - `QUEUE ACK` / `QUEUE ACK BATCH` remain 100% WAL/`fdatasync`-durable.
-//! - `QUEUE READ` and `QUEUE EXTEND` run purely in lock-striped RAM across
-//!   `S = effective_vcpus.ceil().clamp(2, 16).next_power_of_two().min(16)`
-//!   64-byte-aligned partitions with zero `vault_publication_lock` contention,
-//!   zero `red.queue.meta` writes, and zero `fdatasync` calls.
-//! - On broker crash (`SIGKILL`) and restart, volatile leases clear and all
-//!   un-ACKed durable messages are immediately redeliverable (at-least-once).
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,8 +12,6 @@ const GIB: u64 = 1 << 30;
 const VOLATILE_PREFIX: &str = "vl_";
 const VOLATILE_FANOUT_PREFIX: &str = "vf_";
 
-// A pool can be recreated even within one process. Scope its cheap local
-// sequence to this incarnation without persisting volatile lease state.
 fn new_generation() -> u128 {
     u128::from_be_bytes(*crate::crypto::uuid::Uuid::new_v4().as_bytes())
 }
@@ -35,7 +20,6 @@ fn valid_lease_suffix(suffix: &str) -> bool {
     suffix.len() == 48 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Snapshot of a live volatile lease returned by lookup/ack/extend helpers.
 #[derive(Debug, Clone)]
 pub(crate) struct VolatileLeaseSnapshot {
     pub message_id: MessageId,
@@ -48,7 +32,6 @@ pub(crate) struct VolatileLeaseSnapshot {
     pub attempts: u32,
 }
 
-/// Result of claiming up to `count` volatile leases from striped partitions.
 #[derive(Debug)]
 pub(crate) struct VolatileClaimBatch {
     pub claims: Vec<VolatileLeaseSnapshot>,
@@ -57,7 +40,6 @@ pub(crate) struct VolatileClaimBatch {
     pub truncated: bool,
 }
 
-/// Outcome of NACKing a live volatile lease.
 #[derive(Debug, Clone)]
 pub(crate) enum VolatileNackResult {
     Requeued {
@@ -74,14 +56,10 @@ pub(crate) enum VolatileNackResult {
 
 #[derive(Debug, Default)]
 struct StripeState {
-    /// Ready un-leased messages owned by this stripe, ordered by `(position, id)`.
     ready: BTreeMap<(u64, MessageId), ()>,
     id_to_pos: HashMap<MessageId, u64>,
-    /// Currently in-flight volatile leases owned by this stripe.
     leases: HashMap<MessageId, VolatileLeaseSnapshot>,
-    /// Ordered `(lock_deadline_ns, message_id)` for O(1) lazy expiry reclaim.
     deadlines: BTreeMap<(u64, MessageId), ()>,
-    /// Per-`(group, message_id)` persisted-in-RAM attempt counter across retries/expiries.
     attempts: HashMap<(String, MessageId), u32>,
 }
 
@@ -141,7 +119,6 @@ impl StripeState {
     }
 }
 
-/// Single cache-line-isolated partition stripe (zero false sharing across cores).
 #[repr(align(64))]
 struct PaddedStripe {
     head_position: AtomicU64,
@@ -242,9 +219,6 @@ impl QueueStripePool {
     }
 }
 
-/// Per-`(queue, group)` in-RAM volatile lease state for `MODE FANOUT` +
-/// `LEASE_DURABILITY VOLATILE`. Each consumer group owns its own lock so
-/// independent Fanout groups read, extend, and ACK in full parallelism.
 #[derive(Debug, Default)]
 struct FanoutGroupVolatileState {
     leases: HashMap<MessageId, VolatileLeaseSnapshot>,
@@ -269,8 +243,6 @@ impl FanoutGroupVolatileState {
     }
 }
 
-/// Process-local registry of cache-line-padded striped volatile queue pools
-/// (Work mode) and per-group volatile Fanout lease tables (Fanout mode).
 pub(crate) struct QueueVolatileRegistry {
     queues: RwLock<HashMap<String, Arc<QueueStripePool>>>,
     fanout_groups: RwLock<HashMap<(String, String), Arc<Mutex<FanoutGroupVolatileState>>>>,
@@ -305,7 +277,6 @@ impl QueueVolatileRegistry {
         }
     }
 
-    /// Return true when `delivery_id` was minted by a volatile Fanout lease.
     pub(crate) fn is_fanout_delivery_id(delivery_id: &str) -> bool {
         let Some(rest) = delivery_id.strip_prefix(VOLATILE_FANOUT_PREFIX) else {
             return false;
@@ -345,8 +316,6 @@ impl QueueVolatileRegistry {
         self.stripe_count
     }
 
-    /// Parse a volatile delivery handle minted by [`QueueStripePool::mint_delivery_id`]
-    /// into `(stripe_idx, message_id)` in O(1) without touching any lock.
     pub(crate) fn parse_delivery_id(delivery_id: &str) -> Option<(usize, MessageId)> {
         let rest = delivery_id.strip_prefix(VOLATILE_PREFIX)?;
         let mut parts = rest.split('_');
@@ -421,8 +390,6 @@ impl QueueVolatileRegistry {
             .iter()
             .any(|s| s.head_position.load(Ordering::Relaxed) != u64::MAX);
         if !any_ready {
-            // If resident storage holds messages that aren't tracked as ready
-            // or leased (e.g. raw bypass insert or pre-record race), re-seed.
             let resident = store.get_collection(queue).map_or(0, |m| m.count());
             if resident > 0 && pool.total_tracked_messages() < resident {
                 return false;
@@ -467,8 +434,6 @@ impl QueueVolatileRegistry {
         pool.seeded.store(true, Ordering::Release);
     }
 
-    /// Record durably pushed `(position, message_id)` pairs into their
-    /// even/odd stripes (`id & mask`), touching at most one stripe lock at a time.
     pub(crate) fn record_pushed(
         &self,
         queue: &str,
@@ -520,14 +485,6 @@ impl QueueVolatileRegistry {
         }
     }
 
-    /// Contention-adaptive work-stealing k-way FIFO claim across cache-line-padded stripes:
-    /// - Reclaims any stripe whose lock-free `earliest_deadline_ns <= now_ns` first.
-    /// - Pass 1 uses non-blocking `try_lock()` in global min-head order, claiming
-    ///   each stripe up to the next unskipped stripe's head position so uncontended
-    ///   batches stay strictly FIFO while contended workers skip busy stripes and
-    ///   drain uncontended stripes in bulk with zero lock convoy.
-    /// - Pass 2 uses blocking `lock()` only on skipped stripes if `< count`
-    ///   messages were claimed in Pass 1.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim_batch(
         &self,
@@ -548,7 +505,6 @@ impl QueueVolatileRegistry {
         let mut skipped = [false; 16];
         let mut any_skipped = false;
 
-        // Lock-free expiry check: only touch stripes with an expired lease.
         for (idx, stripe) in pool.stripes.iter().enumerate() {
             if stripe.earliest_deadline_ns.load(Ordering::Relaxed) <= now_ns {
                 if let Some(mut st) = stripe.state.try_lock() {
@@ -571,7 +527,6 @@ impl QueueVolatileRegistry {
         let mut claims = Vec::with_capacity(count);
         let max_iters = count.saturating_mul(4).max(s * 4);
 
-        // Pass 1: non-blocking `try_lock()` k-way FIFO merge (zero convoy under concurrency).
         for _ in 0..max_iters {
             if claims.len() >= count {
                 break;
@@ -624,7 +579,6 @@ impl QueueVolatileRegistry {
             heads[idx] = st.head_pos();
         }
 
-        // Pass 2: blocking fallback only for stripes that were contended in Pass 1.
         if claims.len() < count && any_skipped {
             for (idx, slot) in heads.iter_mut().enumerate().take(s) {
                 if skipped[idx] {
@@ -690,7 +644,6 @@ impl QueueVolatileRegistry {
             }
         }
 
-        // Present claimed batch in ascending FIFO position order.
         if claims.len() > 1 {
             claims.sort_unstable_by_key(|c| (c.position, c.message_id));
         }
@@ -703,8 +656,6 @@ impl QueueVolatileRegistry {
         })
     }
 
-    /// Roll back a tentatively claimed message (e.g. delayed `available_at_ns > now`,
-    /// missing entity, or fallback to durable ordering-key/DLQ path).
     pub(crate) fn release_unconsumed_claim(
         &self,
         queue: &str,
@@ -731,7 +682,6 @@ impl QueueVolatileRegistry {
         }
     }
 
-    /// Resolve a live volatile delivery handle on `queue` in O(1) (locks only its stripe).
     pub(crate) fn resolve_delivery(
         &self,
         queue: &str,
@@ -755,8 +705,6 @@ impl QueueVolatileRegistry {
             .cloned()
     }
 
-    /// Validate that every `(group, message_id)` in a batch currently holds a
-    /// live volatile lease without duplicates.
     pub(crate) fn validate_ack_by_keys(
         &self,
         queue: &str,
@@ -802,7 +750,6 @@ impl QueueVolatileRegistry {
         Ok(())
     }
 
-    /// Remove volatile leases & attempts after durable WAL deletion succeeds.
     pub(crate) fn commit_ack_by_keys(&self, queue: &str, message_ids: &[MessageId]) {
         let Some(pool) = self.queues.read().get(queue).cloned() else {
             return;
@@ -830,7 +777,6 @@ impl QueueVolatileRegistry {
         }
     }
 
-    /// Extend a live volatile lease's lock deadline in RAM (zero WAL/fsync).
     pub(crate) fn extend_delivery(
         &self,
         queue: &str,
@@ -861,7 +807,6 @@ impl QueueVolatileRegistry {
         Some(updated)
     }
 
-    /// Process a NACK on a live volatile lease (requeue or signal DLQ/drop).
     pub(crate) fn nack_delivery(
         &self,
         queue: &str,
@@ -888,10 +833,7 @@ impl QueueVolatileRegistry {
             stripe.sync_head(&st);
             return None;
         }
-        // Terminal NACK only plans retirement. The durable publisher removes
-        // the lease after the source and destination commit together.
         let lease = st.leases.get(&msg_id).expect("checked");
-        // The claim has counted this delivery.
         let attempts = lease.attempts;
         if attempts >= max_attempts {
             return Some(VolatileNackResult::Exhausted {
@@ -917,7 +859,6 @@ impl QueueVolatileRegistry {
         })
     }
 
-    /// Snapshot live volatile pending leases for `QUEUE PENDING`.
     pub(crate) fn pending_entries(
         &self,
         queue: &str,
@@ -943,8 +884,6 @@ impl QueueVolatileRegistry {
         out
     }
 
-    /// Check whether `message_id` currently holds a live volatile lease (so
-    /// `QUEUE POP` never steals an in-flight leased message).
     pub(crate) fn is_leased(&self, queue: &str, message_id: MessageId, now_ns: u64) -> bool {
         let Some(pool) = self.queues.read().get(queue).cloned() else {
             return false;
@@ -958,13 +897,6 @@ impl QueueVolatileRegistry {
         st.leases.contains_key(&message_id)
     }
 
-    // ------------------------------------------------------------------
-    // Zero-Fsync Per-Group Volatile Fanout Leases (`MODE FANOUT` + `VOLATILE`)
-    // ------------------------------------------------------------------
-
-    /// Atomically reclaim expired leases for `(queue, group)`, invoke `select`
-    /// with the active in-flight `MessageId` set, and register volatile leases
-    /// for all selected `(message_id, position)` candidates.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fanout_claim_with<F, T>(
         &self,
@@ -1012,8 +944,6 @@ impl QueueVolatileRegistry {
         Some((claims, meta))
     }
 
-    /// Release an unconsumed tentative Fanout volatile claim (e.g., delayed
-    /// message or fallback to ordering-key durable path).
     pub(crate) fn fanout_release_unconsumed(
         &self,
         queue: &str,
@@ -1041,7 +971,6 @@ impl QueueVolatileRegistry {
         }
     }
 
-    /// Validate that every `message_id` holds a live volatile Fanout lease for `(queue, group)`.
     pub(crate) fn fanout_validate_ack_by_keys(
         &self,
         queue: &str,
@@ -1077,7 +1006,6 @@ impl QueueVolatileRegistry {
         Ok(())
     }
 
-    /// Resolve a live volatile Fanout `delivery_id` on `queue`.
     pub(crate) fn fanout_resolve_delivery(
         &self,
         queue: &str,
@@ -1108,7 +1036,6 @@ impl QueueVolatileRegistry {
         None
     }
 
-    /// Retire volatile Fanout leases after durable watermark/ACK commit succeeds.
     pub(crate) fn fanout_commit_ack_by_keys(
         &self,
         queue: &str,
@@ -1133,7 +1060,6 @@ impl QueueVolatileRegistry {
         }
     }
 
-    /// Extend a live volatile Fanout lease deadline purely in RAM (zero WAL/fsync).
     pub(crate) fn fanout_extend_delivery(
         &self,
         queue: &str,
@@ -1173,8 +1099,6 @@ impl QueueVolatileRegistry {
         None
     }
 
-    /// NACK a live volatile Fanout lease (requeue immediately or hold delayed lease,
-    /// or signal exhaustion so caller retires it for that group only).
     pub(crate) fn fanout_nack_delivery(
         &self,
         queue: &str,
@@ -1243,7 +1167,6 @@ impl QueueVolatileRegistry {
         None
     }
 
-    /// Snapshot live volatile Fanout leases for `QUEUE PENDING`.
     pub(crate) fn fanout_pending_entries(
         &self,
         queue: &str,
@@ -1353,11 +1276,9 @@ mod tests {
     #[test]
     fn uncontended_claims_preserve_fifo_and_work_steal_across_stripes() {
         let reg = QueueVolatileRegistry::new(3 * GIB, 3.0, DeployProfile::Embedded);
-        // Seed 8 messages across all 4 stripes (ids 1..=8).
         let ordered: Vec<(u64, u64)> = (1..=8).map(|i| (i, 100 + i)).collect();
         reg.seed_queue("q", ordered, false, false);
 
-        // Single-message reads must return strict global FIFO via head_position ordering.
         let c1 = reg.claim_batch("q", "g", "c0", 1, 1_000, 10_000).unwrap();
         assert_eq!(c1.claims.len(), 1);
         assert_eq!(c1.claims[0].message_id, 1);
@@ -1366,7 +1287,6 @@ mod tests {
         let c2 = reg.claim_batch("q", "g", "c0", 1, 1_000, 10_000).unwrap();
         assert_eq!(c2.claims[0].message_id, 2);
 
-        // Batch read steals across all remaining stripes and returns ascending positions.
         let rest = reg.claim_batch("q", "g", "c1", 10, 1_000, 10_000).unwrap();
         let ids: Vec<u64> = rest.claims.iter().map(|c| c.message_id).collect();
         assert_eq!(ids, vec![3, 4, 5, 6, 7, 8]);
@@ -1382,7 +1302,6 @@ mod tests {
         let d10 = b1.claims[0].delivery_id.clone();
         let d11 = b1.claims[1].delivery_id.clone();
 
-        // Extend message 10 past t=500 -> stays leased at t=600 while message 11 expires.
         let ext = reg.extend_delivery("q", &d10, 1_200, 200).unwrap();
         assert_eq!(ext.lock_deadline_ns, 1_200);
 
@@ -1394,11 +1313,9 @@ mod tests {
         assert_eq!(reclaimed.claims[0].attempts, 2);
         let d11_v2 = reclaimed.claims[0].delivery_id.clone();
 
-        // Stale delivery_id d11 is rejected; fresh d11_v2 resolves.
         assert!(reg.resolve_delivery("q", &d11, 601).is_none());
         assert!(reg.resolve_delivery("q", &d11_v2, 601).is_some());
 
-        // Message 11 was delivered twice, so max_attempts=2 is used up.
         let nack = reg.nack_delivery("q", &d11_v2, 2, 602, false).unwrap();
         assert!(matches!(
             nack,
@@ -1412,7 +1329,6 @@ mod tests {
         assert!(reg.resolve_delivery("q", &d11_v2, 603).is_some());
         reg.commit_ack_by_keys("q", &[11]);
 
-        // Validate & commit ACK for message 10.
         reg.validate_ack_by_keys("q", "workers", &[10], 605)
             .expect("valid ack");
         reg.commit_ack_by_keys("q", &[10]);

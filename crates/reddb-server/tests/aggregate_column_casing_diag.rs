@@ -1,10 +1,3 @@
-//! THROWAWAY DIAGNOSTIC for reported bug #9 (1.1.2): inconsistent
-//! casing of aggregate result-set column names (COUNT(*) vs count(*),
-//! SUM vs sum). Goal: observe externally-visible column-name keys for
-//! the SAME aggregate across pushdown vs general execution and across
-//! lower/upper user input. Not an assertion of internals — we print the
-//! actual projected column-name strings.
-
 use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult};
 
 fn col_names(r: &RuntimeQueryResult) -> Vec<String> {
@@ -42,16 +35,12 @@ fn aggregate_column_name_casing_diag() {
 
     println!("\n===== AGGREGATE COLUMN-NAME CASING DIAGNOSTIC =====\n");
 
-    // --- COUNT(*), no alias, pushdownable plain form ---
     let count_lower_plain = run(&rt, "count-lower-plain", "SELECT count(*) FROM t");
     let count_upper_plain = run(&rt, "COUNT-upper-plain", "SELECT COUNT(*) FROM t");
 
-    // --- SUM(amount), no alias, pushdownable plain form ---
     let sum_lower_plain = run(&rt, "sum-lower-plain", "SELECT sum(amount) FROM t");
     let sum_upper_plain = run(&rt, "SUM-upper-plain", "SELECT SUM(amount) FROM t");
 
-    // --- Forms that try to defeat aggregate pushdown / route general ---
-    // GROUP BY with a HAVING-ish / extra column tends to route differently.
     let count_lower_group = run(
         &rt,
         "count-lower-groupby",
@@ -73,15 +62,13 @@ fn aggregate_column_name_casing_diag() {
         "SELECT SUM(amount) FROM t GROUP BY id",
     );
 
-    // --- Wrapped in subquery (general path, projected out) ---
     let count_lower_sub = run(
         &rt,
         "count-lower-subquery",
         "SELECT (SELECT count(*) FROM t) AS dummy FROM t LIMIT 1",
     );
-    let _ = &count_lower_sub; // alias forces 'dummy'; kept for record only
+    let _ = &count_lower_sub;
 
-    // --- Aggregate alongside another aggregate (multi-agg can route general) ---
     let count_lower_mixed = run(
         &rt,
         "count-lower-multi",
@@ -102,7 +89,6 @@ fn aggregate_column_name_casing_diag() {
     println!("SUM   mixed : lower={sum_lower_mixed:?}");
     println!("===================\n");
 
-    // Helper: pick the column matching a given aggregate kind prefix.
     let agg_of = |names: &[String], prefix: &str| -> String {
         names
             .iter()
@@ -134,7 +120,6 @@ fn aggregate_column_name_casing_diag() {
     }
     println!();
 
-    // VERDICT computation: do all COUNT forms agree, and all SUM forms agree?
     let count_keys: Vec<&String> = observed
         .iter()
         .filter(|(l, _)| l.to_ascii_lowercase().contains("count"))
@@ -152,8 +137,6 @@ fn aggregate_column_name_casing_diag() {
     println!("COUNT keys consistent across all forms? {count_consistent} ({count_keys:?})");
     println!("SUM   keys consistent across all forms? {sum_consistent} ({sum_keys:?})");
 
-    // This assertion encodes the DESIRED behavior (consistent casing).
-    // If the bug reproduces, it FAILS and the printout above shows the divergence.
     assert!(
         count_consistent && sum_consistent,
         "INCONSISTENT aggregate column-name casing reproduced. See per-form keys above."

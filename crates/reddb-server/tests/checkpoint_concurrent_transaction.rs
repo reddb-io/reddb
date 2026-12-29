@@ -1,4 +1,3 @@
-//! Checkpoint publication must fence row mutations as well as commit visibility.
 use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,8 +61,6 @@ fn checkpoint_child(path: &Path, explicit: bool, insert_batch: bool) {
     runtime.checkpoint().expect("seed checkpoint");
     for table in 0..8 {
         sql(&runtime, &format!("UPDATE pad_{table} SET n=1"));
-        // Exercise full checkpoint serialization rather than the sparse WAL
-        // projection, whose work can finish without any page allocation.
         let store = runtime.db().store();
         let manager = store
             .get_collection(&format!("pad_{table}"))
@@ -90,9 +87,6 @@ fn checkpoint_child(path: &Path, explicit: bool, insert_batch: bool) {
             finished.store(true, Ordering::SeqCst);
         })
     };
-    // Allocation precedes the final flush, including reuse from the free list.
-    // File length alone misses reused pages and changes too late to establish
-    // that a transaction begins during checkpoint serialization.
     let deadline = Instant::now() + Duration::from_secs(30);
     while pager.page_count().expect("checkpoint progress") <= pages
         && pager

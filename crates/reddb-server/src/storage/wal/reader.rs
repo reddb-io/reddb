@@ -4,8 +4,6 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// The bytes of a log up to the end of its last record. Each start adds a mark
-/// behind it.
 #[cfg(test)]
 pub(crate) fn log_up_to_its_last_record(log: &[u8]) -> &[u8] {
     let mut reader = io::Cursor::new(log);
@@ -19,19 +17,16 @@ pub(crate) fn log_up_to_its_last_record(log: &[u8]) -> &[u8] {
     &log[..frames.records_end() as usize]
 }
 
-/// Reader for the Write-Ahead Log
 pub struct WalReader {
     frames: WalFrames<BufReader<File>>,
     format_version: u8,
 }
 
 impl WalReader {
-    /// Open a WAL file for reading
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
 
-        // Check header
         let header = reddb_file::read_wal_file_header(&mut reader)?;
         let decoded = header.unwrap_or(reddb_file::WalFileHeader {
             version: reddb_file::WAL_FILE_VERSION_V4,
@@ -39,8 +34,6 @@ impl WalReader {
         });
         let mut frames = WalFrames::new(reader, decoded, WAL_DEFAULT_TERM);
         if header.is_none() {
-            // A power cut while the log was made or emptied. It has no records,
-            // also if its writer adds some behind this reader.
             frames.stop_at(reddb_file::WAL_FILE_HEADER_BYTES as u64);
         }
         Ok(Self {
@@ -49,17 +42,12 @@ impl WalReader {
         })
     }
 
-    /// Open the WAL positioned at `offset`, a frame boundary this process
-    /// has already read up to. An offset inside the header reads from the
-    /// first frame.
     pub(crate) fn open_at<P: AsRef<Path>>(path: P, offset: u64) -> io::Result<Self> {
         let mut wal = Self::open(path)?;
         wal.frames.resume_at(offset)?;
         Ok(wal)
     }
 
-    /// Iterate over records
-    /// Returns iterator that yields (LSn, WalRecord)
     pub fn iter(self) -> WalIterator {
         WalIterator {
             frames: self.frames,
@@ -67,14 +55,11 @@ impl WalReader {
         }
     }
 
-    /// Iterate over the records before `end`, a frame boundary. The log can be
-    /// written behind it meanwhile.
     pub(crate) fn iter_until(mut self, end: u64) -> WalIterator {
         self.frames.stop_at(end);
         self.iter()
     }
 
-    /// Inject torn writes at the append position, before any V4 zero padding.
     #[cfg(test)]
     pub(crate) fn append_offset_for_test(self) -> io::Result<u64> {
         let mut records = self.iter();
@@ -84,10 +69,6 @@ impl WalReader {
         Ok(records.next_record_lsn())
     }
 
-    /// Scan a WAL file and collect the most recent full-page image for
-    /// each page id observed. Returned map is `page_id → (lsn, data)`.
-    /// Recovery applies these images before redo so torn writes are
-    /// healed without the legacy `-dwb` sidecar (gh-478).
     pub fn collect_full_page_images<P: AsRef<Path>>(
         path: P,
     ) -> io::Result<std::collections::BTreeMap<u32, (u64, Vec<u8>)>> {
@@ -118,17 +99,10 @@ pub struct WalIterator {
 }
 
 impl WalIterator {
-    /// Byte offset following the last complete record. V4 preallocated
-    /// zeroes and the marks of the waves are not part of the logical WAL.
     pub fn next_record_lsn(&self) -> u64 {
         self.frames.records_end()
     }
 
-    /// Inspect the frame that failed to decode at EOF, on this same WAL handle.
-    /// Whether the frame the file ends inside is one that nothing acts on
-    /// before it is durable: a commit batch, a checkpoint's page image, or an
-    /// ownership record. A file that ends before the frame's type is the same,
-    /// and so is a write that never reached the disk as a whole.
     pub(crate) fn incomplete_frame_is_written_before_its_effects(&mut self) -> io::Result<bool> {
         use reddb_file::MainWalRecordType as Type;
         if self.frames.unfinished() {
@@ -155,8 +129,6 @@ impl WalIterator {
 impl Iterator for WalIterator {
     type Item = io::Result<(u64, WalRecord)>;
 
-    /// `UnexpectedEof` if the log ends inside a write that never finished,
-    /// `InvalidData` if it is damaged. See `reddb_file::wal_waves`.
     fn next(&mut self) -> Option<Self::Item> {
         let found = self.frames.next()?;
         Some(found.map(|(lsn, frame)| (lsn, WalRecord::from_file_frame(frame))))
@@ -195,12 +167,10 @@ mod tests {
     fn test_read_empty_wal() {
         let (_guard, path) = temp_wal("empty");
 
-        // Create empty WAL
         {
             let _writer = WalWriter::open(&path).unwrap();
         }
 
-        // Read it
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
         assert!(records.is_empty());
@@ -210,13 +180,11 @@ mod tests {
     fn test_read_single_record() {
         let (_guard, path) = temp_wal("single");
 
-        // Write one record
         {
             let mut writer = WalWriter::open(&path).unwrap();
             writer.append(&WalRecord::Begin { tx_id: 42 }).unwrap();
         }
 
-        // Read it back
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
 
@@ -230,7 +198,6 @@ mod tests {
     fn test_read_multiple_records() {
         let (_guard, path) = temp_wal("multi");
 
-        // Write multiple records
         {
             let mut writer = WalWriter::open(&path).unwrap();
             writer.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
@@ -244,13 +211,11 @@ mod tests {
             writer.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
         }
 
-        // Read back
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
 
         assert_eq!(records.len(), 3);
 
-        // Check each record
         match &records[0].as_ref().unwrap().1 {
             WalRecord::Begin { tx_id } => assert_eq!(*tx_id, 1),
             _ => panic!("Expected Begin"),
@@ -277,7 +242,6 @@ mod tests {
     fn test_lsn_tracking() {
         let (_guard, path) = temp_wal("lsn");
 
-        // Write records
         let (lsn1, lsn2, lsn3);
         {
             let mut writer = WalWriter::open(&path).unwrap();
@@ -286,7 +250,6 @@ mod tests {
             lsn3 = writer.append(&WalRecord::Rollback { tx_id: 1 }).unwrap();
         }
 
-        // Read and verify LSNs
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
 
@@ -305,7 +268,6 @@ mod tests {
             let mut records = WalReader::open(&path).unwrap().iter();
             assert!(records.next().is_none());
             assert_eq!(records.next_record_lsn(), 8);
-            // Its writer makes it a log again.
             let mut writer = WalWriter::open_preallocated(&path).unwrap();
             writer.append(&WalRecord::Commit { tx_id: 7 }).unwrap();
             writer.sync().unwrap();
@@ -318,7 +280,6 @@ mod tests {
     fn test_invalid_magic() {
         let (_guard, path) = temp_wal("badmagic");
 
-        // Write invalid file
         std::fs::write(&path, b"BAAD0000").unwrap();
 
         let result = WalReader::open(&path);
@@ -329,9 +290,8 @@ mod tests {
     fn test_invalid_version() {
         let (_guard, path) = temp_wal("badver");
 
-        // Write header with wrong version
         let mut header = reddb_file::encode_wal_file_header();
-        header[4] = 99; // Wrong version
+        header[4] = 99;
         std::fs::write(&path, header).unwrap();
 
         let result = WalReader::open(&path);
@@ -344,7 +304,6 @@ mod tests {
 
         let large_data: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
 
-        // Write large record
         {
             let mut writer = WalWriter::open(&path).unwrap();
             writer
@@ -356,7 +315,6 @@ mod tests {
                 .unwrap();
         }
 
-        // Read back
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
 

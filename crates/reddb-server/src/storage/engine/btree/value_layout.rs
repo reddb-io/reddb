@@ -1,4 +1,3 @@
-//! Native compatibility paths for the shared large-value layout.
 use crate::storage::engine::pager::Pager;
 pub use reddb_engine::storage::btree::value_layout::{
     pointer_head, projected_cell_len, ValueLayoutError, COMPRESSION_THRESHOLD, MAX_VALUE_SIZE,
@@ -81,8 +80,6 @@ mod tests {
     #[test]
     fn compressible_above_threshold_inlines_compressed() {
         let (pager, path) = fresh_pager();
-        // ~44 KB of repeating text — compresses into a few hundred bytes
-        // which fit inline.
         let value = "the quick brown fox jumps over the lazy dog\n"
             .repeat(1024)
             .into_bytes();
@@ -107,7 +104,6 @@ mod tests {
     #[test]
     fn incompressible_above_threshold_spills_raw() {
         let (pager, path) = fresh_pager();
-        // Pseudo-random bytes — incompressible.
         let mut state: u64 = 0x1234_5678_9ABC_DEF0;
         let value: Vec<u8> = (0..5 * 1024 * 1024)
             .map(|_| {

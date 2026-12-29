@@ -1,8 +1,6 @@
 use super::*;
 
 impl<V: Vfs> OperationalManifest<V> {
-    /// Verify ownership before copying the complete operational directory.
-    /// Both historical JSON and journal generations use the same checks.
     pub fn verify_owned_for_copy(&self) -> io::Result<()> {
         if self.vfs.exists(&self.root.join(FORKS_DIR)) {
             return Err(invalid_data(
@@ -44,11 +42,6 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(())
     }
 
-    /// Remove the segments and the quarantined files of an offline copy.
-    ///
-    /// Up to v1.28.25, each checkpoint wrote new append-only rows and queue
-    /// messages a second time, into a compressed segment. No later version
-    /// reads these segments, but they keep the rows as they were then.
     pub fn remove_old_row_copies(&self) -> io::Result<()> {
         let Some(mut manifest) = self.load_current()? else {
             return Ok(());
@@ -75,8 +68,6 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(())
     }
 
-    /// Qualify the marker-only layout for a read-only recovery copy. Segment,
-    /// shared-fork and pending-operation recovery require separate handling.
     pub fn verify_marker_only_for_recovery(&self) -> io::Result<()> {
         if self.vfs.exists(&self.root.join(NEXT_MANIFEST_FILE)) {
             return Err(invalid_data("pending operational manifest"));

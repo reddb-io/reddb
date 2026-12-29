@@ -1,29 +1,3 @@
-//! Live multi-writer sharded cluster coordinator (Phase C — ADR 0037 / PRD #987).
-//!
-//! Wires the pure-domain cluster state machines (`ShardOwnershipCatalog`,
-//! 16,384 `blake3` hash slots, `plan_route`, `ForwardCoordinator`, `MovedRedirect`,
-//! `ReadFanout`, `WriteTransactionPlan`, `hot_mirror_failover`, and
-//! `LogicalChangeApplier::apply_fenced` range authority fencing) onto the live
-//! [`SupervisorNode`] gRPC mesh and [`RedDBRuntime`].
-//!
-//! Design invariants:
-//! - Every data node is simultaneously a **writer** for the hash-slot ranges it
-//!   owns and a **hot-mirror replica** for ranges owned by peer nodes.
-//! - Each node gets a unique non-zero 16-bit `EntityId` prefix (`1..=65535`) so
-//!   concurrent multi-writer inserts across nodes never collide in local stores.
-//! - Every ownership catalog mutation is serialized into
-//!   `DurableControlPlaneKind::OwnershipTransition` in `FileControlPlaneLog` and
-//!   replicated across quorum via `RedDbSupervisor::Heartbeat` (never user data,
-//!   ADR 0052).
-//! - Any-node routing (`plan_route`) forwards safe single-key point operations
-//!   over pooled HTTP/2 channels (`ForwardCoordinator`, max 1 hop) or returns a
-//!   typed `MOVED` redirect (`RedDBError::MovedRedirect`) when forwarding is
-//!   disabled, payload exceeds budget, or the operation is a transaction/stream.
-//! - Fencing always lives below routing: every local write verifies
-//!   `ShardOwnershipCatalog::admit_public_write` + live cluster lease, and every
-//!   replicated hot-mirror batch is fenced by `RangeAuthority` `(range_id, term,
-//!   ownership_epoch)` inside `LogicalChangeApplier::apply_fenced`.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -125,15 +99,9 @@ use mirror_rebalance::RangeWriteState;
 
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
 const MIRROR_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
-// Full snapshots cross multiple durable batches. A checkpoint on a slow
-// disk can outlive the normal write deadline. Keep connection, heartbeat,
-// foreground write and election timeouts independent of bulk transfer.
 const SNAPSHOT_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKFILL_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const CLUSTER_NOT_READY: &str = "waiting for cluster admission and a valid lease";
-/// Internal sentinel prefix carried over `ReplicateRangeDdl` to synchronize
-/// authoritative durable Fanout consumer-group ACK/SEEK state (`B-86`) without
-/// changing wire proto definitions or re-executing deliveries on mirrors.
 const INTERNAL_FANOUT_GROUP_SYNC_PREFIX: &str = "--__REDDB_INTERNAL_FANOUT_GROUP_SYNC__:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,8 +125,6 @@ const LEG_CUT_V1_PREFIX: &str = "__reddb_leg_cut_v1:";
 const LEG_CUT_ANY_PREFIX: &str = "__reddb_leg_cut_v";
 const LEG_SERVED_V1_PREFIX: &str = "__reddb_leg_served_v1:";
 
-/// Exact per-range ownership cut tuple `(range_id, slot_start, slot_end, epoch)`
-/// validated on BOTH coordinator and receiver for every distributed scatter leg (`B-75b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct LegRangeCut {
     range_id: u64,
@@ -258,8 +224,6 @@ fn parse_leg_range_cuts(raw: &str) -> Result<Vec<LegRangeCut>, String> {
     Ok(sorted)
 }
 
-/// A `CREATE` for the other members of the cluster, which run it without the
-/// caller. They store the same tenant as the owner.
 fn with_its_tenant(sql: &str) -> std::borrow::Cow<'_, str> {
     let within = sql.trim_start().get(..6);
     match crate::runtime::mvcc::current_tenant() {
@@ -391,7 +355,6 @@ fn collection_cut_is_complete(cuts: &[LegRangeCut]) -> bool {
     cursor == PRODUCTION_HASH_SLOT_COUNT
 }
 
-/// Whether a server with this role has the rows of the range.
 fn is_copy(role: RangeRole) -> bool {
     matches!(role, RangeRole::Owner | RangeRole::Replica)
 }
@@ -409,19 +372,9 @@ fn is_pure_local_read(expr: Option<&QueryExpr>) -> bool {
 }
 
 thread_local! {
-    /// Re-entrancy guard preventing cluster interception when executing an
-    /// already-admitted local range write, local scatter leg, or DDL sync.
     static IN_CLUSTER_LOCAL_EXEC: Cell<bool> = const { Cell::new(false) };
-    /// Active owner-range filter for cluster scatter-writes (`B-82`), ensuring
-    /// local DML execution under `range_write_lock` only touches rows owned by
-    /// the current range and records exact entity IDs for range-isolated CDC.
     static CLUSTER_RANGE_WRITE_SCOPE: RefCell<Option<ClusterRangeWriteScope>> =
         const { RefCell::new(None) };
-    /// Active cluster scatter-read ownership filter (`B-81b`).
-    /// Installed around local scatter legs so `query_exec::table` filters
-    /// matched visible entities directly against this node's owned hash-slot
-    /// spans without mutating `TableQuery` projections (preserving HASH/BTREE
-    /// index plans and never exposing private shard columns like `body`).
     static CLUSTER_SCATTER_READ_SCOPE: RefCell<Option<ClusterScatterReadScope>> =
         const { RefCell::new(None) };
 
@@ -521,17 +474,13 @@ impl Drop for ClusterScatterReadScopeGuard {
     }
 }
 
-/// Cluster read-routing preference (`B-118b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClusterReadPreference {
-    /// Default strong owner read.
     #[default]
     OwnerStrong,
-    /// Serve strictly from healthy hot-mirror replicas (`RangeRole::Replica`)
-    /// whose observed lag is `<= max_lag_ms`; fail closed if none qualify.
-    MirrorBounded { max_lag_ms: u64 },
-    /// Serve strictly from healthy hot-mirror replicas (`RangeRole::Replica`)
-    /// with zero owner hops; fail closed if no healthy mirror exists.
+    MirrorBounded {
+        max_lag_ms: u64,
+    },
     MirrorOnly,
 }
 
@@ -571,8 +520,6 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Scoped RAII guard installing per-request cluster read preference and
-/// read-only session enforcement on the current thread (`B-118b`).
 pub struct ClusterReadContextGuard {
     previous: ClusterReadContext,
     _session_ro: crate::runtime::execution_context::SessionReadOnlyGuard,
@@ -634,9 +581,6 @@ fn current_mirror_scatter_cuts() -> Option<Vec<LegRangeCut>> {
     MIRROR_SCATTER_RANGE_SCOPE.with(|cell| cell.borrow().clone())
 }
 
-/// Scoped RAII guard restoring verified client identity, tenant scope,
-/// read-only / read-preference context, and column masking on a target data
-/// node during authenticated `ForwardQuery` execution (`B-118b`).
 struct ForwardedContextGuard {
     prev_auth_identity: Option<(String, crate::auth::Role)>,
     prev_auth_principal: Option<crate::auth::UserId>,
@@ -748,8 +692,6 @@ fn now_epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Returns `true` when the current thread is executing a private-shard-key
-/// cluster scatter-read leg on `table` (`B-81b`).
 pub(crate) fn is_cluster_scatter_read_scoped(table: &str) -> bool {
     CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
         cell.borrow()
@@ -758,8 +700,6 @@ pub(crate) fn is_cluster_scatter_read_scoped(table: &str) -> bool {
     })
 }
 
-/// Reset per-attempt enforcement tracking at the start of a table execution
-/// pass so retries (e.g. optimistic index fallback) never inherit stale flags.
 pub(crate) fn reset_cluster_scatter_read_attempt(table: &str) {
     CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
         if let Some(scope) = cell.borrow_mut().as_mut() {
@@ -771,10 +711,6 @@ pub(crate) fn reset_cluster_scatter_read_attempt(table: &str) {
     });
 }
 
-/// Evaluate whether `entity` belongs to one of the local node's owned hash
-/// ranges for the active cluster scatter-read scope (`B-81b`). Must be called
-/// on the visible, hydrated, UNMASKED entity so masking policies never alter
-/// shard-key extraction.
 pub(crate) fn cluster_scatter_read_accepts_entity(
     table: &str,
     entity: &crate::storage::UnifiedEntity,
@@ -811,8 +747,6 @@ pub(crate) fn cluster_scatter_read_accepts_entity(
     })
 }
 
-/// Record that `query_exec::table` enforced cluster range ownership for the
-/// current scatter-read pass on `table`.
 pub(crate) fn mark_cluster_scatter_read_enforced(table: &str) {
     CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
         if let Some(scope) = cell.borrow_mut().as_mut() {
@@ -823,7 +757,6 @@ pub(crate) fn mark_cluster_scatter_read_enforced(table: &str) {
     });
 }
 
-/// Record that a HASH index probe executed on the current scatter-read pass.
 pub(crate) fn record_cluster_scatter_read_hash_probe(table: &str) {
     CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
         if let Some(scope) = cell.borrow_mut().as_mut() {
@@ -834,7 +767,6 @@ pub(crate) fn record_cluster_scatter_read_hash_probe(table: &str) {
     });
 }
 
-/// Record that a sorted (BTREE) index probe executed on the current scatter-read pass.
 pub(crate) fn record_cluster_scatter_read_sorted_probe(table: &str) {
     CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
         if let Some(scope) = cell.borrow_mut().as_mut() {
@@ -902,9 +834,6 @@ impl Drop for ClusterRangeWriteScopeGuard {
     }
 }
 
-/// Returns `true` when the current thread is executing a range-scoped cluster
-/// scatter-write on `table` (preventing single-PK point-update shortcuts from
-/// bypassing range-ownership filtering).
 pub(crate) fn is_cluster_range_write_scoped(table: &str) -> bool {
     CLUSTER_RANGE_WRITE_SCOPE.with(|cell| {
         cell.borrow()
@@ -913,9 +842,6 @@ pub(crate) fn is_cluster_range_write_scoped(table: &str) -> bool {
     })
 }
 
-/// Filter DML target entity IDs to ONLY those owned by the active cluster range
-/// write scope (`B-82`), recording both physical and logical IDs so CDC capture
-/// stays 100% range-isolated even under concurrent writes on other ranges.
 pub(crate) fn filter_cluster_range_write_targets(
     store: &UnifiedStore,
     table: &str,
@@ -967,8 +893,6 @@ pub(crate) fn filter_cluster_range_write_targets(
     Ok(kept)
 }
 
-/// An advisory count, never a publication or durability fence. Register
-/// before waiting for storage so a checkpoint can see a blocked writer.
 struct ClusterWrite<'a>(&'a AtomicU64);
 
 impl Drop for ClusterWrite<'_> {
@@ -998,13 +922,10 @@ impl Drop for LocalExecGuard {
     }
 }
 
-/// Returns `true` when the current thread is already inside a cluster-admitted
-/// local storage execution.
 pub(crate) fn in_cluster_local_exec() -> bool {
     IN_CLUSTER_LOCAL_EXEC.with(Cell::get)
 }
 
-/// Network endpoints advertised by one cluster member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterPeerInfo {
     pub node_id: String,
@@ -1063,7 +984,6 @@ impl ClusterPeerInfo {
     }
 }
 
-/// Configuration for booting a live multi-writer sharded cluster member.
 #[derive(Debug, Clone)]
 pub struct ClusterConfig {
     pub cluster_id: String,
@@ -1073,16 +993,10 @@ pub struct ClusterConfig {
     pub redwire_advertise_addr: String,
     pub peers: Vec<ClusterPeerInfo>,
     pub replication_factor: usize,
-    /// Number of hash-slot ranges allocated per collection (`0` = auto `data_nodes * 2`).
     pub ranges_per_collection: usize,
     pub routing_policy: RoutingPolicy,
     pub default_commit_policy: CommitPolicy,
-    /// How long a data peer must stay unreachable from the Supervisor leader
-    /// before automatic per-range hot-mirror failover promotes its ranges.
     pub failover_unreachable_ms: u64,
-    /// The time from which the leader counts how long it waits before it
-    /// repairs a copy. Without one it is [`Self::failover_unreachable_ms`]. A
-    /// repair moves no range, so it needs no lease to end.
     pub repair_after_ms: Option<u64>,
 }
 
@@ -1140,8 +1054,6 @@ impl ClusterConfig {
         self
     }
 
-    /// Resolve a live [`ClusterConfig`] from environment variables when
-    /// `REDDB_TOPOLOGY=cluster` or `REDDB_CLUSTER_PEERS` is set.
     pub fn from_env(
         default_node_id: &str,
         default_grpc_addr: &str,
@@ -1200,7 +1112,6 @@ impl ClusterConfig {
             Vec::new()
         };
 
-        // Ensure self is represented with all advertised addresses.
         let self_info = ClusterPeerInfo::data(
             node_id.clone(),
             grpc_addr.clone(),
@@ -1276,8 +1187,6 @@ impl ClusterConfig {
         out
     }
 
-    /// Deterministic 16-bit non-zero node tag (`1..=65535`) used as the upper
-    /// 16 bits of `EntityId` so concurrent writers never collide.
     pub fn entity_id_node_tag(&self) -> u16 {
         let sorted = self.data_peers_sorted();
         if let Some(pos) = sorted.iter().position(|p| p.node_id == self.node_id) {
@@ -1293,9 +1202,6 @@ impl ClusterConfig {
     }
 }
 
-/// Parse `REDDB_CLUSTER_PEERS`:
-/// - Rich form: `node-1=grpc=http://127.0.0.1:5001;http=http://127.0.0.1:8001;wire=127.0.0.1:7001,node-2=...`
-/// - Simple form: `node-1=http://127.0.0.1:5001,node-2=http://127.0.0.1:5002,witness-1=http://127.0.0.1:5003|witness`
 pub fn parse_cluster_peers(raw: &str) -> Result<Vec<ClusterPeerInfo>, String> {
     let mut peers = Vec::new();
     for entry in raw.split(',') {
@@ -1363,7 +1269,6 @@ pub fn parse_cluster_peers(raw: &str) -> Result<Vec<ClusterPeerInfo>, String> {
     Ok(peers)
 }
 
-/// Canonical `NodeIdentity` derived from a cluster `node_id`.
 pub fn node_identity_for_id(node_id: &str) -> NodeIdentity {
     let subject = if node_id.contains('=') {
         node_id.to_string()
@@ -1374,7 +1279,6 @@ pub fn node_identity_for_id(node_id: &str) -> NodeIdentity {
         .unwrap_or_else(|_| NodeIdentity::from_certificate_subject("CN=unknown").expect("valid"))
 }
 
-/// Extract the plain `node_id` from a `NodeIdentity` (`CN=node-1` -> `node-1`).
 pub fn node_id_from_identity(identity: &NodeIdentity) -> String {
     let raw = identity.as_str();
     raw.strip_prefix("CN=").unwrap_or(raw).to_string()
@@ -1392,14 +1296,12 @@ fn normalize_http_url(raw: &str) -> String {
     }
 }
 
-/// Wire representation of one [`RangeOwnership`] persisted in `FileControlPlaneLog`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WireRangeOwnership {
     pub collection: String,
     pub range_id: u64,
     pub shard_key_mode: String,
     pub slot_start: u16,
-    /// Exclusive upper slot (`PRODUCTION_HASH_SLOT_COUNT` = unbounded `RangeBound::Max`).
     pub slot_end: u16,
     pub owner_id: String,
     pub hot_mirror_replicas: Vec<String>,
@@ -1477,7 +1379,6 @@ impl WireRangeOwnership {
             replicas.clone(),
             placement,
         );
-        // Advance epoch and version deterministically to match the replicated log record.
         while entry.epoch().value() < self.ownership_epoch {
             entry = entry.transfer_to(owner.clone(), replicas.clone());
         }
@@ -1488,8 +1389,6 @@ impl WireRangeOwnership {
     }
 }
 
-/// Durable control-plane manifest describing a Reed-Solomon erasure-coded
-/// cold-tier archive replica of one cluster range (ADR 0045 / ADR 0086).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireRangeArchiveManifest {
     pub archive_id: String,
@@ -1508,13 +1407,11 @@ pub struct WireRangeArchiveManifest {
     pub compressed_crc32: u32,
     pub data_shards: u8,
     pub parity_shards: u8,
-    /// Ordered shard placement: index `i` is the `node_id` storing `shard_index = i`.
     pub shard_nodes: Vec<String>,
     pub total_erasure_bytes: u64,
     pub created_at_ms: u64,
 }
 
-/// Outcome returned by [`LiveClusterCoordinator::backup_range_to_file`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeFileBackupOutcome {
     pub archive_id: String,
@@ -1531,8 +1428,6 @@ pub struct RangeFileBackupOutcome {
     pub compressed_crc32: u32,
 }
 
-/// Outcome returned by [`LiveClusterCoordinator::restore_range_from_erasure_archive`]
-/// and [`LiveClusterCoordinator::restore_range_from_file`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeRestoreOutcome {
     pub archive_id: String,
@@ -1553,7 +1448,6 @@ pub struct RangeRestoreOutcome {
     pub corrupt_shards_rejected: usize,
 }
 
-/// Binary file header for self-contained physical single-range backups (`RDAR` v1).
 const RANGE_BACKUP_MAGIC: [u8; 4] = *b"RDAR";
 const RANGE_BACKUP_VERSION: u8 = 1;
 
@@ -1582,15 +1476,11 @@ fn default_tiering_min_rows() -> u64 {
     1
 }
 
-/// Replicated per-collection automation policy governing cold-tier Reed-Solomon
-/// archival, archive retention rotation, and hot-range online auto-splitting.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WireTieringPolicy {
     pub collection: String,
-    /// Initial full copies including the owner. Independent of background automation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replication_factor: Option<u16>,
-    /// At RF=3 the second hot mirror may spend more CPU compressing its pages.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compress_third_replica: bool,
     #[serde(default = "default_tiering_enabled")]
@@ -1633,8 +1523,6 @@ impl WireTieringPolicy {
     }
 }
 
-/// Versioned control-plane payload persisted inside
-/// `DurableControlPlaneKind::OwnershipTransition`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClusterCatalogEvent {
@@ -1649,8 +1537,6 @@ pub enum ClusterCatalogEvent {
     UpdateRange {
         range: WireRangeOwnership,
     },
-    /// Atomic multi-range failover promotion emitted when an unreachable owner
-    /// loses all its ranges in a single control-plane proposal + `fsync`.
     FailoverRanges {
         ranges: Vec<WireRangeOwnership>,
     },
@@ -1675,13 +1561,11 @@ pub enum ClusterCatalogEvent {
     },
 }
 
-// A displaced owner may be the sole candidate to fill its former range.
 type Evictions = BTreeMap<(String, u64), (WireRangeOwnership, bool)>;
 type RangeMirrors = Mutex<HashMap<(String, u64), Arc<RangeMirror>>>;
 
 enum SnapshotInstall {
     Idle,
-    /// The base may be partially evicted or applied. Only a fresh reset is safe.
     NeedsReset,
     Receiving {
         watermark: u64,
@@ -1695,36 +1579,24 @@ enum SnapshotInstall {
 
 struct RangeMirrorState {
     applier: LogicalChangeApplier,
-    /// Reorder buffer for pipelined concurrent range writes so out-of-order
-    /// HTTP/2 arrival drains sequentially into `LogicalChangeApplier::apply_fenced`.
     pending: BTreeMap<u64, ChangeRecord>,
     snapshot: SnapshotInstall,
-    /// Small, already applied suffix available if this mirror becomes owner.
     applied_tail: VecDeque<ChangeRecord>,
-    /// Only a fenced returning holder with no interrupted install may resume.
     resume_epoch: Option<u64>,
-    // The only older cursor eligible for a position proof is one we
-    // witnessed remaining a mirror across this exact failover.
     resume_predecessor: Option<u64>,
     last_epoch: u64,
     last_term: u64,
     epoch_start: Option<EpochStart>,
 }
 
-/// Where a range owner began to write in its epoch.
 #[derive(Clone, Copy, Default)]
 struct EpochStart {
     epoch: u64,
     first_lsn: u64,
-    /// The epoch of the position before `first_lsn`.
     previous: u64,
 }
 
 impl RangeMirrorState {
-    /// Whether this copy holds nothing that the owner of `start.epoch` doesn't
-    /// have. A position alone can't tell: the last writes of the former owner
-    /// may have reached only one copy, and the next owner gives their
-    /// positions to other rows.
     fn agrees_with(&self, start: EpochStart) -> bool {
         self.last_epoch == 0
             || self.last_epoch >= start.epoch
@@ -1743,8 +1615,6 @@ impl RangeMirrorState {
         range_id: u64,
         ownership_epoch: u64,
     ) {
-        // Move the decoded rows, never retain pending writes or an unbounded payload.
-        // Larger gaps and complex payloads still use the existing snapshot repair.
         const KEEP: usize = 16;
         let skip = records.len().saturating_sub(KEEP);
         for rec in records.into_iter().skip(skip) {
@@ -1773,8 +1643,6 @@ impl RangeMirrorState {
         }
     }
 
-    // While we own the range, our own durable writes do not pass through
-    // apply_fenced_batch. Keep its cursor contiguous across the next demotion.
     fn record_owner_batch(
         &mut self,
         term: u64,
@@ -1841,16 +1709,12 @@ impl RangeMirror {
     }
 }
 
-/// Why a batch stopped waiting for another batch of its range.
 enum MirrorWait {
     Woken,
     TimedOut,
     Stopped,
 }
 
-/// Completion verdict returned from a per-`(collection, range_id, peer_addr)`
-/// ordered coalescing mirror shipper to synchronous (`QUORUM`/`AckN`/`RemoteWal`)
-/// writers waiting on their batch.
 #[derive(Debug, Clone)]
 enum MirrorShipOutcome {
     Accepted,
@@ -1858,8 +1722,6 @@ enum MirrorShipOutcome {
     Failed(String),
 }
 
-/// Poll the small set of replica replies in the writer's task. The ordered
-/// shippers own the RPCs, so reaching quorum never cancels replication.
 async fn wait_for_mirror_acks(
     mut waiters: Vec<tokio::sync::oneshot::Receiver<MirrorShipOutcome>>,
     needed: usize,
@@ -1889,8 +1751,6 @@ async fn wait_for_mirror_acks(
             false
         });
         if acks >= needed || waiters.is_empty() {
-            // A lost reply is not proof of rejection. A fence from another
-            // mirror must not authorize rollback of a possibly durable row.
             Poll::Ready((
                 acks,
                 if uncertain && acks == 0 {
@@ -1903,9 +1763,6 @@ async fn wait_for_mirror_acks(
             Poll::Pending
         }
     });
-    // A slow mirror can still apply this LSN after the writer stops waiting.
-    // An outstanding reply makes the result uncertain, even if another
-    // mirror fenced. Never roll back a possibly replicated insert here.
     match tokio::time::timeout(timeout, replies).await {
         Ok(result) => result,
         Err(_) => {
@@ -1915,9 +1772,6 @@ async fn wait_for_mirror_acks(
     }
 }
 
-/// One ordered batch queued for hot-mirror shipping (used by BOTH synchronous
-/// `QUORUM`/`AckN`/`RemoteWal` via `ack_tx = Some(..)` and asynchronous
-/// `CommitPolicy::Local` via `ack_tx = None`).
 struct MirrorShipItem {
     collection: String,
     range_id: u64,
@@ -1925,50 +1779,22 @@ struct MirrorShipItem {
     ownership_epoch: u64,
     epoch_start: EpochStart,
     record_count: u32,
-    /// Pre-encoded binary `ChangeRecord` fragments shared across all `RF - 1`
-    /// hot-mirror replicas via `Arc` (zero per-replica cloning, zero JSON/hex).
     encoded_fragments: Arc<Vec<u8>>,
-    /// Number of hot-mirror peers receiving this exact `Arc` fragment (e.g. 2 for RF=3).
     expected_peers: u8,
     ack_tx: Option<tokio::sync::oneshot::Sender<MirrorShipOutcome>>,
 }
 
-/// Maximum uncompressed batch length eligible for per-worker Zstd L1 context
-/// reuse, bounded gather scratch, and cross-mirror identical-batch sharing.
-/// Batches below `DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD` (4 KiB) bypass
-/// compression directly; batches above 1 MiB fall back to
-/// `frame_change_record_fragments` so rare mega-batches never bloat per-worker
-/// C or Rust memory.
 const MAX_REUSED_ZSTD_BATCH_BYTES: usize = 1024 * 1024;
-/// Upper cap on retained multi-fragment gather scratch capacity per active
-/// mirror shipper worker (256 KiB). Larger eligible batches release the
-/// oversized scratch immediately after framing.
 const MAX_RETAINED_MIRROR_SCRATCH_BYTES: usize = 256 * 1024;
-/// Upper cap on retained libzstd `ZSTD_CCtx` size per active mirror shipper
-/// worker (512 KiB). If a wide batch expands libzstd's internal tables beyond
-/// this bound, the context is dropped so the next regular batch allocates a
-/// compact context.
 const MAX_RETAINED_ZSTD_CTX_BYTES: usize = 512 * 1024;
-/// Idle interval after which an active mirror shipper drops its retained Zstd
-/// context and raw gather scratch so small-memory devices stay lean at rest.
 const MIRROR_ENCODER_IDLE_RELEASE: Duration = Duration::from_secs(30);
 
-/// Number of range-hashed buckets and ways per bucket for bounded cross-mirror
-/// identical-batch frame sharing (32 * 4 = 128 fixed slots, strictly capped by
-/// `MIRROR_SHARE_CACHE_MAX_BYTES`).
 const MIRROR_SHARE_BUCKETS: usize = 32;
 const MIRROR_SHARE_WAYS: usize = 4;
 const MIRROR_SHARE_SLOTS: usize = MIRROR_SHARE_BUCKETS * MIRROR_SHARE_WAYS;
-/// Total retained bytes (encoded output + pinned raw fragment payload bytes)
-/// allowed across all live slots in `MirrorFrameShareCache` (2 MiB).
 const MIRROR_SHARE_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
-/// Upper bound a mirror shipper may await a peer's local in-flight CPU framing
-/// of an identical ordered pinned-`Arc` batch before falling back immediately
-/// to independent local encoding (zero network I/O, zero waiting on slow peers).
 const MIRROR_SHARE_INFLIGHT_WAIT_CAP: Duration = Duration::from_millis(2);
 
-/// Snapshot of cluster hot-mirror binary framing, Zstd L1 context reuse, and
-/// identical-ordered-`Arc`-pin peer sharing telemetry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MirrorFrameMetricsSnapshot {
     pub frames_total: u64,
@@ -2027,10 +1853,6 @@ impl MirrorFrameMetrics {
     }
 }
 
-/// Per-active-worker bounded binary frame encoder (`B-63`).
-///
-/// Owned exclusively by a single mirror shipper task so compression state has
-/// zero cross-peer contention and is freed immediately on idle or shutdown.
 #[derive(Default)]
 struct MirrorFrameEncoder {
     zstd: Option<zstd::bulk::Compressor<'static>>,
@@ -2130,7 +1952,6 @@ impl MirrorFrameEncoder {
             }
         };
 
-        // Strictly bound retained worker memory after large bursts.
         self.raw_scratch.clear();
         if self.raw_scratch.capacity() > MAX_RETAINED_MIRROR_SCRATCH_BYTES {
             self.raw_scratch = Vec::new();
@@ -2214,8 +2035,6 @@ struct SharedMirrorFrameEntry {
     term: u64,
     ownership_epoch: u64,
     total_records: u32,
-    /// Pinned strong `Arc` handles guaranteeing allocator ABA-freedom while
-    /// this cache entry exists.
     fragments: Vec<Arc<Vec<u8>>>,
     raw_len: usize,
     accounted_bytes: usize,
@@ -2294,19 +2113,6 @@ enum ShareProbe<'a> {
     Skip,
 }
 
-/// Non-blocking bounded cache for sharing framed `RDCB` payloads across
-/// hot-mirror peers ONLY when two peers drain an identical ordered batch
-/// (exact collection, range, term, ownership epoch, record count, and ordered
-/// pinned `Arc` fragments).
-///
-/// Hard invariants:
-/// - The first peer NEVER waits for slower/dead peers to arrive or drain.
-/// - Co-arriving peers on the exact same local CPU compression may subscribe
-///   for up to `MIRROR_SHARE_INFLIGHT_WAIT_CAP` (2 ms) and fall back cleanly
-///   to independent local encoding on abort, eviction, or timeout.
-/// - Never shares sequence numbers, ACKs, backpressure permits, or fences.
-/// - Evicts immediately once the final peer consumes an entry, and caps total
-///   retained bytes (`encoded + pinned raw fragments`) strictly at 2 MiB.
 struct MirrorFrameShareCache {
     inner: Mutex<MirrorFrameShareCacheInner>,
     metrics: MirrorFrameMetrics,
@@ -2341,7 +2147,6 @@ impl MirrorFrameShareCache {
         while inner.total_accounted_bytes.saturating_add(needed_bytes)
             > MIRROR_SHARE_CACHE_MAX_BYTES
         {
-            // Prefer evicting oldest Ready entry before evicting any InFlight claim.
             let oldest_ready = inner
                 .slots
                 .iter()
@@ -2454,8 +2259,6 @@ impl MirrorFrameShareCache {
                 .fetch_add(1, Ordering::Relaxed);
         }
 
-        // First peer: publish an InFlight claim immediately so any co-arriving
-        // mirror peer on the exact same batch can reuse our CPU compression.
         Self::evict_for_budget(&mut inner, raw_len, None, &self.metrics);
 
         let mut target_idx = None;
@@ -2559,7 +2362,6 @@ impl MirrorFrameShareCache {
 
         let leftover = entry.expected_consumers.saturating_sub(claimed_waiters);
         if leftover == 0 {
-            // All expected peers already subscribed; unpin Arcs immediately.
             return;
         }
 
@@ -2713,13 +2515,6 @@ fn frame_mirror_batch_parts(
     )
 }
 
-/// Live multi-writer sharded cluster coordinator mounted on [`RedDBRuntime`] and
-/// [`SupervisorNode`].
-/// Upper bound on concurrent non-empty full-range snapshot chunk decodes and
-/// storage applies on a single receiver node. Bounding concurrency keeps peak
-/// RSS and WAL burst pressure predictable inside tight memory limits (e.g.
-/// 2 GiB Docker/K3s containers) when many ranges stream during node join or
-/// recovery, while leaving live replication batches and empty snapshots free.
 const MAX_CONCURRENT_SNAPSHOT_APPLIES: usize = 2;
 
 struct SnapshotApplyGate {
@@ -2751,8 +2546,6 @@ impl SnapshotApplyGate {
         let clamped = limit.max(1);
         let prev = self.limit.swap(clamped, Ordering::AcqRel);
         if clamped > prev {
-            // Wake any queued snapshot receivers that can now proceed under
-            // the hardware-tuned concurrency budget.
             let _guard = self.active.lock();
             self.cv.notify_all();
         }
@@ -2784,7 +2577,6 @@ impl SnapshotApplyGate {
         Some(SnapshotApplyGuard { gate: self })
     }
 
-    /// Let every waiting receiver test again whether the node was stopped.
     fn wake_all(&self) {
         let _guard = self.active.lock();
         self.cv.notify_all();
@@ -2800,11 +2592,6 @@ impl Drop for SnapshotApplyGuard<'_> {
     }
 }
 
-/// Live cluster readiness snapshot surfaced by `/health/ready` and
-/// `/health/startup` (B-09) so orchestrators and load balancers wait until
-/// catalog recovery, range awareness, quorum lease, and the range snapshot
-/// installs of the start are complete before routing traffic to a restarted
-/// node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterReadinessSnapshot {
     pub node_id: String,
@@ -2815,8 +2602,6 @@ pub struct ClusterReadinessSnapshot {
     pub mirror_ranges: usize,
     pub incomplete_snapshot_installs: usize,
     pub data_complete: bool,
-    /// Every range that this node held at its start was checked or copied. It
-    /// stays true for later copies.
     pub start_copies_done: bool,
 }
 
@@ -2829,139 +2614,66 @@ pub struct LiveClusterCoordinator {
     tokio_handle: OnceLock<tokio::runtime::Handle>,
     catalog: Arc<RwLock<ShardOwnershipCatalog>>,
     shard_columns: RwLock<BTreeMap<String, String>>,
-    /// For time-bucketed hypertables (no `space_column`), stores `chunk_interval_ns`
-    /// so shard keys align to chunk boundaries `(ts_ns / interval) * interval`.
     hypertable_time_buckets: RwLock<BTreeMap<String, u64>>,
-    /// Original DDL statements `(sql, shard_column)` for every cluster-created
-    /// collection/hypertable/timeseries so online `join_member` nodes automatically
-    /// receive schema definitions before backfill.
     known_ddl_sqls: RwLock<BTreeMap<String, (String, String)>>,
     peers: RwLock<BTreeMap<String, ClusterPeerInfo>>,
     failure_domains: FailureDomains,
     managed: managed::Reconciliation,
     routing_policy: RwLock<RoutingPolicy>,
     forward_coordinator: ForwardCoordinator,
-    /// Last committed `FileControlPlaneLog` entry index materialized locally.
     applied_cp_index: AtomicU64,
     apply_cp_lock: Mutex<()>,
     catalog_applied: tokio::sync::Notify,
     active_writes: Arc<AtomicU64>,
-    /// Per-range local write serialization lock (`(collection, range_id)`) so
-    /// CDC delta capture and monotonic per-range LSN assignment never race on
-    /// the same range while different ranges run 100% concurrently.
     range_write_locks: RwLock<HashMap<String, HashMap<u64, Arc<Mutex<RangeWriteState>>>>>,
     handoff_fences: Mutex<reddb_file::control_store::PendingRangeHandoffs>,
-    /// Monotonic per-range LSN generator for ranges owned by this node.
     range_lsn_counters: Arc<Mutex<HashMap<String, HashMap<u64, u64>>>>,
-    /// Per-range hot-mirror applier + reorder buffer for inbound `ReplicateRangeBatch`.
     range_mirrors: Arc<RangeMirrors>,
-    /// One entry for each batch that waits for another batch, also when its
-    /// mirror already left `range_mirrors`.
     waiting_mirrors: Mutex<Vec<Arc<RangeMirror>>>,
     snapshot_installs: snapshot_installs::SnapshotInstalls,
     recovery_wal: Mutex<wal_recovery::RecoveryWal>,
     mirror_base: Mutex<Option<Arc<wal_recovery::MirrorBase>>>,
     paged_proof_scan: Mutex<()>,
-    /// Persistent pipelined bidirectional hot-mirror streams keyed by `peer_addr`,
-    /// multiplexed across all `(collection, range_id)` pairs owned by this node
-    /// (`M-08`), shared by BOTH `QUORUM`/`AckN`/`RemoteWal` and `CommitPolicy::Local`.
     mirror_shippers: RwLock<HashMap<String, tokio::sync::mpsc::UnboundedSender<MirrorShipItem>>>,
-    /// Bounded non-blocking cross-mirror cache sharing framed `RDCB` outputs
-    /// when peers drain identical ordered pinned-`Arc` batches (`B-63`).
     mirror_frame_share_cache: Arc<MirrorFrameShareCache>,
-    /// Observability counters for pre-serialization distributed `GROUP BY`
-    /// Top-K pruning (`B-70` one-owner & `B-70b` split-group ordered key).
     distributed_agg_prune_metrics: DistributedAggPruneMetrics,
-    /// Number of local/owner partial-aggregation legs served by the zero-copy
-    /// borrowed `RDOC` document fast path (`B-81c`, both resident and paged).
     document_direct_partial_agg_legs_total: AtomicU64,
-    /// Number of direct client-ingress routed cluster requests (`incoming_hops == 0`)
-    /// executed directly on this node as the local range owner (`B-113`).
     local_handled_requests_total: AtomicU64,
-    /// Number of cluster requests forwarded over RPC from this node to a remote
-    /// range owner (`B-113`).
     forwarded_requests_total: AtomicU64,
-    /// Strictly shadow-only cluster per-owner Bloom routing mask mode (`0 = off`,
-    /// `1 = shadow`; default OFF; zero pruning in any mode, `B-84d`).
     cluster_bloom_shadow_mode: std::sync::atomic::AtomicU8,
-    /// Shadow-only Bloom observation counters (`B-84d`).
     cluster_bloom_shadow_metrics: ClusterBloomShadowMetrics,
-    /// Bounded in-RAM per-`(collection, column, range_id)` Bloom filter cache
-    /// keyed with exact `(epoch, slot_start, slot_end, write_gen)` (`B-84d`).
     cluster_bloom_cache: RwLock<ClusterRangeBloomCache>,
-    /// Per-range applied watermark `(term, applied_lsn, epoch)` on this node
-    /// (both as owner and as hot-mirror replica) — reported in heartbeats for
-    /// zero-RPO `plan_hot_mirror_failover`.
     range_watermarks: Arc<RwLock<HashMap<(String, u64), (u64, u64, u64)>>>,
-    /// Wall-clock unix ms of the last observed range watermark advance per
-    /// `(collection, range_id)` used to estimate mirror lag in ms (`B-118b`).
     range_last_write_ms: Arc<RwLock<HashMap<(String, u64), u64>>>,
-    /// Per-coordinator `#[cfg(test)]` deterministic mirror lag override
-    /// `(node_id, collection, range_id) -> lag_ms` (`B-118b`).
     #[cfg(test)]
     mirror_lag_overrides: Mutex<HashMap<(String, String, u64), u64>>,
-    /// Highest LSN actually issued (or durably recovered) by this node as owner
-    /// for `(collection, range_id)` — NOT bumped by mirror-floor recovery so ALL
-    /// RF-1 hot-mirror replies for a stale-LSN write fail closed (`B-96`).
     owner_issued_lsns: Arc<RwLock<HashMap<(String, u64), u64>>>,
-    /// Per-connection explicit transaction targets for cross-range write validation.
     txn_targets: Mutex<HashMap<u64, Vec<KeyTarget>>>,
-    /// Connections whose explicit cluster transaction encountered a rejected or
-    /// failed write/replication step and are fenced abort-only until `ROLLBACK` (`B-85`).
     txn_aborted: Mutex<HashSet<u64>>,
-    /// Owner-side monotonic sequence counter per `(queue, group)` for ordered
-    /// durable Fanout consumer-group ACK/SEEK mirror synchronization (`B-86`).
     fanout_sync_seqs: Mutex<HashMap<(String, String), u64>>,
-    /// Mirror-side monotonic `(ownership_epoch, sync_seq)` fence per `(queue, group)`
-    /// preventing delayed or duplicate sync RPCs from regressing group progress (`B-86`).
     fanout_sync_fences: Mutex<HashMap<(String, String), (u64, u64)>>,
-    /// Guard preventing concurrent failover storms on the same dead peer.
     failover_in_progress: Mutex<BTreeSet<String>>,
-    /// Do not promote from a cached heartbeat during a coordinator-initiated reset.
     active_backfills: Mutex<BTreeSet<(String, String, u64)>>,
-    /// Guard preventing overlapping background self-healing reconciliation passes.
     reconcile_in_progress: AtomicBool,
     repair_cursor: AtomicU64,
     repair_slots: repair_slots::RepairSlots,
     blocked_mirror_writes: AtomicU64,
     blocked_batches: Mutex<HashMap<(String, u64), usize>>,
-    /// Tracks when a live hot-mirror first fell behind its owner so transient
-    /// in-flight writes never trigger unnecessary snapshot backfills while
-    /// stalled/rejoined replicas are healed promptly.
     lag_first_seen: Mutex<HashMap<(String, String, u64), (Instant, u64)>>,
-    /// Total rows evicted locally after this node left a range's replica set.
     evicted_range_rows_total: Arc<AtomicU64>,
-    /// Serializes background unowned-range eviction tasks so multi-range
-    /// rebalances do not saturate the blocking pool or spike RAM/WAL at once.
     background_eviction_lock: Arc<Mutex<()>>,
-    /// Bounds concurrent inbound full-range snapshot chunk decodes/applies.
     snapshot_apply_gate: SnapshotApplyGate,
-    /// Monotonic counter & condvar notified whenever a local range snapshot
-    /// install completes or a displaced install fence clears (`B-75a`).
     install_progress: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
-    /// Total range repairs/catch-ups completed by automatic self-healing.
     healed_ranges_total: AtomicU64,
-    /// Replicated catalog of sealed cold-tier erasure-coded range archives keyed
-    /// by `archive_id`.
     range_archives: RwLock<BTreeMap<String, WireRangeArchiveManifest>>,
-    /// Replicated per-collection cold-tier archival & hot-range auto-split
-    /// policies keyed by collection name.
     tiering_policies: RwLock<BTreeMap<String, WireTieringPolicy>>,
-    /// Serialize policy changes with first placement on the control leader.
     placement_proposal: tokio::sync::Mutex<()>,
     rebalance_pass: tokio::sync::Mutex<()>,
-    /// Monotonic sequence suffix for auto-sealed archive IDs.
     auto_seal_seq: AtomicU64,
-    /// Total cold-tier erasure archives sealed automatically by policy.
     auto_sealed_archives_total: AtomicU64,
-    /// Total hot ranges automatically split by policy.
     auto_splits_total: AtomicU64,
-    /// Bounded double-buffered single-flight coalescer for hot-key cluster reads.
     read_coalescer: read_coalescer::SingleFlightReadCoalescer,
     booted_at: Instant,
-    /// Per-coordinator `#[cfg(test)]` deterministic failure-simulation hook
-    /// (`M-18`). Strictly isolated per test instance (never process-global) and
-    /// compiled completely away in non-test builds.
     #[cfg(test)]
     sim_hook: Mutex<Option<Arc<deterministic_sim::CoordinatorSimHook>>>,
 }
@@ -3090,7 +2802,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Snapshot this cluster member's live readiness state (B-09).
     pub fn readiness_snapshot(&self) -> ClusterReadinessSnapshot {
         let (catalog_version, owned_ranges, mirror_ranges) = {
             let catalog = self.catalog.read();
@@ -3123,15 +2834,10 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Return `(waves_executed, reads_coalesced)` from the cluster single-flight
-    /// read coalescer.
     pub fn singleflight_read_metrics(&self) -> (u64, u64) {
         self.read_coalescer.metrics()
     }
 
-    /// Return detailed shadow telemetry (local vs forward direct/coalesced counts,
-    /// wave fanout, queue wait, and service-cost buckets) from the cluster
-    /// single-flight read coalescer (`B-66`).
     pub fn singleflight_read_telemetry(&self) -> ReadCoalescerTelemetry {
         self.read_coalescer.telemetry()
     }
@@ -3142,9 +2848,6 @@ impl LiveClusterCoordinator {
             .set_local_coalescing_override(Some(enabled));
     }
 
-    /// Attach the local [`RedDBRuntime`] and Tokio handle, install this node's
-    /// collision-free 16-bit `EntityId` namespace prefix, and replay any
-    /// already-committed control-plane catalog entries from disk.
     pub fn attach_runtime(
         self: &Arc<Self>,
         runtime: RedDBRuntime,
@@ -3166,8 +2869,6 @@ impl LiveClusterCoordinator {
             && self.applied_cp_index.load(Ordering::Acquire) != 0
         {
             self.recover_persisted_owner_cursors(&runtime);
-            // A returning mirror has no durable proof of what happened while
-            // it was down. Use only the final placement, never historical roles.
             let mirrors: Vec<_> = self
                 .catalog
                 .read()
@@ -3233,7 +2934,6 @@ impl LiveClusterCoordinator {
         self.catalog.read().clone()
     }
 
-    /// Why this server takes no rows for its copies now (B-1151).
     fn no_room_for_copy(&self) -> Option<String> {
         let runtime = self.runtime_ref().ok()?;
         let answer = runtime.check_room_for_copy();
@@ -3245,10 +2945,6 @@ impl LiveClusterCoordinator {
         ClusterWrite(&self.active_writes)
     }
 
-    /// True while this receiving node is actively applying or completing range
-    /// snapshot installs during join/crash recovery (`B-37` / `B-35b` Part 2).
-    /// Non-blocking (`try_read` / `try_lock`) so background checkpoint ticks
-    /// never contend with active snapshot apply threads.
     pub(crate) fn snapshot_install_active(&self) -> bool {
         if self.snapshot_apply_gate.active_count() > 0 {
             return true;
@@ -3256,15 +2952,6 @@ impl LiveClusterCoordinator {
         self.has_active_incomplete_snapshot_installs()
     }
 
-    /// True while any cataloged range has fewer active replicas (owner + hot
-    /// mirrors) than its desired replication factor capped by admitted data
-    /// peers (`B-37` Part 2).
-    ///
-    /// Non-blocking (`try_read`) so background checkpoint ticks on surviving
-    /// hot mirrors, owners, and recovering receivers all defer non-hard-cap
-    /// republishes during failover/backfill without contending with live
-    /// topology transitions. Healthy 1-node or 2-node clusters with `rf=3`
-    /// cap `desired_rf` by `data_peers` so they never falsely trigger.
     pub(crate) fn catalog_has_degraded_ranges(&self) -> bool {
         let Some(peers) = self.peers.try_read() else {
             return true;
@@ -3299,8 +2986,6 @@ impl LiveClusterCoordinator {
         {
             return true;
         }
-        // A down member cannot start a backfill yet. Only the managed leader
-        // polls every admitted peer. Witnesses never need range repairs.
         if self.supervisor.inventory_id().is_none() || !self.supervisor.is_control_leader() {
             return false;
         }
@@ -3315,9 +3000,6 @@ impl LiveClusterCoordinator {
         })
     }
 
-    // An unchanged WAL can mean the cluster is waiting to fence a failed
-    // owner. Allow a full failure-detection interval before counting idle
-    // time, and restart that wait while the mirror set is being repaired.
     pub(crate) fn checkpoint_quiet_period(&self) -> Option<Duration> {
         if self.active_writes.load(Ordering::Relaxed) != 0
             || !self.supervisor.has_valid_cluster_lease()
@@ -3328,8 +3010,6 @@ impl LiveClusterCoordinator {
         Some(Duration::from_millis(self.config.failover_unreachable_ms) + Duration::from_secs(1))
     }
 
-    /// Snapshot placement once per collection. Never hold catalog locks while
-    /// scanning rows or compressing values.
     pub(crate) fn third_replica_rows(
         &self,
         collection: &str,
@@ -3368,8 +3048,6 @@ impl LiveClusterCoordinator {
             if !slots[usize::from(hash_shard_key_to_slot(&key).value())] {
                 return None;
             }
-            // Never sleep under the publication lock. Reduce work at the next
-            // row boundary, even when the write targets another collection.
             Some(if active_writes.load(Ordering::Relaxed) == 0 {
                 ReplicaCompression::Dense
             } else {
@@ -3385,8 +3063,6 @@ impl LiveClusterCoordinator {
             .get(collection)
             .cloned()
             .unwrap_or_else(|| "id".to_string());
-        // Older native placements advertised "id". Never infer a native
-        // model from an ordinary table's column names.
         if column == "id" {
             use crate::catalog::CollectionModel;
             if let Some(contract) = self
@@ -3409,10 +3085,6 @@ impl LiveClusterCoordinator {
         self.hypertable_time_buckets.read().get(collection).copied()
     }
 
-    /// Return `true` if `collection` is not range-sharded in cluster mode or
-    /// the local node is the current range owner for `entity`'s shard key.
-    /// Hot mirrors always return `false` so independent TTL/retention sweeps
-    /// never cause clock-skew `mirror_digest` divergence (ADR 0087).
     pub fn local_node_owns_entity(
         &self,
         collection: &str,
@@ -3437,10 +3109,6 @@ impl LiveClusterCoordinator {
             .is_some_and(|range| range.owner() == &self.local_identity)
     }
 
-    /// Return `true` if `collection` is not placed in cluster mode or the
-    /// local node owns the range covering `shard_key` (or at least one range
-    /// when `shard_key` is `None`). Guards O(1) hypertable chunk drops so hot
-    /// mirrors never drop chunks independently of the range owner (ADR 0087).
     pub fn local_node_owns_collection_range(
         &self,
         collection: &str,
@@ -3478,14 +3146,10 @@ impl LiveClusterCoordinator {
         self.healed_ranges_total.load(Ordering::Relaxed)
     }
 
-    /// Snapshot of cluster hot-mirror binary framing, Zstd L1 context reuse,
-    /// and cross-mirror identical-batch overlap metrics (`B-63`).
     pub fn mirror_frame_metrics(&self) -> MirrorFrameMetricsSnapshot {
         self.mirror_frame_share_cache.metrics_snapshot()
     }
 
-    /// Snapshot of distributed `GROUP BY ... ORDER BY ... LIMIT/OFFSET`
-    /// pre-serialization Top-K pruning metrics (`B-70` + `B-70b`).
     pub fn distributed_agg_prune_metrics(&self) -> DistributedAggPruneMetricsSnapshot {
         self.distributed_agg_prune_metrics.snapshot()
     }
@@ -3555,37 +3219,27 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Close all background mirror shipper channels on shutdown so spawned
-    /// shipper tasks exit promptly and release their `Arc<SupervisorNode>`.
     pub(crate) fn clear_mirror_shippers(&self) {
         self.mirror_shippers.write().clear();
         self.mirror_frame_share_cache.clear();
     }
 
-    /// End the waits that nothing else would end once the supervisor is
-    /// stopped. Call it after the stop flag is set.
     pub(crate) fn wake_waits_of_stopped_node(&self) {
         self.catalog_applied.notify_waiters();
         self.snapshot_apply_gate.wake_all();
         let waiting = self.waiting_mirrors.lock().clone();
         for mirror in waiting {
-            // A batch holds this lock from its test of the stop flag until it
-            // sleeps, so the signal cannot fall between the two.
             drop(mirror.state.lock());
             mirror.applied_cv.notify_all();
         }
     }
 
-    /// Wait until another batch of this range made progress, the deadline
-    /// passed or the node was stopped.
     fn wait_for_mirror(
         &self,
         mirror: &Arc<RangeMirror>,
         state: &mut parking_lot::MutexGuard<'_, RangeMirrorState>,
         deadline: Instant,
     ) -> MirrorWait {
-        // Register before the test: a stop either finds this entry or has
-        // already set the flag.
         self.waiting_mirrors.lock().push(Arc::clone(mirror));
         let timed_out = !self.supervisor.is_stopped()
             && mirror.applied_cv.wait_until(state, deadline).timed_out();
@@ -3604,8 +3258,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// The writer must not read an outcome into this: neither an
-    /// acknowledgement nor a fence.
     fn stopped_batch_reply() -> ClusterRangeBatchReply {
         ClusterRangeBatchReply {
             error: "node stopped while the batch waited".into(),
@@ -3625,7 +3277,6 @@ impl LiveClusterCoordinator {
                 current.runtime_flavor(),
                 tokio::runtime::RuntimeFlavor::MultiThread
             ) {
-                // Cached peer channels must outlive a short-lived HTTP runtime.
                 let handle = self.tokio_handle.get().unwrap_or(&current);
                 return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
             }
@@ -3636,11 +3287,6 @@ impl LiveClusterCoordinator {
         Ok(handle.block_on(fut))
     }
 
-    /// Synchronize the local `ShardOwnershipCatalog` from committed
-    /// `FileControlPlaneLog` entries on the attached [`SupervisorNode`].
-    ///
-    /// Uses a lock-free atomic commit-index check on the hot path so queries
-    /// perform zero disk I/O whenever no new control-plane entry has committed.
     pub fn sync_from_supervisor_log(&self) {
         let latest_committed = self.supervisor.cached_control_plane_commit_index();
         let already = self.applied_cp_index.load(Ordering::Acquire);
@@ -3652,8 +3298,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Synchronize directly from a [`FileControlPlaneLog`] reference (called by
-    /// `SupervisorNode` on heartbeat replication and proposal commit).
     pub fn sync_from_control_log(&self, log: &FileControlPlaneLog) {
         if let Ok(state) = log.load_state() {
             self.apply_committed_entries(state.commit_index, &state.entries);
@@ -3665,14 +3309,11 @@ impl LiveClusterCoordinator {
         commit_index: u64,
         entries: &[reddb_file::DurableControlPlaneEntry],
     ) {
-        // Heartbeat and foreground catch-up may replay the same prefix concurrently.
         let _apply = self.apply_cp_lock.lock();
         let already = self.applied_cp_index.load(Ordering::Acquire);
         if commit_index <= already {
             return;
         }
-        // A range can leave and return within one committed prefix. Physical
-        // deletion is safe only against its final placement, never an old epoch.
         let mut evictions = Evictions::new();
         let mut max_applied = already;
         for entry in entries {
@@ -3745,7 +3386,6 @@ impl LiveClusterCoordinator {
             }
             ClusterCatalogEvent::FailoverRanges { ranges } => {
                 self.apply_range_updates_batch(ranges, true, evictions);
-                // The previous page was planned against a different set of owners.
                 self.repair_cursor.store(0, Ordering::Relaxed);
             }
             ClusterCatalogEvent::RegisterPeers { peers } => {
@@ -3769,8 +3409,6 @@ impl LiveClusterCoordinator {
             ClusterCatalogEvent::SplitRange { retained, moved } => {
                 let mut catalog = self.catalog.write();
                 self.snapshot_installs.split(&retained, &moved);
-                // Narrow the retained child FIRST so the new moved child never
-                // overlaps the un-narrowed parent bounds (`RangeSplit` invariant).
                 if let Ok(ret_entry) = retained.to_range_ownership() {
                     let _ = catalog.apply_update(ret_entry);
                 }
@@ -3802,10 +3440,6 @@ impl LiveClusterCoordinator {
     ) {
         let mut resume_epochs = Vec::new();
         let mut release_displaced = Vec::new();
-        // Remember committed displacements on followers too. The control
-        // leader can change between the outage and the member's return.
-        // At RF == member count repair restores the copies, but it cannot
-        // restore the displaced owner's share of primary ranges.
         let rebalance_on_return = failover && self.supervisor.inventory_id().is_none();
         {
             let mut catalog = self.catalog.write();
@@ -3841,16 +3475,11 @@ impl LiveClusterCoordinator {
                             resume_epochs.push((key, old_epoch, range.ownership_epoch));
                         }
                     } else if previous != RangeRole::NoCopy {
-                        // A new mirror created after this transition belongs to
-                        // the next installation, even before catalog admission.
                         self.range_watermarks.write().remove(&key);
                         self.range_mirrors.lock().remove(&key);
                         let displaced = failover && previous == RangeRole::Owner;
                         evictions.insert(key, (range, displaced));
                     } else if let Some((pending, _)) = evictions.get_mut(&key) {
-                        // The vacancy may already have been filled elsewhere
-                        // while we were offline. Keep the final mirror list for
-                        // this departure, never authorize a different interval.
                         if pending.ownership_epoch == range.ownership_epoch
                             && pending.owner_id == range.owner_id
                             && pending.slot_start == range.slot_start
@@ -3862,18 +3491,11 @@ impl LiveClusterCoordinator {
                         >= usize::from(range.replication_factor)
                         && self.range_install_incomplete(&key.0, rid)
                     {
-                        // Another node (e.g. a newly joined dynamic member)
-                        // filled the open vacancy while this node retained a
-                        // displaced base. Release the fence after dropping the
-                        // catalog lock and schedule normal eviction.
                         release_displaced.push((key, range));
                     }
                 }
             }
         }
-        // Release retained displaced-owner fences whose vacancy was filled by
-        // another member. Only clear unstarted displaced fences (NeedsReset +
-        // resume_epoch), never an active or interrupted durable snapshot.
         for (key, range) in release_displaced {
             let displaced_fence =
                 self.range_mirrors
@@ -3901,8 +3523,6 @@ impl LiveClusterCoordinator {
                 evictions.insert(key, (range, false));
             }
         }
-        // Carry only an already armed WAL probe across promotion. Never wait
-        // for mirror I/O on a heartbeat or clear the incomplete-install fence.
         for (key, old_epoch, new_epoch) in resume_epochs {
             let Some(mirror) = self.range_mirrors.lock().get(&key).cloned() else {
                 continue;
@@ -3926,8 +3546,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// A complete range can have LSN zero (including a new split). Missing
-    /// evidence instead means the node must not take ownership.
     fn promotion_watermark(&self, range: &RangeOwnership, node_id: &str) -> Option<(u64, u64)> {
         let collection = range.collection().as_str();
         let rid = range.range_id().value();
@@ -3957,7 +3575,6 @@ impl LiveClusterCoordinator {
         (!self.range_install_incomplete(collection, rid)).then_some(watermark)
     }
 
-    /// Snapshot of all local range watermarks to advertise on heartbeats.
     pub fn local_range_watermarks_proto(&self) -> Vec<RangeWatermark> {
         self.catalog
             .read()
@@ -3976,8 +3593,6 @@ impl LiveClusterCoordinator {
             .collect()
     }
 
-    /// Execute `f` with an explicit [`ClusterReadPreference`] and read-only
-    /// session flag scoped to the current thread (`B-118b`).
     pub fn execute_with_read_preference<F, T>(
         &self,
         preference: ClusterReadPreference,
@@ -4081,8 +3696,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Build the `ClusterTopologyReply` protobuf payload (also used for HTTP
-    /// `GET /cluster/topology`).
     pub fn build_topology_reply(&self, filter_collection: &str) -> ClusterTopologyReply {
         self.sync_from_supervisor_log();
         let catalog = self.catalog.read();
@@ -4195,8 +3808,6 @@ impl LiveClusterCoordinator {
     }
 
     fn topology_local_applied_lsn(&self, projected: &ClusterTopologyRange) -> Option<u64> {
-        // The HTTP projection runs after build_topology_reply releases its
-        // catalog guard. Never attach progress from a different placement.
         let collection = CollectionId::new(&projected.collection).ok()?;
         let catalog = self.catalog.read();
         let range = catalog.range(&collection, RangeId::new(projected.range_id))?;
@@ -4213,8 +3824,6 @@ impl LiveClusterCoordinator {
         Some(lsn)
     }
 
-    /// JSON projection of the live sharded cluster topology for HTTP
-    /// `GET /cluster/topology` and smart clients.
     pub fn topology_json(&self, filter_collection: &str) -> crate::json::Value {
         let reply = self.build_topology_reply(filter_collection);
         let peers_json: Vec<crate::json::Value> = reply
@@ -4462,8 +4071,6 @@ impl LiveClusterCoordinator {
             .unwrap_or_else(|| self.config.replication_factor.clamp(1, members))
     }
 
-    /// A follower may have built its placement before seeing a committed policy.
-    /// Check at the leader and retain the guard through the commit decision.
     pub(crate) async fn guard_placement_proposal(
         &self,
         payload: &[u8],
@@ -4495,8 +4102,6 @@ impl LiveClusterCoordinator {
         };
         let guard = self.placement_proposal.lock().await;
         self.sync_from_supervisor_log();
-        // A rebalance can arrive from a former leader while this leader
-        // is replacing the target's rows. Keep the guard through commit.
         if let FailoverRanges { ranges } = proposal {
             let active = self.active_backfills.lock();
             let catalog = self.catalog.read();
@@ -4557,9 +4162,6 @@ impl LiveClusterCoordinator {
         Ok(Some(guard))
     }
 
-    /// Persist a collection-level cold-tier archival & hot-range auto-split
-    /// policy through the Supervisor control-plane log so every node (including
-    /// future leaders after failover) enforces it identically.
     pub async fn set_tiering_policy(
         self: &Arc<Self>,
         mut policy: WireTieringPolicy,
@@ -4582,7 +4184,6 @@ impl LiveClusterCoordinator {
                 reply.error
             )));
         }
-        // Apply in log order. A newer policy may already have committed.
         let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
         loop {
             self.sync_from_supervisor_log();
@@ -4605,9 +4206,6 @@ impl LiveClusterCoordinator {
         self.block_on_cluster(self.set_tiering_policy(policy))?
     }
 
-    /// Partition a collection evenly across all active data members spanning
-    /// `0..16_384` hash slots. Explicit collection RF must fit the data
-    /// members. Only the inherited cluster default may be capped.
     pub async fn ensure_collection_placed(
         self: &Arc<Self>,
         collection: &str,
@@ -4667,8 +4265,6 @@ impl LiveClusterCoordinator {
             )));
         }
 
-        // Continue the round robin across collections so the remainder of
-        // every uneven split does not always land on the same data members.
         let first_owner = self.catalog.read().range_count() % member_count;
         let mut wire_ranges = Vec::with_capacity(num_ranges);
         for idx in 0..num_ranges {
@@ -4737,8 +4333,6 @@ impl LiveClusterCoordinator {
             )));
         }
 
-        // Wait briefly for the leader's heartbeat to replicate the committed
-        // entry to this follower if this node was not the leader.
         let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
         while Instant::now() < deadline {
             self.sync_from_supervisor_log();
@@ -4747,13 +4341,10 @@ impl LiveClusterCoordinator {
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        // Fallback: apply directly if we received committed ack from leader.
         self.apply_catalog_event(event);
         Ok(())
     }
 
-    /// Automatic per-range hot-mirror failover invoked by the Supervisor leader
-    /// when a data peer has been unreachable past `failover_unreachable_ms`.
     pub async fn failover_unreachable_member(self: &Arc<Self>, dead_node_id: &str) -> usize {
         if !self.supervisor.is_control_leader() {
             return 0;
@@ -4780,8 +4371,6 @@ impl LiveClusterCoordinator {
 
         self.sync_from_supervisor_log();
         let dead_identity = node_identity_for_id(dead_node_id);
-        // Once the batch has committed, later heartbeats for the same
-        // missing peer need no copies of the catalog or range watermarks.
         let mut scratch = {
             let catalog = self.catalog.read();
             if !catalog.entries().any(|r| r.owner() == &dead_identity) {
@@ -4813,10 +4402,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Plan and apply ALL promotions for `dead_node_id` into one scratch
-        // catalog, then commit them in ONE atomic `FailoverRanges` quorum
-        // proposal + 1 `fsync` + 1 immediate heartbeat push (instead of N
-        // sequential proposals and waiting for the next heartbeat tick).
         let mut promoted_wire: Vec<WireRangeOwnership> = Vec::with_capacity(owned_ranges.len());
         let mut promoted_logs = Vec::with_capacity(owned_ranges.len());
 
@@ -4824,7 +4409,6 @@ impl LiveClusterCoordinator {
             let coll_name = range.collection().as_str().to_string();
             let rid = range.range_id().value();
 
-            // Gather catch-up evidence from surviving hot-mirror replicas.
             let mut candidates: Vec<(NodeIdentity, u64, u64)> = Vec::new();
             let mut max_term = 1u64;
             let mut max_lsn = 0u64;
@@ -4883,8 +4467,6 @@ impl LiveClusterCoordinator {
                     continue;
                 }
             };
-            // Only equally caught-up mirrors may compete on load. Include
-            // promotions already planned for other collections in this batch.
             let Some(chosen) = plan
                 .eligible_candidates()
                 .iter()
@@ -4932,11 +4514,7 @@ impl LiveClusterCoordinator {
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await;
         if matches!(reply, Ok(ref r) if r.committed) {
-            // The supervisor already broadcasts the committed index before
-            // replying. A third round would wait on the same unavailable peer.
             self.sync_from_supervisor_log();
-            // Committing the proposal does not mean every range changed.
-            // A mirror update may have consumed the same catalog version.
             {
                 let catalog = self.catalog.read();
                 promoted_logs.retain(|entry| entry.is_current(&catalog));
@@ -4961,9 +4539,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Online cluster scale-out: register a newly booted node into the live
-    /// Supervisor quorum and cluster catalog without restarting existing nodes,
-    /// and replay all known collection/hypertable DDLs onto the new member.
     pub async fn join_member(
         self: &Arc<Self>,
         peer: ClusterPeerInfo,
@@ -4971,9 +4546,6 @@ impl LiveClusterCoordinator {
         self.join_member_with_options(peer, false).await
     }
 
-    /// Online cluster scale-out with optional automatic range splitting and
-    /// rebalancing (`auto_rebalance = true` immediately reorganizes ranges
-    /// across all live data nodes so the joining node starts serving traffic).
     pub async fn join_member_with_options(
         self: &Arc<Self>,
         peer: ClusterPeerInfo,
@@ -4985,8 +4557,6 @@ impl LiveClusterCoordinator {
         Ok(self.build_topology_reply(""))
     }
 
-    /// HTTP acknowledges committed membership. A slow copy or a failed
-    /// BackfillRange cannot roll back that commitment.
     pub(crate) fn join_member_for_http(
         self: &Arc<Self>,
         peer: ClusterPeerInfo,
@@ -5088,9 +4658,6 @@ impl LiveClusterCoordinator {
         normalized: &ClusterPeerInfo,
         auto_rebalance: bool,
     ) -> RedDBResult<()> {
-        // Push every known collection / hypertable / timeseries DDL to the
-        // joining data node so schemas & HypertableRegistry specs are ready
-        // before any range backfill arrives.
         if !normalized.is_witness {
             let ddls: Vec<(String, String, String)> = self
                 .known_ddl_sqls
@@ -5112,8 +4679,6 @@ impl LiveClusterCoordinator {
                     .await;
             }
             if auto_rebalance {
-                // A committed join survives a failed or timed-out copy. Have
-                // the next quiet health passes check any remaining imbalance.
                 if self.supervisor.inventory_id().is_none() {
                     for range in self.catalog.read().entries() {
                         self.managed.note_displacement(range.collection().as_str());
@@ -5144,8 +4709,6 @@ impl LiveClusterCoordinator {
         let mirrors = Arc::clone(&self.range_mirrors);
         let evict = move || {
             let _bg_guard = bg_lock.as_ref().map(|lock| lock.lock());
-            // Same lock order as snapshot and WAL installation. Never wait
-            // for an active install while applying a control-log prefix.
             let Some(_write) = range_lock.try_lock() else {
                 tracing::debug!(target: "reddb::cluster", collection = %wire.collection,
                     range_id = wire.range_id, "skipped eviction of busy range");
@@ -5178,9 +4741,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Evict all local entities in `[slot_start, slot_end)` of `collection`
-    /// prior to installing a fenced full-range snapshot so keys deleted while
-    /// this replica was offline never resurrect.
     fn evict_range_slot_rows(
         &self,
         collection: &str,
@@ -5189,7 +4749,6 @@ impl LiveClusterCoordinator {
         slot_end: u16,
     ) -> RedDBResult<usize> {
         let runtime = self.runtime_ref()?;
-        // A reset replaces the history even if the replacement reuses the LSN.
         self.recovery_wal.lock().forget_range(collection, range_id);
         let shard_col = self.shard_column_for(collection);
         let time_bucket = self.time_bucket_ns_for(collection);
@@ -5215,8 +4774,6 @@ impl LiveClusterCoordinator {
             return Ok(0);
         }
         let _guard = LocalExecGuard::enter();
-        // These rows leave outside the range WAL stream. Forget the positions
-        // first, so a crash in between cannot leave one that overstates them.
         store
             .stage_range_cursor(collection, range_id, None)
             .map_err(|err| RedDBError::Internal(format!("reset {collection} position: {err}")))?;
@@ -5226,8 +4783,6 @@ impl LiveClusterCoordinator {
             .map_err(|err| RedDBError::Internal(format!("reset {collection} range: {err}")))
     }
 
-    /// Scan all placed collections and evict any local rows belonging to ranges
-    /// where this node's role is `RangeRole::NoCopy`.
     pub fn evict_unowned_ranges(&self) -> usize {
         self.sync_from_supervisor_log();
         let targets: Vec<_> = {
@@ -5245,9 +4800,6 @@ impl LiveClusterCoordinator {
         total
     }
 
-    /// Quarantine (wipe) only the local rows belonging to `(collection, range_id)`
-    /// without modifying any other range or collection on this node (ADR 0045
-    /// isolated corrupt-range repair primitive).
     pub fn quarantine_local_range_rows(&self, collection: &str, range_id: u64) -> usize {
         self.sync_from_supervisor_log();
         let Ok(coll_id) = CollectionId::new(collection) else {
@@ -5301,9 +4853,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Stream a fenced binary full-range snapshot of `(collection, range_id)`
-    /// from THIS node (must be owner or hot-mirror) to `target_grpc_addr`.
-    /// Returns `(records_sent, snapshot_lsn)`.
     pub async fn stream_range_snapshot_to_peer(
         self: &Arc<Self>,
         collection: &str,
@@ -5331,8 +4880,6 @@ impl LiveClusterCoordinator {
                 self.config.node_id
             )));
         }
-        // A delayed backfill can reach the former owner after it became a
-        // mirror. Never stamp the new owner's authority onto a reset of itself.
         if node_id_from_identity(range.owner()) == target_node_id {
             return Err(RedDBError::InvalidOperation(format!(
                 "cannot backfill the current owner of {collection}/{range_id}"
@@ -5342,8 +4889,6 @@ impl LiveClusterCoordinator {
             .await
     }
 
-    // Backfill and archive must see the same live rows, including a paged base
-    // and its resident overlay. A read failure must abort before the first reset.
     fn snapshot_rows(
         &self,
         store: &UnifiedStore,
@@ -5397,7 +4942,6 @@ impl LiveClusterCoordinator {
                 };
                 let (entity_kind, bytes) = match &entity.data {
                     crate::storage::EntityData::TimeSeries(point) if point.series_id.is_some() => {
-                        // Resolve the local dictionary once after the scan releases its locks.
                         interned.push((record_index, entity.into_owned()));
                         ("timeseries".to_string(), Vec::new())
                     }
@@ -5423,8 +4967,6 @@ impl LiveClusterCoordinator {
             },
         )
         .map_err(|err| RedDBError::Internal(format!("scan snapshot {collection}: {err}")))?;
-        // The scan callback cannot re-enter the collection. The caller still
-        // holds both the range write lock and the mirror installation lock.
         if !interned.is_empty() {
             let mut series_tags = Some(crate::runtime::load_timeseries_series_tags_map(
                 store, collection,
@@ -5489,7 +5031,6 @@ impl LiveClusterCoordinator {
         let collection = range.collection().as_str();
         let range_id = range.range_id().value();
         let started = Instant::now();
-        // Ensure collection/hypertable DDL is installed on target first.
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
         let ddl_opt = self.known_ddl_sqls.read().get(collection).cloned();
         if let Some((sql, shard_col)) = ddl_opt {
@@ -5511,7 +5052,6 @@ impl LiveClusterCoordinator {
         let term = self.supervisor.current_term().max(1);
         let cur_epoch = range.epoch().value();
 
-        // A restarted mirror that recorded its position needs no capture.
         if handoff_revision.is_none()
             && range.owner() == &self.local_identity
             && range.role_of(&node_identity_for_id(target_node_id)) == RangeRole::Replica
@@ -5525,8 +5065,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // A bounded WAL repair can use election work or warm the index on
-        // first contact. Cached hashes never substitute for either WAL digest.
         if filling_vacancy
             && range.owner() == &self.local_identity
             && self.supervisor.has_valid_cluster_lease()
@@ -5554,15 +5092,10 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Briefly hold the per-range write lock ONLY to capture an atomic
-        // `(snapshot_lsn, entities)` view so subsequent live writes strictly
-        // follow `snapshot_lsn + 1` with zero gaps and zero stalls on peers!
         let range_lock = self.range_write_lock(collection, range_id);
         let capture = || {
             let waiting = Instant::now();
             let write_state = range_lock.lock();
-            // A transfer may have waited on DDL since its first observation.
-            // Ordinary repair must still run to unblock a waiting writer.
             if let Some(revision) = handoff_revision {
                 if write_state.handoff_revision()? != revision {
                     return Err(RedDBError::InvalidOperation(
@@ -5580,8 +5113,6 @@ impl LiveClusterCoordinator {
                     "placement changed before backfill of {collection}/{range_id}"
                 )));
             }
-            // A mirror may also be a backfill source. Serialize its scan with
-            // incoming chunks so it cannot export a partial base.
             let mirror = self.range_mirror_state(collection, range_id);
             let state = mirror.state.lock();
             if !matches!(state.snapshot, SnapshotInstall::Idle)
@@ -5596,8 +5127,6 @@ impl LiveClusterCoordinator {
             let records = self.snapshot_rows(&runtime.db().store(), &wire_cur, term)?;
             Ok((snap_lsn, records, lock_ms))
         };
-        // The receiver needs these same RPC workers for live acknowledgements.
-        // Hand off the runtime worker before a cold scan or a blocking range lock.
         let (snapshot_lsn, snapshot_records, lock_ms) = if tokio::runtime::Handle::try_current()
             .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
         {
@@ -5665,14 +5194,10 @@ impl LiveClusterCoordinator {
         Ok((total_sent, snapshot_lsn))
     }
 
-    /// Handle inbound `RedDbSupervisor::BackfillRange` RPC by streaming a
-    /// fenced binary snapshot of `(collection, range_id)` to `target_grpc_addr`.
     pub async fn handle_backfill_range(
         self: &Arc<Self>,
         req: ClusterBackfillRangeRequest,
     ) -> ClusterBackfillRangeReply {
-        // A versioned request without a legacy address asks the owner to
-        // commit the mirror change. An empty previous ID fills a vacant slot.
         let replace = !req.replace_mirror_id.is_empty()
             || (req.expected_catalog_version != 0 && req.target_grpc_addr.is_empty());
         let result = if replace {
@@ -5701,8 +5226,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Ask `source_node_id` (either local or via `BackfillRange` RPC) to stream
-    /// a full fenced range snapshot of `(collection, range_id)` to `target_node_id`.
     async fn backfill_range_from_source(
         self: &Arc<Self>,
         expected: &RangeOwnership,
@@ -5725,8 +5248,6 @@ impl LiveClusterCoordinator {
                 self.active.lock().remove(&self.key);
             }
         }
-        // If a transfer won the race, never reset the new owner's rows.
-        // Serialize only the reservation, never the copy or a nested proposal.
         let placement = self.placement_proposal.lock().await;
         self.sync_from_supervisor_log();
         if self
@@ -5806,8 +5327,6 @@ impl LiveClusterCoordinator {
                     "remote BackfillRange {collection}/{range_id} from {source_node_id} -> {target_node_id}: {err}"
                 ))
             })?;
-        // A legacy source can only perform the copy. Never publish that
-        // snapshot as a mirror without the owner's joint-write barrier.
         if !reply.ok || (fill_version.is_some() && !reply.mirror_replaced) {
             return Err(RedDBError::Internal(format!(
                 "remote BackfillRange {collection}/{range_id} failed: {}",
@@ -5817,9 +5336,6 @@ impl LiveClusterCoordinator {
         Ok((reply.records_sent, reply.snapshot_lsn))
     }
 
-    // A missing heartbeat can be transient. A local, fenced restart that is
-    // waiting for a WAL probe cannot advance on its own. Skip only the lag
-    // observation delay, leaving the owner's and receiver's checks in place.
     fn restart_probe_ready(&self, range: &RangeOwnership, replica: &str) -> bool {
         let collection = range.collection().as_str();
         let id = range.range_id().value();
@@ -5838,22 +5354,10 @@ impl LiveClusterCoordinator {
             && matches!(state.snapshot, SnapshotInstall::Idle)
     }
 
-    /// Automatic cluster self-healing & rejoin catch-up run periodically by the
-    /// Supervisor leader without blocking heartbeats:
-    /// 1. **Under-replicated range repair:** if a range has fewer live hot-mirrors
-    ///    than `min(RF - 1, live_data_nodes - 1)` (e.g., after a node kill in a
-    ///    4+ node cluster, OR after a killed node restarts in a 3-node cluster),
-    ///    backfill a healthy candidate node via `BackfillRange` and commit
-    ///    `UpdateRange` restoring full `RF`.
-    /// 2. **Post-crash / lagging hot-mirror catch-up:** if a live hot-mirror's
-    ///    advertised watermark lags behind its range owner (e.g., restarted node
-    ///    missed writes while down), stream a fenced binary snapshot from the
-    ///    owner to bring it to 100% exact row parity.
     pub async fn reconcile_cluster_health(self: &Arc<Self>) {
         if !self.supervisor.is_control_leader() || self.supervisor.is_stopped() {
             return;
         }
-        // Avoid premature churn during initial cluster bootstrap.
         let min_boot_ms = self.config.repair_after_ms().max(250);
         let elapsed_ms = self.booted_at.elapsed().as_millis() as u64;
         if elapsed_ms < min_boot_ms {
@@ -5909,8 +5413,6 @@ impl LiveClusterCoordinator {
             return;
         }
 
-        // Count current mirror load per node so under-replicated repairs spread
-        // evenly across healthy data members.
         let mut replica_load: BTreeMap<String, usize> = BTreeMap::new();
         for id in &live_data_ids {
             replica_load.insert(id.clone(), 0);
@@ -5928,8 +5430,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Reserve work before issuing RPCs. An existing mirror can be the
-        // only remaining quorum partner if another owner dies during rejoin.
         #[derive(Clone)]
         enum Repair {
             Add(Vec<NodeIdentity>),
@@ -5939,7 +5439,6 @@ impl LiveClusterCoordinator {
                 not_before: Instant,
             },
         }
-        // Bound the plan independently of the number of active transfers.
         const MAX_REPAIRS_PER_PASS: usize = 16;
         let cursor = self.repair_cursor.swap(0, Ordering::Relaxed) as usize;
         let mut repairs = Vec::new();
@@ -5948,8 +5447,6 @@ impl LiveClusterCoordinator {
         for (index, range) in repair_order(ranges, &live_set, cursor) {
             let full = repairs.len() >= MAX_REPAIRS_PER_PASS;
             if full {
-                // Start tracking lag for at most one more window before we
-                // copy. The next pass still checks placement and progress.
                 if observed == 0 {
                     self.repair_cursor.store(index as u64, Ordering::Relaxed);
                 }
@@ -5993,8 +5490,6 @@ impl LiveClusterCoordinator {
                 .cloned()
                 .collect();
 
-            // 1. Under-replicated repair (node death in 4+ node cluster OR
-            //    restarted node returning to a 3-node cluster after failover).
             if live_mirrors.len() < desired_mirrors {
                 if full {
                     continue;
@@ -6027,9 +5522,6 @@ impl LiveClusterCoordinator {
                 }
             }
 
-            // 2. Lagging / freshly-restarted hot-mirror catch-up.
-            // A restarted owner may have a complete base but no new writes.
-            // Only an explicit owner watermark can repair a missing mirror.
             if owner_lsn == 0 && self.promotion_watermark(&range, &owner_id).is_none() {
                 continue;
             }
@@ -6067,7 +5559,6 @@ impl LiveClusterCoordinator {
                     };
                     deadline
                 };
-                // Queuing a missing watermark still respects its not_before deadline.
                 if !full && (reported.is_none() || now >= not_before) {
                     repairs.push((
                         lag_key,
@@ -6083,8 +5574,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Serialize membership proposals, and discard a plan if the leader
-        // or placement changed during I/O.
         let repairs_this_pass = repairs.len();
         let replacement_members = if !all_present && self.supervisor.inventory_id().is_none() {
             all_data_peers.len()
@@ -6115,8 +5604,6 @@ impl LiveClusterCoordinator {
                     if let Some(delay) = not_before.checked_duration_since(Instant::now()) {
                         tokio::time::sleep(delay).await;
                     }
-                    // A delayed heartbeat or live WAL may have caught up while
-                    // earlier ranges transferred. Never reset a moving target.
                     let current = self
                         .promotion_watermark(&range, replica)
                         .map(|(_, lsn)| lsn);
@@ -6130,9 +5617,6 @@ impl LiveClusterCoordinator {
                 }
                 let owner = node_id_from_identity(range.owner());
                 let start = Instant::now();
-                // A vacancy created by failover is filled on the owner.
-                // Only the owner can compare the snapshot with its current
-                // LSN and start joint writes under the same range lock.
                 let fill_version = (matches!(&repair, Repair::Add(_))
                     && range.compressed_archive_replicas().is_empty()
                     && range.hot_mirror_replicas().len() + 1
@@ -6217,9 +5701,6 @@ impl LiveClusterCoordinator {
             )
             .await;
 
-        // 3. Automated cold-tier Reed-Solomon archival, retention rotation,
-        //    and hot-range online auto-split (bounded so background policy work
-        //    never competes with crash recovery or hot-path writes).
         if repairs_this_pass == 0 && self.supervisor.is_control_leader() {
             if self.supervisor.inventory_id().is_some() {
                 self.reconcile_membership(&live_set).await;
@@ -6278,7 +5759,6 @@ impl LiveClusterCoordinator {
             return;
         }
 
-        // Pass A: Hot-range automatic online split (max 1 per pass).
         'split_policies: for policy in &policies {
             if policy.auto_split_rows == 0 {
                 continue;
@@ -6333,9 +5813,6 @@ impl LiveClusterCoordinator {
                     continue;
                 }
 
-                // A fresh child has inherited rows but starts at LSN zero.
-                // Resetting a live mirror for immediate handoff can race the
-                // first writes. Leave owner changes to the rebalance pass.
                 match self.split_range_online(&policy.collection, rid, None).await {
                     Ok((_retained, moved)) => {
                         self.auto_splits_total.fetch_add(1, Ordering::Relaxed);
@@ -6364,7 +5841,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Pass B: Automated cold-tier Reed-Solomon archival & retention GC (max 1 per pass).
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -6403,7 +5879,6 @@ impl LiveClusterCoordinator {
 
             let mut ranges: Vec<RangeOwnership> =
                 self.catalog.read().ranges_for(&coll_id).cloned().collect();
-            // Seal unarchived ranges first, then oldest-sealed ranges in round-robin order.
             ranges.sort_by_key(|r| {
                 let rid = r.range_id().value();
                 (
@@ -6536,13 +6011,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Cold-tier Reed-Solomon Erasure Coding, Live ArchiveReplica, and
-    // Physical Single-Range Backup / Isolated Corrupt-Range Repair (Phase G)
-    // -------------------------------------------------------------------------
-
-    /// Root directory where this data node persists local Reed-Solomon
-    /// cold-tier archive shards (`<node_data_dir>/archive_shards`).
     pub fn archive_shards_root(&self) -> PathBuf {
         if let Ok(rt) = self.runtime_ref() {
             if let Some(data_path) = rt.db().options().data_path.as_ref() {
@@ -6559,8 +6027,6 @@ impl LiveClusterCoordinator {
         ))
     }
 
-    /// Canonical on-disk path for one erasure shard stored on this node:
-    /// `<archive_shards_root>/<collection>/range_<range_id>/<archive_id>/shard_<idx>.rds`.
     pub fn archive_shard_file_path(
         &self,
         collection: &str,
@@ -6578,7 +6044,6 @@ impl LiveClusterCoordinator {
             .join(format!("shard_{shard_index}.rds")))
     }
 
-    /// List all replicated cold-tier range archive manifests known to this node.
     pub fn list_range_archives(
         &self,
         filter_collection: Option<&str>,
@@ -6592,7 +6057,6 @@ impl LiveClusterCoordinator {
             .collect()
     }
 
-    /// Handle inbound `RedDbSupervisor::StoreArchiveShard` RPC.
     pub fn handle_store_archive_shard(
         &self,
         req: ClusterArchiveShardStoreRequest,
@@ -6648,11 +6112,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Handle inbound `RedDbSupervisor::FetchArchiveShard` RPC.
-    ///
-    /// Returns raw on-disk shard bytes without swallowing bit-rot here so the
-    /// caller's Reed-Solomon decoder detects corrupted shards via per-shard
-    /// CRC32 and heals them automatically from surviving parity shards.
     pub fn handle_fetch_archive_shard(
         &self,
         req: ClusterArchiveShardFetchRequest,
@@ -6697,7 +6156,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Handle inbound `RedDbSupervisor::DeleteArchiveShard` RPC.
     pub fn handle_delete_archive_shard(
         &self,
         req: ClusterArchiveShardDeleteRequest,
@@ -6738,10 +6196,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Handle inbound `RedDbSupervisor::ExportRangeArchive` RPC by capturing a
-    /// consistent fenced binary `RDCB` snapshot of `(collection, range_id)`,
-    /// computing `raw_crc32`, and zstd-compressing it for physical backup or
-    /// Reed-Solomon cold-tier archival.
     pub fn handle_export_range_archive(
         &self,
         req: ClusterExportRangeArchiveRequest,
@@ -6808,8 +6262,6 @@ impl LiveClusterCoordinator {
         let range_lock = self.range_write_lock(&req.collection, req.range_id);
         let (wm_term, wm_lsn, records) = {
             let _lock = range_lock.lock();
-            // An archive may be served by a mirror. Hold off incoming snapshot
-            // chunks for the entire scan, just as for a peer backfill.
             let mirror = self.range_mirror_state(&req.collection, req.range_id);
             let state = mirror.state.lock();
             if !matches!(state.snapshot, SnapshotInstall::Idle)
@@ -6840,8 +6292,6 @@ impl LiveClusterCoordinator {
         };
 
         let records_count = records.len() as u64;
-        // Encode raw uncompressed `RDCB` payload so outer `zstd` in
-        // `ArchivedRangeReplica` achieves single-pass maximum compression.
         let fragments = encode_change_record_fragments(&records);
         let raw_bytes = frame_change_record_fragments(
             records.len() as u32,
@@ -6938,13 +6388,6 @@ impl LiveClusterCoordinator {
         )))
     }
 
-    /// Seal `(collection, range_id)` into a cold-tier Reed-Solomon `k + m`
-    /// erasure-coded archive distributed across `k + m` distinct cluster data
-    /// nodes and durably registered in the Supervisor control-plane log.
-    ///
-    /// Reduces cold storage amplification from `3.0x` (RF=3) to `(k + m) / k`
-    /// (e.g., `1.5x` for `2+1` or `4+2`) while surviving up to `m` simultaneous
-    /// node losses or on-disk shard corruptions with CRC32 verification.
     pub async fn seal_range_to_erasure_archive(
         self: &Arc<Self>,
         collection: &str,
@@ -6974,7 +6417,6 @@ impl LiveClusterCoordinator {
         sanitize_archive_segment(&archive_id, "archive_id")
             .map_err(RedDBError::InvalidOperation)?;
 
-        // Pick `k + m` distinct healthy data nodes (excluding witness nodes).
         let live_remote = self.supervisor.recently_seen_peers(Duration::from_millis(
             self.config.failover_unreachable_ms.max(1_500),
         ));
@@ -6992,7 +6434,6 @@ impl LiveClusterCoordinator {
             .cloned()
             .collect();
         if healthy.len() < total_shards {
-            // Fall back to all registered data peers if heartbeats are still warming.
             healthy = data_nodes;
         }
         if healthy.len() < total_shards {
@@ -7016,7 +6457,6 @@ impl LiveClusterCoordinator {
         let total_erasure_bytes: u64 = shards.iter().map(|s| s.bytes.len() as u64).sum();
         let shard_nodes: Vec<String> = target_peers.iter().map(|p| p.node_id.clone()).collect();
 
-        // Distribute all `k + m` shards in parallel to distinct data nodes.
         let mut set = JoinSet::new();
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2);
         for (shard, peer) in shards.into_iter().zip(target_peers) {
@@ -7125,9 +6565,6 @@ impl LiveClusterCoordinator {
         ))?
     }
 
-    /// Export one physical self-contained checksummed range backup file (`RDAR`
-    /// v1 + zstd-compressed `RDCB` snapshot + watermark + DDL) without affecting
-    /// any other range in the cluster.
     pub async fn backup_range_to_file(
         self: &Arc<Self>,
         collection: &str,
@@ -7218,10 +6655,6 @@ impl LiveClusterCoordinator {
         ))?
     }
 
-    /// Reconstruct a range from a distributed Reed-Solomon `k + m` cold archive
-    /// (surviving up to `m` dead nodes or bit-rotted shard files via parity +
-    /// per-shard CRC32), validate it through [`ArchivedRangeReplica::restore`],
-    /// and restore/repair the range in isolation.
     pub async fn restore_range_from_erasure_archive(
         self: &Arc<Self>,
         archive_id: &str,
@@ -7243,8 +6676,6 @@ impl LiveClusterCoordinator {
                 ))
             })?;
 
-        // Fetch all `k + m` shards in parallel; unavailable or dead nodes simply
-        // omit their shard so Reed-Solomon reconstructs from surviving nodes.
         let mut set = JoinSet::new();
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
         for (idx, node_id) in manifest.shard_nodes.iter().enumerate() {
@@ -7357,8 +6788,6 @@ impl LiveClusterCoordinator {
         ))?
     }
 
-    /// Restore or repair a single range in isolation from a physical `RDAR` v1
-    /// range backup file via [`ArchivedRangeReplica::restore`].
     pub async fn restore_range_from_file(
         self: &Arc<Self>,
         backup_path: &Path,
@@ -7463,8 +6892,6 @@ impl LiveClusterCoordinator {
         ))?
     }
 
-    /// Delete every distributed shard belonging to `archive_id` across all
-    /// nodes in its manifest (cold archive retention/GC).
     pub async fn delete_erasure_archive(self: &Arc<Self>, archive_id: &str) -> RedDBResult<usize> {
         self.sync_from_supervisor_log();
         let manifest = self
@@ -7553,7 +6980,6 @@ impl LiveClusterCoordinator {
             .unwrap_or(&cur_owner_id)
             .to_string();
 
-        // Compute the highest committed range watermark across local + peer watermarks.
         let mut latest_wm = CommitWatermark::new(0, 0);
         if let Some(&(t, l, _)) = self
             .range_watermarks
@@ -7670,7 +7096,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Choose which node(s) receive the isolated range snapshot repair.
         let mut targets: Vec<String> = Vec::new();
         if let Some(explicit) = target_node_id.filter(|s| !s.trim().is_empty()) {
             targets.push(explicit.to_string());
@@ -7699,9 +7124,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Stamp restored records under the live term & ownership epoch so
-        // RangeAuthority fencing admits this operator-authorized restore while
-        // preserving strict LSN continuity for subsequent live writes.
         let apply_term = self
             .supervisor
             .current_term()
@@ -7716,7 +7138,6 @@ impl LiveClusterCoordinator {
             rec.ownership_epoch = Some(new_ownership_epoch);
         }
 
-        // A local-only restore does not cross the gRPC transport.
         let message_limit = if targets.iter().any(|id| id != &self.config.node_id) {
             crate::transport::grpc_max_message_bytes()
         } else {
@@ -7738,7 +7159,6 @@ impl LiveClusterCoordinator {
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2);
         let mut repaired_nodes = Vec::new();
         for node_id in targets {
-            // Ensure DDL schema exists on the target node before applying rows.
             if let Some((ref sql, ref shard_col)) = ddl_opt {
                 let ddl_req = ClusterDdlSyncRequest {
                     collection: collection.to_string(),
@@ -7803,9 +7223,6 @@ impl LiveClusterCoordinator {
         })
     }
 
-    /// Online range split: divides `(collection, range_id)` at its slot midpoint
-    /// using [`split_range`] (narrowing the retained parent first, then creating
-    /// the upper child) and commits both atomically via the Supervisor quorum.
     pub async fn split_range_online(
         self: &Arc<Self>,
         collection: &str,
@@ -7831,7 +7248,6 @@ impl LiveClusterCoordinator {
             (range, max_id)
         };
 
-        // Both children inherit their parent's local contents.
         self.require_complete_range(collection, range.range_id())?;
         let wire_orig = WireRangeOwnership::from_range(&range);
         if wire_orig.slot_end.saturating_sub(wire_orig.slot_start) < 2 {
@@ -7843,8 +7259,6 @@ impl LiveClusterCoordinator {
         let mid_slot = wire_orig.slot_start + (wire_orig.slot_end - wire_orig.slot_start) / 2;
         let new_range_id = RangeId::new(max_range_id.saturating_add(1));
 
-        // An untargeted split inherits exactly the parent's copies. A later
-        // owner transfer backfills its own target before changing placement.
         let target_identity = target_replica_id
             .filter(|s| !s.is_empty())
             .map(node_identity_for_id)
@@ -7894,10 +7308,6 @@ impl LiveClusterCoordinator {
         Ok((retained_wire, moved_wire))
     }
 
-    /// Online zero-downtime range transfer: backfills all existing rows of
-    /// `(collection, range_id)` to `new_owner_id` (skipped if `new_owner_id` is
-    /// already an up-to-date hot-mirror replica), then atomically commits
-    /// ownership at `epoch + 1` via the Supervisor quorum.
     pub async fn rebalance_range_online(
         self: &Arc<Self>,
         collection: &str,
@@ -7993,7 +7403,6 @@ impl LiveClusterCoordinator {
             .iter()
             .any(|id| id == &new_owner_identity);
 
-        // Ensure schema / HypertableRegistry DDL exists on `new_owner_id`.
         let known_ddl = self.known_ddl_sqls.read().get(collection).cloned();
         if let Some((sql, shard_col)) = known_ddl {
             let req = ClusterDdlSyncRequest {
@@ -8012,14 +7421,6 @@ impl LiveClusterCoordinator {
                 .await;
         }
 
-        // Verify whether `new_owner_id` is proven caught up to `old_owner_id`'s
-        // authoritative commit watermark on `(collection, range_id)`. Under
-        // `CommitPolicy::Quorum` (RF=3), a hot-mirror replica may lag behind the
-        // owner by in-flight async batches, and a freshly split child range
-        // starts at `owner_lsn == 0` while inheriting rows from its parent.
-        // Backfill directly from `old_owner_id` (never a potentially lagging
-        // mirror) whenever catch-up is not proven so zero committed rows can
-        // ever be lost across an online ownership transfer.
         let revision = self
             .range_write_lock(collection, range_id)
             .lock()
@@ -8042,8 +7443,6 @@ impl LiveClusterCoordinator {
             }
         };
 
-        // Build updated replica set of size `min(rf - 1, live_data_peers - 1)`,
-        // keeping `old_owner_id` as the first hot-mirror replica so RF=3 never drops.
         let rf = range.placement().replication_factor().max(1);
         let target_replica_count = rf.saturating_sub(1);
         let mut new_replicas: Vec<NodeIdentity> = Vec::with_capacity(target_replica_count);
@@ -8083,9 +7482,6 @@ impl LiveClusterCoordinator {
         };
         let payload = serde_json::to_vec(&event)
             .map_err(|err| RedDBError::Internal(format!("serialize UpdateRange: {err}")))?;
-        // A quorum write can finish on the other mirror while the snapshot
-        // streams. Check the owner's actual LSN under the same lock used by
-        // both write paths, then close admission until the catalog advances.
         {
             let lock = self.range_write_lock(collection, range_id);
             let mut state = lock.lock();
@@ -8119,8 +7515,6 @@ impl LiveClusterCoordinator {
             )));
         }
 
-        // Only log order can decide between two proposals based on the
-        // same version. A timeout never authorizes a local placement change.
         let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
         loop {
             self.sync_from_supervisor_log();
@@ -8145,17 +7539,10 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Rebalance all placed collections (or one specific `filter_collection`)
-    /// across all active data members. If a collection currently has fewer
-    /// ranges than live data nodes (e.g., scaling a 3-range collection from 3
-    /// to 4 nodes), automatically splits the widest range first so every node
-    /// owns live hash-slot ranges!
     pub async fn rebalance_cluster_online(
         self: &Arc<Self>,
         filter_collection: Option<&str>,
     ) -> RedDBResult<Vec<WireRangeOwnership>> {
-        // HTTP joins acknowledge membership before copying data. Overlapping
-        // joins must plan against the final catalog of the preceding pass.
         let _pass = self.rebalance_pass.lock().await;
         self.sync_from_supervisor_log();
         let data_peers: Vec<String> = self
@@ -8186,8 +7573,6 @@ impl LiveClusterCoordinator {
             let Ok(coll_id) = CollectionId::new(&coll_name) else {
                 continue;
             };
-            // Ensure at least `data_peers.len()` ranges exist by splitting the
-            // widest range if needed (e.g. 3 -> 4 nodes on a 3-range table).
             loop {
                 let current_ranges: Vec<WireRangeOwnership> = self
                     .catalog
@@ -8359,8 +7744,6 @@ impl LiveClusterCoordinator {
         Ok(())
     }
 
-    // No placement or no usable routing key: falling back to the local
-    // runtime would expose even the ranges held here only as mirrors.
     fn require_complete_local_collection(&self, collection: &str) -> RedDBResult<()> {
         if self.collection_install_incomplete(collection) {
             return Err(self.local_install_pending_error(collection, Duration::ZERO));
@@ -8368,11 +7751,6 @@ impl LiveClusterCoordinator {
         Ok(())
     }
 
-    /// Bounded verifiable-progress wait for pure local reads (`B-75a`).
-    /// Never suppresses the completeness fence and never uses a blind sleep:
-    /// wakes immediately on `install_progress` notification when a range install
-    /// completes, revalidates the complete local cut, and returns a typed
-    /// `LOCAL_INSTALL_PENDING` error if the deadline expires while still fenced.
     fn wait_for_complete_local_collection(
         &self,
         collection: &str,
@@ -8407,7 +7785,6 @@ impl LiveClusterCoordinator {
         Err(self.local_install_pending_error(collection, started.elapsed()))
     }
 
-    // A second range can complete during the read while the first stays fenced.
     fn check_read_generation(
         &self,
         name: &str,
@@ -8419,13 +7796,6 @@ impl LiveClusterCoordinator {
         Ok(())
     }
 
-    /// Main query entrypoint intercepted by `QueryRequestExecutor` whenever
-    /// this runtime is part of a sharded cluster.
-    ///
-    /// Returns `Ok(Some(result))` when the coordinator handled the query
-    /// (locally with range fencing + hot-mirror replication, forwarded to the
-    /// owner, or scatter-gathered across owners) or `Ok(None)` to let the local
-    /// runtime execute non-sharded/system/session statements directly.
     pub fn intercept_query(
         self: &Arc<Self>,
         sql: &str,
@@ -8444,9 +7814,6 @@ impl LiveClusterCoordinator {
         )
     }
 
-    /// Cluster query entrypoint accepting an optional already-parsed and
-    /// parameter-bound [`QueryExpr`] (used by prepared statements and to avoid
-    /// re-parsing SQL twice on the local owner hot path).
     pub fn intercept_query_with_expr(
         self: &Arc<Self>,
         sql: &str,
@@ -8477,16 +7844,12 @@ impl LiveClusterCoordinator {
             local_only,
         )?;
         if result.is_none() && !in_cluster_local_exec() {
-            // The runtime of this server executes the whole statement.
             let runtime = self.runtime_ref()?;
             self.check_every_row_is_here(&runtime.tables_of_statement(sql, preparsed_expr)?)?;
         }
         Ok(result)
     }
 
-    /// Run `statement`, whose `WITHIN` prefix is in force on this thread. Its
-    /// parts run on other threads and other servers, and those learn the tenant
-    /// of the session.
     fn intercept_scoped_query(
         self: &Arc<Self>,
         statement: &str,
@@ -8516,9 +7879,6 @@ impl LiveClusterCoordinator {
         )
     }
 
-    /// Refuse a statement for which this server would need every row of one of
-    /// `tables`, but has only a part of them (B-676). A name without a
-    /// placement has its rows on every server.
     fn check_every_row_is_here(&self, tables: &[String]) -> RedDBResult<()> {
         let catalog = self.catalog.read();
         for table in tables {
@@ -8537,9 +7897,6 @@ impl LiveClusterCoordinator {
         Ok(())
     }
 
-    /// Refuse the part of a statement that this server answers for its own rows
-    /// of `collection` when a subquery reads rows that only another server has
-    /// (B-676). `answers` tells for which ranges this server answers.
     fn check_rows_of_subqueries_are_here(
         &self,
         collection: &CollectionId,
@@ -8565,8 +7922,6 @@ impl LiveClusterCoordinator {
         self.check_every_row_is_here(&runtime.tables_of_subqueries(&rest)?)
     }
 
-    /// The key that places the rows of `table`, if this server has all rows of
-    /// it that are placed like those of `collection` that it answers for.
     fn key_placed_with(
         &self,
         runtime: &RedDBRuntime,
@@ -8604,10 +7959,6 @@ impl LiveClusterCoordinator {
         })
     }
 
-    /// Why an `INSERT ... ON CONFLICT (column) DO UPDATE` can't run here, if it
-    /// can't. The new row decides which server runs the statement. The row that
-    /// it collides with can belong to another server, unless both have the same
-    /// value in the column that places the rows (B-1202).
     fn refused_upsert(&self, expr: Option<&QueryExpr>) -> Option<String> {
         let Some(QueryExpr::Insert(insert)) = expr else {
             return None;
@@ -8674,9 +8025,6 @@ impl LiveClusterCoordinator {
             None => classified,
         };
 
-        // B-85 abort-only session fence: once an explicit cluster transaction
-        // fails a write or replication step, reject EVERY subsequent statement
-        // (including `COMMIT`) until the client explicitly issues `ROLLBACK`.
         if in_transaction
             && !matches!(classified, ClusterStatement::TxnEnd { is_commit: false })
             && self.txn_aborted.lock().contains(&connection_id)
@@ -8687,9 +8035,6 @@ impl LiveClusterCoordinator {
             ));
         }
 
-        // Cluster handling can return before the runtime's ordinary statement
-        // privilege gate. Check the original caller before any local execution
-        // or ForwardQuery RPC, including the fast-key classifier's no-AST path.
         if crate::runtime::execution_context::current_auth_identity().is_some() {
             let authenticated_expr = if parsed_expr.is_none() {
                 let (parsed, vectors) = reddb_rql::modes::parse_multi_for_binding(sql)
@@ -8734,8 +8079,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Only a top-level point operation or insert batch can wait for a new owner. Keep
-        // forwarded calls, transactions and administrative paths fail-fast.
         let deadline = (!local_only
             && incoming_hops == 0
             && !in_transaction
@@ -8895,10 +8238,6 @@ impl LiveClusterCoordinator {
             } => {
                 let coll_id = CollectionId::new(&collection)
                     .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
-                // B-85 pre-mutation fail-closed transaction guard: never execute
-                // or replicate per-statement writes inside an explicit `BEGIN`
-                // transaction on a sharded/replicated collection before an
-                // atomic commit-time replication protocol exists.
                 if in_transaction && is_write {
                     let has_ranges = self.catalog.read().ranges_for(&coll_id).next().is_some();
                     let auto_place_keyed_write = matches!(
@@ -8921,8 +8260,6 @@ impl LiveClusterCoordinator {
                         ));
                     }
                 }
-                // Auto-place collection on first access if created out-of-band
-                // (or on first write for auto-creating key models such as Config/KV).
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
                     self.require_complete_local_collection(&collection)?;
                     let auto_place_keyed_write = is_write
@@ -8949,10 +8286,6 @@ impl LiveClusterCoordinator {
                     }
                 }
 
-                // B-118b: hot-mirror single-key read path (`MirrorOnly` / `MirrorBounded`).
-                // Serves locally with ZERO owner hops when this node holds a healthy,
-                // in-budget `RangeRole::Replica`, otherwise forwards strictly to a
-                // healthy in-budget non-owner hot mirror, failing closed if none exist.
                 if !is_write && read_pref.uses_mirrors() {
                     if !local_only {
                         if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
@@ -9056,8 +8389,6 @@ impl LiveClusterCoordinator {
                     return Ok(Some(res));
                 }
 
-                // A transaction in READ COMMITTED has no common snapshot, so its
-                // owner can answer a read by key, as it does for a whole table.
                 let snapshot_read = (!is_write)
                     .then(|| Self::active_cluster_snapshot_isolation(runtime))
                     .flatten();
@@ -9095,9 +8426,6 @@ impl LiveClusterCoordinator {
                     && !in_transaction
                     && is_coalesceable_read_kind
                     && !reddb_rql::known_functions::may_answer_anew(sql);
-                // Lazily construct a `SingleFlightKey` only when entering the
-                // coalescer (remote forwards or opt-in local coalescing rollback),
-                // avoiding 6 heap allocations per hot local direct read (`B-66`).
                 let build_sf_key = |range_id: u64, epoch: u64| {
                     let params_json = encode_values_json(params).ok()?;
                     let auth_identity = crate::runtime::execution_context::current_auth_identity()
@@ -9149,10 +8477,6 @@ impl LiveClusterCoordinator {
                         RouteDecision::Local { range_id, epoch } => {
                             let res = if is_eligible_single_key_read {
                                 if !self.read_coalescer.local_coalescing_enabled() {
-                                    // B-66: execute cheap local eligible reads directly,
-                                    // preserving 100% of owner/epoch/generation/MVCC/RLS
-                                    // fences inside `execute_local_single_key` without
-                                    // single-flight shard mutex or wave serialization.
                                     let started = Instant::now();
                                     let result = self.execute_local_single_key(
                                         &coll_id,
@@ -9281,7 +8605,6 @@ impl LiveClusterCoordinator {
                                 res
                             };
                             match forwarded {
-                                // Either no mutation was sent, or a SELECT has a new owner.
                                 Ok(None)
                                     if can_retry_transition
                                         && deadline
@@ -9289,9 +8612,6 @@ impl LiveClusterCoordinator {
                                             .is_some_and(|t| Instant::now() < t) =>
                                 {
                                     if read_until.is_some() {
-                                        // `wait_for_read_reassignment` already observed
-                                        // the catalog change; route immediately without
-                                        // burning a 50ms backoff sleep.
                                         skip_retry_sleep = true;
                                     }
                                     continue;
@@ -9408,9 +8728,6 @@ impl LiveClusterCoordinator {
                 }
 
                 let grouped = self.group_insert(&coll_id, &shard_keys, 0..shard_keys.len())?;
-                // ForwardQuery carries node credentials, not the client's tenant,
-                // RLS, or masking context. Reject a mixed batch before its local
-                // rows can be committed when any owner would need that context.
                 if crate::runtime::execution_context::current_auth_identity().is_some()
                     && Self::collection_requires_client_identity(runtime, &collection)
                     && !self.can_forward_client_identity()
@@ -9423,7 +8740,6 @@ impl LiveClusterCoordinator {
                     )));
                 }
 
-                // Single-owner batch fast path: keep original SQL/AST untouched!
                 if grouped.len() == 1 {
                     let ((owner, range_id, epoch), _) = grouped.into_iter().next().unwrap();
                     if owner == self.local_identity {
@@ -9484,8 +8800,6 @@ impl LiveClusterCoordinator {
                     };
                 }
 
-                // Multi-owner autocommit batch: reject if explicit transaction
-                // or redirect-only policy; otherwise split & fan out per owner!
                 if in_transaction {
                     let catalog = self.catalog.read();
                     let err = catalog
@@ -9562,11 +8876,6 @@ impl LiveClusterCoordinator {
                     self.require_complete_local_collection(&collection)?;
                     return Ok(None);
                 }
-                // B-109b pre-execution fail-closed gate: distributed scatter reads
-                // do not propagate a common MVCC snapshot cut across remote peers,
-                // so REPEATABLE READ / SERIALIZABLE must fail closed before either
-                // local or remote legs run (never silently downgrading to fresh peer
-                // snapshots).
                 if !local_only {
                     if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
                         let has_remote_owner = self
@@ -9648,9 +8957,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Returns the active snapshot-level isolation (`REPEATABLE READ` / `SNAPSHOT`
-    /// or `SERIALIZABLE`) when the current connection is inside an explicit
-    /// transaction that requires a consistent multi-statement MVCC snapshot cut.
     fn active_cluster_snapshot_isolation(
         runtime: &RedDBRuntime,
     ) -> Option<crate::storage::transaction::IsolationLevel> {
@@ -9663,7 +8969,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Whether the connection is in a transaction that no error has ended.
     pub(crate) fn in_usable_transaction(&self, runtime: &RedDBRuntime) -> bool {
         runtime.transaction_characteristics().is_some()
             && !self
@@ -9672,8 +8977,6 @@ impl LiveClusterCoordinator {
                 .contains(&crate::runtime::execution_context::current_connection_id())
     }
 
-    /// Whether this server has a complete copy of `collection`. A name without
-    /// a placement can be a view over other collections, so it doesn't count.
     pub(crate) fn has_copy_of_every_range(&self, collection: &str) -> bool {
         let Ok(id) = CollectionId::new(collection) else {
             return false;
@@ -9690,10 +8993,6 @@ impl LiveClusterCoordinator {
             && !self.collection_install_incomplete(collection)
     }
 
-    /// Pre-execution fail-closed rejection for `REPEATABLE READ` / `SERIALIZABLE`
-    /// reads that require scanning or forwarding to remote cluster owners without
-    /// a distributed MVCC snapshot cut (`B-109b`). Transitions the transaction to
-    /// abort-only so there is no silent downgrade or continuation.
     fn reject_cluster_snapshot_read(
         &self,
         connection_id: u64,
@@ -9754,13 +9053,6 @@ impl LiveClusterCoordinator {
             return Ok(result);
         }
 
-        // B-86: Authoritative durable Fanout consumer-group state sync (`red.queue.meta`).
-        // Fanout `GroupSeek`, `Ack`, and `AckBatch` persist confirmed progress
-        // (`KIND_GROUP_OFFSET_LC` watermark + `KIND_ACKED_LC` out-of-order holes)
-        // in `red.queue.meta` rather than the queue's entity collection. Execute
-        // authoritatively on the range owner under `range_write_lock` + owner
-        // fence + lease, then replicate the exact durable group state snapshot
-        // to mirrors with strict `CommitPolicy` quorum verification BEFORE returning OK.
         let fanout_group_op: Option<(String, String, Option<String>, bool)> = match parsed_expr
             .as_ref()
         {
@@ -9883,10 +9175,6 @@ impl LiveClusterCoordinator {
             return Ok(result);
         }
 
-        // Replaying a keyed fragment while its only quorum partner is
-        // offline advances the owner LSN on each attempt and can outrun a
-        // replacement snapshot. Probe before taking any write lock. Actual
-        // admission and mirror ACKs are still required under the owner fence.
         if self.supervisor.inventory_id().is_some() {
             let policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
             let peers = self.degraded_write_peers(coll_id, range_id, epoch, policy);
@@ -9949,7 +9237,6 @@ impl LiveClusterCoordinator {
                 let capture = runtime.current_xid().is_none()
                     && match &parsed_expr {
                         Some(QueryExpr::Insert(query)) => query.on_conflict.is_some(),
-                        // Local fragments are parsed inside the mutation engine.
                         None => true,
                         _ => false,
                     };
@@ -9966,8 +9253,6 @@ impl LiveClusterCoordinator {
                 } else {
                     (write()?, None)
                 };
-                // A global CDC poll can truncate a large batch or include concurrent writers.
-                // For keyed replays use the exact mutation outputs instead.
                 let cdc = if let Some(batch) = &captured {
                     if result.affected_rows != batch.inserted.len() as u64 {
                         return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
@@ -9976,12 +9261,6 @@ impl LiveClusterCoordinator {
                 } else {
                     runtime.cdc_poll(before, 4096)
                 };
-                // Atomic non-versioned KV replacements (`kv_write::create(..., Some(old_id))`)
-                // physically remove `old_id` and insert `new_id` on the owner while emitting
-                // only `Insert(new_id)` to `CdcBuffer` (1P+2R synthesizes `Delete(old_id)`
-                // inside `impl_cdc.rs`, whereas cluster range replication polls `CdcBuffer`).
-                // Prepend `Delete(old_id)` when `old_id` was physically removed so mirrors
-                // never retain duplicate stale rows for the replaced key.
                 let replaced_kv_delete = if result.affected_rows > 0 {
                     if let Some(old_id) = prior_kv_id {
                         let has_insert = cdc.iter().any(|event| {
@@ -10106,8 +9385,6 @@ impl LiveClusterCoordinator {
         I: Iterator<Item = (ChangeOperation, u64, String)>,
     {
         let runtime = self.runtime_ref()?;
-        // Belt-and-suspenders B-85 guard: never mutate local state or publish
-        // range WAL batches to mirrors while an explicit SQL transaction is open.
         if runtime.current_xid().is_some() {
             let connection_id = crate::runtime::execution_context::current_connection_id();
             return Err(self.reject_cluster_txn_write(
@@ -10116,15 +9393,11 @@ impl LiveClusterCoordinator {
                 coll_id.as_str(),
             ));
         }
-        // Select mirrors and enqueue under the same lock as a mirror cutover.
         let _write = self.track_write();
         let range_lock = self.range_write_lock(coll_id.as_str(), range_id.value());
         let mut write_state = range_lock.lock();
         self.require_complete_range(coll_id.as_str(), range_id)?;
         let effective_policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
-        // Fencing below routing (ADR 0037 / issue #990 / #997):
-        // 1. Verify catalog owner + epoch via `admit_public_write` (or direct
-        //    range owner + epoch check for range-scoped scatter-writes).
         let (replica_addrs, needed_remote_acks, range_slot_start, range_slot_end) = {
             let catalog = self.catalog.read();
             let range = if let Some(key) = shard_key {
@@ -10205,7 +9478,6 @@ impl LiveClusterCoordinator {
             (addrs, needed, slot_start, slot_end)
         };
 
-        // 2. Verify live cluster lease (owner self-fence when partitioned from quorum).
         if !self.supervisor.has_valid_cluster_lease() {
             return Err(RedDBError::ReadOnly(format!(
                 "cluster owner lease expired for {}/{} — self-fenced until quorum is restored",
@@ -10217,15 +9489,6 @@ impl LiveClusterCoordinator {
         let shard_col = self.shard_column_for(&coll_name);
         let time_bucket_ns = self.time_bucket_ns_for(&coll_name);
 
-        // Serialize per-(collection, range_id) during local write staging + CDC
-        // capture + monotonic range-LSN assignment + ordered coalescing shipper
-        // enqueue, while deferring local `WalDurableGrouped` `fdatasync` until
-        // right after `range_write_lock` is released!
-        //
-        // That drops lock hold time from ~900 µs to ~40 µs so concurrent
-        // writers on the same range coalesce into ONE owner WAL fsync AND ONE
-        // mirror gRPC RPC, AND overlaps owner local `fdatasync` in parallel
-        // with in-flight mirror replication RPCs before client acknowledgement.
         let db_for_fsync = runtime.db();
         let store_for_fsync = db_for_fsync.store();
         let (
@@ -10237,8 +9500,6 @@ impl LiveClusterCoordinator {
             new_records,
             pending_local_fsyncs,
         ) = {
-            // Capture `term` INSIDE `range_write_lock` so concurrent writers
-            // during a supervisor election emit strictly monotonic `(term, lsn)`.
             let term = self.supervisor.current_term().max(1);
             let fsync_scope = store_for_fsync.begin_deferred_fsync_scope();
             let (result, expected, changes) = {
@@ -10268,18 +9529,9 @@ impl LiveClusterCoordinator {
                     &mut series_tags_cache,
                 )?;
                 if operation != ChangeOperation::Delete && entity_opt.is_none() {
-                    // Concurrent replacement or deletion on another range of the
-                    // same collection on this node physically removed the entity
-                    // before our node-wide `cdc_poll` could inspect its shard
-                    // key (`B-45b`). Never emit a payload-less `Insert`/`Update`
-                    // record (which permanently wedges hot mirrors on missing
-                    // entity payload); if this range's own write somehow lacked
-                    // a live row, `check_replication_coverage` still fails closed.
                     continue;
                 }
                 let entity_id = entity_opt.as_ref().map_or(entity_id, |e| e.id.raw());
-                // Filter out concurrent writes to OTHER ranges of the same
-                // collection on this node so range streams never cross-contaminate.
                 if let Some(ref entity) = entity_opt {
                     if let Some(ent_key) =
                         extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket_ns)
@@ -10387,18 +9639,11 @@ impl LiveClusterCoordinator {
         let _pending = waiting.then(|| write_state.await_ack());
         drop(write_state);
 
-        // Complete the owner's coalesced local WAL `fdatasync` OUTSIDE
-        // `range_write_lock` while the mirror shippers are already transmitting
-        // and fsyncing on remote peers in parallel.
         store_for_fsync
             .complete_deferred_fsyncs(pending_local_fsyncs)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
 
         if waiting {
-            // Wait for `needed_remote_acks` ordered shippers to confirm durable
-            // mirror application. Dropping remaining `oneshot::Receiver`s does
-            // NOT cancel the remaining shipper tasks — every RF=3 mirror still
-            // completes its batch cleanly in strict LSN order!
             let (acks, fenced_err) = self.block_on_cluster(wait_for_mirror_acks(
                 ack_waiters,
                 needed_remote_acks,
@@ -10415,9 +9660,6 @@ impl LiveClusterCoordinator {
 
             if let Some(msg) = fenced_err {
                 if acks == 0 {
-                    // Zero hot-mirror replicas accepted this aborted epoch write:
-                    // roll back uncommitted local inserts so a transparent retry
-                    // on the new epoch+1 owner never leaves ghost duplicate rows.
                     if !inserted_entity_ids.is_empty() {
                         let mut state = range_lock.lock();
                         state.note_rollback();
@@ -10473,9 +9715,6 @@ impl LiveClusterCoordinator {
         Ok(result)
     }
 
-    // A dynamic cluster may elect a supervisor before it detects the missing
-    // owner. Share one bounded wait across the entire read and leave an RPC
-    // for the new owner within the default 30 s handler budget.
     fn read_reassignment_deadline(&self) -> Instant {
         let ms = self.config.failover_unreachable_ms.saturating_mul(2);
         Instant::now() + Duration::from_millis(ms.clamp(CLUSTER_RPC_TIMEOUT_MS, 25_000))
@@ -10489,7 +9728,6 @@ impl LiveClusterCoordinator {
         until: Instant,
     ) -> bool {
         while Instant::now() < until {
-            // Listen before the test, or a stop between the two goes unseen.
             let applied = self.catalog_applied.notified();
             if self.supervisor.is_stopped() {
                 break;
@@ -10530,15 +9768,10 @@ impl LiveClusterCoordinator {
                 })
     }
 
-    /// True when the supervisor channel is configured with a shared secret so
-    /// forwarded client identity (`principal`, `role`, `tenant`) can be
-    /// authenticated end-to-end by the target data node (`B-118b`).
     fn can_forward_client_identity(&self) -> bool {
         self.supervisor.config().shared_secret.is_some()
     }
 
-    /// Without a shared secret another owner doesn't learn who the caller is,
-    /// so it can't leave out or refuse the columns that a policy denies them.
     fn check_no_column_is_denied_elsewhere(&self, tables: &[String]) -> RedDBResult<()> {
         let runtime = self.runtime_ref()?;
         let has_other_owner = |table: &str| {
@@ -10797,7 +10030,6 @@ impl LiveClusterCoordinator {
         let reply = match forward_result {
             Ok(outcome) => match outcome.into_response()? {
                 Ok(reply) => reply,
-                // Only a write that reached the owner may have been stored.
                 Err(ForwardQueryError::TooLarge { message, sent })
                     if !sent || read_until.is_some() =>
                 {
@@ -10855,10 +10087,6 @@ impl LiveClusterCoordinator {
         decode_forward_reply_to_runtime_result(sql, reply).map(Some)
     }
 
-    /// Execute a bounded scatter-gather read (`ReadFanout`) across every distinct
-    /// range owner of `collection`, filtering each node's local leg strictly to
-    /// rows whose shard key hashes into a range owned by that node (preventing
-    /// double-counting of RF=3 hot-mirror copies!).
     #[allow(clippy::too_many_arguments)]
     fn execute_scatter_write(
         self: &Arc<Self>,
@@ -10883,8 +10111,6 @@ impl LiveClusterCoordinator {
             ));
         }
 
-        // Snapshot and validate FULL contiguous range coverage + owner endpoints
-        // BEFORE mutating a single row on any node (`B-82`).
         let (local_ranges, remote_owners, expected_all): (
             Vec<(RangeId, OwnershipEpoch, u16, u16)>,
             Vec<(String, String, Vec<LegRangeCut>)>,
@@ -10939,7 +10165,6 @@ impl LiveClusterCoordinator {
             (local_r, remotes, all_ids)
         };
 
-        // Pre-flight lease + completeness checks BEFORE any local/remote mutation.
         if !self.supervisor.has_valid_cluster_lease() {
             return Err(RedDBError::ReadOnly(format!(
                 "cluster owner lease expired for `{coll_name}` — scatter-write refused before mutation"
@@ -11023,8 +10248,6 @@ impl LiveClusterCoordinator {
             let fwd_snap = self.capture_forwarded_identity_snapshot();
             let next_hop = u32::from(incoming_hops.saturating_add(1));
 
-            // Fan out once to every remote owner with ZERO blind retries on
-            // failure so non-idempotent mutations can never double-apply (`B-82`).
             let remote_results: Vec<(
                 String,
                 Vec<LegRangeCut>,
@@ -11267,8 +10490,6 @@ impl LiveClusterCoordinator {
                             .expect("can_use_private_scatter_scope implies parsed_tq")
                             .clone();
                         leg_plan = plan_and_inject_scatter_sort_keys(&mut local_tq, true)?;
-                        // Strip local LIMIT/OFFSET before filtering out RF=3 hot-mirror
-                        // rows so surviving owned rows are never prematurely truncated.
                         local_tq.limit = None;
                         local_tq.offset = None;
                         let scope_guard = ClusterScatterReadScopeGuard::enter(
@@ -11339,16 +10560,12 @@ impl LiveClusterCoordinator {
                     let mut raw = if let Some(mut tq) = local.filter(|q| {
                         hidden.is_some() || injected_sort || q.limit.is_some() || q.offset.is_some()
                     }) {
-                        // Strip local LIMIT/OFFSET before filtering out RF=3 hot-mirror
-                        // rows so surviving owned rows are never prematurely truncated.
                         tq.limit = None;
                         tq.offset = None;
                         runtime.execute_prepared_query(sql, QueryExpr::Table(tq))?
                     } else {
                         runtime.execute_query_with_params(sql, params)?
                     };
-                    // A projection can omit (or alias another column as) the shard
-                    // key. During a reset we must prove every row belongs to us.
                     let needs_explicit_key = generation.pending
                         && (hidden.is_none() || !self.only_displaced_installs(coll_id));
                     if needs_explicit_key
@@ -11417,8 +10634,6 @@ impl LiveClusterCoordinator {
             None
         };
 
-        // Only the coordinator can retry a read. A local install invalidates
-        // the entire round just like a peer reporting a changed placement.
         let try_local_leg = || match execute_local_leg() {
             Err(RedDBError::Query(msg)) if msg == SCATTER_UNAVAILABLE => Ok(None),
             result => result.map(Some),
@@ -11438,8 +10653,6 @@ impl LiveClusterCoordinator {
                 self.sync_from_supervisor_log();
             }
 
-            // Snapshot exact collection range partition (`expected_full = local ⊔ remote`)
-            // including exact `(range_id, slot_start, slot_end, epoch)` per leg (`B-75b`).
             let (expected_all, expected_full_cut, local_expected_cut, remote_owners): (
                 BTreeSet<u64>,
                 Vec<LegRangeCut>,
@@ -11513,10 +10726,6 @@ impl LiveClusterCoordinator {
                 return Ok(single);
             }
 
-            // B-109b replanning fail-closed guard: even if range ownership shifted
-            // to a remote peer between pre-execution check and a scatter retry
-            // round, never dispatch remote peer legs under REPEATABLE READ or
-            // SERIALIZABLE without a distributed MVCC snapshot cut.
             if !local_only {
                 if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
                     let connection_id = crate::runtime::execution_context::current_connection_id();
@@ -11528,10 +10737,6 @@ impl LiveClusterCoordinator {
                 }
             }
 
-            // Overlap remote peer gRPC scans with the local storage scan:
-            // spawn all remote legs onto the tokio runtime first so network
-            // packets leave immediately, then execute the local leg inline
-            // while peers scan in parallel, then await the remote replies.
             let fwd_snap = self.capture_forwarded_identity_snapshot();
             let round = self.block_on_cluster(async {
                 let mut set = JoinSet::new();
@@ -11594,7 +10799,6 @@ impl LiveClusterCoordinator {
                             };
                             let reply = match reply {
                                 Ok(reply) => reply,
-                                // The owner lives. A new one would answer the same.
                                 Err(ForwardQueryError::TooLarge { message, .. }) => {
                                     return Err(RedDBError::Query(message));
                                 }
@@ -11624,8 +10828,6 @@ impl LiveClusterCoordinator {
                                         )
                                         .await
                                     {
-                                        // Discard this round. The next plan must cover
-                                        // every range exactly once under its new owner.
                                         return Ok::<_, RedDBError>((None, true));
                                     }
                                     return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
@@ -11657,7 +10859,6 @@ impl LiveClusterCoordinator {
                                     ));
                                 }
                             }
-                            // An unexpected range or epoch cut needs a fresh coordinator snapshot.
                             if attempt == 3
                                 || verified_inner.is_none()
                                 || served.iter().any(|rid| !expected_ranges.contains(rid))
@@ -11669,8 +10870,6 @@ impl LiveClusterCoordinator {
                         Ok((None, false))
                     });
                 }
-                // A mirror-only ingress contributes no rows. Avoid touching
-                // storage under repair, but keep scoped authorization checks.
                 let local_res = if local_expected.is_empty()
                     && crate::runtime::execution_context::current_auth_identity().is_none()
                     && crate::runtime::execution_context::current_tenant().is_none()
@@ -11706,16 +10905,11 @@ impl LiveClusterCoordinator {
                 continue;
             }
 
-            // Verify our local catalog cut (bounds + epochs, not just range IDs!)
-            // did not shift mid-local-scan (catches A->B->A epoch bumps!).
             let local_after_cut = self.owned_range_cuts_now(coll_id);
             if local_after_cut != local_expected_cut {
                 continue;
             }
 
-            // Enforce exact disjoint cut invariant across local + all remote legs:
-            // identical range IDs, contiguous [0, 16384) slot bounds, and exact epochs
-            // (zero dropped ranges, zero double-counted ranges, zero mixed cuts!).
             let mut combined_cuts: Vec<LegRangeCut> = local_expected_cut.clone();
             let mut remote_replies = Vec::with_capacity(remote_pairs.len());
             for (reply, verified_cuts) in remote_pairs {
@@ -11734,10 +10928,8 @@ impl LiveClusterCoordinator {
                 break;
             }
         }
-        // Exhausting retries cannot make a missing or overlapping range safe.
         let (local_result, mut remote_replies) =
             completed.ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
-        // With no local leg, use a covered owner's real schema and metadata.
         let local_result = match local_result {
             Some(result) => result,
             None => decode_forward_reply_to_runtime_result(
@@ -11803,17 +10995,6 @@ impl LiveClusterCoordinator {
         Ok(merged)
     }
 
-    /// Execute the local owned-ranges partial aggregation pass for a distributed
-    /// `SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`GROUP BY` query.
-    ///
-    /// Fast path: when the query has simple conjunctive predicates (or none) on
-    /// a resident non-RLS/non-TTL/non-VCS hash-sharded table, scans
-    /// `SegmentManager::scan_for_each_zoned_with_stats` directly under an MVCC
-    /// snapshot with zero per-row `QueryRecord` heap allocations, segment
-    /// zone-map pruning, schema-pointer slot caching, filter-first rejection
-    /// before shard-key hashing, and low-cardinality text ownership memoization.
-    /// Falls back cleanly to `runtime.execute_prepared_query` for any complex
-    /// expression, ordered sharding, RLS, TTL, VCS, or cold-evicted store.
     #[allow(clippy::too_many_arguments)]
     fn compute_local_partial_agg(
         &self,
@@ -12107,8 +11288,6 @@ impl LiveClusterCoordinator {
         }
         let col_lc = eq_col.to_ascii_lowercase();
 
-        // Fast path: check if every expected range already has a fresh filter
-        // matching the exact `(epoch, slot_start, slot_end, write_gen)` cut.
         let mut missing_cuts: Vec<LegRangeCut> = Vec::new();
         {
             let cache = self.cluster_bloom_cache.read();
@@ -12135,9 +11314,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Lazily build fresh in-RAM Bloom filter(s) for missing range(s) under
-        // an MVCC snapshot, verifying zero concurrent writes or catalog/generation
-        // shifts before caching (otherwise fail open to UncertainInclude).
         let gen_before = self.collection_read_generation(coll_name);
         let write_gens_before: Vec<(u64, u64)> = {
             let cache = self.cluster_bloom_cache.read();
@@ -12291,7 +11467,6 @@ impl LiveClusterCoordinator {
             return false;
         }
         if let Some(tq) = tq {
-            // These direct predicate/aggregate scans only handle plain rows.
             if db.collection_contract_arc(coll).is_some_and(|contract| {
                 use crate::catalog::CollectionModel;
                 matches!(
@@ -12354,7 +11529,6 @@ impl LiveClusterCoordinator {
         let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
         let zone_preds = build_zone_preds(&preds);
 
-        // Pre-collect aggregate column names for O(1) schema slot caching.
         let agg_specs: Vec<(usize, DistAggKind, Option<&str>)> = spec
             .items
             .iter()
@@ -12376,7 +11550,6 @@ impl LiveClusterCoordinator {
         let mut text_groups: HashMap<String, Vec<PartialAggState>> = HashMap::new();
         let mut groups: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
 
-        // Schema-pointer slot cache (99.99% of rows share one Arc<Vec<String>>).
         let mut cached_schema_ptr: usize = 0;
         let mut shard_slot: Option<usize> = None;
         let mut pred_slots: Vec<Option<usize>> = vec![None; preds.len()];
@@ -12411,15 +11584,12 @@ impl LiveClusterCoordinator {
                         }
                     }
 
-                    // 1. Evaluate WHERE predicates FIRST — rejects non-matching rows
-                    //    in ~2ns before ever hashing the shard key!
                     for (i, pred) in preds.iter().enumerate() {
                         let val = pred_slots[i].and_then(|idx| row.columns.get(idx));
                         if !eval_direct_pred(val, pred) {
                             return true;
                         }
                     }
-                    // 2. Check hash-slot ownership (with memoized Text hosts / stack ints).
                     let shard_val = shard_slot
                         .and_then(|idx| row.columns.get(idx))
                         .or_else(|| row.columns.first());
@@ -12429,7 +11599,6 @@ impl LiveClusterCoordinator {
                     if !owned_filter.is_value_owned(sv) {
                         return true;
                     }
-                    // 3. Accumulate partial states directly (zero QueryRecord allocs!).
                     if no_groups {
                         single_any_row = true;
                         let states = single_states.as_mut().expect("no_groups state");
@@ -12482,7 +11651,6 @@ impl LiveClusterCoordinator {
                 }
             }
 
-            // Fallback branch for rows carrying a `named` field map.
             for pred in &preds {
                 let val = row_field_ci(row, &pred.col_name);
                 if !eval_direct_pred(val, pred) {
@@ -12536,14 +11704,6 @@ impl LiveClusterCoordinator {
         Ok(Some(groups))
     }
 
-    /// Zero-copy borrowed `RDOC` local partial aggregation for `CollectionModel::Document`
-    /// collections on BOTH resident (`B-42b`) and paged (`B-42`) stores (`B-81c`).
-    ///
-    /// Resolves `"id"` (for exact logical hash-slot ownership without inventing a
-    /// physical `RID`) alongside predicate, `GROUP BY`, and aggregate fields in a
-    /// single stack-allocated `resolve_field_offsets_last_wins` pass, enforcing MVCC
-    /// snapshot visibility, moderation masking, install fences, and fail-closed
-    /// fallback on any unsupported shape, non-RDOC row, or secret field.
     fn can_use_direct_document_partial_agg(
         &self,
         runtime: &RedDBRuntime,
@@ -12629,7 +11789,6 @@ impl LiveClusterCoordinator {
             return Ok(Some(BTreeMap::new()));
         }
 
-        // Build deduplicated top-level RDOC field list with slot 0 reserved for `"id"`.
         let mut root_names: Vec<&str> = Vec::with_capacity(8);
         root_names.push("id");
         fn intern_doc_root<'a>(
@@ -12696,8 +11855,6 @@ impl LiveClusterCoordinator {
         }
         let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
 
-        // Anonymous/id-less documents always map to the exact same `Value::Null`
-        // shard slot as `native_document_key` (never inventing a physical `RID`).
         let null_doc_owned = owned_filter
             .contains_slot(hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Null)).value());
 
@@ -12738,7 +11895,6 @@ impl LiveClusterCoordinator {
                 return false;
             }
 
-            // 1. Evaluate WHERE predicates FIRST before hashing shard key.
             for (i, pred) in preds.iter().enumerate() {
                 let val_opt = match offsets[pred_slots[i]] {
                     Some(off) => match decode_borrowed_value_at_offset(body, off) {
@@ -12760,7 +11916,6 @@ impl LiveClusterCoordinator {
                 }
             }
 
-            // 2. Enforce exact RF=3 logical document hash-slot ownership (`id` at slot 0).
             let owned = match offsets[0] {
                 None => null_doc_owned,
                 Some(id_off) => match decode_borrowed_value_at_offset(body, id_off) {
@@ -12781,7 +11936,6 @@ impl LiveClusterCoordinator {
                 return true;
             }
 
-            // 3. Accumulate directly into partial states with zero QueryRecord allocs.
             let accumulate_row = |states: &mut [PartialAggState]| -> bool {
                 for &(item_idx, kind, slot_opt) in &agg_specs {
                     let val_opt = match slot_opt.and_then(|s| offsets[s]) {
@@ -12943,8 +12097,6 @@ impl LiveClusterCoordinator {
             return Ok(0);
         };
         let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
-        // Snapshot owned range metadata BEFORE scanning so `self.catalog.read()`
-        // is NEVER held across paged disk I/O (`B-104`).
         let owned_hash = self.owned_hash_filter_for(coll_id, time_bucket_ns);
         let owned_ordered: Option<Vec<RangeOwnership>> = if owned_hash.is_none() {
             let owned: Vec<RangeOwnership> = self
@@ -13087,9 +12239,6 @@ impl LiveClusterCoordinator {
         Ok(count)
     }
 
-    /// Execute a filtered `SELECT COUNT(*) FROM <coll> WHERE <pred>` leg locally.
-    /// Uses the direct zero-alloc zone-mapped storage scan when eligible, falling
-    /// back seamlessly to `runtime.execute_prepared_query` for complex expressions.
     fn count_local_owned_filtered_rows(
         &self,
         runtime: &RedDBRuntime,
@@ -13548,9 +12697,6 @@ impl LiveClusterCoordinator {
         Ok(result)
     }
 
-    /// Execute a scatter read strictly across healthy, in-budget **non-owner**
-    /// hot mirrors (`RangeRole::Replica`), serving locally mirrored ranges with
-    /// zero hops and fanning out remaining ranges only to non-owner mirrors (`B-118b`).
     #[allow(clippy::too_many_arguments)]
     fn execute_mirror_scatter_read(
         self: &Arc<Self>,
@@ -13910,11 +13056,9 @@ impl LiveClusterCoordinator {
             collection.to_string(),
             (sql.to_string(), shard_column.to_string()),
         );
-        // 1. Place collection ranges across the cluster in the control-plane log.
         self.ensure_collection_placed_with_options(collection, shard_column, time_bucket_ns)
             .await?;
 
-        // 2. Replicate DDL schema idempotently to all remote data peers.
         let remote_peers: Vec<ClusterPeerInfo> = self
             .peers
             .read()
@@ -14128,18 +13272,6 @@ impl LiveClusterCoordinator {
         Ok(())
     }
 
-    /// Cluster-aware zero-SQL-parse binary bulk insert entrypoint invoked by
-    /// RedWire `BulkInsertBinary` / `BulkInsertPrevalidated` and internal
-    /// `ForwardBulkInsert` RPCs.
-    ///
-    /// Partitions rows ONCE in memory into:
-    /// - locally owned `(range_id, epoch)` batches (written via columnar bulk +
-    ///   1 WAL flush per range + ordered coalescing hot-mirror shipping)
-    /// - per-remote-owner binary sub-batches (1 `ForwardBulkInsert` RPC per
-    ///   distinct remote owner node — max `N - 1` RPCs regardless of range count!)
-    ///
-    /// All local range batches AND all remote owner forwards execute concurrently
-    /// in parallel inside one `JoinSet`.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_cluster_bulk_insert(
         self: &Arc<Self>,
@@ -14156,7 +13288,6 @@ impl LiveClusterCoordinator {
         self.wait_for_admission(None)?;
         let runtime = self.runtime_ref()?;
         runtime.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
-        // Another owner gets the rows without the caller, so it cannot check this.
         runtime.check_insert_columns(&collection, columns.iter().map(String::as_str))?;
         runtime.check_wire_fields_inserted(&collection, &columns, &rows)?;
         let caller_context = crate::runtime::execution_context::snapshot_bundle();
@@ -14169,7 +13300,6 @@ impl LiveClusterCoordinator {
                 let col = self.shard_column_for(&collection);
                 self.block_on_cluster(self.ensure_collection_placed(&collection, &col))??;
             } else {
-                // Non-placed / local-only collection fallback.
                 let schema = Arc::new(columns);
                 let mut val_rows = Vec::with_capacity(rows.len());
                 for row in rows {
@@ -14248,9 +13378,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // The node-authenticated ForwardBulkInsert RPC does not carry the client
-        // identity. A remote owner cannot enforce this caller's tenant or RLS
-        // policy, so reject the whole batch before writing any local rows.
         if !remote_groups.is_empty()
             && caller_context.auth.is_some()
             && (runtime.tenant_column(&collection).is_some()
@@ -14263,8 +13390,6 @@ impl LiveClusterCoordinator {
 
         let schema_arc = Arc::new(columns.clone());
 
-        // Single-node fast path (all rows owned locally): execute ONE coalesced
-        // local WAL batch across all touched local ranges — ZERO JoinSet spawn!
         if remote_groups.is_empty() {
             return self.execute_local_bulk_insert_ranges(
                 &coll_id,
@@ -14322,7 +13447,6 @@ impl LiveClusterCoordinator {
                             ClusterBulkForwardRequest {
                                 collection: coll,
                                 bulk_binary_payload: payload,
-                                // Another node checks the rules of the table too.
                                 prevalidated: false,
                                 commit_policy: cp,
                                 hop: u32::from(incoming_hops.saturating_add(1)),
@@ -14356,11 +13480,6 @@ impl LiveClusterCoordinator {
         })?
     }
 
-    /// Execute one or more locally-owned ranges of a bulk insert in a **SINGLE**
-    /// durable local WAL batch (`create_rows_batch_columnar`) while upholding
-    /// strict per-range `admit_public_write` fencing, deadlock-free sorted
-    /// `range_write_lock` ordering, monotonic per-range LSNs, and parallel
-    /// `QUORUM` hot-mirror ack waiting across all touched ranges.
     #[allow(clippy::too_many_arguments)]
     fn execute_local_bulk_insert_ranges(
         self: &Arc<Self>,
@@ -14388,13 +13507,11 @@ impl LiveClusterCoordinator {
             needed_remote_acks: usize,
         }
 
-        // Lock in ascending range order before selecting any mirror destinations.
         let lock_arcs: Vec<_> = local_groups
             .keys()
             .map(|(id, _)| self.range_write_lock(&coll_name, id.value()))
             .collect();
         let mut guards: Vec<_> = lock_arcs.iter().map(|m| m.lock()).collect();
-        // 1. Admit EVERY touched range under catalog fencing BEFORE mutating storage.
         let mut admitted: Vec<AdmittedRange> = Vec::with_capacity(local_groups.len());
         let mut combined_rows: Vec<Vec<Value>> =
             Vec::with_capacity(local_groups.values().map(|(_, r)| r.len()).sum());
@@ -14465,7 +13582,6 @@ impl LiveClusterCoordinator {
             )));
         }
 
-        // 2. One local WAL commit covers all touched ranges on this node.
         let mut pending_quorum: Vec<(
             RangeId,
             usize,
@@ -14626,7 +13742,6 @@ impl LiveClusterCoordinator {
             .complete_deferred_fsyncs(pending_local_fsyncs)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
 
-        // 3. Await `QUORUM` acks across ALL touched ranges concurrently in parallel!
         if !pending_quorum.is_empty() {
             self.block_on_cluster(async {
                 let mut outer = JoinSet::new();
@@ -14665,8 +13780,6 @@ impl LiveClusterCoordinator {
         Ok(inserted)
     }
 
-    /// Only the authenticated ingress may forward. A stale recipient fails
-    /// instead of bouncing the write between two catalog versions.
     pub(crate) fn execute_metrics_write(
         self: &Arc<Self>,
         collection: &str,
@@ -14727,8 +13840,6 @@ impl LiveClusterCoordinator {
             Some(policy),
             timeout,
             || {
-                // Use exactly the IDs returned by this WAL batch. A CDC poll can include
-                // concurrent writers or truncate a large Prometheus request.
                 let ids = runtime.insert_cluster_metrics(collection, write)?;
                 let count = ids.len() as u64;
                 let changes = ids.into_iter().map(|id| {
@@ -14748,7 +13859,6 @@ impl LiveClusterCoordinator {
         res
     }
 
-    /// Handle inbound `RedDbSupervisor::ForwardBulkInsert` RPC.
     pub fn handle_forward_bulk_insert(
         self: &Arc<Self>,
         req: ClusterBulkForwardRequest,
@@ -14774,9 +13884,6 @@ impl LiveClusterCoordinator {
             Ok(runtime) => runtime,
             Err(error) => return Self::bulk_reply(Err(error)),
         };
-        // A trusted node authenticates this RPC, but the original client role
-        // and tenant are absent. A protected collection must be evaluated on
-        // the client ingress instead of being written under node identity.
         if runtime.auth_store().is_some_and(|store| store.is_enabled())
             && (runtime.tenant_column(&decoded.collection).is_some()
                 || crate::runtime::rls_injection::rls_is_enabled(runtime, &decoded.collection))
@@ -14820,8 +13927,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Handle inbound `RedDbSupervisor::ForwardQuery` RPC with fail-closed
-    /// unauthenticated channel default (used by direct in-process unit callers).
     pub fn handle_forward_query(
         self: &Arc<Self>,
         req: ClusterForwardRequest,
@@ -14829,9 +13934,6 @@ impl LiveClusterCoordinator {
         self.handle_forward_query_with_auth(req, false)
     }
 
-    /// Handle inbound `RedDbSupervisor::ForwardQuery` RPC with explicit proof of
-    /// whether the supervisor RPC channel was cryptographically authenticated
-    /// (`REDDB_SUPERVISOR_SHARED_SECRET` or verified mTLS client certificate, `B-118b`).
     pub fn handle_forward_query_with_auth(
         self: &Arc<Self>,
         req: ClusterForwardRequest,
@@ -14856,8 +13958,6 @@ impl LiveClusterCoordinator {
                 }
             };
 
-        // B-118b: verify forwarded client identity strictly against channel auth.
-        // Untrusted / unauthenticated channels can NEVER supply client identity.
         let has_identity_fields = !req.principal.is_empty()
             || !req.role.is_empty()
             || !req.tenant.is_empty()
@@ -14905,7 +14005,6 @@ impl LiveClusterCoordinator {
                 None
             };
         let forwarded_tenant = (!req.tenant.is_empty()).then(|| req.tenant.clone());
-        // Older ingress nodes send no address, which leaves it unknown.
         let client_ip = match req.client_ip.as_str() {
             "" => None,
             raw => match raw.parse::<std::net::IpAddr>() {
@@ -14970,8 +14069,6 @@ impl LiveClusterCoordinator {
             }
         };
 
-        // Strict per-leg ownership/bounds/epoch (or hot-mirror Replica) validation
-        // BEFORE execution (`B-75b` / `B-118b`).
         let mut mirror_cut_mode = false;
         let expected_local_cut: Option<(CollectionId, Vec<LegRangeCut>)> = if let Some(ref cut) =
             leg_cut
@@ -15140,9 +14237,6 @@ impl LiveClusterCoordinator {
             None
         };
 
-        // B-103 / B-118b: Protected collections (RLS, tenant-isolated, or column-masked)
-        // require an authenticated supervisor channel AND verified client identity
-        // (or explicit anonymous_request marker) — never executing under bare node identity.
         let runtime_for_guard = self.runtime_ref().ok();
         if let Some(runtime) = runtime_for_guard {
             if runtime.auth_store().is_some_and(|store| store.is_enabled()) {
@@ -15171,9 +14265,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Install scoped RAII guards (`AuthIdentity` + `Tenant` + `ClusterReadContext` +
-        // `ActiveMaskingGuard`) for the duration of forwarded execution, restoring all
-        // thread-locals cleanly on exit.
         let _fwd_ctx_guard = runtime_for_guard.map(|rt| {
             ForwardedContextGuard::enter(
                 rt,
@@ -15206,8 +14297,6 @@ impl LiveClusterCoordinator {
                 },
                 Err(err) => Err(err),
             };
-        // Revalidate exact per-leg cut AFTER execution (catches A->B->A epoch bumps,
-        // range splits, lag budget breaches, or ownership reassignments mid-scan!).
         if exec.is_ok() {
             if let Some((ref coll_id, ref expected_cuts)) = expected_local_cut {
                 let still_valid = if mirror_cut_mode {
@@ -15261,9 +14350,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Handle inbound `RedDbSupervisor::ReplicateRangeBatch` RPC on a hot-mirror
-    /// replica. Enforces `RangeAuthority` `(range_id, min_term, min_ownership_epoch)`
-    /// fencing at the storage apply boundary (`LogicalChangeApplier::apply_fenced`).
     pub fn handle_replicate_range_batch(
         &self,
         req: ClusterRangeBatchRequest,
@@ -15290,7 +14376,6 @@ impl LiveClusterCoordinator {
             }
         };
 
-        // Check catalog fencing before touching storage.
         let (min_epoch, min_term, range_slots) = {
             let catalog = self.catalog.read();
             let current_term = self.supervisor.current_term();
@@ -15323,10 +14408,6 @@ impl LiveClusterCoordinator {
             }
         };
 
-        // Bound concurrent full-range snapshot chunk decodes and storage
-        // applies BEFORE allocating decoded `Vec<ChangeRecord>` buffers or
-        // taking range/mirror locks. Live replication batches and empty
-        // snapshots bypass this gate completely.
         let _snapshot_apply_permit = if req.is_range_snapshot
             && (!req.change_records_binary.is_empty() || !req.change_records_json.is_empty())
         {
@@ -15386,8 +14467,6 @@ impl LiveClusterCoordinator {
 
         let receipt = (req.is_range_snapshot && !req.snapshot_final && !decoded.is_empty())
             .then(|| snapshot_batches::receipt(&mut decoded));
-        // A restore can target an owner. Drain writes before reset and keep
-        // writers out until the final chunk publishes its LSN and counter.
         let snapshot_lock = req
             .is_range_snapshot
             .then(|| self.range_write_lock(&req.collection, req.range_id));
@@ -15415,9 +14494,6 @@ impl LiveClusterCoordinator {
                 };
             }
         }
-        // A returning mirror may still need a full base across several ranges.
-        // Use the writer's existing budget only for recovery, keeping the short
-        // reorder window for live mirrors and a single deadline for both waits.
         let wait_ms = if state.applier.last_applied_lsn() == 0
             || !matches!(state.snapshot, SnapshotInstall::Idle)
         {
@@ -15432,8 +14508,6 @@ impl LiveClusterCoordinator {
             wait_ms
         };
         let wait_deadline = Instant::now() + Duration::from_millis(wait_ms);
-        // Waiting drops the mirror lock. An LSN from another owner, term or
-        // mirror installation cannot stand in for the batch we received.
         let still_current = |state: &RangeMirrorState| {
             let Ok(id) = CollectionId::new(&req.collection) else {
                 return false;
@@ -15455,8 +14529,6 @@ impl LiveClusterCoordinator {
                     .get(&(req.collection.clone(), req.range_id))
                     .is_some_and(|current| Arc::ptr_eq(current, &mirror))
         };
-        // An interrupted reset has no complete base for live WAL. Bound the wait
-        // without growing the reorder buffer while a replacement is offline.
         while !req.is_range_snapshot && !matches!(state.snapshot, SnapshotInstall::Idle) {
             mirror.waiting_for_base.fetch_add(1, Ordering::Relaxed);
             self.blocked_mirror_writes.fetch_add(1, Ordering::Release);
@@ -15515,9 +14587,6 @@ impl LiveClusterCoordinator {
             }
             let applied = state.applier.last_applied_lsn();
             let watermark = req.snapshot_watermark_lsn;
-            // A timed-out caller can restart the transfer while the blocking
-            // storage worker is still applying it. Only acknowledge previously
-            // applied non-final chunks of this exact, still fenced installation.
             let mut replay = None;
             if let SnapshotInstall::Receiving {
                 watermark: lsn,
@@ -15544,8 +14613,6 @@ impl LiveClusterCoordinator {
                         if Some(*hash) == receipt {
                             replay = Some(index);
                         } else if !req.reset_range_before_apply {
-                            // The sender must prove the entire prefix again, in
-                            // order, before it can append or seal a new chunk.
                             state.snapshot = SnapshotInstall::NeedsReset;
                             return ClusterRangeBatchReply {
                                 error: "snapshot prefix changed during retry".into(),
@@ -15588,8 +14655,6 @@ impl LiveClusterCoordinator {
                     }
                 }
             };
-            // Both backfill and restore number snapshot rows from one. Validate
-            // before eviction so a delayed or skipped chunk cannot seal a gap.
             if replay.is_none()
                 && ((decoded.is_empty() && !(req.reset_range_before_apply && req.snapshot_final))
                     || decoded.iter().enumerate().any(|(i, rec)| {
@@ -15601,8 +14666,6 @@ impl LiveClusterCoordinator {
                     ..Default::default()
                 };
             }
-            // SplitRange must see the parent fence if it changes the bounds
-            // between validation and eviction. It takes the catalog write lock.
             let catalog = self.catalog.read();
             let current = CollectionId::new(&req.collection).ok().and_then(|id| {
                 let range = catalog.range(&id, RangeId::new(req.range_id))?;
@@ -15615,8 +14678,6 @@ impl LiveClusterCoordinator {
                     ..Default::default()
                 };
             }
-            // Storage errors can follow a partial delete or write. Require a
-            // reset until this whole chunk has applied, including on error.
             if let (Some(index), SnapshotInstall::Receiving { next, .. }) =
                 (replay, &mut state.snapshot)
             {
@@ -15714,8 +14775,6 @@ impl LiveClusterCoordinator {
                 }
             }
             if !req.snapshot_final {
-                // At most 8 KiB per partial transfer. Beyond this limit a retry
-                // falls back to a fresh reset. Never retain rows or WAL buffers.
                 if receipts.len() < 256 && (req.reset_range_before_apply || !receipts.is_empty()) {
                     receipts.push(receipt.expect("non-final chunks are nonempty"));
                 } else {
@@ -15734,8 +14793,6 @@ impl LiveClusterCoordinator {
                     ..Default::default()
                 };
             }
-            // A crash after clearing the fence must replay the entire base.
-            // The fence outlives the position the owner vouches for here.
             let store = db.store();
             let certified = RangeCursor {
                 epoch: req.ownership_epoch,
@@ -15788,14 +14845,9 @@ impl LiveClusterCoordinator {
 
         let mut woke_queue_waiters = false;
         loop {
-            // Drain ALL contiguous ready records into one durable WAL batch so
-            // multi-row batches and coalesced writers pay ONE group-commit fsync!
             let mut ready_batch: Vec<ChangeRecord> = Vec::new();
             let mut cursor_lsn = state.applier.last_applied_lsn();
             while let Some((&next_lsn, _)) = state.pending.iter().next() {
-                // Strictly require contiguous LSNs from `cursor_lsn + 1` (even when
-                // `cursor_lsn == 0` after a restart!) so a restarted mirror never
-                // jumps over missed LSNs and always triggers snapshot catch-up.
                 if next_lsn > cursor_lsn.saturating_add(1) {
                     break;
                 }
@@ -15833,8 +14885,6 @@ impl LiveClusterCoordinator {
                     }
                     Err(err) => {
                         let applied = state.applier.last_applied_lsn();
-                        // A retry may replace a bad record. Keep any later records
-                        // that have not committed, including post-snapshot writes.
                         state.pending.extend(
                             ready_batch
                                 .into_iter()
@@ -15860,8 +14910,6 @@ impl LiveClusterCoordinator {
             if progressed {
                 mirror.applied_cv.notify_all();
             }
-            // Never acknowledge a batch until every record in it has actually
-            // been durably applied past any in-flight preceding pipelined LSN.
             if target_lsn == 0 || state.applier.last_applied_lsn() >= target_lsn {
                 break;
             }
@@ -15880,7 +14928,6 @@ impl LiveClusterCoordinator {
                     };
                 }
             }
-            // Report uncertainty, never a definitive fence that could trigger rollback.
             if !still_current(&state) || !matches!(state.snapshot, SnapshotInstall::Idle) {
                 return ClusterRangeBatchReply {
                     error: "range changed while waiting for preceding LSN".into(),
@@ -15923,14 +14970,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Process a drained batch of pipelined `ReplicateRangeStream` frames in
-    /// one pass: merges consecutive same-range frames, enforces identical
-    /// `range_install_incomplete` / `NeedsReset` and `(state.last_epoch, state.last_term)`
-    /// fencing invariants as `handle_replicate_range_batch`, holds each range's
-    /// `mirror.state` lock in canonical `(collection, range_id)` order across
-    /// `apply_range_batch_staged` + the single coalesced `DeferredFsyncScope`
-    /// `.rdb` WAL `fdatasync` + `commit_pending_applied`, and synchronously
-    /// retains applied WAL suffixes before emitting any durable ACKs.
     pub(crate) fn handle_replicate_range_stream_batch(
         &self,
         frames: Vec<ClusterRangeStreamFrame>,
@@ -16050,8 +15089,6 @@ impl LiveClusterCoordinator {
                         existing.records.extend(decoded);
                         existing.raw_frames.push((idx, frame));
                     } else {
-                        // Mid-drain term/epoch bump for the same range: run
-                        // sequentially via fallback after the current batch commits.
                         fallback_frames.push((idx, frame));
                     }
                 } else {
@@ -16076,10 +15113,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Sort strictly by canonical `(collection, range_id)` so holding
-        // `mirror.state` guards across the coalesced `DeferredFsyncScope`
-        // `fdatasync` is 100% deadlock-free and leaves zero unlocked window
-        // between storage staging and watermark publication.
         groups.sort_by(|a, b| {
             a.collection
                 .cmp(&b.collection)
@@ -16116,11 +15149,6 @@ impl LiveClusterCoordinator {
                 let fsync_scope = store.begin_deferred_fsync_scope();
                 for (group, mirror) in groups.into_iter().zip(mirrors.iter()) {
                     let mut state = mirror.state.lock();
-                    // Parity with `handle_replicate_range_batch`: a returning
-                    // mirror marked incomplete on restart MUST transition to
-                    // `NeedsReset` and block live WAL until its snapshot or
-                    // WAL-resume completes — never apply live WAL onto a stale
-                    // pre-crash disk image!
                     if matches!(state.snapshot, SnapshotInstall::Idle)
                         && self.range_install_incomplete(&group.collection, group.range_id)
                     {
@@ -16134,8 +15162,6 @@ impl LiveClusterCoordinator {
                         continue;
                     }
 
-                    // Enforce per-mirror monotonic `(state.last_epoch, state.last_term)`
-                    // authority fencing identical to `handle_replicate_range_batch`.
                     let effective_min_epoch = group.min_epoch.max(state.last_epoch);
                     let effective_min_term = group.min_term.max(state.last_term);
                     if group.ownership_epoch < effective_min_epoch
@@ -16222,8 +15248,6 @@ impl LiveClusterCoordinator {
                     }
 
                     if target_lsn > 0 && cursor_lsn < target_lsn {
-                        // Gap before `target_lsn`: restore ready_batch + fall back
-                        // to the full `applied_cv.wait_until` handler after fsync.
                         for rec in ready_batch {
                             state.pending.insert(rec.lsn, rec);
                         }
@@ -16473,9 +15497,6 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Handle any out-of-order / incomplete / concurrent-snapshot frames via
-        // the full unary path after the batched fast-path fsync completes and
-        // all `mirror.state` guards have been released.
         for (idx, frame) in fallback_frames {
             let seq = frame.seq;
             let reply = self.handle_replicate_range_batch(ClusterRangeBatchRequest {
@@ -16505,7 +15526,6 @@ impl LiveClusterCoordinator {
         acks.into_iter().flatten().collect()
     }
 
-    /// Handle inbound `RedDbSupervisor::ReplicateRangeDdl` RPC idempotently.
     pub fn handle_replicate_range_ddl(&self, req: ClusterDdlSyncRequest) -> ClusterDdlSyncReply {
         if let Some(json_payload) = req.sql.strip_prefix(INTERNAL_FANOUT_GROUP_SYNC_PREFIX) {
             let payload: ReplicatedFanoutGroupSync = match serde_json::from_str(json_payload) {
@@ -16697,8 +15717,6 @@ impl LiveClusterCoordinator {
 
     fn next_range_lsn(&self, collection: &str, range_id: u64) -> u64 {
         let mut map = self.range_lsn_counters.lock();
-        // Ensure a promoted hot-mirror or restarted owner continues monotonically
-        // past its applied/persisted watermark and any known mirror frontier (`B-96`).
         let existing_wm = self.local_range_applied_lsn(collection, range_id);
         if let Some(entry) = map
             .get_mut(collection)
@@ -16855,16 +15873,6 @@ impl LiveClusterCoordinator {
         )
     }
 
-    /// Enqueue pre-encoded binary `ChangeRecord` fragments into this node's
-    /// persistent pipelined bidirectional `ReplicateRangeStream` for `peer_addr`
-    /// (`M-08`).
-    ///
-    /// Called while holding `range_write_lock` so records enter the channel in
-    /// strict per-range monotonic LSN order; multiplexes all `(collection, range_id)`
-    /// streams onto 1 pipelined HTTP/2 bidi stream per peer (up to 64 in-flight
-    /// frames with zero HoL wait), merges consecutive same-range items before
-    /// framing, and falls back transparently to unary `ReplicateRangeBatch` if
-    /// an older peer returns `UNIMPLEMENTED`.
     #[allow(clippy::too_many_arguments)]
     fn enqueue_mirror_batch(
         &self,
@@ -16921,8 +15929,6 @@ impl LiveClusterCoordinator {
             expected_peers,
             ack_tx,
         };
-        // Fast path: shared read-lock hit without allocating `peer_addr.to_string()`
-        // or contending across concurrent range owners on the same node (`B-54`).
         let recovered_item = {
             let shippers = self.mirror_shippers.read();
             if let Some(tx) = shippers.get(peer_addr) {
@@ -17308,8 +16314,6 @@ impl LiveClusterCoordinator {
                     continue;
                 }
 
-                // Lazily open persistent bidirectional stream on first write or
-                // after a peer restart/network partition recovery.
                 if active.is_none() {
                     let (out_tx, out_rx) =
                         tokio::sync::mpsc::channel::<ClusterRangeStreamFrame>(128);
@@ -17409,8 +16413,6 @@ impl LiveClusterCoordinator {
                     }
                 }
 
-                // Pipeline every merged frame immediately onto the HTTP/2 bidi
-                // stream without waiting for prior ACKs!
                 let mut stream_broken = false;
                 let mut broken_reason = String::new();
                 for batch in batches {
@@ -17429,8 +16431,6 @@ impl LiveClusterCoordinator {
                         continue;
                     };
 
-                    // Bound max in-flight frames while staying immediately
-                    // responsive to stream disconnects or timeouts.
                     let permit_ok = tokio::select! {
                         biased;
                         dead = &mut stream.dead_rx => {
@@ -17522,14 +16522,11 @@ impl LiveClusterCoordinator {
         epoch: u64,
         records: &mut Vec<ChangeRecord>,
     ) {
-        // Both owner paths hold the range write lock through LSN assignment.
         let mirror = self.range_mirror_state(collection, range_id);
         let tail = mirror
             .state
             .lock()
             .record_owner_batch(term, epoch, lsn, records.len());
-        // The promoted owner vouches for its applied prefix under the new
-        // authority. Peers skip LSNs they have and still require a contiguous WAL.
         if !tail.is_empty() {
             records.splice(
                 0..0,
@@ -17548,7 +16545,6 @@ impl LiveClusterCoordinator {
         *entry = (*entry).max(lsn);
     }
 
-    /// Where this node's epoch as the owner of a range began.
     fn epoch_start(&self, collection: &str, range_id: u64, epoch: u64) -> EpochStart {
         let mirror = self.range_mirror_state(collection, range_id);
         let start = mirror.state.lock().epoch_start;
@@ -17557,8 +16553,6 @@ impl LiveClusterCoordinator {
             .unwrap_or_default()
     }
 
-    /// This copy holds rows of the former owner that the owner of `req` doesn't
-    /// have. Confirm nothing and offer no position until a full copy is here.
     fn leave_former_owner(
         &self,
         req: &ClusterRangeBatchRequest,
@@ -17705,8 +16699,6 @@ fn persist_owner_range_cursor(
     Ok(())
 }
 
-/// Balance the collection first. When its counts differ by just one, only
-/// move that extra range if doing so strictly reduces catalog-wide skew.
 fn next_rebalance_move(
     catalog: &ShardOwnershipCatalog,
     collection: &CollectionId,
@@ -17735,13 +16727,10 @@ fn next_rebalance_move(
         return None;
     }
 
-    // Prefer a mirror that already stores this range. The transfer still
-    // checks the owner's watermark and backfills if the mirror is behind.
     let mirror = source
         .iter()
         .rev()
         .find(|r| r.hot_mirror_replicas().contains(target_id));
-    // Do not create a new physical copy just to swap a collection's remainder.
     let selected = if gap == 1 {
         mirror?
     } else {
@@ -17752,10 +16741,6 @@ fn next_rebalance_move(
         node_id_from_identity(target_id),
     ))
 }
-
-// ---------------------------------------------------------------------------
-// SQL / KV statement classification & shard-key extraction
-// ---------------------------------------------------------------------------
 
 enum ClusterStatement {
     LocalOnly,
@@ -17796,7 +16781,6 @@ enum ClusterStatement {
 }
 
 impl ClusterStatement {
-    /// The collection whose rows the statement reads or writes.
     fn rows_of(&self) -> Option<&str> {
         match self {
             Self::SingleKeyOp { collection, .. }
@@ -17878,12 +16862,8 @@ where
         }
     };
 
-    // Before a batch is split: the parts carry every column name in quotes.
     let bound_expr = runtime.resolve_keyword_columns(bound_expr);
 
-    // Exhaustive classification across EVERY `QueryExpr` variant (NO wildcard
-    // `_ => LocalOnly` fallthrough!) so mutating DML/DDL can never silently
-    // execute on a single cluster node without replication (`B-82`, `B-81a`).
     let classified = match &bound_expr {
         QueryExpr::TransactionControl(ctrl) => match ctrl {
             reddb_rql::ast::TxnControl::Commit => ClusterStatement::TxnEnd { is_commit: true },
@@ -17932,8 +16912,6 @@ where
             if is_system_collection(&ts.name) {
                 ClusterStatement::LocalOnly
             } else if let Some(ht) = &ts.hypertable {
-                // 2D space×time sharding when `SPACE_COLUMN` / `PARTITION BY HASH`
-                // is specified; chunk-aligned time bucketing otherwise!
                 let (shard_col, time_bucket_ns) = match &ht.space_column {
                     Some(space_col) => (space_col.clone(), None),
                     None => (ht.time_column.clone(), Some(ht.chunk_interval_ns)),
@@ -18481,11 +17459,6 @@ where
                 }
             }
         }
-        // Scope cluster-wide config broadcast strictly to runtime durability
-        // settings (`durability.mode` / `durability.*`) so switching a cluster
-        // to `async_window(...)` or back to `sync`/`strict` applies uniformly
-        // across owners and hot mirrors while keeping node-local config keys
-        // strictly `LocalOnly` (`B-54`).
         QueryExpr::SetConfig { key, .. } => {
             if key == "durability.mode" || key.starts_with("durability.") {
                 ClusterStatement::Ddl {
@@ -18574,7 +17547,6 @@ where
             "unsupported mutating or administrative DDL/DML statement in sharded cluster mode"
                 .to_string(),
         ),
-        // Explicitly verified read-only, session-local, or node-local maintenance statements.
         QueryExpr::Graph(_)
         | QueryExpr::Join(_)
         | QueryExpr::Path(_)
@@ -18726,9 +17698,6 @@ fn classify_scatter_delete(del: &reddb_rql::ast::DeleteQuery) -> ClusterStatemen
     }
 }
 
-/// The position of the column that places the rows of an `INSERT`. A row of a
-/// table is refused without it: the value that the row gets later belongs to
-/// another server.
 fn placing_column(
     runtime: &RedDBRuntime,
     table: &str,
@@ -18755,8 +17724,6 @@ fn placing_column(
     }
 }
 
-/// The tenant that the server which stores the rows writes into the placing
-/// column, if that column is the one of the tenant and the `INSERT` leaves it out.
 fn filled_in_tenant(runtime: &RedDBRuntime, table: &str, shard_col: &str) -> Option<String> {
     let column = runtime.tenant_column(table)?;
     if !column.eq_ignore_ascii_case(shard_col) {
@@ -18765,8 +17732,6 @@ fn filled_in_tenant(runtime: &RedDBRuntime, table: &str, shard_col: &str) -> Opt
     crate::runtime::execution_context::current_tenant()
 }
 
-/// All rows of the statement belong to one tenant, so they have one place. The
-/// owner runs the statement as it is and fills in the tenant.
 fn insert_for_tenant(ins: InsertQuery, tenant: String) -> ClusterStatement {
     let shard_key = value_to_shard_key_bytes(&Value::text(tenant));
     let rows = ins.values.len().max(ins.value_exprs.len());
@@ -18890,10 +17855,6 @@ where
     F: Fn(&str) -> String,
     B: Fn(&str) -> Option<u64>,
 {
-    // Cluster-wide hypertable maintenance functions (`SELECT HYPERTABLE_DROP_CHUNKS_BEFORE(...)`,
-    // `SELECT HYPERTABLE_SWEEP_EXPIRED(...)`, `SELECT HYPERTABLE_SET_TTL(...)`) parse with
-    // `table = ""` or `"ANY"` or `"dual"` and must fan out to every data node so
-    // chunks drop identically on owners & hot-mirrors!
     if is_cluster_hypertable_maintenance_select(&tq) {
         return ClusterStatement::ClusterBroadcastSelect;
     }
@@ -18914,8 +17875,6 @@ where
             is_write: false,
         };
     }
-    // Single-chunk 1-hop fast path for time-bucketed hypertables when the WHERE
-    // time window falls entirely within one chunk interval!
     if let Some(interval_ns) = time_bucket_ns.filter(|&v| v > 0) {
         if let Some(chunk_key) = extract_single_chunk_bucket_from_where(
             tq.where_expr.as_ref(),
@@ -18931,7 +17890,6 @@ where
         }
     }
     if compares_rows_of_servers(&tq, &shard_col) {
-        // One server answers from its own copy of the whole table, or refuses.
         return ClusterStatement::LocalOnly;
     }
     let is_count_star = is_count_star_query(&tq);
@@ -18944,10 +17902,6 @@ where
     }
 }
 
-/// Whether a window function or `DISTINCT` compares rows that can be on
-/// different servers. Rows with the same shard key are on one server, so with
-/// that column in the partition or in the compared columns each server can
-/// answer for its own rows (B-678).
 fn compares_rows_of_servers(tq: &TableQuery, shard_col: &str) -> bool {
     let is_shard_col = |expr: &Expr| {
         matches!(expr, Expr::Column { field, .. }
@@ -19106,8 +18060,6 @@ fn scatter_shard_field(shard: &str) -> &str {
     }
 }
 
-// Resolve the real shard key in the same scan and snapshot as the user's
-// projection. Never infer ownership from an unrelated value aliased as the key.
 fn project_shard_field(tq: &mut TableQuery, source: &str) -> Option<String> {
     if tq.distinct
         || !tq.distinct_on.is_empty()
@@ -19173,11 +18125,6 @@ struct ScatterSortPlan {
     hidden_columns: Vec<String>,
 }
 
-/// Plan coordinator merge-sort keys for a distributed scatter-read query and
-/// optionally inject hidden leg projection columns (`__reddb_sort_key_<i>`)
-/// for any `ORDER BY` key not already explicitly projected in the `SELECT` list
-/// (`B-104b`). Both the local leg and remote legs derive the exact same
-/// deterministic hidden names from `TableQuery`, requiring zero wire changes.
 fn plan_and_inject_scatter_sort_keys(
     tq: &mut TableQuery,
     inject_into_query: bool,
@@ -19268,7 +18215,6 @@ fn plan_and_inject_scatter_sort_keys(
     let mut extra_projections: Vec<Projection> = Vec::new();
 
     for (idx, clause) in tq.order_by.iter().enumerate() {
-        // 1. Ordinal `ORDER BY 1..=N` references a projected output column.
         if let Some(Expr::Literal {
             value: Value::Integer(pos),
             ..
@@ -19291,7 +18237,6 @@ fn plan_and_inject_scatter_sort_keys(
         let is_simple_column = matches!(clause.expr, None | Some(Expr::Column { .. }));
         let key_opt = order_clause_column_key(clause);
 
-        // 2. Directly projected `SELECT` alias or unshadowed unaliased column.
         if is_simple_column {
             if let Some(ref col) = key_opt {
                 let lower = col.to_ascii_lowercase();
@@ -19316,9 +18261,6 @@ fn plan_and_inject_scatter_sort_keys(
             }
         }
 
-        // 3. Inject a collision-free hidden sort-key projection so coordinator
-        //    merge-sort sees the real value even when the sort column/expression
-        //    was omitted from `SELECT`, aliased away, or inside a document body.
         let mut hidden = format!("__reddb_sort_key_{idx}");
         while all_used_names.contains(&hidden.to_ascii_lowercase()) {
             hidden.push('_');
@@ -19377,8 +18319,6 @@ fn plan_and_inject_scatter_sort_keys(
     }))
 }
 
-/// Add the columns that only the rows of another server have. That happens with
-/// `SELECT *`, whose columns are sorted by name.
 fn add_columns(columns: &mut Vec<String>, more: Vec<String>) {
     if columns.is_empty() {
         *columns = more;
@@ -19575,8 +18515,6 @@ fn value_as_u64_ns(val: &Value) -> Option<u64> {
     }
 }
 
-// A local commit may already be visible. Never report it as replicated
-// when the capture omitted mutations, including the all-filtered case.
 fn check_replication_coverage(
     required_acks: usize,
     affected: u64,
@@ -19592,10 +18530,6 @@ fn check_replication_coverage(
     Ok(())
 }
 
-/// Fast guard before calling `runtime.sync_replicated_aux_state`: TimeSeries,
-/// Vector, Graph, and Metrics entities never own Config, Queue, or Probabilistic
-/// auxiliary state, so skipping the per-row `store.get()` avoids hundreds of
-/// redundant lookups during snapshot and WAL replay.
 fn needs_replicated_aux_sync(entity_kind: &str) -> bool {
     !matches!(
         entity_kind,
@@ -19626,14 +18560,6 @@ fn mirror_change_entity_cached(
     let id = EntityId::new(entity_id);
     match operation {
         ChangeOperation::Delete => Ok(None),
-        // Public CDC uses a stable logical ID. After an MVCC update, fetching
-        // that physical ID would ship the retired predecessor (`xmax != 0`) to
-        // both mirrors, wiping out the live document/row on every hot mirror!
-        // Document collections are `EntityKind::TableRow`-backed with CDC kind
-        // `"document"`, so include `"document"` alongside `"row" | "table"` (`B-82`).
-        // Returning `Ok(None)` when no live row remains lets range writers skip
-        // cross-range rows removed concurrently while still failing closed via
-        // `check_replication_coverage` for the local range.
         ChangeOperation::Update if matches!(kind, "row" | "table" | "document") => {
             if let Some(live) = store
                 .try_get_table_row_by_logical_id(collection, id)?
@@ -19658,7 +18584,6 @@ fn mirror_change_entity_cached(
     }
 }
 
-// A series ID is meaningful only in the dictionary of the node that allocated it.
 fn inline_mirror_series_tags_cached(
     store: &UnifiedStore,
     entity: &mut crate::storage::UnifiedEntity,
@@ -19711,15 +18636,10 @@ fn snapshot_entity(
     )
 }
 
-// A remote_write request has exactly one authenticated tenant and namespace.
-// Keep that batch on one range, including during backfill, split and failover.
 fn metrics_shard_key(tenant: &str, namespace: &str) -> Vec<u8> {
     format!("{}:{tenant}{namespace}", tenant.len()).into_bytes()
 }
 
-// Internal placement selector, distinct from a relational column named "body".
-// An anonymous document must keep the same slot even if its payload is edited
-// or the storage codec changes. Its physical entity ID is allocated after routing.
 const DOCUMENT_SHARD_COLUMN: &str = "__reddb_document_id";
 
 fn native_document_key(value: &Value) -> Vec<u8> {
@@ -19849,14 +18769,10 @@ fn extract_scatter_entity_shard_key(
     }
 }
 
-/// A statement that changes definitions, as the parser reads it: the spaces and
-/// comments between its words don't matter.
 fn parsed_definition(sql: &str) -> Option<QueryExpr> {
     parse_multi(crate::runtime::within_clause::inner_statement(sql).ok()?).ok()
 }
 
-/// Whether a statement removes a whole collection, not only a part of it such
-/// as an index.
 fn drops_a_collection(expr: &QueryExpr) -> bool {
     matches!(
         expr,
@@ -19991,8 +18907,6 @@ fn wire_value_to_shard_key_bytes(value: &WireValue, time_bucket_ns: Option<u64>)
     }
 }
 
-/// Deterministic canonical byte encoding of a shard-key [`Value`] so SQL,
-/// KV, and smart clients all hash the same key into the exact same slot (`0..16_384`).
 pub fn value_to_shard_key_bytes(value: &Value) -> Vec<u8> {
     match value {
         Value::Integer(i) | Value::BigInt(i) | Value::Duration(i) => i.to_string().into_bytes(),
@@ -20016,14 +18930,9 @@ pub fn value_to_shard_key_bytes(value: &Value) -> Vec<u8> {
     }
 }
 
-/// Compute the 16,384 hash slot for a string shard key.
 pub fn slot_for_key(key: &str) -> HashSlot {
     hash_shard_key_to_slot(key.as_bytes())
 }
-
-// ---------------------------------------------------------------------------
-// Wire encoding helpers for ForwardQuery & sub-batch SQL
-// ---------------------------------------------------------------------------
 
 fn build_sub_insert_sql(
     table: &str,
@@ -20043,7 +18952,6 @@ fn build_sub_insert_sql(
         InsertEntityType::Document => " DOCUMENT",
         InsertEntityType::Kv => " KV",
     });
-    // The parser synthesizes "body" for DOCUMENT but rejects an explicit list.
     if entity_type != InsertEntityType::Document && !columns.is_empty() {
         sql.push_str(" (");
         for (i, c) in columns.iter().enumerate() {
@@ -20177,8 +19085,6 @@ fn serde_json_to_value(val: serde_json::Value) -> Value {
     }
 }
 
-// The ingress wraps a forwarded error in Query. Preserve the exact availability
-// signal used by the HTTP handler without changing the wire format.
 fn forward_error(err: &RedDBError) -> String {
     match err {
         RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => msg.clone(),
@@ -20215,7 +19121,6 @@ fn encode_runtime_result_to_forward_reply(
     for rec in &res.result.records {
         let mut obj = serde_json::Map::new();
         for (k, v) in rec.iter_fields() {
-            // Positive JSON numbers alone cannot distinguish i64 from u64.
             if matches!(v, Value::UnsignedInteger(_)) {
                 unsigned.push((rows_out.len(), k.to_string()));
             }
@@ -20341,8 +19246,6 @@ fn evict_range_if_unowned_impl(
         return 0;
     };
 
-    // Keep the placement stable through deletion. A worker queued before a
-    // rejoin must not delete the new holder's rows after its scan.
     let cat = catalog.read();
     let Some(range) = cat.range(&coll_id, RangeId::new(wire.range_id)) else {
         return 0;
@@ -20352,9 +19255,6 @@ fn evict_range_if_unowned_impl(
     {
         return 0;
     }
-    // A crash can erase the in-memory mirror between a successful snapshot
-    // and publication of its membership. Keep that durable image outside
-    // placement until the vacancy is filled. A cursor never grants authority.
     if range.hot_mirror_replicas().len() + 1 < range.placement().replication_factor() {
         match store.range_cursor(collection, wire.range_id) {
             Ok(Some(cursor)) if cursor.epoch >= wire.ownership_epoch => {
@@ -20399,7 +19299,6 @@ fn evict_range_if_unowned_impl(
         return 0;
     }
     let _guard = LocalExecGuard::enter();
-    // As in `evict_range_slot_rows`, the positions go before the rows.
     if store
         .stage_range_cursor(collection, wire.range_id, None)
         .is_err()
@@ -20443,20 +19342,11 @@ fn extract_count_star(res: &RuntimeQueryResult) -> Option<u64> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Distributed two-phase partial-state aggregations (`SUM`, `AVG`, `MIN`,
-// `MAX`, `COUNT`, `APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, `APPROX_TOP_K`,
-// `HLL_STATE`, `HLL_MERGE`, `TDIGEST_STATE`, `TDIGEST_MERGE`, `GROUP BY`,
-// `ORDER BY`, `OFFSET`, `LIMIT`)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DistAggKind {
     CountStar,
     CountCol,
-    /// `COUNT(NULL)` — always evaluates to `0`, never misclassified as `COUNT(*)`.
     CountNull,
-    /// `COUNT(<non-null literal>)` — counts every matching row without being `COUNT(*)`.
     CountNonNullLit,
     Sum,
     Avg,
@@ -20465,7 +19355,6 @@ enum DistAggKind {
     ApproxCountDistinct,
     HllState,
     HllMerge,
-    /// Quantile in `[0.0, 1.0]` stored as `f64::to_bits()`.
     ApproxPercentile(u64),
     TDigestState,
     TDigestMerge,
@@ -20516,8 +19405,6 @@ impl DistAggItem {
     }
 }
 
-/// Snapshot of distributed `GROUP BY ... ORDER BY ... LIMIT/OFFSET`
-/// pre-serialization Top-K pruning telemetry (`B-70` + `B-70b`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DistributedAggPruneMetricsSnapshot {
     pub one_owner_pruned_legs_total: u64,
@@ -20549,14 +19436,7 @@ impl DistributedAggPruneMetrics {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalAggTopKPruneMode {
-    /// `B-70`: sharding column is strictly contained in `GROUP BY` over an
-    /// exact disjoint range partition, guaranteeing one-owner-per-group so any
-    /// resolved `ORDER BY` (aggregates and/or group keys) can prune locally.
     OneOwnerPerGroup { keep_k: usize },
-    /// `B-70b`: groups may split across owners, yet `ORDER BY` forms a strict
-    /// total order over the exact full `GROUP BY` key (all group columns, zero
-    /// aggregate sort terms, homogeneous typed group values); each owner sends
-    /// only its first `K` distinct local groups.
     SplitOrderedFullGroupKey { keep_k: usize },
 }
 
@@ -20580,8 +19460,6 @@ fn plan_local_agg_topk_prune(
     if spec.group_cols.is_empty() || spec.resolved_order_by.is_empty() {
         return None;
     }
-    // Defense-in-depth: forbid any post-grouping elimination or unresolved
-    // pagination parameters.
     if tq.having_expr.is_some()
         || tq.having.is_some()
         || tq.distinct
@@ -20603,8 +19481,6 @@ fn plan_local_agg_topk_prune(
         usize::try_from(sum).ok()?
     };
 
-    // `B-70`: exact disjoint range partition with shard column strictly inside
-    // `GROUP BY` guarantees every SQL group lives on at most one owner.
     if exact_range_partition
         && shard_col != DOCUMENT_SHARD_COLUMN
         && spec
@@ -20615,8 +19491,6 @@ fn plan_local_agg_topk_prune(
         return Some(LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k });
     }
 
-    // `B-70b`: split-group safe ONLY when `ORDER BY` consists solely of
-    // `GroupKey` terms covering the exact full `GROUP BY` key.
     let mut covered = vec![false; spec.group_cols.len()];
     for ord_spec in &spec.resolved_order_by {
         match spec.items.get(ord_spec.item_idx) {
@@ -20731,8 +19605,6 @@ fn compare_agg_value_with_order(
     }
 }
 
-/// Prune local grouped partial aggregate rows in-place to Top-`K` before JSON
-/// serialization (`B-70` & `B-70b`). Returns the number of local groups dropped.
 fn prune_local_partial_agg_top_k(
     spec: &DistributedAggSpec,
     mode: LocalAggTopKPruneMode,
@@ -20778,7 +19650,6 @@ fn prune_local_partial_agg_top_k(
                         return ord;
                     }
                 }
-                // Match `merge_partial_agg_results`'s stable sort over `BTreeMap` key order.
                 a.1.cmp(&b.1)
             });
             entries.truncate(keep_k);
@@ -20891,8 +19762,6 @@ impl DistributedAggSpec {
         cols
     }
 
-    /// Canonical wire contract signature covering schema, aliases, resolved
-    /// `ORDER BY` slots, and pagination so mismatched partial legs fail closed.
     fn partial_contract_tag(&self) -> String {
         use std::fmt::Write;
         let mut out = String::from("dist_agg_v1|g=");
@@ -20959,12 +19828,8 @@ impl DistributedAggSpec {
 }
 
 enum DistributedAggPlan {
-    /// Not an aggregate/grouped query; use standard row scatter-gather.
     NotAggregate,
-    /// Supported two-phase partial-state distributed aggregation.
     Supported(DistributedAggSpec),
-    /// Aggregate/grouped query shape not supported across distributed ranges;
-    /// must fail closed with an explicit error.
     Unsupported(String),
 }
 
@@ -22451,8 +21316,6 @@ fn merge_partial_agg_results(
         }
     }
 
-    // Standard SQL semantics: ungrouped aggregate over 0 rows returns 1 row
-    // with `COUNT = 0` and `SUM/AVG/MIN/MAX = NULL`.
     if spec.group_cols.is_empty() && merged.is_empty() {
         merged.insert(Vec::new(), spec.init_states());
     }
@@ -22575,7 +21438,6 @@ fn record_get_ci<'a>(rec: &'a UnifiedRecord, col: &str) -> Option<&'a Value> {
     None
 }
 
-/// The coordinator still applies OFFSET once, after merging all legs.
 fn scatter_leg_topk_budget(
     tq: &TableQuery,
     sort_plan: Option<&ScatterSortPlan>,
@@ -22595,7 +21457,6 @@ fn scatter_leg_topk_budget(
         return None;
     }
 
-    // The visitor does not descend into subqueries, so decline those too.
     let unsupported = |expr: &Expr| {
         let mut found = false;
         reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
@@ -22625,8 +21486,6 @@ fn scatter_leg_topk_budget(
     usize::try_from(keep).ok()
 }
 
-/// Run after ownership filtering. Use the coordinator's stable ordering,
-/// including private sort columns, so ties at the cutoff keep their order.
 fn truncate_scatter_leg_to_topk(
     result: &mut RuntimeQueryResult,
     tq: &TableQuery,
@@ -22757,8 +21616,6 @@ fn apply_scatter_order_offset_limit(
     }
 }
 
-// Filling a vacancy can move an unrepaired range ahead of the saved
-// index. Wrap once so a partial pass can still reach it without a third pass.
 fn repair_order(
     mut ranges: Vec<RangeOwnership>,
     live: &BTreeSet<String>,
@@ -22770,8 +21627,6 @@ fn repair_order(
     (start..ranges.len()).chain(0..start).zip(ranges)
 }
 
-// Place ranges without a live majority ahead of other missing copies,
-// then fill vacancies before refreshing the remaining live mirrors.
 fn repair_priority(range: &RangeOwnership, live: &BTreeSet<String>) -> (bool, bool) {
     let mirrors = range
         .hot_mirror_replicas()
@@ -22784,13 +21639,8 @@ fn repair_priority(range: &RangeOwnership, live: &BTreeSet<String>) -> (bool, bo
 
 fn active_mirror_stall_grace(rep_lsn: u64, repair_after_ms: u64) -> Duration {
     if rep_lsn == 0 {
-        // Freshly restarted or empty mirror has no live watermark yet and needs
-        // rapid snapshot catch-up so contiguous-LSN gating clears quickly.
         Duration::from_millis(250)
     } else {
-        // An already-active mirror may pause briefly during an automatic `.rdb`
-        // checkpoint or heavy coalesced bulk commit; require a sustained period
-        // of strictly zero forward progress before firing a full-range reset.
         Duration::from_millis(repair_after_ms.saturating_mul(3).max(5_000))
     }
 }
@@ -22892,17 +21742,11 @@ fn is_transient_epoch_transition_error(err: &RedDBError) -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Zero-alloc direct storage scan helpers for distributed COUNT / partial aggs
-// ---------------------------------------------------------------------------
-
 struct OwnedHashFilter {
     spans: Vec<(u16, u16)>,
     time_bucket_ns: Option<u64>,
     text_memo: HashMap<String, bool>,
-    /// Single last-typed `i64` shard-key owner memo per scan (`B-74e-1`).
     last_i64: Option<(i64, bool)>,
-    /// Single last-typed `u64` shard-key owner memo per scan (`B-74e-1`).
     last_u64: Option<(u64, bool)>,
 }
 
@@ -23512,14 +22356,10 @@ fn eval_direct_pred_borrowed(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shadow-only 3N Per-Owner Bloom Routing Mask (`B-84d`) — ZERO PRUNING
-// ---------------------------------------------------------------------------
-
 pub const CLUSTER_BLOOM_SHADOW_CONFIG_KEY: &str = "runtime.cluster_bloom_shadow.enabled";
 
 const CLUSTER_BLOOM_DEFAULT_MAX_ENTRIES: usize = 256;
-const CLUSTER_BLOOM_WORDS: usize = 16; // 1024 bits (128 bytes) per (coll, col, range)
+const CLUSTER_BLOOM_WORDS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClusterBloomShadowMode {
@@ -23659,7 +22499,6 @@ impl ClusterRangeBloomFilter {
 
     #[inline]
     fn hashes(key: &[u8]) -> (u64, u64) {
-        // FNV-1a 64-bit + SplitMix64 avalanche for 4 independent double-hash probes.
         let mut h: u64 = 0xcbf29ce484222325;
         for &b in key {
             h ^= u64::from(b);
@@ -24144,8 +22983,6 @@ mod tests {
             result = &mut queued => panic!("concurrent join planned a second copy: {result:?}"),
             _ = tokio::task::yield_now() => {}
         }
-        // A stale snapshot would attempt to split two ranges over three
-        // members. When the second pass starts there is only one data peer.
         peer.peers.write().retain(|id, _| id == "node-1");
         drop(first);
         assert!(queued.await.unwrap().is_empty());
@@ -24175,7 +23012,6 @@ mod tests {
         let coord = LiveClusterCoordinator::new(cfg, sup);
         let _ = coord.supervisor.run_election_round().await;
         assert!(coord.supervisor.is_control_leader());
-        // Configured but not yet admitted workers do not block a checkpoint.
         assert!(!coord.checkpoint_recovery_pending());
         assert!(coord.checkpoint_quiet_period().is_some());
         coord.peers.write().insert(worker.node_id.clone(), worker);
@@ -24211,8 +23047,6 @@ mod tests {
         assert!(!coord.snapshot_install_active());
         assert!(!coord.checkpoint_recovery_pending());
 
-        // 1. Active `SnapshotApplyGate` guard marks receiver repair active even
-        //    before or between durable `snapshot_installs` fence transitions.
         {
             let _guard = coord
                 .snapshot_apply_gate
@@ -24226,8 +23060,6 @@ mod tests {
         assert_eq!(coord.snapshot_apply_gate.active_count(), 0);
         assert!(!coord.snapshot_install_active());
 
-        // 2. Non-displaced incomplete range snapshot installs mark receiver
-        //    repair active until `finish` clears the pending fence.
         coord
             .snapshot_installs
             .begin(None, "logs", 1, 8192)
@@ -24273,8 +23105,6 @@ mod tests {
             vec![n1.clone(), n2.clone(), n3.clone()],
         );
         let coord = LiveClusterCoordinator::new(cfg, sup);
-        // Node-2 is a non-leader surviving hot mirror (zero local backfills,
-        // zero snapshot installs). Admit all 3 data peers into `peers`.
         {
             let mut peers = coord.peers.write();
             peers.insert(n1.node_id.clone(), n1);
@@ -24311,7 +23141,6 @@ mod tests {
         assert!(!coord.catalog_has_degraded_ranges());
         assert!(!coord.checkpoint_recovery_pending());
 
-        // RF=1 range on a 3-node cluster must never be flagged degraded.
         let rf1_coll = CollectionId::new("ephemeral").unwrap();
         let rf1 = RangeOwnership::establish(
             rf1_coll,
@@ -24335,8 +23164,6 @@ mod tests {
         });
         assert!(!coord.catalog_has_degraded_ranges());
 
-        // Strip node-3 from hot mirrors (simulating Phase 4 SIGKILL / Phase 5
-        // recovery): surviving hot mirror node-2 MUST see degraded state.
         let mut degraded_wire = WireRangeOwnership::from_range(&healthy);
         degraded_wire.hot_mirror_replicas = vec!["node-2".to_string()];
         degraded_wire.ownership_epoch += 1;
@@ -24347,7 +23174,6 @@ mod tests {
         assert!(coord.checkpoint_recovery_pending());
         assert_eq!(coord.checkpoint_quiet_period(), None);
 
-        // Restore node-3 into hot mirrors: degraded deferral clears immediately.
         let mut recovered_wire = WireRangeOwnership::from_range(&healthy);
         recovered_wire.ownership_epoch += 2;
         coord.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
@@ -24536,7 +23362,6 @@ mod tests {
 
     #[test]
     fn lagging_active_mirror_grace_prevents_checkpoint_snapshot_storm() {
-        // Restarted / empty mirror (`rep_lsn == 0`) heals rapidly.
         assert_eq!(
             active_mirror_stall_grace(0, 600),
             Duration::from_millis(250)
@@ -24545,8 +23370,6 @@ mod tests {
             active_mirror_stall_grace(0, 3_000),
             Duration::from_millis(250)
         );
-        // Active live mirror (`rep_lsn > 0`) must NEVER trigger a snapshot
-        // reset storm during a ~500ms automatic checkpoint or bulk burst.
         assert_eq!(
             active_mirror_stall_grace(1_953, 600),
             Duration::from_millis(5_000)
@@ -24601,17 +23424,14 @@ mod tests {
         invalid.replication_factor = Some(0);
         assert!(invalid.validate().is_err());
 
-        // Empty collection must be rejected.
         let mut empty_coll = valid.clone();
         empty_coll.collection = "   ".to_string();
         assert!(empty_coll.validate().is_err());
 
-        // Invalid Reed-Solomon scheme (0 parity shards with seal_interval_ms > 0) rejected.
         let mut bad_rs = valid.clone();
         bad_rs.parity_shards = 0;
         assert!(bad_rs.validate().is_err());
 
-        // Split-only policy (seal_interval_ms == 0, k == 0, m == 0) is valid.
         let split_only = WireTieringPolicy {
             collection: "hot_events".to_string(),
             replication_factor: None,
@@ -24635,7 +23455,6 @@ mod tests {
         assert!(is_transient_epoch_transition_error(&RedDBError::ReadOnly(
             "range telemetry/6 fenced by hot-mirror replica: stale ownership epoch".to_string()
         )));
-        // Quorum lease expiry must NEVER be masked as a transient rebalance retry.
         assert!(!is_transient_epoch_transition_error(&RedDBError::ReadOnly(
             "cluster owner lease expired for telemetry/6 — self-fenced until quorum is restored"
                 .to_string()
@@ -24652,8 +23471,6 @@ mod tests {
         use crate::replication::supervisor::SupervisorConfig;
         use crate::replication::FailoverProfile;
 
-        // Two stable but incompatible catalogs. The peer reports range 2
-        // while ingress needs range 1, even on the very last RPC.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let url = format!("http://{addr}");
@@ -24789,7 +23606,6 @@ mod tests {
             ))
             .unwrap();
         }
-        // The older placement advertises "id". Only the lower half belongs to us.
         let (coord, lower, _) = two_mirrored_ranges(rt.clone());
         assert!(coord.runtime.set(rt).is_ok());
         coord.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
@@ -24885,15 +23701,10 @@ mod tests {
     #[test]
     fn scatter_partition_is_exact_rejects_overlap_double_count_and_missing_ranges() {
         let all: BTreeSet<u64> = [1, 2, 3, 4].into_iter().collect();
-        // Exact disjoint partition across local + 2 remote owners.
         assert!(scatter_partition_is_exact(&[1], &[&[2, 4], &[3]], &all));
-        // Double-counted range 4 (local stale catalog still owned 4, remote already owns 4).
         assert!(!scatter_partition_is_exact(&[1, 4], &[&[2, 4], &[3]], &all));
-        // Double-counted range 4 across two remote owners.
         assert!(!scatter_partition_is_exact(&[1], &[&[2, 4], &[3, 4]], &all));
-        // Missing range 4 (remote owner not yet updated after rebalance).
         assert!(!scatter_partition_is_exact(&[1], &[&[2], &[3]], &all));
-        // Unexpected newly-split range 5 reported by fresher remote peer.
         assert!(!scatter_partition_is_exact(&[1], &[&[2, 5], &[3, 4]], &all));
     }
 
@@ -24926,8 +23737,6 @@ mod tests {
                 assert_eq!(next_rebalance_move(&catalog, &orders, &peers), None);
             }
         }
-        // Every collection is already locally balanced at 2/1/1. Transfer
-        // to a current mirror, not the last range (which would need a new copy).
         for (name, id, target) in [("orders", 1, "n2"), ("events", 4, "n3")] {
             let collection = CollectionId::new(name).expect("collection");
             assert_eq!(
@@ -24946,13 +23755,9 @@ mod tests {
 
     #[test]
     fn rebalance_target_proven_caught_up_requires_backfill_on_quorum_lag_and_fresh_splits() {
-        // Non-replica always needs backfill.
         assert!(!rebalance_target_proven_caught_up(false, 30, 30));
-        // Freshly split child (owner_lsn == 0) inherits rows from parent -> must backfill from old owner.
         assert!(!rebalance_target_proven_caught_up(true, 0, 0));
-        // Hot-mirror lagging under RF=3 QUORUM -> must backfill from old owner before cutover.
         assert!(!rebalance_target_proven_caught_up(true, 30, 27));
-        // Hot-mirror proven caught up to authoritative owner watermark -> zero-copy cutover allowed.
         assert!(rebalance_target_proven_caught_up(true, 30, 30));
         assert!(rebalance_target_proven_caught_up(true, 30, 31));
     }
@@ -25073,8 +23878,6 @@ mod tests {
         rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
             .unwrap();
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
-        // No Tokio handle. Run any eviction synchronously, including one
-        // triggered by an intermediate placement during control-log replay.
         assert!(peer.runtime.set(rt.clone()).is_ok());
         let image = |range: &RangeOwnership| {
             let wire = WireRangeOwnership::from_range(range);
@@ -25119,14 +23922,12 @@ mod tests {
                 .map(WireRangeOwnership::from_range)
         };
 
-        // Only the first three entries were committed when this node restarted.
         peer.apply_committed_entries(3, &entries);
         assert_eq!(current(), Some(WireRangeOwnership::from_range(&promoted)));
         assert_eq!(image(&lower), before_lower);
         assert_eq!(image(&upper), before_upper);
         assert_eq!(peer.evicted_range_rows_total(), 0);
 
-        // A later, committed departure must still reclaim just the lower half.
         peer.apply_committed_entries(4, &entries);
         assert_eq!(current(), Some(WireRangeOwnership::from_range(&departed)));
         assert!(image(&lower).is_empty());
@@ -25156,8 +23957,6 @@ mod tests {
             node_identity_for_id("node-3"),
             node_identity_for_id("node-4"),
         ]);
-        // Both commits arrived while this node was offline. It owns neither
-        // placement, and no longer has a vacancy to fill.
         let mut pending = Evictions::new();
         peer.apply_catalog_change(
             ClusterCatalogEvent::FailoverRanges {
@@ -25194,7 +23993,6 @@ mod tests {
             }
             let (peer, lower, _) = two_mirrored_ranges(rt.clone());
             assert!(peer.runtime.set(rt.clone()).is_ok());
-            // Two successive owner losses leave the range on node-2 alone.
             let prior = lower.transfer_to(peer.local_identity.clone(), [lower.owner().clone()]);
             peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
                 ranges: vec![WireRangeOwnership::from_range(&prior)],
@@ -25234,7 +24032,6 @@ mod tests {
                 });
                 assert!(ack.accepted, "{}", ack.error);
             }
-            // The copying RPC succeeded, but placement still says NoCopy.
             let count = || {
                 peer.snapshot_rows(&rt.db().store(), &wire, epoch)
                     .unwrap()
@@ -25273,7 +24070,6 @@ mod tests {
         };
         let vacant = upper.update_replicas([node_identity_for_id("node-1")]);
         assert_eq!(order(vacant, 0), [(0, 1), (1, 0)]);
-        // After the first repair, range 0 moves before the saved index.
         assert_eq!(order(upper.clone(), 1), [(1, 1), (0, 0)]);
         assert_eq!(order(upper, 3), [(0, 0), (1, 1)]);
     }
@@ -25361,7 +24157,6 @@ mod tests {
         if child.is_some() {
             let reply = peer.handle_replicate_range_batch(reset);
             assert!(reply.accepted, "{}", reply.error);
-            // No destructors or graceful shutdown checkpoint.
             std::process::exit(86);
         }
         let server = crate::RedDBServer::new(rt);
@@ -25438,7 +24233,6 @@ mod tests {
         }
         let removed = peer.evict_range_slot_rows("kv", 0, 0, 8192).unwrap();
         assert_eq!(removed, expected);
-        // The rows left outside the range WAL, so their position is void.
         assert_eq!(store.range_cursor("kv", 0).unwrap(), None);
         assert_eq!(store.range_cursor("other", 0).unwrap(), Some(held));
         assert_eq!(store.range_cursor("kv", 1).unwrap(), Some(held));
@@ -25485,7 +24279,6 @@ mod tests {
         for snapshot in [true, false] {
             let target = RedDBRuntime::in_memory().unwrap();
             target.execute_query(ddl).unwrap();
-            // Both nodes allocated series zero, but for different hosts.
             crate::runtime::intern_timeseries_series(
                 &target.db().store(),
                 "cpu_metrics",
@@ -25500,7 +24293,6 @@ mod tests {
                     .unwrap();
             } else {
                 let mut change = rows[0].clone();
-                // A generic row envelope still carries the typed entity.
                 change.entity_kind = "row".into();
                 change.entity_bytes = Some(UnifiedStore::serialize_entity(
                     &live,
@@ -25535,8 +24327,6 @@ mod tests {
         coord
     }
 
-    /// What a server remembers for one that joins later doesn't depend on the
-    /// spaces in the statement.
     #[test]
     fn a_dropped_table_is_forgotten_and_a_dropped_index_is_not() {
         let coord = mirror_replica();
@@ -25562,7 +24352,6 @@ mod tests {
             apply("CREATE TABLE notes (id INT PRIMARY KEY, word TEXT)", "id");
             assert!(known());
             apply("CREATE INDEX by_word ON notes (word) USING HASH", "");
-            // A second time is no fault: the statement can arrive twice.
             for _ in 0..2 {
                 apply(index, "");
                 assert!(known(), "{index:?}");
@@ -25612,7 +24401,6 @@ mod tests {
                 vec!["id".into()],
             )),
         );
-        // Not the clock: a row that is sent again is the same row, also a second later.
         entity.created_at = 1;
         entity.updated_at = 1;
         change_record_from_entity(
@@ -25637,14 +24425,12 @@ mod tests {
             ownership_epoch: epoch,
             owner_id: if epoch == 1 { "node-2" } else { "node-1" }.into(),
             change_records_binary: encode_change_batch_binary(records),
-            // An owner that has every row of the epoch before.
             epoch_first_lsn: u64::MAX,
             previous_epoch: epoch.saturating_sub(1),
             ..Default::default()
         }
     }
 
-    /// The batch as `owner` sends it.
     fn owner_batch(
         owner: &LiveClusterCoordinator,
         records: &[ChangeRecord],
@@ -25658,13 +24444,10 @@ mod tests {
         }
     }
 
-    /// The last writes of the former owner reached only one copy, and another
-    /// copy became the owner. It gives their positions to its own rows.
     #[test]
     fn a_copy_of_the_former_owner_confirms_no_row_that_it_does_not_store() {
         let owner = mirror_replica();
         let peer = mirror_replica();
-        // Eight ids that belong to the first range.
         let id: Vec<u64> = (1..)
             .filter(|id| {
                 let key = value_to_shard_key_bytes(&Value::Integer(*id as i64));
@@ -25701,7 +24484,6 @@ mod tests {
 
         let reply = peer.handle_replicate_range_batch(owner_batch(&owner, &next, 2));
         assert!(!reply.accepted && !reply.fenced, "confirmed {:?}", stored());
-        // It can't become the owner either.
         assert!(peer.range_install_incomplete("kv", 0));
 
         let mut base: Vec<_> = (1..=3).map(|lsn| row(id[lsn - 1], lsn, 2)).collect();
@@ -25719,7 +24501,6 @@ mod tests {
         assert_eq!(stored(), [&id[..3], &id[5..]].concat());
     }
 
-    /// A copy that is only behind goes on without a full copy.
     #[test]
     fn a_copy_that_missed_nothing_of_its_new_owner_goes_on() {
         let owner = mirror_replica();
@@ -25730,7 +24511,6 @@ mod tests {
             peer.handle_replicate_range_batch(mirror_batch(&first[..held], 1));
             let mut next = vec![mirror_row(6, 2)];
             owner.record_owner_commit("kv", 0, 2, 6, 2, &mut next);
-            // The second time the owner sends no older rows any more.
             next = (1..=5)
                 .map(|lsn| mirror_row(lsn, 2))
                 .chain([mirror_row(6, 2)])
@@ -25816,8 +24596,6 @@ mod tests {
         );
     }
 
-    /// Stop the node of a batch that waits, and give its reply back. The batch
-    /// would wait for five seconds.
     fn reply_after_stop(
         peer: &Arc<LiveClusterCoordinator>,
         ack: std::thread::JoinHandle<ClusterRangeBatchReply>,
@@ -25847,7 +24625,6 @@ mod tests {
         assert!(ack.error.contains("node stopped"), "{}", ack.error);
         assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
 
-        // A batch that arrives after the stop does not start to wait either.
         let started = Instant::now();
         let late = peer.handle_replicate_range_batch(mirror_batch(&[mirror_row(3, 1)], 1));
         assert!(!late.accepted && !late.fenced, "{late:?}");
@@ -25954,7 +24731,6 @@ mod tests {
         assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
     }
 
-    /// B-1151: the owner of the range must not count such a copy.
     #[test]
     fn a_copy_without_room_on_its_disk_confirms_nothing() {
         let folder = tempfile::tempdir().unwrap();
@@ -26153,7 +24929,6 @@ mod tests {
             .get_collection("kv")
             .unwrap();
         let revisions = coll.checkpoint_revisions();
-        // The source timed out before receiving the second reply and rescanned.
         send(1, 20);
         assert_eq!(coll.checkpoint_revisions(), revisions);
         send(2, 20);
@@ -26302,7 +25077,6 @@ mod tests {
         peer.shard_columns
             .write()
             .insert("kv".into(), DOCUMENT_SHARD_COLUMN.into());
-        // A document without an explicit id routes by the null key.
         let slot = hash_shard_key_to_slot(&native_document_key(&Value::Null)).value();
         let (owned, mirror) = if slot < 8192 {
             (lower, upper)
@@ -26357,7 +25131,6 @@ mod tests {
         };
         assert!(peer.handle_replicate_range_batch(snapshot).accepted);
 
-        // Simulate a placement that reached this peer before it finished installing range 0.
         let coll = CollectionId::new("kv").unwrap();
         let promote = |id| {
             let range = peer
@@ -26505,7 +25278,6 @@ mod tests {
                 .accepted
         );
         let mut next = vec![mirror_row(34, 2)];
-        // The same batch without the applied suffix reproduces the original gap.
         let stalled = peer.handle_replicate_range_batch(mirror_batch(&next, 2));
         assert!(!stalled.accepted && !stalled.fenced);
         assert_eq!(stalled.range_applied_lsn, 32);
@@ -26536,8 +25308,6 @@ mod tests {
             assert!(rt.db().store().get("kv", EntityId::new(id)).is_some());
         }
 
-        // A fresh peer still needs a snapshot. A zero watermark cannot
-        // authorize jumping to the start of the retained suffix.
         let fresh = mirror_replica();
         let gap = fresh.handle_replicate_range_batch(mirror_batch(&next, 2));
         assert!(!gap.accepted && !gap.fenced);
@@ -26692,7 +25462,7 @@ mod tests {
                 lengths
             };
             set_policy(true);
-            insert(1, false); // node-1 is the first mirror for the lower half.
+            insert(1, false);
             insert(2, true);
             let initial = sizes();
             eprintln!("RF3 checkpoint row bytes [normal, dense]: {initial:?}");
@@ -26701,8 +25471,6 @@ mod tests {
             let restored = UnifiedStore::load_from_bytes(&snapshot).unwrap();
             let row = restored.get("kv", EntityId::new(2)).unwrap();
             assert_eq!(row.data.as_row().unwrap().columns[1], payload);
-            // A running checkpoint reacts to new writers without rebuilding
-            // its placement snapshot. Only the second mirror changes mode.
             let select = coord.third_replica_rows("kv").unwrap();
             assert_eq!(select(&row), Some(Dense));
             let first = coord.track_write();
@@ -26968,7 +25736,6 @@ mod tests {
             RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("in-memory rt");
         let (coord, r0, r1) = two_mirrored_ranges(runtime);
         let coll = CollectionId::new("kv").unwrap();
-        // Promote BOTH ranges of dead node-2 in ONE atomic FailoverRanges event.
         let r0_promoted = r0.transfer_to(
             node_identity_for_id("node-1"),
             [node_identity_for_id("node-3")],
@@ -27028,7 +25795,6 @@ mod tests {
         );
         let coord = LiveClusterCoordinator::new(cfg, sup);
 
-        // Node-1 owns [0, 8192) and mirrors [8192, 16384) (owned by node-2).
         let coll = CollectionId::new("metrics").unwrap();
         let r0 = RangeOwnership::establish(
             coll.clone(),
@@ -27081,12 +25847,10 @@ mod tests {
                 ))
                 .expect("insert");
         }
-        // Delete one window bucket to prove MVCC tombstones (`xmax != 0`) are excluded!
         runtime
             .execute_query("DELETE FROM metrics WHERE ts = 1300")
             .expect("delete mvcc rows");
 
-        // 1. Window multi-agg (zero GROUP BY)
         let sql_win = "SELECT COUNT(*) AS cnt, AVG(cpu) AS avg_cpu, MIN(cpu) AS min_cpu, MAX(cpu) AS max_cpu, SUM(mem) AS sum_mem FROM metrics WHERE ts >= 1200 AND ts < 1600";
         let QueryExpr::Table(tq_win) = parse_multi(sql_win).unwrap() else {
             panic!("expected TableQuery");
@@ -27110,10 +25874,8 @@ mod tests {
             assert!((d_st[i].sum_f64 - f_st[i].sum_f64).abs() < 1e-9);
             assert_eq!(d_st[i].extrema, f_st[i].extrema);
         }
-        // Confirm non-owned mirror rows were filtered out (< 36 surviving rows in [1200, 1600)).
         assert!(d_st[0].count > 0 && d_st[0].count < 36);
 
-        // 2. GROUP BY host multi-agg
         let sql_gb = "SELECT host, COUNT(*) AS pts, AVG(cpu) AS avg_cpu, MAX(cpu) AS max_cpu, MIN(cpu) AS min_cpu FROM metrics WHERE ts >= 1200 AND ts < 1600 GROUP BY host";
         let QueryExpr::Table(tq_gb) = parse_multi(sql_gb).unwrap() else {
             panic!("expected TableQuery");
@@ -27138,7 +25900,6 @@ mod tests {
             }
         }
 
-        // 3. Filtered COUNT(*) matches direct multi-agg count identically.
         let sql_cnt = "SELECT COUNT(*) FROM metrics WHERE ts >= 1200 AND ts < 1600";
         let QueryExpr::Table(tq_cnt) = parse_multi(sql_cnt).unwrap() else {
             panic!("expected TableQuery");
@@ -27149,7 +25910,6 @@ mod tests {
             .expect("direct cnt eligible");
         assert_eq!(direct_cnt, d_st[0].count);
 
-        // 4. Unfiltered COUNT(*) excludes MVCC tombstones + non-owned mirrors.
         let total_owned = coord
             .count_local_owned_rows(&runtime, &coll, "host", None)
             .expect("total owned");
@@ -27192,8 +25952,6 @@ mod tests {
         };
         let spec = extract_distributed_agg_spec(&tq).expect("approx agg spec");
 
-        // Simulate two disjoint shard legs whose partial states are encoded into
-        // ForwardRows JSON (exact wire path) and merged at the coordinator.
         let mut leg1_states = spec.init_states();
         let mut leg2_states = spec.init_states();
         for i in 1..=500i64 {
@@ -27214,7 +25972,6 @@ mod tests {
                 }
             }
         }
-        // Bias two heavy-hitter tenants so APPROX_TOP_K order is deterministic.
         for _ in 0..200 {
             let t0 = Value::text("hot-alpha");
             let t1 = Value::text("hot-beta");
@@ -27327,7 +26084,6 @@ mod tests {
         assert!(!installs.were_all_finished());
         installs.finish(None, "orders", 1, 16384).expect("finish 1");
         assert_eq!(installs.incomplete_count(), 0);
-        // A later copy doesn't take the server out of service again.
         installs
             .begin(None, "orders", 0, 8192)
             .expect("begin again");
@@ -27460,7 +26216,6 @@ mod tests {
         assert_eq!(coord.local_range_applied_lsn("m_a", 1), 2);
         assert_eq!(coord.local_range_applied_lsn("m_b", 2), 1);
 
-        // Stale epoch record inside a frame must be fenced without advancing LSN.
         let stale = ClusterRangeStreamFrame {
             seq: 13,
             collection: "m_a".into(),
@@ -27477,8 +26232,6 @@ mod tests {
         assert!(stale_acks[0].fenced);
         assert_eq!(coord.local_range_applied_lsn("m_a", 1), 2);
 
-        // Stale frame-level epoch (< state.last_epoch) must also be fenced even
-        // when local catalog has not caught up yet (P0 SIGKILL regression).
         let stale_frame_epoch = ClusterRangeStreamFrame {
             seq: 14,
             collection: "m_a".into(),
@@ -27495,10 +26248,6 @@ mod tests {
         assert!(stale_epoch_acks[0].fenced);
         assert_eq!(coord.local_range_applied_lsn("m_a", 1), 2);
 
-        // Returning mirror with `range_install_incomplete == true` (while
-        // `state.snapshot == SnapshotInstall::Idle`) MUST transition to
-        // `NeedsReset` and refuse live stream WAL instead of applying on top of
-        // a stale pre-crash disk image (P0 Phase 4 SIGKILL regression).
         coord
             .snapshot_installs
             .begin(None, "m_c", 3, 16_384)
@@ -27525,7 +26274,6 @@ mod tests {
             SnapshotInstall::NeedsReset
         ));
 
-        // Also verify full live gRPC bidirectional streaming over loopback TCP.
         sup.attach_cluster_coordinator(&coord);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -27598,8 +26346,6 @@ mod tests {
         rt.execute_query("CREATE TABLE fp_cluster (id BIGINT PRIMARY KEY, val TEXT NOT NULL)")
             .expect("create table");
 
-        // Verify zero-parse classifier produces `parsed_expr == None` for
-        // parameterized INSERT, parameterized SELECT, and literal SELECT.
         let insert_sql = "INSERT INTO fp_cluster (id, val) VALUES ($1, $2)";
         let (stmt, expr) = classify_cluster_query_with_expr(
             &rt,
@@ -27666,9 +26412,6 @@ mod tests {
             } if collection == "fp_cluster" && shard_key == b"42"
         ));
 
-        // Attach a live single-node cluster coordinator and confirm that
-        // executing inside `LocalExecGuard` routes through `runtime-dml-fast`
-        // AND emits CDC events for mirror replication!
         let handle = tokio::runtime::Runtime::new().expect("tokio rt");
         let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
             "n1",
@@ -27739,8 +26482,6 @@ mod tests {
         );
     }
 
-    /// Reference durability & authority oracle for `B-32` mirror replication
-    /// (`IMPLEMENTATION.md` §M-18).
     struct B32MirrorOracle {
         durable_contiguous: HashMap<(String, u64), u64>,
         min_authority: HashMap<(String, u64), (u64, u64)>,
@@ -27858,8 +26599,6 @@ mod tests {
             ClusterConfig::new("test-b32", "n2", "127.0.0.1:19996", "", "", vec![]),
             Arc::clone(&sup),
         );
-        // Bind runtime/handle without creating an `rt <-> coord` Arc cycle so
-        // persistent reopen tests cleanly release the `.rdb` file lock on Drop.
         assert!(coord.runtime.set(rt.clone()).is_ok());
         assert!(coord
             .tokio_handle
@@ -27931,8 +26670,6 @@ mod tests {
         let fmt = rt.db().store().format_version();
         let mut oracle = B32MirrorOracle::new();
 
-        // Install a per-instance observation hook so fallback reorder/reset
-        // waits stay bounded inside deterministic tests (zero global state).
         let base_sched = Arc::new(ScriptedSchedule::new(SimConfig::new(
             "b32_phase1_to_3",
             31,
@@ -27943,8 +26680,6 @@ mod tests {
             base_sched as Arc<dyn deterministic_sim::Schedule>,
         )));
 
-        // 1. Incomplete snapshot install MUST reject live stream frames without
-        //    advancing applied LSN or applying onto a partial image.
         coord
             .snapshot_installs
             .begin(None, "m_a", 1, 1)
@@ -27977,7 +26712,6 @@ mod tests {
                     .copied(),
             )
             .expect("oracle: incomplete install");
-        // Finish install and clear NeedsReset so live apply resumes cleanly.
         coord
             .snapshot_installs
             .finish(None, "m_a", 1, 1)
@@ -27985,8 +26719,6 @@ mod tests {
         coord.range_mirror_state("m_a", 1).state.lock().snapshot = SnapshotInstall::Idle;
         oracle.set_incomplete("m_a", 1, false);
 
-        // 2. Two ranges delivered in REVERSED input order (m_b/2 BEFORE m_a/1)
-        //    must sort canonically and coalesce into <= 1 WAL fsync.
         let f_b1 = ClusterRangeStreamFrame {
             seq: 10,
             collection: "m_b".into(),
@@ -28040,8 +26772,6 @@ mod tests {
             )
             .expect("oracle: reversed m_a");
 
-        // 3. Stale term, stale epoch, and gapped LSN (lsn=4 when applied=1)
-        //    must be fenced/rejected without advancing watermark or lowering authority.
         let stale_epoch = ClusterRangeStreamFrame {
             seq: 12,
             collection: "m_a".into(),
@@ -28094,7 +26824,6 @@ mod tests {
                 )
                 .expect("oracle: stale fence");
         }
-        // Gap must not acknowledge lsn=4 (falls back and times out/rejects without advancing past 1).
         let gap_acks = coord.handle_replicate_range_stream_batch(vec![gapped_lsn]);
         assert!(!gap_acks[0].accepted);
         oracle
@@ -28110,10 +26839,6 @@ mod tests {
             )
             .expect("oracle: gapped LSN");
 
-        // 4. Deterministic scripted fault injection:
-        //    - occ 0 at MirrorStaged -> StopBeforeNextStage (no sync, no watermark advance)
-        //    - occ 0 at BeforeSync   -> FailIo on actual deferred flush (no watermark advance)
-        //    - Retry + duplicate frame (lsn=1 + lsn=2 + duplicate lsn=2) -> succeeds cleanly!
         let schedule = Arc::new(
             ScriptedSchedule::new(SimConfig::new("b32_stage_failio_retry", 32, "m_a/1:lsn=2"))
                 .on_step(
@@ -28140,7 +26865,6 @@ mod tests {
             )]),
             ..Default::default()
         };
-        // Attempt A: stops after MirrorStaged before sync.
         let ack_stop = coord.handle_replicate_range_stream_batch(vec![f_a2.clone()]);
         assert!(!ack_stop[0].accepted);
         oracle
@@ -28156,7 +26880,6 @@ mod tests {
             )
             .expect("oracle: stop after stage");
 
-        // Attempt B: reaches BeforeSync and injects FailIo on deferred flush.
         let ack_fail = coord.handle_replicate_range_stream_batch(vec![f_a2.clone()]);
         assert!(!ack_fail[0].accepted);
         assert!(ack_fail[0].error.contains("FailIo"));
@@ -28173,7 +26896,6 @@ mod tests {
             )
             .expect("oracle: FailIo before sync");
 
-        // Attempt C: retry with duplicate lsn=1 and duplicate lsn=2 frames in one batch!
         let f_a1_dup = ClusterRangeStreamFrame {
             seq: 21,
             collection: "m_a".into(),
@@ -28208,7 +26930,6 @@ mod tests {
                 )
                 .expect("oracle: retry + duplicate");
         }
-        // Verify exact row count & values (zero double application).
         let rows = rt
             .execute_query("SELECT id, v FROM m_a ORDER BY id")
             .expect("select m_a")
@@ -28218,7 +26939,6 @@ mod tests {
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(1001)));
         assert_eq!(rows[1].get("id"), Some(&Value::Integer(1002)));
 
-        // Capture trace and verify authoritative ReplaySchedule matches identically.
         let recorded_trace = schedule.trace("b32_stage_failio_retry_ok");
         assert!(recorded_trace.actual_steps.len() >= 6);
         let replay = ReplaySchedule::from_trace(&recorded_trace);
@@ -28229,9 +26949,6 @@ mod tests {
             .verify_complete()
             .expect("authoritative replay of recorded B-32 trace must succeed");
 
-        // 5. Real durable sync succeeds, then stop right at SyncedBeforePublish
-        //    (lost reply / process death before watermark publication & ACK),
-        //    reopen from disk, and verify idempotent retry leaves exact state!
         let pre_publish_sched = Arc::new(
             ScriptedSchedule::new(SimConfig::new(
                 "b32_synced_before_publish",
@@ -28277,8 +26994,6 @@ mod tests {
         drop(coord);
         drop(rt);
 
-        // Reopen persistent DB from disk: durable lsn=3 transaction survived,
-        // and idempotent retry of f_a3 succeeds with zero duplicate rows!
         let (rt2, coord2) = build_b32_mirror_fixture(&path, false);
         let persisted_rows = rt2
             .execute_query("SELECT id, v FROM m_a ORDER BY id")
@@ -28290,7 +27005,6 @@ mod tests {
             3,
             "durable WAL write before SyncedBeforePublish must survive restart"
         );
-        // Simulate idempotent retry of lsn=1..=3 on fresh coordinator instance.
         let retry_all = coord2.handle_replicate_range_stream_batch(vec![ClusterRangeStreamFrame {
             seq: 31,
             collection: "m_a".into(),
@@ -28327,8 +27041,6 @@ mod tests {
         let mut oracle = B32MirrorOracle::new();
         oracle.note_durable_sync("m_a", 1, 2, 2, 2);
 
-        // Deliberately inject the B-32 bug: advance watermark to lsn=3 BEFORE
-        // durable_contiguous (2) has been synced!
         coord.record_local_range_watermark("m_a", 1, 2, 3, 2);
         let bogus_ack = ClusterRangeStreamAck {
             seq: 99,
@@ -28354,7 +27066,6 @@ mod tests {
             "unexpected oracle error: {err}"
         );
 
-        // Also prove positive ACK beyond durable_contiguous trips the oracle.
         let bogus_pos_ack = ClusterRangeStreamAck {
             seq: 100,
             accepted: true,
@@ -28408,7 +27119,6 @@ mod tests {
             );
         }
 
-        // System collections must remain LocalOnly so reject_red_config_kv handles them.
         let (sys_stmt, _) = classify_cluster_query_with_expr(
             &runtime,
             "KV INCR red.config.hits",
@@ -28502,7 +27212,6 @@ mod tests {
             servers.push(task);
         }
 
-        // Establish a 3-copy range for `counters` owned by n1 with hot mirrors n2 and n3.
         let coll = CollectionId::new("counters").unwrap();
         let range = RangeOwnership::establish(
             coll,
@@ -28524,14 +27233,11 @@ mod tests {
             coord.apply_catalog_event(event.clone());
         }
 
-        // Create the KV collection on every node (mirrors normal CREATE KV DDL broadcast).
         for rt in &runtimes {
             let _guard = LocalExecGuard::enter();
             rt.execute_query("CREATE KV counters").expect("create kv");
         }
 
-        // Execute cluster KV operations from a mix of non-owner mirrors (n2, n3) and owner (n1)
-        // via `intercept_query` (the exact cluster ingress path invoked by `QueryRequest`).
         let exec = |node_idx: usize, sql: &'static str| {
             let coord = Arc::clone(&coords[node_idx]);
             tokio::task::spawn_blocking(move || {
@@ -28541,28 +27247,24 @@ mod tests {
             })
         };
 
-        // 1. KV INCR on missing key from non-owner n2 -> 1
         let r1 = exec(1, "KV INCR counters.hits")
             .await
             .unwrap()
             .expect("incr 1");
         assert_eq!(r1.result.records[0].get("value"), Some(&Value::Integer(1)));
 
-        // 2. KV INCR BY 5 on existing key from non-owner n3 -> 6
         let r2 = exec(2, "KV INCR counters.hits BY 5")
             .await
             .unwrap()
             .expect("incr +5");
         assert_eq!(r2.result.records[0].get("value"), Some(&Value::Integer(6)));
 
-        // 3. KV DECR BY 2 from owner n1 -> 4
         let r3 = exec(0, "KV DECR counters.hits BY 2")
             .await
             .unwrap()
             .expect("decr -2");
         assert_eq!(r3.result.records[0].get("value"), Some(&Value::Integer(4)));
 
-        // 4. KV CAS matching value from non-owner n2 -> ok=true, value=10
         let r4 = exec(1, "KV CAS counters.hits EXPECT 4 SET 10")
             .await
             .unwrap()
@@ -28574,7 +27276,6 @@ mod tests {
         );
         assert_eq!(r4.affected_rows, 1);
 
-        // 5. KV CAS mismatch from non-owner n3 -> ok=false, affected_rows=0, no coverage error
         let r5 = exec(2, "KV CAS counters.hits EXPECT 999 SET 20")
             .await
             .unwrap()
@@ -28586,7 +27287,6 @@ mod tests {
         );
         assert_eq!(r5.affected_rows, 0);
 
-        // 6. KV CAS EXPECT NULL on absent key from non-owner n2 -> ok=true; second attempt -> ok=false
         let r6 = exec(1, "KV CAS counters.lock EXPECT NULL SET 'holder-a'")
             .await
             .unwrap()
@@ -28618,10 +27318,6 @@ mod tests {
             live
         };
 
-        // 7. Verify ALL 3 nodes (owner + both hot mirrors) have the exact latest values
-        //    and ZERO leaked live replaced rows — both live AND after checkpoint!
-        //    (Hot mirrors retain MVCC tombstones `xmax != 0` until normal MVCC vacuum
-        //    so in-flight snapshots stay consistent; live `xmax == 0` rows must be 2.)
         for (idx, rt) in runtimes.iter().enumerate() {
             let hits = rt
                 .get_kv("counters", "hits")
@@ -28650,8 +27346,6 @@ mod tests {
                 node_ids[idx]
             );
 
-            // Checkpoint to cold B-tree backing (where non-versioned key lookup stops at
-            // the first live physical row in ID order) and re-verify exact values.
             rt.checkpoint().expect("checkpoint node");
             let hits_after = rt
                 .get_kv("counters", "hits")
@@ -28681,7 +27375,6 @@ mod tests {
             );
         }
 
-        // 8. Also verify fast-path KV PUT replacement tombstones/replaces prior row on mirrors.
         exec(1, "KV PUT counters.hits = '42'")
             .await
             .unwrap()
@@ -28724,8 +27417,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let node_ids = ["n1", "n2", "n3"];
 
-        // 1. Verify classification scoping: `durability.*` broadcasts as DDL;
-        //    unrelated node-local `SET CONFIG` keys remain strictly `LocalOnly`.
         let rt_check = RedDBRuntime::in_memory().expect("in-memory rt");
         let (dur_stmt, _) = classify_cluster_query_with_expr(
             &rt_check,
@@ -28832,7 +27523,6 @@ mod tests {
             servers.push(task);
         }
 
-        // Establish 3 RF=3 ranges across n1/n2/n3 for `fastkv` and `fasttbl`.
         let make_ranges = |name: &str| {
             let coll = CollectionId::new(name).unwrap();
             let slots = [
@@ -28901,9 +27591,6 @@ mod tests {
             tokio::task::spawn_blocking(move || coord.intercept_query(&sql, &[], None, 0, false))
         };
 
-        // 2. Per-collection `WITH (durability = 'async_window(1000)')` under
-        //    `CommitPolicy::Quorum`: 24 inserts across all 3 owners must execute
-        //    with zero per-op fsyncs on owners AND hot mirrors (`range_cursor`).
         let before_tbl: Vec<u64> = runtimes
             .iter()
             .map(|rt| rt.db().store().wal_fsync_count())
@@ -28930,8 +27617,6 @@ mod tests {
             );
         }
 
-        // 3. `SET CONFIG durability.mode = 'async_window(1000)'` issued on n1 ONLY
-        //    must broadcast across n1, n2, n3 and switch all 3 stores to `Async`.
         exec(
             0,
             "SET CONFIG durability.mode = 'async_window(1000)'".into(),
@@ -28948,9 +27633,6 @@ mod tests {
             );
         }
 
-        // 4. Execute 30 `KV PUT` writes (including overwrites) via n1 across all 3
-        //    range owners under `CommitPolicy::Quorum` — verify zero per-op fsyncs
-        //    on all 3 nodes and exact key replication across all 3 nodes.
         let before_kv: Vec<u64> = runtimes
             .iter()
             .map(|rt| rt.db().store().wal_fsync_count())
@@ -28980,8 +27662,6 @@ mod tests {
             );
         }
 
-        // 5. Tightening back to `sync` on n1 broadcasts back to all 3 nodes and
-        //    flushes every buffered async record durably across the cluster.
         exec(0, "SET CONFIG durability.mode = 'sync'".into())
             .await
             .unwrap()
@@ -28993,8 +27673,6 @@ mod tests {
                 "node {} did not tighten back to sync",
                 node_ids[idx]
             );
-            // Spot-check replicated KV values on every node (wait briefly for the
-            // 3rd RF=3 mirror outside the 2-of-3 quorum to apply asynchronously).
             for i in 0..10 {
                 let expected = Value::text(format!("v2_{i}"));
                 let mut matched = false;
@@ -29126,8 +27804,6 @@ mod tests {
             rt.execute_query("CREATE KV kv_vanish").expect("create kv");
         }
 
-        // 1. A vanished cross-range `Insert(dead_id)` mixed with our live
-        //    `Insert(live_id)` must be skipped cleanly without poisoning mirrors.
         let coord0 = Arc::clone(&coords[0]);
         let rt0 = runtimes[0].clone();
         let coll_clone = coll.clone();
@@ -29158,9 +27834,6 @@ mod tests {
         .await
         .unwrap();
 
-        // 2. If ONLY a vanished `Insert` is returned with `expected == 1`,
-        //    `check_replication_coverage` still fails closed with `CommitUncertain`
-        //    WITHOUT shipping a payload-less record that wedges mirrors.
         let coord0 = Arc::clone(&coords[0]);
         let coll_clone = coll.clone();
         let err = tokio::task::spawn_blocking(move || {
@@ -29185,8 +27858,6 @@ mod tests {
             "expected CommitUncertain, got {err:?}"
         );
 
-        // 3. Subsequent normal KV write on the same range MUST still succeed on
-        //    mirrors (proving neither step 1 nor step 2 wedged the mirror stream).
         let coord1 = Arc::clone(&coords[1]);
         let res = tokio::task::spawn_blocking(move || {
             coord1.intercept_query("KV INCR kv_vanish.after BY 1", &[], None, 0, false)
@@ -29280,9 +27951,6 @@ mod tests {
             servers.push(task);
         }
 
-        // Establish 6 RF=3 hash ranges (2 owned by each node — exact production
-        // 3-node layout where concurrent writers on two ranges of `bench_kv` run
-        // simultaneously on the same node under independent `range_write_lock`s).
         let coll = CollectionId::new("bench_kv").unwrap();
         let n_ranges: u16 = 6;
         let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
@@ -29330,9 +27998,6 @@ mod tests {
             rt.execute_query("CREATE KV bench_kv").expect("create kv");
         }
 
-        // Switch to async_window(1000) so the stress test hammers 8w concurrent
-        // multi-range replacements at maximum contention speed without burning
-        // seconds on local test fsyncs.
         {
             let coord0 = Arc::clone(&coords[0]);
             tokio::task::spawn_blocking(move || {
@@ -29349,8 +28014,6 @@ mod tests {
             .expect("set async_window");
         }
 
-        // Phase 1: 8 concurrent workers × 40 ops = 320 sharded KV INCRs across
-        // 32 counter keys spanning all 6 ranges (2 ranges concurrently active per node).
         const N_WORKERS: usize = 8;
         const OPS_PER_WORKER: usize = 40;
         const N_CTRS: usize = 32;
@@ -29372,7 +28035,6 @@ mod tests {
             h.await.expect("sharded worker completed without error");
         }
 
-        // Phase 2: 8 concurrent workers × 15 ops = 120 hot-key KV INCRs on 1 key.
         let mut hot_handles = Vec::with_capacity(N_WORKERS);
         for tid in 0..N_WORKERS {
             let coord = Arc::clone(&coords[0]);
@@ -29389,7 +28051,6 @@ mod tests {
             h.await.expect("hot worker completed without error");
         }
 
-        // Phase 3: 30 TTL KV PUTs across all 3 ingress nodes and all 6 ranges.
         for i in 1..=30usize {
             let coord = Arc::clone(&coords[i % 3]);
             let sql = format!("KV PUT bench_kv.ttl_{i:04} = 'val_{i:04}' EXPIRE 30 s");
@@ -29400,8 +28061,6 @@ mod tests {
                 .expect("intercepted");
         }
 
-        // Verify exact counter sums and hot_ctr on EVERY node (wait briefly for
-        // the 3rd RF=3 mirror outside the 2-of-3 quorum to apply asynchronously).
         let expected_sharded_sum = (N_WORKERS * OPS_PER_WORKER) as i64;
         let expected_hot = (N_WORKERS * 15) as i64;
         for (idx, rt) in runtimes.iter().enumerate() {
@@ -29487,7 +28146,6 @@ mod tests {
             .expect("insert seed")
             .expect("intercepted");
 
-        // Phase 1: Default B-66 direct local execution under 8 concurrent readers.
         const N_READERS: usize = 8;
         const READS_PER_READER: usize = 128;
         let start_barrier = Arc::new(std::sync::Barrier::new(N_READERS));
@@ -29528,8 +28186,6 @@ mod tests {
             expected_reads
         );
 
-        // Phase 2: MVCC visibility after UPDATE is observed immediately on direct local reads,
-        // and non-coalesceable SQL (`NOW()`) bypasses pilot counters cleanly.
         coord
             .intercept_query(
                 "UPDATE b66_hot SET v = 888 WHERE id = 1",
@@ -29572,8 +28228,6 @@ mod tests {
             "non-coalesceable volatile SQL must not be counted as pilot-eligible local_direct"
         );
 
-        // Phase 3: Rollback toggle (`set_local_read_coalescing_for_test(true)`) cleanly
-        // restores local wave coalescing for A/B verification.
         coord.set_local_read_coalescing_for_test(true);
         let rb_barrier = Arc::new(std::sync::Barrier::new(N_READERS));
         let mut rb_readers = Vec::with_capacity(N_READERS);
@@ -29666,7 +28320,6 @@ mod tests {
                 .expect("seed row");
         }
 
-        // Baseline direct read succeeds.
         let baseline = coord
             .intercept_query("SELECT v FROM b66_fence WHERE id = 1", &[], None, 0, true)
             .expect("baseline ok")
@@ -29677,7 +28330,6 @@ mod tests {
         );
         assert_eq!(coord.singleflight_read_telemetry().local_direct, 1);
 
-        // 1. Incomplete snapshot install fences direct local read fail-closed.
         coord
             .snapshot_installs
             .begin(None, "b66_fence", 1, 16_384)
@@ -29702,7 +28354,6 @@ mod tests {
             Some(&Value::Integer(101))
         );
 
-        // 2. Epoch bump fences any stale-epoch local execution immediately.
         let mut bumped = WireRangeOwnership::from_range(&initial_range);
         bumped.ownership_epoch += 1;
         coord.apply_catalog_event(ClusterCatalogEvent::UpdateRange { range: bumped });
@@ -29721,7 +28372,6 @@ mod tests {
             .expect_err("stale epoch must be fenced on direct local execution");
         assert!(stale_epoch_err.to_string().contains(SCATTER_UNAVAILABLE));
 
-        // 3. Owner transfer to `n2` with `epoch + 2` redirects cleanly instead of reading locally.
         let direct_before_transfer = coord.singleflight_read_telemetry().local_direct;
         let mut transferred = WireRangeOwnership::from_range(&initial_range);
         transferred.owner_id = "n2".into();
@@ -29824,7 +28474,6 @@ mod tests {
             servers.push(task);
         }
 
-        // Single range owned by `n1` (`coords[0]`); `n2` (`coords[1]`) forwards reads to `n1`.
         let coll = CollectionId::new("b66_fwd").unwrap();
         let range = RangeOwnership::establish(
             coll,
@@ -29857,7 +28506,6 @@ mod tests {
                 .expect("seed owner");
         }
 
-        // Warm peer gRPC channel once.
         let warm_coord = Arc::clone(&coords[1]);
         let warm = tokio::task::spawn_blocking(move || {
             warm_coord
@@ -29869,7 +28517,6 @@ mod tests {
         .expect("warm join");
         assert_eq!(warm.result.records[0].get("v"), Some(&Value::Integer(42)));
 
-        // Burst 16 concurrent readers on non-owner `n2` (8 iterations each = 128 reads).
         const N_FWD_READERS: usize = 16;
         const ITERS: usize = 8;
         let barrier = Arc::new(std::sync::Barrier::new(N_FWD_READERS));
@@ -29917,12 +28564,10 @@ mod tests {
             fwd_tel.forward_waves_executed
         );
 
-        // Meanwhile owner `n1` executed every received forwarded wave DIRECTLY (0 local coalescing!).
         assert_eq!(owner_tel.local_waves_executed, 0);
         assert_eq!(owner_tel.local_reads_coalesced, 0);
         assert_eq!(owner_tel.local_direct, fwd_tel.forward_waves_executed);
 
-        // A read that makes a new id runs for each caller, on both ways.
         for (node, call) in [
             (0, "uuidv7()"),
             (1, "uuidv7()"),
@@ -29971,8 +28616,6 @@ mod tests {
             other => panic!("expected TableQuery for {sql}, got {other:?}"),
         };
 
-        // Literal COUNT(*) (with or without alias/LIMIT/OFFSET) uses the COUNT(*) shortcut
-        // and preserves explicit output aliases.
         let tq_star = parse_tq("SELECT COUNT(*) FROM orders");
         assert!(is_count_star_query(&tq_star));
         assert_eq!(count_star_output_name(Some(&tq_star)), "count(*)");
@@ -29985,8 +28628,6 @@ mod tests {
         assert!(is_count_star_query(&tq_star_lim));
         assert_eq!(count_star_output_name(Some(&tq_star_lim)), "n");
 
-        // Non-`*` COUNT variants MUST NOT take the COUNT(*) shortcut and MUST NOT
-        // be misclassified as `DistAggKind::CountStar`.
         let tq_col = parse_tq("SELECT COUNT(amount) FROM orders");
         assert!(!is_count_star_query(&tq_col));
         let spec_col = extract_distributed_agg_spec(&tq_col).expect("COUNT(amount) spec");
@@ -30049,7 +28690,6 @@ mod tests {
             }
         ));
 
-        // ORDER BY over aliased aggregate binds BEFORE display aliases are applied.
         let tq_ord_expr = parse_tq(
             "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY SUM(amount) DESC LIMIT 1",
         );
@@ -30070,8 +28710,6 @@ mod tests {
             extract_distributed_agg_spec(&tq_ord_alias).expect("ORDER BY alias spec");
         assert_eq!(spec_ord_alias.resolved_order_by[0].item_idx, 1);
 
-        // Unresolved ORDER BY, COUNT(DISTINCT ...), and HAVING MUST fail closed with
-        // explicit unsupported reasons (never silently sorting as NULL or falling through).
         for bad_sql in [
             "SELECT COUNT(DISTINCT amount) FROM orders",
             "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id HAVING SUM(amount) > 12",
@@ -30096,7 +28734,6 @@ mod tests {
             }
         }
 
-        // Plain non-aggregate row queries still classify as `NotAggregate`.
         let tq_plain = parse_tq("SELECT id, amount FROM orders WHERE tenant_id = 1 ORDER BY id");
         assert!(matches!(
             plan_distributed_agg(&tq_plain),
@@ -30131,7 +28768,6 @@ mod tests {
             encode_partial_agg_result(sql, &spec, &partials)
         };
 
-        // Baseline: two clean legs merge to exact total=120, mean=24.0, n=8, nn=5, lo=2, hi=100.
         let leg1 = make_leg(&[(7, Some(100)), (7, None), (7, Some(2)), (7, None)]);
         let leg2 = make_leg(&[(7, Some(8)), (7, Some(4)), (7, Some(6)), (7, None)]);
         let clean = merge_partial_agg_results(sql, &spec, vec![leg1.clone(), leg2.clone()])
@@ -30150,8 +28786,6 @@ mod tests {
             "internal partial contract bookmark must not leak to finalized result"
         );
 
-        // 1. Exact regression case: deleting `__si_3` on one leg while `__sint_3=true`
-        //    previously yielded total=100, mean=24.0 instead of failing closed!
         let mut missing_si = leg2.clone();
         missing_si.result.records[0].remove_column("__si_3");
         let err = merge_partial_agg_results(sql, &spec, vec![leg1.clone(), missing_si])
@@ -30162,7 +28796,6 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // 2. Wrong type in `__si_3` (Null / Text) while `__sint_3=true` fails closed.
         let mut null_si = leg2.clone();
         null_si.result.records[0].set("__si_3", Value::Null);
         assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), null_si]).is_err());
@@ -30171,7 +28804,6 @@ mod tests {
         bad_sint.result.records[0].set("__sint_3", Value::Integer(1));
         assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), bad_sint]).is_err());
 
-        // 3. Missing group key `__g_0` or unexpected stray field fails closed.
         let mut missing_g = leg2.clone();
         missing_g.result.records[0].remove_column("__g_0");
         assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), missing_g]).is_err());
@@ -30180,12 +28812,10 @@ mod tests {
         extra_field.result.records[0].set("__unexpected", Value::Integer(1));
         assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), extra_field]).is_err());
 
-        // 4. Mismatched schema columns / swapped order fails closed.
         let mut swapped_cols = leg2.clone();
         swapped_cols.result.columns.swap(0, 1);
         assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), swapped_cols]).is_err());
 
-        // 5. Missing contract bookmark or mismatched alias / ORDER BY / LIMIT contract fails closed.
         let mut no_bookmark = leg2.clone();
         no_bookmark.bookmark = None;
         assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), no_bookmark]).is_err());
@@ -30220,7 +28850,6 @@ mod tests {
             "mismatched ORDER BY contract must fail closed"
         );
 
-        // 6. Non-zero COUNT(NULL) partial state fails closed.
         let cnull_sql = "SELECT COUNT(NULL) AS cn FROM orders";
         let QueryExpr::Table(cnull_tq) = parse_multi(cnull_sql).unwrap() else {
             panic!("expected TableQuery");
@@ -30235,7 +28864,6 @@ mod tests {
             "non-zero COUNT(NULL) partial leg must fail closed"
         );
 
-        // 7. Corrupt HLL sketch state fails closed instead of silently dropping to None.
         let hll_sql = "SELECT APPROX_COUNT_DISTINCT(tenant_id) AS approx_t FROM orders";
         let QueryExpr::Table(hll_tq) = parse_multi(hll_sql).unwrap() else {
             panic!("expected TableQuery");
@@ -30264,9 +28892,6 @@ mod tests {
         let n_ranges: u16 = 3;
         let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
 
-        // Pick 4 integer primary keys deterministically so rows span ALL 3 owners
-        // (1 on n1, 1 on n2, 2 on n3), guaranteeing real 3-way multi-owner scatter-gather
-        // while every node stores RF=3 copies of all 4 rows.
         let owner_for_id = |id: i64| -> usize {
             let key_bytes = value_to_shard_key_bytes_bucketed(&Value::Integer(id), None);
             let slot = hash_shard_key_to_slot(&key_bytes).value();
@@ -30308,14 +28933,12 @@ mod tests {
             }
         };
 
-        // 1. Standalone runtime (ground truth).
         let standalone = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
             dir.path().join("standalone.rdb"),
         ))
         .expect("open standalone");
         seed_table(&standalone);
 
-        // 2. Single-owner cluster coordinator (`remote_owners.is_empty()`).
         let one_rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
             dir.path().join("one-owner.rdb"),
         ))
@@ -30369,7 +28992,6 @@ mod tests {
             time_bucket_ns: None,
         });
 
-        // 3. Live 3-node RF=3 cluster with 3 disjoint ranges owned by n1, n2, n3.
         let listeners: Vec<std::net::TcpListener> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
             .collect();
@@ -30508,8 +29130,6 @@ mod tests {
                 .collect()
         };
 
-        // Parity matrix: exact same ordered row values across standalone, 1-owner cluster,
-        // and 3N RF=3 cluster (queried from n1 spanning n1+n2+n3!).
         let parity_queries: &[(&str, Vec<Vec<Value>>, Option<&[&str]>)] = &[
             ("SELECT COUNT(*) FROM orders", vec![vec![Value::Integer(4)]], None),
             (
@@ -30662,8 +29282,6 @@ mod tests {
             }
         }
 
-        // Unsupported distributed shapes & unresolved ORDER BY MUST fail closed with explicit
-        // unsupported errors (NEVER misleading `range ownership changed during distributed read`).
         for unsupported_sql in [
             "SELECT COUNT(DISTINCT amount) FROM orders",
             "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id HAVING SUM(amount) > 12",
@@ -30752,7 +29370,6 @@ mod tests {
         let mut enc = MirrorFrameEncoder::default();
         let peer_a = mirror_fnv1a_str("http://127.0.0.1:4101");
 
-        // 1. Tiny single-fragment (< 4 KiB): bypasses Zstd & scratch cleanly.
         let (c_tiny, f_tiny) = b63_make_fragments(1, 1, 256, false, true);
         let tiny_raw: usize = f_tiny.iter().map(|v| v.len()).sum();
         assert!(tiny_raw < DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD);
@@ -30778,7 +29395,6 @@ mod tests {
         assert_eq!(snap.zstd_ctx_creations_total, 0);
         assert_eq!(snap.share_candidates_total, 0);
 
-        // 2. Tiny multi-fragment (< 4 KiB) + exact 4095-byte boundary bypass.
         let (c_short, f_short) = b63_make_fragments(2, 8, 256, true, false);
         let key_short = MirrorFrameShareKey {
             collection: "accounts",
@@ -30810,7 +29426,6 @@ mod tests {
         );
         assert!(!enc.has_retained_state());
 
-        // 3. Single-fragment and multi-fragment compressible & incompressible (>= 4 KiB).
         let mut saw_zstd = false;
         let mut saw_raw = false;
         for (seed, count, size, noise, single) in [
@@ -30860,7 +29475,6 @@ mod tests {
         assert_eq!(snap.zstd_ctx_creations_total, 1);
         assert_eq!(snap.zstd_ctx_reused_total, 5);
 
-        // 4. Oversize (> 1 MiB) falls back directly to reference without bloating encoder state.
         let before_cap = enc.raw_scratch.capacity();
         let (c_over, f_over) =
             b63_make_fragments(99, 1, MAX_REUSED_ZSTD_BATCH_BYTES + 4096, false, true);
@@ -30884,8 +29498,6 @@ mod tests {
         let metrics = MirrorFrameMetrics::default();
         let mut enc = MirrorFrameEncoder::default();
 
-        // Steady-state 10.5 KiB multi-fragment batches reuse a single Zstd context
-        // and stay well within retained scratch & context caps.
         for i in 0..20u64 {
             let (cnt, frags) = b63_make_fragments(100 + i, 32, 256, false, false);
             let raw_len: usize = frags.iter().map(|v| v.len()).sum();
@@ -30901,8 +29513,6 @@ mod tests {
         assert_eq!(snap.zstd_ctx_reused_total, 19);
         assert_eq!(snap.scratch_evictions_total, 0);
 
-        // One-off 560 KiB multi-fragment burst evicts oversized scratch immediately
-        // and enforces the Zstd context memory cap.
         let (cnt_wide, frags_wide) = b63_make_fragments(500, 64, 8192, true, false);
         let wide_raw: usize = frags_wide.iter().map(|v| v.len()).sum();
         assert!(wide_raw > MAX_RETAINED_MIRROR_SCRATCH_BYTES);
@@ -30919,7 +29529,6 @@ mod tests {
         }
         assert_eq!(metrics.snapshot().scratch_evictions_total, 1);
 
-        // Next regular batch re-establishes compact context; idle release frees 100%.
         let (cnt_norm, frags_norm) = b63_make_fragments(600, 32, 256, false, false);
         let norm_raw: usize = frags_norm.iter().map(|v| v.len()).sum();
         let _ = enc.encode_batch(cnt_norm, &frags_norm, norm_raw, &metrics);
@@ -30938,8 +29547,6 @@ mod tests {
         let peer_a = mirror_fnv1a_str("http://127.0.0.1:5101");
         let peer_b = mirror_fnv1a_str("http://127.0.0.1:5102");
 
-        // 1. Identical ordered pinned-Arc batch shares across RF=3 peers with zero Zstd on Peer B
-        //    and immediately evicts + unpins Arcs when Peer B consumes it.
         let (cnt, frags) = b63_make_fragments(42, 32, 256, false, false);
         let frags_b: Vec<Arc<Vec<u8>>> = frags.iter().map(Arc::clone).collect();
         let key_a = MirrorFrameShareKey {
@@ -30962,7 +29569,6 @@ mod tests {
         let out_a = frame_mirror_batch_parts(&key_a, 2, &mut enc_a, &cache, peer_a);
         assert_eq!(out_a, gold);
         assert!(cache.inner.lock().total_accounted_bytes > 0);
-        // Strong count pinned by caller `frags`, `frags_b`, AND cache entry (= 3).
         assert_eq!(Arc::strong_count(&frags[0]), 3);
 
         let out_b = frame_mirror_batch_parts(&key_b, 2, &mut enc_b, &cache, peer_b);
@@ -30982,7 +29588,6 @@ mod tests {
         assert_eq!(snap.share_misses_total, 1);
         assert_eq!(snap.share_exact_overlap_hits_total, 1);
 
-        // 2. Every divergence dimension MUST miss and independently encode byte-identical output.
         let (_, extra_frag) = b63_make_fragments(43, 1, 256, false, true);
         let mut extended = frags.clone();
         extended.push(Arc::clone(&extra_frag[0]));
@@ -31029,8 +29634,6 @@ mod tests {
             "same-range divergent probes must be counted"
         );
 
-        // 3. In-flight claim cleanup on finish (all peers subscribed -> immediate eviction)
-        //    and on publisher abort (Drop frees slot & wakes waiter cleanly).
         cache.clear();
         let key_hash = mirror_share_key_hash(&key_a);
         let raw_len: usize = frags.iter().map(|v| v.len()).sum();
@@ -31051,7 +29654,6 @@ mod tests {
         );
         assert_eq!(rx.borrow().as_deref(), Some(&gold));
 
-        // Publisher abort (dropping claim without finish) releases slot and wakes Peer B with None.
         let aborted_claim = match cache.probe_or_claim(&key_a, key_hash, peer_a, raw_len, 2) {
             ShareProbe::Claimed(c) => c,
             _ => panic!("expected fresh InFlight claim"),
@@ -31068,7 +29670,6 @@ mod tests {
         );
         assert!(aborted_rx.borrow().is_none());
 
-        // 4. Slow/dead Peer B never causes unbounded cache growth: strict <= 2 MiB budget enforced.
         cache.clear();
         let evictions_before = cache.metrics_snapshot().share_evictions_total;
         for i in 0..30u64 {
@@ -31092,7 +29693,6 @@ mod tests {
             "unconsumed slow-peer entries must be bounded by eviction"
         );
 
-        // 5. RF=2 (expected_peers == 1) completely skips share cache.
         cache.clear();
         let cand_before = cache.metrics_snapshot().share_candidates_total;
         let out_rf2 = frame_mirror_batch_parts(&key_a, 1, &mut enc_a, &cache, peer_a);
@@ -31189,7 +29789,6 @@ mod tests {
             servers.push(task);
         }
 
-        // Establish 3 RF=3 ranges across n1/n2/n3 deterministically.
         let coll = CollectionId::new("b63_items").expect("collection id");
         let slots = [
             (
@@ -31254,7 +29853,6 @@ mod tests {
                 .expect("join")
         };
 
-        // 1. Write tiny rows (< 4 KiB) to exercise tiny-frame bypass.
         for id in 1..=12i64 {
             let sql = format!("INSERT INTO b63_items (id, body) VALUES ({id}, 'tiny-{id}')");
             exec(Arc::clone(&leader_coord), sql)
@@ -31263,10 +29861,6 @@ mod tests {
                 .expect("intercepted tiny");
         }
 
-        // 2. Write 6 bulk multi-row INSERTs (36 rows each with varied ~550-byte
-        //    semi-compressible payloads so every range receives multiple >= 4 KiB
-        //    batches), exercising single-frag borrow, Zstd L1 context reuse, and
-        //    RF=3 identical-batch sharing.
         let compressible_prefix = "reddb-replicated-zstd-block-".repeat(20);
         for wave in 0..6i64 {
             let mut bulk_values = Vec::with_capacity(36);
@@ -31288,8 +29882,6 @@ mod tests {
                 .expect("intercepted bulk");
         }
 
-        // 3. Write 6 high-entropy incompressible payloads (~8 KiB) to exercise
-        //    raw codec preservation alongside Zstd batches.
         let mut prng = 0x1234_5678_9abc_def0u64;
         for id in 900..=905i64 {
             let mut noise = String::with_capacity(8192);
@@ -31307,9 +29899,8 @@ mod tests {
                 .expect("intercepted noise");
         }
 
-        let expected_total = 12 + 6 * 36 + 6; // 234 rows
+        let expected_total = 12 + 6 * 36 + 6;
 
-        // Verify ALL 3 RF=3 replicas converge to the exact same 234 rows and matching bodies!
         for _ in 0..80 {
             let counts: Vec<usize> = runtimes
                 .iter()
@@ -31370,8 +29961,6 @@ mod tests {
         assert_eq!(node_rows[0], node_rows[1], "n1 and n2 diverged");
         assert_eq!(node_rows[0], node_rows[2], "n1 and n3 diverged");
 
-        // Verify live framing telemetry across the cluster proves tiny bypass,
-        // Zstd L1 reuse, single-fragment borrowing, and RF=3 share candidates.
         let agg = coords
             .iter()
             .fold(MirrorFrameMetricsSnapshot::default(), |mut acc, c| {
@@ -31408,16 +29997,12 @@ mod tests {
             "expected RF=3 share candidates: {agg:?}"
         );
 
-        // 4. Dead/stalled peer isolation: abort one non-leader peer and prove Quorum writes
-        //    (requiring 1 healthy mirror) still commit promptly with ZERO cross-peer wait!
         let victim_idx = 2usize;
         let survivor_idx = 1usize;
         servers[victim_idx].abort();
         sups[victim_idx].stop();
         coords[victim_idx].clear_mirror_shippers();
 
-        // Find 4 keys that hash to n1's owned range 1 (slot < 5461) so writes execute
-        // locally on n1 and ship to (n2 survivor + n3 dead victim) with Quorum = 1 remote ack.
         let mut leader_keys = Vec::new();
         for candidate in 10_000i64..20_000 {
             let slot =
@@ -31448,7 +30033,6 @@ mod tests {
             started.elapsed()
         );
 
-        // Survivor mirror must have all 4 degraded-mode writes immediately.
         let _g = LocalExecGuard::enter();
         let surv_count = runtimes[survivor_idx]
             .execute_query("SELECT COUNT(*) AS c FROM b63_items WHERE id >= 10000")
@@ -31484,7 +30068,6 @@ mod tests {
             }
         };
 
-        // 1. B-70 one-owner activation when shard column is in GROUP BY over exact partition.
         let tq_one = parse_tq(
             "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY total DESC, tenant_id ASC LIMIT 10 OFFSET 3",
         );
@@ -31493,23 +30076,19 @@ mod tests {
             plan_local_agg_topk_prune(&tq_one, &spec_one, "tenant_id", true),
             Some(LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k: 13 })
         );
-        // Must NOT activate B-70 without an exact disjoint range partition!
         assert_eq!(
             plan_local_agg_topk_prune(&tq_one, &spec_one, "tenant_id", false),
             None
         );
-        // Must NEVER prune per-owner for aggregate ORDER BY when groups can split!
         assert_eq!(
             plan_local_agg_topk_prune(&tq_one, &spec_one, "id", true),
             None
         );
-        // Must reject synthetic document shard column.
         assert_eq!(
             plan_local_agg_topk_prune(&tq_one, &spec_one, DOCUMENT_SHARD_COLUMN, true),
             None
         );
 
-        // 2. B-70b split-group ordered full-group-key activation (single & multi-column).
         let tq_split_asc = parse_tq(
             "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10 OFFSET 3",
         );
@@ -31526,7 +30105,6 @@ mod tests {
             plan_local_agg_topk_prune(&tq_split_multi, &spec_split_multi, "id", true),
             Some(LocalAggTopKPruneMode::SplitOrderedFullGroupKey { keep_k: 7 })
         );
-        // Prefix-only group-key ORDER BY MUST NOT activate B-70b (would drop split tail keys!).
         let tq_prefix_only = parse_tq(
             "SELECT region, tenant_id, SUM(amount) AS total FROM orders GROUP BY region, tenant_id ORDER BY region ASC LIMIT 5",
         );
@@ -31536,7 +30114,6 @@ mod tests {
             None
         );
 
-        // 3. LIMIT 0, offset + limit overflow, HAVING fail-closed, missing LIMIT/ORDER BY.
         let tq_lim0 = parse_tq(
             "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY total DESC LIMIT 0 OFFSET 5",
         );
@@ -31572,7 +30149,6 @@ mod tests {
             DistributedAggPlan::Unsupported(_)
         ));
 
-        // 4. B-70b mixed non-null key types fail closed (0 dropped).
         let mut mixed_partials: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> =
             BTreeMap::new();
         for i in 0..20i64 {
@@ -31594,7 +30170,6 @@ mod tests {
         );
         assert_eq!(mixed_partials.len(), 21);
 
-        // 5. Small-map skip (partials.len() <= keep_k) and large-map (1,200 -> 13) exactness.
         let mut small_map: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
         for i in 0..10i64 {
             let mut st = spec_one.init_states();
@@ -31663,7 +30238,6 @@ mod tests {
             }
         };
 
-        // Build 3-owner ID pools for deterministic split-group placement on `orders_by_id`.
         let mut ids_by_owner: [Vec<i64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         for id in 1i64..10_000 {
             let o = owner_for_int(id);
@@ -31681,12 +30255,9 @@ mod tests {
             id
         };
 
-        // Dataset 1 (`orders_by_tenant`, sharded by `tenant_id` -> B-70 one-owner-per-group):
-        // 150 distinct tenants spread across all 3 owners + NULL tenant + ties + negative/NULL amounts.
         let mut by_tenant_rows: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
         let mut row_id = 1i64;
         for t in -75i64..75 {
-            // Multiple rows per tenant, including deliberate SUM ties across owners.
             let a1 = (t.abs() % 23) * 10 - 50;
             let a2 = if t % 5 == 0 { None } else { Some(15) };
             by_tenant_rows.push((row_id, Some(t), Some(a1)));
@@ -31694,17 +30265,13 @@ mod tests {
             by_tenant_rows.push((row_id, Some(t), a2));
             row_id += 1;
         }
-        // NULL tenant_id group and an all-NULL-amount tenant group.
         by_tenant_rows.push((row_id, None, Some(42)));
         row_id += 1;
         by_tenant_rows.push((row_id, None, Some(58)));
         row_id += 1;
         by_tenant_rows.push((row_id, Some(999), None));
 
-        // Dataset 2 (`orders_by_id`, sharded by `id` -> split-group negative control + B-70b):
         let mut by_id_rows: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
-        // (a) Mandatory Split-Group Negative Control:
-        //     tenant 777 has 90 on n1 + 90 on n2 = 180 total, beating local 100 winners on EVERY owner!
         by_id_rows.push((next_id_for_owner(0), Some(777), Some(90)));
         by_id_rows.push((next_id_for_owner(1), Some(777), Some(90)));
         by_id_rows.push((next_id_for_owner(0), Some(801), Some(100)));
@@ -31714,8 +30281,6 @@ mod tests {
         by_id_rows.push((next_id_for_owner(2), Some(805), Some(100)));
         by_id_rows.push((next_id_for_owner(2), Some(806), Some(99)));
 
-        // (b) B-70b Split-Group Ordered Full-Group-Key dataset:
-        //     120 signed tenants (-60..60) + NULL tenant, each split across ALL 3 owners!
         for t in -60i64..60 {
             let v0 = (t % 11) * 5;
             let v1 = if t % 4 == 0 { None } else { Some(20 + (t % 7)) };
@@ -31724,7 +30289,6 @@ mod tests {
             by_id_rows.push((next_id_for_owner(1), Some(t), v1));
             by_id_rows.push((next_id_for_owner(2), Some(t), v2));
         }
-        // NULL tenant split across n1 and n3, plus all-NULL-amount tenant split across n1 and n2.
         by_id_rows.push((next_id_for_owner(0), None, Some(11)));
         by_id_rows.push((next_id_for_owner(2), None, Some(29)));
         by_id_rows.push((next_id_for_owner(0), Some(500), None));
@@ -31766,14 +30330,12 @@ mod tests {
             insert_chunks("orders_by_id", &by_id_rows);
         };
 
-        // 1. Standalone ground truth.
         let standalone = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
             dir.path().join("standalone.rdb"),
         ))
         .expect("open standalone");
         seed_tables(&standalone);
 
-        // 2. Live 3-node RF=3 cluster.
         let listeners: Vec<std::net::TcpListener> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
             .collect();
@@ -31819,8 +30381,6 @@ mod tests {
                     "",
                     cluster_peers.clone(),
                 )
-                // Each node is seeded independently before the catalog is installed.
-                // Keep automatic repairs out of the exact per-owner pruning counts.
                 .with_failover_unreachable_ms(60_000),
                 Arc::clone(&sup),
             );
@@ -31940,10 +30500,6 @@ mod tests {
             )
         };
 
-        // --- TEST A: B-70 One-Owner Per Group (`orders_by_tenant`, sharded by `tenant_id`) ---
-        // Compare pruned 3N Top-K against the exact unpruned 3N full result (and standalone
-        // when excluding the NULL-sum group whose `DESC NULLS` placement is tracked separately
-        // for standalone in `B-107`).
         let b70_sql = "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt, AVG(amount) AS avg_amt, MIN(amount) AS min_amt, MAX(amount) AS max_amt FROM orders_by_tenant GROUP BY tenant_id ORDER BY total DESC, tenant_id ASC LIMIT 10 OFFSET 3";
         let b70_unpruned_sql = "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt, AVG(amount) AS avg_amt, MIN(amount) AS min_amt, MAX(amount) AS max_amt FROM orders_by_tenant GROUP BY tenant_id ORDER BY total DESC, tenant_id ASC";
         let before_a = agg_prune_totals(&coords3);
@@ -31967,13 +30523,11 @@ mod tests {
             expected_a,
             "B-70 pruned vs unpruned parity"
         );
-        // Verify SQL-standard DESC default (`NULLS FIRST`): the NULL-sum group sits at index 0.
         assert_eq!(
             extract_rows(&c3_a_full)[0][1],
             Value::Null,
             "SQL-standard ORDER BY total DESC must place NULL-sum group first"
         );
-        // Non-NULL standalone parity check for B-70.
         let b70_nonnull_sql = "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt, AVG(amount) AS avg_amt, MIN(amount) AS min_amt, MAX(amount) AS max_amt FROM orders_by_tenant WHERE amount IS NOT NULL GROUP BY tenant_id ORDER BY total DESC, tenant_id ASC LIMIT 10 OFFSET 3";
         let st_nonnull = standalone
             .execute_query(b70_nonnull_sql)
@@ -32009,7 +30563,6 @@ mod tests {
             );
         }
 
-        // --- TEST B: MANDATORY SPLIT-GROUP NEGATIVE CONTROL (90 + 90 = 180 vs local 100s) ---
         let neg_sql = "SELECT tenant_id, SUM(amount) AS total FROM orders_by_id WHERE tenant_id >= 777 GROUP BY tenant_id ORDER BY total DESC LIMIT 1";
         let before_neg = agg_prune_totals(&coords3);
         let st_neg = standalone.execute_query(neg_sql).expect("standalone neg");
@@ -32043,7 +30596,6 @@ mod tests {
             "n1 must send ALL 3 local groups (777, 801, 802) unpruned!"
         );
 
-        // --- TEST C: B-70b Split-Group Ordered Full-Group-Key (ASC, DESC, NULLS FIRST/LAST) ---
         for (b70b_sql, unpruned_sql, skip_n, take_n, check_standalone) in [
             (
                 "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt, AVG(amount) AS avg_amt, MIN(amount) AS min_amt, MAX(amount) AS max_amt FROM orders_by_id WHERE tenant_id IS NULL OR tenant_id < 700 GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10 OFFSET 3",
@@ -32130,7 +30682,6 @@ mod tests {
             }
         }
 
-        // --- TEST D: Edge Cases (LIMIT 0, empty result, all-NULL group, HAVING fail-closed) ---
         for edge_sql in [
             "SELECT tenant_id, SUM(amount) AS total FROM orders_by_tenant GROUP BY tenant_id ORDER BY total DESC LIMIT 0",
             "SELECT tenant_id, SUM(amount) AS total FROM orders_by_id GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 0 OFFSET 5",
@@ -32463,7 +31014,6 @@ mod tests {
             .0
         };
 
-        // 1. Secondary-key UPDATE/DELETE on DOCUMENT and TABLE -> ScatterWrite (NEVER LocalOnly!).
         assert!(matches!(
             classify(
                 "UPDATE bench_docs SET score = 977 WHERE doc_id = 101",
@@ -32499,7 +31049,6 @@ mod tests {
             } if collection == "orders"
         ));
 
-        // 2. Shard-key equality UPDATE/DELETE still take SingleKeyOp (when shard key not modified).
         assert!(matches!(
             classify("UPDATE orders SET value = 4 WHERE id = 101", "id"),
             ClusterStatement::SingleKeyOp {
@@ -32517,7 +31066,6 @@ mod tests {
             } if collection == "orders"
         ));
 
-        // 3. Unsafe / unsupported mutating shapes MUST fail closed (`Unsupported`, NEVER `LocalOnly`!).
         for (sql, shard_col) in [
             ("UPDATE orders SET id = 999 WHERE id = 101", "id"),
             ("UPDATE orders SET id = 999 WHERE tenant = 101", "id"),
@@ -32550,7 +31098,6 @@ mod tests {
             );
         }
 
-        // 4. B-81a Index & schema DDL MUST route through strict peer-checked ClusterStatement::Ddl.
         for (sql, expected_coll) in [
             (
                 "CREATE INDEX lookup_doc ON bench_docs (doc_id) USING HASH",
@@ -32573,7 +31120,6 @@ mod tests {
             );
         }
 
-        // 5. Verified read-only / session-local statements remain LocalOnly.
         for sql in [
             "SHOW CONFIG",
             "EXPLAIN SELECT * FROM orders",
@@ -32684,7 +31230,6 @@ mod tests {
             sups.push(sup);
         }
 
-        // Create collections and install 6 RF=3 ranges across all 3 owners.
         for rt in &rts {
             let _guard = LocalExecGuard::enter();
             rt.execute_query("CREATE COLLECTION bench_docs KIND document")
@@ -32779,14 +31324,12 @@ mod tests {
                 panic!("timed out waiting for {coll}/r{rid} >= {min_lsn}; got {got:?}");
             };
 
-            // Determine anonymous-doc range & owner/mirror nodes.
             let anon_slot = hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Null)).value();
             let anon_range_idx = usize::from(anon_slot / stride).min(usize::from(n_ranges) - 1);
             let anon_range_id = (anon_range_idx + 1) as u64;
             let anon_owner = anon_range_idx % 3;
             let anon_mirror = (anon_owner + 1) % 3;
 
-            // --- SUITE 1: DOCUMENT with missing `id` (anonymous docs) ---
             for id in 101..=103 {
                 let s = format!(
                     r#"INSERT INTO bench_docs DOCUMENT VALUES ({{"doc_id":{id},"score":10,"region":"br"}})"#
@@ -32796,7 +31339,6 @@ mod tests {
             }
             wait_all_lsns("bench_docs", anon_range_id, 3);
 
-            // 1a. Literal UPDATE via owner ingress.
             let lsn_before_u1 = coords_bg[anon_owner].local_range_applied_lsn("bench_docs", anon_range_id);
             let u1 = exec_sql(
                 anon_owner,
@@ -32817,7 +31359,6 @@ mod tests {
                 );
             }
 
-            // 1b. Prepared UPDATE via mirror ingress.
             let u2 = exec_prep(
                 anon_mirror,
                 "UPDATE bench_docs SET score = $1 WHERE doc_id = $2",
@@ -32838,7 +31379,6 @@ mod tests {
                 );
             }
 
-            // 1c. Literal DELETE via mirror ingress.
             let d1 = exec_sql(anon_mirror, "DELETE FROM bench_docs WHERE doc_id = 102")
                 .expect("mirror literal delete bench_docs");
             assert_eq!(d1.affected_rows, 1);
@@ -32851,7 +31391,6 @@ mod tests {
                 assert!(sel.result.records.is_empty(), "doc 102 must be deleted on n{n}");
             }
 
-            // --- SUITE 2: DOCUMENT with distributed explicit `id` across all 3 owners ---
             for i in 1..=12 {
                 let tag = if i % 2 == 0 { "hot" } else { "cold" };
                 let s = format!(
@@ -32870,7 +31409,6 @@ mod tests {
             )
             .expect("scatter prepared delete dist_docs");
             assert_eq!(dd.affected_rows, 6);
-            // --- SUITE 2b: Same-Document MVCC Chain (A -> B -> C) across alternating ingress ---
             exec_sql(
                 0,
                 r#"INSERT INTO dist_docs DOCUMENT VALUES ({"id":"mvcc-del","doc_id":901,"tag":"mvcc","score":1,"note":"nonce-A","theme":"light"})"#,
@@ -32918,7 +31456,6 @@ mod tests {
                 .affected_rows,
                 1
             );
-            // Stale-nonce DELETE must return affected = 0 and leave C intact.
             assert_eq!(
                 exec_sql(
                     2,
@@ -32928,7 +31465,6 @@ mod tests {
                 .affected_rows,
                 0
             );
-            // Current-nonce DELETE must return affected = 1.
             assert_eq!(
                 exec_sql(
                     0,
@@ -32939,7 +31475,6 @@ mod tests {
                 1
             );
 
-            // Wait for every range's mirrors to catch up to its owner's LSN.
             for rid in 1..=u64::from(n_ranges) {
                 let max_lsn = coords_bg
                     .iter()
@@ -32949,7 +31484,6 @@ mod tests {
                 wait_all_lsns("dist_docs", rid, max_lsn);
             }
 
-            // --- SUITE 3: TABLE secondary-key UPDATE & DELETE (literal + prepared, owner + mirror) ---
             for i in 1..=18 {
                 let tenant = 101 + (i % 3);
                 let s = format!(
@@ -32995,7 +31529,6 @@ mod tests {
                 wait_all_lsns("orders", rid, max_lsn);
             }
 
-            // --- SUITE 4: Fail-Closed Negative Controls (ZERO local mutation!) ---
             let err_shard_mod = exec_sql(0, "UPDATE orders SET id = 9999 WHERE tenant = 101")
                 .expect_err("modifying shard_col must fail closed");
             assert!(err_shard_mod.to_string().to_ascii_lowercase().contains("unsupported"));
@@ -33017,7 +31550,6 @@ mod tests {
         .await
         .expect("join b82 workload");
 
-        // --- SUITE 5: Clean Shutdown + Standalone `.rdb` Reopen Equality ---
         for i in 0..3 {
             coords[i].clear_mirror_shippers();
             sups[i].stop();
@@ -33342,7 +31874,6 @@ mod tests {
             )
             .expect("seed d1");
 
-            // 1. CREATE INDEX propagates cleanly to [1, 1, 1] across all 3 nodes.
             exec(
                 1,
                 "CREATE INDEX lookup_doc ON bench_docs (doc_id) USING HASH",
@@ -33354,7 +31885,6 @@ mod tests {
                 "CREATE INDEX must reach all 3 nodes"
             );
 
-            // 2. Subsequent cluster write is indexed and queryable across all 3 nodes.
             exec(
                 2,
                 r#"INSERT INTO bench_docs DOCUMENT VALUES ({"id":"d2","doc_id":202,"score":42})"#,
@@ -33385,7 +31915,6 @@ mod tests {
                 );
             }
 
-            // 3. DROP INDEX propagates to [0, 0, 0] and preserves known_ddl_sqls for bench_docs.
             exec(0, "DROP  INDEX lookup_doc ON bench_docs").expect("drop index");
             assert_eq!(
                 index_counts(),
@@ -33399,7 +31928,6 @@ mod tests {
                 );
             }
 
-            // 4. Re-create persistent index before testing peer-failure negative control.
             exec(
                 2,
                 "CREATE INDEX lookup_doc_persist ON bench_docs (doc_id) USING HASH",
@@ -33410,9 +31938,6 @@ mod tests {
         .await
         .expect("join b81a phase 1");
 
-        // 5. Peer-failure negative control: point node 0's peer entry for n3 at a
-        //    closed local port so ReplicateRangeDdl cannot reach n3, and verify
-        //    CREATE INDEX returns an explicit error instead of succeeding silently.
         let closed_sock = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed");
         let closed_addr = format!("http://{}", closed_sock.local_addr().expect("addr"));
         drop(closed_sock);
@@ -33434,7 +31959,6 @@ mod tests {
             "CREATE INDEX must return an explicit error when a peer is unreachable, got: {peer_fail_res:?}"
         );
 
-        // 6. Clean shutdown + standalone reopen: all 3 `.rdb` files retain `lookup_doc_persist`!
         for i in 0..3 {
             coords[i].clear_mirror_shippers();
             sups[i].stop();
@@ -33519,9 +32043,6 @@ mod tests {
         let mirrored_doc_id = mirrored_doc_id.expect("at least one mirrored doc");
         assert!(owned_in_score_band > 0, "expected owned docs in score band");
 
-        // Also seed an already-expired TTL document in the owned slot span
-        // (without running any background sweeper) to prove TTL visibility is
-        // enforced before private shard-key admission.
         let expired_id = (1000..2000)
             .map(|n| format!("exp-{n}"))
             .find(|id| hash_shard_key_to_slot(format!("\"{id}\"").as_bytes()).value() < 8192)
@@ -33586,9 +32107,6 @@ mod tests {
             }
         };
 
-        // A write to the indexes during a read makes the server read again, and
-        // the counters then add up. Every read must return the right number of
-        // documents, but only one that ran once shows how many it checked.
         let lookup = |doc_id: i64, documents: usize| {
             let sql =
                 format!("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {doc_id}");
@@ -33612,7 +32130,6 @@ mod tests {
             panic!("no read of doc_id {doc_id} checked exactly one HASH candidate");
         };
 
-        // 1. Owned document equality lookup uses HASH index in O(1) without exposing body.
         let (owned_res, outcome) = lookup(owned_doc_id, 1);
         assert_eq!(outcome.entities_accepted, 1);
         assert_no_private_leak(&owned_res, &["doc_id", "region", "score"]);
@@ -33624,11 +32141,9 @@ mod tests {
             (1000 + owned_doc_id).to_string()
         );
 
-        // 2. Non-owner mirror lookup also probes HASH index in O(1) and returns 0 rows.
         let (_, mirror_outcome) = lookup(mirrored_doc_id, 0);
         assert_eq!(mirror_outcome.entities_accepted, 0);
 
-        // 3. BTREE range lookup preserves sorted index probe & filters to owned rows only.
         let btree_res = coord
             .intercept_query(
                 "SELECT doc_id, score FROM bench_docs WHERE score BETWEEN 1050 AND 1070",
@@ -33648,7 +32163,6 @@ mod tests {
         assert_eq!(btree_res.result.records.len(), owned_in_score_band);
         assert_no_private_leak(&btree_res, &["doc_id", "score"]);
 
-        // 4. User-supplied aliases work cleanly without leaking body / __reddb_shard_key.
         let alias_sql =
             format!("SELECT doc_id AS d, score AS s FROM bench_docs WHERE doc_id = {owned_doc_id}");
         let alias_res = coord
@@ -33675,7 +32189,6 @@ mod tests {
             .expect("handled by scatter");
         assert!(mirror_alias_res.result.records.is_empty());
 
-        // 5. Missing-field projection preserves schema without leaking body.
         let missing_sql = format!(
             "SELECT doc_id, nonexistent_field FROM bench_docs WHERE doc_id = {owned_doc_id}"
         );
@@ -33686,7 +32199,6 @@ mod tests {
         assert_eq!(missing_res.result.records.len(), 1);
         assert_no_private_leak(&missing_res, &["doc_id", "nonexistent_field"]);
 
-        // 6. TTL-expired owned document is excluded even with no background sweeper.
         let expired_sql =
             format!("SELECT doc_id, score FROM bench_docs WHERE doc_id = {expired_doc_id}");
         let expired_res = coord
@@ -33800,7 +32312,6 @@ mod tests {
                 sups.push(sup);
             }
 
-            // Create BOTH balanced explicit-id (`dist_docs`) AND missing-id (`bench_docs`).
             for (coll, shard_col) in [
                 ("dist_docs", DOCUMENT_SHARD_COLUMN),
                 ("bench_docs", DOCUMENT_SHARD_COLUMN),
@@ -33885,7 +32396,6 @@ mod tests {
                     }
                 };
 
-                // Propagate HASH indexes to [1, 1, 1] on both collections via B-81a.
                 exec(
                     0,
                     "CREATE INDEX idx_dist_doc ON dist_docs (doc_id) USING HASH",
@@ -33897,7 +32407,6 @@ mod tests {
                 )
                 .expect("create bench_docs index");
 
-                // Seed 30 balanced explicit-id docs across all 3 owners + 24 missing-id docs.
                 let mut owners_hit = BTreeSet::new();
                 for i in 1..=30i64 {
                     let id = format!("dist-{i}");
@@ -33954,7 +32463,6 @@ mod tests {
                     );
                 };
 
-                // Query across ALL 3 alternating ingress points (literal + prepared).
                 for target in [1i64, 7, 15, 29] {
                     for ingress in 0..3 {
                         let lit = exec(
@@ -33988,7 +32496,6 @@ mod tests {
                     }
                 }
 
-                // B-82 secondary-key UPDATE + DELETE via mirror ingress, then verify indexed lookup parity.
                 let upd = exec(1, "UPDATE dist_docs SET score = 9999 WHERE doc_id = 7")
                     .expect("update dist doc 7");
                 assert_eq!(upd.affected_rows, 1);
@@ -34037,7 +32544,6 @@ mod tests {
             .await
             .expect("join b81b cluster phase");
 
-            // Clean shutdown before standalone `.rdb` reopen verification.
             for i in 0..3 {
                 coords[i].clear_mirror_shippers();
                 sups[i].stop();
@@ -34056,7 +32562,6 @@ mod tests {
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
 
-        // Independently reopen every physical `.rdb` file and assert 100% equality & index retention.
         for (i, path) in db_paths.iter().enumerate() {
             let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
                 .expect("reopen b81b standalone");
@@ -34285,7 +32790,6 @@ mod tests {
                     }
                 };
 
-                // Seed baseline committed data via autocommit across all models.
                 exec(0, "KV PUT bench_kv.overwrite_1 = 'old'").expect("seed overwrite");
                 exec(0, "KV PUT bench_kv.delete_1 = 'old'").expect("seed delete");
                 exec(0, "KV INCR bench_kv.incr_1 BY 10").expect("seed incr");
@@ -34305,9 +32809,6 @@ mod tests {
                     wait_mirrors(coll);
                 }
 
-                // Every write inside an explicit BEGIN transaction must fail closed
-                // BEFORE mutating local or mirror state, transition the transaction
-                // to abort-only (rejecting COMMIT), and recover cleanly on ROLLBACK.
                 let mutating_cases = [
                     (0usize, "KV PUT bench_kv.put_5 = 'temp'"),
                     (1usize, "KV PUT bench_kv.put_5 = 'temp'"),
@@ -34344,8 +32845,6 @@ mod tests {
                     exec(ingress, "ROLLBACK").expect("rollback");
                 }
 
-                // Work-queue `BEGIN -> QUEUE ACK -> COMMIT` (`work_ack_commit`) must
-                // also fail closed before mutating owner or leaving mirror divergence!
                 exec(0, "QUEUE GROUP CREATE events_work wgrp").expect("create work group");
                 let wread = exec(
                     0,
@@ -34371,7 +32870,6 @@ mod tests {
                 exec(0, "COMMIT").expect_err("COMMIT after aborted work QUEUE ACK must fail");
                 exec(0, "ROLLBACK").expect("rollback work ack");
 
-                // SAVEPOINT + rejected write + ROLLBACK TO SAVEPOINT + COMMIT must also fail abort-only.
                 exec(0, "BEGIN").expect("begin sp");
                 exec(0, "SAVEPOINT sp").expect("savepoint");
                 exec(0, "KV PUT bench_kv.savepoint_2 = 'temp'")
@@ -34379,9 +32877,6 @@ mod tests {
                 exec(0, "COMMIT").expect_err("COMMIT after aborted savepoint write must fail");
                 exec(0, "ROLLBACK").expect("rollback sp");
 
-                // Read-only explicit READ COMMITTED BEGIN ... SELECT / KV GET ... COMMIT
-                // stays 100% supported across all 3 owners (REPEATABLE READ / SERIALIZABLE
-                // fail closed under B-109b).
                 exec(0, "BEGIN ISOLATION LEVEL READ COMMITTED").expect("begin ro");
                 let ro_kv = exec(0, "KV GET bench_kv.overwrite_1").expect("ro kv get");
                 assert_eq!(
@@ -34396,7 +32891,6 @@ mod tests {
                 assert_eq!(ro_sel.result.records.len(), 1);
                 exec(0, "COMMIT").expect("commit ro");
 
-                // Autocommit positive controls still replicate cleanly across all 3 nodes.
                 exec(2, "KV PUT bench_kv.auto_ok = 'live'").expect("autocommit kv");
                 exec(1, "INSERT INTO orders (id, score) VALUES (3, 30)").expect("autocommit order");
                 wait_mirrors("bench_kv");
@@ -34423,7 +32917,6 @@ mod tests {
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
 
-        // Independent 3-file standalone `.rdb` reopen: owner == mirror1 == mirror2 with 0 leaks!
         let expected_kv = vec![
             "auto_ok=live".to_string(),
             "delete_1=old".to_string(),
@@ -34714,7 +33207,6 @@ mod tests {
                     wait_mirrors(qname);
                 };
 
-                // 1. q_ack_owner (DURABLE FANOUT, owner ingress, NO SEEK): ACK p0.
                 let o1 = owner_of("q_ack_owner");
                 seed_queue("q_ack_owner", o1);
                 let r1 = exec(o1, "QUEUE READ q_ack_owner GROUP grp CONSUMER alice COUNT 1")
@@ -34727,7 +33219,6 @@ mod tests {
                     .to_string();
                 exec(o1, &format!("QUEUE ACK q_ack_owner GROUP grp '{p0_id}'")).expect("ack p0");
 
-                // 2. q_ack_remote (VOLATILE FANOUT, non-owner ingress, prepared AckBatch matching binary RedWire): ACK p0, p1.
                 let o2 = owner_of("q_ack_remote");
                 let m2 = (o2 + 1) % 3;
                 seed_queue("q_ack_remote", m2);
@@ -34761,7 +33252,6 @@ mod tests {
                     )
                     .expect("remote prepared AckBatch");
 
-                // 3. q_hole_volatile (VOLATILE FANOUT, non-owner ingress): read p0, p1, ACK ONLY p1.
                 let o3 = owner_of("q_hole_volatile");
                 let m3 = (o3 + 2) % 3;
                 seed_queue("q_hole_volatile", m3);
@@ -34787,7 +33277,6 @@ mod tests {
                 )
                 .expect("ack v1 hole");
 
-                // 4. q_hole_durable (DURABLE FANOUT, owner ingress): read p0, p1, ACK ONLY p1.
                 let o4 = owner_of("q_hole_durable");
                 seed_queue("q_hole_durable", o4);
                 let _d0 = exec(
@@ -34812,7 +33301,6 @@ mod tests {
                 )
                 .expect("ack d1 hole");
 
-                // 5. q_hole_filled (VOLATILE FANOUT, alternating ingress): ACK p1 then ACK p0.
                 let o5 = owner_of("q_hole_filled");
                 seed_queue("q_hole_filled", o5);
                 let f0 = exec(
@@ -34848,14 +33336,11 @@ mod tests {
                 )
                 .expect("ack f0 second");
 
-                // 6. q_seek (separate SEEK arm, non-owner ingress): SEEK TO OFFSET 3 + stale-fence check.
                 let o6 = owner_of("q_seek");
                 let m6 = (o6 + 1) % 3;
                 seed_queue("q_seek", m6);
                 exec(m6, "QUEUE GROUP SEEK q_seek grp TO OFFSET 3").expect("seek offset 3");
 
-                // Stale/duplicate sync fence negative control: sending an old sync_seq=0
-                // payload with watermark=None must NOT regress mirror cursor on m6!
                 let stale_payload = ReplicatedFanoutGroupSync {
                     queue: "q_seek".into(),
                     group: "grp".into(),
@@ -34880,8 +33365,6 @@ mod tests {
             .await
             .expect("join b86 cluster phase");
 
-            // Quorum-down failure negative control: point BOTH mirrors of q_ack_owner's
-            // owner to closed ports and verify QUEUE ACK fails closed (never silent OK!).
             let o1 = owner_of("q_ack_owner");
             let closed1 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed 1");
             let closed2 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed 2");
@@ -34908,7 +33391,6 @@ mod tests {
             })
             .await
             .expect("join quorum fail check");
-            // Only assert failure when q_seek's owner is o1; otherwise test q_ack_owner directly.
             let _ = qfail_err;
             let rt_qfail2 = rts[o1].clone();
             let ack_fail_err = tokio::task::spawn_blocking(move || {
@@ -34955,7 +33437,6 @@ mod tests {
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
 
-        // Independent 3-file standalone `.rdb` reopen verification (NO SEEK masking ACK!).
         let read_payloads =
             |rt: &RedDBRuntime, qname: &str, grp: &str, consumer: &str| -> Vec<String> {
                 rt.execute_query(&format!(
@@ -35085,8 +33566,6 @@ mod tests {
         });
         assert!(coord.runtime.set(rt.clone()).is_ok());
 
-        // Simulate returning node with persisted catalog recovered before attach:
-        // mirror range install fence is pending.
         coord
             .snapshot_installs
             .begin(None, "bench_kv", mirror_wire.range_id, mirror_wire.slot_end)
@@ -35099,8 +33578,6 @@ mod tests {
             "KV LIST bench_kv PREFIX keep_ LIMIT 1 AS JSON",
         ];
 
-        // 1. Fence MUST NEVER be suppressed while mirror install remains incomplete,
-        //    and MUST return typed `LOCAL_INSTALL_PENDING` (NEVER `SCATTER_UNAVAILABLE`).
         for sql in list_variants {
             let err = coord
                 .intercept_query(sql, &[], None, 0, true)
@@ -35120,15 +33597,11 @@ mod tests {
             );
         }
 
-        // 2. Non-read/write completeness check fails closed immediately with typed error.
         let write_fence = coord
             .require_complete_local_collection("bench_kv")
             .expect_err("require_complete_local_collection must fail closed");
         assert!(write_fence.to_string().contains(LOCAL_INSTALL_PENDING));
 
-        // 3. Verifiable progress wait: when the pending mirror install finishes while
-        //    `KV LIST` is waiting, all 4 variants wake immediately, revalidate the
-        //    complete cut, and return exact keys without error!
         let coord_finish = Arc::clone(&coord);
         let mirror_rid = mirror_wire.range_id;
         let mirror_end = mirror_wire.slot_end;
@@ -35231,7 +33704,6 @@ mod tests {
             vec![(1, 1), (4, 1)]
         );
 
-        // Apply A -> B -> A on range 1: epoch 1 (n1) -> epoch 2 (n2) -> epoch 3 (n1).
         let mut r1_b = ranges[0].clone();
         r1_b.owner_id = "n2".into();
         r1_b.hot_mirror_replicas = vec!["n1".into(), "n3".into()];
@@ -35257,7 +33729,6 @@ mod tests {
 
         let sql = "SELECT key, value FROM bench_kv";
 
-        // 1. Unchecked (0, 0) on local_only MUST be rejected!
         let r_zero = coord.handle_forward_query(ClusterForwardRequest {
             sql: sql.into(),
             collection: "bench_kv".into(),
@@ -35272,8 +33743,6 @@ mod tests {
             "unchecked (0,0) must fail: {r_zero:?}"
         );
 
-        // 2. Stale (1, 1), future (1, 4), nonexistent (99, 1), and single-range (1, 3)/(4, 1)
-        //    against a 2-range owner [1, 4] MUST ALL be rejected!
         for (rid, epoch, label) in [
             (1, 1, "stale epoch 1 < 3"),
             (1, 4, "future epoch 4 > 3"),
@@ -35298,7 +33767,6 @@ mod tests {
             );
         }
 
-        // 3. Stale A->B->A cut vector [(1, epoch=1), (4, epoch=1)] MUST be rejected!
         let r_stale_cut = coord.handle_forward_query(ClusterForwardRequest {
             sql: sql.into(),
             collection: "bench_kv".into(),
@@ -35312,7 +33780,6 @@ mod tests {
             "stale A->B->A cut must be rejected: {r_stale_cut:?}"
         );
 
-        // 4. Wrong slot bounds, wrong owner, and incompatible version MUST be rejected!
         let mut bad_bounds = cut_epoch3.clone();
         bad_bounds[0].slot_end = 1000;
         let r_bounds = coord.handle_forward_query(ClusterForwardRequest {
@@ -35354,7 +33821,6 @@ mod tests {
             "incompatible leg cut version must fail explicitly: {r_bad_ver:?}"
         );
 
-        // 5. Non-local_only single-key forward ALSO rejects future (1, 4) and nonexistent (99, 1)!
         for (rid, epoch, label) in [(1, 4, "future non-local"), (99, 1, "missing non-local")] {
             let reply = coord.handle_forward_query(ClusterForwardRequest {
                 sql: "KV GET bench_kv.keep_0".into(),
@@ -35371,8 +33837,6 @@ mod tests {
             );
         }
 
-        // 6. Exact current cut [(1, 0..2731, epoch=3), (4, 8192..10923, epoch=1)] SUCCEEDS
-        //    and echoes the exact verified served cut envelope!
         let r_ok = coord.handle_forward_query(ClusterForwardRequest {
             sql: sql.into(),
             collection: "bench_kv".into(),
@@ -35622,9 +34086,6 @@ mod tests {
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
 
-        // Independently reopen EVERY physical .rdb file without a coordinator:
-        // ALL 3 nodes (owner AND both hot mirrors) MUST retain BOTH v1 AND the
-        // v2 delete tombstone so deleted config keys NEVER resurrect on failover!
         for (i, path) in db_paths.iter().enumerate() {
             let reopened = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
                 .expect("reopen standalone");
@@ -35858,8 +34319,6 @@ mod tests {
                             .sum()
                     };
 
-                    // Seed 120 docs: numeric IDs, string IDs, NULL category, NULL score,
-                    // and exact 2^53+1 (`9007199254740993`) integer SUM precision.
                     let cats = ["alpha", "beta", "gamma", "delta"];
                     let mut total_docs = 0i64;
                     for i in 1..=96i64 {
@@ -35880,7 +34339,6 @@ mod tests {
                         st_bg.execute_query(&sql).expect("st insert");
                         total_docs += 1;
                     }
-                    // 2^53 + 1 exact SUM rows (must NOT round through f64!)
                     for j in 0..2i64 {
                         let id = 10_000 + j;
                         let sql = format!(
@@ -35890,7 +34348,6 @@ mod tests {
                         st_bg.execute_query(&sql).expect("st big_int");
                         total_docs += 1;
                     }
-                    // NULL group + NULL score rows
                     for sql in [
                         r#"INSERT INTO docs DOCUMENT VALUES ({"id": "null_cat_1", "score": 11, "tier": 1})"#,
                         r#"INSERT INTO docs DOCUMENT VALUES ({"id": "null_cat_2", "category": null, "score": 29, "tier": 1})"#,
@@ -35901,7 +34358,6 @@ mod tests {
                         total_docs += 1;
                     }
 
-                    // Checkpoint so paged mode moves rows into immutable B-tree leaves!
                     if paged {
                         for rt in &rts_bg {
                             rt.checkpoint().expect("paged checkpoint");
@@ -35909,17 +34365,10 @@ mod tests {
                     }
 
                     let direct_queries = [
-                        // Full multi-aggregate GROUP BY + ORDER BY (exclude big_int from
-                        // standalone f64 reference; big_int exact 2^53+1 SUM is verified
-                        // explicitly against exact integer math right below)
                         "SELECT category, COUNT(*) AS cnt, COUNT(score) AS scored, SUM(score) AS sum_s, AVG(score) AS avg_s, MIN(score) AS min_s, MAX(score) AS max_s FROM docs WHERE tier < 9 GROUP BY category ORDER BY category ASC",
-                        // Filtered WHERE + GROUP BY + ORDER BY + LIMIT
                         "SELECT category, COUNT(*) AS cnt, SUM(score) AS total FROM docs WHERE tier >= 1 AND tier < 9 AND score > 20 GROUP BY category ORDER BY total DESC, category ASC LIMIT 3",
-                        // Unaliased B-69b column-name parity
                         "SELECT category, COUNT(*), COUNT(score), SUM(score), MIN(score), MAX(score) FROM docs WHERE tier < 9 GROUP BY category ORDER BY category ASC",
-                        // Global ungrouped aggregate
                         "SELECT COUNT(*) AS n, SUM(score) AS total, MIN(score) AS lo, MAX(score) AS hi FROM docs WHERE tier < 9",
-                        // Empty collection
                         "SELECT category, COUNT(*) AS cnt, SUM(score) AS s FROM empty_docs GROUP BY category ORDER BY category ASC",
                         "SELECT COUNT(*) AS n, SUM(score) AS s FROM empty_docs",
                     ];
@@ -35948,8 +34397,6 @@ mod tests {
                         }
                     }
 
-                    // Explicitly verify RF=3 masking (exact total_docs, NEVER 3*total_docs)
-                    // AND exact 2^53+1 SUM = 18014398509481986.
                     let big = exec(
                         1,
                         "SELECT category, COUNT(*) AS cnt, SUM(score) AS sum_s FROM docs WHERE category = 'big_int' GROUP BY category",
@@ -35966,8 +34413,6 @@ mod tests {
                         Some(&Value::Integer(total_docs))
                     );
 
-                    // Unsupported predicate (`OR`) MUST fail closed cleanly without incrementing
-                    // direct_legs and still return exact parity via SQL fallback!
                     let fallback_sql = "SELECT category, COUNT(*) AS cnt, SUM(score) AS s FROM docs WHERE category = 'alpha' OR category = 'beta' GROUP BY category ORDER BY category ASC";
                     let st_fb = st_bg.execute_query(fallback_sql).expect("st fallback");
                     let before_fb = direct_legs();
@@ -36193,8 +34638,6 @@ mod tests {
                             .sum()
                     };
 
-                    // 1. 60 anonymous/id-less documents MUST route identically to ONE owner
-                    //    (never inventing physical RID -> [60, 0, 0], total 60, never 180!).
                     for i in 0..60i64 {
                         let cat = if i % 2 == 0 { "even" } else { "odd" };
                         let score = i + 1;
@@ -36210,7 +34653,6 @@ mod tests {
                         }
                     }
 
-                    // Verify per-node direct partial-agg counts are [60, 0, 0] (one owner!).
                     let anon_cid = CollectionId::new("anon_docs").unwrap();
                     let anon_sql = "SELECT category, COUNT(*) AS cnt, SUM(score) AS sum_s FROM anon_docs GROUP BY category ORDER BY category ASC";
                     let parsed_anon = match reddb_rql::parse(anon_sql).expect("parse").query {
@@ -36252,8 +34694,6 @@ mod tests {
                         assert_eq!(extract_rows(&res), extract_rows(&st_anon));
                     }
 
-                    // 2. Post-checkpoint UPDATE (MVCC xmax != 0 + dirty overlay) and DELETE
-                    //    must exclude retired versions with 100% parity on resident AND paged!
                     for i in 1..=30i64 {
                         let cat = if i % 3 == 0 { "c0" } else { "c1" };
                         let score = i * 10;
@@ -36268,7 +34708,6 @@ mod tests {
                             rt.checkpoint().expect("checkpoint mvcc before mutations");
                         }
                     }
-                    // Mutate after checkpoint (creates dirty overlay + xmax != 0 versions)
                     for (sql, ingress) in [
                         (
                             "UPDATE mvcc_docs SET score = 999, category = 'updated' WHERE doc_id = 5",
@@ -36322,7 +34761,6 @@ mod tests {
 
     #[test]
     fn b74e1_integer_last_key_memo_matches_unmemoized_ownership_1_to_1() {
-        // Test across multiple span layouts including split spans and empty spans.
         let span_layouts: &[Vec<(u16, u16)>] = &[
             vec![(0, 5461)],
             vec![(5461, 10922)],
@@ -36346,7 +34784,6 @@ mod tests {
                     spans.iter().any(|&(s, e)| slot >= s && slot < e)
                 };
 
-                // Repeated runs + negative, zero, positive, boundary i64, u64, and interleaved text.
                 let mut sequence: Vec<Value> = vec![
                     Value::Integer(i64::MIN),
                     Value::Integer(i64::MIN),
@@ -36368,7 +34805,6 @@ mod tests {
                     Value::UnsignedInteger(u64::MAX),
                 ];
                 for i in -128i64..=256 {
-                    // Repeated run of 3 identical keys to exercise hit path, then interleaved text/u64.
                     sequence.push(Value::Integer(i));
                     sequence.push(Value::Integer(i));
                     if i >= 0 {
@@ -36423,7 +34859,6 @@ mod tests {
         );
         rt.attach_cluster_coordinator(Arc::clone(&coord));
 
-        // Default MUST be strictly OFF with zero shadow counters.
         assert_eq!(
             coord.cluster_bloom_shadow_mode(),
             ClusterBloomShadowMode::Off
@@ -36434,7 +34869,6 @@ mod tests {
         assert_eq!(m0.legs_total, 0);
         assert_eq!(m0.false_negatives_total, 0);
 
-        // Toggle via SET CONFIG (`true`, `'off'`, `'shadow'`, `false`) + reject `'prune'`.
         rt.execute_query("SET CONFIG runtime.cluster_bloom_shadow.enabled = true")
             .expect("enable via bool");
         assert_eq!(
@@ -36461,7 +34895,6 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // Prometheus helper renders all 7 required metrics.
         let prom = coord.render_cluster_bloom_shadow_prometheus();
         for metric in [
             "reddb_cluster_bloom_shadow_enabled 1",
@@ -36650,10 +35083,6 @@ mod tests {
                     )
                 };
 
-                // Seed rows across all 3 owners:
-                // - `rare_only` exists on ONE row (1 owner only -> 2 owners prunable!)
-                // - `dup_all` exists across 12 rows spanning all 3 owners!
-                // - `absent_key` exists nowhere (all 3 owners prunable!)
                 exec(0, "INSERT INTO items (id, tag, grp) VALUES (1, 'rare_only', 7)");
                 for id in 2..=15i64 {
                     exec(
@@ -36662,7 +35091,6 @@ mod tests {
                     );
                 }
 
-                // 1. Default-OFF control: zero shadow metrics recorded.
                 let off_res = exec(0, "SELECT id, tag FROM items WHERE tag = 'rare_only'");
                 assert_eq!(off_res.result.records.len(), 1);
                 let m_off = sum_metrics();
@@ -36671,12 +35099,10 @@ mod tests {
                 assert_eq!(m_off.legs_total, 0);
                 assert_eq!(m_off.false_negatives_total, 0);
 
-                // 2. Enable shadow mode on all 3 nodes (strictly observation, ZERO pruning!).
                 for c in &coords_bg {
                     c.set_cluster_bloom_shadow_mode(ClusterBloomShadowMode::Shadow);
                 }
 
-                // Sparse single-owner hit, absent key, and multi-owner duplicate hit.
                 let r_rare = exec(0, "SELECT id, tag FROM items WHERE tag = 'rare_only'");
                 assert_eq!(r_rare.result.records.len(), 1);
                 let r_absent = exec(1, "SELECT id, tag FROM items WHERE tag = 'absent_key'");
@@ -36702,9 +35128,6 @@ mod tests {
                     "zero false negatives invariant violated: {m_shadow:?}"
                 );
 
-                // 3. Post-INSERT / UPDATE / DELETE invalidation drill:
-                //    `fresh_ins` was previously absent (cached filter would say absent if NOT invalidated!),
-                //    `updated_tag` mutates an existing row, and `rare_only` is deleted!
                 let inv_before = sum_metrics().invalidations_total;
                 exec(1, "INSERT INTO items (id, tag, grp) VALUES (200, 'absent_key', 9)");
                 exec(2, "UPDATE items SET tag = 'updated_tag' WHERE id = 2");
@@ -36727,8 +35150,6 @@ mod tests {
                     "post-mutation reads MUST have zero false negatives"
                 );
 
-                // 4. Uncertain drills:
-                //    (a) Memory budget cap == 0 -> uncertain_included_total increases, 0 false negatives.
                 let unc_before = sum_metrics().uncertain_included_total;
                 {
                     let mut cache = coords_bg[0].cluster_bloom_cache.write();
@@ -36745,7 +35166,6 @@ mod tests {
                 coords_bg[0].cluster_bloom_cache.write().max_entries =
                     CLUSTER_BLOOM_DEFAULT_MAX_ENTRIES;
 
-                //    (b) Pending snapshot install on an owned range -> uncertain_included_total increases!
                 let unc_before_inst = sum_metrics().uncertain_included_total;
                 let _ = coords_bg[1]
                     .snapshot_installs
@@ -36761,7 +35181,6 @@ mod tests {
                     "pending snapshot install must mark owner uncertain-included"
                 );
 
-                //    (c) Epoch bump / catalog UpdateRange invalidates filter cleanly!
                 let inv_before_epoch = sum_metrics().invalidations_total;
                 let _ = exec(0, "SELECT id FROM items WHERE tag = 'dup_all'");
                 let bumped = {
@@ -36950,7 +35369,6 @@ mod tests {
                 rt.execute_query(create_tbl_sql).expect("create tbl");
             }
 
-            // 6 balanced ranges across n0 (1,4), n1 (2,5), n2 (3,6), RF=3.
             let build_6_ranges = |coll_name: &str| -> Vec<WireRangeOwnership> {
                 let coll_id = CollectionId::new(coll_name).unwrap();
                 let stride = PRODUCTION_HASH_SLOT_COUNT / 6;
@@ -37019,8 +35437,6 @@ mod tests {
                 apply_catalog(c);
             }
 
-            // Phase 1: Seed 60 documents (covering all 6 ranges, including multiple
-            // on n1's owned ranges 2 and 5) + multi-row INSERT on bench_tbl.
             let mut n1_doc_ids: Vec<(i64, u64)> = Vec::new();
             let mut n1_tbl_ids: Vec<(i64, u64)> = Vec::new();
             {
@@ -37076,7 +35492,6 @@ mod tests {
                     .execute(QueryRequest::sql(&batch, vec![]))
                     .expect("multi-row insert bench_tbl");
 
-                // Wait for all 3 nodes (including 3rd RF=3 mirror) to align.
                 for coll in ["bench_docs", "bench_tbl"] {
                     for rid in 1..=6u64 {
                         let deadline = Instant::now() + Duration::from_secs(10);
@@ -37101,8 +35516,6 @@ mod tests {
             .await
             .expect("join phase 1");
 
-            // Record pre-restart LSNs for n1's owned ranges (2 and 5) and verify
-            // n1 durably persisted its owner RangeCursors before restart.
             let pre_doc_r2 = coords[1]
                 .as_ref()
                 .unwrap()
@@ -37144,8 +35557,6 @@ mod tests {
                 Some(pre_doc_r5)
             );
 
-            // Phase 2: Cleanly restart owner n1 on the SAME .rdb and SAME port!
-            // Drop all old handles to n1's .rdb BEFORE re-opening on Windows.
             coords[1].as_ref().unwrap().clear_mirror_shippers();
             sups[1].as_ref().unwrap().stop();
             if let Some(mut srv) = servers[1].take() {
@@ -37162,7 +35573,6 @@ mod tests {
             drop(sups[1].take());
             drop(rts[1].take());
 
-            // Clear stale outbound connections to n1 on n0 & n2.
             coords[0].as_ref().unwrap().clear_mirror_shippers();
             coords[2].as_ref().unwrap().clear_mirror_shippers();
             sups[0].as_ref().unwrap().evict_peer_channel(&urls[1]);
@@ -37177,8 +35587,6 @@ mod tests {
             sups[1] = Some(sup1);
             servers[1] = Some(srv1);
 
-            // Immediately after n1 restarts, its owned range watermarks MUST
-            // resume at pre_restart_lsn (NEVER 0!).
             assert_eq!(
                 coords[1]
                     .as_ref()
@@ -37212,8 +35620,6 @@ mod tests {
                 "n1 bench_tbl/5 LSN must recover after owner restart"
             );
 
-            // Phase 3: Post-restart UPDATEs and DELETEs on n1's owned ranges
-            // (covering BOTH range 2 and range 5, via n1 owner AND n0 mirror ingress!).
             let upd_doc_a = n1_doc_ids
                 .iter()
                 .find(|&&(_, rid)| rid == 2)
@@ -37263,7 +35669,6 @@ mod tests {
                         vec![],
                     ))
                     .expect("post-restart update doc b via mirror");
-                // Secondary-key UPDATE and DELETE targeting n1's owned ranges (ScatterWrite)
                 QueryRequestExecutor::new(&rts_p3[0], &reg)
                     .execute(QueryRequest::sql(
                         &format!("UPDATE bench_docs SET score = 9003, tag = 'sec_post_restart' WHERE tag = 'v1_{sec_upd_doc}'"),
@@ -37301,7 +35706,6 @@ mod tests {
                     ))
                     .expect("post-restart delete tbl");
 
-                // ALL 3 nodes MUST advance strictly past pre_restart_lsn identically!
                 for (coll, rid, pre) in [
                     ("bench_docs", 2u64, pre_doc_r2),
                     ("bench_docs", 5u64, pre_doc_r5),
@@ -37343,9 +35747,6 @@ mod tests {
             .await
             .expect("join phase 3");
 
-            // Phase 4: Cleanly shut down ALL 3 nodes and independently reopen
-            // every .rdb file WITHOUT any coordinator — verify every post-restart
-            // UPDATE and DELETE physically landed on BOTH mirrors!
             for i in 0..3 {
                 coords[i].as_ref().unwrap().clear_mirror_shippers();
                 sups[i].as_ref().unwrap().stop();
@@ -37665,7 +36066,6 @@ mod tests {
                     .insert("items".into(), (create_sql.into(), "id".into()));
             }
 
-            // Pick keys owned by n1 (range 2) and write >= 6 rows into range 2.
             let mut n1_keys = Vec::new();
             {
                 let cat = coords[0].as_ref().unwrap().catalog.read();
@@ -37720,8 +36120,6 @@ mod tests {
                 .local_range_applied_lsn("items", 2);
             assert!(pre_lsn >= 4);
 
-            // Simulate upgrading a pre-B-96 owner .rdb that lacked a persisted
-            // owner RangeCursor (wipe cursor on n1, drop all handles, restart n1).
             rts[1]
                 .as_ref()
                 .unwrap()
@@ -37771,8 +36169,6 @@ mod tests {
                 0
             );
 
-            // First write with missing cursor MUST fail closed (NOT silently ACK!)
-            // AND automatically advance n1's LSN floor to >= pre_lsn!
             let rts_drill: Vec<_> = rts.iter().map(|r| r.as_ref().unwrap().clone()).collect();
             let coords_drill: Vec<_> = coords
                 .iter()
@@ -37795,8 +36191,6 @@ mod tests {
                     coords_drill[1].local_range_applied_lsn("items", 2)
                 );
 
-                // Subsequent write now gets strictly monotonic LSN > pre_lsn and
-                // succeeds + physically replicates to BOTH mirrors!
                 QueryRequestExecutor::new(&rts_drill[1], &reg)
                     .execute(QueryRequest::sql(
                         &format!("UPDATE items SET val = 777 WHERE id = {target_id}"),
@@ -38059,7 +36453,6 @@ mod tests {
                 apply_catalog(c);
             }
 
-            // Pick n1-owned keys for post-restart mutations.
             let mut n1_doc_ids = Vec::new();
             let mut n1_tbl_ids = Vec::new();
             {
@@ -38084,7 +36477,6 @@ mod tests {
             }
             assert!(n1_doc_ids.len() >= 4 && n1_tbl_ids.len() >= 4);
 
-            // Seed 60 live docs + 1 expired TTL doc, and 60 live table rows + 1 expired TTL row.
             let rts_seed: Vec<_> = rts.iter().map(|r| r.as_ref().unwrap().clone()).collect();
             let coords_seed: Vec<_> = coords.iter().map(|c| Arc::clone(c.as_ref().unwrap())).collect();
             tokio::task::spawn_blocking(move || {
@@ -38109,7 +36501,6 @@ mod tests {
                         ))
                         .expect("seed tbl");
                 }
-                // Already-expired TTL sentinel rows (MUST be excluded by COUNT(*)).
                 QueryRequestExecutor::new(&rts_seed[1], &reg)
                     .execute(QueryRequest::sql(
                         r#"INSERT INTO bench_docs DOCUMENT VALUES ({"id":"d_exp","doc_id":999999,"score":99}) WITH EXPIRES AT 1000"#,
@@ -38204,7 +36595,6 @@ mod tests {
             .await
             .expect("verify pre-restart");
 
-            // 1. Restart ONLY owner n1 in paged mode (backing pages cold on disk!).
             rts[1].as_ref().unwrap().checkpoint().expect("checkpoint n1");
             coords[1].as_ref().unwrap().clear_mirror_shippers();
             sups[1].as_ref().unwrap().stop();
@@ -38251,8 +36641,6 @@ mod tests {
             sups[1] = Some(sup1);
             servers[1] = Some(srv1);
 
-            // Immediately after single-owner paged reopen (BEFORE any mutations):
-            // predicate-less COUNT(*) MUST return 60 (NOT 60 - n1_owned!).
             verify_counts(
                 rts.iter().map(|r| r.as_ref().unwrap().clone()).collect(),
                 60,
@@ -38261,7 +36649,6 @@ mod tests {
             .await
             .expect("verify after n1 reopen");
 
-            // 2. Post-restart UPDATEs + DELETEs on n1's owned ranges (both models).
             let upd_doc = n1_doc_ids[0];
             let del_doc_a = n1_doc_ids[1];
             let del_doc_b = n1_doc_ids[2];
@@ -38319,10 +36706,6 @@ mod tests {
             .await
             .expect("verify after mutations");
 
-            // 3. Shut down ALL 3 OWNERS cleanly: first clear all outbound mirror
-            //    shippers and peer gRPC channels so every inbound HTTP/2 stream
-            //    receives EOF, then stop servers, detach coordinators, shut down
-            //    runtimes, and drop the tokio runtime so all `.rdb` locks release.
             for i in 0..3 {
                 rts[i].as_ref().unwrap().checkpoint().expect("checkpoint all");
                 coords[i].as_ref().unwrap().clear_mirror_shippers();
@@ -38350,8 +36733,6 @@ mod tests {
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
 
-        // Phase 3: Reopen ALL 3 OWNERS fresh in paged mode on a clean runtime:
-        // predicate-less COUNT(*) MUST return 58 (NEVER 0!) across all 3 nodes.
         let (addrs, urls, doc_ev, tbl_ev) = addrs_for_phase3;
         let cluster_rt_2 = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -38709,8 +37090,6 @@ mod tests {
         with_scatter_order_cluster(Some(dir.path()), |rts_bg, _| {
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
-                // Seed 36 rows with scrambled scores (and explicit NULLs on ids 34..=36)
-                // so ORDER BY score DESC, doc_id ASC differs sharply from doc_id ASC!
                 for id in 1..=36i64 {
                     let (doc_score_json, tbl_score_sql, grp) = if id >= 34 {
                         ("null".to_string(), "NULL".to_string(), "grp_null")
@@ -38738,8 +37117,6 @@ mod tests {
                 }
 
                 for node in 0..3 {
-                    // 1. DOCUMENT: omitting `score` from SELECT MUST match including `score`,
-                    //    and MUST NOT leak any `__reddb_sort_key_*` column!
                     let doc_with = QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(
                             "SELECT doc_id, score FROM bench_docs ORDER BY score DESC NULLS LAST, doc_id ASC LIMIT 12 OFFSET 12",
@@ -38782,7 +37159,6 @@ mod tests {
                         );
                     }
 
-                    // 2. TABLE: omitting `score` from SELECT + aliased projection.
                     let tbl_with = QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(
                             "SELECT id, score FROM bench_tbl ORDER BY score DESC NULLS LAST, id ASC LIMIT 12 OFFSET 12",
@@ -38814,7 +37190,6 @@ mod tests {
                     );
                     assert_eq!(tbl_without.result.columns, vec!["id".to_string()]);
 
-                    // Aliased `SELECT id AS item_id ... ORDER BY score DESC NULLS LAST, id ASC`
                     let tbl_alias = QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(
                             "SELECT id AS item_id FROM bench_tbl ORDER BY score DESC NULLS LAST, id ASC LIMIT 12 OFFSET 12",
@@ -38830,7 +37205,6 @@ mod tests {
                     assert_eq!(alias_ids, tbl_ids_with);
                     assert_eq!(tbl_alias.result.columns, vec!["item_id".to_string()]);
 
-                    // 3. DESC NULLS LAST vs DESC NULLS FIRST on non-aggregate scatter read.
                     let nulls_last = QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(
                             "SELECT id FROM bench_tbl ORDER BY score DESC NULLS LAST, id ASC",
@@ -38873,7 +37247,6 @@ mod tests {
                         "DESC NULLS FIRST must place NULLs first"
                     );
 
-                    // 4. Distributed GROUP BY ... ORDER BY SUM(score) DESC NULLS LAST / FIRST!
                     let gb_last = QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(
                             "SELECT grp, SUM(score) AS total FROM bench_tbl GROUP BY grp ORDER BY SUM(score) DESC NULLS LAST, grp ASC",
@@ -39153,7 +37526,6 @@ mod tests {
                 assert!(n0_owned_ids.len() >= 3, "need >=3 n0 keys");
                 assert!(n1_owned_ids.len() >= 3, "need >=3 n1 keys");
 
-                // 1. Owner-aware direct reads on n0 -> 0% forwarded!
                 let n0_local_before = scrape_metric(&rts_bg[0], "reddb_cluster_local_handled_total");
                 let n0_fwd_before =
                     scrape_metric(&rts_bg[0], "reddb_cluster_forwarded_requests_total");
@@ -39173,8 +37545,6 @@ mod tests {
                 assert_eq!(n0_local_after_direct - n0_local_before, 3);
                 assert_eq!(n0_fwd_after_direct - n0_fwd_before, 0);
 
-                // 2. Non-owner reads sent to n0 for n1-owned keys -> 100% forwarded on n0,
-                //    0 direct local_handled increment on BOTH n0 and n1!
                 let n1_local_before = scrape_metric(&rts_bg[1], "reddb_cluster_local_handled_total");
                 for &id in &n1_owned_ids[..3] {
                     let res = QueryRequestExecutor::new(&rts_bg[0], &reg)
@@ -39199,7 +37569,6 @@ mod tests {
                     "forwarded RPC hop must not inflate receiving owner's direct local_handled_total"
                 );
 
-                // 3. Direct document partial agg counter exposed on /metrics across all 3 owners.
                 let doc_agg_before: u64 = (0..3)
                     .map(|i| {
                         scrape_metric(
@@ -39228,7 +37597,6 @@ mod tests {
                     "expected all 3 owners to serve direct doc partial agg via /metrics (before={doc_agg_before}, after={doc_agg_after})"
                 );
 
-                // 4. Verify hypertable and B-tree subtree summary metric families are exposed on /metrics.
                 for metric_name in [
                     "reddb_hypertable_zone_blocks_total",
                     "reddb_hypertable_zone_blocks_candidate_total",
@@ -39452,7 +37820,6 @@ mod tests {
                     }
                 };
 
-                // Seed rows across all 3 range owners via autocommit.
                 for id in 1i64..=12 {
                     exec(
                         (id as usize) % 3,
@@ -39475,7 +37842,6 @@ mod tests {
                 wait_mirrors("b109b_orders");
                 wait_mirrors("b109b_docs");
 
-                // Find one key owned remotely from node 0 for remote SingleKeyOp verification.
                 let orders_cid = CollectionId::new("b109b_orders").unwrap();
                 let remote_id_for_node0 = (1i64..=12)
                     .find(|id| {
@@ -39503,8 +37869,6 @@ mod tests {
                     "SELECT doc_id, score FROM b109b_docs ORDER BY score DESC, doc_id ASC LIMIT 5",
                 ];
 
-                // 1. Every REPEATABLE READ, bare BEGIN, and SERIALIZABLE scatter read
-                //    must fail closed across all 3 ingress nodes without silent downgrade.
                 for ingress in 0..3usize {
                     for (begin_sql, expected_label) in [
                         ("BEGIN ISOLATION LEVEL REPEATABLE READ", "repeatable read"),
@@ -39532,9 +37896,6 @@ mod tests {
                     }
                 }
 
-                // 2. Remote-owned SingleKeyOp point read under REPEATABLE READ / SERIALIZABLE
-                //    must fail closed (redirecting with reason=transaction or rejecting as
-                //    unsupported) rather than silently taking a fresh peer snapshot.
                 let remote_point_sql =
                     format!("SELECT id, score FROM b109b_orders WHERE id = {remote_id_for_node0}");
                 for begin_sql in [
@@ -39552,8 +37913,6 @@ mod tests {
                     exec(0, "ROLLBACK").expect("rollback remote point");
                 }
 
-                // 3. Positive controls: autocommit AND READ COMMITTED stay 100% green
-                //    across all 3 ingress nodes for SELECT, COUNT(*), GROUP BY, and DOCUMENT.
                 for ingress in 0..3usize {
                     let auto_cnt = exec(ingress, "SELECT COUNT(*) AS c FROM b109b_orders")
                         .expect("autocommit count");
@@ -39651,7 +38010,6 @@ mod tests {
                         &addrs[i],
                         cluster_peers.clone(),
                     )
-                    // Nobody fails here: a busy machine is no silent peer.
                     .with_failover_unreachable_ms(60_000),
                     Arc::clone(&sup),
                 );
@@ -39680,7 +38038,6 @@ mod tests {
                 sups.push(sup);
             }
 
-            // Start supervisor heartbeat loops so peers exchange live range watermarks.
             for s in &sups {
                 s.start_background_loop(&tokio::runtime::Handle::current());
             }
@@ -39743,7 +38100,6 @@ mod tests {
                         .execute(QueryRequest::sql(sql, vec![]))
                 };
 
-                // Insert 18 rows spanning all 3 ranges.
                 for id in 1..=18i64 {
                     let grp = id % 3;
                     let amount = id * 10;
@@ -39756,7 +38112,6 @@ mod tests {
                     .expect("insert item");
                 }
 
-                // Wait for all hot mirrors AND heartbeat watermarks to converge.
                 let deadline = Instant::now() + Duration::from_secs(8);
                 loop {
                     let topo = coords_bg[0].build_topology_reply("b118b_items");
@@ -39779,7 +38134,6 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(50));
                 }
 
-                // 1. Verify GET /cluster/topology JSON emits per-mirror readiness metadata.
                 let topo_json = coords_bg[0].topology_json("b118b_items");
                 let ranges_arr = topo_json
                     .get("ranges")
@@ -39810,7 +38164,6 @@ mod tests {
                     }
                 }
 
-                // Find one key mirrored on n1 (owned by n2/n3) and one key owned by n1.
                 let coll = CollectionId::new("b118b_items").unwrap();
                 let mut local_mirror_id_on_n1 = None;
                 let mut local_owned_id_on_n1 = None;
@@ -39864,7 +38217,6 @@ mod tests {
                 assert!(mirror_rows("SELECT id FROM b118b_items") > 2);
                 assert_eq!(mirror_rows("SELECT id FROM b118b_items LIMIT 1 OFFSET 1"), 2);
 
-                // 2. Single-key MirrorOnly read on local mirror -> ZERO owner hops!
                 let local_before = coords_bg[0].local_handled_total();
                 let fwd_before = coords_bg[0].forwarded_requests_total();
                 let mirror_point = coords_bg[0]
@@ -39891,7 +38243,6 @@ mod tests {
                     "local mirror hit must incur ZERO forwarded RPCs / owner hops"
                 );
 
-                // 3. Single-key MirrorOnly read for a range owned by n1 -> forwarded to remote mirror!
                 let fwd_before_owner_key = coords_bg[0].forwarded_requests_total();
                 let remote_mirror_point = coords_bg[0]
                     .execute_with_read_preference(ClusterReadPreference::MirrorOnly, true, || {
@@ -39912,8 +38263,6 @@ mod tests {
                     "owner-range MirrorOnly read must forward to a non-owner mirror"
                 );
 
-                // 4. Scatter SELECT, COUNT(*), and GROUP BY under MirrorOnly & MirrorBounded
-                //    match OwnerStrong 100% across all 3 ranges (0 owner legs!).
                 let expected_sum: i64 = (1..=18).map(|i| i * 10).sum();
                 for pref in [
                     ClusterReadPreference::MirrorOnly,
@@ -39963,8 +38312,6 @@ mod tests {
                     assert_eq!(total_sum, expected_sum);
                 }
 
-                // 5. Bounded-staleness fail-closed: when both mirrors of range `local_owned_range_id`
-                //    exceed max_lag_ms, MirrorBounded MUST fail closed (never hitting owner!).
                 coords_bg[0].set_mirror_lag_override_for_test(
                     "n2",
                     "b118b_items",
@@ -40019,7 +38366,6 @@ mod tests {
                     None,
                 );
 
-                // 6. Read-only cluster context fails closed on every write kind.
                 for write_sql in [
                     "INSERT INTO b118b_items (id, grp, amount) VALUES (999, 1, 9990)",
                     "UPDATE b118b_items SET amount = 1 WHERE id = 1",
@@ -40222,7 +38568,6 @@ mod tests {
                         .execute(QueryRequest::sql(sql, vec![]))
                 };
 
-                // Seed 12 rows (6 acme + 6 globex) as admin across all 3 ranges.
                 set_current_auth_principal(crate::auth::UserId::platform("root"), Role::Admin);
                 set_anonymous_request(false);
                 clear_current_tenant();
@@ -40239,8 +38584,6 @@ mod tests {
                     .expect("admin insert across cluster");
                 }
 
-                // 1. Authenticated Role::Read user for tenant 'acme' querying from n1 across
-                //    local AND remote ranges sees ONLY 'acme' rows AND MASKED emails!
                 set_current_auth_principal(
                     crate::auth::UserId::scoped("acme", "alice"),
                     Role::Read,
@@ -40266,12 +38609,10 @@ mod tests {
                     );
                 }
 
-                // COUNT(*) on protected collection MUST ALSO honor tenant RLS across all 3 nodes!
                 let alice_cnt = exec(0, "SELECT COUNT(*) AS c FROM b118b_secret_orders")
                     .expect("alice protected count(*)");
                 assert_eq!(alice_cnt.result.records[0].get("c"), Some(&Value::Integer(6)));
 
-                // Find a remote-owned acme key and verify single-key forward masks & scopes it.
                 let coll = CollectionId::new("b118b_secret_orders").unwrap();
                 let remote_acme_id = (1..=12i64)
                     .filter(|id| id % 2 == 0)
@@ -40301,7 +38642,6 @@ mod tests {
                     "remote single-key forward must mask email, got: {remote_email}"
                 );
 
-                // Cross-tenant point read on a remote-owned 'globex' key MUST return 0 rows!
                 let remote_globex_id = (1..=12i64)
                     .filter(|id| id % 2 == 1)
                     .find(|&id| {
@@ -40325,7 +38665,6 @@ mod tests {
                     "acme user must NEVER see globex rows on remote peer"
                 );
 
-                // 2. Admin sees unmasked emails on remote peers too.
                 set_current_auth_principal(crate::auth::UserId::platform("root"), Role::Admin);
                 set_current_tenant("acme".to_string());
                 let admin_point = exec(
@@ -40344,8 +38683,6 @@ mod tests {
                 clear_current_tenant();
                 set_anonymous_request(false);
 
-                // 3. Negative security controls on `handle_forward_query_with_auth`:
-                // 3a. Spoofed identity over unauthenticated channel (`peer_authenticated = false`) MUST FAIL CLOSED!
                 let spoof = coords_bg[0].handle_forward_query_with_auth(
                     ClusterForwardRequest {
                         sql: "SELECT id FROM b118b_secret_orders".into(),
@@ -40362,7 +38699,6 @@ mod tests {
                     "spoofed identity on unauth channel must fail closed: {spoof:?}"
                 );
 
-                // 3b. Invalid role MUST FAIL CLOSED!
                 let bad_role = coords_bg[0].handle_forward_query_with_auth(
                     ClusterForwardRequest {
                         sql: "SELECT id FROM b118b_secret_orders".into(),
@@ -40378,7 +38714,6 @@ mod tests {
                     "invalid role must fail closed: {bad_role:?}"
                 );
 
-                // 3c. Conflicting principal + anonymous_request MUST FAIL CLOSED!
                 let conflict = coords_bg[0].handle_forward_query_with_auth(
                     ClusterForwardRequest {
                         sql: "SELECT id FROM b118b_secret_orders".into(),
@@ -40392,7 +38727,6 @@ mod tests {
                 );
                 assert!(!conflict.ok, "conflicting auth+anon must fail closed");
 
-                // 3d. Protected collection with empty identity (even on authed channel!) MUST FAIL CLOSED (`B-103`)!
                 let no_ident = coords_bg[0].handle_forward_query_with_auth(
                     ClusterForwardRequest {
                         sql: "SELECT id FROM b118b_secret_orders".into(),
@@ -40406,7 +38740,6 @@ mod tests {
                     "blank identity on protected collection must fail closed: {no_ident:?}"
                 );
 
-                // 3e. Forwarded Role::Read attempting a write on target node MUST FAIL CLOSED!
                 let read_write = coords_bg[0].handle_forward_query_with_auth(
                     ClusterForwardRequest {
                         sql: format!(
@@ -40425,8 +38758,6 @@ mod tests {
                     "forwarded Role::Read must never execute writes: {read_write:?}"
                 );
 
-                // 3e2 (B-172). `source_ip` policies on the owner use the address the
-                //     ingress node saw, sent only over the authenticated channel.
                 {
                     use crate::auth::{policies::Policy, store::PrincipalRef, UserId};
                     use crate::runtime::execution_context::RequestPeerGuard;
@@ -40499,7 +38830,6 @@ mod tests {
                             authenticated,
                         )
                     };
-                    // The owner's own request address must not stand in for the client's.
                     let _peer = RequestPeerGuard::install(Some("10.0.0.7".parse().unwrap()));
                     let inside = forward("10.0.0.7", true);
                     assert!(inside.ok, "{inside:?}");
@@ -40519,8 +38849,6 @@ mod tests {
                     clear_current_tenant();
                 }
 
-                // 3f. Cluster WITHOUT shared_secret MUST STILL fail closed on ingress for
-                //     authenticated protected-collection queries touching remote ranges (`B-103`).
                 let unauth_rt = RedDBRuntime::in_memory().expect("unauth rt");
                 unauth_rt.set_auth_store(Arc::new(AuthStore::new(AuthConfig {
                     enabled: true,
@@ -40650,7 +38978,6 @@ mod tests {
             }
         };
 
-        // 1. Certified ORDER BY + LIMIT / OFFSET.
         let mut tq = parse_tq("SELECT id, score FROM t ORDER BY score DESC, id ASC LIMIT 10");
         let plan = plan_and_inject_scatter_sort_keys(&mut tq, false)
             .expect("plan")
@@ -40670,7 +38997,6 @@ mod tests {
             Some(50)
         );
 
-        // 2. Checked overflow fails closed.
         let mut tq_ovf = tq.clone();
         tq_ovf.offset = Some(u64::MAX - 5);
         assert_eq!(
@@ -40678,16 +39004,13 @@ mod tests {
             None
         );
 
-        // 3. Uncertified sort plan (`None` with non-empty ORDER BY) fails closed.
         assert_eq!(scatter_leg_topk_budget(&tq, None, tq.limit), None);
 
-        // The parser currently only supports FETCH ... ONLY.
         assert!(parse_multi("SELECT id FROM t ORDER BY id FETCH FIRST 5 ROWS WITH TIES").is_err());
 
         let any = parse_tq("SELECT id FROM t WHERE score > 3 LIMIT 5 OFFSET 7");
         assert_eq!(scatter_leg_topk_budget(&any, None, any.limit), Some(12));
 
-        // Set operations and windowed or grouped queries cannot be truncated locally.
         for bad_sql in [
             "SELECT DISTINCT score FROM t LIMIT 5",
             "SELECT COUNT(*) FROM t LIMIT 5",
@@ -40723,7 +39046,6 @@ mod tests {
                         .unwrap_or_else(|e| panic!("ingress {node}: {sql}: {e}"))
                 };
 
-                // Populate all three owners with repeated scores and explicit NULLs.
                 const ROWS: usize = 240;
                 for id in 1..=ROWS {
                     let score = if id % 15 == 0 {
@@ -40783,7 +39105,6 @@ mod tests {
                         }
                     }
 
-                    // Check the actual serialized replies before coordinator pagination.
                     let mut total = 0;
                     for coord in &coords {
                         let cuts = coord.owned_range_cuts_now(&cid);
@@ -40825,13 +39146,11 @@ mod tests {
                             .iter()
                             .any(|c| c.starts_with("__reddb_sort_key_")));
 
-                        // No secondary key: preserve exact leg order even for ties at K.
                         let tied = format!("SELECT {id}, score FROM {coll} ORDER BY score DESC");
                         let all_ties = leg(&tied);
                         let top_ties = leg(&format!("{tied} LIMIT 10"));
                         assert_eq!(pairs(&top_ties), &pairs(&all_ties)[..10]);
 
-                        // DISTINCT must retain the original ownership key and every candidate.
                         if coll == "bench_tbl" {
                             let distinct =
                                 "SELECT DISTINCT id, score FROM bench_tbl ORDER BY score DESC, id";

@@ -1,15 +1,3 @@
-//! Repair a database in which an older version stored `SECRET()` or
-//! `PASSWORD()` values as readable text.
-//!
-//! The source is only read. The repair works on a private copy, writes the
-//! records of that copy into a new folder and then deletes the copy. Freed
-//! pages and old logs stay behind with the source, so the new folder has
-//! neither.
-//!
-//! Nothing else changes the copy meanwhile: expired rows and old row versions
-//! are copied too, and the server removes them later as usual. The new folder
-//! gets its name only after its rows were counted.
-
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -32,11 +20,8 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Opens a database file without background work, read-only if the flag is set.
-/// A writable database also gets access to its vault.
 pub type OpenDatabase<'a> = &'a dyn Fn(&Path, bool) -> std::result::Result<RedDBRuntime, String>;
 
-/// Stored rows and current rows. The first number includes old row versions.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct RowCount {
     stored: u64,
@@ -45,13 +30,8 @@ struct RowCount {
 
 #[derive(Debug, Default)]
 pub struct SecretRepairReport {
-    /// Stored rows with readable secrets for each collection, including old
-    /// versions of a row.
     pub rows: BTreeMap<String, u64>,
-    /// Rows whose value is neither protected nor known to be plain text.
-    /// Somebody has to look at them, so the repair leaves them alone.
     pub unknown: BTreeMap<String, u64>,
-    /// Files of the new folder that still contain a marked value.
     pub files: Vec<PathBuf>,
 }
 
@@ -82,7 +62,6 @@ impl SecretRepairReport {
     }
 }
 
-/// What a stored entity holds. A row can hold both kinds.
 #[derive(Clone, Copy, Default)]
 struct Found {
     readable: bool,
@@ -108,13 +87,10 @@ impl Found {
     }
 }
 
-/// A hash from another product, such as `$2b$12$...`. Hashing it again would
-/// destroy it.
 fn looks_like_foreign_hash(text: &str) -> bool {
     text.starts_with('$') && text.matches('$').count() >= 3 && !is_password_hash(text)
 }
 
-/// Protected columns of a table, by name and by position.
 struct Columns(Vec<(String, Option<DataType>)>);
 
 impl Columns {
@@ -126,7 +102,6 @@ impl Columns {
         .and_then(|(_, data_type)| *data_type)
     }
 
-    /// Visit every value that can hold a secret.
     fn visit<E>(
         &self,
         entity: &mut UnifiedEntity,
@@ -198,7 +173,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// Count the rows of one collection and return the ones the repair changes.
     fn scan_plaintext_secrets(
         &self,
         collection: &str,
@@ -209,7 +183,6 @@ impl RedDBRuntime {
         let Some(manager) = self.db().store().get_collection(collection) else {
             return Ok(ids);
         };
-        // Changing a ledger row would break the hash chain.
         let ledger = self
             .db()
             .collection_contract_arc(collection)
@@ -234,8 +207,6 @@ impl RedDBRuntime {
         Ok(ids)
     }
 
-    /// Count the rows of every collection. The repair empties the query cache,
-    /// and a checkpoint rewrites the storage's own notes, so both are left out.
     fn count_stored_rows(&self) -> RedDBResult<BTreeMap<String, RowCount>> {
         let store = self.db().store();
         let mut counts = BTreeMap::new();
@@ -256,7 +227,6 @@ impl RedDBRuntime {
         Ok(counts)
     }
 
-    /// Count the rows with readable secrets. Never returns a value.
     pub fn plaintext_secret_report(&self) -> RedDBResult<SecretRepairReport> {
         let mut report = SecretRepairReport::default();
         for collection in self.db().store().list_collections() {
@@ -310,8 +280,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Encrypt or hash the readable secrets of every collection in place.
-    /// Old row versions change too, because they are stored in the same file.
     fn repair_plaintext_secrets(&self) -> RedDBResult<SecretRepairReport> {
         let store = self.db().store();
         let mut report = SecretRepairReport::default();
@@ -346,7 +314,6 @@ impl RedDBRuntime {
     }
 }
 
-/// The private copy holds readable secrets. Delete it on every way out.
 struct Stage(PathBuf);
 
 impl Drop for Stage {
@@ -368,8 +335,6 @@ fn copy_if_present(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Read `input` to its end or to the first marked value, plain or as hex.
-/// `packed` looks into the compressed data that starts at the given position.
 fn holds_marker(
     mut input: impl Read,
     mut packed: impl FnMut(u64) -> std::io::Result<bool>,
@@ -389,7 +354,6 @@ fn holds_marker(
             return Ok(true);
         }
         for (at, bytes) in buffer[..filled].windows(ZSTD_MAGIC.len()).enumerate() {
-            // The kept bytes were searched before, except for their end.
             if bytes == ZSTD_MAGIC && at + ZSTD_MAGIC.len() > kept && packed(start + at as u64)? {
                 return Ok(true);
             }
@@ -401,13 +365,11 @@ fn holds_marker(
     }
 }
 
-/// Also finds a marked value in compressed data, which a text search misses.
 fn file_holds_marker(path: &Path) -> std::io::Result<bool> {
     let mut file = File::open(path)?;
     holds_marker(File::open(path)?, |at| {
         file.seek(SeekFrom::Start(at))?;
         let packed = zstd::stream::read::Decoder::new(&mut file)?.single_frame();
-        // Other bytes can look like the start of compressed data.
         Ok(holds_marker(packed, |_| Ok(false)).unwrap_or(false))
     })
 }
@@ -427,8 +389,6 @@ fn files_with_marker(folder: &Path, found: &mut Vec<PathBuf>) -> std::io::Result
     Ok(())
 }
 
-/// Write a repaired copy of the closed database `source` into the new folder
-/// `destination`. The source does not change.
 pub fn repair_plaintext_secrets(
     source: &Path,
     destination: &Path,
@@ -451,8 +411,6 @@ pub fn repair_plaintext_secrets(
             .into());
         }
     }
-    // The caches and scratch files in here are rebuilt. A log or a store that
-    // this command does not know could hold rows, so it does not go on.
     let support = layout::support_dir_for(&source);
     if support.exists() {
         for entry in std::fs::read_dir(&support)? {
@@ -460,7 +418,6 @@ pub fn repair_plaintext_secrets(
             let known = ["credentials.v1", "logs", "snapshots", "tmp"]
                 .iter()
                 .any(|known| entry.file_name() == *known);
-            // Some layouts create folders that nothing uses, such as `indexes`.
             let empty =
                 || -> std::io::Result<bool> {
                     Ok(entry.file_type()?.is_dir()
@@ -475,8 +432,6 @@ pub fn repair_plaintext_secrets(
             }
         }
     }
-    // Nobody may write while the copy is made. The two file formats have their
-    // own locks.
     let _locks = if EmbeddedRdbArtifact::try_open_strict_manifest(&source).is_ok() {
         (Some(EmbeddedRdbWriterLock::acquire(&source)?), None)
     } else {
@@ -504,7 +459,6 @@ pub fn repair_plaintext_secrets(
     let stage = Stage(stage_dir);
     let copy = stage.0.join(name);
     std::fs::copy(&source, &copy)?;
-    // These logs can hold committed rows that are not in the pages yet.
     let (old_wal, new_wal) = (
         layout::unified_wal_path(&source),
         layout::unified_wal_path(&copy),
@@ -531,8 +485,6 @@ pub fn repair_plaintext_secrets(
     if runtime.db().options().background_work {
         return Err("the working copy must be opened without background work".into());
     }
-    // The result cache holds the text of queries. The new folder starts
-    // without it, and the server fills it again.
     runtime
         .db()
         .store()
@@ -551,8 +503,6 @@ pub fn repair_plaintext_secrets(
     }
     drop(runtime);
 
-    // This writes no freed page. The folder stays in the stage, which is
-    // deleted on an error, until its rows are counted.
     let finished = stage.0.join("finished");
     crate::storage::compact::compact_server_copy(&copy, &source, &finished)?;
     let written = open(&finished.join(name), true)?.count_stored_rows()?;
@@ -601,7 +551,6 @@ mod tests {
             ("hex", hex.clone().into_bytes()),
             ("packed", pack(&row)),
             ("packed-hex", pack(hex.as_bytes())),
-            // Not the start of compressed data, but it looks like it.
             ("after-false-start", [&ZSTD_MAGIC[..], &pack(&row)].concat()),
         ] {
             for before in [0, 5, block - 2, block + 7, 2 * block - 9] {

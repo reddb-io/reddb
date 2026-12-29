@@ -1,33 +1,16 @@
-//! Admission enforcement over the shared memory accounting pool.
-
 use crate::api::{RedDBError, RedDBResult};
 use crate::storage::memory_pools::{MemoryPool, MEMORY_POOLS};
 use crate::storage::unified::entity::UnifiedEntity;
 use reddb_types::Value;
 
-// Keep each replica's publication well inside the mutation journal, leaving
-// room for a large statement and writes between maintenance ticks without
-// growing cluster checkpoint pauses when the standalone journal cap rises.
 pub(super) const CLUSTER_DELTA_ROWS: usize = 2_048;
 const _: () =
     assert!(CLUSTER_DELTA_ROWS <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4);
-/// Steady-state burst row cap (`50%` of `CHECKPOINT_MUTATIONS_MAX = 8,192`) so
-/// continuous small-row bursts (`3-7 MiB` WAL) coalesce instead of triggering
-/// multi-second full publications every 2.5-5 s (`B-35b`).
 const CLUSTER_BURST_ROW_CAP_MAX: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
-/// Higher row safety ceiling during active cluster repair or post-checkpoint
-/// cooldown (`75%` of `CHECKPOINT_MUTATIONS_MAX = 12,288`): lets mirror repair
-/// finish unimpeded while keeping a 4,096-row safety buffer below
-/// `CHECKPOINT_MUTATIONS_MAX` so sparse delta publication never spills into
-/// full-table republish (`B-35b`).
 const CLUSTER_REPAIR_ROW_CAP_MAX: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 3 / 4;
 const CLUSTER_DELTA_WAL_BYTES: u64 = 256 * 1024 * 1024;
-/// Adaptive post-checkpoint cooldown (`max(10s, elapsed * 5)`, capped at `30s`)
-/// bounds `vault_publication_lock` duty cycle (`<= ~17%`) under continuous
-/// cluster writes while hard resource limits (`wal >= 256 MiB`, `large_delta`,
-/// `repair_row_cap`) still cut immediately (`B-35b`).
 const CLUSTER_CHECKPOINT_MIN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 const CLUSTER_CHECKPOINT_MAX_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 const CLUSTER_CHECKPOINT_COOLDOWN_DUTY_FACTOR: u32 = 5;
@@ -55,8 +38,6 @@ pub(super) fn cluster_checkpoint_cooldown(elapsed: std::time::Duration) -> std::
         )
 }
 
-/// Exact trigger classification logged on `'background checkpoint completed'`
-/// so standalone vs 3N cluster causes are 100% observable (`B-35b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BackgroundCheckpointSource {
     WalCap,
@@ -84,10 +65,6 @@ impl BackgroundCheckpointSource {
     }
 }
 
-// Use an eighth of the WAL cap (32 MiB at the normal row threshold) for large
-// rows so checkpoints stay well within the 30 s HTTP handler deadline even on
-// slow storage. Scale the first cut by the same node rank as the row trigger to
-// stagger catalog syncs (16 MiB to ~37 MiB across nodes).
 fn cluster_large_delta_bytes(threshold: usize) -> u64 {
     (CLUSTER_DELTA_WAL_BYTES / 8) * threshold as u64 / CLUSTER_DELTA_ROWS as u64
 }
@@ -100,8 +77,6 @@ struct ActiveCheckpointWindow {
     repair_deferred: bool,
 }
 
-/// Owned by the maintenance thread. Sampling the WAL also sees overwrites
-/// that do not advance the count of distinct rows. No clock on the write path.
 pub(super) struct ClusterCheckpointWindow {
     active: Option<ActiveCheckpointWindow>,
     cooldown_until: Option<std::time::Instant>,
@@ -156,13 +131,8 @@ impl ClusterCheckpointWindow {
         defer_row_cap: bool,
     ) -> Option<BackgroundCheckpointSource> {
         use std::time::Duration;
-        // Leave half the byte budget for the burst following the row trigger.
-        // Mixed receipts and attachments can otherwise exceed 200 MiB while
-        // the normal quiet window is still waiting for writes to stop.
         let large_delta = rows != 0
             && wal >= cluster_large_delta_bytes(threshold)
-            // Preserve a normal quiet window once the row trigger is met,
-            // unless the burst has already consumed half the WAL cap.
             && (rows < threshold || wal >= CLUSTER_DELTA_WAL_BYTES / 2)
             && wal / rows as u64 > CLUSTER_DELTA_WAL_BYTES / 2 / CLUSTER_DELTA_ROWS as u64;
         if rows < threshold && wal < CLUSTER_DELTA_WAL_BYTES && !large_delta {
@@ -184,8 +154,6 @@ impl ClusterCheckpointWindow {
             repair_deferred: false,
         });
         let age = now.duration_since(active.first);
-        // The first heartbeat can precede the first backfill. Remember the
-        // outage until this window drains, even if the age cap falls in that gap.
         let effective_repairing = repairing || defer_row_cap;
         active.repair_deferred |= effective_repairing;
         if active.wal != wal || quiet.is_none() || effective_repairing {
@@ -193,22 +161,12 @@ impl ClusterCheckpointWindow {
             active.wal = wal;
         }
 
-        // 1. Hard WAL byte cap (`256 MiB`) always fires immediately.
         if wal >= CLUSTER_DELTA_WAL_BYTES {
             return Some(BackgroundCheckpointSource::WalCap);
         }
-        // 2. Large-row / attachment delta cuts early unless repair is deferring it.
         if large_delta && !active.repair_deferred {
             return Some(BackgroundCheckpointSource::LargeDelta);
         }
-        // 3. Hard sparse-delta row safety ceiling (`<= 75%` of CHECKPOINT_MUTATIONS_MAX)
-        //    fires during normal bursts so live OLTP publications stay sparse.
-        //    While a cluster range is degraded/under-replicated (`B-37` Pt 2) or
-        //    a receiving node is actively installing range snapshots (`B-37`),
-        //    defer `RowCap` / `RepairRowCap` / `AgeCap` on owners, surviving hot
-        //    mirrors, AND receivers until recovery converges (or hard `WalCap` /
-        //    critical memory pressure fires) so mirror acks & snapshot backfills
-        //    never stall behind multi-second `vault_publication_lock` checkpoints.
         let repair_row_cap = cluster_repair_row_cap(threshold);
         if !defer_row_cap && rows >= repair_row_cap {
             return Some(
@@ -219,22 +177,16 @@ impl ClusterCheckpointWindow {
                 },
             );
         }
-        // 4. Pace non-critical background checkpoints after a recent publication
-        //    so slow multi-collection pauses cannot storm every 2.5-5 s at 3-7 MB WAL.
         if in_cooldown || defer_row_cap {
             return None;
         }
-        // 5. Normal continuous-burst row cap (`4x threshold`, <= 8,192 rows) fires
-        //    when not actively repairing (under repair we hold up to `repair_row_cap`).
         let normal_row_cap = cluster_normal_row_cap(threshold);
         if !active.repair_deferred && !effective_repairing && rows >= normal_row_cap {
             return Some(BackgroundCheckpointSource::RowCap);
         }
-        // 6. Idle cluster quiet window.
         if quiet.is_some_and(|period| now.duration_since(active.changed) >= period) {
             return Some(BackgroundCheckpointSource::QuietWindow);
         }
-        // 7. Bounded age cap (`30s` normal, `60s` while repair-deferred).
         if rows >= threshold
             && age >= Duration::from_secs(if active.repair_deferred { 60 } else { 30 })
         {
@@ -257,8 +209,6 @@ impl ClusterCheckpointWindow {
     }
 }
 
-/// Reservations stay charged until a sample taken after their operation finishes.
-/// Its mutex is held for these numbers only, never while the pools are counted.
 #[derive(Debug, Default)]
 pub(super) struct MemoryReservations {
     pub(super) reserved_bytes: u64,
@@ -267,9 +217,6 @@ pub(super) struct MemoryReservations {
     pub(super) samples: usize,
 }
 
-/// Keep this guard through all storage/index writes, including failure cleanup.
-/// Dropping it does not sample storage or immediately return headroom: an error
-/// or panic can leave resident allocations behind.
 #[derive(Debug)]
 #[must_use = "hold the reservation until the operation finishes"]
 pub(crate) struct MemoryReservation<'runtime> {
@@ -277,23 +224,17 @@ pub(crate) struct MemoryReservation<'runtime> {
     bytes: u64,
 }
 
-/// Ownership may cross the DML callback until its captured WAL is published.
 pub(super) struct OwnedMemoryReservation {
     runtime: crate::RedDBRuntime,
     bytes: u64,
 }
 
-/// Unlike mutation reservations, these bytes have exactly one owned allocation
-/// and can be returned immediately after that allocation is freed. Keep only
-/// the accounting Arc: a queued response must not retain the entire runtime.
 pub(crate) struct QueryBufferReservation {
     accounting: std::sync::Arc<crate::storage::memory_pools::MemoryAccounting>,
     bytes: u64,
 }
 
 impl QueryBufferReservation {
-    /// Grow a live executor workspace using only the shared admission ledger.
-    /// The caller samples outside storage locks and reserves before allocation.
     pub(super) fn try_grow(&mut self, additional: usize) -> bool {
         let Ok(additional) = u64::try_from(additional) else {
             return false;
@@ -308,7 +249,6 @@ impl QueryBufferReservation {
         true
     }
 
-    /// Release scratch that has been freed, retaining the charge for live owners.
     pub(super) fn shrink_to(&mut self, retained_bytes: usize) {
         let retained_bytes = u64::try_from(retained_bytes)
             .expect("invariant: a smaller reservation fits the original byte counter");
@@ -360,8 +300,6 @@ impl Drop for MemoryReservation<'_> {
     }
 }
 
-/// Amortize pool sampling across small post-images while keeping every byte
-/// reserved before publication. At most one quantum of unused slack is held.
 pub(super) struct MutationMemoryReservations<'runtime> {
     runtime: &'runtime crate::RedDBRuntime,
     guards: Vec<MemoryReservation<'runtime>>,
@@ -395,8 +333,6 @@ impl<'runtime> MutationMemoryReservations<'runtime> {
         const RESERVATION_QUANTUM_BYTES: u64 = 64 * 1024;
         if growth > self.available_bytes {
             let needed = growth - self.available_bytes;
-            // Extra slack is optional. If it does not fit, apply the ordinary
-            // reclamation/denial path only to the bytes this mutation needs.
             let guard = match self
                 .runtime
                 .try_reserve_memory_growth(needed.max(RESERVATION_QUANTUM_BYTES))
@@ -431,15 +367,12 @@ pub(super) enum CheckpointBoundary {
     Growth,
 }
 
-/// How long a statement waits for checkpoints by volume before it goes on.
 const VOLUME_CHECKPOINT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_PRESSURE_TICKS: usize = 64;
 const FIELD_BASE_BYTES: u64 = 64;
 const INDEX_ENTRY_BYTES: u64 = 96;
 
 impl crate::RedDBRuntime {
-    /// Takes no lock while there is plenty of room, and counts every pool
-    /// first when there is not.
     pub(super) fn try_reserve_query_buffer(&self, bytes: usize) -> Option<QueryBufferReservation> {
         if !self.last_count_will_do(bytes as u64) {
             self.refresh_memory_accounting();
@@ -447,9 +380,6 @@ impl crate::RedDBRuntime {
         self.try_reserve_query_buffer_from_sample(bytes)
     }
 
-    /// The same for small materialized read results (`<= 64 KiB`): with little
-    /// room they take no lock either when no storage/index/cache/DDL state has
-    /// changed since the last count and no mutation reservations are pending.
     pub(super) fn try_reserve_query_buffer_for_result(
         &self,
         bytes: usize,
@@ -466,9 +396,6 @@ impl crate::RedDBRuntime {
         self.try_reserve_query_buffer(bytes)
     }
 
-    /// For storage callbacks after their caller has sampled outside the scan.
-    /// The ledger includes all concurrent query owners and mutation reservations;
-    /// it never waits for storage or the sampler/publication mutex.
     pub(super) fn try_reserve_query_buffer_from_sample(
         &self,
         bytes: usize,
@@ -507,9 +434,6 @@ impl crate::RedDBRuntime {
         )
     }
 
-    /// Reserves the memory of one new row version for the short way of an
-    /// `UPDATE`. `None`: it does not fit, so the caller takes the long way,
-    /// which frees memory first or refuses the statement.
     pub(super) fn try_reserve_new_version(
         &self,
         collection: &str,
@@ -544,9 +468,6 @@ impl crate::RedDBRuntime {
             }
             _ => 0,
         };
-        // Reserve the full replacement, including in-place PATCH: the old
-        // payload remains resident until publication and another writer may
-        // replace it before we do. A stale pre-image must never grant credit.
         let index_growth = self
             .index_store_ref()
             .estimate_update_growth(collection, before, entity, versioned);
@@ -619,9 +540,6 @@ impl crate::RedDBRuntime {
 }
 
 thread_local! {
-    /// Active target collection for the current SQL DML statement so indirect
-    /// `checkpoint_before_statement()` calls inside `mvcc_lifecycle.rs` pace
-    /// strictly against the collection being written (`B-114c`).
     static ACTIVE_WRITE_COLLECTION: std::cell::RefCell<Option<ActiveWrite>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -629,8 +547,6 @@ thread_local! {
 struct ActiveWrite {
     runtime: usize,
     collection: String,
-    /// Rows the statement is about to insert, 0 if it does not know them or
-    /// has asked for room already.
     rows: usize,
 }
 
@@ -647,18 +563,11 @@ impl Drop for ActiveWriteCollectionGuard {
     }
 }
 
-/// Target collection scope for per-collection volume-delta pacing (`B-114c`).
 #[derive(Debug, Clone, Copy)]
 pub(super) enum WritePaceScope<'a> {
-    /// Statement mutates no collection (e.g. `BEGIN`): never pace behind an
-    /// unrelated collection's in-flight volume delta.
     None,
-    /// Statement mutates one known collection.
     Collection(&'a str),
-    /// Transaction commit mutated this set of collections.
     Collections(&'a [String]),
-    /// Caller could not identify a specific collection; conservatively pace
-    /// behind any in-flight collection nearing `DELTA_HANDOFF_HEADROOM_LIMIT`.
     Any,
 }
 
@@ -683,8 +592,6 @@ impl crate::RedDBRuntime {
         f()
     }
 
-    /// Names the collection the statement of this thread writes to, and the
-    /// rows it is about to insert, until the guard is dropped.
     pub(super) fn begin_active_write(
         &self,
         collection: &str,
@@ -694,7 +601,6 @@ impl crate::RedDBRuntime {
         let write = ActiveWrite {
             runtime: std::sync::Arc::as_ptr(&self.inner) as usize,
             collection: collection.to_owned(),
-            // It must not wait for the statement around it.
             rows: if announced.inside_one_with_rows() {
                 0
             } else {
@@ -707,9 +613,6 @@ impl crate::RedDBRuntime {
         }
     }
 
-    /// The rows to announce for the statement of this thread, if they are
-    /// enough to count. Only once: a batch of keys asks again for each of its
-    /// pairs, and holds the locks of all of them by then.
     fn take_rows_to_announce(&self) -> Option<(String, usize)> {
         ACTIVE_WRITE_COLLECTION.with(|cell| {
             cell.borrow_mut()
@@ -722,13 +625,6 @@ impl crate::RedDBRuntime {
         })
     }
 
-    /// Drain before admitting a new mutation, never after acknowledging it or
-    /// inside an unfinished WAL capture. Keep checkpoint workspace below the
-    /// shared ceiling by starting at three quarters of the resident arena share.
-    /// A checkpoint is also taken here when a large collection's changes are
-    /// about to outgrow a delta.
-    /// Before an autocommit statement: a checkpoint may be due by memory or
-    /// by write volume.
     pub(crate) fn checkpoint_before_statement(&self) -> RedDBResult<()> {
         self.checkpoint_when_due(0, CheckpointBoundary::Statement)
     }
@@ -740,25 +636,14 @@ impl crate::RedDBRuntime {
         self.checkpoint_when_due_for(0, CheckpointBoundary::Statement, Some(scope))
     }
 
-    /// After an explicit transaction `COMMIT` completes (with `current_xid()`
-    /// cleared and `vault_publication_lock` released): sample live segment
-    /// bytes directly and enforce resident-memory or volume publication so
-    /// `BEGIN ... INSERT ... COMMIT` loops page to disk under a memory cap
-    /// instead of bypassing statement-boundary checkpoints (`B-46b`).
     pub(super) fn checkpoint_after_commit_for(&self, scope: WritePaceScope<'_>) -> RedDBResult<()> {
         self.checkpoint_when_due_for(0, CheckpointBoundary::PostCommit, Some(scope))
     }
 
-    /// Before `BEGIN READ ONLY`: enforce memory-pressure eviction only (never
-    /// triggering a write-volume checkpoint on a read-only transaction).
     pub(super) fn checkpoint_memory_pressure_only(&self) -> RedDBResult<()> {
         self.checkpoint_when_due_for(0, CheckpointBoundary::Growth, Some(WritePaceScope::None))
     }
 
-    /// While a statement admits the growth of its own rows: by memory only.
-    /// By volume there too, one UPDATE of 24,000 rows took six checkpoints
-    /// between its chunks: 24 s instead of 10.6, with every other writer
-    /// held through each of them.
     pub(super) fn drain_committed_writes_under_pressure(
         &self,
         growth_bytes: u64,
@@ -784,9 +669,6 @@ impl crate::RedDBRuntime {
         if self.inner.db.snapshot().options().read_only
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || !store.is_paged()
-            // A preflighted bulk UPDATE keeps the reentrant publication lock
-            // across its durable chunks. Only the boundary before the next
-            // capture can checkpoint under that lock, never row admission.
             || (boundary != CheckpointBoundary::LargeUpdateChunk
                 && store.vault_publication_lock.is_owned_by_current_thread())
             || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
@@ -811,13 +693,10 @@ impl crate::RedDBRuntime {
         };
         let left = || deadline.saturating_duration_since(std::time::Instant::now());
         loop {
-            // Before the changed rows are counted: a checkpoint that ends after
-            // that has made room, and is not one to go on without.
             let saved = store.saved_point(&collection);
             if store.admit_rows(&collection, rows, left()) {
                 break;
             }
-            // No room, and no checkpoint on its way that makes some.
             let without_room = Some((collection.as_str(), rows, &saved));
             if !left().is_zero() {
                 self.take_checkpoint_when_due(
@@ -829,12 +708,7 @@ impl crate::RedDBRuntime {
                     without_room,
                 )?;
             }
-            // One that another statement takes itself is seen only by this
-            // lock, which this statement needs next in any case.
             drop(store.vault_publication_lock.try_lock_for(left()));
-            // Others may have used the room a checkpoint made, so it asks
-            // again after each. If none can be taken the statement goes on, as
-            // one without a checkpoint to wait for always did.
             if left().is_zero() || !store.checkpoint_makes_room(&collection, &saved) {
                 if !store.admit_rows(&collection, rows, std::time::Duration::ZERO) {
                     store.announce_rows_without_room(&collection, rows);
@@ -847,8 +721,6 @@ impl crate::RedDBRuntime {
         Ok(())
     }
 
-    /// `without_room` is a collection that has no room for the rows a
-    /// statement is about to insert.
     fn take_checkpoint_when_due(
         &self,
         store: &std::sync::Arc<crate::storage::UnifiedStore>,
@@ -859,8 +731,6 @@ impl crate::RedDBRuntime {
         without_room: Option<(&str, usize, &crate::storage::unified::store::SavedPoint)>,
     ) -> RedDBResult<()> {
         let left = || deadline.saturating_duration_since(std::time::Instant::now());
-        // Resolve the implicit SQL target only if a worker actually needs pacing.
-        // A nested call on a different runtime must not inherit this target.
         let touches = |name: &str| {
             if let Some(scope) = explicit_scope {
                 return scope.matches(name);
@@ -876,7 +746,6 @@ impl crate::RedDBRuntime {
             boundary,
             CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
         ) {
-            // Check every statement, including those between volume samples.
             store.pace_in_flight_volume_deltas(touches, left());
         }
         let threshold = store
@@ -885,11 +754,6 @@ impl crate::RedDBRuntime {
             .map(|limit| self.memory_accounting().working_set_target(limit))
             .map(|limit| limit.saturating_sub(limit / 4));
         let segment_used = if boundary == CheckpointBoundary::PostCommit {
-            // Explicit transactions skip per-statement checkpoints while
-            // `current_xid().is_some()`, so cached `SegmentArena` accounting
-            // can lag behind the batch just committed. Add what is booked, or
-            // sample the live segment bytes, so transactional bulk loads page
-            // out before exceeding `resident_memory_bytes_max` (`B-46b`).
             threshold.map_or(0, |threshold| {
                 self.segment_bytes_below(threshold, growth_bytes)
             })
@@ -899,16 +763,8 @@ impl crate::RedDBRuntime {
         };
         let projected_segment = segment_used.saturating_add(growth_bytes);
         let memory = threshold.is_some_and(|threshold| projected_segment >= threshold);
-        // Under tight memory budgets (e.g. `256 MiB`) with large rows (`8 KiB`),
-        // handing off an asynchronous off-lock volume checkpoint once `SegmentArena`
-        // already exceeds 1/3 of the memory-pressure threshold lets concurrent
-        // writers keep growing `SegmentArena` while the background worker allocates
-        // an off-lock staging buffer, risking container OOM. Fall back to inline
-        // synchronous publication in that regime while keeping `>= 1 GiB` servers
-        // and small-row edge deltas 100% off-lock.
         let tight_memory_headroom =
             threshold.is_some_and(|threshold| projected_segment >= threshold / 3);
-        // By volume too: see `collection_outgrowing_its_delta`.
         let mut outgrowing = if memory || boundary == CheckpointBoundary::Growth {
             None
         } else if let Some((collection, ..)) = without_room {
@@ -919,16 +775,6 @@ impl crate::RedDBRuntime {
         if !memory && outgrowing.is_none() {
             return Ok(());
         }
-        // `M-14` Stage 1 & `c3`: for volume-only, eligible local publications
-        // (both initial first publication and post-publication sparse deltas),
-        // hand off coalesced intent to the off-lock publication worker BEFORE
-        // acquiring `vault_publication_lock`. The worker runs in normal
-        // checkpoint lock order so `prepare_paced_primary` stages initial bases
-        // OR pre-verifies/pre-sorts sparse cold deltas off-lock instead of
-        // stalling foreground writers.
-        // Memory-critical, WAL-limit, tight-headroom, explicit durability,
-        // shutdown, archive, remote-backend, and cluster-repair paths stay
-        // authoritative inline.
         let eligible_off_lock_volume = !memory
             && !tight_memory_headroom
             && matches!(
@@ -967,11 +813,6 @@ impl crate::RedDBRuntime {
                     if trigger.headroom_critical
                         && store.is_volume_delta_in_flight(&trigger.collection)
                     {
-                        // Background worker is already preparing/applying this
-                        // collection's delta; pace ONLY writers targeting this
-                        // collection so concurrent bursts never outrun
-                        // `CHECKPOINT_MUTATIONS_MAX` while unrelated
-                        // collections remain unblocked (`B-114c`).
                         let collection = trigger.collection.clone();
                         drop(trigger);
                         if touches(&collection) {
@@ -992,15 +833,11 @@ impl crate::RedDBRuntime {
                                 }
                             },
                             Err(returned_trigger) => {
-                                // Already claimed concurrently — coalesced.
                                 drop(returned_trigger);
                                 return Ok(());
                             }
                         }
                     }
-                    // Headroom critical with no worker in flight (e.g. WAL
-                    // references nearly full or burst jumped past limit):
-                    // keep trigger for immediate inline checkpoint.
                     outgrowing = Some(trigger);
                     store.note_volume_delta_inline_fallback();
                 }
@@ -1008,10 +845,6 @@ impl crate::RedDBRuntime {
                 store.note_volume_delta_inline_fallback();
             }
         }
-        // The gate before the fence, as in every other checkpoint. With the
-        // fence first, the statements inside the gate wait for this checkpoint
-        // to give the fence back, and it waits for them to leave. A caller at
-        // one of these boundaries holds no lock a statement could wait for.
         let _admission = if matches!(
             boundary,
             CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
@@ -1026,10 +859,6 @@ impl crate::RedDBRuntime {
                 boundary,
                 CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
             ) {
-            // Hard memory-pressure boundary with zero row/index locks held:
-            // wait briefly for an in-flight checkpoint instead of letting
-            // concurrent bulk-loading writers sprint past `resident_memory_bytes_max`
-            // into container OOM while another thread is already evicting segments.
             let Some(guard) = store
                 .vault_publication_lock
                 .try_lock_for(std::time::Duration::from_secs(10))
@@ -1038,8 +867,6 @@ impl crate::RedDBRuntime {
             };
             guard
         } else if let Some((collection, rows, saved)) = without_room {
-            // No row or index lock is held here either. Another statement may
-            // have taken the checkpoint in the meantime.
             let Some(guard) = store.vault_publication_lock.try_lock_for(left()) else {
                 return Ok(());
             };
@@ -1050,10 +877,6 @@ impl crate::RedDBRuntime {
             }
             guard
         } else {
-            // Never wait while a caller may hold row/index locks or on volume-only
-            // triggers. If `outgrowing` is a first-publication trigger, dropping
-            // it without `mark_started()` records bounded busy backoff instead
-            // of a 30s lockout.
             let Some(guard) = store.vault_publication_lock.try_lock() else {
                 return Ok(());
             };
@@ -1100,11 +923,6 @@ impl crate::RedDBRuntime {
             }
             (None, None) => return Ok(()),
         }
-        // A checkpoint by volume may leave a table a scan holds for later,
-        // as a periodic one may: copying it would hold this statement and
-        // every other writer for the whole table. One by memory pressure may
-        // not: it is taken to make resident rows evictable, and a deferred
-        // table keeps every changed row resident and its WAL uncut.
         #[cfg(test)]
         if let Some((collection, ..)) = without_room {
             store.note_room_event(collection, "takes the checkpoint itself");
@@ -1120,11 +938,6 @@ impl crate::RedDBRuntime {
         drop(_admission);
         drop(_outer_timing);
         if result.is_ok() && (!by_volume || tight_memory_headroom) {
-            // Memory-pressure or tight-headroom checkpoint evicted resident
-            // segments to disk: refresh `SegmentArena` immediately so the next
-            // statement sees the reclaimed headroom, and nudge the allocator
-            // (`mi_collect` / `malloc_trim`) off-lock so freed arenas return to
-            // the OS cgroup without waiting for the 5 s background pressure timer.
             self.refresh_memory_accounting();
             let accounting = self.memory_accounting();
             super::allocator_pressure::release_unused_pages_now(
@@ -1161,10 +974,6 @@ impl crate::RedDBRuntime {
         self.checkpoint_local_with_options(deferral, None, true, on_cut_complete)
     }
 
-    /// Execute coalesced volume-only first publication on the background worker
-    /// in normal checkpoint lock order (NO outer `vault_publication_lock` held),
-    /// allowing `prepare_paced_primary` to stage the initial base + indexes
-    /// off-lock (`M-14` Stage 1).
     pub(super) fn execute_off_lock_first_publication(
         &self,
         handoffs: Vec<crate::storage::unified::store::FirstPublicationHandoff>,
@@ -1252,10 +1061,6 @@ impl crate::RedDBRuntime {
         }
     }
 
-    /// Execute coalesced volume-only post-publication sparse deltas on the
-    /// background worker in normal checkpoint lock order (NO outer
-    /// `vault_publication_lock` held), allowing `prepare_paced_primary` to
-    /// pre-verify WAL images and pre-sort/probe index postings off-lock (`M-14` `c3`).
     pub(super) fn execute_off_lock_volume_delta(
         &self,
         handoffs: Vec<crate::storage::unified::store::VolumeDeltaHandoff>,
@@ -1288,11 +1093,6 @@ impl crate::RedDBRuntime {
             }
             self.remove_dead_versions_before_checkpoint(&handoff.collection);
         }
-        // Release the `VolumeDeltaHandoff` leases inside `finish_cut()` as soon
-        // as the paged snapshot commits and `vault_publication_lock` unlocks —
-        // BEFORE post-cut cleanup, memory accounting refresh, or allocator trim
-        // (`B-78d`). If the checkpoint fails before the cut, the `Option` still
-        // holds the handoffs and drops them cleanly with `completed = false`.
         let mut active_handoffs = Some(handoffs);
         let started = std::time::Instant::now();
         if let Err(error) = self.checkpoint_for_volume_delta(|| {
@@ -1362,7 +1162,6 @@ impl crate::RedDBRuntime {
         }
     }
 
-    /// Whether cluster membership/mirror repair is actively running on this node.
     #[cfg(not(target_family = "wasm"))]
     pub(super) fn cluster_repair_active(&self) -> bool {
         self.cluster_coordinator().is_some_and(|coord| {
@@ -1375,9 +1174,6 @@ impl crate::RedDBRuntime {
         false
     }
 
-    /// Whether this node is actively receiving/installing range snapshots OR
-    /// observes any degraded/under-replicated range in the cluster catalog
-    /// (`B-37` + `B-37` Part 2).
     #[cfg(not(target_family = "wasm"))]
     pub(super) fn cluster_degraded_or_installing_active(&self) -> bool {
         self.cluster_coordinator().is_some_and(|coord| {
@@ -1390,8 +1186,6 @@ impl crate::RedDBRuntime {
         false
     }
 
-    /// Run on the runtime's single maintenance worker. Enter through normal
-    /// checkpoint admission, with no statement, range or publication lock held.
     pub(super) fn checkpoint_pending_delta(&self, threshold: usize) -> RedDBResult<bool> {
         self.checkpoint_delta_if_due(
             threshold,
@@ -1402,9 +1196,6 @@ impl crate::RedDBRuntime {
         )
     }
 
-    /// Proactive allocator-pressure checkpoint requiring a meaningful pending
-    /// delta (`threshold` rows OR `wal_limit` bytes) so static `IndexMemory`
-    /// never loops 1-row background checkpoints every 5 s (`B-35b`).
     pub(super) fn checkpoint_pending_delta_proactive(
         &self,
         threshold: usize,
@@ -1419,8 +1210,6 @@ impl crate::RedDBRuntime {
         )
     }
 
-    /// Critical / near-OOM allocator-pressure checkpoint: fires immediately at
-    /// `threshold` rows regardless of cluster quiescence or repair (`B-35b`).
     pub(super) fn checkpoint_pending_delta_critical(&self, threshold: usize) -> RedDBResult<bool> {
         self.checkpoint_delta_if_due(
             threshold,
@@ -1525,8 +1314,6 @@ impl crate::RedDBRuntime {
         &self,
         growth_bytes: u64,
     ) -> Option<MemoryReservation<'_>> {
-        // The rows of completed writes are booked twice at most until the next
-        // count, so a lot of them asks for one.
         let uncounted = self.inner.memory_reservations.lock().completed_bytes;
         if uncounted > self.memory_accounting().budget().resolved_bytes / 64
             || !self.last_count_will_do(growth_bytes)
@@ -1683,8 +1470,6 @@ pub(crate) fn estimate_index_growth_for_entities(
     estimate_index_growth_iter(rows.iter().map(|(_, fields)| fields.as_slice()), columns)
 }
 
-/// Streaming equivalent of [`estimate_index_growth_for_entities`] for one
-/// entity's projected column values (no `Vec<(String, Value)>` materialization).
 #[inline]
 pub(crate) fn estimate_index_entry_growth_values<'a>(
     values: impl IntoIterator<Item = &'a Value>,
@@ -1802,9 +1587,9 @@ mod tests {
             )
         };
         assert!(!ready(0, false));
-        assert!(!ready(29900, true)); // Member still missing.
-        assert!(!ready(30060, false)); // Heartbeat, no transfer yet.
-        assert!(!ready(30180, true)); // First transfer.
+        assert!(!ready(29900, true));
+        assert!(!ready(30060, false));
+        assert!(!ready(30180, true));
         assert!(!ready(32429, false));
         assert!(ready(32430, false));
     }
@@ -1818,15 +1603,11 @@ mod tests {
         };
         let first = CLUSTER_DELTA_ROWS / 2;
         let mib = 1024 * 1024;
-        // Continuous writes. None of the nodes should have had to accumulate
-        // 64+ MiB on slow storage where large-row checkpoints threaten the 30 s
-        // HTTP handler deadline.
         assert!(!ready(first, 160, 16 * mib - 1));
         assert!(ready(first, 160, 16 * mib));
         assert!(!ready(CLUSTER_DELTA_ROWS, 160, 16 * mib));
         assert!(ready(CLUSTER_DELTA_ROWS, 320, 32 * mib));
         assert!(ready(first, 1278, 225_663_863));
-        // The lower sampling limit must not admit ordinary rows or an empty WAL delta.
         assert!(!ready(first, 256, 16 * mib));
         assert!(!ready(first, 0, 16 * mib));
     }
@@ -1848,11 +1629,7 @@ mod tests {
         assert!(!ready(440, cut - 1));
         assert!(ready(440, cut));
         assert!(!ready(512, cut));
-        // 100 KiB receipt batches (~370 rows) cut by 32 MiB instead of accumulating
-        // past 64 MiB and stalling overlapping writers past the 30 s HTTP deadline.
         assert!(ready(320, cut));
-        // Samples from the two checkpoints overlapping the 100 kB receipt
-        // timeout and the 200 kB document timeout, respectively.
         assert!(ready(2881, 216_232_461));
         assert!(ready(2309, 223_483_732));
     }
@@ -1895,8 +1672,6 @@ mod tests {
             .unwrap();
         rt.checkpoint().unwrap();
 
-        // Scale down the row trigger so one incompressible attachment crosses
-        // the byte trigger without writing a large fixture.
         let mut state = 0x1234_5678_u32;
         let text: String = (0..512 * 1024)
             .map(|_| {
@@ -1948,7 +1723,6 @@ mod tests {
             .unwrap();
         }
 
-        // Use the current WAL size as a small, exact limit for the storage check.
         let store = rt.db().store();
         let (rows, wal) = store.checkpoint_delta_progress(0, None).unwrap();
         assert!(rows < CLUSTER_DELTA_ROWS && wal > 0);
@@ -1996,8 +1770,6 @@ mod tests {
             eval(32250, false, threshold, 1),
             Some(BackgroundCheckpointSource::QuietWindow)
         );
-        // Active repair defers mid-burst row counts (e.g. 3,072 rows at small WAL)
-        // but still honors hard sparse-delta row and WAL resource ceilings.
         assert_eq!(eval(33000, true, repair_cap - 1, 5 * 1024 * 1024), None);
         assert_eq!(
             eval(33000, true, repair_cap, 1),
@@ -2068,13 +1840,11 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let start = Instant::now();
-        let threshold = CLUSTER_DELTA_ROWS; // 2,048 steady-state
-        let normal_cap = cluster_normal_row_cap(threshold); // 8,192
-        let repair_cap = cluster_repair_row_cap(threshold); // 12,288
+        let threshold = CLUSTER_DELTA_ROWS;
+        let normal_cap = cluster_normal_row_cap(threshold);
+        let repair_cap = cluster_repair_row_cap(threshold);
         let mut pending = None;
 
-        // Reproduce Slot 12B reddb-node-2: 3,072-7,500 rows at 3.1-7.1 MB WAL
-        // under continuous writes (`quiet = None`) must NOT fire every 2.5-5 s.
         assert_eq!(
             ClusterCheckpointWindow::evaluate(
                 &mut pending,
@@ -2099,7 +1869,6 @@ mod tests {
             ),
             None
         );
-        // Reaching the 50% sparse-delta burst cap (8,192 rows) fires RowCap when healthy.
         assert_eq!(
             ClusterCheckpointWindow::evaluate(
                 &mut pending,
@@ -2113,8 +1882,6 @@ mod tests {
             Some(BackgroundCheckpointSource::RowCap)
         );
 
-        // During active repair, even 8,192 rows defers to let mirror catch-up finish,
-        // cutting only at the 75% sparse-delta safety ceiling (12,288 rows) or 256 MiB WAL.
         let mut repair_pending = None;
         assert_eq!(
             ClusterCheckpointWindow::evaluate(
@@ -2168,7 +1935,6 @@ mod tests {
         let normal_cap = cluster_normal_row_cap(threshold);
         let repair_cap = cluster_repair_row_cap(threshold);
 
-        // A 2,237 ms publication sets an 11,185 ms adaptive cooldown (duty cycle <= ~17%).
         let slow_elapsed = Duration::from_millis(2_237);
         let cooldown = cluster_checkpoint_cooldown(slow_elapsed);
         assert_eq!(cooldown, Duration::from_millis(11_185));
@@ -2176,7 +1942,6 @@ mod tests {
         let mut pending = None;
         ClusterCheckpointWindow::record_completed(&mut pending, t0, slow_elapsed);
 
-        // At +3s and +8s (inside cooldown): small-WAL bursts and quiet ticks defer.
         assert_eq!(
             ClusterCheckpointWindow::evaluate(
                 &mut pending,
@@ -2202,7 +1967,6 @@ mod tests {
             None
         );
 
-        // Hard safety limits STILL cut immediately inside cooldown.
         assert_eq!(
             ClusterCheckpointWindow::evaluate(
                 &mut pending,
@@ -2240,7 +2004,6 @@ mod tests {
             Some(BackgroundCheckpointSource::LargeDelta)
         );
 
-        // Once cooldown expires (+12s), normal RowCap fires cleanly again.
         assert_eq!(
             ClusterCheckpointWindow::evaluate(
                 &mut pending,
@@ -2264,9 +2027,6 @@ mod tests {
         let t0 = Instant::now();
         let mut pending = None;
 
-        // While a receiving node is installing range snapshots (`snapshot_installing = true`),
-        // a single range reset+install exceeding `repair_row_cap` (18,000 rows, 178 MiB WAL)
-        // MUST defer instead of storming full-collection republishes every 4 s (`B-37`).
         assert_eq!(
             ClusterCheckpointWindow::evaluate_with_snapshot_install(
                 &mut pending,
@@ -2280,7 +2040,6 @@ mod tests {
             ),
             None
         );
-        // Age cap also remains deferred while snapshot installs are actively progressing.
         assert_eq!(
             ClusterCheckpointWindow::evaluate_with_snapshot_install(
                 &mut pending,
@@ -2294,7 +2053,6 @@ mod tests {
             ),
             None
         );
-        // Hard WAL byte cap (`256 MiB`) STILL fires immediately even mid-install.
         assert_eq!(
             ClusterCheckpointWindow::evaluate_with_snapshot_install(
                 &mut pending,
@@ -2308,8 +2066,6 @@ mod tests {
             ),
             Some(BackgroundCheckpointSource::WalCap)
         );
-        // The instant snapshot installation finishes (`snapshot_installing = false`),
-        // a single post-recovery checkpoint cuts immediately.
         assert_eq!(
             ClusterCheckpointWindow::evaluate_with_snapshot_install(
                 &mut pending,
@@ -2336,8 +2092,6 @@ mod tests {
         let t0 = Instant::now();
         let mut pending = None;
 
-        // Surviving hot mirror with 9,000 rows / 6 MiB WAL (past normal `RowCap`
-        // 8,192) defers while any catalog range is degraded (`defer_row_cap = true`).
         assert_eq!(
             ClusterCheckpointWindow::evaluate_with_snapshot_install(
                 &mut pending,
@@ -2351,8 +2105,6 @@ mod tests {
             ),
             None
         );
-        // Even past `repair_row_cap` (12,288) and past 60s `AgeCap`, surviving
-        // hot mirrors stay deferred while degraded so mirror ACKs never stall.
         assert_eq!(
             ClusterCheckpointWindow::evaluate_with_snapshot_install(
                 &mut pending,
@@ -2366,7 +2118,6 @@ mod tests {
             ),
             None
         );
-        // Hard `WalCap` (`256 MiB`) ALWAYS fires immediately even while degraded.
         assert_eq!(
             ClusterCheckpointWindow::evaluate_with_snapshot_install(
                 &mut pending,
@@ -2380,8 +2131,6 @@ mod tests {
             ),
             Some(BackgroundCheckpointSource::WalCap)
         );
-        // Once all ranges converge back to desired RF (`defer_row_cap = false`),
-        // normal checkpointing resumes cleanly.
         assert_eq!(
             ClusterCheckpointWindow::evaluate_with_snapshot_install(
                 &mut pending,
@@ -2419,13 +2168,10 @@ mod tests {
             ))
             .unwrap();
         }
-        // Proactive allocator pressure must NOT fire a full publication for 5 rows (< 512 / < 8 MiB).
         assert!(!rt
             .checkpoint_pending_delta_proactive(512, 8 * 1024 * 1024)
             .unwrap());
-        // Critical / near-OOM pressure MUST still publish immediately at threshold = 1.
         assert!(rt.checkpoint_pending_delta_critical(1).unwrap());
-        // After draining, another critical call is a clean no-op.
         assert!(!rt.checkpoint_pending_delta_critical(1).unwrap());
     }
 
@@ -2598,10 +2344,6 @@ mod tests {
         runtime
             .execute_query("CREATE INDEX body_idx ON samples (body) USING HASH")
             .expect("index");
-        // This test isolates nested mutation reservations. Initialize the
-        // durable result-cache format before measuring the exact headroom so
-        // the read used to prove the rejected write stayed atomic does not
-        // consume unrelated metadata bytes inside that accounting window.
         runtime
             .execute_query("SELECT * FROM samples")
             .expect("initialize read metadata");
@@ -2631,8 +2373,6 @@ mod tests {
             .result
             .records
             .is_empty());
-        // The failed nested admission releases its segment reservation while
-        // the other writer remains active.
         let _remaining = runtime
             .admit_non_evictable_growth(
                 MemoryPool::SegmentArena,
@@ -2826,7 +2566,6 @@ mod tests {
             RedDBOptions::in_memory().with_memory_budget(2 * 1024 * 1024),
         )
         .expect("bounded runtime");
-        // Pressure must make progress without racing the 200-ms background tick.
         drop(runtime.background_tasks.take());
         runtime
             .execute_query("CREATE TABLE growing_churn (id INTEGER, payload TEXT)")
@@ -2866,8 +2605,6 @@ mod tests {
             drop(count);
             runtime.invalidate_result_cache();
         }
-        // Pressure reclaims only enough to admit the next operation. Finish
-        // the paced cursor before checking that no obsolete versions remain.
         for _ in 0..64 {
             runtime.try_reclaim_history_tick();
             runtime.db().store().pressure_consolidation_tick();
@@ -2894,7 +2631,6 @@ mod tests {
         let mut runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
                 .expect("runtime");
-        // Only the admission path should be able to reclaim these slots.
         drop(runtime.background_tasks.take());
         let store = runtime.db().store();
         store.create_collection("pressure").expect("collection");
@@ -3011,9 +2747,6 @@ mod tests {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         options.group_commit.window_us_override = Some(0);
         let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
-        // Exercise the inline `try_lock()` busy-backoff fallback path deterministically
-        // with background workers stopped (the live off-lock handoff path is covered by
-        // the dedicated `m14_stage1_*` tests).
         runtime.stop_background_tasks_for_test();
         runtime
             .execute_query("CREATE TABLE big_unbacked (id INTEGER PRIMARY KEY, v INTEGER)")
@@ -3021,8 +2754,6 @@ mod tests {
         let store = runtime.db().store();
         let manager = store.get_collection("big_unbacked").expect("collection");
 
-        // Populate just past `MAINTENANCE_PACED_FROM_ROWS` (32_768) directly in
-        // memory so the collection is eligible for first publication with no base.
         let rows = 33_000u64;
         let schema = manager.column_schema();
         let mut batch = Vec::with_capacity(rows as usize);
@@ -3049,8 +2780,6 @@ mod tests {
             "collection must start without paged backing"
         );
 
-        // Hold `vault_publication_lock` from a peer thread so `try_lock()` inside
-        // `checkpoint_before_statement` misses on the very first trigger.
         let hold_store = std::sync::Arc::clone(&store);
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -3070,7 +2799,6 @@ mod tests {
         assert_eq!(after_busy.installed, 0);
         assert!(!manager.has_backing());
 
-        // Immediate retry inside the 50 ms hysteresis window must NOT hot-spin.
         std::thread::sleep(std::time::Duration::from_millis(8));
         runtime
             .checkpoint_before_statement()
@@ -3082,8 +2810,6 @@ mod tests {
         );
         assert_eq!(during_backoff.busy, 1);
 
-        // Release `vault_publication_lock`, wait past the 50 ms backoff, and verify
-        // first publication installs cleanly (instead of waiting 30 seconds!).
         release_tx.send(()).expect("release holder");
         holder.join().expect("join holder");
         std::thread::sleep(std::time::Duration::from_millis(65));
@@ -3101,9 +2827,6 @@ mod tests {
         );
     }
 
-    /// A statement that has marked its table needs the publication fence. The
-    /// checkpoint of another statement lets it finish first. It does not take
-    /// the fence and then wait for that statement to leave.
     #[test]
     fn a_checkpoint_at_the_memory_limit_lets_the_statements_inside_finish_first() {
         const LONG: std::time::Duration = std::time::Duration::from_secs(20);
@@ -3214,9 +2937,6 @@ mod tests {
                 .execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
                 .expect("create tenant index");
 
-            // Seed 16,000 initial rows (below 32,768 first-publication trigger), then run
-            // 400 x 100-row concurrent batches (40,000 rows -> 56,000 total) across 8 threads
-            // so first publication fires mid-load at row ~32,800.
             let initial_rows = 16_000i64;
             for chunk_start in (0..initial_rows).step_by(500) {
                 let values = (chunk_start..chunk_start + 500)
@@ -3231,7 +2951,7 @@ mod tests {
             }
 
             let threads = 8usize;
-            let batches_per_thread = 50usize; // 8 * 50 * 100 = 40,000 rows -> 56,000 total
+            let batches_per_thread = 50usize;
             let started_all = std::time::Instant::now();
             let mut handles = Vec::with_capacity(threads);
             for t in 0..threads {
@@ -3273,8 +2993,6 @@ mod tests {
             let p99 = all_lats[(all_lats.len() * 99) / 100];
             let max_lat = *all_lats.last().unwrap_or(&0);
 
-            // Wait briefly for the off-lock first-publication worker to finish installing backing
-            // and release its `FirstPublicationHandoff` lease (which updates `fp.installed`).
             let store = runtime.db().store();
             let manager = store.get_collection("accounts").expect("accounts");
             let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -3313,13 +3031,9 @@ mod tests {
                 );
             }
 
-            // Release local Arc handles to storage before graceful shutdown & drop
-            // so Windows unlocks the `.rdb` file cleanly before cold reopen.
             drop(manager);
             drop(store);
 
-            // Close cleanly with final checkpoint, scrub the closed file, then reopen cold
-            // and verify 100% row + index integrity.
             runtime.checkpoint().expect("final checkpoint");
             runtime.graceful_shutdown(true).expect("graceful shutdown");
             drop(runtime);
@@ -3506,8 +3220,6 @@ mod tests {
                 .iter()
                 .find(|(n, _)| n == "c3.rdb")
                 .map_or(0, |(_, s)| *s);
-            // Wait for any trailing off-lock volume delta handoff to complete
-            // before inspecting final telemetry and shutting down.
             store.wait_for_in_flight_volume_delta("accounts", std::time::Duration::from_secs(30));
             let vd_final = store.volume_delta_telemetry();
             eprintln!(
@@ -3582,9 +3294,6 @@ mod tests {
     fn m14_c3_concurrent_update_delete_supersedes_off_lock_delta_and_edge_budget_safe() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("c3_edge.rdb");
-        // Strictly <= 512 MiB edge profile (`256 MiB` budget) verifying zero
-        // extra edge RAM bloat + exact concurrent UPDATE/DELETE superseding
-        // across off-lock sparse cold delta preparation + cold reopen parity.
         let mut options = RedDBOptions::persistent(&path)
             .with_memory_budget(256 * 1024 * 1024)
             .with_bounded_disk_residency(true)
@@ -3601,7 +3310,6 @@ mod tests {
             .execute_query("CREATE INDEX idx_items_grp ON items (grp)")
             .expect("create grp index");
 
-        // Publish initial base above MAINTENANCE_PACED_FROM_ROWS (32,768).
         let base_rows = 34_000i64;
         for chunk in (0..base_rows).step_by(1000) {
             let values = (chunk..chunk + 1000)
@@ -3616,9 +3324,6 @@ mod tests {
         }
         runtime.checkpoint().expect("publish base");
 
-        // Run 4 concurrent batch inserters (26,000 rows -> crosses 2 volume deltas)
-        // PLUS 1 concurrent updater/deleter mutating both base rows AND freshly
-        // inserted rows while off-lock sparse delta preparation is active!
         let mut handles = Vec::new();
         for t in 0..4usize {
             let rt = runtime.clone();
@@ -3671,8 +3376,6 @@ mod tests {
         let store = runtime.db().store();
         store.wait_for_in_flight_volume_delta("items", std::time::Duration::from_secs(30));
         let mut vd = store.volume_delta_telemetry();
-        // A prepared delta is dropped when the writers change what it was built
-        // on. A slow machine prepares only one here, so go on without them.
         let concurrent_rows = base_rows + 26_000;
         let mut rows = concurrent_rows;
         while vd.off_lock_consumed == 0 && rows < concurrent_rows + 60_000 {
@@ -3751,10 +3454,6 @@ mod tests {
             .execute_query("CREATE INDEX idx_orders_tenant ON orders (tenant)")
             .expect("create tenant index");
 
-        // Seed 16,000 initial rows (below 32,768 first-publication trigger),
-        // then hammer with 16 concurrent batch writers (400 x 100 = 40,000 rows
-        // -> 56,000 total) so first publication crosses mid-flood under high
-        // write concurrency without overflowing `CHECKPOINT_MUTATIONS_MAX`.
         let initial_rows = 16_000i64;
         for chunk_start in (0..initial_rows).step_by(500) {
             let values = (chunk_start..chunk_start + 500)
@@ -3769,7 +3468,7 @@ mod tests {
         }
 
         let threads = 16usize;
-        let batches_per_thread = 25usize; // 16 * 25 * 100 = 40,000 rows -> 56,000 total
+        let batches_per_thread = 25usize;
         let started_all = std::time::Instant::now();
         let mut handles = Vec::with_capacity(threads);
         for t in 0..threads {
@@ -3903,11 +3602,6 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("tight_table_8k.rdb");
-        // 64 MiB budget (`resident_max = 25.6 MiB`, threshold = `19.2 MiB`):
-        // 4 concurrent writers inserting 4,800 x 8 KiB incompressible rows (~38.4 MiB
-        // raw, > 1.5x resident_max) proves tight-headroom inline fallback + bounded
-        // memory-pressure waiting prevent concurrent writers from sprinting past
-        // `resident_memory_bytes_max`.
         let budget = 64 * 1024 * 1024u64;
         let mut options = RedDBOptions::persistent(&path)
             .with_memory_budget(budget)
@@ -3979,8 +3673,6 @@ mod tests {
             mgr.has_backing(),
             "big_rows must page to disk under 64 MiB cap"
         );
-        // Allow at most one in-flight batch per concurrent worker (4 x ~340 KiB = ~1.4 MiB)
-        // above `resident_max`, never a runaway multi-checkpoint spike.
         let allowed_peak = resident_max + (workers as u64) * 2 * 1024 * 1024;
         assert!(
             peak_seg <= allowed_peak,
@@ -4061,7 +3753,6 @@ mod tests {
             lats
         };
 
-        // 1. Seed 56,000 rows and force publication baseline.
         let _ = insert_range(1, 56_000);
         runtime.checkpoint().expect("initial 56k checkpoint");
         let _ = crate::storage::unified::store::take_republished_collections();
@@ -4074,10 +3765,7 @@ mod tests {
         );
         let vd_before = store.volume_delta_telemetry();
 
-        // 2. Insert +8,000 rows (stays cleanly below OFF_LOCK_DELTA_TRIGGER_ROWS = 8,192).
         let _ = insert_range(56_001, 64_000);
-        // 3. Insert +20,000 rows in 100-row batches (64,001..=84,000), crossing the
-        //    off-lock volume delta boundary cleanly with tail-append posting bulk apply.
         let mut crossover_lats = insert_range(64_001, 84_000);
         store.wait_for_in_flight_volume_delta("m14_orders", std::time::Duration::from_secs(30));
         let vd_after = store.volume_delta_telemetry();
@@ -4193,14 +3881,10 @@ mod tests {
             rt_worker.execute_off_lock_volume_delta(vec![handoff], &stopped);
         });
 
-        // Wait until the volume delta worker reaches `after_data_cut()` inside
-        // `finish_cut()` — BEFORE post-cut memory refresh / allocator trim.
         cut_ready_rx
             .recv_timeout(std::time::Duration::from_secs(15))
             .expect("worker reached after_data_cut");
 
-        // The handoff MUST already be released and marked completed before
-        // `after_data_cut()` and all post-cut work!
         assert!(
             !store.is_volume_delta_in_flight("b78d_t"),
             "VolumeDeltaHandoff must release inside finish_cut before post-cut work"
@@ -4210,8 +3894,6 @@ mod tests {
             completed_before + 1
         );
 
-        // Any foreground writer calling wait_for_in_flight_volume_delta must
-        // return immediately without blocking on the paused post-cut worker.
         let wait_started = std::time::Instant::now();
         store.wait_for_in_flight_volume_delta("b78d_t", std::time::Duration::from_secs(5));
         assert!(
@@ -4248,7 +3930,6 @@ mod tests {
         let mut expected_sum: i64 = 0;
         let mut expected_count: i64 = 0;
 
-        // Seed 3 one-minute chunks and seal closed chunks via explicit checkpoint.
         for chunk_idx in 0..3i64 {
             let mut vals = Vec::new();
             for j in 0..20i64 {
@@ -4282,9 +3963,6 @@ mod tests {
             "explicit checkpoint should seal closed chunks, got {sealed_before}"
         );
 
-        // Append 2 more minutes (creating new closed chunks) and run an off-lock
-        // volume delta checkpoint. Volume delta MUST NOT seal chunks or run
-        // revalidate_sealed_projections / verified_projection full scans.
         for chunk_idx in 3..5i64 {
             let mut vals = Vec::new();
             for j in 0..20i64 {
@@ -4331,8 +4009,6 @@ mod tests {
             "volume delta must skip seal_hypertable_chunks_for_checkpoint"
         );
 
-        // SQL aggregation MUST remain 100% exact (SqlProjection fails closed on
-        // backing_revision drift and scans the authoritative row store).
         let agg = runtime
             .execute_query("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics")
             .expect("exact SQL agg after volume delta");
@@ -4345,9 +4021,6 @@ mod tests {
             Some(&Value::Integer(expected_sum))
         );
 
-        // Negative control: insert a late-arriving row into chunk 0 (already
-        // sealed earlier) AND an unsealed tail row, then verify SQL exactness
-        // both before and after explicit checkpoint re-validation.
         let late_ts = t0 + 500_000_000;
         runtime
             .execute_query(&format!(
@@ -4369,7 +4042,6 @@ mod tests {
             Some(&Value::Integer(expected_sum))
         );
 
-        // Explicit checkpoint re-seals newly closed chunks and preserves exactness.
         runtime
             .checkpoint()
             .expect("explicit checkpoint after stream");
@@ -4394,12 +4066,6 @@ mod tests {
 
     #[test]
     fn b78d_heavy_sorted_delta_cooldown_and_tight_ram_safety() {
-        // 1. Server budget (> 512 MiB) with ample RAM/WAL headroom:
-        //    - Recent first publication on <= SHORT_COPY_ROWS (65,536) defers
-        //      redundant post-first-pub volume delta.
-        //    - Heavy non-tail sorted index delta (sorted_trees > 0 && postings_ms >= 200)
-        //      suppresses redundant volume-only deltas during cooldown.
-        //    - Pure bulk_trees (sorted_trees == 0) does NOT activate cooldown.
         let dir = tempfile::tempdir().expect("tempdir");
         let path_srv = dir.path().join("b78d_srv.rdb");
         let rt_srv = RedDBRuntime::with_options(
@@ -4412,7 +4078,6 @@ mod tests {
         rt_srv
             .execute_query("CREATE TABLE b78d_pace (id INT PRIMARY KEY, v INT)")
             .expect("create table");
-        // Seed 35,000 rows (> MAINTENANCE_PACED_FROM_ROWS = 32,768, <= SHORT_COPY_ROWS = 65,536).
         let mut next_id = 1i64;
         for _ in 0..175 {
             let values = (0..200)
@@ -4429,16 +4094,12 @@ mod tests {
         }
         rt_srv.checkpoint().expect("publish base");
 
-        // Append 13,000 rows (> DELTA_CHECKPOINT_ROWS = 12,288, < CHECKPOINT_MUTATIONS_MAX = 16,384).
         let store_srv = rt_srv.db().store();
-        // Record pure bulk_trees delta first -> must NOT activate cooldown.
         store_srv.record_sparse_delta_phases_for_test(5, 10, 250, 2, 0);
         assert!(
             !store_srv.heavy_sorted_cooldown_active_for_test(),
             "pure bulk_trees delta must never activate heavy sorted cooldown"
         );
-        // Mark recent first publication so the <= SHORT_COPY_ROWS grace window
-        // suppresses redundant post-first-pub volume deltas under ample headroom.
         store_srv.record_recent_first_publication_for_test("b78d_pace");
 
         for _ in 0..65 {
@@ -4459,7 +4120,6 @@ mod tests {
             store_srv.collection_outgrowing_its_delta().is_none(),
             "recent first publication on <= SHORT_COPY_ROWS must suppress redundant volume delta under ample headroom"
         );
-        // Check cooldown suppression on heavy sorted delta (`sorted_trees = 1, postings_ms = 940`).
         store_srv.record_sparse_delta_phases_for_test(10, 40, 940, 0, 1);
         assert!(store_srv.heavy_sorted_cooldown_active_for_test());
         store_srv.reset_delta_sample_clock_for_test();
@@ -4468,8 +4128,6 @@ mod tests {
             "heavy sorted delta cooldown must suppress redundant volume-only triggers under ample headroom"
         );
 
-        // 2. Tight-RAM negative control (<= 512 MiB cap, e.g. 256 MiB):
-        //    heavy sorted cooldown MUST NOT suppress volume checkpoints under tight RAM!
         let path_tight = dir.path().join("b78d_tight.rdb");
         let rt_tight = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path_tight)
@@ -4512,8 +4170,6 @@ mod tests {
                 .execute_query(&format!("INSERT INTO b78d_tight_t (id, v) VALUES {values}"))
                 .expect("delta tight batch");
         }
-        // Under <= 512 MiB, volume delta trigger must STILL fire (either already
-        // flushed inline during the 13k inserts or due right now).
         store_tight.reset_delta_sample_clock_for_test();
         let tight_due_or_flushed = store_tight.collection_outgrowing_its_delta().is_some()
             || store_tight.volume_delta_telemetry().checkpoints_total > 1;
@@ -4599,8 +4255,6 @@ mod tests {
         rt.checkpoint().expect("publish hot_tbl");
         let store = rt.db().store();
 
-        // Hold the worker claim during loading so we can inspect the exact point
-        // at which real, distinct WAL references override short-table suppression.
         let hold = store
             .claim_volume_delta_handoff_for_test("hot_tbl")
             .expect("hold");
@@ -4634,8 +4288,6 @@ mod tests {
             .ok()
             .expect("claim worker");
 
-        // The last batch starts at 14,200. Subsequent writes to hot_tbl must
-        // now wait for the worker, while unrelated statements must proceed.
         insert_pacing_rows(&rt, "hot_tbl", 47_001, 400);
         let before = store.volume_delta_telemetry();
         assert_eq!(before.handoff_headroom_waits, 0);
@@ -4652,8 +4304,6 @@ mod tests {
         assert_eq!(after.handoff_headroom_waits, before.handoff_headroom_waits);
         assert!(after.pace_skipped_unrelated >= before.pace_skipped_unrelated + 3);
 
-        // Cross the original 75% reference limit without adding any mutations
-        // to hot_tbl. The critical fallback must still be available.
         insert_pacing_rows(&rt, "side_tbl", 3, 2_000);
         store.reset_delta_sample_clock_for_test();
         let trigger = store
@@ -4664,8 +4314,6 @@ mod tests {
         drop(trigger);
         assert_eq!(store.volume_delta_telemetry().handoff_headroom_waits, 0);
 
-        // Use a real same-table INSERT as the positive control. Observe entry
-        // into the wait before releasing the worker instead of timing disk I/O.
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
                 rt.execute_query("INSERT INTO hot_tbl (id, v) VALUES (47401, 1)")
@@ -4691,8 +4339,6 @@ mod tests {
         verify_pacing_reopen(rt, &path, &[("hot_tbl", 47_401), ("side_tbl", 2_002)], true);
     }
 
-    /// A table with a saved copy, and a claim that stands for a checkpoint that
-    /// has not begun to read the changed rows.
     fn table_with_changes(
         rt: &RedDBRuntime,
         changed: usize,
@@ -4729,9 +4375,6 @@ mod tests {
         }
     }
 
-    /// Eight statements looked at the changed rows before any of them had
-    /// written, and all went on: the changes no longer fitted into a
-    /// checkpoint, which then copied the whole table.
     #[test]
     fn inserts_at_the_same_time_leave_room_for_a_checkpoint_of_their_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4740,8 +4383,6 @@ mod tests {
         let store = rt.db().store();
         let claim = table_with_changes(&rt, 14_000);
         std::thread::scope(|scope| {
-            // A checkpoint that publishes holds this lock. Statements that have
-            // looked at the changed rows wait for it before they write.
             let publication = store.vault_publication_lock.lock();
             let waits = store.volume_delta_telemetry().handoff_headroom_waits;
             let writers: Vec<_> = (0..8)
@@ -4772,9 +4413,6 @@ mod tests {
         verify_pacing_reopen(rt, &path, &[("loaded", 58_000)], false);
     }
 
-    /// Few rows have changed, and the statements that run together have more
-    /// than there is room for. None of them asked for a checkpoint, and none
-    /// was counted: together they went past the end.
     #[test]
     fn statements_wait_for_the_rows_others_have_announced() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4831,8 +4469,6 @@ mod tests {
         }
     }
 
-    /// Two of them never have room together. Each goes on as soon as the one
-    /// before it ends, and none waits for one that waits itself.
     #[test]
     fn statements_larger_than_half_of_the_room_do_not_wait_for_each_other() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4856,8 +4492,6 @@ mod tests {
         });
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(1), "{took:?}");
-        // A statement inside another one doesn't wait for the rows of the
-        // outer one, which cannot end before it.
         let outer = rt.begin_active_write("loaded", 10_000);
         rt.checkpoint_before_statement().expect("room");
         let started = std::time::Instant::now();
@@ -4872,8 +4506,6 @@ mod tests {
         verify_pacing_reopen(rt, &path, &[("loaded", 40_200)], false);
     }
 
-    /// The checkpoint it waits for does not end in time. The statement goes on,
-    /// and the others still see its rows.
     #[test]
     fn a_statement_that_goes_on_without_room_is_counted() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4895,7 +4527,6 @@ mod tests {
         verify_pacing_reopen(rt, &path, &[("loaded", 54_300)], false);
     }
 
-    /// The load that copied its table again and again.
     #[test]
     fn a_load_by_eight_clients_copies_its_table_only_for_the_first_save() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4942,13 +4573,11 @@ mod tests {
             "times the changes did not fit"
         );
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
-        // By the background worker, or by a statement that found no room.
         assert!(store.saved_point("loaded") != saved, "no save");
         drop(store);
         verify_pacing_reopen(rt, &path, &[("loaded", 160_200)], false);
     }
 
-    /// No checkpoint can ever make room for such a statement.
     #[test]
     fn an_insert_larger_than_the_list_of_changes_does_not_wait_for_itself() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4965,8 +4594,6 @@ mod tests {
         verify_pacing_reopen(rt, &path, &[("loaded", 60_700)], false);
     }
 
-    /// Rows that stay announced would keep room nobody uses, until the table
-    /// had none.
     #[test]
     fn a_statement_that_fails_or_panics_takes_back_the_rows_it_announced() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4984,7 +4611,6 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
-        // The statement around another one keeps what it announced.
         {
             let _outer = rt.begin_active_write("loaded", 500);
             rt.checkpoint_before_statement().expect("room");
@@ -4997,8 +4623,6 @@ mod tests {
         verify_pacing_reopen(rt, &path, &[("loaded", 40_200)], false);
     }
 
-    /// Its locks last until the end of the transaction, and the checkpoint may
-    /// need one of them. Small statements announce nothing either.
     #[test]
     fn an_insert_in_a_transaction_or_of_one_row_announces_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5008,7 +4632,6 @@ mod tests {
         let claim = table_with_changes(&rt, 14_200);
         let waits = store.volume_delta_telemetry().handoff_headroom_waits;
         rt.execute_query("BEGIN").expect("begin");
-        // More than there is room for.
         insert_at_once(&rt, 54_201, 2_000).expect("insert in a transaction");
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
         assert_eq!(store.volume_delta_telemetry().handoff_headroom_waits, waits);
@@ -5038,8 +4661,6 @@ mod tests {
             .expect("hold");
         insert_pacing_rows(&rt, "light_pk", 66_001, 8_400);
         drop(hold);
-        // Seeding can itself incur a heavy index rewrite on a busy host.
-        // Model the end of that window before recording a light sorted delta.
         store.expire_heavy_sorted_cooldown_for_test();
         store.record_sparse_delta_phases_for_test(5, 10, 5, 0, 1);
         assert!(!store.heavy_sorted_cooldown_active_for_test());
@@ -5071,8 +4692,6 @@ mod tests {
         let hold = store
             .claim_volume_delta_handoff_for_test("wide_tbl")
             .expect("hold");
-        // A repeated character compresses to a tiny WAL record. Use 24 KiB of
-        // deterministic printable data so the encoded total exceeds 32 MiB.
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let payload: String = (0..24 * 1024)

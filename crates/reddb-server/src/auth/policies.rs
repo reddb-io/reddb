@@ -1,53 +1,3 @@
-//! IAM-style policy kernel: data model, JSON codec, validator, evaluator,
-//! and simulator.
-//!
-//! This module is intentionally self-contained — it owns the *policy object*
-//! and the *decision algorithm* but knows nothing about how policies are
-//! stored, attached to principals, or fronted by HTTP. A separate
-//! integration layer plumbs `Policy` through the auth store and surfaces
-//! the simulator on the admin API.
-//!
-//! # Decision algorithm
-//! `evaluate(policies, action, resource, ctx)` walks the supplied policy
-//! list in order. The list is expected to be ordered "least specific
-//! first": platform-level group attachments come first, tenant attachments
-//! next, user attachments last. Within each policy, statements are
-//! evaluated left-to-right.
-//!
-//! 1. For each statement, check the condition first (cheap), then the
-//!    action set, then the resource set.
-//! 2. Any matching `Deny` short-circuits to `Decision::Deny` — this wins
-//!    over everything, including admin authority. Explicit Deny is a
-//!    managed guardrail, so it is *never* bypassed.
-//! 3. The first matching `Allow` is recorded but evaluation continues so
-//!    that a later `Deny` can still override it.
-//! 4. Return the recorded `Allow`, or `DefaultDeny` if nothing matched.
-//!    `ctx.principal_is_admin_role` is *not* an evaluator-level bypass —
-//!    admin authority is expressed by attaching an allow-all policy to the
-//!    bootstrap admin (see `service_cli::FIRST_ADMIN_ALLOW_ALL_POLICY`), so
-//!    admins go through the same allow/default-deny arm as anyone else and
-//!    can be constrained by namespace-scoped allows or explicit Denys.
-//!
-//! # Glob semantics
-//! Globs are *split-on-`*`*: a pattern is broken into a prefix, a suffix,
-//! and an ordered list of "contains" segments. Matching walks the input
-//! checking that the prefix is at the start, the suffix is at the end,
-//! and each contains segment appears in order. There is no regex engine
-//! and no character classes — keep the matcher boring on purpose.
-//!
-//! # Time windows
-//! `TimeWindow.tz_offset_secs` is a fixed signed offset from UTC. This
-//! kernel intentionally does NOT depend on `chrono-tz` or any IANA tz
-//! database (none is currently a dependency). The integration agent can
-//! extend `TimeWindow` to accept IANA names later; until then, callers
-//! must pass an explicit offset (`+HH:MM`/`-HH:MM`) or 0 for UTC.
-//!
-//! # Limits
-//! - 100 statements per policy
-//! - 50 actions per statement
-//! - 50 resources per statement
-//! - 32 KiB serialized JSON per policy
-
 use std::error::Error;
 use std::fmt;
 use std::net::IpAddr;
@@ -55,50 +5,23 @@ use std::str::FromStr;
 
 use crate::serde_json::{self, JsonDecode, JsonEncode, Map, Value};
 
-// ---------------------------------------------------------------------------
-// Limits
-// ---------------------------------------------------------------------------
-
-/// Maximum statements per policy.
 pub const MAX_STATEMENTS: usize = 100;
-/// Maximum actions per statement.
 pub const MAX_ACTIONS: usize = 50;
-/// Maximum resources per statement.
 pub const MAX_RESOURCES: usize = 50;
-/// Maximum serialized JSON size in bytes.
 pub const MAX_POLICY_BYTES: usize = 32 * 1024;
 
-// Recognised action verbs live in [`crate::auth::action_catalog`] — the
-// single source of truth shared with the `red.control_capabilities`
-// virtual table. Validation here defers to
-// `action_catalog::is_valid_action` so a typo in a policy can never
-// silently widen access *and* so the catalog and validator cannot drift
-// out of sync.
-
-// ---------------------------------------------------------------------------
-// Policy / Statement
-// ---------------------------------------------------------------------------
-
-/// A single IAM-style policy document.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Policy {
-    /// Unique policy id within a tenant.
     pub id: String,
-    /// Schema version. Currently `1`.
     pub version: u8,
     pub statements: Vec<Statement>,
-    /// `None` = platform-wide policy, `Some(t)` = tenant-scoped.
     pub tenant: Option<String>,
-    /// Creation timestamp (unix ms).
     pub created_at: u128,
-    /// Last-update timestamp (unix ms).
     pub updated_at: u128,
 }
 
-/// One Allow/Deny rule inside a policy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Statement {
-    /// Optional human-readable id, unique within the policy.
     pub sid: Option<String>,
     pub effect: Effect,
     pub actions: Vec<ActionPattern>,
@@ -112,11 +35,6 @@ pub enum Effect {
     Deny,
 }
 
-/// Action match pattern.
-///
-/// `Prefix(s)` is stored *without* the trailing `:*` — `"admin:*"` parses
-/// to `Prefix("admin")` so the matcher can compare against `admin:foo`
-/// with a single `starts_with` + colon check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionPattern {
     Exact(String),
@@ -124,7 +42,6 @@ pub enum ActionPattern {
     Prefix(String),
 }
 
-/// Resource match pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourcePattern {
     Exact { kind: String, name: String },
@@ -132,8 +49,6 @@ pub enum ResourcePattern {
     Wildcard,
 }
 
-/// Conditions that must hold for a statement to match. All present keys
-/// are AND-combined; an absent key is "no constraint".
 #[derive(Debug, Clone, PartialEq)]
 pub struct Condition {
     pub expires_at: Option<u128>,
@@ -142,12 +57,10 @@ pub struct Condition {
     pub source_ip: Option<Vec<IpCidr>>,
     pub mfa: Option<bool>,
     pub time_window: Option<TimeWindow>,
-    /// Require the principal to be (or not be) platform-scoped.
     pub platform_scoped: Option<bool>,
 }
 
 impl Policy {
-    /// Whether the clock alone can change this policy's answer.
     pub fn depends_on_time(&self) -> bool {
         self.statements
             .iter()
@@ -156,16 +69,12 @@ impl Policy {
     }
 }
 
-/// CIDR block for `source_ip` matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpCidr {
     pub addr: IpAddr,
     pub prefix_len: u8,
 }
 
-/// Daily time window. Minutes are `HH * 60 + MM` in the local time zone
-/// represented by `tz_offset_secs`. `from_minute > to_minute` means the
-/// window wraps midnight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeWindow {
     pub from_minute: u16,
@@ -173,7 +82,6 @@ pub struct TimeWindow {
     pub tz_offset_secs: i32,
 }
 
-/// The resource being authorized — kind plus fully-qualified name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResourceRef {
     pub kind: String,
@@ -196,35 +104,17 @@ impl ResourceRef {
     }
 }
 
-/// Per-request evaluation context.
 #[derive(Debug, Clone, Default)]
 pub struct EvalContext {
-    /// Tenant of the authenticated principal.
     pub principal_tenant: Option<String>,
-    /// Tenant the request is currently operating in (`SET TENANT`).
     pub current_tenant: Option<String>,
-    /// Client address for `source_ip` conditions. `None` makes [`evaluate`]
-    /// use the address of the current request; [`simulate`] treats it as
-    /// unknown. An unknown address never satisfies an `Allow` and always
-    /// satisfies a `Deny`.
     pub peer_ip: Option<IpAddr>,
-    /// No transport verifies a second factor yet, so request contexts leave
-    /// this `false`.
     pub mfa_present: bool,
-    /// Wall clock at decision time (unix ms).
     pub now_ms: u128,
-    /// Set when the principal has the classic `Role::Admin`. Carried for
-    /// policy-condition matching and audit context only — it is **not** an
-    /// evaluator-level bypass. Admin authority is expressed by attaching
-    /// an allow-all policy to the bootstrap admin
-    /// (see `service_cli::FIRST_ADMIN_ALLOW_ALL_POLICY`).
     pub principal_is_admin_role: bool,
-    /// Set when the principal is platform-scoped (no tenant — `tenant_id`
-    /// is `None`). Matched via the `platform_scoped` condition key.
     pub principal_is_platform_scoped: bool,
 }
 
-/// Outcome of `evaluate` / `simulate`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
     Allow {
@@ -236,16 +126,8 @@ pub enum Decision {
         matched_sid: Option<String>,
     },
     DefaultDeny,
-    /// No longer constructed by `evaluate` / `simulate` after the admin
-    /// shortcut was retired (see ADR 0021 / 0027). Kept as a dead variant
-    /// so callers that still pattern-match on it continue to compile; new
-    /// code should treat admin as an ordinary principal.
     AdminBypass,
 }
-
-// ---------------------------------------------------------------------------
-// PolicyError
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub enum PolicyError {
@@ -294,13 +176,7 @@ impl fmt::Display for PolicyError {
 
 impl Error for PolicyError {}
 
-// ---------------------------------------------------------------------------
-// Policy: parse + validate + serialize
-// ---------------------------------------------------------------------------
-
 impl Policy {
-    /// Parse and validate a policy from a JSON string. Enforces the 32 KiB
-    /// size cap on the *raw* input before parsing.
     pub fn from_json_str(s: &str) -> Result<Policy, PolicyError> {
         if s.len() > MAX_POLICY_BYTES {
             return Err(PolicyError::PolicyTooLarge(s.len()));
@@ -311,14 +187,10 @@ impl Policy {
         Ok(policy)
     }
 
-    /// Serialize this policy to a compact JSON string. Round-trips with
-    /// `from_json_str` modulo whitespace.
     pub fn to_json_string(&self) -> String {
         self.to_json_value().to_string_compact()
     }
 
-    /// Validate structural invariants. Called automatically by
-    /// `from_json_str` but also exposed for in-memory constructions.
     pub fn validate(&self) -> Result<(), PolicyError> {
         if self.statements.is_empty() {
             return Err(PolicyError::EmptyStatements);
@@ -427,10 +299,6 @@ impl JsonDecode for Policy {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Statement parsing
-// ---------------------------------------------------------------------------
-
 impl Statement {
     fn from_json_value(v: &Value) -> Result<Statement, PolicyError> {
         let obj = v
@@ -527,10 +395,6 @@ impl Statement {
         Value::Object(obj)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Condition parsing
-// ---------------------------------------------------------------------------
 
 impl Condition {
     fn from_json_value(v: &Value) -> Result<Condition, PolicyError> {
@@ -656,12 +520,6 @@ impl TimeWindow {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Action / Resource helpers
-// ---------------------------------------------------------------------------
-
-/// Compile a string action into a pattern. `"*"` → wildcard, `"foo:*"` →
-/// prefix-match on `foo`, anything else → exact match.
 pub fn compile_action(s: &str) -> ActionPattern {
     if s == "*" {
         ActionPattern::Wildcard
@@ -716,8 +574,6 @@ fn resource_to_string(r: &ResourcePattern) -> String {
     }
 }
 
-/// Compiled glob pattern: prefix + suffix + ordered "must contain"
-/// segments (between consecutive `*` markers).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledPattern {
     pub prefix: String,
@@ -725,12 +581,9 @@ pub struct CompiledPattern {
     pub contains_segments: Vec<String>,
 }
 
-/// Split a `*`-glob into its compiled form. No regex involved.
 pub fn compile_glob(pattern: &str) -> CompiledPattern {
     let parts: Vec<&str> = pattern.split('*').collect();
     if parts.len() == 1 {
-        // No `*` at all — treat the whole pattern as a literal prefix
-        // *and* suffix so plain equality still works through this matcher.
         return CompiledPattern {
             prefix: parts[0].to_string(),
             suffix: String::new(),
@@ -773,10 +626,6 @@ pub(crate) fn glob_matches(pat: &CompiledPattern, input: &str) -> bool {
     true
 }
 
-// ---------------------------------------------------------------------------
-// Timestamp + tz helpers
-// ---------------------------------------------------------------------------
-
 fn parse_ts_field(obj: &Map<String, Value>, key: &str) -> Option<u128> {
     obj.get(key).and_then(|v| parse_ts_value(v).ok())
 }
@@ -792,9 +641,6 @@ fn parse_ts_value(v: &Value) -> Result<u128, PolicyError> {
     }
 }
 
-/// Parse a tiny RFC 3339 grammar — `YYYY-MM-DDTHH:MM:SS[.fff]Z` or with
-/// `+HH:MM` / `-HH:MM` offsets. Pure stdlib: we convert to days-since-epoch
-/// using the civil-from-days algorithm and then to milliseconds.
 fn parse_rfc3339_ms(s: &str) -> Result<u128, PolicyError> {
     let bad = || PolicyError::InvalidCondition(format!("not rfc3339: {s}"));
     if s.len() < 20 {
@@ -814,7 +660,6 @@ fn parse_rfc3339_ms(s: &str) -> Result<u128, PolicyError> {
     let minute: u64 = s[14..16].parse().map_err(|_| bad())?;
     let second: u64 = s[17..19].parse().map_err(|_| bad())?;
 
-    // Optional fractional seconds.
     let mut idx = 19;
     let mut millis: u64 = 0;
     if idx < bytes.len() && bytes[idx] == b'.' {
@@ -825,7 +670,6 @@ fn parse_rfc3339_ms(s: &str) -> Result<u128, PolicyError> {
         }
         let frac = &s[start..idx];
         if !frac.is_empty() {
-            // Only the first three digits contribute to milliseconds.
             let take = frac.len().min(3);
             let pad = "0".repeat(3 - take);
             let combined = format!("{}{}", &frac[..take], pad);
@@ -833,7 +677,6 @@ fn parse_rfc3339_ms(s: &str) -> Result<u128, PolicyError> {
         }
     }
 
-    // Trailing offset: `Z` or `±HH:MM`.
     let mut offset_secs: i64 = 0;
     if idx < bytes.len() {
         match bytes[idx] {
@@ -866,14 +709,12 @@ fn parse_rfc3339_ms(s: &str) -> Result<u128, PolicyError> {
     Ok((total_secs as u128) * 1000 + millis as u128)
 }
 
-/// Howard Hinnant's `days_from_civil` — converts a proleptic Gregorian
-/// (Y, M, D) to days since 1970-01-01.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
 }
 
@@ -923,10 +764,6 @@ fn format_tz(secs: i32) -> String {
     format!("{}{:02}:{:02}", sign, abs / 3600, (abs % 3600) / 60)
 }
 
-// ---------------------------------------------------------------------------
-// CIDR helpers
-// ---------------------------------------------------------------------------
-
 fn parse_cidr(s: &str) -> Result<IpCidr, PolicyError> {
     let (addr_s, prefix_s) = match s.split_once('/') {
         Some(parts) => parts,
@@ -956,8 +793,6 @@ fn parse_cidr(s: &str) -> Result<IpCidr, PolicyError> {
 }
 
 fn cidr_contains(cidr: &IpCidr, ip: IpAddr) -> bool {
-    // A dual-stack listener reports an IPv4 client as `::ffff:a.b.c.d`, and a
-    // block may be written that way too. Compare both as IPv4.
     let (net, prefix_len) = match cidr.addr {
         IpAddr::V6(net) if cidr.prefix_len >= 96 => match net.to_ipv4_mapped() {
             Some(v4) => (IpAddr::V4(v4), cidr.prefix_len - 96),
@@ -986,20 +821,15 @@ fn cidr_contains(cidr: &IpCidr, ip: IpAddr) -> bool {
             };
             (n & mask) == (i & mask)
         }
-        _ => false, // v4 vs v6 never match
+        _ => false,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Action / resource matching
-// ---------------------------------------------------------------------------
 
 fn action_matches(pat: &ActionPattern, action: &str) -> bool {
     match pat {
         ActionPattern::Wildcard => true,
         ActionPattern::Exact(s) => s == action,
         ActionPattern::Prefix(p) => {
-            // `admin:*` matches `admin:foo` but not `admin` and not `administer`.
             action.len() > p.len() + 1
                 && action.starts_with(p.as_str())
                 && action.as_bytes()[p.len()] == b':'
@@ -1007,13 +837,7 @@ fn action_matches(pat: &ActionPattern, action: &str) -> bool {
     }
 }
 
-/// Match a resource pattern against a concrete resource. Patterns that
-/// don't include a tenant prefix (`tenant/...`) are implicitly scoped to
-/// `ctx.current_tenant` so a policy author can write `table:public.foo`
-/// without manually qualifying the tenant.
 fn resource_matches(pat: &ResourcePattern, resource: &ResourceRef, ctx: &EvalContext) -> bool {
-    // Every statement of a caller asks here once for each of its policies, so
-    // the usual answers build no string.
     match pat {
         ResourcePattern::Wildcard => true,
         ResourcePattern::Exact { kind, name } => {
@@ -1034,7 +858,6 @@ fn resource_matches(pat: &ResourcePattern, resource: &ResourceRef, ctx: &EvalCon
             if pname == "*" && !pkind.is_empty() {
                 return true;
             }
-            // The star of a kind could also cover a part of the name.
             if pkind != "*"
                 && pkind == resource.kind
                 && ctx.current_tenant.is_none()
@@ -1059,7 +882,6 @@ fn resource_matches(pat: &ResourcePattern, resource: &ResourceRef, ctx: &EvalCon
     }
 }
 
-/// What [`qualified_name`] writes after the kind, in parts.
 fn name_parts<'a>(name: &'a str, tenant: Option<&'a str>) -> [&'a str; 4] {
     match tenant {
         Some(tenant) if !name.starts_with("tenant/") => ["tenant/", tenant, "/", name],
@@ -1067,7 +889,6 @@ fn name_parts<'a>(name: &'a str, tenant: Option<&'a str>) -> [&'a str; 4] {
     }
 }
 
-/// Whether two names are the same text, however it is divided.
 fn same_name(left: [&str; 4], right: [&str; 4]) -> bool {
     if left[..3] == right[..3] {
         return left[3] == right[3];
@@ -1078,8 +899,6 @@ fn same_name(left: [&str; 4], right: [&str; 4]) -> bool {
             .eq(right.iter().flat_map(|part| part.bytes()))
 }
 
-/// Build the canonical fully-qualified resource name. `tenant/<t>/...` is
-/// prepended when a tenant is in scope; platform resources stay bare.
 fn qualified_name(kind: &str, name: &str, tenant: Option<&str>) -> String {
     if name.starts_with("tenant/") {
         return format!("{kind}:{name}");
@@ -1090,18 +909,11 @@ fn qualified_name(kind: &str, name: &str, tenant: Option<&str>) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Condition evaluator
-// ---------------------------------------------------------------------------
-
-/// The address a live decision uses: the caller's own, else the request's.
 fn request_peer(ctx: &EvalContext) -> Option<IpAddr> {
     ctx.peer_ip
         .or_else(crate::runtime::execution_context::current_peer_ip)
 }
 
-/// The address a simulation uses: only the one it was given. The request's
-/// address belongs to whoever runs the simulator, not to the principal.
 fn stated_peer(ctx: &EvalContext) -> Option<IpAddr> {
     ctx.peer_ip
 }
@@ -1142,8 +954,6 @@ fn condition_holds(
     if let Some(cidrs) = &c.source_ip {
         let applies = match peer(ctx) {
             Some(ip) => cidrs.iter().any(|c| cidr_contains(c, ip)),
-            // Without an address the restriction cannot be checked, so a
-            // `Deny` applies and an `Allow` does not.
             None => effect == Effect::Deny,
         };
         if !applies {
@@ -1159,25 +969,16 @@ fn condition_holds(
 }
 
 fn time_window_contains(tw: &TimeWindow, now_ms: u128) -> bool {
-    // Convert ms-since-epoch to local minute-of-day.
     let now_secs = (now_ms / 1000) as i128 + tw.tz_offset_secs as i128;
     let day_secs = now_secs.rem_euclid(86_400);
     let minute = (day_secs / 60) as u16;
     if tw.from_minute <= tw.to_minute {
         minute >= tw.from_minute && minute <= tw.to_minute
     } else {
-        // Wrap-around window: e.g. 22:00 .. 06:00
         minute >= tw.from_minute || minute <= tw.to_minute
     }
 }
 
-// ---------------------------------------------------------------------------
-// Evaluator + simulator
-// ---------------------------------------------------------------------------
-
-/// Existing read/unseal grants remain reveal aliases. Legacy SQL secret
-/// grants map only to the default vault, preserving their original namespace.
-/// Both allow and deny use the same matcher, so aliases cannot bypass a deny.
 fn statement_matches(
     statement: &Statement,
     action: &str,
@@ -1226,8 +1027,6 @@ fn statement_matches(
     }
 }
 
-/// A statement on `red.users` reads `__red_schema_users`, and a policy can use
-/// either name for the view or its columns.
 fn view_aliases(resource: &ResourceRef) -> Option<[ResourceRef; 2]> {
     use crate::runtime::view_names;
 
@@ -1246,8 +1045,6 @@ fn view_aliases(resource: &ResourceRef) -> Option<[ResourceRef; 2]> {
     }))
 }
 
-/// Evaluate a request against an ordered list of policies. See the
-/// module-level docs for the algorithm.
 pub fn evaluate(
     policies: &[&Policy],
     action: &str,
@@ -1257,8 +1054,6 @@ pub fn evaluate(
     let mut allow_hit: Option<(String, Option<String>)> = None;
 
     for p in policies {
-        // A tenant-owned policy cannot grant authority over platform or
-        // another tenant's resources, even through a wildcard statement.
         if p.tenant
             .as_ref()
             .is_some_and(|tenant| resource.tenant.as_ref() != Some(tenant))
@@ -1279,8 +1074,6 @@ pub fn evaluate(
                 continue;
             }
             match st.effect {
-                // Explicit Deny wins over everything, including admin
-                // authority. This is what makes managed guardrails work.
                 Effect::Deny => {
                     return Decision::Deny {
                         matched_policy_id: p.id.clone(),
@@ -1296,10 +1089,6 @@ pub fn evaluate(
         }
     }
 
-    // No explicit Deny matched. Admin authority is no longer an evaluator-level
-    // bypass: admin principals fall through to the same allow/default-deny arm
-    // as every other principal. The operational backstop is the bootstrap
-    // preset attaching an allow-all policy to the first admin user.
     let _ = ctx.principal_is_admin_role;
 
     match allow_hit {
@@ -1311,7 +1100,6 @@ pub fn evaluate(
     }
 }
 
-/// One row of a simulator trail.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrailEntry {
     pub policy_id: String,
@@ -1321,7 +1109,6 @@ pub struct TrailEntry {
     pub why_skipped: Option<&'static str>,
 }
 
-/// Simulator output — a `Decision` plus a human-readable trail.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimulationOutcome {
     pub decision: Decision,
@@ -1329,9 +1116,6 @@ pub struct SimulationOutcome {
     pub trail: Vec<TrailEntry>,
 }
 
-/// Like `evaluate` but records every visited statement and produces a
-/// human-readable explanation. Returns the same decision the evaluator
-/// would have returned.
 pub fn simulate(
     policies: &[&Policy],
     action: &str,
@@ -1411,9 +1195,6 @@ pub fn simulate(
             trail,
         };
     }
-    // No explicit Deny matched. Admin principals no longer get an
-    // evaluator-level bypass — they fall through to the same allow/default-deny
-    // arm as every other principal (see the parallel comment in `evaluate`).
     let _ = ctx.principal_is_admin_role;
     if let Some((pid, sid, idx)) = allow_hit {
         let reason = format!(
@@ -1440,10 +1221,6 @@ pub fn simulate(
     }
 }
 
-// ---------------------------------------------------------------------------
-// JSON helpers
-// ---------------------------------------------------------------------------
-
 fn string_field(obj: &Map<String, Value>, key: &str) -> Result<String, PolicyError> {
     obj.get(key)
         .and_then(|v| v.as_str())
@@ -1451,15 +1228,10 @@ fn string_field(obj: &Map<String, Value>, key: &str) -> Result<String, PolicyErr
         .ok_or_else(|| PolicyError::InvalidJson(format!("policy.{key} required string")))
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The matcher before B-1020, which built both names for every question.
     fn matches_with_strings(
         pat: &ResourcePattern,
         resource: &ResourceRef,
@@ -1760,10 +1532,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------
-    // JSON roundtrip
-    // -----------------------------------------------------------------
-
     #[test]
     fn roundtrip_minimal() {
         let p = Policy::from_json_str(minimal_policy_json()).unwrap();
@@ -1838,10 +1606,6 @@ mod tests {
         assert_eq!(cidrs.len(), 1);
         assert_eq!(cidrs[0].prefix_len, 8);
     }
-
-    // -----------------------------------------------------------------
-    // Validator rejection classes
-    // -----------------------------------------------------------------
 
     #[test]
     fn validator_rejects_invalid_json() {
@@ -1997,10 +1761,6 @@ mod tests {
         assert!(matches!(err, PolicyError::PolicyTooLarge(_)));
     }
 
-    // -----------------------------------------------------------------
-    // Glob + action match
-    // -----------------------------------------------------------------
-
     #[test]
     fn glob_matches_table_public_star() {
         let pat = compile_glob("table:public.*");
@@ -2019,18 +1779,11 @@ mod tests {
 
     #[test]
     fn glob_ai_credential_alias_paths_are_separable_per_alias() {
-        // Policy separability (#1745): a vault grant scoped to a tenant
-        // alias's token sub-path must NOT reach the `default` alias token.
-        // The new path shape `red.secret.ai.providers.<p>.tokens.<alias>`
-        // puts the alias in a distinct trailing segment, so an alias-scoped
-        // glob cannot match another alias.
         let prod = compile_glob("vault:red.vault/red.secret.ai.providers.openai.tokens.prod*");
         assert!(glob_matches(
             &prod,
             "vault:red.vault/red.secret.ai.providers.openai.tokens.prod"
         ));
-        // Granting write on the `prod` alias sub-path grants no read of the
-        // `default` alias token.
         assert!(!glob_matches(
             &prod,
             "vault:red.vault/red.secret.ai.providers.openai.tokens.default"
@@ -2060,10 +1813,6 @@ mod tests {
         assert!(action_matches(&p, "admin:bootstrap"));
         assert!(action_matches(&p, "policy:put"));
     }
-
-    // -----------------------------------------------------------------
-    // Conditions
-    // -----------------------------------------------------------------
 
     fn condition_holds(c: Option<&Condition>, r: &ResourceRef, ctx: &EvalContext) -> bool {
         super::condition_holds(c, Effect::Allow, r, ctx, stated_peer)
@@ -2190,8 +1939,6 @@ mod tests {
             assert!(!allowed(&[&allow], None), "unknown address: no allow");
         }
 
-        // An address stated by the caller wins over the request's, and the
-        // simulator never sees the address of whoever runs it.
         let deny = policy("deny", "deny", r#""10.0.0.0/8""#);
         let _peer = RequestPeerGuard::install(ip("11.0.0.1"));
         let mut stated = ctx.clone();
@@ -2247,7 +1994,6 @@ mod tests {
 
     #[test]
     fn condition_time_window_normal() {
-        // 09:00 .. 17:00 UTC. now = 1970-01-01T12:00:00Z = 12 * 3600 * 1000 ms.
         let tw = TimeWindow {
             from_minute: 9 * 60,
             to_minute: 17 * 60,
@@ -2256,15 +2002,12 @@ mod tests {
         assert!(time_window_contains(&tw, 12 * 3_600_000));
         assert!(time_window_contains(&tw, 9 * 3_600_000));
         assert!(time_window_contains(&tw, 17 * 3_600_000));
-        // 18:00 outside.
         assert!(!time_window_contains(&tw, 18 * 3_600_000));
-        // 06:00 outside.
         assert!(!time_window_contains(&tw, 6 * 3_600_000));
     }
 
     #[test]
     fn condition_time_window_wraparound() {
-        // 22:00 .. 06:00 UTC.
         let tw = TimeWindow {
             from_minute: 22 * 60,
             to_minute: 6 * 60,
@@ -2276,10 +2019,6 @@ mod tests {
         assert!(!time_window_contains(&tw, 12 * 3_600_000));
         assert!(!time_window_contains(&tw, 21 * 3_600_000));
     }
-
-    // -----------------------------------------------------------------
-    // Evaluator
-    // -----------------------------------------------------------------
 
     fn analyst_policy() -> Policy {
         Policy::from_json_str(
@@ -2325,7 +2064,6 @@ mod tests {
         let allow = analyst_policy();
         let deny = no_deletes_policy();
         let r = ResourceRef::new("table", "public.orders");
-        // Allow says nothing about delete; deny matches.
         let d = evaluate(&[&allow, &deny], "delete", &r, &EvalContext::default());
         match d {
             Decision::Deny {
@@ -2347,10 +2085,6 @@ mod tests {
 
     #[test]
     fn evaluator_admin_gets_default_deny_without_allow_policy() {
-        // After retiring the AdminBypass shortcut, an admin principal with
-        // no attached allow policy falls through to DefaultDeny just like
-        // any other principal — operational admin access comes from the
-        // bootstrap preset attaching an allow-all policy, not the evaluator.
         let p = analyst_policy();
         let r = ResourceRef::new("table", "anything");
         let mut ctx = EvalContext::default();
@@ -2361,8 +2095,6 @@ mod tests {
 
     #[test]
     fn evaluator_admin_does_not_bypass_explicit_deny() {
-        // An explicit Deny is a managed guardrail and must win even for an
-        // admin principal.
         let allow = analyst_policy();
         let deny = no_deletes_policy();
         let r = ResourceRef::new("table", "public.orders");
@@ -2379,10 +2111,6 @@ mod tests {
 
     #[test]
     fn evaluator_implicit_tenant_scoping() {
-        // Pattern `table:public.x` written without tenant prefix should
-        // implicitly bind to ctx.current_tenant — so a request against
-        // tenant `acme` matches but a request against tenant `globex`
-        // does not (when the policy is evaluated with current_tenant=acme).
         let p = Policy::from_json_str(
             r#"{
                 "id":"impl","version":1,"statements":[
@@ -2405,26 +2133,16 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------
-    // Simulator
-    // -----------------------------------------------------------------
-
     #[test]
     fn simulator_produces_trail() {
         let allow = analyst_policy();
         let deny = no_deletes_policy();
         let r = ResourceRef::new("table", "public.orders");
         let out = simulate(&[&allow, &deny], "delete", &r, &EvalContext::default());
-        // Two policies, each with one statement → at least one trail
-        // entry per statement.
         assert!(out.trail.len() >= 2);
         assert!(matches!(out.decision, Decision::Deny { .. }));
         assert!(out.reason.contains("deny"));
     }
-
-    // -----------------------------------------------------------------
-    // Misc helpers
-    // -----------------------------------------------------------------
 
     #[test]
     fn rfc3339_parses_to_ms() {
@@ -2433,13 +2151,11 @@ mod tests {
         let ms = parse_rfc3339_ms("1970-01-01T00:00:01.500Z").unwrap();
         assert_eq!(ms, 1_500);
         let ms = parse_rfc3339_ms("2024-01-01T00:00:00+00:00").unwrap();
-        // 2024-01-01 = 19723 days after epoch.
         assert_eq!(ms, 19_723u128 * 86_400_000);
     }
 
     #[test]
     fn rfc3339_handles_negative_offset() {
-        // 2024-01-01T01:00:00+01:00 == 2024-01-01T00:00:00Z
         let a = parse_rfc3339_ms("2024-01-01T01:00:00+01:00").unwrap();
         let b = parse_rfc3339_ms("2024-01-01T00:00:00Z").unwrap();
         assert_eq!(a, b);

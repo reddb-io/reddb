@@ -1,4 +1,3 @@
-//! Native/WASM coverage for the canonical window phase and policy boundaries.
 use reddb_engine::query::{
     evaluator,
     runtime::{field_resolution::resolve_runtime_field, window_phase::*},
@@ -166,7 +165,6 @@ fn ranks() {
     )
     .expect("descending");
     assert_eq!(values(&rows, "desc"), integers(&[2, 1, 3, 4]));
-    // NULL placement retains native comparator behavior in both directions.
     rows[0].set("key", Value::Null);
     let mut nulls = spec(false);
     nulls.order_by[0].nulls_first = true;
@@ -275,7 +273,6 @@ fn aggregates() {
         assert_eq!(values(&null_rows, name), vec![Value::Null]);
     }
     assert_eq!(values(&null_rows, "COUNT"), integers(&[0]));
-    // Above the i64 range, like the aggregate `SUM` (B-744).
     let mut large = vec![
         row("a", 1, Value::Integer(i64::MAX)),
         row("a", 2, Value::UnsignedInteger(u64::MAX)),
@@ -297,7 +294,6 @@ fn wide_offsets() {
             row("a", 1, Value::Integer(10)),
             row("a", 2, Value::Integer(20)),
         ];
-        // Offset expression resolves from the first input record, as on native.
         for row in &mut rows {
             row.set("offset", offset.clone());
         }

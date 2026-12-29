@@ -1,15 +1,9 @@
-//! Turbo vectors recover from the database without automatic `.tv` sidecars.
-//! Old derived snapshots are ignored and never replace authoritative rows.
-
 use std::path::{Path, PathBuf};
 
 use reddb_server::storage::engine::turboquant::storage::BLOCK_LANES;
 use reddb_server::storage::layout::{LayoutOverrides, StorageLayout, TieredLayoutPaths};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
-/// Auto-cleaning DB directory: the returned [`tempfile::TempDir`] guard removes
-/// the directory and all `.rdb`/`.tv` artifacts on drop (incl. panic). Callers
-/// keep the binding alive for the whole test and read paths via `dir.path()`.
 fn db_dir(tag: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-turbo-snapshot-{tag}-"))
@@ -60,8 +54,6 @@ fn standard_layout_keeps_turbo_snapshot_inside_database() {
         for i in 0..(BLOCK_LANES + 3) {
             insert_vector(&rt, "turbo_snap", i, &synth_vector(i));
         }
-        // Touch the collection so the runtime allocates its turbo state
-        // before we trigger the checkpoint that dumps the .tv.
         rt.execute_query("VECTOR SEARCH turbo_snap SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1")
             .expect("warm up turbo state");
         rt.checkpoint().expect("checkpoint succeeds");
@@ -245,7 +237,6 @@ fn stale_snapshot_includes_newer_persisted_vectors_after_restart() {
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
         )
         .unwrap();
-        // Persist a vector without updating the existing derived snapshot.
         rt.db()
             .vector("turbo_stale")
             .dense(vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])

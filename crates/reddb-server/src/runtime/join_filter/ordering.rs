@@ -1,7 +1,3 @@
-//! Runtime ordering: ORDER BY comparison, sort, and top-K.
-//!
-//! Extracted from `join_filter.rs` as part of the join_filter
-//! directory refactor (parent re-exports the whole module).
 use super::*;
 
 pub(crate) fn compare_runtime_order(
@@ -67,9 +63,6 @@ pub(crate) fn sort_records_by_order_by_with_db(
     )
 }
 
-/// Whether the `REDDB_DISABLE_TOPK` kill-switch is set. Cached so a
-/// `std::env::var` lookup doesn't land in the per-query hot path once
-/// the binary is warm.
 pub(crate) fn topk_disabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| {
@@ -229,8 +222,6 @@ impl reddb_engine::query::runtime::ordering::FallibleOrderingHost for RuntimeOrd
     ) -> crate::RedDBResult<Option<Value>> {
         let value = resolve_runtime_field(record, field, table_name, table_alias);
         if let Some(secret @ Value::Secret(_)) = value.as_ref() {
-            // Keep an unreadable ciphertext incomparable, as before. A read
-            // allowance failure is an operating error, never a missing key.
             if let Some(decoded) = try_secret_runtime_input(secret.clone())? {
                 return Ok(Some(decoded));
             }

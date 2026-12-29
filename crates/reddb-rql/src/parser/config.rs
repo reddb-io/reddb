@@ -1,5 +1,3 @@
-//! Parser for stable CONFIG keyed commands.
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{ConfigCommand, ConfigValueType, QueryExpr};

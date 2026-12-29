@@ -1,9 +1,3 @@
-//! Issue #584 — DeclarativeRetention slice 12.
-//!
-//! End-to-end coverage for the background sweeper that physically
-//! reclaims rows expired beyond the retention window, and the three
-//! new observability columns on `red.retention`.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -16,14 +10,9 @@ fn unique_dir(prefix: &str) -> support::TempDataDir {
     support::temp_data_dir(prefix)
 }
 
-/// Sweeper drains expired rows across multiple ticks, never touching
-/// non-expired rows. The sweeper is driven directly (rather than
-/// waiting on the background thread) so the assertion is timing-
-/// independent.
 #[test]
 fn sweeper_drains_expired_rows_in_batches_and_leaves_fresh_rows() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
-    // This fixture gives each tick's two-position budget to the events table.
     rt.execute_query("SET CONFIG control_events.retention = 'off'")
         .expect("disable retention on the control-event ledger");
     let q = &rt;
@@ -33,8 +22,6 @@ fn sweeper_drains_expired_rows_in_batches_and_leaves_fresh_rows() {
     })
     .expect("create events");
 
-    // Five rows that will be expired (created_at = now - 5s after
-    // we sleep), and one fresh row inserted after the sleep.
     for i in 0..5 {
         q.execute(ExecuteQueryInput {
             query: format!("INSERT INTO events (id, msg) VALUES ({i}, 'old-{i}')"),
@@ -54,14 +41,10 @@ fn sweeper_drains_expired_rows_in_batches_and_leaves_fresh_rows() {
     })
     .expect("insert fresh row");
 
-    // Tight batch: 2 per tick. Three ticks should be enough to
-    // drain 5 expired rows (2 + 2 + 1).
     rt.sweep_retention_tick(2);
     rt.sweep_retention_tick(2);
     rt.sweep_retention_tick(2);
 
-    // After draining, only the fresh row should remain physically.
-    // We UNSET retention so the lazy filter doesn't mask anything.
     q.execute(ExecuteQueryInput {
         query: "ALTER COLLECTION events UNSET RETENTION".into(),
     })
@@ -92,10 +75,6 @@ fn sweeper_drains_expired_rows_in_batches_and_leaves_fresh_rows() {
     }
 }
 
-/// `red.retention` surfaces the three new sweeper observability
-/// columns (`last_sweep_at`, `rows_swept_total`,
-/// `current_rows_pending_sweep_estimate`) and the counters move as
-/// the sweeper ticks.
 #[test]
 fn red_retention_exposes_sweeper_state_columns() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
@@ -119,7 +98,6 @@ fn red_retention_exposes_sweeper_state_columns() {
     .expect("set retention");
     std::thread::sleep(std::time::Duration::from_millis(1_200));
 
-    // Drive the sweeper deterministically.
     rt.sweep_retention_tick(1_000);
 
     let result = q
@@ -137,7 +115,6 @@ fn red_retention_exposes_sweeper_state_columns() {
         .first()
         .expect("events row in red.retention");
 
-    // The three new sweeper columns must be present in the projection.
     assert!(
         row.get("last_sweep_at").is_some(),
         "last_sweep_at column missing"
@@ -165,20 +142,11 @@ fn red_retention_exposes_sweeper_state_columns() {
     }
 }
 
-/// Sweep counters persist independently of restart — the *policy*
-/// rehydrates from WAL but the in-memory sweeper bookkeeping resets,
-/// and a fresh sweep after restart reclaims any rows that the lazy
-/// filter would still hide. Doubles as a stand-in for "replica
-/// replays primary sweeps deterministically": both primary and
-/// replica run the same `DELETE FROM <c> WHERE <ts> < <cutoff>`
-/// statements through the WAL, so a replica catches up by replaying
-/// the WAL records the sweeper produced.
 #[test]
 fn sweeper_after_restart_continues_to_reclaim_via_wal() {
     let dir = unique_dir("retention-sweeper-restart");
     let data_path = dir.join("data.rdb");
 
-    // Phase 1 — write rows, set retention, sweep on the primary.
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("open primary");
@@ -200,7 +168,6 @@ fn sweeper_after_restart_continues_to_reclaim_via_wal() {
         std::thread::sleep(std::time::Duration::from_millis(1_200));
         rt.sweep_retention_tick(1_000);
 
-        // Confirm physical removal happened on the primary.
         q.execute(ExecuteQueryInput {
             query: "ALTER COLLECTION events UNSET RETENTION".into(),
         })
@@ -217,9 +184,6 @@ fn sweeper_after_restart_continues_to_reclaim_via_wal() {
         );
     }
 
-    // Phase 2 — replay (restart). The WAL contains the DELETE
-    // records emitted by the sweeper, so after replay the rows are
-    // gone on the replica as well.
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen");
         let q = &rt;
@@ -236,11 +200,6 @@ fn sweeper_after_restart_continues_to_reclaim_via_wal() {
     }
 }
 
-/// `CREATE MATERIALIZED VIEW ... WITH RETENTION <duration>` is
-/// accepted by the parser and the policy is surfaced on
-/// `red.materialized_views.retention_duration_ms` plumbing (slice 12
-/// records the policy; physical sweep against MV-backing rows
-/// activates with slice 9's row-storage follow-up).
 #[test]
 fn create_materialized_view_with_retention_is_accepted() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
@@ -256,7 +215,6 @@ fn create_materialized_view_with_retention_is_accepted() {
     })
     .expect("create materialized view with retention");
 
-    // Parser rejects WITH RETENTION on a non-materialised view.
     let err = q
         .execute(ExecuteQueryInput {
             query: "CREATE VIEW v_bad WITH RETENTION 7 DAYS AS SELECT * FROM base".into(),

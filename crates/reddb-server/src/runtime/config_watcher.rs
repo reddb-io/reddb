@@ -1,22 +1,3 @@
-//! Hot-reload watcher for the server config file.
-//!
-//! Watches the config file (default `/etc/reddb/config.json`, override
-//! via `REDDB_CONFIG_FILE`) for changes and applies hot-reloadable keys
-//! to `red.config` without a server restart.
-//!
-//! **Hot-reloadable:** `disk_space.critical_pct`.
-//!
-//! **Restart-required:** everything else. Detected changes to non-hot-reloadable
-//! fields emit `OperatorEvent::ConfigChangeRequiresRestart` and don't change the
-//! running server. Changes to `logging.*` are stored for the next start.
-//! Hot-reloadable fields in the same reload ARE applied.
-//!
-//! Atomicity: if JSON parse fails, nothing is applied (parse-then-apply).
-//!
-//! Linux: inotify on the parent directory catches atomic rename-swaps
-//! (vim's default save pattern: write temp → `rename(2)` → `IN_MOVED_TO`).
-//! Non-Linux: falls back to a 5-second poll loop.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,12 +8,8 @@ use crate::storage::UnifiedStore;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Fields updatable in a live process without restart. Only names that the
-/// running server reads again belong here.
 const HOT_RELOAD_WHITELIST: &[&str] = &[CRITICAL_PCT_KEY];
 
-/// Fields read once at start. A change is stored right away, because at start
-/// the file only fills in names that `red.config` doesn't have yet.
 const STORED_FOR_NEXT_START: &[&str] = &[
     "logging.level",
     "logging.format",
@@ -41,7 +18,6 @@ const STORED_FOR_NEXT_START: &[&str] = &[
     "logging.file_prefix",
 ];
 
-/// The variable to use for a setting that is only read from the environment.
 pub(super) fn environment_variable(key: &str) -> Option<&'static str> {
     match key {
         "slow_query.threshold_ms" | "slow_query_threshold_ms" => {
@@ -52,7 +28,6 @@ pub(super) fn environment_variable(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Background watcher that hot-reloads the server config file on change.
 pub struct ConfigWatcher {
     path: PathBuf,
     store_provider: Arc<dyn Fn() -> Arc<UnifiedStore> + Send + Sync>,
@@ -63,8 +38,6 @@ impl ConfigWatcher {
         Self::with_store_provider(path, move || Arc::clone(&store))
     }
 
-    /// Build a watcher that fetches the active store dynamically on each reload
-    /// so it never pins a pre-swap `UnifiedStore` across online rebootstrap.
     pub fn with_store_provider<F>(path: impl Into<PathBuf>, provider: F) -> Self
     where
         F: Fn() -> Arc<UnifiedStore> + Send + Sync + 'static,
@@ -75,8 +48,6 @@ impl ConfigWatcher {
         }
     }
 
-    /// Spawn the watcher as a detached background thread (lives until
-    /// process exit — no cancellation handle needed).
     pub fn spawn(self) -> std::thread::JoinHandle<()> {
         std::thread::Builder::new()
             .name("reddb-config-watcher".into())
@@ -91,14 +62,9 @@ fn run(path: PathBuf, store_provider: Arc<dyn Fn() -> Arc<UnifiedStore> + Send +
         if run_inotify(&path, &*store_provider) {
             return;
         }
-        // inotify_init1 or inotify_add_watch failed — fall through to poll.
     }
     run_poll(&path, &*store_provider);
 }
-
-// ---------------------------------------------------------------------------
-// Linux: inotify path (catches atomic rename-swaps)
-// ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
 fn run_inotify(
@@ -135,7 +101,6 @@ fn run_inotify(
         }
     };
 
-    // Watch for both direct writes and atomic renames (vim).
     let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO;
     let wd = unsafe { libc::inotify_add_watch(fd, dir_cstr.as_ptr(), mask) };
     if wd < 0 {
@@ -143,7 +108,6 @@ fn run_inotify(
         return false;
     }
 
-    // Blocking read loop — owns the fd until process exit or read error.
     let mut buf = vec![0u8; 4096];
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
@@ -153,7 +117,6 @@ fn run_inotify(
         let mut offset = 0usize;
         let n = n as usize;
         while offset + 16 <= n {
-            // inotify_event layout: wd(4) mask(4) cookie(4) len(4) name(len)
             let len = u32::from_ne_bytes([
                 buf[offset + 12],
                 buf[offset + 13],
@@ -184,10 +147,6 @@ fn run_inotify(
     true
 }
 
-// ---------------------------------------------------------------------------
-// Polling fallback (non-Linux or when inotify is unavailable)
-// ---------------------------------------------------------------------------
-
 fn run_poll(
     path: &std::path::Path,
     store_provider: &(dyn Fn() -> Arc<UnifiedStore> + Send + Sync),
@@ -198,7 +157,6 @@ fn run_poll(
         let mtime = path.metadata().ok().and_then(|m| m.modified().ok());
         if mtime.is_some() && mtime != last_mtime {
             if last_mtime.is_some() {
-                // Only reload on actual changes, not the first observation.
                 let store = store_provider();
                 apply_hot_reload(path, &store);
             }
@@ -207,11 +165,6 @@ fn run_poll(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Hot-reload logic
-// ---------------------------------------------------------------------------
-
-/// Returns the changed fields that need a restart.
 fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) -> Vec<String> {
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -221,7 +174,6 @@ fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) -> Vec<String>
         }
     };
 
-    // Parse-then-apply: if parse fails, nothing is applied.
     let parsed: JsonValue = match crate::serde_json::from_str(&raw) {
         Ok(v) => v,
         Err(err) => {
@@ -299,13 +251,11 @@ pub(super) fn json_to_str(v: &JsonValue) -> String {
 
 pub(super) fn schema_value_to_str(v: &reddb_types::Value) -> String {
     match v {
-        // Displayed in quotes, so it would never be the text of the file.
         reddb_types::Value::Text(text) => text.to_string(),
         other => format!("{other}"),
     }
 }
 
-/// Flatten a JSON object to dotted key-value pairs (mirrors `config_overlay`).
 fn flatten_json(prefix: &str, value: &JsonValue, out: &mut Vec<(String, JsonValue)>) {
     match value {
         JsonValue::Object(map) => {
@@ -322,10 +272,6 @@ fn flatten_json(prefix: &str, value: &JsonValue, out: &mut Vec<(String, JsonValu
         _ => {}
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -368,7 +314,6 @@ mod tests {
             assert!(new_value_is_read, "{name}");
         }
 
-        // What the running server doesn't read again is reported as such.
         let mut expected = STORED_FOR_NEXT_START.to_vec();
         expected.sort_unstable();
         restart.sort_unstable();
@@ -401,7 +346,6 @@ mod tests {
     #[test]
     fn json_to_str_unquotes_strings() {
         assert_eq!(json_to_str(&JsonValue::String("info".into())), "info");
-        // Numbers and bools render without quotes
         let raw = r#"{"n":42,"b":true}"#;
         let v: JsonValue = crate::serde_json::from_str(raw).unwrap();
         if let JsonValue::Object(map) = v {

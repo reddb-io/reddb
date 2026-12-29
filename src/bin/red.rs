@@ -1,17 +1,6 @@
 #![allow(clippy::unwrap_used)]
-// Legacy allow for the too_many_lines ratchet (PRD #1252): the CLI command
-// dispatchers in this binary exceed the 120-line threshold. The lint bites on
-// new/changed code; remove once those functions are split up.
 #![allow(clippy::too_many_lines)]
-// Legacy allow for the cast_possible_truncation ratchet (PRD #1252): the CLI
-// has pre-existing truncating `as` casts (e.g. f64→u64 narrowing). The lint
-// bites on new/changed code; remove once those casts become checked
-// conversions.
 #![allow(clippy::cast_possible_truncation)]
-/// `red` -- RedDB unified CLI binary.
-///
-/// Parses argv using the schema-driven CLI parser, routes to the
-/// appropriate command, and dispatches execution.
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -43,25 +32,15 @@ fn trim_global_allocator_pages() {
     extern "C" {
         fn mi_collect(force: bool);
     }
-    // SAFETY: `libmimalloc-sys` is linked via the `mimalloc` crate whenever
-    // `feature = "mimalloc-allocator"` is enabled. `mi_collect(true)` is
-    // thread-safe, takes no pointers, and purges unused OS pages across arenas
-    // without invalidating live allocations.
     unsafe {
         mi_collect(true);
     }
 }
 
-// ---------------------------------------------------------------------------
-// JSON output helpers
-// ---------------------------------------------------------------------------
-
-/// Returns `true` when the caller requested structured JSON output.
 fn wants_json(flags: &HashMap<String, FlagValue>) -> bool {
     flag_bool(flags, "json") || flag_string(flags, "output").as_deref() == Some("json")
 }
 
-/// Print a successful JSON envelope to **stdout** and return.
 fn json_ok(command: &str, data: &str) {
     println!(
         "{{\"ok\":true,\"command\":\"{}\",\"data\":{}}}",
@@ -70,12 +49,6 @@ fn json_ok(command: &str, data: &str) {
     );
 }
 
-/// Open a `RedDBRuntime` for the local DML/DDL commands.
-///
-/// When `--path <file>` is supplied the runtime opens the on-disk
-/// database in embedded mode. Without `--path`, falls back to an
-/// in-memory runtime so one-shot commands like `red query "SELECT 1"`
-/// still work for smoke tests.
 fn open_local_runtime(flags: &HashMap<String, FlagValue>) -> Result<reddb::RedDBRuntime, String> {
     open_local_runtime_with_read_only(flags, false)
 }
@@ -108,16 +81,10 @@ fn open_local_runtime_with(
     }
 }
 
-/// Flush any pending writes to disk. One-shot CLI commands exit
-/// immediately after a single operation, so we have to call this
-/// explicitly — the runtime does not flush on drop.
 fn checkpoint_local_runtime(rt: &reddb::RedDBRuntime) {
     let _ = rt.checkpoint();
 }
 
-/// Returns `true` when a `query` positional names a supported data file,
-/// triggering the ephemeral-store tracer (PRD #1785, issues #1786/#1792):
-/// `red query <file.csv|file.json> [more.csv ...] <sql>`.
 fn is_ephemeral_data_file(arg: &str) -> bool {
     let lower = arg.to_ascii_lowercase();
     lower.ends_with(".csv")
@@ -128,11 +95,6 @@ fn is_ephemeral_data_file(arg: &str) -> bool {
         || lower.ends_with(".ndjson")
 }
 
-/// Run the ephemeral-store tracer: materialize local data files into
-/// a throwaway in-memory embedded store, execute the query against them,
-/// print the result, and discard the store. No server, no pre-existing
-/// store, nothing durable created — each collection is addressable by its
-/// sanitized file-stem name and by its positional alias.
 fn run_ephemeral_query(
     args: &[String],
     files: &[String],
@@ -174,16 +136,13 @@ fn run_ephemeral_query(
             eprintln!("query: --save requires a non-empty path");
             std::process::exit(1);
         }
-        Some(_) if dry_run => {
-            // Preview the statement only; do not create the requested save target.
-            reddb::RedDBRuntime::in_memory().unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("query", &err.to_string());
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            })
-        }
+        Some(_) if dry_run => reddb::RedDBRuntime::in_memory().unwrap_or_else(|err| {
+            if json_mode {
+                json_error("query", &err.to_string());
+            }
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }),
         Some(path) => {
             if Path::new(path).exists() {
                 if json_mode {
@@ -201,22 +160,17 @@ fn run_ephemeral_query(
                     std::process::exit(1);
                 })
         }
-        None => {
-            // Throwaway in-memory store — nothing durable is written.
-            reddb::RedDBRuntime::in_memory().unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("query", &err.to_string());
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            })
-        }
+        None => reddb::RedDBRuntime::in_memory().unwrap_or_else(|err| {
+            if json_mode {
+                json_error("query", &err.to_string());
+            }
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }),
     };
 
     let paths: Vec<&Path> = files.iter().map(|file| Path::new(file.as_str())).collect();
     if let Err(err) = rt.materialize_data_files(&paths) {
-        // Missing, unreadable, or malformed files land here as a
-        // didactic message rather than a panic.
         if json_mode {
             json_error("query", &err.to_string());
         }
@@ -234,8 +188,6 @@ fn run_ephemeral_query(
             .into_iter()
             .map(reddb_client::Value::into_schema_value)
             .collect();
-        // Bind inside the runtime's statement frame (#2183) so `--param`
-        // queries keep the same snapshot isolation as textual SQL.
         rt.execute_query_with_params(sql_to_run, &params)
     };
 
@@ -1183,16 +1135,6 @@ fn attach_cli_vault(
     Ok(Some(auth))
 }
 
-/// Collect every `--param <value>` / `-p <value>` (and the optional following
-/// `--param-type <ty>`) from raw argv. The schema-driven flag parser
-/// only retains the LAST value of each flag in its `HashMap`, so the
-/// query handler walks the original argv directly to support the
-/// repeatable form that issue #375 asks for.
-///
-/// `@<path>` loads the JSON content of `<path>` as the parameter.
-/// Without an explicit type, plain values are auto-typed by trying
-/// to parse them as JSON first (so `42` → integer, `[1,2,3]` →
-/// vector, `true` → boolean, `null` → Null) and falling back to text.
 fn collect_query_params(args: &[String]) -> Result<Vec<reddb_client::Value>, String> {
     let mut pairs: Vec<(String, Option<String>)> = Vec::new();
     let mut i = 0;
@@ -1234,9 +1176,6 @@ fn collect_query_params(args: &[String]) -> Result<Vec<reddb_client::Value>, Str
     Ok(out)
 }
 
-/// Map a CLI `--param` token (and optional `--param-type`) into a
-/// driver `Value`. `@path` is unwrapped before type coercion so a
-/// file holding a JSON vector or large text works with every type.
 fn parse_cli_param(raw: &str, ty: Option<&str>) -> Result<reddb_client::Value, String> {
     use reddb_client::Value;
     let body: String = if let Some(path) = raw.strip_prefix('@') {
@@ -1287,9 +1226,6 @@ fn json_str_to_vector(s: &str) -> Result<reddb_client::Value, String> {
     Ok(reddb_client::Value::Vector(out))
 }
 
-/// Auto-type a CLI string: try JSON first (covers ints, floats, bools,
-/// null, arrays, objects) and fall back to text. Mirrors the
-/// `json_value_to_schema_value` mapping used by HTTP `params`.
 fn auto_type_param(s: &str) -> reddb_client::Value {
     use reddb::json::Value as J;
     use reddb_client::Value;
@@ -1390,7 +1326,6 @@ fn run_data_command(
             std::process::exit(1);
         });
     let uri = data_connection_uri(flags, args).unwrap_or_else(|| {
-        // A query can do without stored data; a stored row can't.
         if command != "query" {
             data_usage_error(
                 command,
@@ -1401,9 +1336,6 @@ fn run_data_command(
         eprintln!("note: no --path or --bind, so this runs in an empty database that isn't saved");
         "memory://".to_string()
     });
-    // `--path` resolves the storage profile/packaging flags + env exactly like
-    // the pre-driver `open_local_runtime` did; other targets go through the
-    // driver's URI connect.
     let client_result = match flag_string(flags, "path").filter(|path| !path.is_empty()) {
         Some(path) => resolve_storage_profile(flags, "local")
             .and_then(|profile| {
@@ -1599,7 +1531,6 @@ fn run_data_command(
     }
 }
 
-/// The database that `--path` or `--bind` names.
 fn data_connection_uri(flags: &HashMap<String, FlagValue>, args: &[String]) -> Option<String> {
     if let Some(path) = flag_string(flags, "path").filter(|path| !path.is_empty()) {
         return Some(format!("file://{path}"));
@@ -1664,8 +1595,6 @@ fn emit_data_result(
             body.push_str(&format!(",\"notice\":\"{}\"", json_escape(notice)));
         }
         body.push('}');
-        // Dry-run keeps the documented envelope: the result nests under
-        // `preview`, never flattened to the top level.
         let data = if let Some((statement, preview)) = dry_run {
             format!(
                 "{{\"statement\":\"explain\",\"dry_run\":true,\"would_run\":\"{}\",\"preview_statement\":\"{}\",\"preview\":{}}}",
@@ -1683,8 +1612,6 @@ fn emit_data_result(
         println!("dry-run: {statement}");
         println!("preview: {preview}");
     }
-    // Writes keep their affected-row feedback: a successful DML must never
-    // render as "(no rows)".
     if result.statement != "select" && result.rows.is_empty() {
         println!(
             "{} ok ({} row{} affected)",
@@ -1701,8 +1628,6 @@ fn emit_data_result(
 
 // DATA COMMANDS END (issue #2124)
 
-// Keep logical imports within the supported identifier vocabulary. The typed
-// INSERT preserves these names without interpreting them as SQL tokens.
 fn restore_identifier_is_safe(name: &str) -> bool {
     name.split('.').all(|part| {
         let mut chars = part.chars();
@@ -1728,10 +1653,6 @@ fn canonical_restored_config_key(key: &str) -> Result<&str, String> {
     Ok(canonical)
 }
 
-// Match boot migration collision semantics before restore assigns new entity
-// IDs: a canonical history always wins; otherwise the legacy spelling whose
-// final row appears latest in the dump wins. The map is bounded by unique
-// config keys rather than dump rows.
 fn restored_config_key_winners<R: Read>(
     reader: R,
     contents: &mut dump::Contents,
@@ -1750,9 +1671,6 @@ fn restored_config_key_winners<R: Read>(
         let Some(collection) = record.get("collection").and_then(|value| value.as_str()) else {
             continue;
         };
-        // Some older exports lost every named value of a bulk row. Restrict
-        // this check to plain rows. Other models, expiry metadata and
-        // envelopes have their own readers.
         if record.len() == 2
             && record
                 .get("fields")
@@ -1792,8 +1710,6 @@ fn restored_config_key_winners<R: Read>(
             }
         }
     }
-    // Those exports have no definitions. In one that has them, the row was
-    // stored empty, and must not keep the others from coming back.
     if let Some(line) = first_empty.filter(|_| !contents.has_definitions()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1807,11 +1723,6 @@ fn restored_config_key_winners<R: Read>(
     Ok(winners)
 }
 
-// Logical dumps created before the red.config content-key normalization carry
-// either `red.<key>` or `red.config.<key>`. Restore is the only write boundary
-// that accepts those historical spellings; all live write paths reject them.
-// False means that this row belongs to a losing collision history and must not
-// be inserted under the winner's canonical key.
 fn normalize_restored_config_key(
     collection: &str,
     fields: &mut reddb::json::Map<String, reddb::json::Value>,
@@ -1836,9 +1747,6 @@ fn normalize_restored_config_key(
     Ok(true)
 }
 
-/// "This database has its first administrator." A dump has no users, so with
-/// these a new database could never get one, and another one would name the
-/// administrator of the source.
 fn marks_bootstrap(key: &str) -> bool {
     matches!(
         key,
@@ -1852,7 +1760,6 @@ fn restore_input_lines<R: Read>(reader: R) -> impl Iterator<Item = std::io::Resu
     BufReader::new(reader).lines()
 }
 
-/// Print an error JSON envelope to **stderr** and exit with code 1.
 fn json_error(command: &str, error: &str) -> ! {
     eprintln!(
         "{{\"ok\":false,\"command\":\"{}\",\"error\":\"{}\"}}",
@@ -1863,13 +1770,6 @@ fn json_error(command: &str, error: &str) -> ! {
 }
 
 fn main() {
-    // `*_FILE` secret companions (`REDDB_PASSWORD_FILE`, …) are read at
-    // the point of use via `env_with_file_fallback`; they are no longer
-    // copied into the process environment, where they showed up in
-    // `/proc/<pid>/environ` and in every child process. A secret given
-    // both ways is still a refusal, not a silent precedence.
-    // The private local provider receives its credential only over its stdin
-    // bootstrap; a user's server credential environment does not configure it.
     if std::env::args().nth(1).as_deref() != Some("workspace-store") {
         if let Some(name) = reddb::utils::conflicting_secret_env() {
             eprintln!("error: {name} and {name}_FILE are both set; provide exactly one");
@@ -1877,22 +1777,11 @@ fn main() {
         }
     }
 
-    // Wire mimalloc page reclamation into the runtime pressure monitor before
-    // any threads start so static musl + mimalloc builds can return freed
-    // arena pages back to the OS cgroup (`B-46b`).
     #[cfg(all(feature = "mimalloc-allocator", not(target_family = "wasm"), not(test)))]
     reddb::register_allocator_trim_hook(trim_global_allocator_pages);
 
-    // Owner-only permissions for everything created from here on: the .rdb,
-    // WAL segments, the audit log, exports and backups all inherited the
-    // process umask (typically world-readable) because only a handful of
-    // call sites set an explicit mode. Done before any file is created, and
-    // before threads exist, so the process-global change races nothing.
     reddb::utils::file_mode::restrict_new_file_permissions();
 
-    // Windows executables have a smaller default main-thread stack. Embedded
-    // query startup can exceed it in debug builds, so run the dispatcher with
-    // the same 8 MiB stack used by the integration-test threads.
     #[cfg(windows)]
     std::thread::Builder::new()
         .name("red-cli".to_string())
@@ -1909,8 +1798,6 @@ fn main() {
 fn run_cli() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    // Private desktop persistence service: fixed loopback binding, authenticated
-    // IPC-owned endpoint, and no user SQL/remote connection surface.
     if args
         .first()
         .is_some_and(|argument| argument == "workspace-store")
@@ -1922,13 +1809,11 @@ fn run_cli() {
         return;
     }
 
-    // Handle empty args early.
     if args.is_empty() {
         print!("{}", cli::commands::main_help_text());
         return;
     }
 
-    // Handle --complete before normal parsing (shell completion mode).
     if args.first().map(|s| s.as_str()) == Some("--complete") {
         let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
         let domain_tree = build_completion_tree();
@@ -1939,12 +1824,10 @@ fn run_cli() {
         return;
     }
 
-    // Identify the command: first positional token (not starting with -).
     let command = identify_command(&args);
 
     let result = parse_args(command.as_deref(), &args);
 
-    // Handle --help with no command or before command detection.
     if result.flags.get("help").is_some_and(|v| v.is_truthy()) {
         match command.as_deref() {
             Some(cmd) => match cli::commands::command_help_text(cmd) {
@@ -1964,7 +1847,6 @@ fn run_cli() {
         }
     }
 
-    // Handle --version.
     if result.flags.get("version").is_some_and(|v| v.is_truthy()) {
         if wants_json(&result.flags) {
             json_ok(
@@ -1977,7 +1859,6 @@ fn run_cli() {
         return;
     }
 
-    // Check for parse errors.
     if !result.errors.is_empty() {
         if wants_json(&result.flags) {
             let msgs: Vec<String> = result
@@ -1993,10 +1874,8 @@ fn run_cli() {
         std::process::exit(1);
     }
 
-    // Extract positionals (command was identified separately).
     let positionals = &result.positionals;
 
-    // No command in positionals: show help.
     if positionals.is_empty() {
         print!("{}", cli::commands::main_help_text());
         return;
@@ -2005,7 +1884,6 @@ fn run_cli() {
     let cmd = positionals[0].as_str();
     let remaining = &positionals[1..];
 
-    // Dispatch to commands.
     match cmd {
         "help" => {
             if let Some(cmd_name) = remaining.first() {
@@ -2196,8 +2074,6 @@ fn run_cli() {
                 );
                 std::process::exit(1);
             }
-            // Remote mode: --connect grpc://host:port forwards every
-            // JSON-RPC call via tonic. No local engine is opened.
             if let Some(connect) = connect {
                 if !connect.is_empty() {
                     let token = flag_string(&result.flags, "token").filter(|s| !s.is_empty());
@@ -2216,8 +2092,6 @@ fn run_cli() {
                     std::process::exit(code);
                 }
             }
-            // Local mode: open the engine in-process (path or memory).
-            // The legacy implicit local mode and --temporary both use a temporary file.
             let rt = if memory {
                 reddb::RedDBRuntime::memory_only().map_err(|err| err.to_string())
             } else {
@@ -2229,8 +2103,6 @@ fn run_cli() {
             });
             let code = reddb::rpc_stdio::run(&rt);
             let _ = rt.checkpoint();
-            // `exit` skips destructors; close the runtime first so it releases
-            // the embedded writer lock instead of leaving the lock file behind.
             drop(rt);
             std::process::exit(code);
         }
@@ -2268,8 +2140,6 @@ fn run_cli() {
                 "router"
             };
             let check = match transport {
-                // A word, not an option: older programs ignore it, so the Helm
-                // chart can use it with their images too.
                 _ if remaining.first().is_some_and(|word| word == "ready") => {
                     reddb::service_cli::HealthCheck::HttpReady
                 }
@@ -2329,7 +2199,6 @@ fn run_cli() {
                 });
 
             if json_mode {
-                // The body from /tick is already JSON; wrap it in the envelope.
                 json_ok("tick", &body);
             } else {
                 println!("{body}");
@@ -2550,7 +2419,6 @@ fn run_cli() {
                 };
 
                 if let Some(query) = one_shot_query {
-                    // One-shot mode: execute a single query and exit
                     match client.query(&query).await {
                         Ok(json) => {
                             if json_mode {
@@ -2571,20 +2439,12 @@ fn run_cli() {
                         }
                     }
                 } else {
-                    // Interactive REPL -- JSON mode not applicable
                     reddb_client::repl::run_repl_with_verbosity(&mut client, verbose).await;
                 }
             });
         }
 
         "dump" => {
-            // red dump [--path file] [--collection NAME] [-o FILE]
-            //
-            // JSONL format: one `{"collection": "...", "fields": {...}}` per
-            // line, plus `"model"` for documents and keys. A full dump also
-            // appends one encrypted vault-KV record for secrets. `restore`
-            // reads the same format back. When --collection is not provided,
-            // every collection in the database is dumped.
             let json_mode = wants_json(&result.flags);
             let summary = dump::run(&result.flags).unwrap_or_else(|err| {
                 if json_mode {
@@ -2623,12 +2483,6 @@ fn run_cli() {
         }
 
         "restore" => {
-            // red restore [--path file] -i FILE [--collection NAME]
-            //
-            // Reads JSONL produced by `red dump`. Each line has a `collection`
-            // and a `fields` object — we rebuild an INSERT per row. The
-            // --collection flag overrides the embedded collection name,
-            // useful for renames or partial imports.
             let json_mode = wants_json(&result.flags);
             let input_path = match flag_string(&result.flags, "input") {
                 Some(p) if !p.is_empty() => p,
@@ -2685,7 +2539,6 @@ fn run_cli() {
                     eprintln!("restore error: {err}");
                     std::process::exit(1);
                 });
-            // At the end, where nobody misses them.
             let print_notes = || {
                 for note in &notes {
                     eprintln!("note: {note}");
@@ -2734,8 +2587,6 @@ fn run_cli() {
                                 .get("blob")
                                 .and_then(|value| value.as_str())
                                 .ok_or("vault dump requires an encrypted blob")?;
-                            // Authenticate the complete native records before passing them to
-                            // the storage decoder, which expects trusted physical snapshots.
                             let state = reddb::auth::vault::Vault::unseal_logical_export(blob)
                                 .map_err(|error| error.to_string())?;
                             let collection = state
@@ -2898,7 +2749,6 @@ fn run_cli() {
                         continue;
                     }
                 };
-                // Preserve field names and decoded values through the typed runtime entry.
                 let mut obj = match fields {
                     reddb::json::Value::Object(m) => m,
                     _ => {
@@ -2917,7 +2767,6 @@ fn run_cli() {
                 }
                 if collection == "red.config" {
                     if let Some(key) = obj.get("key").and_then(|key| key.as_str()) {
-                        // A value that can't be read is an error of its row below.
                         let value = obj.get("value").map(dump::decode_value);
                         let value = value.and_then(Result::ok);
                         owners.note(key, &value.unwrap_or(reddb_types::Value::Null));
@@ -2994,7 +2843,6 @@ fn run_cli() {
                     with_metadata: Vec::new(),
                     auto_embed: None,
                     suppress_events: false,
-                    // A dump has the names as they are stored.
                     keyword_names: Vec::new(),
                 };
                 match rt.import_dump_row(insert, own_expiry) {
@@ -3077,12 +2925,6 @@ fn run_cli() {
         }
 
         "pitr-list" => {
-            // red pitr-list --snapshot-prefix DIR --wal-prefix DIR
-            //
-            // Enumerate restore points by reading the snapshot archive.
-            // Phase 2.4 uses the LocalBackend adapter so callers point at a
-            // filesystem directory; remote backends (S3/Turso/D1) hook in
-            // the same way once credentials are threaded through the CLI.
             let json_mode = wants_json(&result.flags);
             let snapshot_prefix = flag_string(&result.flags, "snapshot-prefix")
                 .unwrap_or_else(|| "./data/snapshots".to_string());
@@ -3144,12 +2986,6 @@ fn run_cli() {
         }
 
         "pitr-restore" => {
-            // red pitr-restore --target-time UNIX_MS --dest PATH
-            //                  --snapshot-prefix DIR --wal-prefix DIR
-            //
-            // Picks the latest snapshot whose `snapshot_time <= target_time`,
-            // downloads it into --dest, then replays WAL segments until
-            // target_time. target_time=0 means "replay everything available".
             let json_mode = wants_json(&result.flags);
             let target_time: u64 = flag_string(&result.flags, "target-time")
                 .and_then(|s| s.parse().ok())
@@ -3243,24 +3079,11 @@ fn run_cli() {
     }
 }
 
-/// Canonicalize a `file://` URI (or a bare path) to an absolute
-/// `file:///…` target. A relative path is resolved against the current
-/// working directory and then lexically normalized (`.`/`..` segments
-/// folded) — no filesystem access touches the target itself, so a missing
-/// file canonicalizes fine and the engine surfaces the open error later.
-///
-/// Issue #1042 / PRD #1041 (ADR 0047). Only the local-file forms are
-/// supported here — `file://./rel.rdb` and `file:///abs/x.rdb`; a
-/// `file://host/path` authority form is treated as a path, since the
-/// bridge serves local databases only.
 fn canonicalize_file_uri(input: &str) -> Result<String, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("resolve current directory: {e}"))?;
     reddb::server::ui_deeplink::canonicalize_target_uri(input, &cwd)
 }
 
-/// Open `url` in the platform default browser. Best-effort: a spawn
-/// failure (no `xdg-open`, headless box) is returned so the caller can
-/// fall back to printing the URL.
 fn open_in_browser(url: &str) -> Result<(), String> {
     let (cmd, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
         ("open", vec![url])
@@ -3278,15 +3101,9 @@ fn open_in_browser(url: &str) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
-/// What the `red ui` command fronts, resolved from the target URI.
 enum UiBackend {
-    /// `file://` / bare path — the embedded engine opened in-process.
-    /// Boxed: `RedDBServer` is large and would otherwise make this enum's
-    /// largest variant dominate its size (clippy `large_enum_variant`).
     Embedded(Box<reddb::server::RedDBServer>),
-    /// `red://` / `reds://` — a remote RedWire-over-TCP/TLS endpoint.
     Remote(reddb::server::ui_bridge::RemoteRedwireTarget),
-    /// `red+wss://` / `red+ws://` — browser connects directly; no relay.
     Direct { ws_url: String },
 }
 
@@ -3306,23 +3123,6 @@ async fn wait_for_ui_handoff(server: &reddb::server::ui_auth::HandoffServer) {
     .await;
 }
 
-/// `red ui <uri> [--server] [--desktop] [--ui-dir DIR] [--port N]
-/// [--tls-ca PEM] [--token TOKEN] [--no-browser]` — the spine of the red-ui integration
-/// (issues #1042 / #1044 / #1046, PRD #1041, ADR 0051).
-///
-/// By default it prefers the installed desktop app: when the `redui://`
-/// handler is registered it hands off via `xdg-open redui://?connect=<uri>`
-/// (the URI canonicalized, carrying the target only — never a credential)
-/// and exits. With no handler registered it falls back to the served browser
-/// path and nudges the user to install the desktop app. `--server` forces the
-/// browser path; `--desktop` forces the desktop deep link.
-///
-/// On the browser path: for a `file://` target it opens the embedded engine
-/// from the file; for a `red://` / `reds://` target it fronts a remote
-/// RedWire-over-TCP/TLS instance (e.g. a container). In both cases it stands
-/// up a loopback RedWire-over-WS bridge that serves the UI bundle and the WS
-/// endpoint the served page connects to, opens the browser at it, and tears
-/// the bridge down cleanly on Ctrl-C.
 fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     let json_mode = wants_json(flags);
     let token = flag_string(flags, "token")
@@ -3342,12 +3142,6 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
         }
     };
 
-    // Deep-link dispatch (issue #1046, ADR 0051): the default `red ui <uri>`
-    // (no `--server`) prefers the installed desktop app via the `redui://`
-    // scheme and only falls back to the served browser bridge when no handler
-    // is registered. `--server` forces the browser path; `--desktop` forces
-    // the desktop path. The decision + canonical deep-link string live behind
-    // a testable seam in `reddb::server::ui_deeplink`.
     let mode = reddb::server::ui_deeplink::DispatchMode::from_flags(
         flag_bool(flags, "server"),
         flag_bool(flags, "desktop"),
@@ -3448,13 +3242,11 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
             }
             Ok(reddb::server::ui_deeplink::DispatchOutcome::ServeBrowser { upsell }) => {
                 if upsell && !json_mode {
-                    // Auto fallback: nudge the native shell, then serve.
                     eprintln!(
                         "note: desktop app not installed — serving the browser UI. \
                          Install it from https://reddb.io/download for a faster native shell."
                     );
                 }
-                // Fall through to the served browser-bridge path below.
             }
             Err(err) => {
                 let msg = format!("deep-link dispatch: {err}");
@@ -3467,10 +3259,6 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
         }
     }
 
-    // Classify the target: `file://` / bare path → embedded engine;
-    // `red://` / `reds://` → remote RedWire endpoint fronted by the
-    // bridge (issue #1044, ADR 0047 / 0049). Either way the served UI
-    // only ever talks to the loopback WS endpoint.
     let target = reddb::server::ui_bridge::classify_ui_target(&uri).unwrap_or_else(|err| {
         if json_mode {
             json_error("ui", &err);
@@ -3479,8 +3267,6 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
         std::process::exit(1);
     });
 
-    // `target_label` is what we report as the bridged target; `backend`
-    // is what the bridge fronts.
     let (target_label, backend) = match target {
         reddb::server::ui_bridge::UiTarget::File => {
             let file_uri = canonicalize_file_uri(&uri).unwrap_or_else(|err| {
@@ -3508,8 +3294,6 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
             (file_uri, UiBackend::Embedded(Box::new(server)))
         }
         reddb::server::ui_bridge::UiTarget::Remote(spec) => {
-            // Optional `--tls-ca <pem>` is trusted on top of the webpki
-            // system roots for a self-signed / private-CA `reds://` target.
             let ca_pem = match flag_string(flags, "tls-ca").filter(|v| !v.is_empty()) {
                 Some(path) => match std::fs::read(&path) {
                     Ok(bytes) => Some(bytes),
@@ -3542,19 +3326,13 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                 eprintln!("error: {msg}");
                 std::process::exit(1);
             }
-            // ADR 0047: browser-reachable WS target — no loopback relay.
-            // Serve the UI bundle locally and let the browser connect
-            // directly to ws_url (already a wss:// or ws:// URL).
             (uri.clone(), UiBackend::Direct { ws_url })
         }
     };
 
     let ui_dir = if let Some(explicit) = flag_string(flags, "ui-dir").filter(|v| !v.is_empty()) {
-        // Explicit --ui-dir: use as-is (no download).
         Some(PathBuf::from(explicit))
     } else {
-        // No --ui-dir: resolve the pinned bundle from the local cache,
-        // downloading it on first use (ADR 0050 / issue #1043).
         let cache_root = reddb::server::ui_bundle_resolver::reddb_user_cache_root()
             .unwrap_or_else(|_| std::env::temp_dir().join("reddb"));
         match reddb::server::ui_bundle_resolver::resolve_ui_bundle(
@@ -3769,8 +3547,6 @@ fn run_compact_command(flags: &HashMap<String, FlagValue>) -> i32 {
     }
 }
 
-/// Check how secrets and passwords are stored.
-/// With a destination, write a repaired copy of the database there.
 fn run_repair_secrets_command(flags: &HashMap<String, FlagValue>) -> i32 {
     let json_mode = wants_json(flags);
     let destination = flag_string(flags, "destination-dir").filter(|value| !value.is_empty());
@@ -3780,7 +3556,6 @@ fn run_repair_secrets_command(flags: &HashMap<String, FlagValue>) -> i32 {
             "path".to_string(),
             FlagValue::Str(path.to_string_lossy().into_owned()),
         );
-        // Nothing may remove a row while the command counts or copies it.
         open_local_runtime_with(&flags, |options| {
             options
                 .with_read_only(read_only)
@@ -4224,10 +3999,6 @@ fn redis_socket_addr(redis_url: &str) -> Result<String, String> {
     }
     Ok(host_port.to_string())
 }
-
-// ---------------------------------------------------------------------------
-// VCS command implementation
-// ---------------------------------------------------------------------------
 
 fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     let json_mode = wants_json(flags);
@@ -4714,7 +4485,6 @@ fn emit_vcs_result(
     }
 }
 
-/// Identify the command name from raw args (first non-flag argument).
 fn identify_command(args: &[String]) -> Option<String> {
     for arg in args {
         if arg == "--" {
@@ -4727,7 +4497,6 @@ fn identify_command(args: &[String]) -> Option<String> {
     None
 }
 
-/// Build the completion tree for runtime tab-completion.
 #[allow(clippy::type_complexity)]
 fn build_completion_tree() -> Vec<(String, Vec<(String, Vec<String>)>)> {
     vec![
@@ -4777,7 +4546,6 @@ fn build_completion_tree() -> Vec<(String, Vec<(String, Vec<String>)>)> {
     ]
 }
 
-/// Tokenize and parse `args` with the flag schema of `command`.
 fn parse_args(command: Option<&str>, args: &[String]) -> cli::schema::SchemaResult {
     let mut flags = cli::commands::flags_for_command(command);
     if command == Some("server") {
@@ -4786,9 +4554,6 @@ fn parse_args(command: Option<&str>, args: &[String]) -> cli::schema::SchemaResu
     cli::schema::SchemaParser::new(flags).parse(&cli::token::tokenize(args))
 }
 
-/// Extract the TCP port from a bind-address string (`0.0.0.0:5050`,
-/// `[::]:5050`, `host:5050`). `None` for portless forms (unix sockets,
-/// bare paths) — those can never collide on a TCP port.
 fn bind_addr_port(addr: &str) -> Option<u16> {
     addr.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
 }
@@ -4833,16 +4598,6 @@ fn build_server_config(
         .clone()
         .or(explicit_wire_bind_from_env.clone());
     let wire_tls_bind_addr = flag_string(flags, "wire-tls-bind").filter(|v| !v.is_empty());
-    // Plaintext/TLS wire-port collision (follow-up to #1588, found via
-    // reddb-io/rio-lair#255): the release Docker image bakes
-    // `REDDB_WIRE_BIND_ADDR=0.0.0.0:5050` as a default, so a container
-    // started with `--wire-tls-bind [::]:5050` (and no `--wire-bind`)
-    // would spin up an env-derived plaintext listener that wins the port
-    // and non-fatally kills the TLS listener — TLS clients get a reset
-    // while the server reports healthy. The explicit CLI TLS flag owns
-    // the port: suppress the env-derived plaintext default when both
-    // target the same port. Two explicit *flags* on one port stay a hard
-    // error — that is an operator contradiction, not an image default.
     if let (Some(tls_addr), Some(wire_addr)) = (&wire_tls_bind_addr, &wire_bind_addr) {
         let same_port = match (bind_addr_port(tls_addr), bind_addr_port(wire_addr)) {
             (Some(a), Some(b)) => a == b,
@@ -4914,20 +4669,11 @@ fn build_server_config(
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
 
-    // Phase 6 logging: assemble the TelemetryConfig from --log-* flags,
-    // falling back to a path-derived default when flags are absent.
     let mut telemetry = build_telemetry_config(flags, path.as_deref());
-    // `red server` writes `pretty` unless something else is asked for. `red
-    // replica` has no log options and keeps the choice by terminal.
     if forced_role != Some("replica") && !telemetry.format_explicit {
         telemetry.format = reddb::telemetry::LogFormat::Pretty;
     }
 
-    // gRPC TLS knobs come exclusively via env (REDDB_GRPC_TLS_BIND /
-    // REDDB_GRPC_TLS_CERT / REDDB_GRPC_TLS_KEY / REDDB_GRPC_TLS_CLIENT_CA,
-    // each with the standard `_FILE` companion). The CLI surface stays
-    // unchanged for now; flags can be added later without breaking the
-    // env-driven path.
     let grpc_tls_bind_addr = std::env::var("REDDB_GRPC_TLS_BIND")
         .ok()
         .filter(|v| !v.trim().is_empty());
@@ -4944,9 +4690,6 @@ fn build_server_config(
         .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from);
 
-    // HTTP TLS knobs. CLI flags win; otherwise read REDDB_HTTP_TLS_*
-    // (each with the standard `_FILE` companion expanded earlier in
-    // boot via `expand_file_env`).
     let http_tls_bind_addr = flag_string(flags, "http-tls-bind")
         .filter(|v| !v.is_empty())
         .or_else(|| {
@@ -5028,9 +4771,6 @@ fn build_server_config(
         workers,
         telemetry: Some(telemetry),
         http_limits_cli,
-        // `red server --ui` (#1047, ADR 0051): serve the pinned red-ui
-        // bundle on the HTTP surface. `--ui-dir <DIR>` overrides the
-        // resolved/cached bundle with an explicit directory.
         ui: flag_bool(flags, "ui"),
         ui_dir: flag_string(flags, "ui-dir")
             .filter(|v| !v.is_empty())
@@ -5039,8 +4779,6 @@ fn build_server_config(
     })
 }
 
-/// `RED_DATA_MISSING` (a must-exist boot found no store) exits with its own
-/// status so an orchestrator can tell it apart from every other failure.
 fn server_failure_exit_code(err: &str) -> i32 {
     use reddb::storage::existing_store::{MISSING_STORE_ERROR_CODE, MISSING_STORE_EXIT_CODE};
     if err.contains(MISSING_STORE_ERROR_CODE) {
@@ -5209,10 +4947,6 @@ fn operational_bootstrap_input(
     }
 }
 
-/// Read the HTTP admission/execution knobs from CLI flags and env vars,
-/// validate each, and pack them into a `HttpLimitsCliInput` for
-/// the resolver. Validation failures abort boot with a clear message
-/// (acceptance: "Invalid input fails fast with a clear error").
 fn build_http_limits_cli_input(
     flags: &HashMap<String, FlagValue>,
 ) -> Result<reddb::server::HttpLimitsCliInput, String> {
@@ -5421,7 +5155,6 @@ fn build_systemd_service_config(
             "--certificate-file needs a full path, such as /etc/reddb/certificate".to_string(),
         );
     }
-    // The unit hides these directories from the service.
     let hidden = ["/home", "/root", "/run/user", "/tmp", "/var/tmp"];
     if certificate_file.as_ref().is_some_and(|path| {
         hidden
@@ -5591,17 +5324,6 @@ fn build_tick_payload(operations: Option<&str>, dry_run: bool) -> JsonValue {
     JsonValue::object(fields)
 }
 
-// ---------------------------------------------------------------------------
-// Inspect command implementation
-// ---------------------------------------------------------------------------
-
-/// `red inspect catalog --path <FILE> [--at <SEQ>]`
-///
-/// Loads the physical metadata for an on-disk database and prints the
-/// catalog snapshot as JSON. With `--at <seq>` reads the journal
-/// snapshot for that sequence; returns an explicit error when the
-/// journal is unavailable. Substitutes the historical auto-written
-/// `.meta.json` sidecar for tiers that no longer emit it.
 fn run_inspect_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     let json_mode = wants_json(flags);
     let subcommand = remaining.first().map(|s| s.as_str()).unwrap_or("");
@@ -5692,10 +5414,6 @@ fn run_inspect_command(flags: &HashMap<String, FlagValue>, remaining: &[String])
     }
 }
 
-// ---------------------------------------------------------------------------
-// Admin command implementation
-// ---------------------------------------------------------------------------
-
 fn operator_http_client(
     bind: &str,
     token: Option<&str>,
@@ -5717,11 +5435,6 @@ fn operator_http_client(
     Ok((runtime, client))
 }
 
-/// Operator HTTP handle that materialises on first request.
-///
-/// Usage errors, help text, and argument validation must all work with no
-/// server reachable, so nothing is built at dispatch time; the runtime and
-/// the driver handle appear when a command actually issues a request.
 struct OperatorClient {
     bind: String,
     token: Option<String>,
@@ -5737,8 +5450,6 @@ impl OperatorClient {
         }
     }
 
-    /// Runtime + driver handle for `command`, built on first call.
-    /// Terminates the process when the handle cannot be built at all.
     fn get(&self, command: &str, json_mode: bool) -> &(tokio::runtime::Runtime, HttpClient) {
         self.handle.get_or_init(|| {
             operator_http_client(&self.bind, self.token.as_deref()).unwrap_or_else(|err| {
@@ -5752,7 +5463,6 @@ impl OperatorClient {
     }
 }
 
-/// `red auth`: users and logins of a running server, over its HTTP endpoints.
 fn run_auth_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     const USAGE: &str = "Usage: red auth <subcommand> [--bind <host:port>] [--token <token>]
 
@@ -5833,7 +5543,6 @@ Examples:
     }
 }
 
-/// `red status` for a running server, from its `GET /stats`.
 fn run_server_status_command(flags: &HashMap<String, FlagValue>, json_mode: bool) {
     let fail = |message: String| -> ! {
         if json_mode {
@@ -5976,7 +5685,6 @@ fn run_admin_collections_command(
         }
         "drop" | "truncate" => {
             let command = format!("admin.collections.{subcommand}");
-            // `drop` confirms interactively, so only it advertises --yes.
             let usage = if subcommand == "drop" {
                 "usage: red admin collections drop <name> [--if-exists] [--yes] [--json]"
             } else {
@@ -6091,8 +5799,6 @@ fn run_admin_policies_command(
     );
 }
 
-/// Usage block for the single-subcommand catalog groups (`indices`,
-/// `policies`). `--json` gets the machine envelope, not the human text.
 fn admin_catalog_usage(group: &str, json_mode: bool) {
     if json_mode {
         json_ok(&format!("admin.{group}"), "{\"subcommands\":[\"list\"]}");
@@ -6146,7 +5852,6 @@ fn admin_usage_error(command: &str, message: &str, usage: &str, json_mode: bool)
     std::process::exit(1);
 }
 
-/// Help is the answer to no subcommand, not to a misspelled one.
 fn reject_unknown_subcommand(command: &str, subcommand: &str, json_mode: bool) {
     if subcommand != "help" {
         admin_usage_error(
@@ -6259,8 +5964,6 @@ fn emit_admin_collection_show(
     }
 
     if format == RowFormat::Csv {
-        // Five tables share one CSV stream, so each section carries a leading
-        // `section` column; without it the concatenated blocks are ambiguous.
         for (label, result) in sections {
             std::io::stdout()
                 .write_all(&format_query_result(
@@ -6281,10 +5984,7 @@ fn emit_admin_collection_show(
     }
 }
 
-/// Prepend a constant `section` column to every row of `result`.
 fn with_section_column(section: &str, result: &QueryResult) -> QueryResult {
-    // A non-empty column list suppresses the driver's own inference, so
-    // inherit the inferred names here when the response carried none.
     let base: Vec<String> = if result.columns.is_empty() {
         result
             .rows
@@ -6374,7 +6074,6 @@ fn run_admin_cache_command(
             })
         })
     };
-    // Text mode announces what happened before echoing the server body.
     let mut prelude: Option<String> = None;
     let result = match subcommand {
         "stats" => {
@@ -6495,10 +6194,6 @@ fn run_admin_cache_command(
     }
 }
 
-/// Aligned `Metric / Value` view of the blob-cache stats body.
-///
-/// Falls back to the raw body when the response is not a JSON object, so an
-/// error page still reaches the operator verbatim.
 fn format_cache_stats_pretty(body: &str) -> String {
     let fields: &[(&str, &str)] = &[
         ("hits", "Hits"),
@@ -6563,8 +6258,6 @@ struct DoctorCheck {
     detail: String,
 }
 
-/// Pull a numeric metric line out of a Prometheus exposition body.
-/// Returns the first match for `metric_name<labels?> <value>`.
 fn parse_prom_metric(body: &str, metric_name: &str) -> Option<f64> {
     for line in body.lines() {
         if line.starts_with('#') || line.is_empty() {
@@ -6599,12 +6292,6 @@ fn parse_prom_metric_with_label(
     None
 }
 
-/// PLAN.md Phase 5.5 — `red doctor`: hit /admin/status + /metrics
-/// against a running server, evaluate operator thresholds, print a
-/// rollup, and exit 0/1/2. The check set covers the signals
-/// dashboards alert on (backup age, WAL archive lag, lease state,
-/// replica apply health).
-/// Dispatcher for `red bootstrap`. Returns the process exit code.
 fn run_bootstrap_command(flags: &HashMap<String, FlagValue>) -> i32 {
     use reddb::cli::bootstrap::{render_success, run, BootstrapArgs};
 
@@ -6639,9 +6326,6 @@ fn run_bootstrap_command(flags: &HashMap<String, FlagValue>) -> i32 {
 
     match run(args) {
         Ok(outcome) => {
-            // BootstrapArgs is moved into run(); rebuild a thin view
-            // for render_success. Keeping this local avoids cloning
-            // the password into the outcome.
             let render_args = reddb::cli::bootstrap::BootstrapArgs {
                 path: PathBuf::new(),
                 vault: true,
@@ -6685,9 +6369,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
     let mut checks: Vec<DoctorCheck> = Vec::new();
     let driver = operator_http_client(&bind, token.as_deref());
 
-    // 1) Server reachability via /metrics (also catches admin-token
-    // misconfiguration since /metrics is gated when token is set), so the
-    // probe reports the HTTP status rather than a generic request failure.
     let metrics = match &driver {
         Ok((runtime, client)) => match runtime.block_on(client.get_text_with_status("/metrics")) {
             Ok((200, body)) => Some(body),
@@ -6720,7 +6401,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
         }
     };
 
-    // 2) /admin/status JSON.
     let status_json = driver.as_ref().ok().and_then(|(runtime, client)| {
         runtime
             .block_on(client.get_text_with_status("/admin/status"))
@@ -6739,7 +6419,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
         });
     }
 
-    // 3) Backup age.
     if let Some(body) = &metrics {
         if let Some(age) = parse_prom_metric(body, "reddb_backup_age_seconds") {
             let sev = if age >= backup_crit {
@@ -6766,7 +6445,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
         }
     }
 
-    // 4) WAL archive lag.
     if let Some(body) = &metrics {
         if let Some(lag) = parse_prom_metric(body, "reddb_wal_archive_lag_records") {
             let sev = if lag >= wal_crit {
@@ -6786,8 +6464,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
         }
     }
 
-    // 5) Writer lease state — `not_held` is critical when the role is
-    // primary (silent split-brain risk). `not_required` is fine.
     if let Some(json) = &status_json {
         if let Some(lease) = json.get("writer_lease").and_then(|v| v.as_str()) {
             let sev = match lease {
@@ -6802,7 +6478,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
         }
     }
 
-    // 6) Replica apply health (replica only).
     if let Some(json) = &status_json {
         if let Some(health) = json
             .get("replica")
@@ -6822,8 +6497,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
         }
     }
 
-    // 7) Read-only flag — informational. Surfaces as warn so an
-    // operator that didn't expect it sees it.
     if let Some(json) = &status_json {
         if let Some(true) = json.get("read_only").and_then(|v| v.as_bool()) {
             checks.push(DoctorCheck {
@@ -6834,8 +6507,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
         }
     }
 
-    // 8) Normal-KV operation counters — exposed as an OK check so
-    // `red doctor` output carries the same operator snapshot as /stats.
     if let Some(body) = &metrics {
         let puts =
             parse_prom_metric_with_label(body, "reddb_kv_ops_total", "verb", "put").unwrap_or(0.0);
@@ -7799,8 +7470,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         assert_eq!(limits.retry_after_secs_env, Some(9));
     }
 
-    /// B-507: an option that isn't given must stay unset. A default in the
-    /// option's definition hid the variable and the stored setting.
     #[test]
     fn http_limits_that_are_not_given_leave_the_variables_in_charge() {
         let _lock = env_lock().lock().unwrap();
@@ -7817,7 +7486,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         }
     }
 
-    /// B-660: the same for the log options and the stored `logging.*`.
     #[test]
     fn log_options_that_are_not_given_leave_the_stored_settings_in_charge() {
         use reddb::telemetry::LogFormat;
@@ -7832,7 +7500,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         assert!(!unset.level_explicit);
         assert!(!unset.format_explicit);
         assert!(!unset.rotation_keep_days_explicit);
-        // The documented defaults stay.
         assert_eq!(unset.format, LogFormat::Pretty);
         assert_eq!(unset.rotation_keep_days, 14);
 
@@ -7848,7 +7515,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         assert_eq!(given.rotation_keep_days, 3);
     }
 
-    /// The options of `red <command> <options>`, read by the real parser.
     fn parsed_flags(command: &str, options: &[&str]) -> HashMap<String, FlagValue> {
         let args: Vec<String> = std::iter::once(&command)
             .chain(options)
@@ -7947,9 +7613,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
 
     #[test]
     fn build_server_config_threads_ui_flags() {
-        // `red server --ui --ui-dir <dir>` (issue #1047): the flag enables
-        // the served bundle and the explicit directory overrides the
-        // resolved/cached pinned bundle.
         let _lock = env_lock().lock().unwrap();
         let _guard = EnvGuard::clear(&[
             "REDDB_BIND_ADDR",
@@ -8038,9 +7701,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         assert!(config.vault);
     }
 
-    // reddb-io/rio-lair#255 — the Docker image's REDDB_WIRE_BIND_ADDR
-    // default must lose the port to an explicit --wire-tls-bind instead
-    // of booting a plaintext listener that kills the TLS one.
     #[test]
     fn build_server_config_suppresses_env_wire_bind_when_wire_tls_flag_owns_the_port() {
         let _lock = env_lock().lock().unwrap();
@@ -8753,9 +8413,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         }
     }
 
-    // Prior art: the client URI parser test module.
-    // ----------------------------------------------------------------
-
     #[test]
     fn file_uri_relative_is_resolved_to_absolute() {
         let out = canonicalize_file_uri("file://./relative.rdb").expect("canonicalizes");
@@ -8767,7 +8424,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             out.ends_with("/relative.rdb"),
             "the file name must be preserved, got {out}"
         );
-        // Resolved against the real cwd → matches it exactly.
         let cwd = std::env::current_dir().unwrap();
         let reddb_wire::ConnectionTarget::File { path } = reddb_wire::parse(&out).unwrap() else {
             panic!("local file expected");
@@ -8777,7 +8433,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
 
     #[test]
     fn file_uri_bare_relative_path_is_resolved() {
-        // A bare path (no scheme) is accepted and resolved the same way.
         let out = canonicalize_file_uri("./data/x.rdb").expect("canonicalizes");
         let cwd = std::env::current_dir().unwrap();
         let reddb_wire::ConnectionTarget::File { path } = reddb_wire::parse(&out).unwrap() else {
@@ -8792,7 +8447,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             canonicalize_file_uri("file:///var/lib/reddb/data.rdb").unwrap(),
             "file:///var/lib/reddb/data.rdb"
         );
-        // `.` and `..` segments fold lexically without touching disk.
         assert_eq!(
             canonicalize_file_uri("file:///var/lib/../lib/./reddb/data.rdb").unwrap(),
             "file:///var/lib/reddb/data.rdb"
@@ -8803,8 +8457,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
     fn file_uri_empty_path_is_rejected() {
         assert!(canonicalize_file_uri("file://").is_err());
     }
-
-    // --- admin cache stats text output ---
 
     #[test]
     fn format_cache_stats_pretty_renders_header_and_known_fields() {
@@ -8818,7 +8470,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         assert!(out.contains("2"), "missing misses value");
         assert!(out.contains("Entries"), "missing Entries row");
         assert!(out.contains("L1 bytes in use"), "missing bytes_in_use row");
-        // fields absent from JSON are silently omitted
         assert!(!out.contains("Evictions"), "unexpected Evictions row");
     }
 
@@ -8853,8 +8504,6 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             )
         );
     }
-
-    // --- admin catalog output format (driver-rendered) ---
 
     fn sample_admin_result() -> QueryResult {
         QueryResult {

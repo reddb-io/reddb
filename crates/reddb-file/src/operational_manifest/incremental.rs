@@ -1,4 +1,3 @@
-//! Resumable reads of one immutable operational-manifest generation.
 use std::collections::BTreeMap;
 use std::io;
 
@@ -16,8 +15,6 @@ pub struct ManifestReadStep {
     pub complete: bool,
 }
 
-/// A pinned file generation. The host must fence manifest writers while
-/// checking identity and publishing changes through this object.
 pub struct IncrementalManifest<V: Vfs> {
     owner: OperationalManifest<V>,
     file: V::File,
@@ -136,8 +133,6 @@ impl<V: Vfs> IncrementalManifest<V> {
         })
     }
 
-    /// The manifest writer atomically replaces, and never edits, a published
-    /// generation in place. Open handles pin the old identity until checked.
     pub fn is_current(&self) -> io::Result<bool> {
         if self.invalidated {
             return Ok(false);

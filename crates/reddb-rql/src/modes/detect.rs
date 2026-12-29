@@ -1,30 +1,16 @@
-//! Query Mode Detection
-//!
-//! Automatically detects the query language based on syntax patterns.
-
 use crate::lexer::Lexer;
 
-/// Supported query modes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryMode {
-    /// SQL-style: SELECT ... FROM ... WHERE
     Sql,
-    /// Gremlin traversal: g.V().out().has(...)
     Gremlin,
-    /// Cypher pattern matching: MATCH (a)-[r]->(b) RETURN
     Cypher,
-    /// SPARQL RDF queries: SELECT ?var WHERE { ... }
     Sparql,
-    /// Path queries: PATH FROM ... TO ... VIA
     Path,
-    /// Natural language queries
     Natural,
-    /// Unknown mode
     Unknown,
 }
 
-/// Read one command word past whitespace and comments, leaving the original
-/// suffix for the next word. Stop at punctuation rather than consuming it.
 pub fn split_command_word(input: &str) -> (&str, &str) {
     let input = Lexer::after_trivia(input);
     let end = input
@@ -33,13 +19,10 @@ pub fn split_command_word(input: &str) -> (&str, &str) {
     input.split_at(end)
 }
 
-/// The runtime must retain the WITH prelude instead of dispatching just its body.
 pub fn has_with_prefix(input: &str) -> bool {
     split_command_word(input).0.eq_ignore_ascii_case("with")
 }
 
-// Only command words need normalizing. As in the lexer, all keywords fit
-// in 16 ASCII bytes. An oversized word must never match a truncated prefix.
 fn lowercase_keyword<'a>(word: &str, buf: &'a mut [u8; 16]) -> &'a str {
     let len = if word.is_ascii() {
         let Some(bytes) = buf.get_mut(..word.len()) else {
@@ -49,7 +32,6 @@ fn lowercase_keyword<'a>(word: &str, buf: &'a mut [u8; 16]) -> &'a str {
         bytes.make_ascii_lowercase();
         bytes.len()
     } else {
-        // Preserve Unicode lowercase mappings to ASCII (e.g. K -> k).
         let mut len = 0;
         for ch in word.chars().flat_map(char::to_lowercase) {
             if !ch.is_ascii() || len == buf.len() {
@@ -63,22 +45,17 @@ fn lowercase_keyword<'a>(word: &str, buf: &'a mut [u8; 16]) -> &'a str {
     std::str::from_utf8(&buf[..len]).expect("keyword contains only ASCII")
 }
 
-/// Detect the query mode from input string
 pub fn detect_mode(input: &str) -> QueryMode {
     let trimmed = Lexer::after_trivia(input).trim_end();
 
-    // Check for quoted natural language (starts with quote)
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
         return QueryMode::Natural;
     }
 
-    // Gremlin: starts with g. or __.
     if trimmed.starts_with("g.") || trimmed.starts_with("G.") || trimmed.starts_with("__.") {
         return QueryMode::Gremlin;
     }
 
-    // Split only the command words. The SQL parser still receives the original
-    // source, including comments, literals and offsets.
     let (head, rest) = split_command_word(trimmed);
     let mut head_buf = [0; 16];
     let head = lowercase_keyword(head, &mut head_buf);
@@ -86,18 +63,14 @@ pub fn detect_mode(input: &str) -> QueryMode {
         return QueryMode::Path;
     }
 
-    // SPARQL here only reads and has no vectors, so the values of a write or
-    // of a vector search needn't be searched.
     if matches!(head, "insert" | "update" | "delete" | "vector") && !rest.is_empty() {
         return QueryMode::Sql;
     }
 
-    // SPARQL: has ?variable pattern or PREFIX keyword
     if (head == "prefix" && !rest.is_empty()) || has_sparql_pattern(trimmed) {
         return QueryMode::Sparql;
     }
 
-    // Cypher: MATCH keyword at start
     if head == "match" && !rest.is_empty() {
         return QueryMode::Cypher;
     }
@@ -171,7 +144,6 @@ pub fn detect_mode(input: &str) -> QueryMode {
         return QueryMode::Sql;
     }
 
-    // Some command verbs also start natural-language queries (e.g. "show me").
     let (second, tail) = split_command_word(rest);
     let mut second_buf = [0; 16];
     let second = lowercase_keyword(second, &mut second_buf);
@@ -220,7 +192,6 @@ pub fn detect_mode(input: &str) -> QueryMode {
         return QueryMode::Sql;
     }
 
-    // Natural language detection: common question words and patterns
     if is_natural_language(trimmed, head, rest) {
         return QueryMode::Natural;
     }
@@ -235,7 +206,6 @@ fn contains_ignore_ascii_case(input: &str, pattern: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(pattern.as_bytes()))
 }
 
-/// Check for SPARQL-specific patterns
 fn has_sparql_pattern(input: &str) -> bool {
     if !input
         .as_bytes()
@@ -308,7 +278,6 @@ fn is_sparql_variable_start(input: &str) -> bool {
         .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
 }
 
-/// Detect natural language patterns
 fn is_natural_language(input: &str, head: &str, rest: &str) -> bool {
     let question_starters = [
         "find", "show", "list", "what", "which", "where", "how", "who", "get", "give", "tell",
@@ -318,7 +287,6 @@ fn is_natural_language(input: &str, head: &str, rest: &str) -> bool {
         return true;
     }
 
-    // Common natural language verbs/phrases
     let nl_patterns = [
         " with ",
         " for ",
@@ -347,7 +315,6 @@ fn is_natural_language(input: &str, head: &str, rest: &str) -> bool {
         "critical",
     ];
 
-    // Count distinct patterns, even when a word occurs more than once.
     nl_patterns
         .iter()
         .filter(|pattern| contains_ignore_ascii_case(input, pattern))
@@ -586,14 +553,11 @@ mod tests {
 
     #[test]
     fn test_edge_cases() {
-        // Empty input
         assert_eq!(detect_mode(""), QueryMode::Unknown);
 
-        // Just whitespace
         assert_eq!(detect_mode("   "), QueryMode::Unknown);
 
-        // Case insensitivity
-        assert_eq!(detect_mode("SELECT"), QueryMode::Unknown); // No space after
+        assert_eq!(detect_mode("SELECT"), QueryMode::Unknown);
         assert_eq!(
             detect_mode("SELECT\n -- projection\n id FROM t"),
             QueryMode::Sql

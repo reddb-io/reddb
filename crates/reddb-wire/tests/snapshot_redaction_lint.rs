@@ -1,16 +1,3 @@
-//! Wire-side snapshot redaction lint (issue #98).
-//!
-//! Mirror of `crates/reddb-server/tests/snapshot_redaction_lint.rs`.
-//! Walks every committed `*.snap` file under
-//! `crates/reddb-wire/tests/snapshots/` and re-greps it with the
-//! same patterns the wire-side `secret_redactor` module installs as
-//! insta filters. A single unmasked secret-shaped substring fails
-//! CI with a precise message naming the file, byte offset, pattern
-//! label, and offending substring.
-//!
-//! See `tests/support/parser_hardening/secret_redactor.rs` for the
-//! pattern definitions and `install_redactions()` consumer pattern.
-
 mod support {
     pub mod parser_hardening;
 }

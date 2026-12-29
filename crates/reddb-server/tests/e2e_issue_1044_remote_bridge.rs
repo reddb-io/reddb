@@ -1,24 +1,3 @@
-//! Issue #1044 / PRD #1041 — `red ui --server red://host` / `reds://host`
-//! bridge to a *remote* RedWire endpoint.
-//!
-//! The local loopback RedWire-over-WS endpoint now fronts a remote
-//! RedWire-over-TCP (and -TLS) connection instead of an embedded engine,
-//! reusing the same byte-pump seam (ADR 0036 / 0047 / 0049). These tests
-//! assert the load-bearing acceptance criteria:
-//!
-//!   1. `red://host:port` — the served page opens a RedWire-over-WS
-//!      session against the local `127.0.0.1` WS endpoint and a query
-//!      round-trips through the bridge to a running RedWire-over-TCP
-//!      instance.
-//!   2. `reds://host:port` — the same, with the bridge negotiating TLS to
-//!      the target transparently (the WS client never speaks TLS).
-//!   3. The UI talks only to the local loopback WS endpoint; the remote
-//!      connection is owned by the bridge.
-//!
-//! The WS client here stands in for the browser: it speaks the binary
-//! RedWire framing over a binary WebSocket exactly as the served fixture
-//! page does.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,12 +26,10 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// An in-memory runtime to back the remote RedWire listener under test.
 fn remote_runtime() -> Arc<RedDBRuntime> {
     Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"))
 }
 
-/// Bind an ephemeral loopback port and serve plain RedWire-over-TCP on it.
 async fn spawn_remote_tcp() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
     let addr = listener.local_addr().expect("addr");
@@ -63,9 +40,6 @@ async fn spawn_remote_tcp() -> SocketAddr {
     addr
 }
 
-/// Bind an ephemeral loopback port and serve RedWire-over-TLS on it,
-/// returning the bound address plus the self-signed cert PEM (used as the
-/// bridge's trust anchor).
 async fn spawn_remote_tls() -> (SocketAddr, Vec<u8>) {
     let (cert_pem, key_pem) = generate_self_signed_cert("localhost").expect("self-signed cert");
     let dir = tempfile::tempdir().expect("temp dir");
@@ -82,7 +56,6 @@ async fn spawn_remote_tls() -> (SocketAddr, Vec<u8>) {
     let addr = listener.local_addr().expect("addr");
     let rt = remote_runtime();
     tokio::spawn(async move {
-        // The TempDir must outlive the listener; move it into the task.
         let _dir = dir;
         let _ = reddb_server::wire::start_redwire_tls_listener_on(listener, rt, &tls_config).await;
     });
@@ -107,8 +80,6 @@ async fn send_frame(ws: &mut WsStream, frame: &Frame) {
         .expect("send frame");
 }
 
-/// Pull binary WS messages and reassemble the self-delimiting RedWire
-/// frame stream, returning the next decoded frame.
 async fn next_frame(ws: &mut WsStream, buf: &mut Vec<u8>) -> Frame {
     loop {
         if let Some(frame) = drain_next_frame(buf).expect("decode frame") {
@@ -127,9 +98,6 @@ async fn next_frame(ws: &mut WsStream, buf: &mut Vec<u8>) -> Frame {
     }
 }
 
-/// Drive the anonymous RedWire handshake to completion over the WS — the
-/// exact native preamble the browser sends, relayed through the bridge to
-/// the remote listener.
 async fn anonymous_handshake(ws: &mut WsStream, buf: &mut Vec<u8>) {
     ws.send(Message::Binary(Bytes::from(vec![
         REDWIRE_MAGIC,
@@ -162,8 +130,6 @@ async fn anonymous_handshake(ws: &mut WsStream, buf: &mut Vec<u8>) {
     );
 }
 
-/// Run a CREATE / INSERT / SELECT round-trip over the WS session, proving
-/// the queries reached the remote engine through the bridge.
 async fn assert_query_round_trip(ws: &mut WsStream, buf: &mut Vec<u8>) {
     send_frame(
         ws,
@@ -205,15 +171,7 @@ async fn assert_query_round_trip(ws: &mut WsStream, buf: &mut Vec<u8>) {
         "select must Result: {}",
         String::from_utf8_lossy(&selected.payload)
     );
-    // The INSERT's `affected:1` (above) already proves the write landed in
-    // the *remote* engine via the bridge; the SELECT completing as a
-    // `Result` over the same session proves the read leg round-trips too.
 }
-
-// ====================================================================
-// AC — red://host:port: query round-trips through the local WS endpoint
-//      to a running RedWire-over-TCP instance.
-// ====================================================================
 
 #[tokio::test]
 async fn bridge_runs_query_over_remote_tcp() {
@@ -231,7 +189,6 @@ async fn bridge_runs_query_over_remote_tcp() {
     .await
     .expect("bridge starts");
 
-    // The UI only ever connects to the local loopback WS endpoint.
     let ws_url = bridge.ws_url();
     assert!(
         ws_url.starts_with(&format!("ws://127.0.0.1:{}", bridge.local_addr().port())),
@@ -251,18 +208,12 @@ async fn bridge_runs_query_over_remote_tcp() {
     bridge.shutdown().await;
 }
 
-// ====================================================================
-// AC — reds://host:port: same round-trip with the bridge negotiating TLS
-//      to the target transparently.
-// ====================================================================
-
 #[tokio::test]
 async fn bridge_runs_query_over_remote_tls() {
     let (remote, ca_pem) = spawn_remote_tls().await;
 
     let bridge = spawn_ui_bridge_remote(
         RemoteRedwireTarget {
-            // 127.0.0.1 is a SAN on the generated self-signed cert.
             host: remote.ip().to_string(),
             port: remote.port(),
             tls: true,
@@ -274,8 +225,6 @@ async fn bridge_runs_query_over_remote_tls() {
     .expect("bridge starts");
 
     let origin = format!("http://127.0.0.1:{}", bridge.local_addr().port());
-    // The WS client speaks plain ws:// to the loopback bridge — it is
-    // unaware the remote leg is TLS.
     let (mut ws, _resp) = connect_async(ws_request(&bridge.ws_url(), &origin))
         .await
         .expect("ws connects to loopback bridge");

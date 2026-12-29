@@ -1,7 +1,3 @@
-//! Repro for bench failure: seed 25k rows, CREATE INDEX age BTREE,
-//! then `SELECT * FROM t WHERE age BETWEEN 0 AND 200` must return
-//! every row.
-
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -15,7 +11,7 @@ fn full_range_after_create_index_returns_all_rows() {
     )
     .unwrap();
 
-    const N: usize = 2500; // smaller than 25k to keep test fast
+    const N: usize = 2500;
     for i in 0..N {
         rt.execute_query(&format!(
             "INSERT INTO users (id, name, email, age, city, score, active) \
@@ -25,7 +21,6 @@ fn full_range_after_create_index_returns_all_rows() {
         .unwrap();
     }
 
-    // post_seed: indexes built AFTER insert
     rt.execute_query("CREATE INDEX idx_age ON users (age) USING BTREE")
         .unwrap();
     rt.execute_query("CREATE INDEX idx_city ON users (city) USING HASH")

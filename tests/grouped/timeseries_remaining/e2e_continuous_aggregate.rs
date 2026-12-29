@@ -1,9 +1,3 @@
-//! End-to-end: CA_REGISTER / CA_DROP / CA_STATE / CA_LIST via SQL.
-//!
-//! Exposes the continuous-aggregate engine through scalar functions.
-//! Full SELECT-based `CREATE CONTINUOUS AGGREGATE` DDL + driven
-//! refresh over a hypertable source is tracked as a follow-up.
-
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -93,13 +87,11 @@ fn refresh_absorbs_rows_and_query_returns_aggregate() {
     let rt = rt();
     let q = &rt;
 
-    // Source collection with a `ts` (ns) column and a `load` float.
     q.execute(ExecuteQueryInput {
         query: "CREATE TABLE metrics (ts BIGINT, load DOUBLE)".into(),
     })
     .expect("create source ok");
 
-    // Two rows in the first bucket (ts=0 .. 5_000_000_000), both load values folded into avg.
     q.execute(ExecuteQueryInput {
         query: "INSERT INTO metrics (ts, load) VALUES (1000000000, 10.0)".into(),
     })
@@ -109,8 +101,6 @@ fn refresh_absorbs_rows_and_query_returns_aggregate() {
     })
     .expect("insert row2");
 
-    // Register a 5-second bucket aggregate with lag 0 so every landed
-    // row is eligible.
     q.execute(ExecuteQueryInput {
         query: "SELECT CA_REGISTER('avg_load', 'metrics', '5s', \
                 'avg_load', 'avg', 'load', '0s', '365d') AS ok"
@@ -118,7 +108,6 @@ fn refresh_absorbs_rows_and_query_returns_aggregate() {
     })
     .expect("register ok");
 
-    // Refresh with now_ns = 1 hour — both rows should land in bucket 0.
     let now_ns: i64 = 3_600_000_000_000;
     let r = q
         .execute(ExecuteQueryInput {
@@ -131,7 +120,6 @@ fn refresh_absorbs_rows_and_query_returns_aggregate() {
         "expected >= 2 rows absorbed, got {absorbed:?}"
     );
 
-    // CA_QUERY at bucket 0 should return 15.0 (avg of 10 + 20).
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT CA_QUERY('avg_load', 0, 'avg_load') AS v".into(),

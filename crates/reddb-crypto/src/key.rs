@@ -1,20 +1,5 @@
-//! Encryption-key parsing — a mandatory encrypt parameter homed here
-//! per #1053 / ADR 0054 (carried forward from the retired RDEP
-//! envelope).
-//!
-//! Accepts a 32-byte AES-256 key as either 64 hex chars or
-//! (un)padded standard base64, tolerating surrounding whitespace
-//! (e.g. the trailing newline `kubectl create secret` leaves on a
-//! key file). Reading the key from the environment stays in
-//! `reddb-server` because it layers a server-specific
-//! file-fallback convention on top of this parser.
-
-/// Parse a 32-byte AES key from a string — accepts hex (64 chars) or
-/// unpadded/padded standard base64 (43 or 44 chars). Tolerates
-/// leading/trailing whitespace including newlines.
 pub fn parse_key(raw: &str) -> Result<[u8; 32], String> {
     let trimmed = raw.trim();
-    // Hex: exactly 64 hex digits.
     if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         let mut out = [0u8; 32];
         for (i, byte) in out.iter_mut().enumerate() {
@@ -23,9 +8,6 @@ pub fn parse_key(raw: &str) -> Result<[u8; 32], String> {
         }
         return Ok(out);
     }
-    // Base64: standard alphabet, 32 raw bytes → 44 chars padded or
-    // 43 unpadded. A tiny inline decoder avoids pulling a base64
-    // crate just for this.
     let decoded = decode_base64(trimmed)
         .map_err(|err| format!("key is neither 64-hex nor base64 (decode error: {err})"))?;
     if decoded.len() != 32 {
@@ -108,12 +90,11 @@ mod tests {
     #[test]
     fn parse_key_rejects_wrong_length() {
         assert!(parse_key("ab").is_err());
-        assert!(parse_key("zz".repeat(32).as_str()).is_err()); // 64 chars but not hex
+        assert!(parse_key("zz".repeat(32).as_str()).is_err());
     }
 
     #[test]
     fn parse_key_accepts_base64() {
-        // 32 bytes of 0xAB base64-encoded.
         let raw = vec![0xAB_u8; 32];
         let out = base64_encode(&raw);
         let key = parse_key(&out).unwrap();

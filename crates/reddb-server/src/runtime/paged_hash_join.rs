@@ -1,4 +1,3 @@
-//! Fixed-width keys of a document HASH projection for indexed joins.
 use super::*;
 use reddb_engine::query::runtime::values::{runtime_value_number, runtime_value_text_cow};
 use reddb_types::encoding::hex;
@@ -6,7 +5,6 @@ use reddb_types::Value;
 
 const UNCOVERED: [u8; 1] = [0];
 const POSTINGS_MAX: usize = 1024;
-// Bound the resident projection work under the publication lock.
 const RESIDENT_ROWS_MAX: usize = 4096;
 const RESIDENT_BYTES_MAX: usize = 16 * 1024 * 1024;
 pub(in crate::runtime) const PROBE_KEYS_MAX: usize = 64;
@@ -40,8 +38,6 @@ fn join_identity(
 }
 
 pub(in crate::runtime) fn join_hash_key(value: &Value) -> Option<JoinHashKey> {
-    // Keep the class precedence of runtime_join_lookup_key. UTF-8 bytes
-    // preserve its case and normalization semantics.
     if let Some(number) = runtime_value_number(value) {
         Some(JoinHashKey::Number(number.to_bits()))
     } else if matches!(value, Value::Boolean(_)) {
@@ -71,7 +67,6 @@ impl JoinProjection {
                     | "red_kind"
             )
     }
-    /// An error denotes a row whose fields cannot establish join coverage.
     fn key(&self, entity: &UnifiedEntity) -> Result<Option<JoinHashKey>, ()> {
         let EntityData::Row(row) = &entity.data else {
             return Err(());
@@ -87,8 +82,6 @@ impl JoinProjection {
             return Err(());
         };
         let fields = crate::document_body::container_field_names(body).ok_or(())?;
-        // Literal dotted keys can shadow the alias-qualified field in the
-        // executor. Legacy JSON and ambiguous rows make the batch ineligible.
         if fields.iter().any(|name| name.contains('.'))
             || row.iter_fields().any(|(name, _)| name.contains('.'))
             || schema.is_some_and(|names| names.iter().any(|name| name.contains('.')))
@@ -117,8 +110,6 @@ impl SecondaryIndexProjector for JoinProjection {
         entity: &UnifiedEntity,
         key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
     ) -> Result<Option<usize>, StoreError> {
-        // Retained versions can still be visible (for example an aborted
-        // delete). Leave visibility to the reader's snapshot.
         Ok(match self.key(entity) {
             Ok(posting) => posting.map(|value| write_posting_key(value, key).len()),
             Err(()) => {
@@ -169,12 +160,10 @@ impl RuntimeHashIndex {
         };
         let store = runtime.db().store();
         let index = {
-            // Pin the trees without waiting for a checkpoint to publish.
             let Some(_publication) = store.vault_publication_lock.try_lock() else {
                 return Ok(None);
             };
             let index = store.secondary_index_unfenced(&self.collection, name, identity);
-            // V1 covers numeric keys but cannot establish absence of text.
             index.or_else(|| {
                 if keys.iter().all(|key| matches!(key, JoinHashKey::Number(_))) {
                     let numeric_identity =
@@ -210,8 +199,6 @@ impl RuntimeHashIndex {
                 postings.push((key, id));
             }
         }
-        // Disk reads are complete. Verify that the pinned postings still cover
-        // the installed base, then merge the resident rows under the fence.
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
             return Ok(None);
         };

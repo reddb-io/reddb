@@ -1,12 +1,3 @@
-//! gh-471 iter 2: opening a runtime at `Performance` tier must wire
-//! the `AuditLogger` and `SlowQueryLogger` to the `LogDestination::File(...)`
-//! paths the layout resolves. Files land under `<dbname>.rdb.red/logs/`.
-//!
-//! Iter 1 only proved that `tier_wiring::current_log_destinations()`
-//! reported a `File(...)` destination for Performance / Max. This test
-//! closes the loop: the runtime *consumes* that destination, so the
-//! actual log files exist on disk after `RedDBRuntime::with_options`.
-
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -18,8 +9,6 @@ use reddb::{
 #[path = "../../support/mod.rs"]
 mod support;
 
-// Tier toggles + global audit sink are process-globals — serialise the
-// two routing tests so they don't observe each other's state.
 static TIER_GUARD: Mutex<()> = Mutex::new(());
 
 #[test]
@@ -70,8 +59,6 @@ fn performance_tier_creates_slow_log_file_under_support_dir() {
         .expect("Performance slow -> File(_)")
         .to_path_buf();
 
-    // SlowQueryLogger opens the file synchronously on construction —
-    // the file must exist the moment the runtime returns.
     assert!(
         slow_path.exists(),
         "slow log file missing at {}",
@@ -95,15 +82,11 @@ fn performance_tier_creates_slow_log_file_under_support_dir() {
         audit_path.display()
     );
 
-    // Both files live in the same support tree (<dbname>.rdb.red/logs/).
     assert_eq!(audit_path.parent(), slow_path.parent());
 }
 
 #[test]
 fn syslog_override_falls_back_without_panicking() {
-    // Syslog is a documented stub (ADR 0018): runtime must open without
-    // panicking even when the resolved destination is Syslog. The audit
-    // / slow sinks fall back to a file-on-disk so events still survive.
     let _g = TIER_GUARD.lock().unwrap_or_else(|err| err.into_inner());
     let data = support::temp_db_file("audit-slow-syslog");
     let overrides = LayoutOverrides {

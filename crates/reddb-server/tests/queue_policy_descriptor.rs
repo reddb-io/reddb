@@ -1,11 +1,3 @@
-//! DDL round-trip coverage for the queue policy hot-fields tier
-//! introduced in PRD #527 slice 6 (#530).
-//!
-//! `CREATE QUEUE` with all policy clauses persists to the catalog
-//! snapshot's `CollectionDescriptor` hot-fields tier so `QueueLifecycle`
-//! (future slices) can read them sub-ms. `ALTER QUEUE SET <clause>`
-//! mutates them. Defaults apply when clauses are omitted.
-
 use reddb_rql::ast::{
     DEFAULT_QUEUE_IN_FLIGHT_CAP_PER_GROUP, DEFAULT_QUEUE_LOCK_DEADLINE_MS,
     DEFAULT_QUEUE_MAX_ATTEMPTS,

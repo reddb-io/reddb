@@ -1,4 +1,3 @@
-//! Already-paged GC removals must not erase provenance for a pending durable update.
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 
 #[test]
@@ -52,7 +51,6 @@ fn physical_gc_pressure_preserves_unprojected_wal_updates() {
         .execute_query("UPDATE gc_payload SET n=77 WHERE id=9999")
         .expect("durable update pending projection");
     assert_eq!(changed.affected_rows, 1);
-    // This is the same bounded physical-delete path used by paced MVCC GC.
     for batch in deleted.chunks(256) {
         assert_eq!(
             runtime
@@ -164,8 +162,6 @@ fn aborted_update_removals_preserve_earlier_wal_projection() {
             "pending update versions must exist before rollback"
         );
         ids.sort_unstable();
-        // UPDATE rollback already invokes the physical-delete path for its
-        // never-published versions. Exercise that real caller directly.
         runtime
             .execute_query("ROLLBACK")
             .expect("abort unpublished row versions");

@@ -1,41 +1,13 @@
-//! Managed config namespace enforcement (#649).
-//!
-//! Guards mutations of config keys that the operator has marked
-//! `managed=true` in [`super::registry::ConfigRegistry`]. The gate sits
-//! in front of the ordinary config write path: given the config key the
-//! caller is about to set, it looks the key up in the registry (by
-//! exact id, then by parent-namespace fallback), and:
-//!
-//! * If no entry matches, or the matched entry is **not** managed,
-//!   returns [`ManagedConfigDecision::PassThrough`] — ordinary policy
-//!   rules govern the write (criterion #5: non-managed configs remain
-//!   writable per ordinary policy).
-//!
-//! * If the matched entry is managed, caller must satisfy
-//!   [`AuthStore::check_policy_authz`] against the entry's
-//!   `required_action` / `required_resource`. Otherwise
-//!   [`ManagedConfigDecision::Deny`] with [`DenyReason::PolicyDenied`].
-//!
-//! Every Deny carries the matched entry id, version, required action,
-//! and required resource so the Control Event Ledger can persist the
-//! evidence (criterion #4). The matched action/resource string mirrors
-//! what `check_policy_authz` would have evaluated, so an investigator
-//! can replay the decision.
-
 use super::policies::{EvalContext, ResourceRef};
 use super::registry::{ConfigRegistry, ConfigRegistryEntry, EvidenceRequirement, Mutability};
 use super::store::AuthStore;
 use super::UserId;
 
-/// Outcome of a managed-config write check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagedConfigDecision {
-    /// Key is not governed by a managed registry entry. Caller should
-    /// proceed with ordinary policy checks against `config:write` (etc.).
-    PassThrough { key: String },
-    /// Key is managed and the caller satisfied the policy gate. Caller
-    /// may proceed; the returned evidence requirement tells the Control
-    /// Event Ledger how much detail to persist.
+    PassThrough {
+        key: String,
+    },
     Allow {
         entry_id: String,
         entry_version: u64,
@@ -46,8 +18,6 @@ pub enum ManagedConfigDecision {
         matched_resource: String,
         evidence: EvidenceRequirement,
     },
-    /// Key is managed and the caller failed one of the gates. Carries
-    /// enough metadata for Control Event emission.
     Deny {
         entry_id: String,
         entry_version: u64,
@@ -60,12 +30,8 @@ pub enum ManagedConfigDecision {
     },
 }
 
-/// Why a managed config write was denied. Designed for Control Event
-/// payloads: the variant tells operators what *kind* of guard tripped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenyReason {
-    /// The policy evaluator rejected the action/resource pair (either
-    /// explicit Deny or DefaultDeny).
     PolicyDenied,
 }
 
@@ -78,23 +44,14 @@ impl std::fmt::Display for DenyReason {
 }
 
 impl ManagedConfigDecision {
-    /// Convenience: did this decision permit the write (PassThrough or
-    /// Allow)? Callers that just want a boolean gate use this; callers
-    /// that need to emit Control Events match on the full variant.
     pub fn permitted(&self) -> bool {
         matches!(self, Self::PassThrough { .. } | Self::Allow { .. })
     }
 }
 
-/// Resource-type tag for entries that govern a single config key (e.g.
-/// `red.config.audit.enabled`). The gate matches by exact id.
 pub const RESOURCE_TYPE_CONFIG_KEY: &str = "config_key";
-/// Resource-type tag for entries that govern an entire dotted namespace
-/// (e.g. `red.config.audit`). The gate matches any descendant key under
-/// the namespace.
 pub const RESOURCE_TYPE_CONFIG_NAMESPACE: &str = "config_namespace";
 
-/// Stateless guard wrapping a [`ConfigRegistry`] reference.
 pub struct ManagedConfigGate<'a> {
     registry: &'a ConfigRegistry,
 }
@@ -104,9 +61,6 @@ impl<'a> ManagedConfigGate<'a> {
         Self { registry }
     }
 
-    /// Evaluate a write to `key` for `actor`. Returns one of the three
-    /// [`ManagedConfigDecision`] variants — see the module docs for the
-    /// decision rules.
     pub fn check_write(
         &self,
         auth: &AuthStore,
@@ -120,8 +74,6 @@ impl<'a> ManagedConfigGate<'a> {
             };
         };
         if !entry.managed {
-            // The registry knows about this key but the operator has not
-            // marked it managed. Ordinary policy rules apply.
             return ManagedConfigDecision::PassThrough {
                 key: key.to_string(),
             };
@@ -156,10 +108,6 @@ impl<'a> ManagedConfigGate<'a> {
         }
     }
 
-    /// Evaluate a canonical content key from the physical `red.config`
-    /// collection against registry IDs used before content-key normalization.
-    /// A deny from any matching managed entry wins; otherwise the first allow
-    /// wins and a fully unmatched key passes through.
     pub fn check_red_config_write(
         &self,
         auth: &AuthStore,
@@ -189,14 +137,6 @@ impl<'a> ManagedConfigGate<'a> {
         })
     }
 
-    /// Most-specific registry entry governing `key`: exact match first,
-    /// then dotted-namespace ancestors (`a.b.c` → `a.b` → `a`). Only
-    /// entries whose `resource_type` is `config_key` (for exact match)
-    /// or `config_namespace` (for ancestor match) qualify; an entry of
-    /// any other resource_type is ignored even if its id collides with
-    /// the key — those entries describe other governance surfaces
-    /// (vault paths, policies, audit) and must not silently gate config
-    /// writes.
     fn lookup_governing_entry(&self, key: &str) -> Option<ConfigRegistryEntry> {
         if let Some(e) = self.registry.get_active(key) {
             if e.resource_type == RESOURCE_TYPE_CONFIG_KEY {
@@ -216,10 +156,6 @@ impl<'a> ManagedConfigGate<'a> {
     }
 }
 
-/// Split `"kind:name"` from a registry entry's `required_resource`.
-/// Falls back to `("config", whole_string)` when the colon is absent so
-/// older entries that just stored a bare config key still produce a
-/// well-formed [`ResourceRef`].
 fn split_required_resource(s: &str) -> (&str, &str) {
     match s.split_once(':') {
         Some((k, n)) if !k.is_empty() => (k, n),
@@ -241,10 +177,6 @@ mod tests {
     }
 
     fn registry_admin_ctx() -> EvalContext {
-        // Admin shape used only for *seeding* the registry — managed
-        // entries register via the governance path, which requires
-        // `red.registry:*` allow. The fact that the seeder is admin
-        // here is incidental.
         EvalContext {
             principal_tenant: None,
             current_tenant: None,
@@ -360,12 +292,8 @@ mod tests {
         d
     }
 
-    // ---- acceptance #1 ---------------------------------------------------
-
     #[test]
     fn registry_entry_can_mark_a_config_key_as_managed() {
-        // The registry already supports the `managed` flag; this test
-        // pins that the gate reads it as the trigger for enforcement.
         let store = store();
         let seeder = seed_registry_admin(&store);
         let reg = ConfigRegistry::new();
@@ -380,7 +308,6 @@ mod tests {
             .unwrap();
         assert!(entry.managed, "draft.managed must propagate to entry");
 
-        // Sanity: an unmanaged sibling registers with managed=false.
         let unmanaged = reg
             .register(
                 &store,
@@ -440,13 +367,8 @@ mod tests {
         }
     }
 
-    // ---- acceptance #2 ---------------------------------------------------
-
     #[test]
     fn ordinary_allow_all_user_is_allowed_on_managed_key() {
-        // Managed config is policy-first: an ordinary principal with a
-        // matching policy can write a managed key. Protection comes from
-        // explicit Deny or missing permission, not a structural flag.
         let store = store();
         let seeder = seed_registry_admin(&store);
         store.create_user("alice", "p", Role::Admin).unwrap();
@@ -482,8 +404,6 @@ mod tests {
             "got {decision:?}"
         );
     }
-
-    // ---- acceptance #3 ---------------------------------------------------
 
     #[test]
     fn caller_with_matching_policy_is_allowed() {
@@ -533,16 +453,12 @@ mod tests {
 
     #[test]
     fn caller_without_matching_policy_is_policy_denied() {
-        // No allow grants `config:write` on the managed key —
-        // DefaultDeny falls out of the evaluator.
         let store = store();
         let seeder = seed_registry_admin(&store);
         store
             .create_admin_user("ops", "p", Role::Write, None)
             .unwrap();
         let ops = UserId::platform("ops");
-        // Attach an unrelated policy so the evaluator runs through IAM
-        // rather than short-circuiting on "no policies".
         store
             .put_policy(
                 Policy::from_json_str(
@@ -586,8 +502,6 @@ mod tests {
 
     #[test]
     fn explicit_deny_overrides_allow() {
-        // Principal with a broad config-write allow *and* an explicit
-        // deny on the managed key — deny wins.
         let store = store();
         let seeder = seed_registry_admin(&store);
         store
@@ -634,12 +548,8 @@ mod tests {
         }
     }
 
-    // ---- acceptance #4 ---------------------------------------------------
-
     #[test]
     fn deny_carries_resource_and_reason_for_control_event() {
-        // The Deny payload must give Control Event integration enough
-        // detail to reconstruct what was attempted and why it failed.
         let store = store();
         let seeder = seed_registry_admin(&store);
         store.create_user("alice", "p", Role::Admin).unwrap();
@@ -675,7 +585,6 @@ mod tests {
                 assert_eq!(entry_version, 1);
                 assert_eq!(matched_action, "config:write");
                 assert_eq!(matched_resource, "config:red.config.backup.retention_days");
-                // The reason is human-presentable and identifies the policy gate.
                 let rendered = reason.to_string();
                 assert!(
                     rendered.contains("policy permission"),
@@ -686,11 +595,8 @@ mod tests {
         }
     }
 
-    // ---- acceptance #5 ---------------------------------------------------
-
     #[test]
     fn non_managed_application_config_passes_through() {
-        // No registry entry at all → PassThrough.
         let store = store();
         let _ = seed_registry_admin(&store);
         let reg = ConfigRegistry::new();
@@ -704,9 +610,6 @@ mod tests {
 
     #[test]
     fn unmanaged_registry_entry_also_passes_through() {
-        // Entry exists but `managed=false` — the registry knows about
-        // the key (so schema/sensitivity metadata is available) but the
-        // gate must not interfere with ordinary policy rules.
         let store = store();
         let seeder = seed_registry_admin(&store);
         let reg = ConfigRegistry::new();
@@ -726,12 +629,8 @@ mod tests {
         assert!(matches!(d, ManagedConfigDecision::PassThrough { .. }));
     }
 
-    // ---- namespace matching contract ------------------------------------
-
     #[test]
     fn namespace_entry_governs_descendant_keys() {
-        // A `config_namespace` entry at `red.config.audit` must gate
-        // writes to `red.config.audit.enabled` and any deeper key.
         let store = store();
         let seeder = seed_registry_admin(&store);
         let reg = ConfigRegistry::new();
@@ -769,7 +668,6 @@ mod tests {
             }
         }
 
-        // A sibling outside the namespace stays a PassThrough.
         let d = gate.check_write(&store, &alice, &ctx, "red.config.storage.tier");
         assert!(
             matches!(d, ManagedConfigDecision::PassThrough { .. }),
@@ -779,17 +677,13 @@ mod tests {
 
     #[test]
     fn exact_key_entry_wins_over_namespace_entry() {
-        // When both a namespace and a more specific key entry exist,
-        // the key entry is the one that gates the decision.
         let store = store();
         let seeder = seed_registry_admin(&store);
         let reg = ConfigRegistry::new();
-        // Namespace: non-managed.
         let mut ns = managed_namespace_draft("red.config.audit");
         ns.managed = false;
         reg.register(&store, &seeder, &registry_admin_ctx(), ns, 1_000)
             .unwrap();
-        // Specific key: managed.
         reg.register(
             &store,
             &seeder,
@@ -805,11 +699,8 @@ mod tests {
             principal_is_platform_scoped: true,
             ..EvalContext::default()
         };
-        // Specific key wins → managed → Deny.
         let d = gate.check_write(&store, &alice, &ctx, "red.config.audit.enabled");
         assert!(matches!(d, ManagedConfigDecision::Deny { .. }), "got {d:?}");
-        // Sibling under the namespace falls through (namespace was
-        // marked unmanaged).
         let d = gate.check_write(&store, &alice, &ctx, "red.config.audit.sink");
         assert!(
             matches!(d, ManagedConfigDecision::PassThrough { .. }),
@@ -819,9 +710,6 @@ mod tests {
 
     #[test]
     fn entry_with_unrelated_resource_type_does_not_gate_config_writes() {
-        // Pin the contract: a registry entry whose `resource_type` is
-        // not config_key / config_namespace (e.g. `vault_path` reusing a
-        // dotted id) must not silently fire the config gate.
         let store = store();
         let seeder = seed_registry_admin(&store);
         let reg = ConfigRegistry::new();

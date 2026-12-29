@@ -1,5 +1,3 @@
-//! Queue worker lease renewal through an opaque `delivery_id`.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 

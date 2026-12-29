@@ -1,11 +1,3 @@
-//! Phase 5 e2e: cherry-pick + revert commit bookkeeping, non-FF
-//! merge conflict materialisation in `red.vcs.conflicts`.
-//!
-//! These tests cover the commit-graph + merge-state layer. Data
-//! body reconciliation lands in Phase 6; here we validate that the
-//! runtime writes the right commits, refs, and merge-state rows and
-//! surfaces a well-shaped MergeOutcome.
-
 use std::sync::Arc;
 
 use reddb::application::{
@@ -47,7 +39,6 @@ fn commit(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
 fn cherry_pick_creates_new_commit_on_head() {
     let rt = rt();
     let c1 = commit(&rt, 1, "root");
-    // Branch off and make a commit we want to cherry-pick.
     vcs(&rt)
         .branch_create(CreateBranchInput {
             name: "feature".to_string(),
@@ -64,7 +55,6 @@ fn cherry_pick_creates_new_commit_on_head() {
         .unwrap();
     let feature_commit = commit(&rt, 1, "feat payload");
 
-    // Back to main.
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -140,7 +130,6 @@ fn revert_creates_new_commit_with_prefixed_message() {
     let rt = rt();
     commit(&rt, 1, "root");
     let target = commit(&rt, 1, "feature: thing");
-    // Advance so HEAD is beyond the reverted commit.
     commit(&rt, 1, "unrelated");
 
     let r = vcs(&rt).revert(1, &target, author()).expect("revert");
@@ -195,9 +184,6 @@ fn non_ff_merge_records_conflicts_count() {
         })
         .expect("non-ff merge");
     assert!(!outcome.fast_forward);
-    // With only empty commits (no user data changes) the conflict
-    // count must be zero — commit-graph divergence alone is not a
-    // conflict.
     assert_eq!(outcome.conflicts.len(), 0);
     assert!(outcome.merge_state_id.is_none());
 }
@@ -208,8 +194,6 @@ fn log_includes_merge_and_cherry_pick_commits() {
     commit(&rt, 1, "c1");
     commit(&rt, 1, "c2");
     let c3 = commit(&rt, 1, "c3");
-    // cherry-pick c3 back onto itself — HEAD advances with a new
-    // commit whose message has the cherry-pick prefix.
     vcs(&rt).cherry_pick(1, &c3, author()).expect("cherry-pick");
 
     let log = vcs(&rt)

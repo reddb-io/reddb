@@ -1,5 +1,3 @@
-//! Issue #1843 — replica apply rejects deposed-owner authority divergence.
-
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 

@@ -1,22 +1,3 @@
-//! W1 — public-mutation gate enforcement.
-//!
-//! Asserts that a runtime booted with `ReplicationRole::Replica { .. }`
-//! rejects every public mutation surface, while still allowing the
-//! privileged internal logical-WAL apply path used by replica catch-up
-//! and PITR replay.
-//!
-//! Surfaces covered here:
-//!   * SQL DDL via `execute_query("CREATE TABLE ...")`
-//!   * SQL DML via `execute_query("INSERT ... / UPDATE ... / DELETE ...")`
-//!   * Entity port `create_row` (path used by HTTP / native wire / gRPC
-//!     `EntityUseCases`)
-//!   * Entity port `delete_entity`
-//!
-//! gRPC- and PostgreSQL-wire-specific surfaces have their own integration
-//! suites; their dispatch funnels into either `execute_query` or the
-//! entity port below, so the shared chokepoints here demonstrate the
-//! gate fires at the right layer.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -45,7 +26,6 @@ fn assert_read_only_err<T: std::fmt::Debug>(
 fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
     let primary_path = support::temp_db_file("replica-primary");
 
-    // 1. Boot a standalone primary, create a table, insert one row.
     {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&primary_path).with_bounded_disk_residency(false),
@@ -57,8 +37,6 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
             .expect("primary INSERT");
     }
 
-    // 2. Re-open the same data directory under a replica config. Public
-    //    mutation surfaces must reject; reads must still work.
     let opts = RedDBOptions::persistent(&primary_path)
         .with_bounded_disk_residency(false)
         .with_replication(ReplicationConfig::replica("http://primary:55055"));
@@ -108,7 +86,6 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
         "replica",
     );
 
-    // 3. Entity port used by HTTP / native wire / gRPC EntityUseCases.
     let entity = EntityUseCases::new(&rt);
     assert_read_only_err(
         entity.create_row(CreateRowInput {
@@ -132,8 +109,6 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
     );
 }
 
-/// B-593: a replica gets its rows from the primary. A checkpoint, a merge or a
-/// reset of its own hides rows that arrive later, also after a takeover.
 #[test]
 fn replica_rejects_every_change_of_branches_and_checkpoints() {
     use reddb::application::{
@@ -259,7 +234,6 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
     assert_read_only_err(vcs.tag_delete("one"), "tag_delete", REFUSED);
     assert_eq!(refs(), before);
 
-    // Reading a branch or an old checkpoint stays possible.
     let old = format!("SELECT id FROM items AS OF COMMIT '{first}'");
     assert_eq!(count(&rt, &old), 1);
     exec(&rt, "CHECKOUT work");
@@ -272,8 +246,6 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
 fn explicit_read_only_flag_rejects_writes_on_standalone() {
     let path = support::temp_db_file("readonly-flag");
 
-    // Seed a table on a writable instance so the read-only re-open has
-    // something to read.
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("seed open");
         rt.execute_query("CREATE TABLE flag_test (id INT)")
@@ -316,12 +288,6 @@ fn standalone_primary_default_is_writable() {
 
 #[test]
 fn replica_internal_apply_path_remains_privileged() {
-    // The replica gate rejects every PUBLIC mutation, but the privileged
-    // internal apply path used by `LogicalChangeApplier::apply_record`
-    // talks to the store directly and never calls `check_write`. This
-    // test asserts that bypass by using the same low-level surface the
-    // replica uses to ingest records from the primary, and verifying
-    // it succeeds even after the gate has rejected client writes.
     use reddb::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
 
     let path = support::temp_db_file("replica-privileged");
@@ -339,16 +305,12 @@ fn replica_internal_apply_path_remains_privileged() {
         .with_replication(ReplicationConfig::replica("http://primary:55055"));
     let rt = RedDBRuntime::with_options(opts).expect("replica open");
 
-    // 1. Public surface is rejected.
     assert_read_only_err(
         rt.execute_query("INSERT INTO shipped (id, payload) VALUES (1, 'x')"),
         "SQL INSERT on replica",
         "replica",
     );
 
-    // 2. Internal apply path: bypasses the gate by reaching the store
-    //    directly. This mirrors what `LogicalChangeApplier::apply_record`
-    //    does when ingesting WAL records from the primary.
     use std::sync::Arc;
 
     let store = rt.db().store();
@@ -377,8 +339,6 @@ fn replica_internal_apply_path_remains_privileged() {
         .insert_auto("shipped", entity)
         .expect("privileged store insert must succeed on replica");
 
-    // 3. Reads still see the privileged-apply row. This proves the gate
-    //    only blocks the public surface, not internal replica catch-up.
     let read = rt
         .execute_query("SELECT id, payload FROM shipped WHERE id = 7")
         .expect("replica read");

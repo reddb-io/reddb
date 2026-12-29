@@ -1,5 +1,3 @@
-//! RedWire stream payload contracts.
-
 use serde_json::Value as JsonValue;
 
 use super::{BuildError, Frame, FrameBuilder, MessageKind};
@@ -314,7 +312,6 @@ pub fn parse_open_input(payload: &[u8]) -> Result<OpenInputRequest, OpenInputPar
     })
 }
 
-/// An unquoted ASCII identifier safe for interpolation into generated SQL.
 pub fn is_safe_sql_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {

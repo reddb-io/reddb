@@ -65,8 +65,6 @@ impl HashCandidateAdmission for ReplacingAdmission {
 
     fn reserve(&self, bytes: usize) -> Result<Box<dyn Send + Sync>, HashIndexError> {
         let manager = self.manager.upgrade().unwrap();
-        // The registry selects the current handle. Its shard protects the
-        // replacement's postings from the length check through the copy.
         let handle = manager.get_index_handle("table", "index").unwrap();
         assert!(
             handle.shard_for(b"key").try_write().is_none(),

@@ -1,18 +1,3 @@
-//! True 3-OS-process (`red` binary) sharded multi-writer cluster E2E test:
-//! spawns 3 separate OS processes:
-//!   - `node-1`: `red server --role cluster-member --no-auth`
-//!   - `node-2`: `red server --role cluster-member --no-auth`
-//!   - `node-3`: `red server --role cluster-member --no-auth`
-//! with `REDDB_TOPOLOGY=cluster`, `REDDB_CLUSTER_REPLICATION_FACTOR=3`,
-//! `REDDB_CLUSTER_COMMIT_POLICY=quorum`.
-//!
-//! Drives the cluster through the smart topology-aware
-//! [`reddb_client::ClusterHttpClient`] (`RoutingCache` 1-hop owner routing),
-//! verifies 3-node multi-writer writes + zero-duplicate scatter-gather reads,
-//! sends OS-level `kill()` (TerminateProcess/SIGKILL) to `node-2`, measures
-//! automatic per-range hot-mirror failover time, and verifies ZERO committed
-//! rows lost and continued post-failover writes!
-
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -154,7 +139,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
         .collect();
     let client = ClusterHttpClient::new(seeds.clone());
 
-    // Wait until all 3 OS processes are serving HTTP /cluster/topology.
     let boot_deadline = Instant::now() + Duration::from_secs(15);
     let mut ready = [false; 3];
     while Instant::now() < boot_deadline && !ready.iter().all(|r| *r) {
@@ -177,10 +161,8 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
         procs[1].read_log(),
         procs[2].read_log(),
     );
-    // Allow initial heartbeat quorum round to settle.
     std::thread::sleep(Duration::from_millis(250));
 
-    // Create partitioned table and refresh smart client topology.
     client
         .query_any(
             "CREATE TABLE items (id BIGINT PRIMARY KEY, owner_hint TEXT, val BIGINT) PARTITION BY HASH (id)",
@@ -191,7 +173,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
     let range_count = client.refresh_topology().expect("refresh topology");
     assert_eq!(range_count, 6, "expected 6 hash-slot ranges across 3 nodes");
 
-    // Write 60 rows via smart ClusterHttpClient (1-hop direct to each key's owner!).
     let mut owned_by_node2 = Vec::new();
     for id in 1..=60i64 {
         let key = id.to_string();
@@ -226,15 +207,11 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
         "expected COUNT(*) == 60 before SIGKILL (reply={pre_count})"
     );
 
-    // Let async 3rd mirror finish catching up (quorum 2/3 already acked sync).
     std::thread::sleep(Duration::from_millis(120));
 
-    // HARD KILL OS Process 2 (`node-2`)!
     let kill_started = Instant::now();
     procs[1].kill_hard();
 
-    // Poll surviving cluster topology until all ranges previously owned by
-    // node-2 fail over to surviving hot-mirrors at epoch >= 2.
     let surviving_client = ClusterHttpClient::new([seeds[0].as_str(), seeds[2].as_str()]);
     let failover_deadline = Instant::now() + Duration::from_secs(8);
     let mut failover_done = false;
@@ -260,7 +237,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
         "[phase-c-cli-e2e] 3-OS-process SIGKILL hot-mirror failover completed in {failover_ms} ms"
     );
 
-    // Verify ZERO committed rows lost for every key originally owned by killed node-2!
     for id in &owned_by_node2 {
         let key = id.to_string();
         let reply = surviving_client
@@ -283,7 +259,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
         assert_eq!(got_val, Some(*id * 7));
     }
 
-    // Verify scatter-gather COUNT(*) == 60 AND post-failover write succeeds!
     let post_count = surviving_client
         .query_any("SELECT COUNT(*) FROM items", None)
         .expect("post-kill count");

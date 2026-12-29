@@ -1,5 +1,3 @@
-//! Canonical native aggregate result assembly over admitted group states.
-//! Hosts retain materialization admission, expression effects and secret output policy.
 use crate::query::planning::aggregation::{visible_aggregate_output_name, AggregateRuntimePlan};
 use crate::query::runtime::aggregation::{
     aggregate_projection_result_with_host, AggregateHost, CompiledAggPlan, SlottedAggState,
@@ -39,9 +37,6 @@ pub trait AggregateResultHost: AggregateHost {
     fn secret_query_output(&self, value: Value) -> Result<Value, Self::Error>;
 }
 
-/// Prepared, admitted query metadata. Slot states must belong to `slots`.
-/// The runtime plan contains resolved group bindings. A sensitivity source summarizes all
-/// admitted secret inputs, including rows outside the final result page.
 pub struct AggregateResultContext<'a> {
     pub query: &'a TableQuery,
     pub visible_projections: &'a [Projection],
@@ -50,7 +45,6 @@ pub struct AggregateResultContext<'a> {
     pub sensitivity_source: Option<&'a UnifiedRecord>,
 }
 
-/// Borrow group state without cloning aggregate buffers or introducing a spill format.
 pub struct AggregateGroupRef<'a> {
     pub group_values: &'a [Value],
     pub state: &'a SlottedAggState,
@@ -66,7 +60,6 @@ pub fn finish_aggregate_results_with_host<'a, H: AggregateResultHost>(
     results.finish()
 }
 
-/// Builds one result across disjoint partitions of aggregate groups.
 pub struct AggregateResults<'a, H: AggregateResultHost> {
     host: &'a H,
     context: AggregateResultContext<'a>,
@@ -131,7 +124,6 @@ fn append_group_records<'a, H: AggregateResultHost>(
     for group in groups {
         let mut record = UnifiedRecord::new();
 
-        // Add GROUP BY columns
         if has_group_by {
             for (index, binding) in runtime_plan.group_bindings.iter().enumerate() {
                 let Some(value) = group.group_values.get(index).cloned() else {
@@ -146,7 +138,6 @@ fn append_group_records<'a, H: AggregateResultHost>(
             }
         }
 
-        // Add visible aggregate results
         for proj in effective_projections {
             if let Some((result_name, result_val)) =
                 aggregate_projection_result_with_host(host, proj, group.state, agg_plan)
@@ -203,7 +194,6 @@ fn finish_group_records<H: AggregateResultHost>(
     } = context;
     let has_group_by = !runtime_plan.group_bindings.is_empty();
 
-    // If no input rows matched, return a single aggregate row.
     let empty_state = SlottedAggState::new(agg_plan);
     if group_count == 0 && !has_group_by {
         let mut record = UnifiedRecord::new();

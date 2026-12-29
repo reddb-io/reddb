@@ -266,7 +266,6 @@ mod tests {
         assert!(state.sender.is_some());
     }
 
-    // A response sent with part of the request still unread can be lost to a TCP reset.
     fn read_provider_request(mut input: impl BufRead) {
         let mut line = String::new();
         input.read_line(&mut line).expect("request line");
@@ -309,7 +308,6 @@ mod tests {
             while std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        // Windows can inherit the listener's nonblocking mode.
                         stream.set_nonblocking(false).expect("blocking provider");
                         stream
                             .set_read_timeout(Some(Duration::from_secs(2)))

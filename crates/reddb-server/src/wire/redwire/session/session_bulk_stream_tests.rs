@@ -1,6 +1,5 @@
 use super::*;
 
-/// Read a full RedWire frame off the client side of the duplex.
 async fn read_one_frame<R: tokio::io::AsyncRead + Unpin + Send>(r: &mut R) -> Frame {
     read_frame_async(r).await.expect("read frame")
 }
@@ -19,8 +18,6 @@ async fn authenticate_anonymous(client: &mut tokio::io::DuplexStream) {
     assert_eq!(read_one_frame(client).await.kind, MessageKind::AuthOk);
 }
 
-/// The deterministic blocking gate is process-global; tests that arm it must
-/// not interleave or one test's install clobbers the other's correlation id.
 static BLOCKING_GATE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct TestBlockingGate {
@@ -91,49 +88,33 @@ fn stream_rows_payload(rows: &[(i64, &str)]) -> Vec<u8> {
     p
 }
 
-/// Regression for #75: BulkStreamRows success must NOT emit a
-/// response frame. The legacy handler signals "no response" with
-/// an empty Vec; rewrapping that as a RedWire frame sent a stale
-/// ack back, and the next BulkStreamCommit response then carried
-/// the wrong correlation id (off-by-one) — clients failed with
-/// `wire: response correlation mismatch: sent N, got N-1`.
 #[tokio::test]
 async fn bulk_stream_rows_success_emits_no_response_frame() {
-    // Server runtime + table the stream will land into.
     let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect("runtime"));
     runtime
         .execute_query("CREATE TABLE target (id INT, name TEXT)")
         .expect("create table");
 
-    // In-memory pipe — server side fed into handle_session, client
-    // side speaks raw RedWire.
     let (server_io, mut client) = tokio::io::duplex(64 * 1024);
 
     let server_task = tokio::spawn(async move {
         let _ = handle_session(server_io, runtime, None, None).await;
     });
 
-    // 1) Send the v2 minor-version byte the listener detector
-    //    would have stripped before dispatching to handle_session.
     client.write_all(&[1u8]).await.expect("write minor");
 
-    // 2) Hello — anonymous, since the server has no AuthStore.
     let hello = encode_frame(&hello_frame(1, Some("test")));
     client.write_all(&hello).await.expect("write hello");
 
-    // 3) Read HelloAck.
     let ack = read_one_frame(&mut client).await;
     assert_eq!(ack.kind, MessageKind::HelloAck);
 
-    // 4) AuthResponse (anonymous needs no proof body).
     let authresp = encode_frame(&anonymous_auth_response_frame(2));
     client.write_all(&authresp).await.expect("write authresp");
 
-    // 5) Read AuthOk.
     let auth_ok = read_one_frame(&mut client).await;
     assert_eq!(auth_ok.kind, MessageKind::AuthOk);
 
-    // 6) BulkStreamStart — server sends a BulkStreamAck back.
     let start = encode_frame(&request_frame(
         3,
         MessageKind::BulkStreamStart,
@@ -144,7 +125,6 @@ async fn bulk_stream_rows_success_emits_no_response_frame() {
     assert_eq!(start_ack.kind, MessageKind::BulkStreamAck);
     assert_eq!(start_ack.correlation_id, 3);
 
-    // 7) BulkStreamRows — success path MUST NOT emit a response.
     let rows = encode_frame(&request_frame(
         4,
         MessageKind::BulkStreamRows,
@@ -152,11 +132,6 @@ async fn bulk_stream_rows_success_emits_no_response_frame() {
     ));
     client.write_all(&rows).await.expect("write rows");
 
-    // 8) BulkStreamCommit — server replies with BulkOk carrying
-    //    correlation_id == 5. If the bug were still present, the
-    //    next frame on the wire would be a BulkStreamAck with
-    //    correlation_id 4 (the rewrapped empty success vec) and
-    //    the assertion below would fail.
     let commit = encode_frame(&request_frame(5, MessageKind::BulkStreamCommit, vec![]));
     client.write_all(&commit).await.expect("write commit");
 
@@ -172,16 +147,13 @@ async fn bulk_stream_rows_success_emits_no_response_frame() {
         "commit response must carry the commit's correlation id"
     );
 
-    // 9) Tear the session down cleanly.
     let bye = encode_frame(&request_frame(6, MessageKind::Bye, vec![]));
     client.write_all(&bye).await.expect("write bye");
-    let _ = read_one_frame(&mut client).await; // drain Bye echo
+    let _ = read_one_frame(&mut client).await;
     drop(client);
     let _ = server_task.await;
 }
 
-/// The error path for BulkStreamRows still has to produce a
-/// terminal frame so the client unblocks on the bad batch.
 #[tokio::test]
 async fn bulk_stream_rows_error_still_emits_error_frame() {
     let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect("runtime"));
@@ -203,9 +175,6 @@ async fn bulk_stream_rows_error_still_emits_error_frame() {
         .unwrap();
     let _auth_ok = read_one_frame(&mut client).await;
 
-    // Send BulkStreamRows with no prior BulkStreamStart — the
-    // legacy handler returns a non-empty Error frame, which the
-    // session must forward.
     let rows = encode_frame(&request_frame(
         7,
         MessageKind::BulkStreamRows,
@@ -281,16 +250,8 @@ async fn disconnected_session_cancels_blocking_query_and_releases_execution_perm
     );
 }
 
-/// Staging incident 2026-11-19 (engine v1.39.6): consumers long-poll with
-/// `QUEUE READ … WAIT 30000ms` while `execution_queue_timeout` is 30 s. On an
-/// empty queue the statement parks for its full WAIT by design, so the
-/// execution watchdog declared the engine wedged and `/health/ready` flapped
-/// to 503 every cycle until liveness restarted the pod. Time spent parked in
-/// the queue wait must not count toward the deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_read_wait_longer_than_execution_deadline_keeps_readiness() {
-    // Leave time for the worker to start under load. Prove below that
-    // the watchdog actually checked the parked ticket during the wait.
     const DEADLINE_MS: u64 = 1_000;
     const WAIT_MS: u64 = 2 * DEADLINE_MS;
 
@@ -351,17 +312,11 @@ async fn queue_read_wait_longer_than_execution_deadline_keeps_readiness() {
     let _ = server_task.await;
 }
 
-/// The exemption is scoped to the park: an execution genuinely stuck in
-/// engine work still degrades readiness once it overruns the deadline, and
-/// recovers only when that worker finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_redwire_execution_still_degrades_readiness_after_deadline() {
     use std::sync::atomic::Ordering;
 
     const CORRELATION_ID: u64 = u64::MAX - 42;
-    // Hang guards only: the assertions below are about ordering, not latency.
-    // A tight bound here failed on a CPU-saturated host while the reply was
-    // still on its way; a real lost wakeup still fails at this bound.
     const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
     let _serial = BLOCKING_GATE_SERIAL.lock().await;
 
@@ -410,9 +365,6 @@ async fn stuck_redwire_execution_still_degrades_readiness_after_deadline() {
     let _ = server_task.await;
 }
 
-/// Incident follow-up: the async live wait (`QueueWaitOpen` path) must time
-/// out on its own schedule while a ticketed SQL `QUEUE READ … WAIT` on the
-/// same queue is parked past the execution deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_queue_wait_times_out_on_schedule_beside_a_ticketed_sql_wait() {
     const LIVE_WAIT_MS: u64 = 300;

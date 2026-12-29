@@ -1,6 +1,3 @@
-//! A subquery in the WHERE, the ON, the select list or the ORDER BY of a JOIN
-//! runs before the rows are joined, or the statement fails (B-413).
-
 use reddb_server::runtime::query_request::{
     ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
@@ -113,7 +110,6 @@ fn a_condition_with_a_subquery_selects_the_same_rows_in_a_join() {
             "e.id NOT IN (SELECT pid FROM v_pick)",
             &["ana 2011", "ana 2016", "bia 2017"],
         ),
-        // With a NULL in the list nobody knows whether an id is missing in it.
         (
             "e.id IN (SELECT pid FROM with_null)",
             &["ana 2011", "ana 2016"],
@@ -243,7 +239,6 @@ fn every_kind_of_join_tests_the_condition() {
             "emp e CROSS JOIN ev v WHERE v.yr = 2020 AND e.id NOT IN (SELECT pid FROM pick)",
             &["bia 2020", "davi 2020"],
         ),
-        // Without a key every combination of rows is tested.
         (
             "emp e JOIN ev v ON e.id NOT IN (SELECT pid FROM pick) AND v.yr = 2020",
             &["bia 2020", "davi 2020"],
@@ -341,7 +336,6 @@ fn a_repeated_join_uses_its_own_values() {
             answer(&runtime, &sql, &params).unwrap_or_else(|error| panic!("{sql}: {error}"));
         assert_eq!(sorted(found), left_out(limit), "{sql} with {limit}");
     }
-    // The next answer sees a write to the table of the subquery.
     let sql = format!("{COLUMNS} FROM {JOINED} WHERE e.id NOT IN (SELECT pid FROM pick)");
     assert_eq!(rows(&runtime, &sql), ["bia 2017"]);
     rows(&runtime, "INSERT INTO pick (pid, amt) VALUES (2, 1)");
@@ -435,7 +429,6 @@ fn a_column_of_the_outer_row_is_refused_at_every_depth() {
     let kept = "SELECT id FROM emp ORDER BY id";
     assert_eq!(rows(&runtime, kept), ["1", "2", "3", "4"]);
 
-    // These read only their own tables. Each one gives id 3.
     for select in [
         "SELECT id FROM emp WHERE dept = 20",
         "SELECT pid AS dept FROM pick WHERE amt > 100 ORDER BY dept",
@@ -493,7 +486,6 @@ fn a_view_and_a_prepared_statement_with_such_a_join_run_the_subquery() {
 #[test]
 fn a_joined_view_or_cte_runs_its_own_subqueries() {
     let runtime = runtime();
-    // MAX(did) is 30. The employees 1 and 3 are in `pick`.
     let top = "SELECT eid, (SELECT MAX(did) FROM dep) AS top FROM ev";
     let picked = "SELECT eid FROM ev WHERE eid IN (SELECT pid FROM pick)";
     rows(&runtime, &format!("CREATE VIEW v_top AS {top}"));
@@ -538,8 +530,6 @@ fn a_joined_view_or_cte_runs_its_own_subqueries() {
     }
 }
 
-/// A nested SELECT with EXISTS kept no row, so NOT IN accepted every row of a
-/// JOIN (B-425).
 #[test]
 fn exists_in_a_nested_select_picks_its_rows() {
     let nested = "SELECT pid FROM pick WHERE EXISTS (SELECT 1 FROM dep)";

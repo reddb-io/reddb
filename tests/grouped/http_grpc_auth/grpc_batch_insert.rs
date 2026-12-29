@@ -1,20 +1,3 @@
-//! Issue #586 — Analytics slice 5: gRPC mirror of HTTP
-//! `BatchInsertEndpoint` (slice 4 / #582). Spins a real
-//! `RedDBGrpcServer`, drives the streaming `BatchInsert` RPC with a
-//! tonic client, and asserts the brief's acceptance bullets end-to-end:
-//!
-//! * `Idempotency-Key` initial-metadata replays the committed prior result
-//!   without re-executing.
-//! * All-or-nothing: row K's failure rolls back the batch; the
-//!   response surfaces the offending row index via `x-row-index`
-//!   trailing metadata.
-//! * Oversize batches return `RESOURCE_EXHAUSTED` before any storage
-//!   write.
-//! * Schema validation via `AnalyticsSchemaRegistry` runs on every row
-//!   before any commit; failures pin the failing index.
-//! * Submission order is preserved on commit (CDC ordering surfaces via
-//!   the user-observable scan order).
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,10 +28,6 @@ async fn wait_for_port(port: u16, max_ms: u64) {
     panic!("gRPC server never came up on port {port}");
 }
 
-/// Build a server + return a handle to its runtime so the test can
-/// inspect storage state directly. The runtime is shared (Arc-backed
-/// inside) so the clone passed to the server and the one we keep see
-/// the same writes.
 fn build_runtime_and_server(
     table_ddl: &str,
 ) -> (
@@ -94,9 +73,6 @@ fn unique_suffix() -> String {
     format!("{ts}_{n}")
 }
 
-/// Bullet 1 (RPC defined + accepted), bullet 5 (CDC / submission order):
-/// stream 3 rows, server commits atomically, returns the count, and
-/// the rows come back from a scan in submission order.
 #[tokio::test]
 async fn grpc_batch_insert_happy_path_returns_count_and_preserves_order() {
     let table = format!("events_586_ok_{}", unique_suffix());
@@ -146,10 +122,6 @@ async fn grpc_batch_insert_happy_path_returns_count_and_preserves_order() {
     h.abort();
 }
 
-/// Bullet 2 — `idempotency-key` initial metadata replays the cached
-/// prior result. Send the same key with a different body; the second
-/// call must succeed with the same count and storage must be untouched
-/// by the replay.
 #[tokio::test]
 async fn grpc_batch_insert_idempotency_key_replays_committed_result() {
     let table = format!("events_586_idem_{}", unique_suffix());
@@ -213,10 +185,6 @@ async fn grpc_batch_insert_idempotency_key_replays_committed_result() {
     h.abort();
 }
 
-/// Bullet 3 — row K's failure rolls back the whole batch; the gRPC
-/// response is a `FAILED_PRECONDITION` Status carrying `x-row-index`
-/// and `x-batch-error-code` trailing metadata so the caller can
-/// pinpoint the broken row without parsing the message text.
 #[tokio::test]
 async fn grpc_batch_insert_row_failure_rolls_back_with_row_index_metadata() {
     let table = format!("events_586_rollback_{}", unique_suffix());
@@ -270,9 +238,6 @@ async fn grpc_batch_insert_row_failure_rolls_back_with_row_index_metadata() {
     h.abort();
 }
 
-/// Bullet 4 — schema validation runs before any storage write; an
-/// `AnalyticsSchemaRegistry` rejection on row K rolls back the batch
-/// and surfaces `RowSchemaRejected` + the offending index.
 #[tokio::test]
 async fn grpc_batch_insert_schema_validation_pinpoints_failing_row() {
     use reddb::runtime::analytics_schema_registry as reg;
@@ -332,11 +297,6 @@ async fn grpc_batch_insert_schema_validation_pinpoints_failing_row() {
     h.abort();
 }
 
-/// Bullet 4 — oversize → `RESOURCE_EXHAUSTED` before any storage
-/// write. Build one row past the default `red.batch.max_rows = 10_000`
-/// cap so we don't have to mutate the process-wide env var (cargo
-/// test runs in parallel and `set_var` leaks into siblings — the HTTP
-/// and RedWire slice tests take the same route).
 #[tokio::test]
 async fn grpc_batch_insert_oversize_returns_resource_exhausted_before_storage() {
     let table = format!("events_586_oversize_{}", unique_suffix());

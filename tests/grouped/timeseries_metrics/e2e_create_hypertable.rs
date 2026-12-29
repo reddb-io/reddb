@@ -1,6 +1,3 @@
-//! End-to-end: CREATE HYPERTABLE DDL registers a HypertableSpec on
-//! the runtime's shared registry + creates the backing collection.
-
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 
@@ -75,7 +72,6 @@ fn create_hypertable_backing_collection_exists() {
     })
     .expect("create hypertable ok");
 
-    // Backing collection is created so INSERTs would land somewhere.
     let db = rt.db();
     assert!(
         db.store().get_collection("metrics").is_some(),

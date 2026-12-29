@@ -1,9 +1,3 @@
-//! The condition of an event subscription: `WITH EVENTS ... WHERE <condition>`.
-//!
-//! A row passes exactly when a `DELETE` with the same condition would find it.
-//! A condition that can't be tested lets no row pass: the server log and
-//! `red.subscriptions` say why.
-
 use super::dml_target_scan::DmlTargetScan;
 use super::where_subquery::{any_expr, any_part};
 use super::{RedDB, RedDBRuntime};
@@ -14,7 +8,6 @@ use reddb_rql::ast::{Expr, Filter};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
-/// Prepare a condition for the rows of `collection`.
 pub(super) fn event_filter(db: &RedDB, collection: &str, text: &str) -> RedDBResult<Filter> {
     let mut filter = reddb_rql::parser::parse_event_filter(text)
         .map_err(|error| RedDBError::Query(format!("invalid event filter: {error}")))?;
@@ -29,7 +22,6 @@ pub(super) fn event_filter(db: &RedDB, collection: &str, text: &str) -> RedDBRes
     Ok(filter)
 }
 
-/// Why the condition of `subscription` lets no row pass.
 pub(super) fn event_filter_error(
     db: &RedDB,
     subscription: &SubscriptionDescriptor,
@@ -40,7 +32,6 @@ pub(super) fn event_filter_error(
         .map(|error| error.to_string())
 }
 
-/// An enabled subscription whose condition is ready to test rows.
 pub(super) struct EventSubscription {
     pub(super) descriptor: SubscriptionDescriptor,
     filter: Option<Filter>,
@@ -66,7 +57,6 @@ impl EventSubscription {
 }
 
 impl RedDBRuntime {
-    /// Name each subscription that sends nothing, before its events are missed.
     pub(super) fn warn_about_event_filters(&self) -> usize {
         let mut broken = 0;
         for contract in self.db().collection_contracts() {
@@ -83,7 +73,6 @@ impl RedDBRuntime {
         broken
     }
 
-    /// The subscriptions that want events for `operation` on `collection`.
     pub(super) fn event_subscriptions(
         &self,
         collection: &str,
@@ -126,7 +115,6 @@ const SENDS_NOTHING: &str =
 const SKIPS_A_ROW: &str =
     "no event is sent for some rows, because the filter of this event subscription fails on them";
 
-/// Log a condition that can't be tested, once for each subscription and start.
 fn report(
     collection: &str,
     subscription: &SubscriptionDescriptor,
@@ -163,7 +151,6 @@ mod tests {
     use crate::RedDBOptions;
     use reddb_types::Value;
 
-    /// Earlier versions could store a condition that is not complete.
     #[test]
     fn a_stored_filter_that_cannot_be_tested_sends_nothing_and_says_so() {
         for (stored, works) in [

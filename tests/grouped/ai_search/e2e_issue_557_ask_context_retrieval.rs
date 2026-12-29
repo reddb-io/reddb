@@ -1,47 +1,3 @@
-//! Issue #557 — ASK: context retrieval (docs/rows/graph/vectors/KV) +
-//! deterministic-via-SQL boundary.
-//!
-//! Pins the four acceptance bullets from #557:
-//!
-//! 1. Mock-AI tests cover context retrieval from each of: documents,
-//!    rows, graph, vectors, KV — one bucket per test, no cross-bucket
-//!    coincidences.
-//! 2. Deterministic numeric questions route to SQL execution
-//!    (`engine: "runtime-table"`), not to the AI provider.
-//! 3. Result envelope distinguishes LLM-derived text from engine-derived
-//!    facts: SQL aggregates land on `engine: "runtime-table"` with no
-//!    `provider` column; ASK lands on `engine: "runtime-ai"` carrying a
-//!    `provider` column. That `engine` discriminator IS the provenance
-//!    contract callers branch on.
-//! 4. Both retrieval shape (which bucket each model surfaces in) AND
-//!    routing decision (which engine produced the row) are pinned. A
-//!    future change that routed `COUNT(*)` through the LLM, or that
-//!    cross-talked the document seed into the table bucket, would
-//!    surface here as a test failure.
-//!
-//! Surface decisions / why this slice is regression-only:
-//!
-//! - #551 (slice 0 dependency) shipped the dotted-JSON access that lets
-//!   `body.field` resolve inside SQL. #555 pinned the SQL-aggregate
-//!   surface end to end. The retrieval funnel (`search_context`) and
-//!   the engine-routing surface (`result.engine`) already exist —
-//!   #557 is the contract that ties them together for the ASK story.
-//!   No production change is needed; the bug surface that would break
-//!   #557 is silent regression on either side of the boundary.
-//! - The "provenance distinguishes LLM vs engine" bullet is pinned via
-//!   `result.engine`. ASK results carry `engine == "runtime-ai"` and a
-//!   `provider` column; SQL aggregates carry `engine == "runtime-table"`
-//!   and no `provider` column. A future change that funneled SQL
-//!   through the AI engine (or vice-versa) would flip those markers.
-//! - No external AI provider is contacted. The bucket-coverage tests
-//!   use `search_context` directly (no LLM round-trip required to pin
-//!   retrieval shape); the routing-decision test uses `execute_query`
-//!   over a deterministic SQL aggregate (no LLM round-trip required to
-//!   pin engine routing). The two together cover #557's acceptance
-//!   without needing the mock-OpenAI stub that
-//!   `e2e_ask_search_conformance` already exercises for the full ASK
-//!   path.
-
 use reddb::application::SearchContextInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -58,8 +14,6 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
 }
 
 fn seed_multi_model(rt: &RedDBRuntime) {
-    // Table — context-indexed columns so `search_context`'s field
-    // index tier surfaces the row.
     exec(
         rt,
         "CREATE TABLE incidents (id TEXT PRIMARY KEY, title TEXT, status TEXT) \
@@ -133,10 +87,6 @@ fn search(rt: &RedDBRuntime, query: &str) -> reddb::runtime::ContextSearchResult
     })
     .expect("search_context should succeed")
 }
-
-// ===========================================================================
-// Acceptance bullet 1 — Context retrieval pins one bucket per test.
-// ===========================================================================
 
 #[test]
 fn issue_557_retrieval_surfaces_rows_bucket() {
@@ -239,31 +189,21 @@ fn issue_557_retrieval_surfaces_vectors_bucket() {
     );
 }
 
-// ===========================================================================
-// Acceptance bullet 2 + 4 — Deterministic numeric questions route to SQL,
-// not the LLM. Pins both the answer AND the routing decision.
-// ===========================================================================
-
 #[test]
 fn issue_557_deterministic_count_routes_to_sql_engine() {
     let rt = open_rt();
     seed_multi_model(&rt);
 
-    // No AI env vars set. If COUNT(*) ever routed through the LLM the
-    // provider lookup would fail (or contact a real endpoint), surfacing
-    // here as an error or a non-deterministic result.
     let result = rt
         .execute_query("SELECT COUNT(*) AS count FROM incidents")
         .expect("COUNT(*) must execute on the SQL engine");
 
-    // Bullet 4 — routing decision is pinned via `engine`.
     assert_eq!(
         result.engine, "runtime-table",
         "deterministic aggregate must land on the runtime-table engine, got {:?}",
         result.engine
     );
 
-    // Bullet 2 — the numeric answer is from SQL, exact.
     let record = result
         .result
         .records
@@ -313,18 +253,11 @@ fn issue_557_deterministic_sum_routes_to_sql_engine() {
     assert_eq!(total, 42, "SUM(amount) = 10 + 25 + 7 must equal 42");
 }
 
-// ===========================================================================
-// Acceptance bullet 3 — Result envelope distinguishes LLM-derived text from
-// engine-derived facts via `result.engine`.
-// ===========================================================================
-
 #[test]
 fn issue_557_engine_marker_distinguishes_sql_from_ai_paths() {
     let rt = open_rt();
     seed_multi_model(&rt);
 
-    // SQL-engine fact: the engine marker is `runtime-table`, no
-    // provider attribution column ships on the record.
     let sql_result = rt
         .execute_query("SELECT COUNT(*) AS count FROM incidents")
         .expect("SQL count");
@@ -344,12 +277,4 @@ fn issue_557_engine_marker_distinguishes_sql_from_ai_paths() {
         "engine-derived records must NOT carry an 'answer' column — that column \
          is the LLM-derived signal"
     );
-
-    // The ASK envelope (engine = "runtime-ai", with `answer` + `provider`
-    // columns) is exercised end-to-end by the mock-OpenAI tests in
-    // `e2e_ask_search_conformance::ask_with_mock_provider_cites_grounded_sources`.
-    // The provenance contract is: callers branch on `result.engine` to
-    // tell engine-derived facts from LLM-derived text, and the two
-    // envelopes carry disjoint attribution columns. We pin the SQL side
-    // here without re-running the mock-OpenAI loop.
 }

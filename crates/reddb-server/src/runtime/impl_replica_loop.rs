@@ -9,7 +9,6 @@ use crate::storage::unified::DeferredStoreWalActions;
 
 #[cfg(test)]
 thread_local! {
-    // One-shot rendezvous scoped to the thread executing the causal wait.
     pub(super) static REPLAY_PARKING: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
         const { std::cell::Cell::new(None) };
 }
@@ -23,7 +22,6 @@ pub(super) struct ReplicaReplayWatermark {
 
 impl ReplicaReplayWatermark {
     pub(super) fn including(previous: Option<Self>, change: &ChangeRecord) -> Self {
-        // A newly observed term proves only the WAL we replayed.
         let first_lsn = previous
             .filter(|applied| applied.term == change.term)
             .map_or(change.lsn, |applied| applied.first_lsn);
@@ -43,13 +41,9 @@ struct ReplicaHealthPublisher {
 
 impl ReplicaHealthPublisher {
     fn publish(&self) {
-        // Skip redundant `watch` + `spawn_blocking` wakeups once `"healthy"`
-        // has already been queued until `discard_pending()` clears it on a
-        // non-healthy state transition.
         if self.published_healthy.swap(true, AtomicOrdering::AcqRel) {
             return;
         }
-        // The cursor already carries the frontier. One pending signal suffices.
         let _ = self.pending.send(true);
     }
 }
@@ -98,13 +92,9 @@ impl ReplicaHealthWriter {
     }
 
     fn publish(&self) {
-        // Skip redundant `watch` + `spawn_blocking` wakeups once `"healthy"`
-        // has already been queued until `discard_pending()` clears it on a
-        // non-healthy state transition.
         if self.published_healthy.swap(true, AtomicOrdering::AcqRel) {
             return;
         }
-        // The cursor already carries the frontier. One pending signal suffices.
         assert!(
             self.pending.send(true).is_ok(),
             "invariant: replica health worker must accept updates"
@@ -112,8 +102,6 @@ impl ReplicaHealthWriter {
     }
 
     fn discard_pending(&self) {
-        // Only the replay loop submits observations. Discard the queued one and
-        // let an in-flight write finish before persisting a different state.
         self.published_healthy.store(false, AtomicOrdering::Release);
         self.pending.send_replace(false);
         let _finished = self.write_lock.lock();
@@ -126,24 +114,18 @@ impl ReplicaHealthWriter {
     }
 }
 
-/// Status of a replica that can't continue from its own position.
 #[cfg(not(target_family = "wasm"))]
 const COPYING_AGAIN: &str = concat!(
     "the primary no longer has all changes that this replica needs, ",
     "so it copies everything again and shows old data until then"
 );
 
-/// Wait before a replica copies everything again after a copy that it couldn't
-/// switch to. The next copy can be as bad, and each one costs a full transfer.
 #[cfg(not(target_family = "wasm"))]
 const WAIT_AFTER_A_BAD_COPY: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A replica that needs an update asks this often whether it still needs a copy.
 #[cfg(not(target_family = "wasm"))]
 const WAIT_FOR_AN_UPDATE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// What a replica remembers about the copies that it couldn't use, until a copy
-/// succeeds or the server restarts.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 struct UnusableCopies {
@@ -153,7 +135,6 @@ struct UnusableCopies {
 
 #[cfg(not(target_family = "wasm"))]
 impl UnusableCopies {
-    /// Twice as long after each failure.
     fn next_wait(
         &mut self,
         first: std::time::Duration,
@@ -164,7 +145,6 @@ impl UnusableCopies {
         wait.min(longest)
     }
 
-    /// The state and the message to report, and the time to wait.
     fn note(
         &mut self,
         error: &NewCopyError,
@@ -252,10 +232,6 @@ fn resolve_replica_endpoint(endpoint: &str) -> String {
     endpoint.to_string()
 }
 
-/// Dial a fresh Tonic gRPC client for `endpoint` so every reconnect performs a
-/// fresh DNS lookup (e.g., CoreDNS headless Service A-record updates after
-/// Kubernetes StatefulSet Pod IP rotation — `B-49`) and configures bounded
-/// TCP + HTTP/2 keepalives to detect half-open/blackholed sockets promptly.
 #[cfg(not(target_family = "wasm"))]
 pub(super) async fn connect_replica_client(
     endpoint: &str,
@@ -291,9 +267,6 @@ pub(super) async fn connect_replica_client(
 #[cfg(not(target_family = "wasm"))]
 struct ActiveBinaryWalStream {
     inbound: tonic::Streaming<crate::grpc::proto::WalStreamChunk>,
-    /// Present when connected via bidirectional `StreamWalBidi`, letting the
-    /// replica send 16-byte binary ACK frames directly on the open HTTP/2
-    /// stream with zero JSON encoding and zero unary RPC round-trip wait.
     bidi_ack_tx: Option<tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>>,
 }
 
@@ -361,12 +334,6 @@ async fn acknowledge_replica_cursor(
     .map(|_| ())
 }
 
-/// Zero-allocation header peeker for `RCB1` compact binary `ChangeRecord`
-/// payloads (`M-07` Part 7, `B-48`). Lets Stage 1 (`walreceiver`) validate
-/// operation, term, LSN contiguity, metadata presence, and range-authority
-/// fence in ~15 ns/record before `wal_stage.bin` `fdatasync` + inline
-/// `WalStreamBidiAck`, moving full `ChangeRecord::decode` allocations off the
-/// pre-ACK critical path into Stage 2 (`reddb-replica-apply`).
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CompactChangeHeader {
@@ -374,11 +341,6 @@ struct CompactChangeHeader {
     term: u64,
     lsn: u64,
     ownership_epoch: Option<u64>,
-    /// True when `BIN_FLAG_METADATA` is set on the outer envelope.
-    /// Catalog-create `Transaction` envelopes (`create_kv`, `create_table`,
-    /// `create_tenant_table`, `create_index`) ALWAYS set `metadata`, whereas
-    /// plain DML transactions (including atomic KV replacements) have
-    /// `has_metadata == false`.
     has_metadata: bool,
 }
 
@@ -393,7 +355,6 @@ fn peek_compact_change_header(bytes: &[u8]) -> Option<CompactChangeHeader> {
 
     let rest =
         bytes.strip_prefix(&reddb_wire::replication::change_record::CHANGE_RECORD_BINARY_MAGIC)?;
-    // flags(2) + op(1) + term(8) + lsn(8) + ts(8) + entity_id(8) + coll_len(4) = 39
     if rest.len() < 39 {
         return None;
     }
@@ -454,11 +415,6 @@ fn peek_compact_change_header(bytes: &[u8]) -> Option<CompactChangeHeader> {
     })
 }
 
-/// Returns true for plain DML records (`Insert | Update | Delete`) and
-/// non-catalog DML `Transaction` envelopes (e.g., atomic KV replacements
-/// `[Delete(old), Insert(new)]` and user `BEGIN..COMMIT` DML batches) that can
-/// safely stay on the WAL-first `wal_stage.bin` + batched Stage-2 wave path
-/// (`B-48`). Catalog-create `Transaction` envelopes stay on the barrier path.
 #[cfg(not(target_family = "wasm"))]
 fn is_plain_dml_change(change: &ChangeRecord) -> bool {
     match change.operation {
@@ -496,10 +452,6 @@ fn finalize_replicated_queue_meta_delete(
     if operation == ChangeOperation::Delete
         && (collection == "red.queue.meta" || entity_kind == "queue_meta")
     {
-        // `red.queue.meta` is non-MVCC internal queue metadata whose readers
-        // expect hard deletes matching Primary `publish_rows`/`delete_metadata`,
-        // whereas `LogicalChangeApplier` stamps soft `xmax` tombstones on
-        // `EntityKind::TableRow` deletes.
         let _ = runtime
             .inner
             .db
@@ -566,14 +518,6 @@ enum StageWalMsg {
     },
 }
 
-/// Dedicated Stage-1 WAL-first persistence worker (`reddb-replica-stage-wal`,
-/// `B-38` / `M-07` Part 7B).
-///
-/// Decouples `wal_stage.bin` `fdatasync` from the `reddb-replica-io` async
-/// loop so Tonic HTTP/2 frames keep draining without `block_in_place` stalls,
-/// group-commits any back-to-back batches that arrive while the prior `fdatasync`
-/// is in flight, immediately fires inline binary `WalStreamBidiAck` on disk
-/// durability, and hands the durable byte range off to Stage 2.
 #[cfg(not(target_family = "wasm"))]
 struct ReplicaStageWalWorker {
     tx: std::sync::mpsc::SyncSender<StageWalMsg>,
@@ -843,8 +787,6 @@ impl ReplicaStageWalWorker {
 #[cfg(not(target_family = "wasm"))]
 enum StageApplyMsg {
     Batch {
-        /// Optional pre-decoded changes (populated only for legacy JSON records;
-        /// `None` on the `RCB1` fast path so Stage 2 decodes off the pre-ACK path).
         decoded_changes: Option<Vec<ChangeRecord>>,
         raw_records: Vec<(u64, Vec<u8>)>,
         stage_start_offset: u64,
@@ -857,7 +799,6 @@ enum StageApplyMsg {
     Shutdown,
 }
 
-/// Adds the end of each of `records`, which follow each other in the stage file.
 #[cfg(not(target_family = "wasm"))]
 fn stage_ends(start: u64, records: &[(u64, Vec<u8>)], ends: &mut Vec<u64>) {
     let mut end = start;
@@ -1061,7 +1002,6 @@ impl PipelinedReplicaApplier {
                                     Vec::new()
                                 }
                             };
-                            // Where each record ends in the stage file.
                             let mut ends = Vec::with_capacity(raw_records.len());
                             stage_ends(stage_start_offset, &raw_records, &mut ends);
                             let mut pending_drain = None;
@@ -1445,8 +1385,6 @@ struct HeldReplica {
 #[cfg(all(test, not(target_family = "wasm")))]
 static HELD_REPLICA: parking_lot::Mutex<Option<HeldReplica>> = parking_lot::Mutex::new(None);
 
-/// Stop the replica of `endpoint` once, after it received its next chunk and
-/// before it joins the ones that wait behind it.
 #[cfg(all(test, not(target_family = "wasm")))]
 fn hold_before_joining(
     endpoint: &str,
@@ -1468,7 +1406,6 @@ async fn wait_if_held(endpoint: &str) {
         .take_if(|held| held.endpoint == endpoint);
     if let Some(held) = held {
         held.reached.add_permits(1);
-        // Not for ever: the end of a test waits for this thread.
         let go_on = held.go_on.acquire();
         if let Ok(Ok(permit)) =
             tokio::time::timeout(std::time::Duration::from_secs(90), go_on).await
@@ -1494,10 +1431,6 @@ async fn coalesce_buffered_stream_chunks(
     >,
     max_count: usize,
 ) {
-    // Non-blocking drain of any additional frames already buffered on the open
-    // persistent HTTP/2 stream. Adds zero wait when caught up (`ready(())`
-    // fires immediately), while automatically batching backlogged 1-record
-    // chunks during primary bursts so the replica amortizes relay fsyncs.
     while !chunk.needs_rebootstrap && chunk.records.len() < max_count && prefetched.is_none() {
         let Some(stream) = active_stream.as_mut() else {
             break;
@@ -1580,8 +1513,6 @@ async fn pull_wal_chunk(
                     return Ok(decoded);
                 }
                 Ok(Ok(None)) => {
-                    // Server closed the persistent stream cleanly (e.g. idle
-                    // timeout expired); fall through to open a fresh stream.
                     *active_stream = None;
                 }
                 Ok(Err(status)) | Err(status) => {
@@ -1772,7 +1703,6 @@ mod tests {
         use crate::{GrpcServerOptions, RedDBGrpcServer};
         use std::time::Duration;
 
-        // What a primary of a later version could send.
         let unknown = |lsn: u64| {
             let member = br#"{"operation":"a_later_one","collection":"items"}"#.to_vec();
             let mut record = ChangeRecord::for_refresh(lsn, lsn, "", vec![member]);
@@ -1797,7 +1727,6 @@ mod tests {
             let endpoint = format!("http://{address}");
             let mut config = ReplicationConfig::replica(endpoint.clone());
             config.poll_interval_ms = 20;
-            // Start at LSN 0 without taking a snapshot of the already populated primary.
             let replica = RedDBRuntime::with_options(
                 RedDBOptions::temporary()
                     .with_replication(config)
@@ -1805,7 +1734,6 @@ mod tests {
             )
             .expect("replica");
             let log = primary.primary_replication().expect("primary replication");
-            // The primary has already sent the rules of its vault.
             let valid = log.register_replica(replica.resolve_replica_id()) + 1;
             let rejected = valid + 1;
             let refresh = |lsn| ChangeRecord::for_refresh(lsn, lsn, "items", vec![]).encode();
@@ -1831,7 +1759,6 @@ mod tests {
             });
             replica.start_replica_loop(endpoint);
             let metrics = &replica.inner.replica_apply_metrics;
-            // First pull accepts the prefix. The retry rejects its very first record.
             let retried = tokio::time::timeout(Duration::from_secs(10), async {
                 while metrics.apply_error_total.load(AtomicOrdering::Relaxed)
                     + metrics.decode_error_total.load(AtomicOrdering::Relaxed)
@@ -1887,7 +1814,6 @@ mod tests {
         )
         .expect("replica");
         let log = primary.primary_replication().expect("primary replication");
-        // The primary has already sent the rules of its vault.
         let first = log.register_replica(replica.resolve_replica_id()) + 1;
 
         let server = RedDBGrpcServer::with_options(
@@ -1925,14 +1851,8 @@ mod tests {
                 .expect("append");
         };
         replica.start_replica_loop(endpoint.clone());
-        // Each round holds the replica after a chunk of one record while two chunks
-        // of up to four arrive. The primary counts four records at a time, so that a
-        // round of nine shifts its chunks by one: in one of four rounds the waiting
-        // chunk is full and doesn't fit beside the one that the replica holds.
         let mut last = first;
         let rounds = async {
-            // The first question of a replica doesn't wait for more records, so its
-            // stream ends. Only the next one stays open.
             append(first, 1);
             while applied() < first {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1947,7 +1867,6 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }
-                // The primary has handed them over. Let them reach the replica.
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 go_on.add_permits(1);
                 last += 9;
@@ -2049,7 +1968,6 @@ mod tests {
             }
         }
 
-        // Send inline binary ACK directly on the bidi stream (NO unary AckReplicaLsn call).
         tx.send(crate::grpc::proto::WalStreamBidiRequest {
             open: None,
             ack: Some(crate::grpc::proto::WalStreamBidiAck {
@@ -2106,10 +2024,6 @@ mod tests {
         );
         let _dns_guard = DnsOverrideGuard(dns_endpoint.clone());
 
-        // 1. Boot Primary Pod #1 on persistent PVC + port 1 inside its own
-        //    child Tokio runtime so shutting it down cancels every spawned
-        //    HTTP/2 handler task and releases the PVC file lock cleanly
-        //    (matching a real Kubernetes pod termination).
         let rt1 = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -2142,7 +2056,6 @@ mod tests {
             let _ = server1.serve_on(listener1).await;
         });
 
-        // 2. Boot persistent Replica pointing at the headless Service DNS name.
         let mut rep_cfg = ReplicationConfig::replica(dns_endpoint.clone());
         rep_cfg.poll_interval_ms = 25;
         let replica = RedDBRuntime::with_options(
@@ -2164,7 +2077,6 @@ mod tests {
         .await
         .expect("replica connected to primary 1");
 
-        // 3. Commit DDL + 3 synchronous `ack_n=1` rows on Primary #1.
         let p1_clone = primary1.clone();
         let head1 = tokio::task::spawn_blocking(move || {
             p1_clone
@@ -2201,11 +2113,6 @@ mod tests {
         .await
         .expect("wait1");
 
-        // 4. Simulate `kubectl delete pod reddb-p-0`: shut down Primary #1's
-        //    runtime and drop its handle so all HTTP/2 connection tasks exit and
-        //    release the PVC lock, reopen Primary #2 on the SAME persistent PVC
-        //    at a BRAND-NEW address (port2), and flip the headless Service DNS
-        //    record to port2.
         drop(primary1);
         tokio::task::spawn_blocking(move || {
             rt1.shutdown_timeout(Duration::from_secs(2));
@@ -2237,15 +2144,12 @@ mod tests {
             let _ = server2.serve_on(listener2).await;
         });
 
-        // Flip CoreDNS record to Primary #2's rotated address.
         TEST_REPLICA_DNS_OVERRIDES
             .get()
             .expect("dns map")
             .write()
             .insert(dns_endpoint.clone(), target2);
 
-        // 5. WITHOUT restarting the replica, Primary #2 must observe the replica
-        //    reconnected and re-ACKed at >= head1 within 5 seconds!
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let synced = primary2
@@ -2261,7 +2165,6 @@ mod tests {
         .await
         .expect("replica must re-resolve rotated primary endpoint and re-ACK without restart");
 
-        // 6. Synchronous `ack_n=1` writes on Primary #2 must succeed with 0 commit_uncertain!
         let p2_clone = primary2.clone();
         let head2 = tokio::task::spawn_blocking(move || {
             for i in 4..=6i64 {
@@ -2370,7 +2273,6 @@ mod tests {
             dns_endpoint.clone(),
         ));
 
-        // Kill Primary #1, boot Primary #2 at a new port, and rotate DNS + channel.
         task1.abort();
         let _ = task1.await;
         let primary2 = RedDBRuntime::with_options(
@@ -2475,7 +2377,6 @@ mod tests {
         let replica_id = replica.resolve_replica_id();
         replica.start_replica_loop(endpoint);
 
-        // Wait for replica to register on primary before synchronous `ack_n=1` writes.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if !primary.primary_replica_snapshots().is_empty() {
@@ -2487,9 +2388,6 @@ mod tests {
         .await
         .expect("replica connected to primary");
 
-        // DDL barrier + 40 synchronous `ack_n=1` inserts exercising primary async
-        // projection + immediate `wal_buffer` wake + replica WAL-first `durable_lsn`
-        // inline bidi ACK + Stage-2 coalesced apply.
         let p_clone = primary.clone();
         let head = tokio::task::spawn_blocking(move || {
             p_clone
@@ -2513,8 +2411,6 @@ mod tests {
         .expect("primary writes");
         assert!(head >= 41);
 
-        // Causal read-your-writes via PG 19-style `wait_for_lsn` (`LsnWaitRegistry`)
-        // must wait for Stage-2 apply and expose all 40/40 rows.
         let r_wait = replica.clone();
         tokio::task::spawn_blocking(move || {
             r_wait
@@ -2537,7 +2433,6 @@ mod tests {
             Some(&Value::Integer(3 * (40 * 41 / 2)))
         );
 
-        // Primary async projection sync barrier must bring durable_projection_lsn to head.
         primary
             .primary_replication()
             .expect("primary repl")
@@ -2551,7 +2446,6 @@ mod tests {
                 >= head
         );
 
-        // Hot promotion drains Stage 2, validates relay, and preserves 40/40 rows.
         let promoted = replica
             .promote_to_primary_in_process(&replica_id, 2, head)
             .expect("hot promote replica");
@@ -2633,10 +2527,6 @@ mod tests {
         .await
         .expect("replica connected to primary");
 
-        // Exercise brand-new KV PUT inserts, 150 KV PUT overwrites
-        // (`ChangeOperation::Transaction` with compact RCB1 members), 40 KV INCR
-        // increments, 10 KV CAS swaps, and Strict-mode overwrites under sync
-        // `CommitPolicy::AckN(1)`.
         let p_clone = primary.clone();
         let head = tokio::task::spawn_blocking(move || {
             p_clone
@@ -2673,8 +2563,6 @@ mod tests {
                     ))
                     .expect("kv cas");
             }
-            // Switch to `durability.mode = 'strict'` and run additional
-            // overwrites to verify zero-flush_paged_state strict WAL fusion.
             p_clone
                 .execute_query("SET CONFIG durability.mode = 'strict'")
                 .expect("set strict");
@@ -2703,9 +2591,6 @@ mod tests {
         .await
         .expect("wait task");
 
-        // Verify Replica stayed on the WAL-first `wal_stage.bin` + `RRP1` fast
-        // path instead of creating 200+ individual relay segments + O(N^2)
-        // manifest rewrites.
         let plan = replica
             .primary_replica_file_plan()
             .expect("replica file plan");
@@ -2723,8 +2608,6 @@ mod tests {
             "B-48 regression: KV overwrites fell off the WAL-first fast path and created {segment_count} relay segments",
         );
 
-        // Verify exact Primary == Replica parity for every KV key, counter, CAS,
-        // and strict overwrite.
         for k in 0..20usize {
             let p_val = primary
                 .execute_query(&format!("KV GET bench.k{k}"))
@@ -2766,14 +2649,11 @@ mod tests {
             Some(&Value::text("s-20"))
         );
 
-        // Live KV count on Replica must match Primary (23 distinct keys, zero
-        // duplicate live versions from overwritten keys).
         let p_list = primary.execute_query("KV LIST bench").expect("p list");
         let r_list = replica.execute_query("KV LIST bench").expect("r list");
         assert_eq!(p_list.result.records.len(), 23);
         assert_eq!(r_list.result.records.len(), 23);
 
-        // Hot promotion drains Stage 2 cleanly and preserves all 23 live keys.
         let promoted = replica
             .promote_to_primary_in_process(&replica_id, 2, head)
             .expect("hot promote replica");
@@ -2847,7 +2727,6 @@ mod tests {
 
         let (writer, reader) = (primary.clone(), replica.clone());
         tokio::task::spawn_blocking(move || {
-            // Each statement arrives alone.
             let run = |sql: &str| {
                 writer.execute_query(sql).expect(sql);
                 reader
@@ -2926,7 +2805,6 @@ mod tests {
         .expect("replica");
         replica.start_replica_loop(endpoint);
 
-        // 1. CREATE TABLE + CREATE INDEX on primary must replicate BEFORE any row is inserted.
         primary
             .execute_query(
                 "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER)",
@@ -2953,7 +2831,6 @@ mod tests {
         .await
         .expect("empty table, PK index, and secondary index must replicate to replica");
 
-        // 2. Multi-row inserts replicate via apply_replica_batch and populate replica indexes.
         for i in 1..=25i64 {
             primary
                 .execute_query(&format!(
@@ -2980,7 +2857,6 @@ mod tests {
         .await
         .expect("all 25 rows must replicate to replica");
 
-        // Verify PK lookup and secondary index lookup return exact matches on the replica.
         let pk_res = replica
             .execute_query("SELECT id, balance FROM accounts WHERE id = 17")
             .expect("pk lookup on replica");
@@ -3268,7 +3144,6 @@ mod tests {
     fn causal_replay_condvar_wakes_immediately_on_watermark_publish() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("causal_condvar.rdb");
-        // Seed an existing local database so replica boot skips initial network snapshot.
         drop(
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
@@ -3292,7 +3167,6 @@ mod tests {
             std::time::Duration::from_secs(5)
         } else {
             REPLAY_PARKING.set(Some(parking));
-            // Watchdog for a broken handshake, independent of the latency budget.
             std::time::Duration::from_secs(60)
         };
         let started = std::time::Instant::now();
@@ -3346,7 +3220,6 @@ mod tests {
     fn replica_runtime_drop_terminates_background_replica_loop_and_releases_lock() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("replica_clean_drop.rdb");
-        // Seed an existing local database so replica boot spawns the background loop directly.
         drop(
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
@@ -3367,8 +3240,6 @@ mod tests {
             "dropping a replica runtime must stop the background loop promptly, took {drop_elapsed:?}"
         );
 
-        // Immediately reopening the same persistent file proves the background
-        // replica thread dropped its `RuntimeInner` and released the file lock.
         let reopened = RedDBRuntime::with_options(options).expect("reopen replica after drop");
         drop(reopened);
     }
@@ -3389,12 +3260,9 @@ mod tests {
         runtime
             .execute_query("CREATE TABLE fc_items (id INT)")
             .expect("create table");
-        // Write 3 rows without any replica ACK or /metrics scrape.
         for i in 1..=3 {
             let _ = runtime.execute_query(&format!("INSERT INTO fc_items (id) VALUES ({i})"));
         }
-        // Now lag > soft_target (2); the next write MUST be throttled at check_write
-        // even though no ACK arrived and nobody scraped /metrics.
         let err = runtime
             .execute_query("INSERT INTO fc_items (id) VALUES (999)")
             .expect_err("stalled sync replica must engage flow-control throttle on writes");
@@ -3480,16 +3348,13 @@ mod tests {
                     has_metadata: rec.metadata.is_some(),
                 }
             );
-            // Legacy JSON must return None so caller falls back to full decode.
             let legacy = rec.encode();
             assert_eq!(peek_compact_change_header(&legacy), None);
         }
 
-        // Truncated entity payload inside RCB1 must be rejected cleanly.
         let mut truncated = samples[1].encode_compact();
         truncated.pop();
         assert_eq!(peek_compact_change_header(&truncated), None);
-        // Short header must be rejected cleanly.
         assert_eq!(peek_compact_change_header(b"RCB1short"), None);
     }
 
@@ -3516,7 +3381,6 @@ mod tests {
 
         let mut target = mk_chunk(&[1], 1, false);
         let mut endpoints = None;
-        // Normal buffered chunk merges cleanly up to max_count=3.
         assert!(merge_wal_chunk_into(
             &mut target,
             &mut endpoints,
@@ -3531,7 +3395,6 @@ mod tests {
         );
         assert_eq!(target.current_lsn, 3);
 
-        // Overflow past max_count is deferred rather than dropped.
         let deferred = merge_wal_chunk_into(
             &mut target,
             &mut endpoints,
@@ -3542,7 +3405,6 @@ mod tests {
         .expect("overflow chunk must be deferred");
         assert_eq!(deferred.0.records[0].lsn, 4);
 
-        // Rebootstrap notice is never merged into a data chunk.
         let mut target2 = mk_chunk(&[1], 1, false);
         let deferred_rb = merge_wal_chunk_into(
             &mut target2,
@@ -3555,7 +3417,6 @@ mod tests {
         assert!(deferred_rb.0.needs_rebootstrap);
     }
 
-    /// B-749. An older fault could leave two open versions of one row.
     #[test]
     fn a_row_that_was_visible_twice_stays_repaired() {
         use crate::replication::ReplicationConfig;
@@ -3644,7 +3505,6 @@ mod tests {
             "UPDATE notes SET n = 11 WHERE id = 1",
             "UPDATE notes SET n = 21 WHERE id = 2",
             "UPDATE notes SET n = 22 WHERE id = 2",
-            // The same key again, but another row.
             "DELETE FROM notes WHERE id = 3",
             "INSERT INTO notes (id, n) VALUES (3, 33)",
         ] {
@@ -3652,7 +3512,6 @@ mod tests {
         }
         same(&replica, "before");
 
-        // Open the first version of row 1 and the middle one of row 2 again.
         let store = replica.db().store();
         let manager = store.get_collection("notes").expect("notes");
         let number = |version: &crate::storage::UnifiedEntity| {
@@ -3676,7 +3535,6 @@ mod tests {
         let replica = open(&folder.join("data.rdb"), ReplicationConfig::standalone());
         assert_eq!(numbers(&replica, ALL).len(), 7, "two rows are doubled");
 
-        // A running snapshot keeps its answer, also for the repaired rows.
         let reader = |sql: &str| {
             set_current_connection_id(77);
             let answer = numbers(&replica, sql);
@@ -3691,7 +3549,6 @@ mod tests {
         reader("COMMIT");
         same(&replica, "repaired");
 
-        // A kill: the files as they are now, without a stop.
         let killed = directory.path().join("killed");
         copy_tree(&folder, &killed);
         drop(replica);
@@ -3713,7 +3570,6 @@ mod tests {
                 assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 0);
                 same(&replica, "the next update");
             } else {
-                // It missed the last update, and gets it now.
                 let now = position.replace(reached);
                 follow(&replica, "UPDATE notes SET n = 41 WHERE id = 4");
                 assert!(position.get() > now);
@@ -3751,7 +3607,6 @@ impl RedDBRuntime {
         let applied: ReplicaReplayWatermark = ::serde_json::from_str(&saved).map_err(|err| {
             crate::RedDBError::Internal(format!("invalid replica replay watermark: {err}"))
         })?;
-        // Older replicas can have a cursor ahead of the verified watermark.
         Ok(
             (applied.last_lsn == self.config_u64("replication.last_applied_lsn", 0))
                 .then_some(applied),
@@ -3769,8 +3624,6 @@ impl RedDBRuntime {
                 .map_err(|err| crate::RedDBError::Internal(err.to_string()))?,
             None => String::new(),
         };
-        // Promotion compares the local cursor with the observed head. Publish
-        // both before the ACK even if the health worker has not run yet.
         let mut cursor = crate::json!({
             "last_applied_lsn": lsn,
             "replayed_wal": replayed_wal,
@@ -3783,12 +3636,6 @@ impl RedDBRuntime {
         Ok(cursor)
     }
 
-    /// Resolve this replica's stable identity (issue #812). The primary keys
-    /// per-replica progress off this id, so it MUST be stable across reboots
-    /// — a changing id would make the primary treat every restart as a brand
-    /// new replica. Honours an operator-configured `replication.replica_id`
-    /// first; otherwise generates one once and persists it so the next boot
-    /// reuses the same value.
     pub(crate) fn resolve_replica_id(&self) -> String {
         let configured = self.config_string("replication.replica_id", "");
         if !configured.is_empty() {
@@ -3804,8 +3651,6 @@ impl RedDBRuntime {
         generated
     }
 
-    /// The state to report after a failed switch to a new copy, and the time to
-    /// wait. Only a copy that is still there can be tried again.
     #[cfg(not(target_family = "wasm"))]
     fn state_after_failed_switch(
         &self,
@@ -3858,10 +3703,6 @@ impl RedDBRuntime {
         let catchup_mode = catchup_mode
             .map(reddb_file::ReplicaCatchupMode::as_str)
             .unwrap_or("");
-        // Issue #1243 — observe every persisted health transition for
-        // reconnect telemetry. This is the single chokepoint the replica
-        // loop routes all state changes through, so the counter sees each
-        // link drop (`connecting`) and restore (`healthy`) exactly once.
         self.inner.replica_link_metrics.observe_state(state);
         if self.config_string("replication.state", "") == state
             && self.config_string("replication.last_error", "") == last_error
@@ -3879,8 +3720,6 @@ impl RedDBRuntime {
             "catchup_mode": catchup_mode,
             "updated_at_unix_ms": replica_health_updated_at_unix_ms(),
         });
-        // Connection failures and the asynchronous worker carry no observation
-        // and must leave the frontier already stored by replay intact.
         if let Some(primary_lsn) = primary_lsn {
             health["last_seen_primary_lsn"] = crate::json!(primary_lsn);
         }
@@ -4013,11 +3852,6 @@ impl RedDBRuntime {
             .options()
             .replication
             .max_batch_size;
-        // Issue #812 — stable identity sent on every WAL pull so the primary
-        // can self-register this replica and attribute pulls to it. When the
-        // primary authenticates replication, its principal is also the slot
-        // identity; allowing those names to drift would let this process forge
-        // acknowledgements for another replica.
         let request_auth = match crate::replication::request_auth::ReplicaRequestAuth::from_env() {
             Ok(auth) => auth,
             Err(message) => {
@@ -4162,10 +3996,6 @@ impl RedDBRuntime {
                 return;
             }
 
-            // PLAN.md Phase 11.5 — stateful applier guards LSN
-            // monotonicity across pulls. Seed with the persisted
-            // `last_applied_lsn` so reboots don't lose the chain
-            // pointer.
             let replayed_wal_init = match self.replica_replay_watermark() {
                 Ok(applied) => applied.filter(|applied| applied.last_lsn == since_lsn),
                 Err(err) => {
@@ -4223,13 +4053,7 @@ impl RedDBRuntime {
                 _ => None,
             };
             let mut has_pipelined_inflight = false;
-            // Register the replica and publish a healthy link state before
-            // entering the 30-second tail-follow wait on an empty primary.
-            // Resume the long wait only after a successful pull, including on reconnect.
             let mut await_data = false;
-            // The loop owns this executor. Its shutdown also drops the observation task.
-            // Share a `watch` channel so volume observation swaps onto fresh DNS-resolved
-            // gRPC clients immediately after a primary Pod IP rotation (`B-49`).
             let (client_tx, client_rx) = tokio::sync::watch::channel(client.clone());
             tokio::spawn(self.clone().observe_volumes(
                 client_rx,
@@ -4242,9 +4066,6 @@ impl RedDBRuntime {
             let mut active_stream: Option<ActiveBinaryWalStream> = None;
             let mut needs_reconnect = false;
             let mut unusable_copies = UnusableCopies::default();
-            // A crash or transport failure can leave the local durable cursor
-            // ahead of the primary slot. Reconcile it before awaiting or
-            // applying more WAL, and retain it until the primary accepts the ACK.
             let mut pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
             let mut prefetched = None;
             let mut relay_files = tokio::task::JoinSet::new();
@@ -4259,7 +4080,6 @@ impl RedDBRuntime {
             let persist_health = |state: &str, message: &str, primary_lsn, oldest_lsn| {
                 persist_health_with_catchup(state, message, primary_lsn, oldest_lsn, None);
             };
-            // A refused record comes again with every retry. Log it once.
             let refuse_record = |state: &str, message: &str, primary_lsn, oldest_lsn| {
                 if self.config_string("replication.last_error", "") != message {
                     tracing::error!(
@@ -4280,7 +4100,6 @@ impl RedDBRuntime {
                     let runtime = self.clone();
                     let room = tokio::task::spawn_blocking(move || runtime.check_room_for_copy());
                     if !matches!(room.await, Ok(Ok(()))) {
-                        // Without the numbers, so it is written once.
                         persist_health(
                             "disk_full",
                             "the disk is almost full; this replica goes on by itself when there is room",
@@ -4435,8 +4254,6 @@ impl RedDBRuntime {
                             .await;
                         }
                         self.cache_routing_primary_endpoints(endpoints);
-                        // The primary can append WAL between sampling its head and
-                        // reading the ordered chunk. Its records also prove the head.
                         let primary_lsn = chunk
                             .records
                             .last()
@@ -4509,7 +4326,6 @@ impl RedDBRuntime {
                                 }
                                 continue;
                             } else {
-                                // Copying takes a while, and until then reads see old data.
                                 persist_health_with_catchup(
                                     "rebootstrap_required",
                                     &format!(
@@ -4953,13 +4769,6 @@ impl RedDBRuntime {
                             }
                             pending_ack_lsn = None;
                         }
-                        // M-07 Part 5: PG-style WAL-First Binary ACK-Before-Apply fast path.
-                        // When connected over persistent `StreamWalBidi` with a file-backed
-                        // `ReplicaStageWal`, pre-validated contiguous plain DML chunks are
-                        // sequentially appended + `fdatasync`'d into `wal_stage.bin` off the
-                        // Tokio reactor, IMMEDIATELY ACKed via inline binary `WalStreamBidiAck`
-                        // (`durable_lsn`), and handed over to the dedicated Stage-2 applier
-                        // thread to coalesce & apply into `.rdb` + `LsnWaitRegistry` in parallel.
                         let wal_first_ack_tx = active_stream
                             .as_ref()
                             .and_then(|s| s.bidi_ack_tx.clone());
@@ -5096,10 +4905,6 @@ impl RedDBRuntime {
                                         .into_iter()
                                         .map(|r| (r.lsn, r.data))
                                         .collect();
-                                    // Hand off to dedicated `reddb-replica-stage-wal`
-                                    // worker (`B-38`) so HTTP/2 chunk reads keep
-                                    // pipelining without `block_in_place` stalls while
-                                    // concurrent batches group-commit on `wal_stage.bin`.
                                     let msg = StageWalMsg::Append {
                                         decoded_changes,
                                         raw_records,
@@ -5143,9 +4948,6 @@ impl RedDBRuntime {
                                 }
                             }
                         }
-                        // Barrier: drain Stage-1 WAL worker FIRST, then Stage-2
-                        // applier before executing a non-plain op (DDL /
-                        // Transaction / Refresh / error / idle sync).
                         if has_pipelined_inflight {
                             let mut stage_err = None;
                             if let Some(ref sw) = stage_wal_worker {
@@ -5198,8 +5000,6 @@ impl RedDBRuntime {
                             }
                         }
                         if !chunk.records.is_empty() {
-                            // One durable relay slot per replica. A later commit may
-                            // reuse it only after the prior file has been verified.
                             if let Some(result) = relay_files.join_next().await {
                                 result.expect("invariant: replica relay worker must complete");
                             }
@@ -5402,14 +5202,6 @@ impl RedDBRuntime {
                                     }
                                     Err(err) => {
                                         self.inner.replica_apply_metrics.record(err.kind());
-                                        // Issue #205 — emit operator-grade event
-                                        // for the two replication-fatal kinds. `Gap`
-                                        // / `Apply` / `Decode` already persist via
-                                        // `persist_replication_health`; the
-                                        // OperatorEvent variants only cover the
-                                        // two "stream is broken" / "follower
-                                        // diverged" conditions an operator must act
-                                        // on out-of-band.
                                         match &err {
                                             crate::replication::logical::LogicalApplyError::Divergence { lsn, expected: _, got: _, .. } => {
                                                 crate::telemetry::operator_event::OperatorEvent::Divergence {
@@ -5444,11 +5236,6 @@ impl RedDBRuntime {
                                         let kind = match &err {
                                             crate::replication::logical::LogicalApplyError::Gap { .. } => "stalled_gap",
                                             crate::replication::logical::LogicalApplyError::Divergence { .. } => "divergence",
-                                            // Issue #835 — a stale-term record from a
-                                            // returning ex-primary was fenced. The
-                                            // replica stays put (no apply, no watermark
-                                            // advance) until the legitimate primary's
-                                            // current-term stream resumes.
                                             crate::replication::logical::LogicalApplyError::StaleTermFenced { .. } => "stale_term_fenced",
                                             crate::replication::logical::LogicalApplyError::RangeFenced { .. } => "authority_divergence",
                                             _ => "apply_error",
@@ -5459,16 +5246,6 @@ impl RedDBRuntime {
                                             current_lsn,
                                             oldest_available_lsn,
                                         );
-                                        // Stop applying this batch. The
-                                        // outer loop will retry on next
-                                        // pull, which on a real Gap will
-                                        // not magically heal — operator
-                                        // must rebootstrap. For
-                                        // Divergence, we explicitly do
-                                        // not advance; this keeps the
-                                        // replica visibly unhealthy
-                                        // instead of silently swallowing
-                                        // corruption.
                                         break;
                                     }
                                 }
@@ -5500,8 +5277,6 @@ impl RedDBRuntime {
                             }
                             let rejected = applied_relay_records.len() != chunk.records.len();
                             if rejected {
-                                // Both receive slots are past the rejected record. Retry from
-                                // the durable cursor, never treating a rejection as an idle pull.
                                 active_stream = None;
                                 prefetched = None;
                                 if batch_applied_lsn.is_none() {
@@ -5564,8 +5339,6 @@ impl RedDBRuntime {
                                         break 'replay;
                                     }
                                 } else {
-                                    // On storage failure pull the same records again, even if the
-                                    // in-memory applier already accepted them.
                                     since_lsn = applied_lsn;
                                     if let Some(ref pipelined) = pipelined_applier {
                                         pipelined
@@ -5584,8 +5357,6 @@ impl RedDBRuntime {
                                         applied_lsn,
                                     );
                                     if rejected {
-                                        // Reconcile the prefix ACK on the next pull. Publishing
-                                        // healthy on this ACK would erase the apply error.
                                         continue 'replay;
                                     }
                                     let deferred_relay = matches!(
@@ -5635,13 +5406,9 @@ impl RedDBRuntime {
                                     let mut receive_client = client.clone();
                                     let buffered = prefetched.take();
                                     let receive = async {
-                                        // The stream is already past a chunk that didn't fit into
-                                        // this batch, so that chunk comes next.
                                         if let Some(next) = buffered {
                                             return Ok(next);
                                         }
-                                        // Hand a pull error back to the outer loop after publishing
-                                        // the ACK of the previous, durable batch.
                                         Ok(pull_wal_chunk(
                                             &mut receive_client,
                                             &request_auth,
@@ -5677,9 +5444,6 @@ impl RedDBRuntime {
                                         }
                                         Ok::<(), tonic::Status>(())
                                     };
-                                    // One receive slot, whether the response is still in flight
-                                    // or already buffered. An ACK error drops that slot; the next
-                                    // iteration reconciles from the durable cursor before apply.
                                     let notified = shutdown_notify.notified();
                                     if stopped.load(AtomicOrdering::Acquire) {
                                         break 'replay;

@@ -1,26 +1,3 @@
-// Regression coverage for issue #552 — Documents: patch — `set` creates
-// intermediate objects on missing nested paths, `unset` on a missing path
-// is a no-op, and array positional patch paths are explicitly rejected.
-//
-// Each test in this file maps to one bullet in the issue's `## Acceptance`
-// list, so a future regression is traceable back to the specific public
-// promise it broke.
-//
-// Acceptance bullets:
-//   1. Patch `set` on a nested path creates intermediate objects.
-//   2. Patch `unset` on a missing path returns success with no change.
-//   3. Patch is exposed through SQL and HTTP.
-//   4. Out-of-scope (array positional) explicitly rejected with a clear
-//      error.
-//
-// The first three bullets are exercised through both the HTTP PATCH
-// `/collections/{name}/entities/{id}` surface (the public patch endpoint)
-// and the SQL `UPDATE … SET …` surface (which routes through
-// the same patch core in `apply_loaded_patch_entity_core`). Bullet 4 is
-// pinned at the document body level because that's the surface where
-// array positional paths could plausibly be requested by clients holding
-// an array-shaped body.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -116,9 +93,6 @@ fn fetch_document(addr: &str, collection: &str, id: u64) -> JsonValue {
     fetched
 }
 
-// Acceptance 1 + 3 (HTTP): patch `set` on a nested path creates the
-// intermediate object — the original document had no `meta` field, and
-// after PATCH `/body/meta/ip` the body contains `meta: { ip: "..." }`.
 #[test]
 fn http_patch_set_on_nested_body_path_creates_intermediate_object() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -147,7 +121,6 @@ fn http_patch_set_on_nested_body_path_creates_intermediate_object() {
         json!("10.0.0.7"),
         "intermediate object 'meta' must have been created by set: {fetched}",
     );
-    // The pre-existing top-level body fields must survive untouched.
     assert_eq!(
         fetched["data"]["named"]["body"]["event_type"],
         json!("login")
@@ -155,8 +128,6 @@ fn http_patch_set_on_nested_body_path_creates_intermediate_object() {
     assert_eq!(fetched["data"]["named"]["body"]["attempts"], json!(1));
 }
 
-// Acceptance 2 + 3 (HTTP): patch `unset` on a missing nested path is a
-// no-op success — the response is 200 and the document body is unchanged.
 #[test]
 fn http_patch_unset_on_missing_path_is_noop_success() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -191,9 +162,6 @@ fn http_patch_unset_on_missing_path_is_noop_success() {
     );
 }
 
-// Acceptance 4: array positional document patch paths are explicitly
-// rejected with a clear error pointing at the supported alternative
-// (replace the array or the full document body).
 #[test]
 fn http_patch_array_positional_path_rejected_with_clear_error() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -231,7 +199,6 @@ fn http_patch_array_positional_path_rejected_with_clear_error() {
         "error must point to the supported alternative: {body}"
     );
 
-    // Document must remain untouched after the rejected patch.
     let fetched = fetch_document(&addr, "issue552_array_position", id);
     assert_eq!(
         fetched["data"]["named"]["body"]["tags"],
@@ -240,10 +207,6 @@ fn http_patch_array_positional_path_rejected_with_clear_error() {
     );
 }
 
-// Acceptance 3 (SQL): patch is also exposed through SQL — `UPDATE …
-// SET …` routes through the same patch core as the HTTP
-// surface, and a SET that targets a previously-absent top-level body
-// key creates it without rewriting the rest of the body.
 #[test]
 fn sql_update_documents_set_creates_missing_top_level_body_field() {
     let rt = runtime();
@@ -263,9 +226,6 @@ fn sql_update_documents_set_creates_missing_top_level_body_field() {
         .expect("UPDATE SET should succeed");
     assert_eq!(updated.affected_rows, 1);
 
-    // Both the pre-existing fields and the freshly-created `status`
-    // field must be visible — proving the patch wrote the new key
-    // without dropping anything.
     let selected = rt
         .execute_query(
             "SELECT event_type, attempts, status FROM issue552_sql_patch WHERE event_type = 'login'",

@@ -1,5 +1,3 @@
-//! Private local workspace service for managed desktop hosts. Never a user SQL
-//! endpoint: the only operations are metadata batches and explicit Vault access.
 use super::{vault::LocalVaultKey, LocalDatabase};
 use reddb_file::vfs::StdFile;
 use reddb_file::{EmbeddedRdbWriterLock, OpenMode, StdVfs, Vfs, VfsFile};
@@ -18,9 +16,6 @@ use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, String>;
 const REQUEST_BYTES_MAX: usize = 2 * 1024 * 1024;
 
-/// `workspace-store --path <private.rdb>` binds an ephemeral loopback port.
-/// A single bounded JSON bootstrap line arrives on stdin. The host keeps stdin
-/// open as a lifeline and reads the private port/token handshake from stdout.
 pub fn run(arguments: &[String]) -> Result<()> {
     let [flag, path] = arguments else {
         return Err("expected --path <private.rdb>".into());
@@ -69,7 +64,6 @@ pub fn run(arguments: &[String]) -> Result<()> {
     };
     service.database.query("CREATE TABLE IF NOT EXISTS workspace_metadata (entry_key TEXT PRIMARY KEY, entry_value TEXT NOT NULL)", 0).map_err(error)?;
     if let Some(password) = &password {
-        // A failed unlock leaves metadata accessible and never recreates a Vault.
         let create = !service.database.vault_initialized().map_err(error)?;
         service.key = service.database.vault_unlock(password, create).ok();
     }
@@ -92,8 +86,6 @@ pub fn run(arguments: &[String]) -> Result<()> {
     while alive.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                // Windows inherits the listener's nonblocking mode. Request
-                // reads and writes rely on the socket timeouts in read_request.
                 if stream.set_nonblocking(false).is_err() {
                     continue;
                 }
@@ -137,9 +129,6 @@ fn send_forbidden(mut stream: TcpStream) -> std::io::Result<()> {
         .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
     stream.shutdown(std::net::Shutdown::Write)?;
 
-    // A body can arrive after the headers. Closing with unread bytes can reset
-    // the socket on Windows and discard the 403. Bound the whole drain so a
-    // rejected peer cannot hold the single service loop open by trickling data.
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut body = stream.take(REQUEST_BYTES_MAX as u64);
     let mut discard = Zeroizing::new([0u8; 8192]);
@@ -179,7 +168,6 @@ fn error(error: impl std::fmt::Display) -> String {
 
 fn private_token() -> Result<String> {
     let mut bytes = [0u8; 32];
-    // The engine owns browser/native Vault entropy too; use the same provider.
     reddb_crypto::os_random::fill_bytes(&mut bytes).map_err(error)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }

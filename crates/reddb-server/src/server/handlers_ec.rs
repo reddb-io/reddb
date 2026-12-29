@@ -187,7 +187,6 @@ mod tests {
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
 
-    /// The ids of a collection's rows, from memory.
     fn ids(runtime: &RedDBRuntime, collection: &str) -> Vec<u64> {
         let store = runtime.db().store();
         let Some(manager) = store.get_collection(collection) else {
@@ -197,15 +196,12 @@ mod tests {
         rows.iter().map(|entity| entity.id.raw()).collect()
     }
 
-    /// A row that keeps its fields by name, as the embedded API writes it.
     fn wallet(runtime: &RedDBRuntime, balance: Value) -> u64 {
         let fields = vec![("name", Value::text("Alice")), ("balance", balance)];
         let id = runtime.db().row("wallets", fields).save().expect("wallet");
         id.raw()
     }
 
-    /// Counters accepted every row and answered `ok`, but the amount never
-    /// reached rows created with SQL, documents or keys.
     #[test]
     fn b359_counters_refuse_rows_they_cannot_change() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -275,7 +271,6 @@ mod tests {
         runtime.ec_status("wallets", "balance", id).consolidated
     }
 
-    /// The case that worked before keeps working.
     #[test]
     fn b359_counters_still_change_rows_of_the_embedded_api() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");

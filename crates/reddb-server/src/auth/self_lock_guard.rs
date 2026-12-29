@@ -1,55 +1,14 @@
-//! PolicySelfLockGuard — attach-time invariant + break-glass recovery
-//! for issue #713.
-//!
-//! Operators can compose policies that, taken together, deny the system
-//! the right to ever modify policies again — `deny policy:detach on *`,
-//! for example. Such an attach permanently bricks the IAM surface. This
-//! module catches it at the boundary and refuses, then offers a single
-//! documented recovery path for the case where the invariant was
-//! somehow bypassed.
-//!
-//! # Invariant
-//!
-//! On every audited `policy:attach`, we simulate the post-attach policy
-//! graph against a synthetic principal called [`PLATFORM_OWNER_USERNAME`]
-//! who carries an inert system-reserved unlock policy granting
-//! `policy:*` and `admin:bootstrap` on `*`. If the simulation of
-//! `policy:detach` against any policy resource does not return `Allow`,
-//! we refuse the attach with an error naming the offending statement.
-//!
-//! The synthetic principal is *not* an admin role and *not* an
-//! authentication identity — it exists purely as a policy-graph anchor
-//! for the invariant check. It is filtered out of every catalog read
-//! path and rejected at every authentication entry point.
-//!
-//! # Break-glass
-//!
-//! `REDDB_POLICY_BREAK_GLASS=1` at boot: install/refresh the unlock
-//! policy, rebind it to the synthetic principal, emit a loud
-//! `policy.break_glass` audit event, and warn on the log. After the
-//! operator attaches a corrective policy by hand, they reboot without
-//! the env var and the system continues normally.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::policies::{self as iam_policies, Decision, EvalContext, Policy, ResourceRef};
 
-/// Synthetic principal username. Reserved — must never appear in
-/// `red.users`, must never authenticate. Lives only inside the policy
-/// graph as the "ultimate admin" anchor for the invariant.
 pub const PLATFORM_OWNER_USERNAME: &str = "__platform_owner__";
 
-/// Policy id for the system-reserved unlock policy attached to the
-/// synthetic principal.
 pub const PLATFORM_OWNER_UNLOCK_POLICY_ID: &str = "__platform_owner_unlock__";
 
-/// Env var that triggers the break-glass recovery path at boot.
 pub const BREAK_GLASS_ENV: &str = "REDDB_POLICY_BREAK_GLASS";
 
-/// Construct the inert unlock policy: allow `policy:*` and
-/// `admin:bootstrap` on `*`. Returns the parsed `Policy` ready to be
-/// fed to `AuthStore::put_policy`.
 pub fn unlock_policy() -> Policy {
     let json = format!(
         r#"{{
@@ -69,24 +28,14 @@ pub fn unlock_policy() -> Policy {
     Policy::from_json_str(&json).expect("unlock policy must compile")
 }
 
-/// True when the username equals the reserved synthetic principal.
 pub fn is_synthetic_principal(username: &str) -> bool {
     username == PLATFORM_OWNER_USERNAME
 }
 
-/// True when the policy id matches the system-reserved unlock policy.
 pub fn is_unlock_policy(policy_id: &str) -> bool {
     policy_id == PLATFORM_OWNER_UNLOCK_POLICY_ID
 }
 
-/// Build the `EvalContext` for the synthetic principal. Marks it as
-/// admin-role and platform-scoped so policies with conditions targeting
-/// non-admin or tenant-scoped principals don't match and don't block the
-/// invariant.
-///
-/// The platform owner recovers from the server's own host, so the address is
-/// loopback: a `source_ip` denial for remote networks is allowed, and one that
-/// also covers loopback is a self-lock.
 pub fn synthetic_eval_context() -> EvalContext {
     EvalContext {
         principal_tenant: None,
@@ -99,9 +48,6 @@ pub fn synthetic_eval_context() -> EvalContext {
     }
 }
 
-/// Outcome of the invariant check. Carries enough detail for the
-/// caller to produce a clear error message naming the offending
-/// statement.
 #[derive(Debug, Clone)]
 pub enum InvariantOutcome {
     Ok,
@@ -112,23 +58,11 @@ pub enum InvariantOutcome {
     },
 }
 
-/// Simulate `policy:detach` against `policy:*` for the synthetic
-/// principal, treating every entry in `existing_policies` as effective
-/// for the principal (whoever attached one of these deny statements
-/// implicitly proposed to make it apply to everyone, including the
-/// platform owner; the simulator gates that by condition matching).
-///
-/// `existing_policies` should be the *full* policy set after the
-/// proposed mutation has been applied (for an attach, that's just the
-/// current set — attach doesn't add a policy, only a binding).
 pub fn check_self_lock_invariant(existing_policies: &[Arc<Policy>]) -> InvariantOutcome {
     let unlock = unlock_policy();
     let mut refs: Vec<&Policy> = Vec::with_capacity(existing_policies.len() + 1);
     refs.push(&unlock);
     for p in existing_policies {
-        // Skip the persisted unlock policy if it's already in the set —
-        // we always evaluate against the freshly-built one to avoid a
-        // tampered persisted copy weakening the invariant.
         if p.id == PLATFORM_OWNER_UNLOCK_POLICY_ID {
             continue;
         }
@@ -157,7 +91,6 @@ pub fn check_self_lock_invariant(existing_policies: &[Arc<Policy>]) -> Invariant
     }
 }
 
-/// Format a human-facing error message for a blocked invariant.
 pub fn format_block_error(outcome: &InvariantOutcome) -> Option<String> {
     match outcome {
         InvariantOutcome::Ok => None,
@@ -178,7 +111,6 @@ pub fn format_block_error(outcome: &InvariantOutcome) -> Option<String> {
     }
 }
 
-/// Marker carried in the `fields` map of the break-glass audit event.
 pub fn break_glass_audit_fields(boot_ts_ms: u128) -> HashMap<String, String> {
     let mut map = HashMap::new();
     map.insert("boot_ts_ms".into(), boot_ts_ms.to_string());
@@ -260,9 +192,6 @@ mod tests {
 
     #[test]
     fn invariant_allows_narrower_deny() {
-        // Deny only for tenant-scoped principals. The synthetic
-        // principal is platform-scoped, so the condition skips this
-        // statement and the unlock policy still grants Allow.
         let p = parse(
             r#"{
                 "id": "p-narrow",
@@ -308,11 +237,6 @@ mod tests {
         );
         assert_eq!(fields.get("principal").unwrap(), PLATFORM_OWNER_USERNAME);
     }
-
-    // -----------------------------------------------------------------
-    // End-to-end against the real AuthStore — covers the attach
-    // refusal, narrower-deny pass, and break-glass recovery paths.
-    // -----------------------------------------------------------------
 
     mod end_to_end {
         use super::*;
@@ -483,19 +407,15 @@ mod tests {
                 .expect_err("synthetic principal must not authenticate");
             assert!(matches!(err, AuthError::InvalidCredentials));
 
-            // Idempotent.
             store.apply_policy_break_glass(124_000).expect("idempotent");
             assert!(store.get_policy(PLATFORM_OWNER_UNLOCK_POLICY_ID).is_some());
         }
 
         #[test]
         fn break_glass_recovers_from_tampered_attachment() {
-            // Simulates the brief's "rebind it in case a malicious
-            // attach detached it earlier" scenario.
             let store = fresh_store();
             store.apply_policy_break_glass(100).expect("install");
             let owner = UserId::platform(PLATFORM_OWNER_USERNAME);
-            // Force the binding away.
             store
                 .detach_policy(
                     PrincipalRef::User(owner.clone()),
@@ -503,7 +423,6 @@ mod tests {
                 )
                 .expect("detach");
 
-            // Boot again with the env var → reattaches.
             store.apply_policy_break_glass(200).expect("rebind");
             let effective = store.effective_policies(&owner);
             assert!(
@@ -521,10 +440,6 @@ mod tests {
 
         #[test]
         fn linter_and_attach_surface_same_self_lock_message() {
-            // Acceptance for S2B (#715): the linter must report the
-            // SelfLockRisk diagnostic with the exact string the
-            // attach-time guard surfaces, so operators see the same
-            // explanation in both places.
             use crate::auth::policy_linter::{lint, DiagnosticCode};
 
             let raw = r#"{
@@ -538,7 +453,6 @@ mod tests {
                 }]
             }"#;
 
-            // Linter side.
             let diags = lint(raw);
             let lint_msg = diags
                 .iter()
@@ -547,7 +461,6 @@ mod tests {
                 .message
                 .clone();
 
-            // Attach side, against a real AuthStore.
             let store = fresh_store();
             store.create_user("alice", "p", Role::Admin).unwrap();
             let alice = UserId::platform("alice");
@@ -562,10 +475,6 @@ mod tests {
             )
             .expect_err("attach must refuse");
 
-            // The attach error wraps the same string in
-            // `AuthError::Forbidden(...)` — strip the wrapper before
-            // comparing so we're matching the *explanation*, not the
-            // error-variant Display prefix.
             let attach_msg = match err {
                 crate::auth::AuthError::Forbidden(s) => s,
                 other => panic!("expected Forbidden, got {other:?}"),

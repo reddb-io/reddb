@@ -31,20 +31,16 @@ fn suggested_worker_count(cpus: usize) -> usize {
     }
 }
 
-/// Detect available CPU cores (honoring Linux cgroup v2/v1 CPU quotas) and
-/// suggest worker thread count.
 pub fn detect_runtime_config() -> RuntimeConfig {
     let (effective_vcpus, _, _) = crate::utils::cgroup_cpu::resolve_effective_vcpus();
     let cpus = (effective_vcpus.ceil().max(1.0) as usize).max(1);
 
-    // Two-core instances need both workers to avoid a single blocked query
-    // serialising all engine work. Larger hosts still reserve one core.
     let suggested_workers = suggested_worker_count(cpus);
 
     RuntimeConfig {
         available_cpus: cpus,
         suggested_workers,
-        stack_size: 8 * 1024 * 1024, // 16MB default
+        stack_size: 8 * 1024 * 1024,
     }
 }
 
@@ -87,55 +83,22 @@ pub struct ServerCommandConfig {
     pub router_bind_explicit: bool,
     pub grpc_bind_addr: Option<String>,
     pub grpc_bind_explicit: bool,
-    /// TLS-encrypted gRPC bind address. Can run side-by-side with
-    /// `grpc_bind_addr` (e.g. `:55055` plain + `:55555` TLS) or
-    /// stand alone for TLS-only deploys. Defaults to `None`.
     pub grpc_tls_bind_addr: Option<String>,
-    /// Path to PEM-encoded gRPC server certificate. Resolved through
-    /// `REDDB_GRPC_TLS_CERT` (with `_FILE` companion for k8s secret
-    /// mounts). When `None` and dev-mode is enabled
-    /// (`RED_GRPC_TLS_DEV=1`) the server auto-generates a self-signed
-    /// cert and prints its SHA-256 fingerprint to stderr.
     pub grpc_tls_cert: Option<PathBuf>,
-    /// Path to PEM-encoded gRPC server private key. Same env-var
-    /// pattern as `grpc_tls_cert`.
     pub grpc_tls_key: Option<PathBuf>,
-    /// Optional path to a PEM bundle of trust anchors used to verify
-    /// client certificates. When set, the gRPC listener requires
-    /// every client to present a cert that chains to this CA — i.e.
-    /// mutual TLS. When unset, one-way TLS only.
     pub grpc_tls_client_ca: Option<PathBuf>,
     pub http_bind_addr: Option<String>,
     pub http_bind_explicit: bool,
-    /// HTTPS bind address. When set, the HTTP server also serves a
-    /// TLS-terminated listener on this addr. Plain HTTP and HTTPS can
-    /// run side by side (e.g. 5000 plain + 55555 TLS).
     pub http_tls_bind_addr: Option<String>,
-    /// PEM cert for HTTPS. Reads `REDDB_HTTP_TLS_CERT` / its `_FILE`
-    /// companion when not set explicitly.
     pub http_tls_cert: Option<PathBuf>,
-    /// PEM key for HTTPS. Reads `REDDB_HTTP_TLS_KEY` / its `_FILE`
-    /// companion when not set explicitly.
     pub http_tls_key: Option<PathBuf>,
-    /// Optional PEM CA bundle. When set, the HTTPS listener requires
-    /// every client to present a cert that chains to a CA in this
-    /// bundle (mTLS). When unset, plain server-side TLS only.
     pub http_tls_client_ca: Option<PathBuf>,
-    /// Explicit `Origin` allowlist enabling the RedWire-over-WSS upgrade
-    /// endpoint (`/redwire`, ADR 0036). Empty preserves default-deny unless
-    /// `REDDB_WS_ALLOWED_ORIGINS` / `RED_WS_ALLOWED_ORIGINS` is set.
     pub ws_allowed_origins: Vec<String>,
     pub wire_bind_addr: Option<String>,
     pub wire_bind_explicit: bool,
-    /// TLS-encrypted wire protocol bind address
     pub wire_tls_bind_addr: Option<String>,
-    /// Path to TLS cert PEM (if None + wire_tls_bind, auto-generate)
     pub wire_tls_cert: Option<PathBuf>,
-    /// Path to TLS key PEM
     pub wire_tls_key: Option<PathBuf>,
-    /// PostgreSQL wire protocol bind address (Phase 3.1 PG parity).
-    /// When set the server accepts psql / JDBC / DBeaver clients on
-    /// this port via the v3 protocol. Defaults to None (disabled).
     pub pg_bind_addr: Option<String>,
     pub create_if_missing: bool,
     pub bounded_disk_residency: bool,
@@ -143,44 +106,15 @@ pub struct ServerCommandConfig {
     pub role: String,
     pub primary_addr: Option<String>,
     pub storage_profile: StorageProfileSelection,
-    /// Explicit auth enable switch from CLI/env. `--no-auth` remains
-    /// the final override and forces this off at option resolution time.
     pub auth: bool,
-    /// Require authenticated requests. Implies `auth = true` when set.
     pub require_auth: bool,
     pub vault: bool,
-    /// Issue #663 — explicit `--no-auth` / `--dev` flag for local
-    /// no-password mode. When `true`, the boot pipeline force-disables
-    /// auth (`auth.enabled = false`, `auth.require_auth = false`,
-    /// `auth.vault_enabled = false`) and skips
-    /// `AuthStore::bootstrap_from_env`, so an explicit
-    /// `REDDB_USERNAME` + `REDDB_PASSWORD` pair cannot accidentally
-    /// turn anonymous access into a logged-in admin. An unmissable
-    /// warning is emitted at startup. Default `false` — the existing
-    /// implicit no-auth behaviour (just don't set the envs) is
-    /// unchanged.
     pub no_auth: bool,
-    /// Override worker thread count (None = auto-detect from CPUs)
     pub workers: Option<usize>,
-    /// Telemetry config (Phase 6 logging). `None` falls back to the
-    /// built-in default derived from `path` + stderr-only.
     pub telemetry: Option<crate::telemetry::TelemetryConfig>,
-    /// HTTP handler-pool knobs from the CLI layer (issue #574 slice 5).
-    /// Carries flag and env values; red.config and built-in defaults
-    /// are applied later by [`crate::server::http_limits::resolve_http_limits`]
-    /// once the runtime is open.
     pub http_limits_cli: crate::server::HttpLimitsCliInput,
-    /// `red server --ui` (issue #1047, ADR 0051). When `true`, the HTTP
-    /// listener also serves the pinned red-ui bundle as static assets.
-    /// The bundle directory is resolved at boot from the local cache
-    /// (downloading on first use, ADR 0050) unless `ui_dir` overrides it.
     pub ui: bool,
-    /// Explicit bundle directory for `--ui` (`--ui-dir <DIR>`). When set,
-    /// it is served as-is with no download — the seam tests and an
-    /// air-gapped deploy use this. `None` resolves the pinned bundle.
     pub ui_dir: Option<PathBuf>,
-    /// First-boot bootstrap settings resolved from CLI flags and, when
-    /// unset here, from environment variables by the bootstrap layer.
     pub bootstrap: BootstrapConfig,
 }
 
@@ -194,14 +128,6 @@ pub struct BootstrapConfig {
     pub cloud_head_admin_password: Option<String>,
     pub customer_admin: Option<String>,
     pub customer_admin_password: Option<String>,
-    /// `--bootstrap-cert-out <path>` (issue #1589). When set and the
-    /// first-boot self-bootstrap mints an unseal certificate, that
-    /// certificate hex is written only to this file so a distroless
-    /// single-machine init can
-    /// read it back for the subsequent unseal via `REDDB_CERTIFICATE_FILE`
-    /// without scraping machine logs. Written only on the
-    /// bootstrap-creating boot; a re-boot against an existing vault does
-    /// not rewrite it.
     pub cert_out: Option<PathBuf>,
 }
 
@@ -215,8 +141,6 @@ pub struct SystemdServiceConfig {
     pub router_bind_addr: Option<String>,
     pub grpc_bind_addr: Option<String>,
     pub http_bind_addr: Option<String>,
-    /// The file with the vault certificate. With it, the service has a vault and
-    /// requires a login. The unit names the file, never its content.
     pub login_certificate_file: Option<PathBuf>,
 }
 
@@ -232,9 +156,6 @@ impl SystemdServiceConfig {
         PathBuf::from(format!("/etc/systemd/system/{}.service", self.service_name))
     }
 
-    /// The commands that create the database with its first administrator, and
-    /// then start the service. `None` without a login, or when the certificate
-    /// file has content.
     pub fn first_start_steps(&self) -> Option<String> {
         let certificate = self.login_certificate_file.as_ref()?;
         if std::fs::metadata(certificate).is_ok_and(|file| file.len() > 0) {
@@ -244,7 +165,6 @@ impl SystemdServiceConfig {
             format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
         };
         Some(format!(
-            // A failed bootstrap must not replace the file.
             "certificate=$(sudo -u {user} {red} bootstrap --path {data} --vault --username <name> --password-stdin --print-certificate) &&\n  \
              printf '%s\\n' \"$certificate\" | sudo install -D -m 0400 -o {user} -g {group} /dev/stdin {certificate}\n\
              sudo systemctl start {service}.service",
@@ -258,10 +178,6 @@ impl SystemdServiceConfig {
     }
 }
 
-/// Build a sane default `TelemetryConfig` from a server path when the
-/// caller didn't set one explicitly. Writes rotating logs into the
-/// parent directory of the DB file (or `./logs` for in-memory /
-/// pathless runs). Level defaults to `info`, pretty stderr format.
 pub fn default_telemetry_for_path(
     path: Option<&std::path::Path>,
 ) -> crate::telemetry::TelemetryConfig {
@@ -270,7 +186,7 @@ pub fn default_telemetry_for_path(
             .parent()
             .map(|parent| parent.join("logs"))
             .or_else(|| Some(std::path::PathBuf::from("./logs"))),
-        None => None, // in-memory — no file, stderr-only
+        None => None,
     };
     crate::telemetry::TelemetryConfig {
         log_dir,
@@ -283,7 +199,6 @@ pub fn default_telemetry_for_path(
         },
         rotation_keep_days: 14,
         service_name: "reddb",
-        // Implicit defaults — no CLI flag has claimed these values yet.
         level_explicit: false,
         format_explicit: false,
         rotation_keep_days_explicit: false,
@@ -293,26 +208,13 @@ pub fn default_telemetry_for_path(
     }
 }
 
-/// Metadata key used to thread the parsed backup config from
-/// `to_db_options` down to runner threads. The runner reads it back
-/// (via `runner_backup_intervals`) to spawn the periodic checkpointer
-/// and WAL-flush tasks. Threading through `metadata` avoids extending
-/// `RedDBOptions` with a public field that has no meaning for
-/// library consumers.
 const BACKUP_INTERVAL_META_CHECKPOINT: &str = "red.boot.backup.checkpoint_interval_secs";
 const BACKUP_INTERVAL_META_WAL_FLUSH: &str = "red.boot.backup.wal_flush_interval_secs";
 const BACKUP_KIND_META: &str = "red.boot.backup.backend_kind";
-/// Issue #519 — threaded through `metadata` like the existing interval
-/// values. `0` (default) means "feature disabled" and the runner skips
-/// the lag-monitor wiring entirely.
 const BACKUP_PAUSE_ON_LAG_META: &str = "red.boot.backup.pause_on_lag_secs";
 
 use crate::api::{NO_AUTH_META, REMOTE_BACKEND_PROBLEM_META};
 
-/// Loud, unmissable warning printed when the operator opts into
-/// anonymous access via `--no-auth` / `--dev`. Goes to stderr (always
-/// visible at startup) **and** the tracing layer (captured by file
-/// logs once telemetry is wired).
 const NO_AUTH_WARNING: &str =
     "⚠ auth disabled (--no-auth) — anonymous access, do NOT use in production";
 
@@ -324,10 +226,6 @@ const ADMIN_NOT_CREATED_WARNING: &str =
 const OPTIONAL_LOGIN_WARNING: &str =
     "login is on but not required, so anyone who can reach this server can use every table without logging in, and only row policies and tenancy limit them; start it with --require-auth (or REDDB_REQUIRE_AUTH=true) if the data is private";
 
-/// Keep a writable server's transient files and audit log on its data
-/// volume. The library defaults put both in the system temp dir: embedded
-/// single-file mode keeps the `.rdb` free of siblings (#1375), which for a
-/// server meant an unbounded audit log in a container's small `/tmp`.
 fn apply_server_volume_paths(options: &mut RedDBOptions) {
     let Some(data_path) = options.data_path.clone() else {
         return;
@@ -352,8 +250,6 @@ fn apply_server_volume_paths(options: &mut RedDBOptions) {
     }
 }
 
-/// Earlier versions kept a server's audit log under the system temp dir.
-/// Name what is left there so an operator can move it next to the new log.
 fn warn_legacy_temp_audit_logs(options: &RedDBOptions) {
     let legacy = reddb_file::host::temp_dir().join("reddb-embedded-runtime");
     let Ok(entries) = std::fs::read_dir(&legacy) else {
@@ -386,18 +282,9 @@ impl ServerCommandConfig {
         };
 
         options.mode = StorageMode::Persistent;
-        // `--no-create-if-missing` / `REDDB_NO_CREATE_IF_MISSING=true`: the
-        // data must already exist. No later step (first-boot self-bootstrap,
-        // preset, vault) may flip this back on.
         let create_if_missing = self.create_if_missing && !env_truthy("REDDB_NO_CREATE_IF_MISSING");
         options.create_if_missing = create_if_missing;
         options.bounded_disk_residency = self.bounded_disk_residency;
-        // PLAN.md Phase 4.3 — read_only resolution priority:
-        //   1. CLI flag (`--readonly`) — explicit operator intent.
-        //   2. `RED_READONLY=true` env — orchestrator override.
-        //   3. Persisted `<data>/.runtime-state.json` from a prior
-        //      `POST /admin/readonly` — survives restart.
-        //   4. Default `false`.
         options.read_only = self.read_only
             || env_nonempty("RED_READONLY")
                 .or_else(|| env_nonempty("REDDB_READONLY"))
@@ -420,12 +307,6 @@ impl ServerCommandConfig {
                     .primary_addr
                     .clone()
                     .unwrap_or_else(|| "http://127.0.0.1:55055".to_string());
-                // Public-mutation rejection on replicas is enforced by
-                // `WriteGate` at the runtime/RPC boundary (PLAN.md W1).
-                // Leaving `options.read_only = false` keeps the pager
-                // writable so the internal logical-WAL apply path can
-                // ingest records from the primary; WriteGate ensures no
-                // client request reaches storage.
                 ReplicationConfig::replica(primary_addr)
             }
             _ => ReplicationConfig::standalone(),
@@ -441,7 +322,6 @@ impl ServerCommandConfig {
         let no_auth = self.no_auth || env_truthy("REDDB_NO_AUTH") || env_truthy("REDDB_DEV");
         let preset = self.bootstrap.resolved_preset_for_options()?;
         if !no_auth {
-            // Also the one that another setting overrides.
             for name in [BOOTSTRAP_PRESET_ENV, PRESET_ENV] {
                 env_nonempty(name).map_or(Ok(()), |preset| check_preset(&preset))?;
             }
@@ -460,16 +340,6 @@ impl ServerCommandConfig {
             options.auth.vault_enabled = true;
         }
 
-        // Issue #663 — `--no-auth` / `--dev` is the last word on auth
-        // for this boot: force every auth knob off, regardless of any
-        // env-derived config (`--vault`, `REDDB_USERNAME`/`PASSWORD`,
-        // OAuth, cert) the operator may also have
-        // set. We *also* stamp [`NO_AUTH_META`] so the auth-store
-        // builder downstream knows to skip `bootstrap_from_env`
-        // (which would otherwise auto-create an admin from
-        // `REDDB_USERNAME`/`REDDB_PASSWORD` even with auth disabled,
-        // a footgun for the local-dev workflow this flag exists to
-        // support).
         if no_auth {
             options.auth.enabled = false;
             options.auth.require_auth = false;
@@ -479,10 +349,6 @@ impl ServerCommandConfig {
                 .insert(NO_AUTH_META.to_string(), "true".to_string());
         }
 
-        // Issue #652 — Control Event Ledger Compliance Mode.
-        // `REDDB_COMPLIANCE_MODE=true|1|yes|on` makes the producer
-        // slices (652b/c/d) fail-closed on ledger persistence
-        // failures. Default `false` — log-and-continue on emit error.
         if let Some(raw) = env_nonempty("REDDB_COMPLIANCE_MODE") {
             options.control_events.compliance_mode = matches!(
                 raw.to_ascii_lowercase().as_str(),
@@ -494,10 +360,6 @@ impl ServerCommandConfig {
             options.query_audit = crate::runtime::query_audit::QueryAuditConfig::regulated();
         }
 
-        // Issue #517 — canonical `REDDB_BACKUP_*` contract takes
-        // precedence. On Err, surface the partial-config message so
-        // boot exits non-zero with a clear operator message. On
-        // Ok(None), fall through to the legacy backend-from-env path.
         let backend = match crate::backup_bootstrap::from_env(|k| std::env::var(k).ok()) {
             Err(msg) => {
                 return Err(format!("backup bootstrap: {msg}"));
@@ -518,8 +380,6 @@ impl ServerCommandConfig {
             );
         }
 
-        // A remote backend can be lease-only. Only explicit backup-task
-        // configuration turns on the managed-backup storage constraint.
         if options
             .metadata
             .contains_key(BACKUP_INTERVAL_META_CHECKPOINT)
@@ -529,8 +389,6 @@ impl ServerCommandConfig {
             options.storage_profile = selection.validate()?;
         }
 
-        // Resolve remote backends before choosing storage. A lease-only
-        // backend also precludes automatic paging, but the vault still needs a pager.
         let bootstrap_intent_present = !matches!(
             self.bootstrap.auth_bootstrap_input(),
             crate::cluster::AuthBootstrapInput::None
@@ -544,9 +402,6 @@ impl ServerCommandConfig {
                 return Err("vault requires a paged database with an existing vault or explicit bootstrap credentials".into());
             }
             if bootstrap_intent_present {
-                // Explicit disk residency already creates a native pager. Keep its
-                // single-file selection instead of routing it through the legacy
-                // snapshot factory's operational-directory bootstrap workaround.
                 if !(options.bounded_disk_residency
                     || (options.automatic_disk_residency && options.supports_disk_residency()))
                 {
@@ -580,14 +435,6 @@ impl ServerCommandConfig {
     }
 }
 
-/// Read an env var, treating empty / whitespace-only as `None`.
-/// Honors the `<NAME>_FILE` convention. Re-exports the shared
-/// `crate::utils::env_with_file_fallback` helper so call sites in
-/// this module can keep their short local name.
-/// A non-empty env value, also honouring the `<NAME>_FILE` companion for
-/// mounted secrets. Reads the file on demand instead of copying its
-/// contents into the process environment, so the secret never appears in
-/// `/proc/<pid>/environ` or in a child's inherited env.
 fn env_nonempty(name: &str) -> Option<String> {
     if let Some(value) = crate::utils::env_with_file_fallback(name) {
         let trimmed = value.trim();
@@ -737,19 +584,12 @@ impl BootstrapConfig {
         })
     }
 
-    /// Resolve the `--bootstrap-cert-out` target (issue #1589): the CLI
-    /// flag wins, else the `REDDB_BOOTSTRAP_CERT_OUT` env (with its
-    /// `_FILE` companion) — matching the flag/env pattern used by the
-    /// other bootstrap inputs.
     fn selected_cert_out(&self) -> Option<PathBuf> {
         self.cert_out
             .clone()
             .or_else(|| env_nonempty(BOOTSTRAP_CERT_OUT_ENV).map(PathBuf::from))
     }
 
-    /// Classify the auth bootstrap this config would perform, for the
-    /// cluster bootstrap authority seam (ADR 0058). A manifest wins over
-    /// preset/credential env because it is the broadest authority input.
     fn auth_bootstrap_input(&self) -> crate::cluster::AuthBootstrapInput {
         use crate::cluster::AuthBootstrapInput;
         if self.selected_manifest().is_some() {
@@ -760,10 +600,6 @@ impl BootstrapConfig {
             preset.as_str(),
             PRESET_PRODUCTION | PRESET_CLOUD | PRESET_REGULATED
         );
-        // Even the `simple` preset auto-creates an admin when
-        // `REDDB_USERNAME` + `REDDB_PASSWORD` are present (see
-        // `AuthStore::bootstrap_from_env`), so treat credential env as
-        // auth bootstrap input too.
         let credentials_present =
             self.production_username().is_some() && self.production_password().is_some();
         if preset_creates_auth || credentials_present {
@@ -785,7 +621,6 @@ impl BootstrapConfig {
         Self::explicit_value(value).or_else(|| env_nonempty(env))
     }
 
-    /// Without the environment, so for a manifest: does the manifest name one?
     fn names_admin(&self) -> bool {
         self.admin_username.is_some()
             || self.cloud_head_admin.is_some()
@@ -826,11 +661,6 @@ impl BootstrapConfig {
     }
 }
 
-/// Apply a parsed [`BackupConfig`] to `options`. Wires the S3
-/// backend via `with_remote_backend` + `with_atomic_remote_backend`
-/// when the `backend-s3` feature is on, stashes intervals + backend
-/// kind in `metadata` so the runner can spawn the periodic tasks,
-/// and emits the startup INFO log required by #517.
 fn apply_backup_config(options: &mut RedDBOptions, cfg: &crate::backup_bootstrap::BackupConfig) {
     let endpoint_host = endpoint_host(&cfg.endpoint);
 
@@ -868,10 +698,6 @@ fn apply_backup_config(options: &mut RedDBOptions, cfg: &crate::backup_bootstrap
         let backend = Arc::new(backend);
         options.remote_backend = Some(backend.clone());
         options.remote_backend_atomic = Some(backend);
-        // Use the operator-supplied prefix as the snapshot key root.
-        // The existing helpers (`default_snapshot_prefix`,
-        // `default_wal_archive_prefix`) derive sub-prefixes from the
-        // parent of `remote_key`.
         let trimmed = cfg.prefix.trim_end_matches('/');
         options.remote_key = Some(reddb_file::remote_database_key(trimmed));
 
@@ -907,11 +733,6 @@ fn endpoint_host(endpoint: &str) -> &str {
     after_scheme.split('/').next().unwrap_or(after_scheme)
 }
 
-/// If `options` carry backup-task intervals threaded in via
-/// [`apply_backup_config`], spawn periodic checkpointer + WAL-flush
-/// tasks against `runtime`. Returns a `BackupTasksHandle` that
-/// stops the tasks when dropped; runners keep it alive for the
-/// server lifetime.
 fn spawn_backup_tasks_if_configured(
     options: &RedDBOptions,
     runtime: &RedDBRuntime,
@@ -926,8 +747,6 @@ fn spawn_backup_tasks_if_configured(
         .get(BACKUP_INTERVAL_META_WAL_FLUSH)?
         .parse()
         .ok()?;
-    // Issue #519 — opt-in graceful read-only when remote archive lag
-    // exceeds the threshold. `0` (default) keeps legacy behaviour.
     let pause_on_lag_secs: u64 = options
         .metadata
         .get(BACKUP_PAUSE_ON_LAG_META)
@@ -937,10 +756,6 @@ fn spawn_backup_tasks_if_configured(
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    // Stamp the gate with the threshold + a "now" baseline so the
-    // first auto-pause can only fire after `pause_on_lag_secs` of
-    // archive silence. The poller below re-evaluates on the same
-    // clock the archive-task wrapper uses.
     if pause_on_lag_secs > 0 {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -994,9 +809,6 @@ fn spawn_backup_tasks_if_configured(
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0);
                         runtime.write_gate().record_archive_success(now_ms);
-                        // Same-tick re-evaluation: catching up while
-                        // already auto-paused must auto-resume without
-                        // waiting for the poller's cadence.
                         runtime.write_gate().evaluate_archive_lag(now_ms);
                     }
                     Ok(_) => {}
@@ -1008,16 +820,9 @@ fn spawn_backup_tasks_if_configured(
             .ok()
     };
 
-    // Issue #519 — lag poller. Wakes on a short cadence so a frozen
-    // archiver (the worst case) still flips the gate within ~5s of
-    // crossing the threshold, instead of waiting up to a full
-    // `wal_secs` for the next archive attempt that may never come.
     let lag_monitor_handle = if pause_on_lag_secs > 0 {
         let stop = Arc::clone(&stop);
         let runtime = runtime.clone();
-        // 5s is short enough that the threshold is honoured tightly
-        // and long enough that the atomic loads stay invisible at the
-        // process level.
         let interval = Duration::from_secs(5);
         thread::Builder::new()
             .name("red-archive-lag-monitor".into())
@@ -1061,14 +866,10 @@ fn spawn_backup_tasks_if_configured(
     })
 }
 
-/// Shutdown handle for the periodic checkpointer + archiver tasks.
-/// Drop signals both loops to exit on their next wake.
 pub struct BackupTasksHandle {
     stop: Arc<std::sync::atomic::AtomicBool>,
     _checkpoint_handle: Option<thread::JoinHandle<()>>,
     _archiver_handle: Option<thread::JoinHandle<()>>,
-    /// Issue #519 — periodic archive-lag poller, only spawned when
-    /// `REDDB_BACKUP_PAUSE_ON_LAG_SECS > 0`.
     _lag_monitor_handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -1083,8 +884,6 @@ fn periodic_loop<F: FnMut()>(
     interval: Duration,
     mut tick: F,
 ) {
-    // Wake on a short cadence so shutdown is responsive even when the
-    // operator-configured interval is large (e.g. 1h checkpoint).
     let wake = Duration::from_secs(1);
     let mut elapsed = Duration::ZERO;
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -1104,7 +903,6 @@ fn remote_backend_name() -> String {
         .to_ascii_lowercase()
 }
 
-/// Explain why `backend` was named in the environment but not set up.
 fn remote_backend_problem(backend: &str) -> String {
     let reason = match backend {
         "s3" | "minio" | "r2" if cfg!(not(feature = "backend-s3")) => {
@@ -1122,18 +920,9 @@ fn remote_backend_problem(backend: &str) -> String {
 }
 
 fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
-    // PLAN.md (cloud-agnostic) — prefer the new spelling
-    // `RED_BACKEND`; accept the legacy `REDDB_REMOTE_BACKEND` for
-    // existing dev installs. `none` (default) means standalone — no
-    // remote backend, valid for development and on-prem without
-    // remote.
     let backend = remote_backend_name();
 
     match backend.as_str() {
-        // Universal S3-compatible — covers AWS, R2, MinIO, Ceph,
-        // GCS-interop, B2, DO Spaces, Wasabi, Garage, SeaweedFS,
-        // IDrive, Storj. The `path_style` toggle in S3Config picks
-        // the right addressing for self-hosted vs hosted.
         "s3" | "minio" | "r2" => {
             #[cfg(feature = "backend-s3")]
             {
@@ -1155,10 +944,6 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
                 );
             }
         }
-        // Shared-network-filesystem backend (NFSv3/v4, AWS EFS, GCP Filestore,
-        // Azure Files, CephFS) using atomic `O_CREAT | O_EXCL` lockfile CAS so
-        // serverless leases and generation publishes stay split-brain-free even
-        // on `nolock` NFS mounts.
         "nfs" | "efs" => {
             let base_path = env_nonempty("RED_NFS_PATH")
                 .or_else(|| env_nonempty("REDDB_NFS_PATH"))
@@ -1187,7 +972,6 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
                 options.remote_key = Some(key);
             }
         }
-        // Local filesystem backend (`fs` / `local`).
         "fs" | "local" => {
             let base_path = env_nonempty("RED_FS_PATH").or_else(|| env_nonempty("REDDB_FS_PATH"));
             let remote_key = match (
@@ -1213,10 +997,6 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
                 options.remote_key = Some(key);
             }
         }
-        // Generic HTTP backend (PLAN.md Phase 2.3). Maximum
-        // portability: any service exposing PUT/GET/DELETE serves
-        // as a backup target. Optional auth via *_FILE secret
-        // path keeps the token out of the env.
         "http" => {
             let base_url = match env_nonempty("RED_HTTP_BACKEND_URL")
                 .or_else(|| env_nonempty("REDDB_HTTP_BACKEND_URL"))
@@ -1253,10 +1033,6 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
                 || env_truthy("RED_HTTP_BACKEND_CONDITIONAL_WRITES")
                 || env_truthy("REDDB_HTTP_BACKEND_CONDITIONAL_WRITES");
             config = config.with_conditional_writes(conditional_writes);
-            // Always populate the snapshot-transport handle. When the
-            // operator confirmed CAS support, also populate the atomic
-            // handle via AtomicHttpBackend — without that flag,
-            // LeaseStore must remain unreachable on this backend.
             if conditional_writes {
                 match crate::storage::backend::AtomicHttpBackend::try_new(config.clone()) {
                     Ok(atomic) => {
@@ -1278,8 +1054,6 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
                 .or_else(|| env_nonempty("REDDB_REMOTE_KEY"))
                 .or_else(|| Some(reddb_file::remote_database_key("clusters/dev")));
         }
-        // `none` is the explicit standalone — no remote, no backup
-        // pipeline. Boot never blocks on network reachability.
         "none" | "" => {}
         other => {
             tracing::warn!(
@@ -1290,21 +1064,12 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
     }
 }
 
-/// Resolve a value from env, accepting both the cloud-agnostic
-/// `RED_S3_*` family (PLAN.md spec) and the legacy `REDDB_S3_*` form
-/// kept for existing dev installs. The new spelling wins; the
-/// legacy spelling is read with a warning hint in callers' logs.
 #[cfg(feature = "backend-s3")]
 fn env_s3(suffix: &str) -> Option<String> {
     env_nonempty(&format!("RED_S3_{suffix}"))
         .or_else(|| env_nonempty(&format!("REDDB_S3_{suffix}")))
 }
 
-/// Read a secret value from either the literal env var or a file
-/// path supplied via `*_FILE` (PLAN.md spec — compatible with
-/// Kubernetes / Docker Secrets, HashiCorp Vault Agent, sealed-
-/// secrets). The `_FILE` variant wins so an operator can set it to
-/// override the inline value without touching the inline env.
 #[cfg(feature = "backend-s3")]
 fn env_s3_secret(suffix: &str) -> Option<String> {
     let file_key_red = format!("RED_S3_{suffix}_FILE");
@@ -1390,8 +1155,6 @@ WantedBy=multi-user.target\n",
     )
 }
 
-/// `value` for a place between double quotes in a unit, where `%`, `"` and `\\`
-/// have a meaning.
 fn systemd_quoted(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -1399,19 +1162,6 @@ fn systemd_quoted(value: &str) -> String {
         .replace('%', "%%")
 }
 
-/// Install a systemd unit + start the service.
-///
-/// Linux-only. The helper shells out to `systemctl`, `useradd`,
-/// `groupadd`, `install`, `getent`, and `id` — none of which exist on
-/// Windows or macOS. The Windows/macOS branch returns a hard error so
-/// callers (the CLI) surface a clear message instead of a confusing
-/// syscall failure. A proper Windows-service equivalent (sc.exe /
-/// NSSM) is a Phase 3.6 follow-up.
-///
-/// Returns whether the service was started. With a login and no certificate file
-/// it isn't: the server opens its vault with that file, see
-/// [`SystemdServiceConfig::first_start_steps`]. A service that runs already is
-/// restarted, so that it uses the new unit. Without that file it stays as it is.
 #[cfg(target_os = "linux")]
 pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<bool, String> {
     ensure_root()?;
@@ -1477,7 +1227,6 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<bool, St
     if waits_for_certificate {
         return Ok(false);
     }
-    // Also starts a stopped service. `enable --now` leaves a running one alone.
     run_command("systemctl", ["restart", unit.as_str()])?;
     let started = service_state(&unit)?;
     std::thread::sleep(SERVICE_START_CHECK);
@@ -1491,8 +1240,6 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<bool, St
     ))
 }
 
-/// How long a started service must keep running before it counts as started.
-/// systemd starts one that stopped again after 2 seconds.
 pub const SERVICE_START_CHECK: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "linux")]
@@ -1508,7 +1255,6 @@ fn service_state(unit: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// One that systemd is about to start again isn't stopped.
 #[cfg(any(target_os = "linux", test))]
 fn service_is_stopped(state: &str) -> bool {
     state
@@ -1516,16 +1262,11 @@ fn service_is_stopped(state: &str) -> bool {
         .any(|line| matches!(line, "ActiveState=inactive" | "ActiveState=failed"))
 }
 
-/// The same process still runs.
 #[cfg(any(target_os = "linux", test))]
 fn service_stays_up(started: &str, later: &str) -> bool {
     started == later && later.lines().any(|line| line == "ActiveState=active")
 }
 
-/// Non-Linux fallback — systemd is Linux-specific. Keep the signature
-/// identical so callers compile on every platform; surface a clear
-/// error at runtime. Windows/macOS service-manager integration is a
-/// Phase 3.6 follow-up (sc.exe + NSSM on Windows, launchd on macOS).
 #[cfg(not(target_os = "linux"))]
 pub fn install_systemd_service(_config: &SystemdServiceConfig) -> Result<bool, String> {
     Err("systemd install is Linux-only — use sc.exe (Windows) or \
@@ -1641,7 +1382,6 @@ fn render_systemd_exec_start(config: &SystemdServiceConfig) -> String {
     parts.join(" ")
 }
 
-/// Serve the connections that came in while the server was starting.
 async fn serve_kept_connections(server: RedDBServer, kept: Vec<TcpStream>) {
     for stream in kept {
         if let Ok(stream) = tokio::net::TcpStream::from_std(stream) {
@@ -1650,23 +1390,6 @@ async fn serve_kept_connections(server: RedDBServer, kept: Vec<TcpStream>) {
     }
 }
 
-/// Bind a TCP listener for a transport at startup and record the
-/// outcome in the shared [`TransportReadiness`] state.
-///
-/// The split between *explicit* and *implicit/default* binds is the
-/// contract from issue #545:
-///
-/// * `explicit == true` — the operator named this transport on the
-///   CLI / env / config. A failed bind is fatal: this returns `Err`
-///   and the boot path must propagate the error so the process exits
-///   non-zero with the recorded `reason`.
-/// * `explicit == false` — this is a default listener the server
-///   would have spun up regardless. A failed bind degrades: this
-///   returns `Ok(None)` (no listener) but the failure is still
-///   recorded in `readiness.failed`, so the server keeps running and
-///   the next `/health` probe enumerates the degraded listener.
-///
-/// On success the bound listener lands in `readiness.active`.
 pub fn bind_listener_for_startup(
     readiness: &mut TransportReadiness,
     transport: &str,
@@ -1703,7 +1426,6 @@ pub fn bind_listener_for_startup(
     }
 }
 
-/// The address that a listener got. With port 0, the system picks the port.
 fn bound_addr(requested: &str, got: std::io::Result<std::net::SocketAddr>) -> String {
     match (requested.strip_suffix(":0"), got) {
         (Some(host), Ok(got)) => format!("{host}:{}", got.port()),
@@ -1711,28 +1433,6 @@ fn bound_addr(requested: &str, got: std::io::Result<std::net::SocketAddr>) -> St
     }
 }
 
-/// Wire SIGTERM and SIGINT to `RedDBRuntime::graceful_shutdown`.
-///
-/// PLAN.md Phase 1.1 — orchestrators (K8s preStop, Fly autostop, ECS
-/// drain, systemd, plain `docker stop`) all rely on SIGTERM with a
-/// grace window. SIGKILL after that grace window is the OS's
-/// fallback; we are responsible for finishing in time.
-///
-/// Spawns a tokio task on the caller's runtime that:
-///   1. Awaits the first of SIGTERM / SIGINT.
-///   2. Calls `runtime.graceful_shutdown(backup_on_shutdown)`. The
-///      runtime moves to `Stopped` on its own; this just runs the
-///      flush + checkpoint pipeline and (optionally) a final backup.
-///   3. Calls `std::process::exit(0)` so the orchestrator sees a
-///      clean exit code.
-///
-/// `RED_BACKUP_ON_SHUTDOWN` (default `true` if a remote backend is
-/// configured) toggles step 3's backup branch. The flush + checkpoint
-/// always run.
-///
-/// Idempotent across signal storms — `graceful_shutdown` returns the
-/// cached report on second call, but we exit on the first one
-/// regardless, so the second SIGTERM never reaches the handler.
 async fn spawn_lifecycle_signal_handler(runtime: RedDBRuntime) {
     let backup_on_shutdown = std::env::var("RED_BACKUP_ON_SHUTDOWN")
         .ok()
@@ -1760,11 +1460,6 @@ async fn spawn_lifecycle_signal_handler(runtime: RedDBRuntime) {
                 return;
             }
         };
-        // PLAN.md Phase 6.4 — SIGHUP triggers a reload of secrets from
-        // their `_FILE` companions without restarting the process.
-        // Useful for credential rotation pipelines (kubectl create
-        // secret + kubectl rollout restart, but for systemd / Nomad /
-        // bare-metal where rolling the process is heavier).
         let mut sighup = match signal(SignalKind::hangup()) {
             Ok(s) => Some(s),
             Err(err) => {
@@ -1790,7 +1485,7 @@ async fn spawn_lifecycle_signal_handler(runtime: RedDBRuntime) {
 
                 if signal_name == "SIGHUP" {
                     handle_sighup_reload(&reload_runtime);
-                    continue; // stay alive; SIGHUP isn't a shutdown
+                    continue;
                 }
 
                 tracing::info!(
@@ -1809,11 +1504,6 @@ async fn spawn_lifecycle_signal_handler(runtime: RedDBRuntime) {
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "graceful shutdown failed");
-                        // Issue #205 — graceful shutdown returning Err
-                        // means the runtime is exiting without a clean
-                        // flush/checkpoint. Operator-grade event so the
-                        // operator notices the dirty exit even when the
-                        // process restarts before they read tracing logs.
                         crate::telemetry::operator_event::OperatorEvent::ShutdownForced {
                             reason: format!("graceful shutdown failed: {err}"),
                         }
@@ -1857,14 +1547,6 @@ async fn spawn_lifecycle_signal_handler(runtime: RedDBRuntime) {
     }
 }
 
-/// PLAN.md Phase 6.4 — re-read secrets from `*_FILE` companion env
-/// vars. Today this only refreshes the audit log + records the
-/// reload event; the runtime modules that hold cached secret
-/// material (S3 backend credentials, admin token, JWT keys) read
-/// the env on each request so the next call after SIGHUP picks up
-/// the new file contents automatically. A future extension can
-/// punch through to the LeaseStore / AuthStore for in-memory
-/// caches that don't re-read on each call.
 fn handle_sighup_reload(runtime: &RedDBRuntime) {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1875,10 +1557,6 @@ fn handle_sighup_reload(runtime: &RedDBRuntime) {
         ts_unix_ms = now_ms,
         "SIGHUP received; secrets will be re-read from *_FILE on next access"
     );
-    // Routed through AuditFieldEscaper (ADR 0010 / issue #177) so
-    // every emission goes through the typed-field guard. The
-    // arguments here are static, but using the typed entry point
-    // keeps the discipline uniform across call sites.
     use crate::runtime::audit_log::{AuditAuthSource, AuditEvent, AuditFieldEscaper, Outcome};
     runtime.audit_log().record_event(
         AuditEvent::builder("config/sighup_reload")
@@ -1890,16 +1568,6 @@ fn handle_sighup_reload(runtime: &RedDBRuntime) {
     );
 }
 
-/// Resolve the TLS material the PG-Wire listener shares with the native
-/// wire transport, if any.
-///
-/// Policy: when the operator has enabled wire TLS — an explicit cert/key
-/// pair or a `--wire-tls-bind` that auto-generates a self-signed dev cert
-/// — the PG-Wire listener answers `SSLRequest` with `'S'` over the *same*
-/// cert config (`resolve_wire_tls_config`) rather than inventing a
-/// parallel surface. With no wire TLS configured the listener stays
-/// plaintext and declines `SSLRequest` with `'N'`. A config error degrades
-/// to plaintext rather than killing the listener.
 fn resolve_pg_wire_tls(config: &ServerCommandConfig) -> Option<crate::wire::WireTlsConfig> {
     let tls_configured = config.wire_tls_bind_addr.is_some()
         || (config.wire_tls_cert.is_some() && config.wire_tls_key.is_some());
@@ -1918,19 +1586,6 @@ fn resolve_pg_wire_tls(config: &ServerCommandConfig) -> Option<crate::wire::Wire
     }
 }
 
-/// Resolve gRPC TLS material into PEM bytes.
-///
-/// Lookup order, in priority:
-///   1. Explicit `config.grpc_tls_cert` / `config.grpc_tls_key` (paths
-///      passed via CLI/env). Both must be present together.
-///   2. `RED_GRPC_TLS_DEV=1` — auto-generate a self-signed cert next
-///      to the data dir. Refuses to run without the env flag so an
-///      operator can't accidentally ship a dev cert in prod.
-///
-/// `client_ca` is loaded when `config.grpc_tls_client_ca` is set,
-/// turning the listener into a mutual-TLS endpoint that requires
-/// every client to present a chain that anchors at one of the CAs
-/// in the bundle.
 fn resolve_grpc_tls_options(config: &ServerCommandConfig) -> Result<crate::GrpcTlsOptions, String> {
     let (cert_pem, key_pem) = match (&config.grpc_tls_cert, &config.grpc_tls_key) {
         (Some(cert), Some(key)) => {
@@ -1941,7 +1596,6 @@ fn resolve_grpc_tls_options(config: &ServerCommandConfig) -> Result<crate::GrpcT
             (cert_pem, key_pem)
         }
         _ => {
-            // No explicit material → only proceed when dev-mode is on.
             let dev = std::env::var("RED_GRPC_TLS_DEV")
                 .ok()
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
@@ -1972,7 +1626,6 @@ fn resolve_grpc_tls_options(config: &ServerCommandConfig) -> Result<crate::GrpcT
             let key_pem = std::fs::read(&key_path)
                 .map_err(|e| format!("read grpc dev key {}: {e}", key_path.display()))?;
 
-            // Log the fingerprint of the certificate that the listener will serve.
             let fp = sha256_pem_fingerprint(&cert_pem);
             tracing::warn!(
                 target: "reddb::security",
@@ -2000,8 +1653,6 @@ fn resolve_grpc_tls_options(config: &ServerCommandConfig) -> Result<crate::GrpcT
     })
 }
 
-/// Hex-encoded SHA-256 of a PEM blob, used for cert-pin operator log
-/// lines. Constant-time hash; no token contents leave this fn.
 fn sha256_pem_fingerprint(pem: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -2014,7 +1665,6 @@ fn sha256_pem_fingerprint(pem: &[u8]) -> String {
     buf
 }
 
-/// Resolve TLS config: use provided cert/key or auto-generate.
 fn resolve_wire_tls_config(
     config: &ServerCommandConfig,
 ) -> Result<crate::wire::WireTlsConfig, String> {
@@ -2024,7 +1674,6 @@ fn resolve_wire_tls_config(
             key_path: key.clone(),
         }),
         _ => {
-            // Auto-generate self-signed cert
             let dir = config
                 .path
                 .as_ref()
@@ -2048,24 +1697,9 @@ fn build_runtime_and_auth_store(
     ),
     String,
 > {
-    // Return the TelemetryGuard so server runners can bind it for
-    // their full lifetime. Dropping the guard tears down the
-    // non-blocking log writer thread and, because that writer is
-    // built with `.lossy(true)`, any subsequent log event routed to
-    // the file sink is silently dropped — so callers MUST keep the
-    // returned `Option<TelemetryGuard>` alive until shutdown.
     build_runtime_with_bootstrap(db_options, config.telemetry.clone(), &config.bootstrap)
 }
 
-/// Open the runtime, initialise structured logging from merged CLI +
-/// `red.config` settings, and return a guard the caller must keep
-/// alive for the server lifetime (drop flushes pending log writes).
-///
-/// Merge priority: CLI flag (explicit `Some`) beats `logging.*`
-/// in red.config, beats the built-in default. A CLI-flag value of
-/// `None` / empty means "inherit from config or default" — never
-/// "disable". The one exception is `--no-log-file` which forces
-/// `log_dir = None` regardless of config.
 pub(crate) fn build_runtime_with_telemetry(
     db_options: RedDBOptions,
     cli_telemetry: Option<crate::telemetry::TelemetryConfig>,
@@ -2095,7 +1729,6 @@ fn build_runtime_with_bootstrap(
 > {
     crate::utils::check_secret_files(false)?;
     crate::utils::check_protecting_switches()?;
-    // From here on this value stays valid when its file can't be read.
     crate::utils::guarding_secret("RED_ADMIN_TOKEN");
     let mut db_options = db_options;
     db_options.metadata.insert(
@@ -2119,11 +1752,6 @@ fn build_runtime_with_bootstrap(
         .unwrap_or_else(|| default_telemetry_for_path(db_options.data_path.as_deref()));
     let log_while_opening = crate::telemetry::log_while_opening(&telemetry);
     let runtime = RedDBRuntime::with_options(db_options.clone()).map_err(|err| {
-        // Issue #205 — runtime construction failure is the canonical
-        // StartupFailed phase. The audit sink isn't installed yet
-        // (it would have been registered inside `with_options`), so
-        // the emit falls through to tracing+eprintln only — operator
-        // still sees it on stderr.
         let msg = err.to_string();
         crate::telemetry::operator_event::OperatorEvent::StartupFailed {
             phase: "runtime_construction".to_string(),
@@ -2133,10 +1761,6 @@ fn build_runtime_with_bootstrap(
         msg
     })?;
 
-    // PLAN.md Phase 5 / W6 — opt into serverless writer-lease fencing
-    // when `RED_LEASE_REQUIRED=true`. Failure here aborts boot: the
-    // operator asked for a fence; running unfenced would silently
-    // expose split-brain risk.
     crate::runtime::lease_loop::start_prepared_lease_loop(&runtime, lease_boot).map_err(|err| {
         let msg = err.to_string();
         crate::telemetry::operator_event::OperatorEvent::StartupFailed {
@@ -2147,9 +1771,6 @@ fn build_runtime_with_bootstrap(
         msg
     })?;
 
-    // #213 — edge-triggered disk-space watchdog. Watches the data
-    // directory; falls back to polling when fanotify is unavailable
-    // (non-Linux or unprivileged container).
     if let Some(data_path) = db_options.data_path.as_deref() {
         let watch_dir = data_path
             .parent()
@@ -2165,9 +1786,6 @@ fn build_runtime_with_bootstrap(
         .spawn();
     }
 
-    // #214 — inotify config hot-reload watcher. Watches the config file
-    // (REDDB_CONFIG_FILE or /etc/reddb/config.json) for changes and
-    // applies hot-reloadable keys without restart.
     {
         let config_path = crate::runtime::config_overlay::config_file_path();
         let watcher_runtime = runtime.clone();
@@ -2178,8 +1796,6 @@ fn build_runtime_with_bootstrap(
         .spawn();
     }
 
-    // Phase 6 logging: merge red.config overrides onto the CLI-built
-    // telemetry config, then install the global subscriber.
     let merged = merge_telemetry_with_config(telemetry, &runtime);
     drop(log_while_opening);
     let telemetry_guard = crate::telemetry::init(merged);
@@ -2190,7 +1806,6 @@ fn build_runtime_with_bootstrap(
     for warning in crate::utils::ignored_variable_warnings() {
         tracing::warn!("{warning}");
     }
-    // The options are resolved before logging starts, so repeat it here.
     if let Some(problem) = db_options.metadata.get(REMOTE_BACKEND_PROBLEM_META) {
         tracing::warn!(target: "reddb::backup", "{problem}; no backup will be uploaded");
     }
@@ -2227,22 +1842,6 @@ fn build_runtime_with_bootstrap(
         let archive = Arc::clone(archive);
         auth_store.set_vault_persist_hook(Arc::new(move || archive.note_out_of_wal_write()));
     }
-    // ADR 0058 — cluster bootstrap authority fail-closed seam. A
-    // cluster-shaped boot may only run auth bootstrap when a concrete
-    // reserved-range owner can be proven; none is implemented yet, so the
-    // seam rejects credentialled cluster boots and allows only the explicit
-    // `--no-auth` / `--dev` development carveout. Issue #663 — when
-    // `--no-auth` is active, deliberately skip the preset machinery so a
-    // stray `REDDB_USERNAME`+`REDDB_PASSWORD` pair cannot silently create an
-    // admin, defeating the point of anonymous mode.
-    //
-    // Issue #1230 — the durable bootstrap completion marker
-    // (`system.bootstrap.completed`) is the authority path's record that
-    // first boot already produced global auth state. Observing it makes a
-    // restart or duplicate bootstrap attempt idempotent: the seam returns
-    // `AlreadyComplete` and the caller rehydrates read-only state only,
-    // recreating no users, reissuing no vault certificate, and reapplying no
-    // mutable config over operator changes.
     let bootstrap_already_completed = runtime
         .db()
         .store()
@@ -2260,14 +1859,6 @@ fn build_runtime_with_bootstrap(
         bootstrap.auth_bootstrap_input(),
         bootstrap_already_completed,
     )?;
-    // Issue #1231 — wire cluster vault first boot through the bootstrap
-    // authority. The authorized disposition selects the vault plan: the owner
-    // path (`ProceedLocal`) opens the vault against the real cluster-global
-    // auth store (`auth_store`, backed by the runtime pager) and consumes the
-    // env/`_FILE` secret inputs to mint the certificate; a restart after
-    // completion (`AlreadyComplete`) reopens and unseals that same store
-    // without consuming secret inputs. A non-owner cluster boot already failed
-    // closed above, so no scratch or per-member vault is minted.
     let vault_plan = crate::cluster::plan_vault_bootstrap(disposition);
     match disposition {
         crate::cluster::BootstrapDisposition::SkipDevBypass => {
@@ -2276,12 +1867,6 @@ fn build_runtime_with_bootstrap(
             tracing::warn!("{NO_AUTH_WARNING}");
         }
         crate::cluster::BootstrapDisposition::AlreadyComplete => {
-            // First boot is over. Rehydrate the read-only manifest registry
-            // so config-derived state is observable, but create no users,
-            // reissue no vault material, and reapply no mutable config
-            // (issue #1230). `apply_preset_from_config` does exactly this
-            // when the completion marker is present — matching the unseal-only
-            // vault plan (no secret inputs consumed).
             debug_assert_eq!(
                 vault_plan,
                 crate::cluster::VaultBootstrapPlan::OpenClusterGlobalStore {
@@ -2292,8 +1877,6 @@ fn build_runtime_with_bootstrap(
             tracing::info!("bootstrap already completed, unsealing existing cluster auth store");
         }
         crate::cluster::BootstrapDisposition::ProceedLocal => {
-            // Owner first boot: open the vault against the real cluster-global
-            // auth store and consume the secret inputs to mint the certificate.
             debug_assert_eq!(
                 vault_plan,
                 crate::cluster::VaultBootstrapPlan::OpenClusterGlobalStore {
@@ -2323,7 +1906,6 @@ fn build_runtime_with_bootstrap(
             );
         }
     }
-    // With login off the server may never have accounts, so only a change warns.
     if auth_store.is_enabled() {
         if bootstrap_already_completed
             && auth_store.needs_bootstrap()
@@ -2344,7 +1926,6 @@ fn build_runtime_with_bootstrap(
         }
     }
 
-    // Background session purge (every 5 minutes)
     {
         let store = Arc::clone(&auth_store);
         std::thread::Builder::new()
@@ -2356,8 +1937,6 @@ fn build_runtime_with_bootstrap(
             .ok();
     }
 
-    // Bootstrap writes the auth vault outside the WAL. Capture it in a
-    // generation before serving so the archive can resume immediately.
     if let Some(archive) = runtime.serverless_wal_archive() {
         if let Err(err) = archive.publish_if_out_of_wal_pending(&runtime) {
             tracing::warn!(
@@ -2368,8 +1947,6 @@ fn build_runtime_with_bootstrap(
         }
     }
 
-    // Native wire listeners obtain their authentication authority from the
-    // runtime, including deployments without an HTTP or gRPC server object.
     runtime.set_auth_store(Arc::clone(&auth_store));
     if let Some(secret) = crate::utils::env_with_file_fallback("REDDB_BROWSER_TOKEN_SECRET") {
         use crate::auth::browser_token::{BrowserTokenAuthority, BrowserTokenConfig};
@@ -2379,9 +1956,6 @@ fn build_runtime_with_bootstrap(
     Ok((runtime, auth_store, telemetry_guard))
 }
 
-/// Honour `REDDB_POLICY_BREAK_GLASS=1` at boot — see issue #713 and
-/// the [`crate::auth::self_lock_guard`] module. Anything other than
-/// `1`/`true`/`yes` (case-insensitive) is treated as not set.
 fn maybe_apply_policy_break_glass(auth_store: &Arc<AuthStore>) {
     use crate::auth::self_lock_guard::BREAK_GLASS_ENV;
 
@@ -2406,20 +1980,12 @@ fn maybe_apply_policy_break_glass(auth_store: &Arc<AuthStore>) {
     }
 }
 
-/// Reserved config keys describing first-boot bootstrap state (issue #650).
-/// Presence of [`BOOTSTRAP_COMPLETED_KEY`] is the idempotency hinge: when
-/// it is set, [`apply_preset`] silently no-ops on subsequent boots so a
-/// container restart with the same env is a no-op.
 pub(crate) const BOOTSTRAP_COMPLETED_KEY: &str = "system.bootstrap.completed";
 pub(crate) const BOOTSTRAP_PRESET_KEY: &str = "system.bootstrap.preset";
 pub(crate) const BOOTSTRAP_FIRST_ADMIN_KEY: &str = "system.bootstrap.first_admin_id";
 
-/// Env vars selecting the bootstrap preset. `REDDB_BOOTSTRAP_PRESET`
-/// is canonical; `REDDB_PRESET` remains accepted for compatibility.
 pub(crate) const BOOTSTRAP_PRESET_ENV: &str = "REDDB_BOOTSTRAP_PRESET";
 pub(crate) const PRESET_ENV: &str = "REDDB_PRESET";
-/// Env equivalent of `--bootstrap-cert-out` (issue #1589). Honours the
-/// `_FILE` companion via [`env_nonempty`].
 pub(crate) const BOOTSTRAP_CERT_OUT_ENV: &str = "REDDB_BOOTSTRAP_CERT_OUT";
 pub(crate) const PRESET_SIMPLE: &str = "simple";
 pub(crate) const PRESET_PRODUCTION: &str = "production";
@@ -2438,14 +2004,12 @@ fn preset_requires_login(preset: &str) -> bool {
     matches!(preset, PRESET_PRODUCTION | PRESET_CLOUD)
 }
 
-/// Whether the first start used a preset that requires a login.
 fn was_set_up_with_login(store: &crate::storage::UnifiedStore) -> bool {
     store
         .get_config(BOOTSTRAP_PRESET_KEY)
         .is_some_and(|preset| preset.as_text().is_some_and(preset_requires_login))
 }
 
-/// The preset also decides on every later start whether login is required.
 fn check_preset(preset: &str) -> Result<(), String> {
     match preset {
         PRESET_SIMPLE | PRESET_PRODUCTION | PRESET_REGULATED | PRESET_CLOUD => Ok(()),
@@ -2455,15 +2019,6 @@ fn check_preset(preset: &str) -> Result<(), String> {
     }
 }
 
-/// Apply the bootstrap preset selected by `REDDB_BOOTSTRAP_PRESET` (or
-/// legacy `REDDB_PRESET`; default `simple`). Idempotent — if
-/// `system.bootstrap.completed` is already set, this is a one-line
-/// `tracing::info!` no-op and the server proceeds (issue #650
-/// acceptance #5).
-///
-/// Caller must have already short-circuited the `--no-auth` / `--dev`
-/// path (issue #663): when that flag is set, the preset must be skipped
-/// entirely — no admin created, no bootstrap state written.
 pub(crate) fn apply_preset(
     runtime: &RedDBRuntime,
     auth_store: &Arc<AuthStore>,
@@ -2496,13 +2051,8 @@ fn apply_preset_from_config(
         if let Some(mut manifest_bootstrap) =
             crate::cli::bootstrap_manifest::bootstrap_config_from_manifest_file(&path)?
         {
-            // The manifest has no place for the certificate file, so the option
-            // counts here too.
             manifest_bootstrap.cert_out = bootstrap.cert_out.clone();
-            // `production` and `cloud` turn the login on themselves.
             if manifest_bootstrap.names_admin() {
-                // `simple` writes no administrator into a vault without a
-                // certificate file, `regulated` needs its own setup.
                 let way_out = match manifest_bootstrap.resolved_preset().as_str() {
                     PRESET_SIMPLE => Some("Use the preset `production`, or start it with --vault --require-auth and --bootstrap-cert-out <file>"),
                     PRESET_REGULATED => Some("Use the preset `production`"),
@@ -2529,8 +2079,6 @@ fn apply_preset_from_config(
     apply_named_preset(runtime, auth_store, bootstrap)
 }
 
-/// A manifest that names an administrator asks for a login. Without one,
-/// everybody would have all rights.
 fn require_login_for_manifest_admin(auth_store: &AuthStore, way_out: &str) -> Result<(), String> {
     if auth_store.config().require_auth || !auth_store.needs_bootstrap() {
         return Ok(());
@@ -2538,8 +2086,6 @@ fn require_login_for_manifest_admin(auth_store: &AuthStore, way_out: &str) -> Re
     Err(format!("the bootstrap manifest names an administrator, but this server doesn't require a login. {way_out}"))
 }
 
-/// Apply the preset of `bootstrap`, without looking for a manifest: the values of
-/// a manifest arrive here too, and `REDDB_BOOTSTRAP_MANIFEST` still names it.
 fn apply_named_preset(
     runtime: &RedDBRuntime,
     auth_store: &Arc<AuthStore>,
@@ -2547,21 +2093,12 @@ fn apply_named_preset(
 ) -> Result<(), String> {
     let preset = bootstrap.resolved_preset();
 
-    // The encrypted auth state is independently durable. If it already says
-    // bootstrap completed, never reopen preset bootstrap merely because the
-    // adjacent config marker was not flushed before an abrupt process exit.
     if !auth_store.needs_bootstrap() {
         persist_bootstrap_state(runtime, &preset, None)?;
         tracing::info!(preset = %preset, "durable auth state present, skipping preset bootstrap");
         return Ok(());
     }
 
-    // The simple preset creates an administrator only from credentials that the
-    // operator gave. With auth on, leave the completion marker absent until a
-    // durable vault user exists so a crash before the first HTTP/gRPC bootstrap,
-    // or a later start with required auth, does not turn into a permanent
-    // lockout. Older volatile-auth installs that already carry the marker still
-    // fail closed in `ensure_persisted_auth_state` above.
     let require_auth = auth_store.config().require_auth;
     if preset == PRESET_SIMPLE && (require_auth || auth_store.is_enabled()) {
         if !bootstrap_simple_admin(auth_store, bootstrap)? && require_auth {
@@ -2581,12 +2118,7 @@ fn apply_named_preset(
         None
     };
     let first_admin_id = match preset.as_str() {
-        PRESET_SIMPLE => {
-            // `simple` is the default low-friction preset. Auth knobs
-            // remain whatever the CLI/env set; we only persist the
-            // bootstrap state so subsequent boots are idempotent.
-            None
-        }
+        PRESET_SIMPLE => None,
         PRESET_PRODUCTION => Some(apply_production_preset_from_config(
             auth_store,
             bootstrap,
@@ -2605,8 +2137,6 @@ fn apply_named_preset(
         _ => return check_preset(&preset),
     };
 
-    // Every preset mutation must be durable before the adjacent completion
-    // marker can make bootstrap permanently ineligible on a later restart.
     auth_store
         .persist_to_vault_result()
         .map_err(|err| format!("persist bootstrap auth state: {err}"))?;
@@ -2615,12 +2145,6 @@ fn apply_named_preset(
     Ok(())
 }
 
-/// Create the first administrator from operator-supplied credentials under the
-/// `simple` preset. Returns `false` when there is nothing to apply.
-///
-/// The completion marker stays absent on purpose: a vault-backed store proves
-/// completion by itself on the next boot, while a volatile store has to create
-/// the administrator again.
 fn bootstrap_simple_admin(
     auth_store: &Arc<AuthStore>,
     bootstrap: &BootstrapConfig,
@@ -2673,8 +2197,6 @@ impl Drop for BootstrapCertificateOutput {
     }
 }
 
-/// Reserve the secure certificate destination before mutating bootstrap state.
-/// A failed preset application removes the empty reservation on drop.
 fn open_bootstrap_certificate_output(
     bootstrap: &BootstrapConfig,
 ) -> Result<BootstrapCertificateOutput, String> {
@@ -2746,9 +2268,6 @@ fn bootstrap_with_certificate_output(
         })
         .map_err(|err| format!("bootstrap first admin: {err}"))?;
 
-    // When the store was opened with an operator-supplied certificate there
-    // is no newly generated seal to deliver before activation. Mirror that
-    // existing credential into the requested file after bootstrap.
     if !certificate_staged {
         if let (Some(certificate), Some(output)) =
             (result.certificate.as_deref(), certificate_output.as_mut())
@@ -2809,9 +2328,6 @@ fn apply_production_preset_from_config(
             .to_string()
     })?;
 
-    // (1) Create the first admin as an ordinary platform-scoped user.
-    // Managed guardrails are policy-derived; bootstrap does not stamp a
-    // parallel ownership flag.
     let result =
         bootstrap_with_certificate_output(auth_store, &username, &password, certificate_output)?;
     if result.certificate.is_some() {
@@ -2821,10 +2337,8 @@ fn apply_production_preset_from_config(
     }
     let first_admin = UserId::platform(result.user.username.clone());
 
-    // (2) Install the allow-all policy as an ordinary policy row.
     install_allow_all_policy(auth_store)?;
 
-    // (3) Attach the policy to the first admin.
     auth_store
         .attach_policy(
             PrincipalRef::User(first_admin.clone()),
@@ -3128,16 +2642,6 @@ fn persist_bootstrap_state(
     Ok(())
 }
 
-/// Read `logging.*` keys from the persistent config store and
-/// merge them into the CLI-built `TelemetryConfig`. Merge priority:
-/// explicit CLI flag > red.config > built-in default.
-///
-/// The "was a flag passed" signal comes from the `*_explicit` bools
-/// on `TelemetryConfig`, populated by the CLI parser. This replaces
-/// an earlier equality-to-default heuristic that silently dropped
-/// config whenever the CLI-derived default diverged from
-/// `TelemetryConfig::default()` (e.g. path-derived `log_dir`,
-/// non-TTY `format`) and that silently overrode `--no-log-file`.
 pub(crate) fn merge_telemetry_with_config(
     mut cli: crate::telemetry::TelemetryConfig,
     runtime: &RedDBRuntime,
@@ -3181,8 +2685,6 @@ pub(crate) fn merge_telemetry_with_config(
             }
         }
     }
-    // --no-log-file is a kill-switch: config cannot resurrect the
-    // file sink. Explicit --log-dir also wins.
     if !cli.log_dir_explicit && !cli.log_file_disabled {
         if let Some(Value::Text(v)) = store.get_config("logging.dir") {
             if !v.is_empty() {
@@ -3211,8 +2713,6 @@ mod telemetry_merge_tests {
     }
 
     fn cli_base() -> TelemetryConfig {
-        // Emulate default_telemetry_for_path(Some(path)) on a non-TTY host:
-        // log_dir = Some(...), format = Json. Nothing marked explicit.
         TelemetryConfig {
             log_dir: Some(std::path::PathBuf::from("/tmp/reddb-default/logs")),
             format: LogFormat::Json,
@@ -3261,9 +2761,6 @@ mod telemetry_merge_tests {
 
     #[test]
     fn config_format_promoted_on_non_tty_default() {
-        // On non-TTY, default_telemetry_for_path yields format=Json even
-        // though TelemetryConfig::default() is Pretty. The old equality
-        // check silently dropped config here.
         let runtime = fresh_runtime();
         set_str(&runtime, "logging.format", "pretty");
         let merged = merge_telemetry_with_config(cli_base(), &runtime);
@@ -3296,11 +2793,6 @@ fn build_http_server(
     )
 }
 
-/// Apply the resolved HTTP limits to a freshly-built `RedDBServer`.
-///
-/// Centralised here so every `run_*` path goes through the same
-/// resolver and the structured startup log line carries the same
-/// `http_limits.*` fields regardless of transport combination.
 fn apply_http_limits(
     server: RedDBServer,
     config: &ServerCommandConfig,
@@ -3330,8 +2822,6 @@ fn apply_http_limits(
     server.with_http_limits(resolved)
 }
 
-/// Parse a comma-separated list of WebSocket `Origin` values, trimming
-/// whitespace and dropping empty entries.
 pub fn parse_ws_allowed_origins(raw: &str) -> Vec<String> {
     let mut origins = Vec::new();
     for entry in raw.split(',') {
@@ -3343,9 +2833,6 @@ pub fn parse_ws_allowed_origins(raw: &str) -> Vec<String> {
     origins
 }
 
-/// Resolve and apply the RedWire-over-WSS `Origin` allowlist (ADR 0036).
-/// Preserves default-deny (route unmounted -> 404) when neither CLI nor
-/// `REDDB_WS_ALLOWED_ORIGINS` / `RED_WS_ALLOWED_ORIGINS` specifies an origin.
 fn apply_websocket_allowed_origins(
     server: RedDBServer,
     config: &ServerCommandConfig,
@@ -3377,15 +2864,6 @@ fn apply_websocket_allowed_origins(
     }
 }
 
-/// `red server --ui` (issue #1047, ADR 0051): attach the resolved red-ui
-/// bundle directory to an HTTP server so it also serves the bundle as
-/// static assets. No-op when `--ui` is off.
-///
-/// An explicit `--ui-dir <DIR>` is served as-is (no download); otherwise
-/// the pinned bundle is resolved from the local cache, downloading on
-/// first use (ADR 0050). A resolution failure is fatal: the operator
-/// explicitly asked for the UI, so silently serving API-only would be
-/// surprising and would mask an offline/checksum problem.
 fn apply_ui_bundle(
     server: RedDBServer,
     config: &ServerCommandConfig,
@@ -3427,9 +2905,6 @@ fn build_http_server_with_transport_readiness(
     .with_auth(auth_store)
 }
 
-/// PLAN.md Phase 6.2 — build a listener that only serves
-/// `/admin/*` + `/metrics` + `/health/*`. Defaults to `127.0.0.1`
-/// when the env var has no host (loopback-only by default per spec).
 #[inline(never)]
 fn build_admin_only_server(
     runtime: RedDBRuntime,
@@ -3447,9 +2922,6 @@ fn build_admin_only_server(
     .with_auth(auth_store)
 }
 
-/// PLAN.md Phase 6.2 — build a listener that only serves `/metrics`
-/// + `/health/*`. Suitable for Prometheus scrape ports that may be
-///   exposed wider than the admin port.
 #[inline(never)]
 fn build_metrics_only_server(
     runtime: RedDBRuntime,
@@ -3467,9 +2939,6 @@ fn build_metrics_only_server(
     .with_auth(auth_store)
 }
 
-/// Spawn dedicated admin / metrics listeners when the operator set
-/// `RED_ADMIN_BIND` / `RED_METRICS_BIND`. Both are optional; when
-/// unset the existing listener keeps serving everything (back-compat).
 fn spawn_admin_metrics_listeners(runtime: &RedDBRuntime, auth_store: &Arc<AuthStore>) {
     if let Some(addr) = env_nonempty("RED_ADMIN_BIND") {
         let server = build_admin_only_server(runtime.clone(), auth_store.clone(), addr.clone());
@@ -3483,7 +2952,6 @@ fn spawn_admin_metrics_listeners(runtime: &RedDBRuntime, auth_store: &Arc<AuthSt
     }
 }
 
-/// Resolve the HTTP TLS config from CLI / env / dev defaults.
 fn resolve_http_tls_config(
     config: &ServerCommandConfig,
 ) -> Result<crate::server::tls::HttpTlsConfig, String> {
@@ -3494,7 +2962,6 @@ fn resolve_http_tls_config(
             client_ca_path: config.http_tls_client_ca.clone(),
         }),
         (None, None) => {
-            // Dev-mode auto-generate next to the data directory.
             let dir = config
                 .path
                 .as_ref()
@@ -3710,12 +3177,6 @@ mod tests {
         assert_eq!(readiness.failed[0].bind_addr, addr);
     }
 
-    // ---------- Issue #663 — `--no-auth` / `--dev` ----------
-
-    // Env access in tests is process-global; serialise the two
-    // `--no-auth` tests so the REDDB_USERNAME / REDDB_PASSWORD pair
-    // one of them sets cannot leak into the other under cargo's
-    // default parallel runner.
     fn no_auth_env_lock() -> &'static std::sync::Mutex<()> {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
@@ -3773,8 +3234,6 @@ mod tests {
         assert!(ensure_persisted_auth_state(true, true, false).is_ok());
     }
 
-    /// A database from before v1.48.5 without a vault has no users left. Its
-    /// "bootstrap is complete" must not refuse the start that requires a login.
     #[test]
     fn a_database_with_old_settings_starts_with_required_auth() {
         use crate::storage::{EntityData, EntityId, UnifiedEntity, UnifiedStore};
@@ -3961,7 +3420,6 @@ mod tests {
         std::fs::write(&operator_file, b"keep me").expect("operator file");
         let support = reddb_file::layout::support_dir_for(&data_path);
 
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe { std::env::set_var(reddb_file::host::SCRATCH_DIR_ENV, volume.path()) };
         let options = config.to_db_options();
         unsafe { std::env::remove_var(reddb_file::host::SCRATCH_DIR_ENV) };
@@ -3982,8 +3440,6 @@ mod tests {
         assert!(support.join("logs").join("audit.log").is_file());
     }
 
-    /// A paged store written by a writable server, the format the deployed
-    /// control stores run with. Without a checkpoint its WAL stays pending.
     fn writable_server_store(checkpoint: bool) -> (tempfile::TempDir, std::path::PathBuf) {
         let volume = tempfile::tempdir().expect("data volume");
         let data_path = volume.path().join("reddb.rdb");
@@ -4006,7 +3462,6 @@ mod tests {
         (volume, data_path)
     }
 
-    /// Both tools write `<destination dir>/<source file name>`.
     fn assert_offline_output(destination: &std::path::Path) {
         let output = destination.join("reddb.rdb");
         let support = reddb_file::layout::support_dir_for(&output);
@@ -4035,7 +3490,6 @@ mod tests {
         crate::storage::compact::recover_paged_wal(&data_path, &destination).expect("recover");
         assert_offline_output(&destination);
 
-        // A file the audit flow does not know is not silently dropped.
         let support = reddb_file::layout::support_dir_for(&data_path);
         std::fs::write(support.join("logs").join("notes.txt"), b"x").expect("foreign log");
         let err =
@@ -4051,13 +3505,10 @@ mod tests {
             .join("reddb-embedded-runtime")
             .join(format!("slow-{}", reddb_file::host::instance_id()));
         let legacy_existed = legacy.exists();
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe { std::env::set_var("RED_SLOW_QUERY_THRESHOLD_MS", "0") };
         let (volume, data_path) = writable_server_store(true);
         unsafe { std::env::remove_var("RED_SLOW_QUERY_THRESHOLD_MS") };
 
-        // Every statement crossed the zero threshold; the default destination
-        // is stderr, so no slow-log file exists anywhere.
         assert_eq!(legacy.exists(), legacy_existed);
         let logs = reddb_file::layout::support_dir_for(&data_path).join("logs");
         let names: Vec<_> = std::fs::read_dir(&logs)
@@ -4087,8 +3538,6 @@ mod tests {
             ))
         );
 
-        // A first run marks the directory as RedDB's; a crashed successor
-        // then leaves a spill batch behind.
         drop(RedDBRuntime::with_options(options.clone()).expect("first run"));
         let stale = scratch.join("reddb-agg-stale");
         std::fs::create_dir_all(&stale).expect("stale spill directory");
@@ -4169,7 +3618,6 @@ mod tests {
     #[test]
     fn ws_allowed_origins_parse_and_wire_with_default_deny() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: serialised by `no_auth_env_lock`.
         unsafe {
             std::env::remove_var("REDDB_WS_ALLOWED_ORIGINS");
             std::env::remove_var("RED_WS_ALLOWED_ORIGINS");
@@ -4186,13 +3634,10 @@ mod tests {
 
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
-        // Default-deny: unset config + unset env keeps allowlist empty.
         let mut config = no_auth_test_config(true);
         let server = apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &config);
         assert!(server.websocket_allowed_origins().is_empty());
 
-        // Env fallback populates allowlist when CLI list is empty.
-        // SAFETY: serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var(
                 "REDDB_WS_ALLOWED_ORIGINS",
@@ -4208,7 +3653,6 @@ mod tests {
             ]
         );
 
-        // Explicit CLI config takes precedence over env.
         config.ws_allowed_origins = vec!["https://cli.example.com".to_string()];
         let server = apply_websocket_allowed_origins(RedDBServer::new(runtime), &config);
         assert_eq!(
@@ -4216,7 +3660,6 @@ mod tests {
             &["https://cli.example.com".to_string()]
         );
 
-        // SAFETY: serialised by `no_auth_env_lock`.
         unsafe {
             std::env::remove_var("REDDB_WS_ALLOWED_ORIGINS");
         }
@@ -4254,8 +3697,6 @@ mod tests {
             storage_profile: StorageProfileSelection::embedded_single_file(),
             auth: false,
             require_auth: false,
-            // Operator-set `--vault`: `--no-auth` must override this
-            // alongside REDDB_USERNAME/PASSWORD.
             vault: true,
             no_auth,
             workers: None,
@@ -4270,10 +3711,6 @@ mod tests {
     #[test]
     fn no_auth_flag_disables_every_auth_knob_and_stamps_metadata() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        // Pre-existing env that *would* turn auth on if `--no-auth`
-        // weren't the last word. The acceptance criterion is that
-        // the flag wins over env.
-        // SAFETY: serialised by `no_auth_env_lock` above.
         unsafe {
             std::env::set_var("REDDB_USERNAME", "admin");
             std::env::set_var("REDDB_PASSWORD", "hunter2");
@@ -4296,7 +3733,6 @@ mod tests {
             Some("true"),
         );
 
-        // SAFETY: serialised by `no_auth_env_lock` above.
         unsafe {
             std::env::remove_var("REDDB_USERNAME");
             std::env::remove_var("REDDB_PASSWORD");
@@ -4317,17 +3753,12 @@ mod tests {
             options.metadata.get(NO_AUTH_META).is_none(),
             "metadata key must be absent when flag is off"
         );
-        // `--vault` should still take effect when `--no-auth` is not set.
         assert!(options.auth.vault_enabled);
     }
 
     #[test]
     fn no_auth_active_blocks_bootstrap_from_env() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: serialised by `no_auth_env_lock` above. The pair
-        // would normally cause `AuthStore::bootstrap_from_env` to
-        // create an admin; the boot pipeline must suppress that call
-        // whenever `no_auth_active` is true.
         unsafe {
             std::env::set_var("REDDB_USERNAME", "admin");
             std::env::set_var("REDDB_PASSWORD", "hunter2");
@@ -4337,9 +3768,6 @@ mod tests {
             .to_db_options()
             .expect("to_db_options");
 
-        // Mirror the exact branch in `build_runtime_with_telemetry`:
-        // build a non-vault AuthStore from `options.auth`, then call
-        // `bootstrap_from_env` *only* when the no-auth gate is off.
         let auth_store = AuthStore::new(options.auth.clone());
         if !options.no_auth_active() {
             auth_store.bootstrap_from_env();
@@ -4350,21 +3778,13 @@ mod tests {
             "no admin user must be bootstrapped under --no-auth even with REDDB_USERNAME/PASSWORD set"
         );
 
-        // SAFETY: serialised by `no_auth_env_lock` above.
         unsafe {
             std::env::remove_var("REDDB_USERNAME");
             std::env::remove_var("REDDB_PASSWORD");
         }
     }
 
-    // ---------- Issue #650 — bootstrap presets ----------
-
-    // Preset tests mutate process-global env (`REDDB_PRESET`,
-    // `REDDB_USERNAME`, `REDDB_PASSWORD`) and the global tracing
-    // subscriber. Share the no_auth lock so they don't race with each
-    // other or with the --no-auth tests above.
     fn clear_preset_env() {
-        // SAFETY: callers hold `no_auth_env_lock()`.
         unsafe {
             std::env::remove_var(BOOTSTRAP_PRESET_ENV);
             std::env::remove_var(PRESET_ENV);
@@ -4389,7 +3809,6 @@ mod tests {
     }
 
     fn clear_backup_env() {
-        // SAFETY: callers hold `no_auth_env_lock()`.
         unsafe {
             std::env::remove_var("REDDB_BACKUP_S3_ENDPOINT");
             std::env::remove_var("REDDB_BACKUP_S3_BUCKET");
@@ -4413,7 +3832,6 @@ mod tests {
     fn auth_env_knobs_enable_auth_require_auth_and_vault() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var("REDDB_AUTH", "true");
             std::env::set_var("REDDB_REQUIRE_AUTH", "true");
@@ -4458,7 +3876,6 @@ mod tests {
     fn no_auth_env_overrides_preset_forced_auth() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var("REDDB_NO_AUTH", "true");
             std::env::set_var(BOOTSTRAP_PRESET_ENV, PRESET_CLOUD);
@@ -4485,13 +3902,11 @@ mod tests {
         let (runtime, auth_store) = fresh_runtime_and_store();
         apply_preset(&runtime, &auth_store).expect("simple preset applies cleanly");
 
-        // No admin was created — `simple` is anonymous-friendly.
         assert!(
             auth_store.needs_bootstrap(),
             "simple preset must not create an admin"
         );
 
-        // Bootstrap state persisted so the next boot is a no-op.
         let store = runtime.db().store();
         let completed = store
             .get_config(BOOTSTRAP_COMPLETED_KEY)
@@ -4544,7 +3959,6 @@ mod tests {
             })
         {
             clear_preset_env();
-            // SAFETY: env serialised by `no_auth_env_lock`.
             unsafe {
                 if let Some(username) = username {
                     std::env::set_var("REDDB_USERNAME", username);
@@ -4554,11 +3968,9 @@ mod tests {
                 }
             }
             let (runtime, _) = fresh_runtime_and_store();
-            // The second pass is a restart: a volatile store starts empty.
             for boot in ["first", "restart"] {
                 let auth_store = with_auth(require_auth);
                 apply_preset(&runtime, &auth_store).expect("simple preset applies");
-                // A later start can still require the login.
                 let store = runtime.db().store();
                 assert!(store.get_config(BOOTSTRAP_COMPLETED_KEY).is_none());
                 assert_eq!(!auth_store.needs_bootstrap(), created, "{boot}");
@@ -4579,7 +3991,6 @@ mod tests {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
         let cert_out = bootstrap_cert_path("production-admin");
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var(PRESET_ENV, PRESET_PRODUCTION);
             std::env::set_var("REDDB_USERNAME", "ops");
@@ -4590,7 +4001,6 @@ mod tests {
         let (runtime, auth_store) = fresh_runtime_and_store();
         apply_preset(&runtime, &auth_store).expect("production preset applies cleanly");
 
-        // Admin exists and the auth store is sealed.
         assert!(
             !auth_store.needs_bootstrap(),
             "production preset must seal bootstrap"
@@ -4604,14 +4014,11 @@ mod tests {
             "first admin must be platform-scoped (tenant=None)"
         );
 
-        // Allow-all policy was installed and attached to the first admin.
         let policy = auth_store
             .get_policy(FIRST_ADMIN_ALLOW_ALL_POLICY)
             .expect("allow-all policy installed");
         assert!(!policy.statements.is_empty());
 
-        // Verify policy-derived authority via the policy evaluator —
-        // not a bypass. Any action on any resource must Allow.
         let actor = UserId::platform("ops");
         let ctx = EvalContext {
             principal_tenant: None,
@@ -4628,7 +4035,6 @@ mod tests {
             "allow-all policy must grant arbitrary actions via the evaluator"
         );
 
-        // Persisted state records the first admin id.
         let store = runtime.db().store();
         match store
             .get_config(BOOTSTRAP_FIRST_ADMIN_KEY)
@@ -4650,7 +4056,6 @@ mod tests {
     fn bootstrap_preset_env_takes_precedence_over_legacy_preset_env() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var(BOOTSTRAP_PRESET_ENV, PRESET_REGULATED);
             std::env::set_var(PRESET_ENV, PRESET_SIMPLE);
@@ -4676,7 +4081,6 @@ mod tests {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
         let cert_out = bootstrap_cert_path("cloud-admins");
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var(BOOTSTRAP_PRESET_ENV, PRESET_CLOUD);
             std::env::set_var("REDDB_CLOUD_HEAD_ADMIN", "head");
@@ -4838,7 +4242,6 @@ mod tests {
     fn cloud_preset_cli_admin_alias_wins_over_cloud_env_password() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var("REDDB_CLOUD_HEAD_ADMIN_PASSWORD", "env-head-pass");
         }
@@ -4940,7 +4343,6 @@ mod tests {
     fn regulated_preset_enables_query_audit_infrastructure_without_rules() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var(PRESET_ENV, PRESET_REGULATED);
         }
@@ -4984,7 +4386,6 @@ mod tests {
     fn managed_backup_env_rejects_primary_replica_single_file_storage() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_backup_env();
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var("REDDB_BACKUP_S3_ENDPOINT", "https://s3.example.test");
             std::env::set_var("REDDB_BACKUP_S3_BUCKET", "reddb");
@@ -5008,7 +4409,6 @@ mod tests {
     fn lease_only_backend_preserves_primary_replica_single_file_storage() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_backup_env();
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var("RED_BACKEND", "fs");
             std::env::set_var("RED_REMOTE_KEY", "lease-only-test");
@@ -5025,7 +4425,6 @@ mod tests {
             crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection()
         );
 
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::remove_var("RED_BACKEND");
             std::env::remove_var("RED_REMOTE_KEY");
@@ -5042,7 +4441,6 @@ mod tests {
 
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var(PRESET_ENV, PRESET_REGULATED);
         }
@@ -5296,7 +4694,6 @@ mod tests {
             }"#,
         )
         .expect("write manifest");
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var("REDDB_BOOTSTRAP_MANIFEST", &manifest_path);
         }
@@ -5324,7 +4721,6 @@ mod tests {
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
         };
-        // Manifest fixture pins a canonical data-plane read action.
         assert!(auth_store.check_policy_authz(
             &actor,
             "select",
@@ -5395,8 +4791,6 @@ mod tests {
         clear_preset_env();
     }
 
-    /// Loading a preset from the environment honors `--bootstrap-cert-out`
-    /// just like the command-line option.
     #[test]
     fn a_manifest_with_a_preset_works_as_option_and_as_variable() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -5418,7 +4812,6 @@ mod tests {
                 ..BootstrapConfig::default()
             };
             if as_variable {
-                // SAFETY: env serialised by `no_auth_env_lock`.
                 unsafe {
                     std::env::set_var("REDDB_BOOTSTRAP_MANIFEST", &manifest);
                 }
@@ -5462,7 +4855,6 @@ mod tests {
             require_auth: true,
             ..crate::auth::AuthConfig::default()
         };
-        // As option and as variable.
         let start = |runtime: &RedDBRuntime, auth_store: &Arc<AuthStore>, as_variable: bool| {
             clear_preset_env();
             let mut bootstrap = BootstrapConfig {
@@ -5470,7 +4862,6 @@ mod tests {
                 ..BootstrapConfig::default()
             };
             if as_variable {
-                // SAFETY: env serialised by `no_auth_env_lock`.
                 unsafe {
                     std::env::set_var("REDDB_BOOTSTRAP_MANIFEST", &path);
                 }
@@ -5486,7 +4877,6 @@ mod tests {
             store.get_config(BOOTSTRAP_COMPLETED_KEY).is_some()
         };
 
-        // Without a login.
         for (manifest, refused) in [
             (by_intent.clone(), true),
             (
@@ -5498,12 +4888,10 @@ mod tests {
                 true,
             ),
             (users.clone(), true),
-            // This preset turns the login on.
             (
                 intent(::serde_json::json!({"preset": "production", "admin": admin})),
                 false,
             ),
-            // No administrator: as before.
             (intent(::serde_json::json!({"preset": "simple"})), false),
             (intent(::serde_json::json!({"preset": "regulated"})), false),
         ] {
@@ -5520,7 +4908,6 @@ mod tests {
             }
         }
 
-        // With `--require-auth`, without and with a vault.
         for manifest in [&by_intent, &users] {
             std::fs::write(&path, manifest.to_string()).expect("manifest");
             for as_variable in [false, true] {
@@ -5547,8 +4934,6 @@ mod tests {
             assert!(auth_store.authenticate("ops", "hunter2").is_ok(), "{name}");
         }
 
-        // A database that is set up already starts as before, with this
-        // manifest too.
         let (runtime, auth_store) = fresh_runtime_and_store();
         clear_preset_env();
         apply_preset(&runtime, &auth_store).expect("first start");
@@ -5565,7 +4950,6 @@ mod tests {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
         let cert_out = bootstrap_cert_path("production-missing-password");
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var(PRESET_ENV, PRESET_PRODUCTION);
             std::env::set_var("REDDB_USERNAME", "ops");
@@ -5579,7 +4963,6 @@ mod tests {
             "error must name the missing env: {err}"
         );
 
-        // Nothing was persisted; nothing was created.
         assert!(auth_store.needs_bootstrap());
         assert!(runtime
             .db()
@@ -5596,7 +4979,6 @@ mod tests {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
         let cert_out = bootstrap_cert_path("production-rerun");
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var(PRESET_ENV, PRESET_PRODUCTION);
             std::env::set_var("REDDB_USERNAME", "ops");
@@ -5608,12 +4990,6 @@ mod tests {
         apply_preset(&runtime, &auth_store).expect("first apply");
         assert_eq!(auth_store.list_users().len(), 1);
 
-        // Second invocation: same runtime/store, same env. Must be a
-        // no-op — no error, no duplicate admin, no duplicate policy.
-        // We do NOT reuse `auth_store` because production sealed it; the
-        // idempotency hinge is the persisted config key, not the auth
-        // store's in-memory seal. Build a fresh `AuthStore` as a restart
-        // would and confirm `apply_preset` is a silent skip.
         let fresh = Arc::new(AuthStore::new(crate::auth::AuthConfig::default()));
         apply_preset(&runtime, &fresh).expect("re-run is silent-skip");
         assert!(
@@ -5633,7 +5009,6 @@ mod tests {
     fn unrecognised_preset_value_is_rejected() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
-        // SAFETY: env serialised by `no_auth_env_lock`.
         unsafe {
             std::env::set_var(PRESET_ENV, "weird");
         }
@@ -5643,12 +5018,10 @@ mod tests {
         assert!(err.contains("weird"), "error must echo the value: {err}");
         assert!(auth_store.needs_bootstrap());
 
-        // A later start doesn't apply the preset, but takes the login from it.
         let error = no_auth_test_config(false).to_db_options().err();
         assert_eq!(error, Some(err));
         assert!(no_auth_test_config(true).to_db_options().is_ok());
 
-        // One wrong name is enough, also when the other one decides.
         for (first, second, starts) in [
             (PRESET_PRODUCTION, "weird", false),
             ("weird", PRESET_PRODUCTION, false),
@@ -5657,7 +5030,6 @@ mod tests {
             ("", PRESET_REGULATED, true),
             ("", "", true),
         ] {
-            // SAFETY: env serialised by `no_auth_env_lock`.
             unsafe {
                 std::env::set_var(BOOTSTRAP_PRESET_ENV, first);
                 std::env::set_var(PRESET_ENV, second);
@@ -5676,8 +5048,6 @@ mod tests {
     fn no_auth_short_circuits_preset_entirely() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
-        // SAFETY: env serialised by `no_auth_env_lock`. Production creds
-        // are set but `--no-auth` must win — no admin, no bootstrap state.
         unsafe {
             std::env::set_var(PRESET_ENV, PRESET_PRODUCTION);
             std::env::set_var("REDDB_USERNAME", "ops");
@@ -5689,8 +5059,6 @@ mod tests {
             .expect("to_db_options");
         assert!(options.no_auth_active());
 
-        // Mirror `build_runtime_with_telemetry`: when no_auth_active,
-        // `apply_preset` is never called.
         let (runtime, auth_store) = fresh_runtime_and_store();
         if !options.no_auth_active() {
             apply_preset(&runtime, &auth_store).expect("would apply preset");
@@ -5748,7 +5116,6 @@ mod tests {
             clear_preset_env();
             clear_backup_env();
             for key in KEYS {
-                // SAFETY: env serialised by `no_auth_env_lock`.
                 unsafe { std::env::remove_var(key) };
             }
         };
@@ -5766,7 +5133,6 @@ mod tests {
             ("turso", "supported values"),
         ] {
             clear();
-            // SAFETY: env serialised by `no_auth_env_lock`.
             unsafe { std::env::set_var("RED_BACKEND", backend) };
             let options = no_auth_test_config(true).to_db_options().expect("options");
             let runtime = RedDBRuntime::with_options(options).expect("the server still starts");
@@ -5779,11 +5145,9 @@ mod tests {
             assert_eq!(runtime.backup_status().total_backups, 0, "{backend}");
         }
 
-        // Without a remote store the local snapshot is still a success.
         for backend in [None, Some("none")] {
             clear();
             if let Some(backend) = backend {
-                // SAFETY: env serialised by `no_auth_env_lock`.
                 unsafe { std::env::set_var("RED_BACKEND", backend) };
             }
             let options = no_auth_test_config(true).to_db_options().expect("options");

@@ -1,27 +1,3 @@
-//! Synchronous commit waiter (PLAN.md Phase 11.4 — `ack_n`).
-//!
-//! Bridges the primary's commit path with replica ACKs. The commit
-//! caller picks a `target_lsn` (the LSN it just made durable
-//! locally) and asks the waiter "block until at least N replicas
-//! have ack'd this LSN, or the timeout expires." Replica ACK RPCs
-//! call `record_replica_ack` which signals every waiter whose
-//! threshold is now met.
-//!
-//! ## Thread safety
-//!
-//! The waiter uses a `Mutex<State>` + `Condvar` so the `await_acks`
-//! call blocks the caller's thread without spinning. Acks bump a
-//! per-replica `last_durable_lsn` map and broadcast on the condvar.
-//! Waiters wake, recompute the count of replicas at or past their
-//! target, and either return `Ok(count)` or re-wait.
-//!
-//! ## Runtime integration
-//!
-//! Public mutation surfaces call `RedDBRuntime::enforce_commit_policy`
-//! after successful writes. That runtime method maps `ack_n` to this
-//! waiter. A timeout always becomes `CommitUncertain`: the local commit is
-//! durable, but the requested replica threshold was not confirmed.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -38,10 +14,7 @@ fn commit_waiter_monotonic_ns(now: Instant) -> u64 {
         + 1
 }
 
-/// Hold window for concurrent synchronous-replication writer width across the
-/// short RedWire/HTTP client turnaround between Wave N's ACK wakeup and Wave
-/// N+1's arrival at Primary `.rdb` WAL (`B-39`).
-const SYNC_BURST_HOLD_NS: u64 = 15_000_000; // 15 ms
+const SYNC_BURST_HOLD_NS: u64 = 15_000_000;
 const MAX_SYNC_COALESCE_TARGET: usize = 8;
 
 struct ActiveWaiterGuard<'a> {
@@ -56,28 +29,17 @@ impl Drop for ActiveWaiterGuard<'_> {
 
 #[derive(Debug, Default)]
 struct State {
-    /// Per-replica durable LSN. Updated by `record_replica_ack`.
-    /// Replicas absent from this map are treated as having durable
-    /// LSN 0 (haven't acked anything yet).
     durable_lsn: HashMap<String, u64>,
-    /// Set by `cancel_all` when the owning primary is demoted/shut down so
-    /// blocked sync commit waiters abort immediately instead of hanging until
-    /// their full timeout expires.
     cancelled: bool,
     #[cfg(test)]
     parked: Option<std::sync::mpsc::Sender<()>>,
 }
 
-/// Outcome counters for /metrics. PLAN.md Phase 11.4 — operators
-/// alert on `timed_out` rising (commit policy is too tight or
-/// replicas are stalled) and watch `last_wait_micros` for the p95.
 #[derive(Debug, Default)]
 pub struct CommitWaiterMetrics {
     pub reached_total: AtomicU64,
     pub timed_out_total: AtomicU64,
     pub not_required_total: AtomicU64,
-    /// Wall-clock micros of the most recent `Reached` or `TimedOut`
-    /// wait. Gauge, not histogram — keeps the no-extra-deps line.
     pub last_wait_micros: AtomicU64,
 }
 
@@ -86,17 +48,9 @@ pub struct CommitWaiter {
     state: Mutex<State>,
     cond: Condvar,
     metrics: CommitWaiterMetrics,
-    /// Exact count of writer threads currently parked inside `await_acks`
-    /// (`required > 0`). Lock-free so Primary WAL group commit can observe
-    /// concurrent `ack_n` writers that have already left `WalLaneQueue` (`B-39`).
     active_waiters: AtomicUsize,
-    /// Recent peak concurrent `ack_n` writer count (`1` when serial/idle).
     recent_peak_writers: AtomicUsize,
-    /// Consecutive solitary Primary flushes observed with `active_waiters == 0`,
-    /// snapping back to `1` (`0 µs` linger) within 2 serial writes when a burst ends.
     solitary_flushes: AtomicUsize,
-    /// Monotonic ns timestamp (+1 offset) until which `recent_peak_writers` stays
-    /// valid across the client turnaround gap after a coalesced ACK wakeup.
     burst_until_ns: AtomicU64,
 }
 
@@ -116,17 +70,8 @@ impl Default for CommitWaiter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AwaitOutcome {
-    /// At least `required` replicas reached `target_lsn` before the
-    /// deadline. The returned count is the number observed at the
-    /// moment we unblocked (may exceed `required` if many replicas
-    /// were already ahead).
     Reached(u32),
-    /// The deadline expired with fewer than `required` replicas at
-    /// or past `target_lsn`. The count we observed is included so
-    /// the caller can log how close we got.
     TimedOut { observed: u32, required: u32 },
-    /// `required == 0` — degenerate case, returns immediately. No
-    /// replica state is consulted.
     NotRequired,
 }
 
@@ -142,19 +87,11 @@ impl CommitWaiter {
         rx
     }
 
-    /// Current number of writer threads blocked in `await_acks` (`required > 0`).
     #[inline]
     pub fn active_waiters(&self) -> usize {
         self.active_waiters.load(Ordering::Acquire)
     }
 
-    /// Compute the desired Primary `.rdb` WAL group-commit wave width (`1..=8`)
-    /// for a synchronous `1P+2R` commit (`B-39`).
-    ///
-    /// - Returns `1` (`0 µs` linger) for solitary/serial writers.
-    /// - Returns `2..=8` when concurrent `ack_n` writers are active (either
-    ///   parked in `await_acks`, staged in `pending_outbox_lsns`, or returning
-    ///   from a coalesced ACK wakeup within the 15 ms burst window).
     pub(crate) fn sync_coalesce_target(&self, staged_writers: usize) -> usize {
         let active = self.active_waiters.load(Ordering::Acquire);
         let observed = active.saturating_add(staged_writers.max(1));
@@ -162,7 +99,6 @@ impl CommitWaiter {
         if observed >= 2 {
             let clamped = observed.min(MAX_SYNC_COALESCE_TARGET);
             let prev = self.recent_peak_writers.load(Ordering::Relaxed);
-            // Fast ramp-up on burst onset; smooth decay toward current width.
             let next = if clamped >= prev {
                 clamped
             } else {
@@ -188,9 +124,6 @@ impl CommitWaiter {
         1
     }
 
-    /// Record whether a Primary `.rdb` WAL wave coalesced multiple writers or
-    /// flushed solitarily so a return to 1-writer serial mode snaps back to
-    /// `0 µs` linger within 2 solitary commits.
     pub(crate) fn note_primary_wave_outcome(&self, coalesced_count: usize) {
         if coalesced_count >= 2 {
             self.solitary_flushes.store(0, Ordering::Relaxed);
@@ -204,9 +137,6 @@ impl CommitWaiter {
         }
     }
 
-    /// Replica reports it has durably persisted up to `lsn`.
-    /// Idempotent: only advances forward. Wakes every waiter so they
-    /// can recheck their threshold.
     pub fn record_replica_ack(&self, replica_id: &str, lsn: u64) {
         let active_before_wake = self.active_waiters.load(Ordering::Acquire);
         let mut state = self.state.lock().expect("commit waiter mutex");
@@ -230,12 +160,6 @@ impl CommitWaiter {
         }
     }
 
-    /// Best-effort cleanup when a replica disconnects. Removes its
-    /// durable LSN from the map so it doesn't artificially inflate
-    /// `ack_n` counts. Wakes waiters because the count of replicas
-    /// at the target may have decreased — they need to re-evaluate
-    /// against the new reality (some will start failing if their
-    /// margin was thin).
     pub fn drop_replica(&self, replica_id: &str) {
         let mut state = self.state.lock().expect("commit waiter mutex");
         if state.durable_lsn.remove(replica_id).is_some() {
@@ -243,17 +167,12 @@ impl CommitWaiter {
         }
     }
 
-    /// Cancel all active and future waits (called on primary demotion or
-    /// shutdown so synchronous commit callers fail fast as `CommitUncertain`
-    /// instead of hanging until timeout).
     pub fn cancel_all(&self) {
         let mut state = self.state.lock().expect("commit waiter mutex");
         state.cancelled = true;
         self.cond.notify_all();
     }
 
-    /// Snapshot of the current durable-LSN map. Useful for
-    /// observability and tests; doesn't unblock waiters.
     pub fn snapshot(&self) -> Vec<(String, u64)> {
         let state = self.state.lock().expect("commit waiter mutex");
         let mut v: Vec<(String, u64)> = state
@@ -265,26 +184,11 @@ impl CommitWaiter {
         v
     }
 
-    /// Highest LSN durable on `required` replicas.
-    ///
-    /// For `ack_n=2`, this is the second-highest durable LSN in the
-    /// ack table. If fewer than `required` replicas have acked, the
-    /// watermark is 0. `required == 0` is not a quorum requirement, so
-    /// observability reports 0 rather than fabricating an infinite
-    /// watermark.
     pub fn commit_watermark(&self, required: u32) -> u64 {
         let state = self.state.lock().expect("commit waiter mutex");
         commit_watermark(&state.durable_lsn, required)
     }
 
-    /// Block until at least `required` replicas have durable LSN
-    /// `>= target_lsn`, or `timeout` expires. `required == 0` is a
-    /// no-op (returns `NotRequired` instantly).
-    ///
-    /// Uses `Condvar::wait_timeout` to avoid spinning. On every wake
-    /// (whether from an ack or a spurious wakeup), we recompute the
-    /// count and either return or wait again with the remaining
-    /// budget.
     pub fn await_acks(&self, target_lsn: u64, required: u32, timeout: Duration) -> AwaitOutcome {
         if required == 0 {
             self.metrics
@@ -315,7 +219,6 @@ impl CommitWaiter {
                 return AwaitOutcome::TimedOut { observed, required };
             }
             let remaining = deadline - now;
-            // cancel_all acquires the same mutex after the condvar parks.
             #[cfg(test)]
             if let Some(ready) = state.parked.take() {
                 ready.send(()).expect("waiter observer");
@@ -328,8 +231,6 @@ impl CommitWaiter {
         }
     }
 
-    /// Wait until `is_satisfied` returns true, waking on replica ack
-    /// notifications instead of a caller-side polling sleep.
     pub fn wait_for_change_until<F>(&self, timeout: Option<Duration>, mut is_satisfied: F) -> bool
     where
         F: FnMut() -> bool,
@@ -360,8 +261,6 @@ impl CommitWaiter {
         }
     }
 
-    /// Wait until the named commit watermark reaches `target_lsn`. Returns
-    /// false on timeout or [`cancel_all`](Self::cancel_all).
     pub fn wait_for_commit_watermark(
         &self,
         target_lsn: u64,
@@ -409,7 +308,6 @@ impl CommitWaiter {
         }
     }
 
-    /// Snapshot of outcome counters for /metrics + tests.
     pub fn metrics_snapshot(&self) -> (u64, u64, u64, u64) {
         (
             self.metrics.reached_total.load(Ordering::Relaxed),
@@ -529,7 +427,6 @@ mod tests {
         let w = Arc::new(CommitWaiter::new());
         let waiter = Arc::clone(&w);
         let handle = thread::spawn(move || waiter.await_acks(1000, 1, Duration::from_secs(2)));
-        // Give the waiter a moment to enter the condvar wait.
         thread::sleep(Duration::from_millis(50));
         w.record_replica_ack("late", 1000);
         let outcome = handle.join().expect("waiter thread");
@@ -544,7 +441,6 @@ mod tests {
         w.record_replica_ack("a", 50);
         let r = w.await_acks(50, 1, Duration::from_millis(5));
         assert_eq!(r, AwaitOutcome::Reached(1));
-        // Threshold of 2 still fails — only one replica is registered.
         let r2 = w.await_acks(50, 2, Duration::from_millis(20));
         assert!(matches!(
             r2,
@@ -559,7 +455,6 @@ mod tests {
     fn ack_only_advances_lsn_forward() {
         let w = CommitWaiter::new();
         w.record_replica_ack("a", 200);
-        // Older ack must not regress the recorded LSN.
         w.record_replica_ack("a", 100);
         let snap = w.snapshot();
         assert_eq!(snap, vec![("a".to_string(), 200)]);
@@ -584,11 +479,8 @@ mod tests {
     #[test]
     fn metrics_count_each_outcome_kind() {
         let w = CommitWaiter::new();
-        // not_required
         w.await_acks(100, 0, Duration::from_millis(5));
-        // timed_out
         w.await_acks(100, 1, Duration::from_millis(5));
-        // reached
         w.record_replica_ack("a", 100);
         w.await_acks(100, 1, Duration::from_millis(5));
 
@@ -596,20 +488,15 @@ mod tests {
         assert_eq!(reached, 1, "one Reached call");
         assert_eq!(timed_out, 1, "one TimedOut call");
         assert_eq!(not_required, 1, "one NotRequired call");
-        // last_wait_micros is set on Reached/TimedOut, NotRequired
-        // skips the gauge so the most recent measurement reflects
-        // an actual wait.
         assert!(last_micros > 0, "last_wait_micros must be set");
     }
 
     #[test]
     fn b39_sync_coalesce_target_zero_overhead_for_serial_and_tracks_concurrent_waiters() {
         let w = Arc::new(CommitWaiter::new());
-        // Lone serial writer: 0 active waiters, 1 staged writer -> target = 1 (0 µs linger).
         assert_eq!(w.active_waiters(), 0);
         assert_eq!(w.sync_coalesce_target(1), 1);
 
-        // Park 4 concurrent waiters on LSN 10.
         let mut handles = Vec::new();
         for _ in 0..4 {
             let w_clone = Arc::clone(&w);
@@ -627,8 +514,6 @@ mod tests {
             "concurrent ack_n waiters must lift primary wave coalesce target"
         );
 
-        // Replica ACK wakes all 4 simultaneously; target remains >= 4 across
-        // the short client turnaround window even after active_waiters drops to 0.
         w.record_replica_ack("r1", 10);
         for h in handles {
             assert_eq!(h.join().expect("waiter"), AwaitOutcome::Reached(1));
@@ -639,7 +524,6 @@ mod tests {
             "burst hold window must bridge ACK wakeup -> next wave arrival"
         );
 
-        // Two consecutive solitary flushes with 0 active waiters snap right back to 1.
         w.note_primary_wave_outcome(1);
         w.note_primary_wave_outcome(1);
         assert_eq!(w.sync_coalesce_target(1), 1);

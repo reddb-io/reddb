@@ -1,5 +1,3 @@
-//! Branch epochs and frozen ancestor snapshots. Data versions carry epochs;
-//! branch names and HEAD movement never change an existing epoch's identity.
 use super::*;
 use reddb_engine::transaction::read::BranchReadView;
 use std::collections::BTreeMap;
@@ -608,8 +606,6 @@ pub(super) fn stage_metadata(
     Ok(())
 }
 
-/// Publish the data view and HEAD in one WAL batch. The caller holds the same
-/// publication fence used by readers when capturing a branch view.
 pub(super) fn publish_head(
     store: &UnifiedStore,
     connection: u64,
@@ -618,7 +614,6 @@ pub(super) fn publish_head(
     mut view: BranchReadView,
 ) -> RedDBResult<()> {
     let mut publication = crate::storage::unified::store::RowPublication::default();
-    // Later writes on the source cannot enter the adopted branch.
     view.writer_epoch = store.next_entity_id().raw();
     stage_head(
         store,
@@ -696,7 +691,6 @@ pub(super) fn stage_head(
 }
 
 pub(super) fn ensure_clean(runtime: &RedDBRuntime, connection: u64, head: &str) -> RedDBResult<()> {
-    // Without the numbers reserved for later inserts: those are no transactions.
     let snapshot = runtime.snapshot_manager().fresh_snapshot_of_active();
     if !snapshot.in_progress.is_empty() {
         return Err(RedDBError::InvalidOperation(

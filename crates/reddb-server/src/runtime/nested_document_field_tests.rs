@@ -1,14 +1,9 @@
-//! A condition on a field inside an object of a document. `UPDATE` and
-//! `DELETE` hit the rows that `SELECT` shows, also when a row policy reads
-//! the field.
-
 use super::masking::tests::as_user;
 use super::*;
 use crate::auth::Role;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// `deep.org` is `x` in the first three.
 const DOCUMENTS: [(&str, &str); 12] = [
     ("x", r#""deep":{"org":"x","n":1}"#),
     ("dotted", r#""deep.org":"x""#),
@@ -26,11 +21,8 @@ const DOCUMENTS: [(&str, &str); 12] = [
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hits {
-    /// The documents with `x` and no other.
     X,
-    /// `y` and `top`, and none with `x`.
     NotX,
-    /// What `SELECT` shows.
     AsSelect,
 }
 
@@ -61,7 +53,6 @@ fn open(directory: &Path) -> RedDBRuntime {
 }
 
 fn try_run(runtime: &RedDBRuntime, sql: &str, params: &[Value]) -> RedDBResult<RuntimeQueryResult> {
-    // Row policies apply to an administrator too.
     as_user("admin", Role::Admin, || {
         if params.is_empty() {
             runtime.execute_query(sql)
@@ -111,8 +102,6 @@ fn policies(runtime: &RedDBRuntime, table: &str, state: &str) {
     );
 }
 
-/// What `SELECT` shows, `UPDATE` changes and `DELETE` removes. With `policy`
-/// the condition is a row policy and the statements have none of their own.
 fn hits(
     runtime: &RedDBRuntime,
     table: &str,
@@ -229,7 +218,6 @@ fn a_row_policy_on_a_nested_field_limits_writes() {
     }
 }
 
-/// Most of these have no `deep.org`. Each has an `org` of its own.
 const WITHOUT_OBJECT: [(&str, &str); 7] = [
     ("only_x", r#""org":"x""#),
     ("only_y", r#""org":"y""#),
@@ -258,7 +246,6 @@ fn a_field_of_a_missing_object_has_no_value() {
             ("deep.org IS NULL", absent),
             ("NOT (deep.org IS NOT NULL)", absent),
             ("LOWER(body.deep.org) = 'x'", &["deep_x"]),
-            // The object that holds all fields is the document itself.
             ("LOWER(body.org) = 'y'", &["only_y", "deep_x"]),
         ] {
             n += 1;
@@ -294,7 +281,6 @@ fn select_shows_no_value_for_a_field_of_a_missing_object() {
             &format!("INSERT INTO t (code, org, deep) VALUES ('{code}', '{org}', {deep})"),
         );
     }
-    // A row that does not name the column at all.
     run(&runtime, "INSERT INTO t (code, org) VALUES ('only_y', 'y')");
     for restart in [false, true] {
         if restart {
@@ -332,7 +318,6 @@ fn select_shows_no_value_for_a_field_of_a_missing_object() {
                     assert_eq!(text("g").as_deref(), expected, "{place}");
                 }
             }
-            // The same for one row that is read by its number.
             for (code, expected) in [("deep_x", Some("x")), ("only_x", None)] {
                 let find = format!("SELECT rid FROM {table} WHERE code = '{code}'");
                 let found = run(&runtime, &find).result.records;
@@ -347,7 +332,6 @@ fn select_shows_no_value_for_a_field_of_a_missing_object() {
                 let shown = records[0].get("g").and_then(Value::as_text);
                 assert_eq!(shown, expected, "{sql}, {restart}, {code}");
             }
-            // One row for `x`, one for `y` and one for all the others.
             let sql = format!("SELECT DISTINCT ON (deep.org) code FROM {table}");
             assert_eq!(run(&runtime, &sql).result.records.len(), 3, "{sql}");
         }
@@ -361,7 +345,6 @@ const WITH_BOTH: [(&str, &str); 4] = [
     ("no_x", r#""org":"y","n":4,"deep":{"org":"y","n":1}"#),
 ];
 
-/// An index on `org` or `n`, on both, and on the field inside the object.
 const INDEXES: [&str; 6] = [
     "(org) USING HASH",
     "(org) USING BTREE",
@@ -378,7 +361,6 @@ fn index(runtime: &RedDBRuntime, table: &str, number: usize, columns: &str) {
     );
 }
 
-/// An index on `org` says nothing about `deep.org`.
 #[test]
 fn an_index_on_a_field_of_the_same_name_changes_no_answer() {
     index_on_a_field_of_the_same_name(false);
@@ -484,8 +466,6 @@ fn every_kind_of_read_ignores_an_index_on_a_field_of_the_same_name() {
     }
 }
 
-/// `NOT IN` accepts only the rows that the inner query doesn't return, in a
-/// `SELECT`, in a `DELETE` and in a policy.
 #[test]
 fn not_in_a_subquery_on_a_nested_field_accepts_no_other_row() {
     let directory = tempfile::tempdir().expect("folder");
@@ -518,7 +498,6 @@ fn not_in_a_subquery_on_a_nested_field_accepts_no_other_row() {
     }
 }
 
-/// Only the condition on the nested field loses the index.
 #[test]
 fn a_field_of_the_document_itself_keeps_its_index() {
     let directory = tempfile::tempdir().expect("folder");
@@ -548,7 +527,6 @@ fn a_field_of_the_document_itself_keeps_its_index() {
     }
 }
 
-/// `rid` inside an object is not the internal number of the document.
 #[test]
 fn a_nested_field_called_rid_is_not_the_number_of_the_row() {
     let directory = tempfile::tempdir().expect("folder");
@@ -580,8 +558,6 @@ fn a_nested_field_called_rid_is_not_the_number_of_the_row() {
     assert_eq!(keys(&runtime, &own, &[]), set(&["two"]));
 }
 
-/// `INSERT`, an upsert and the new values of an `UPDATE` have to fulfil the
-/// policy as well.
 #[test]
 fn new_values_have_to_fulfil_a_policy_on_a_nested_field() {
     let directory = tempfile::tempdir().expect("folder");
@@ -621,7 +597,6 @@ fn new_values_have_to_fulfil_a_policy_on_a_nested_field() {
         }
         let upsert = " ON CONFLICT (code) DO UPDATE SET hit = 'yes'";
         insert("x", "x", upsert).expect("upsert of an own document");
-        // An error or no change: the document of `y` stays as it is.
         let _ = insert("y", "x", upsert);
         policies(&runtime, &table, "DISABLE");
         let changed = format!("SELECT code FROM {table} WHERE hit = 'yes'");
@@ -631,7 +606,6 @@ fn new_values_have_to_fulfil_a_policy_on_a_nested_field() {
     }
 }
 
-/// `body` can be an ordinary column of a table. Its content is no document.
 #[test]
 fn a_column_called_body_is_no_document() {
     let directory = tempfile::tempdir().expect("folder");
@@ -670,7 +644,6 @@ fn a_column_called_body_is_no_document() {
     }
 }
 
-/// The result is the same whatever index finds the rows (B-557).
 #[test]
 fn groups_and_aggregates_of_a_field_inside_an_object() {
     struct Row {
@@ -679,7 +652,6 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
         deep: String,
         deep_org: Option<&'static str>,
         deep_n: Option<i64>,
-        /// The object has the field, even if it holds NULL.
         stored: bool,
     }
     let mut rows: Vec<Row> = (0..40)
@@ -813,8 +785,6 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
                 );
                 assert_eq!(ask(&runtime, &sql, &["g", "c"]), expected, "{place}");
 
-                // The groups of a column, with aggregates of nested fields that
-                // have the names of other columns.
                 let mut groups = std::collections::BTreeMap::new();
                 for row in &found {
                     let (sum, last) = groups.entry(row.org).or_insert((0, "NULL"));
@@ -853,8 +823,6 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
                     orgs.len().to_string(),
                     count(|row| row.deep_n.is_some()),
                     count(|row| row.deep_org == Some("p")),
-                    // A stored NULL is in the list, a row without the field
-                    // is not.
                     count(|row| row.stored),
                 ]];
                 let sql = format!(

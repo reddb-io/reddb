@@ -1,8 +1,3 @@
-//! Time-Series Chunk — grouped storage of metric data points
-//!
-//! Points are grouped by (metric, tags) into chunks. Each chunk stores
-//! compressed timestamps and values for efficient range queries.
-
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -22,56 +17,27 @@ use crate::storage::unified::segment_codec::{
 };
 use reddb_types::types::DataType;
 
-/// Stable column id of the timestamp column within a v1 columnar chunk.
 pub const COLUMNAR_TS_COLUMN_ID: u32 = 0;
-/// Stable column id of the value column within a v1 columnar chunk.
 pub const COLUMNAR_VALUE_COLUMN_ID: u32 = 1;
-/// Default sparse-granule-index stride: one min/max mark per ~8192 rows
-/// (PRD #850 Phase 1, #854). Configurable per seal via
-/// [`TimeSeriesChunk::seal_columnar_with_granule_size`].
 pub const DEFAULT_GRANULE_SIZE: u32 = 8192;
 
-/// A single time-series data point
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimeSeriesPoint {
     pub timestamp_ns: u64,
     pub value: f64,
 }
 
-/// A chunk of time-series data for a single metric + tag combination.
-///
-/// Points are stored in timestamp order. The chunk can be in either
-/// "open" (uncompressed, accepting writes) or "sealed" (compressed) state.
 pub struct TimeSeriesChunk {
-    /// Metric name (e.g., "cpu.idle")
     pub metric: String,
-    /// Dimensional tags (e.g., {"host": "srv1", "region": "us-east"})
     pub tags: HashMap<String, String>,
-    /// Raw timestamps (nanoseconds since epoch)
     timestamps: Vec<u64>,
-    /// Raw values
     values: Vec<f64>,
-    /// Maximum points before auto-seal
     max_points: usize,
-    /// Whether the chunk is sealed (compressed, immutable)
     sealed: bool,
-    /// Compressed timestamp data (populated on seal)
     compressed_timestamps: Option<Vec<i64>>,
-    /// Compressed value data (populated on seal)
     compressed_values: Option<Vec<u64>>,
-    /// Bloom filter over timestamps for O(1) negative point lookups.
-    /// Query planners can skip a chunk when a wanted timestamp is definitely
-    /// absent, even when it falls inside the chunk's min/max range.
     bloom: BloomSegment,
-    /// Zone map over the chunk's timestamp column — BRIN MINMAX equivalent.
-    /// Tracks min/max timestamp plus a HyperLogLog distinct estimate.
-    /// Enables O(1) skip decisions: if chunk's max_ts < query_start or
-    /// min_ts > query_end the chunk is definitively outside the window.
     timestamp_zone: ZoneMap,
-    /// Zone map over the chunk's value column (not timestamps — those are
-    /// already ordered). Enables skip-scan for value predicates
-    /// (e.g. "show chunks where cpu > 95%") and surfaces a HyperLogLog
-    /// distinct estimate for the planner.
     value_zone: ZoneMap,
 }
 
@@ -82,7 +48,6 @@ impl HasBloom for TimeSeriesChunk {
 }
 
 impl TimeSeriesChunk {
-    /// Create a new open chunk
     pub fn new(metric: impl Into<String>, tags: HashMap<String, String>) -> Self {
         Self {
             metric: metric.into(),
@@ -99,7 +64,6 @@ impl TimeSeriesChunk {
         }
     }
 
-    /// Create with custom max points
     pub fn with_max_points(
         metric: impl Into<String>,
         tags: HashMap<String, String>,
@@ -111,33 +75,22 @@ impl TimeSeriesChunk {
         chunk
     }
 
-    /// Append a data point. Returns false if the chunk is sealed or full.
     pub fn append(&mut self, timestamp_ns: u64, value: f64) -> bool {
         if self.sealed || self.timestamps.len() >= self.max_points {
             return false;
         }
         self.bloom.insert(&timestamp_ns.to_le_bytes());
-        self.timestamp_zone.observe(&timestamp_ns.to_be_bytes()); // big-endian for correct byte-wise ordering
+        self.timestamp_zone.observe(&timestamp_ns.to_be_bytes());
         self.value_zone.observe(&value.to_le_bytes());
         self.timestamps.push(timestamp_ns);
         self.values.push(value);
         true
     }
 
-    /// Fast-path check: might this chunk contain a point at `timestamp_ns`?
-    ///
-    /// Returns `false` only when the bloom filter *proves* the timestamp is
-    /// absent. A `true` response still requires a real lookup.
     pub fn may_contain_timestamp(&self, timestamp_ns: u64) -> bool {
         !self.bloom.definitely_absent(&timestamp_ns.to_le_bytes())
     }
 
-    /// BRIN MINMAX equivalent: "can this chunk possibly overlap `[start_ns, end_ns]`?"
-    ///
-    /// Returns `true` (skip) only when the chunk's min/max timestamp range
-    /// definitively does not intersect the query window — O(1) with no
-    /// decompression. Timestamps are stored big-endian so byte-wise min/max
-    /// comparisons are numerically correct.
     pub fn timestamp_range_skip(&self, start_ns: u64, end_ns: u64) -> bool {
         let start_b = start_ns.to_be_bytes();
         let end_b = end_ns.to_be_bytes();
@@ -150,12 +103,6 @@ impl TimeSeriesChunk {
         )
     }
 
-    /// Value-range planner helper. Answers "can this chunk possibly contain
-    /// a point with value in `[lo, hi]`?" without decoding the chunk.
-    ///
-    /// Values are compared as raw `f64::to_le_bytes()`, which gives correct
-    /// ordering for non-negative finite floats. Callers with negative
-    /// ranges should still read the chunk — this is a best-effort prune.
     pub fn value_range_skip(&self, lo: f64, hi: f64) -> bool {
         let lo_b = lo.to_le_bytes();
         let hi_b = hi.to_le_bytes();
@@ -168,52 +115,42 @@ impl TimeSeriesChunk {
         )
     }
 
-    /// Estimated distinct values observed in this chunk (HLL-backed).
     pub fn distinct_value_estimate(&self) -> u64 {
         self.value_zone.distinct_estimate()
     }
 
-    /// Number of data points
     pub fn len(&self) -> usize {
         self.timestamps.len()
     }
 
-    /// Whether the chunk is empty
     pub fn is_empty(&self) -> bool {
         self.timestamps.is_empty()
     }
 
-    /// Whether the chunk is full
     pub fn is_full(&self) -> bool {
         self.timestamps.len() >= self.max_points
     }
 
-    /// Whether the chunk is sealed
     pub fn is_sealed(&self) -> bool {
         self.sealed
     }
 
-    /// Minimum timestamp in the chunk
     pub fn min_timestamp(&self) -> Option<u64> {
         self.timestamps.first().copied()
     }
 
-    /// Maximum timestamp in the chunk
     pub fn max_timestamp(&self) -> Option<u64> {
         self.timestamps.last().copied()
     }
 
-    /// Sorted timestamps once the chunk has been sealed.
     pub(crate) fn sorted_timestamps(&self) -> Option<&[u64]> {
         self.sealed.then_some(self.timestamps.as_slice())
     }
 
-    /// Seal the chunk: compress data and prevent further writes
     pub fn seal(&mut self) {
         if self.sealed {
             return;
         }
-        // Sort by timestamp if not already sorted
         if !self.timestamps.windows(2).all(|w| w[0] <= w[1]) {
             let mut indices: Vec<usize> = (0..self.timestamps.len()).collect();
             indices.sort_by_key(|&i| self.timestamps[i]);
@@ -227,19 +164,6 @@ impl TimeSeriesChunk {
         self.sealed = true;
     }
 
-    /// Seal the chunk and emit its **columnar** on-disk form: an `RDCC`
-    /// [`ColumnBlock`](crate::storage::engine::PageType::ColumnBlock)
-    /// transposing the live `(ts, value)` columns into per-column codec
-    /// streams — delta-of-delta+ZSTD for the monotonic timestamps,
-    /// Gorilla/XOR+ZSTD for the float gauge (#853, PRD #850 Phase 1).
-    /// Sealing first (via [`seal`](Self::seal)) guarantees timestamp
-    /// order, so the columns are written sorted.
-    ///
-    /// `chunk_id` / `schema_ref` are recorded verbatim in the block header
-    /// so a reader is self-describing. The returned bytes are written into
-    /// a `ColumnBlock` page by the caller, which records the resulting
-    /// [`PageLocation`](crate::storage::engine::PageLocation) in
-    /// `ChunkMeta.columnar_page`.
     pub fn seal_columnar(
         &mut self,
         chunk_id: u64,
@@ -248,11 +172,6 @@ impl TimeSeriesChunk {
         self.seal_columnar_with_granule_size(chunk_id, schema_ref, DEFAULT_GRANULE_SIZE)
     }
 
-    /// As [`seal_columnar`](Self::seal_columnar), but with an explicit
-    /// sparse-granule-index stride (#854). The writer records one min/max
-    /// mark per `granule_size` rows for each numeric column (timestamp +
-    /// value) in the block's footer; a reader prunes granules that cannot
-    /// match a range predicate. `granule_size == 0` writes no index.
     pub fn seal_columnar_with_granule_size(
         &mut self,
         chunk_id: u64,
@@ -319,7 +238,6 @@ impl TimeSeriesChunk {
                 ColumnInput {
                     column_id: COLUMNAR_TS_COLUMN_ID,
                     logical_type: DataType::UnsignedInteger.to_byte(),
-                    // Monotonic, sealed-sorted timestamps → delta-of-delta.
                     semantics: ColumnSemantics::Timestamp,
                     data: &ts_bytes,
                 },
@@ -334,24 +252,11 @@ impl TimeSeriesChunk {
         )
     }
 
-    /// Query points within a time range [start_ns, end_ns] inclusive.
-    ///
-    /// BRIN-style pre-filter: if the chunk's timestamp zone map proves no
-    /// overlap with [start_ns, end_ns], return immediately without touching
-    /// the point data.
-    ///
-    /// Sealed chunks have sorted timestamps (sort happens in `seal()`), so
-    /// `partition_point` binary-searches to the first relevant point — O(log n)
-    /// + `take_while` early-exits at end_ns. Open chunks may be unsorted
-    ///   (out-of-order appends are legal pre-seal), so we fall back to a
-    ///   linear filter to preserve correctness.
     pub fn query_range(&self, start_ns: u64, end_ns: u64) -> Vec<TimeSeriesPoint> {
-        // Zone-map fast-reject (BRIN MINMAX equivalent).
         if self.timestamp_range_skip(start_ns, end_ns) {
             return Vec::new();
         }
         if self.sealed {
-            // Sorted: binary search + early termination.
             let start_idx = self.timestamps.partition_point(|&ts| ts < start_ns);
             self.timestamps[start_idx..]
                 .iter()
@@ -363,7 +268,6 @@ impl TimeSeriesChunk {
                 })
                 .collect()
         } else {
-            // Open chunk may be unsorted — linear filter.
             self.timestamps
                 .iter()
                 .zip(self.values.iter())
@@ -376,7 +280,6 @@ impl TimeSeriesChunk {
         }
     }
 
-    /// Get all points
     pub fn points(&self) -> Vec<TimeSeriesPoint> {
         self.timestamps
             .iter()
@@ -388,7 +291,6 @@ impl TimeSeriesChunk {
             .collect()
     }
 
-    /// Approximate memory usage in bytes
     pub fn memory_bytes(&self) -> usize {
         let mut size = std::mem::size_of::<Self>();
         size += self.timestamps.len() * 8;
@@ -406,7 +308,6 @@ impl TimeSeriesChunk {
         size
     }
 
-    /// Compression ratio (sealed only): compressed_size / raw_size
     pub fn compression_ratio(&self) -> Option<f64> {
         if !self.sealed {
             return None;
@@ -424,7 +325,6 @@ impl TimeSeriesChunk {
         }
     }
 
-    /// Decompress and verify integrity (sealed chunks only)
     pub fn verify(&self) -> bool {
         if !self.sealed {
             return true;
@@ -439,21 +339,12 @@ impl TimeSeriesChunk {
     }
 }
 
-/// Outcome of routing a chunk seal through the analytical-storage seam.
 #[derive(Debug)]
 pub enum SealedChunkStorage {
-    /// The collection was flagged columnar — the sealed chunk's `RDCC`
-    /// `ColumnBlock` bytes, ready to write into a `ColumnBlock` page.
     Columnar(Vec<u8>),
-    /// Default row engine — the chunk was sealed in place; nothing
-    /// columnar was emitted.
     Row,
 }
 
-/// Seal `chunk`, routing to the columnar `ColumnBlock` writer when the
-/// collection's [`AnalyticalStorageConfig`] flags it columnar; otherwise
-/// the row engine stays the default and the chunk is sealed in place
-/// (PRD #850, Phase 1 — acceptance criterion 1).
 pub fn seal_chunk_with_config(
     chunk: &mut TimeSeriesChunk,
     config: Option<&AnalyticalStorageConfig>,
@@ -470,9 +361,6 @@ pub fn seal_chunk_with_config(
     }
 }
 
-/// Decode a sealed columnar chunk's `RDCC` block back into points,
-/// transposing the two column streams into `(timestamp_ns, value)` rows.
-/// The inverse of [`TimeSeriesChunk::seal_columnar`].
 pub fn points_from_column_block(bytes: &[u8]) -> Result<Vec<TimeSeriesPoint>, ColumnBlockError> {
     let block = read_column_block(bytes)?;
     let ts_col = block
@@ -500,34 +388,13 @@ pub fn points_from_column_block(bytes: &[u8]) -> Result<Vec<TimeSeriesPoint>, Co
     Ok(points)
 }
 
-/// Result of a granule-pruned range scan over a sealed columnar chunk.
-/// `granules_total` vs `granules_scanned` reports how many granules have
-/// their rows examined. A range with no surviving granules also skips column
-/// decoding; otherwise v1 decodes the complete column streams.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrunedColumnScan {
-    /// Matching points, in timestamp order, drawn only from surviving
-    /// granules and filtered to the query window.
     pub points: Vec<TimeSeriesPoint>,
-    /// Total granule marks in the timestamp column's sparse index.
     pub granules_total: usize,
-    /// Granules that survived pruning and were materialised.
     pub granules_scanned: usize,
 }
 
-/// Range query `[start_ns, end_ns]` (inclusive) over a sealed columnar
-/// chunk that uses the timestamp column's **sparse granule index** to skip
-/// granules whose min/max prove they cannot intersect the window. Only
-/// surviving granules are materialised into points; rows within a
-/// surviving granule are still filtered to the window (granule boundaries
-/// are coarse). The inverse-with-pruning of [`points_from_column_block`].
-///
-/// **Soundness**: a granule is kept whenever `granule_min <= end_ns &&
-/// granule_max >= start_ns`, i.e. exactly when it *could* hold a matching
-/// row — so pruning never drops a matching row regardless of where the
-/// granule boundaries fall (#854 — criterion 3). When the block carries no
-/// granule index, every row is scanned (`granules_total == granules_scanned
-/// == 1`).
 pub fn query_column_block_range(
     bytes: &[u8],
     start_ns: u64,
@@ -578,11 +445,9 @@ pub fn query_column_block_range(
     let mut points = Vec::new();
     let (granules_total, granules_scanned) = match &ts_col.granule_index {
         Some(gi) if gi.granule_count() > 0 => {
-            // Keep a granule when its [min, max] timestamp interval can
-            // intersect the query window — the BRIN MINMAX skip rule.
             let survivors = gi.surviving_granules(|min, max| {
                 if min.len() < 8 || max.len() < 8 {
-                    return true; // malformed mark → conservative keep
+                    return true;
                 }
                 let gmin = u64::from_le_bytes(min[..8].try_into().unwrap());
                 let gmax = u64::from_le_bytes(max[..8].try_into().unwrap());
@@ -596,7 +461,6 @@ pub fn query_column_block_range(
             }
             (gi.granule_count(), survivors.len())
         }
-        // No granule index → full scan (conservative, still correct).
         _ => {
             for i in 0..n {
                 take_row(i, &mut points);
@@ -612,21 +476,15 @@ pub fn query_column_block_range(
     })
 }
 
-/// Environment variable disabling the One-Bit Clock sealed TimeSeries exact
-/// `COUNT(*)` fast path (`1` / `true` / `yes` / `on` forces stock LZ4 range
-/// decoding on every sealed TimeSeries block).
 pub const DISABLE_TS_CLOCK_COUNT_ENV: &str = "REDDB_DISABLE_TS_CLOCK_COUNT";
 
 static TS_CLOCK_COUNT_ENV_ENABLED: OnceLock<bool> = OnceLock::new();
-/// Test-only runtime override (`0` = follow env, `1` = force disabled, `2` = force enabled).
 static TS_CLOCK_COUNT_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static TS_CLOCK_COUNT_RESOLVED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static TS_CLOCK_COUNT_FALLBACK_TOTAL: AtomicU64 = AtomicU64::new(0);
 static TS_CLOCK_PROOFS_BUILT_TOTAL: AtomicU64 = AtomicU64::new(0);
 static TS_CLOCK_PROOFS_EVICTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Returns whether the One-Bit Clock sealed TimeSeries `COUNT(*)` fast path is
-/// enabled (defaults to `true`; set `REDDB_DISABLE_TS_CLOCK_COUNT=1` to roll back).
 #[inline]
 pub fn ts_clock_count_enabled() -> bool {
     match TS_CLOCK_COUNT_OVERRIDE.load(Ordering::Relaxed) {
@@ -646,8 +504,6 @@ pub fn ts_clock_count_enabled() -> bool {
     })
 }
 
-/// Cumulative telemetry snapshot for the One-Bit Clock sealed TimeSeries
-/// `COUNT(*)` fast path exported on `GET /metrics`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TsClockCountStatsSnapshot {
     pub enabled: bool,
@@ -657,7 +513,6 @@ pub struct TsClockCountStatsSnapshot {
     pub proofs_evicted_total: u64,
 }
 
-/// Read cumulative One-Bit Clock sealed TimeSeries `COUNT(*)` counters.
 pub fn ts_clock_count_stats_snapshot() -> TsClockCountStatsSnapshot {
     TsClockCountStatsSnapshot {
         enabled: ts_clock_count_enabled(),
@@ -668,8 +523,6 @@ pub fn ts_clock_count_stats_snapshot() -> TsClockCountStatsSnapshot {
     }
 }
 
-/// Record query-level batched One-Bit Clock resolution & fallback counts once
-/// per SQL query (avoiding global hit-path atomic contention inside block loops).
 #[inline]
 pub(crate) fn record_ts_clock_count_batch(resolved: u64, fallback: u64) {
     if resolved > 0 {
@@ -720,20 +573,6 @@ impl Drop for ScopedTsClockCountOverride {
     }
 }
 
-/// Seal-time one-bit early-arrival clock proof for an immutable sealed RDCC
-/// `ColumnBlock`.
-///
-/// For sorted timestamps `ts[0..row_count]` with constant tick multiplicity
-/// `multiplicity >= 1` (`row_count == tick_count * multiplicity`, where each
-/// group of `multiplicity` consecutive rows shares the exact same timestamp
-/// `d[i]`) and scheduled tick `tick(i) = origin + i * period` (`period > 0`),
-/// every distinct tick satisfies `|d[i] - tick(i)| <= max_error < ceil(period / 2)`,
-/// which implies strict monotonicity of distinct ticks and pairwise disjoint
-/// error intervals around each tick.
-///
-/// When `max_error == 0` (perfectly regular cadence), `early_bits` is empty
-/// (zero per-row memory overhead). Otherwise, bit `i` stores `d[i] < tick(i)`
-/// (1 bit per distinct tick = 1 KiB for 8,192 distinct ticks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockScheduleProof {
     origin: u64,
@@ -745,9 +584,6 @@ pub struct ClockScheduleProof {
 }
 
 impl ClockScheduleProof {
-    /// Validate sorted timestamps against an explicit `(origin, period)` clock
-    /// schedule and build a one-bit early-arrival proof if every sample stays
-    /// strictly within `< ceil(period / 2)` of its scheduled tick.
     pub fn build_with_schedule(ts: &[u64], origin: u64, period: u64) -> Option<Self> {
         Self::build_with_multiplicity(ts, 1, origin, period)
     }
@@ -797,13 +633,6 @@ impl ClockScheduleProof {
         })
     }
 
-    /// Deterministically infer a valid `(origin, period)` clock schedule from
-    /// sorted timestamps (including constant-multiplicity multi-device blocks
-    /// where every distinct tick carries the exact same row count `k >= 1`) and
-    /// verify every sample via [`Self::build_with_multiplicity`].
-    ///
-    /// Returns `None` on empty, unsorted, non-uniform duplicate, missing-sample,
-    /// or sparse timestamp sequences without mutating anything.
     pub fn infer_from_sorted(ts: &[u64]) -> Option<Self> {
         let len = ts.len();
         if len == 0 {
@@ -841,8 +670,6 @@ impl ClockScheduleProof {
         if len == 1 {
             return Self::build_with_multiplicity(ts, multiplicity, ts[0], 1);
         }
-        // Any sequence with max_error < ceil(period / 2) is strictly increasing;
-        // checking up front rejects unsorted arrays and irregular duplicates in O(N).
         if !ts.windows(2).all(|w| w[0] < w[1]) {
             return None;
         }
@@ -852,9 +679,6 @@ impl ClockScheduleProof {
         let span_period_u128 = (span + steps / 2) / steps;
         let span_period = u64::try_from(span_period_u128).ok().filter(|&p| p > 0);
 
-        // Closed-form integer OLS slope for evenly indexed x_i = i:
-        //   num = sum_{i=0}^{n-1} (2*i - (n - 1)) * (ts[i] - ts[0])
-        //   den = n * (n - 1) * (n + 1) / 6
         let ols_period = (|| -> Option<u64> {
             let n = len as i128;
             let base = ts[0];
@@ -895,11 +719,6 @@ impl ClockScheduleProof {
                 }
             }
         }
-        // For jittered short blocks (e.g. 100 ticks at 100ms), finite-sample OLS
-        // slope can drift by a few hundred ns off the true wall-clock cadence.
-        // Try snapping to a clean decimal clock unit (1us..1s) when it remains
-        // strictly verified and within tight error slack so tick-aligned queries
-        // hit offset == 0 via early_bits. Never snap perfectly regular (err == 0).
         if let Some(ref raw) = best {
             if raw.max_error > 0 {
                 let slack = (raw.max_error / 4).max(4);
@@ -956,23 +775,15 @@ impl ClockScheduleProof {
             if r > max_r {
                 max_r = r;
             }
-            // Early-exit non-periodic blocks as soon as residual spread proves
-            // no origin can keep |r - origin| < ceil(period / 2).
             if max_r - min_r > max_span {
                 return None;
             }
         }
-        // Chebyshev center minimizes max |r[i] - origin|.
         let mut best_origin = (min_r + max_r).div_euclid(2).max(0);
         let best_err = (max_r - best_origin).max(best_origin - min_r);
         if best_err >= half_ceil {
             return None;
         }
-        // For jittered epoch-aligned schedules (ts[i] = k*P + i*P + jitter),
-        // finite-sample Chebyshev center can sit 1-2 units off k*P. Snapping
-        // to the nearest multiple of period when it stays strictly valid and
-        // within a tight slack lets tick-aligned SQL queries hit offset == 0
-        // and resolve via early_bits. Never snap perfectly regular (err == 0).
         if best_err > 0 {
             let aligned = ((best_origin + p / 2).div_euclid(p)) * p;
             if aligned >= 0 && aligned <= u64::MAX as i128 {
@@ -1011,19 +822,16 @@ impl ClockScheduleProof {
         self.multiplicity
     }
 
-    /// Heap bytes occupied by the early-arrival bitset (`0` when regular).
     #[inline]
     pub fn early_bits_bytes(&self) -> usize {
         self.early_bits.len() * std::mem::size_of::<u64>()
     }
 
-    /// Total memory footprint of this derived proof in bytes for memory accounting.
     #[inline]
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.early_bits_bytes()
     }
 
-    /// Exact count of distinct ticks strictly less than `q`.
     #[inline]
     fn tick_rank(&self, q: i128) -> Option<usize> {
         let d = self.period as i128;
@@ -1044,7 +852,6 @@ impl ClockScheduleProof {
         if offset > e {
             return Some(i + 1);
         }
-        // `max_error == 0` always returns above (`offset <= 0` or `offset > 0`).
         let early = (self.early_bits[i / 64] >> (i % 64)) & 1 == 1;
         if early && offset >= 0 {
             return Some(i + 1);
@@ -1055,19 +862,11 @@ impl ClockScheduleProof {
         None
     }
 
-    /// Exact count of timestamps strictly less than `q` (`ts.partition_point(|&x| (x as i128) < q)`).
-    ///
-    /// Uses widened `i128` arithmetic so inclusive `end = u64::MAX` (`q = u64::MAX + 1`)
-    /// never overflows. Returns `None` only when `q` falls inside the ambiguous
-    /// half of the nearest tick's error interval.
     #[inline]
     pub fn rank(&self, q: i128) -> Option<usize> {
         self.tick_rank(q).map(|ticks| ticks * self.multiplicity)
     }
 
-    /// Exact inclusive window count `|[start_ns, end_ns]|`, or `None` when
-    /// either boundary falls inside an ambiguous jitter band and requires the
-    /// stock LZ4 timestamp range decoder.
     #[inline]
     pub fn count_inclusive(&self, start_ns: u64, end_ns: u64) -> Option<usize> {
         if start_ns > end_ns {
@@ -1079,25 +878,14 @@ impl ClockScheduleProof {
     }
 }
 
-/// Resolution path taken by [`count_column_block_range_with_clock_eval`].
 pub(crate) enum ClockCountOutcome {
-    /// Reversed window or granule min/max proved zero overlap (already zero-LZ4).
     GranulePruned,
-    /// Frame CRC validated and exact count answered by `ClockScheduleProof` without LZ4 decode.
     ResolvedByClockProof,
-    /// Proof present but boundary fell inside ambiguous jitter band; fell back to stock decoder.
     FallbackAmbiguous,
-    /// No proof attached (or disabled); answered by stock decoder.
     FallbackNoProof,
-    /// Cold block had no proof yet; stock decoder answered count and attempted one-shot learning.
     LearnedFallback(Option<ClockScheduleProof>),
 }
 
-/// Exact `COUNT(*)` over `[start_ns, end_ns]` on a sealed RDCC `ColumnBlock`
-/// with optional One-Bit Clock proof evaluation and one-shot cold-block learning.
-///
-/// Frame magic, directory, and CRC32 validation are ALWAYS performed before
-/// returning any proof-derived count, matching [`aggregate_column_block_range`].
 pub(crate) fn count_column_block_range_with_clock_eval(
     bytes: &[u8],
     start_ns: u64,
@@ -1145,8 +933,6 @@ pub(crate) fn count_column_block_range_with_clock_eval(
     Ok((rows.len(), ClockCountOutcome::FallbackNoProof))
 }
 
-/// Count rows in the inclusive time window of a block from
-/// [`TimeSeriesChunk::seal_columnar`]. Only the timestamp stream is decoded.
 pub fn count_column_block_range(
     bytes: &[u8],
     start_ns: u64,
@@ -1155,8 +941,6 @@ pub fn count_column_block_range(
     Ok(aggregate_column_block_range(bytes, start_ns, end_ns, false)?.0)
 }
 
-/// Sum values in timestamp order over the inclusive time window of a block
-/// from [`TimeSeriesChunk::seal_columnar`]. An empty window returns `None`.
 pub fn sum_column_block_range(
     bytes: &[u8],
     start_ns: u64,
@@ -1165,7 +949,6 @@ pub fn sum_column_block_range(
     Ok(aggregate_column_block_range(bytes, start_ns, end_ns, true)?.1)
 }
 
-/// COUNT and SUM share the frame validation and the timestamp pass.
 pub(crate) fn aggregate_column_block_range(
     bytes: &[u8],
     start_ns: u64,
@@ -1199,8 +982,6 @@ pub(crate) fn aggregate_column_block_range(
         return Ok((rows.len(), None));
     }
     let sum = if let Some(payload) = numeric_residuals(values.stream, ColumnCodec::Xor, count)? {
-        // XOR is prefix dependent. Reconstruct the prefix but add only the
-        // selected values, in order, without writing a second column buffer.
         let mut bits = 0;
         payload[4..].as_chunks::<8>().0[..rows.end]
             .iter()
@@ -1231,8 +1012,6 @@ fn timestamp_rows(
     end_ns: u64,
 ) -> Result<Range<usize>, ColumnBlockError> {
     if let Some(payload) = numeric_residuals(stream, ColumnCodec::DoubleDelta, count)? {
-        // The first word is absolute, the second a delta, the rest delta
-        // differences. Arithmetic on the wire is modulo 2^64.
         let mut timestamp = 0u64;
         let mut delta = 0u64;
         let mut start = 0;
@@ -1245,7 +1024,6 @@ fn timestamp_rows(
                 delta = delta.wrapping_add(value);
                 timestamp = timestamp.wrapping_add(delta);
             }
-            // Sealing sorts timestamps. Include duplicates at both ends.
             if timestamp > end_ns {
                 break;
             }
@@ -1264,8 +1042,6 @@ fn timestamp_rows(
     Ok(start..end)
 }
 
-/// Same exact range decode as [`timestamp_rows`], while reusing the already
-/// decompressed timestamp buffer to infer a [`ClockScheduleProof`] in one shot.
 fn timestamp_rows_and_learn_clock(
     stream: &[u8],
     count: usize,
@@ -1317,8 +1093,6 @@ fn timestamp_rows_and_learn_clock(
     Ok((start..end, proof))
 }
 
-// Only prune without decoding when a complete timestamp index proves every
-// granule misses. Unrecognized or incomplete metadata keeps the normal path.
 fn range_without_matching_granules(
     frame: &reddb_file::ColumnBlockFrame<'_>,
     start_ns: u64,
@@ -1356,19 +1130,6 @@ fn range_without_matching_granules(
     Some(index.granule_count())
 }
 
-/// Point query: all points whose **value** equals `target` in a sealed
-/// columnar chunk, using the value column's **per-granule bloom skip index**
-/// (#855) to skip granules that provably cannot contain `target`. Only
-/// surviving granules are materialised; rows within a surviving granule are
-/// still compared exactly to `target` (the bloom over-includes). The
-/// equality counterpart of [`query_column_block_range`]'s min/max range skip.
-///
-/// **Soundness**: a split-block bloom never reports a false negative, so a
-/// granule that actually holds a row equal to `target` always probes true and
-/// survives — equality pruning therefore never drops a matching row (PRD #850
-/// Phase 1, #855 — false-positives-only contract). When the block carries no
-/// bloom, every row is scanned (`granules_total == granules_scanned == 1`).
-/// Equality is on the raw 8-byte encoding, matching how the bloom was built.
 pub fn query_column_block_value_eq(
     bytes: &[u8],
     target: f64,
@@ -1408,8 +1169,6 @@ pub fn query_column_block_value_eq(
     let mut points = Vec::new();
     let (granules_total, granules_scanned) = match &val_col.granule_bloom {
         Some(gb) if gb.granule_count() > 0 => {
-            // Keep only granules whose bloom may hold `target`; the rest are
-            // proven absent. Survivors are still compared exactly per row.
             let survivors = gb.surviving_granules(&target_bytes);
             for &g in &survivors {
                 let (s, e) = gb.row_range(g, n);
@@ -1419,7 +1178,6 @@ pub fn query_column_block_value_eq(
             }
             (gb.granule_count(), survivors.len())
         }
-        // No bloom → full scan (conservative, still correct).
         _ => {
             for i in 0..n {
                 take_row(i, &mut points);
@@ -1466,7 +1224,7 @@ mod tests {
         }
 
         let results = chunk.query_range(3000, 6000);
-        assert_eq!(results.len(), 4); // 3000, 4000, 5000, 6000
+        assert_eq!(results.len(), 4);
         assert_eq!(results[0].timestamp_ns, 3000);
         assert_eq!(results[3].timestamp_ns, 6000);
     }
@@ -1483,7 +1241,6 @@ mod tests {
         assert!(chunk.is_sealed());
         assert!(chunk.verify());
 
-        // Cannot append after seal
         assert!(!chunk.append(9_999_999, 99.0));
     }
 
@@ -1503,19 +1260,11 @@ mod tests {
         for ts in [1000u64, 2000, 3000, 4000] {
             chunk.append(ts, 1.0);
         }
-        // Inserted timestamps are always "possibly present".
         assert!(chunk.may_contain_timestamp(1000));
         assert!(chunk.may_contain_timestamp(4000));
-        // Unseen timestamp: bloom may prune it. If pruned, range query must
-        // also return empty — which it does either way because it's not in
-        // the data.
         let _ = chunk.may_contain_timestamp(9999);
         assert!(chunk.query_range(9999, 9999).is_empty());
     }
-
-    // -----------------------------------------------------------------
-    // Columnar sealed-chunk layout v1 (PRD #850, Phase 1)
-    // -----------------------------------------------------------------
 
     #[test]
     fn seal_columnar_round_trips_points_value_for_value() {
@@ -1631,7 +1380,6 @@ mod tests {
 
     #[test]
     fn seal_chunk_with_config_routes_columnar_vs_row() {
-        // Columnar-flagged → ColumnBlock bytes.
         let mut columnar = TimeSeriesChunk::new("m", HashMap::new());
         for i in 0..50 {
             columnar.append(i * 1000, i as f64);
@@ -1649,7 +1397,6 @@ mod tests {
             SealedChunkStorage::Row => panic!("columnar flag must route to ColumnBlock writer"),
         }
 
-        // No config / columnar=false → row engine stays the default.
         let mut row = TimeSeriesChunk::new("m", HashMap::new());
         for i in 0..50 {
             row.append(i * 1000, i as f64);
@@ -1677,14 +1424,12 @@ mod tests {
     fn columnar_chunk_round_trips_through_durable_column_block_page() {
         use crate::storage::engine::{PageLocation, PageType, Pager};
 
-        // Build + seal a columnar chunk.
         let mut chunk = TimeSeriesChunk::new("mem.used", make_tags("srv1"));
         for i in 0..200u64 {
             chunk.append(1_000_000 + i * 60_000, 72.5 + (i as f64) * 0.1);
         }
         let block = chunk.seal_columnar(99, 3).expect("seal columnar");
 
-        // Emit a *durable* PageType::ColumnBlock page through a real Pager.
         let path = std::env::temp_dir().join(format!(
             "reddb-columnblock-{}-{}.rdb",
             std::process::id(),
@@ -1699,19 +1444,15 @@ mod tests {
         page.content_mut()[..block.len()].copy_from_slice(&block);
         pager.write_page(page_id, page).expect("write page");
 
-        // The discriminant a sealed chunk records in ChunkMeta.columnar_page.
         let loc = PageLocation::new(page_id, 0, block.len() as u32);
 
-        // Read it back from disk and decode by the recorded location.
         let read = pager.read_page(loc.page_id).expect("read page");
         assert_eq!(read.page_type().unwrap(), PageType::ColumnBlock);
         let start = loc.offset as usize;
         let stored = &read.content()[start..start + loc.length as usize];
         let points = points_from_column_block(stored).expect("decode page block");
 
-        // "Query the collection" end-to-end: same rows back, value-for-value.
         assert_eq!(points, chunk.points());
-        // And a range query over the reconstructed points matches the source.
         let reconstructed = {
             let mut c = TimeSeriesChunk::new("mem.used", make_tags("srv1"));
             for p in &points {
@@ -1729,12 +1470,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    // -----------------------------------------------------------------
-    // Sparse granule index + min/max skip (PRD #850, Phase 1 — #854)
-    // -----------------------------------------------------------------
-
-    /// Criterion 1: a sealed columnar chunk carries granule marks +
-    /// per-granule min/max in the footer, for both numeric columns.
     #[test]
     fn sealed_columnar_chunk_carries_granule_index_in_footer() {
         let mut chunk = TimeSeriesChunk::with_max_points("cpu.idle", make_tags("srv1"), 1000);
@@ -1752,9 +1487,8 @@ mod tests {
                 .as_ref()
                 .expect("both numeric columns carry a granule index");
             assert_eq!(gi.granule_size, 100);
-            assert_eq!(gi.granule_count(), 10); // 1000 / 100
+            assert_eq!(gi.granule_count(), 10);
             assert_eq!(gi.granules.len(), 10);
-            // Each mark has a real min/max (8-byte values).
             assert!(gi
                 .granules
                 .iter()
@@ -1762,12 +1496,9 @@ mod tests {
         }
     }
 
-    /// Criterion 2: a selective range query reads only the granules that
-    /// can match, and the pruning is observable (fewer granules scanned).
     #[test]
     fn range_query_prunes_non_matching_granules() {
         let mut chunk = TimeSeriesChunk::with_max_points("mem.used", make_tags("srv1"), 1000);
-        // Monotonic timestamps 0,10,20,… → granule g covers [g*1000, …].
         for i in 0..1000u64 {
             chunk.append(i * 10, i as f64);
         }
@@ -1775,8 +1506,6 @@ mod tests {
             .seal_columnar_with_granule_size(1, 0, 100)
             .expect("seal columnar");
 
-        // Window [2050, 2150] lands wholly inside the 3rd granule
-        // (rows 200..300 → ts 2000..2990).
         let scan = query_column_block_range(&block, 2_050, 2_150).expect("scan");
         assert_eq!(scan.granules_total, 10);
         assert!(
@@ -1786,19 +1515,16 @@ mod tests {
             scan.granules_total
         );
         assert_eq!(scan.granules_scanned, 1);
-        // ts 2050,2060,…,2150 (multiples of 10 in the window) → 11 points.
         assert_eq!(scan.points.len(), 11);
         assert!(scan
             .points
             .iter()
             .all(|p| p.timestamp_ns >= 2_050 && p.timestamp_ns <= 2_150));
-        // Points come back in timestamp order.
         assert!(scan
             .points
             .windows(2)
             .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns));
 
-        // A window past the end prunes everything.
         let empty = query_column_block_range(&block, 100_000, 200_000).expect("scan");
         assert_eq!(empty.granules_scanned, 0);
         assert!(empty.points.is_empty());
@@ -1815,8 +1541,6 @@ mod tests {
             .seal_columnar_with_granule_size(1, 0, 100)
             .expect("seal columnar");
         let frame = reddb_file::decode_column_block_frame(&original).expect("valid frame");
-        // Rebuild a checksummed frame with a non-decodable value stream. This
-        // shows whether the negative range scan decodes a column it cannot need.
         let parts: Vec<_> = frame
             .columns
             .iter()
@@ -1850,8 +1574,6 @@ mod tests {
         assert!(sum_column_block_range(&block, 0, 10).is_err());
         assert_eq!(sum_column_block_range(&block, 1_000, 9_000).unwrap(), None);
 
-        // An index that cannot cover the declared row count cannot justify
-        // skipping the streams: the regular decode must report the error.
         let incomplete = reddb_file::encode_column_block_frame(
             frame.chunk_id,
             frame.schema_ref,
@@ -1913,9 +1635,6 @@ mod tests {
         }
     }
 
-    /// Criterion 3: pruning NEVER drops a row that matches the predicate,
-    /// regardless of granule boundaries. The pruned scan must equal a full
-    /// scan filtered to the same window — as a multiset of points.
     fn sort_points(mut v: Vec<TimeSeriesPoint>) -> Vec<TimeSeriesPoint> {
         v.sort_by(|a, b| {
             a.timestamp_ns
@@ -1950,8 +1669,6 @@ mod tests {
 
             let scan = query_column_block_range(&block, start, end).expect("pruned scan");
 
-            // Reference: full decode, filtered to the window. seal() sorted
-            // the points, so this is the ground-truth match set.
             let expected: Vec<TimeSeriesPoint> = points_from_column_block(&block)
                 .expect("full decode")
                 .into_iter()
@@ -1970,9 +1687,6 @@ mod tests {
 
     #[test]
     fn value_eq_pruning_skips_granules_via_bloom() {
-        // 300 rows, 4 distinct value levels cycling, 50 rows/granule → the
-        // timestamps are monotonic but values repeat, so min/max can't prune
-        // equality — the bloom does. A value that appears keeps ≥1 granule.
         let mut chunk = TimeSeriesChunk::with_max_points("m", HashMap::new(), 512);
         for i in 0..300u64 {
             chunk.append(1_000 + i * 10, (i % 4) as f64 * 100.0);
@@ -1981,16 +1695,11 @@ mod tests {
             .seal_columnar_with_granule_size(1, 0, 50)
             .expect("seal columnar");
 
-        // 300/50 = 6 granules. Value 300.0 (i%4==3) appears in every granule
-        // (each 50-row span covers a full 0..4 cycle), so all survive but the
-        // pruner still returns exactly the matching rows.
         let hit = query_column_block_value_eq(&block, 300.0).expect("scan");
         assert_eq!(hit.granules_total, 6);
         assert!(hit.points.iter().all(|p| p.value == 300.0));
         assert_eq!(hit.points.len(), 300 / 4);
 
-        // A value never written must be definitely absent — the bloom should
-        // prune most granules and the result is empty.
         let miss = query_column_block_value_eq(&block, 12_345.0).expect("scan");
         assert!(miss.points.is_empty());
         assert!(
@@ -2002,11 +1711,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
-        /// Criterion 1 + 2: equality pruning over the value column's bloom
-        /// returns EXACTLY the rows whose value equals the target — never
-        /// dropping a match (the bloom has no false negatives) and never
-        /// inventing one. Proven against a full-scan reference, through the
-        /// real seal→serialize→read path.
         #[test]
         fn value_eq_pruning_never_drops_a_matching_row(
             rows in prop::collection::vec(
@@ -2026,7 +1730,6 @@ mod tests {
 
             let scan = query_column_block_value_eq(&block, target).expect("pruned scan");
 
-            // Reference: full decode, filtered to value == target.
             let expected: Vec<TimeSeriesPoint> = points_from_column_block(&block)
                 .expect("full decode")
                 .into_iter()
@@ -2046,7 +1749,6 @@ mod tests {
     #[test]
     fn test_chunk_compression_ratio() {
         let mut chunk = TimeSeriesChunk::new("regular", HashMap::new());
-        // Regular 1-second intervals with similar values → compresses well
         for i in 0..100 {
             chunk.append(
                 1_000_000_000 + i * 1_000_000_000,
@@ -2056,7 +1758,6 @@ mod tests {
         chunk.seal();
 
         let ratio = chunk.compression_ratio().unwrap();
-        // Compressed data stored alongside raw, so ratio is of compressed vs raw
         assert!(ratio > 0.0);
         assert!(ratio <= 1.0);
     }
@@ -2255,7 +1956,6 @@ mod tests {
                 _ => {}
             }
 
-            // Flip 1 bit in the middle of the RDCC frame: BOTH paths must reject via CRC.
             let mid = block_bytes.len() / 2;
             block_bytes[mid] ^= 1;
             assert!(matches!(
@@ -2279,11 +1979,9 @@ mod tests {
 
     #[test]
     fn clock_schedule_proof_extreme_edges_and_sparse_rejection() {
-        // Empty & unsorted rejected.
         assert!(ClockScheduleProof::infer_from_sorted(&[]).is_none());
         assert!(ClockScheduleProof::infer_from_sorted(&[20, 10, 30]).is_none());
 
-        // Single-row edge at 0 and u64::MAX.
         let p0 = ClockScheduleProof::infer_from_sorted(&[0]).expect("single 0");
         assert_eq!(p0.early_bits_bytes(), 0);
         assert_eq!(p0.count_inclusive(0, 0), Some(1));
@@ -2294,13 +1992,11 @@ mod tests {
         assert_eq!(pmax.count_inclusive(0, u64::MAX - 1), Some(0));
         assert_eq!(pmax.count_inclusive(0, u64::MAX), Some(1));
 
-        // Near u64::MAX multi-row regular cadence (no i128/u64 overflow).
         let near_max = [u64::MAX - 2000, u64::MAX - 1000, u64::MAX];
         let p_near = ClockScheduleProof::infer_from_sorted(&near_max).expect("near max");
         assert_eq!(p_near.count_inclusive(u64::MAX - 1000, u64::MAX), Some(2));
         assert_eq!(p_near.count_inclusive(u64::MAX, u64::MAX - 1), Some(0));
 
-        // Sparse exponential gaps rejected cleanly.
         let sparse = [1u64, 10, 100, 1_000, 10_000, 100_000];
         assert!(ClockScheduleProof::infer_from_sorted(&sparse).is_none());
     }
@@ -2308,7 +2004,7 @@ mod tests {
     #[test]
     fn clock_schedule_proof_multi_device_constant_multiplicity_and_irregular_rejection() {
         let origin = 1_700_000_000_000_000_000u64;
-        let period = 100_000_000u64; // 100ms
+        let period = 100_000_000u64;
         let ticks = 100usize;
         let devices = 10usize;
 
@@ -2379,7 +2075,6 @@ mod tests {
                 "{mode} expected >= 78 proof resolutions, got {resolved}"
             );
 
-            // Single-bit corruption must still be rejected by frame CRC32.
             let mid = block_bytes.len() / 2;
             block_bytes[mid] ^= 1;
             assert!(matches!(
@@ -2394,7 +2089,6 @@ mod tests {
             ));
         }
 
-        // Single-tick multi-device constant multiplicity.
         let single_tick = vec![origin; 16];
         let p_single =
             ClockScheduleProof::infer_from_sorted(&single_tick).expect("single-tick multi");
@@ -2403,7 +2097,6 @@ mod tests {
         assert_eq!(p_single.count_inclusive(origin, origin), Some(16));
         assert_eq!(p_single.count_inclusive(0, origin - 1), Some(0));
 
-        // Irregular multiplicity (one tick has 9 rows instead of 10) must be rejected cleanly.
         let mut irregular = Vec::new();
         for i in 0..10u64 {
             let count = if i == 5 { 9 } else { 10 };
@@ -2413,7 +2106,6 @@ mod tests {
         }
         assert!(ClockScheduleProof::infer_from_sorted(&irregular).is_none());
 
-        // Tail tick with an extra row (divisible total length but uneven buckets) rejected.
         let mut uneven = Vec::new();
         for i in 0..6u64 {
             let count = match i {

@@ -1,22 +1,3 @@
-//! Issue #808 / PRD #750 (750d) — `/query/stream` cancellation + tombstone.
-//!
-//! Fourth tracer-bullet of the #750 split: explicit cancellation and
-//! disconnect handling for long-running reads. These tests pin the wire
-//! contract end-to-end through `RedDBServer` over real HTTP:
-//!
-//!   1. `POST /query/stream/cancel` with a cursor token (same tenant +
-//!      principal) returns `200 {"ok":true,"status":"cancelled"}` and
-//!      tombstones the cursor.
-//!   2. Resuming a cancelled cursor is refused to its owner with
-//!      `409 cursor_cancelled` — distinct from expiry (410) and
-//!      unknown/foreign (404).
-//!   3. A cancel for a token owned by a different tenant is masked as
-//!      `404 cursor_not_found` (no existence leak) and leaves the rightful
-//!      owner's cursor resumable.
-//!   4. An unknown token cancels to `404 cursor_not_found`.
-//!   5. A body without a cursor is refused with `400 cursor_required`.
-//!   6. Cancel is idempotent — a second cancel still returns `200`.
-
 use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -83,7 +64,6 @@ fn request_raw(
     out
 }
 
-/// Buffered request returning `(status, body)`.
 fn request_collect(
     addr: std::net::SocketAddr,
     method: &str,
@@ -191,7 +171,6 @@ const TENANT_ACME: (&str, &str) = ("x-reddb-tenant", "acme");
 const TENANT_EVIL: (&str, &str) = ("x-reddb-tenant", "evil-corp");
 const PRINCIPAL_ALICE: (&str, &str) = ("Authorization", "Bearer alice-token");
 
-/// Open a fresh stream as acme/alice and return its cursor token.
 fn open_cursor(addr: std::net::SocketAddr) -> String {
     let raw = post_stream(
         addr,
@@ -212,7 +191,6 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
     seed_users(h.addr);
     let token = open_cursor(h.addr);
 
-    // Cancel under the owning scope — structured 200.
     let (status, body) = post_cancel(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -224,7 +202,6 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
         "cancel envelope: {body}"
     );
 
-    // Resuming a tombstoned cursor is refused with a dedicated reason.
     let (status, body) = request_collect(
         h.addr,
         "POST",
@@ -258,7 +235,6 @@ fn cancel_from_a_different_tenant_is_masked_and_owner_unaffected() {
     seed_users(h.addr);
     let token = open_cursor(h.addr);
 
-    // A foreign tenant cannot cancel — masked identically to unknown.
     let (status, body) = post_cancel(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -270,7 +246,6 @@ fn cancel_from_a_different_tenant_is_masked_and_owner_unaffected() {
         "no existence leak: {body}"
     );
 
-    // The rightful owner's cursor is untouched — still resumable.
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),

@@ -1,10 +1,3 @@
-//! Advisory locks end-to-end tests (T6 / PG gap item #8b).
-//!
-//! Exercises `pg_try_advisory_lock`, `pg_advisory_unlock`,
-//! `pg_advisory_unlock_all` via SQL. `pg_advisory_lock` (blocking)
-//! has its own threaded test that covers contention across two
-//! simulated connections.
-
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -44,7 +37,6 @@ fn try_advisory_lock_succeeds_then_blocks_other_conn() {
         eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"),
         "first conn acquires"
     );
-    // Re-entrant on same conn.
     assert!(
         eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"),
         "same conn is reentrant"
@@ -104,7 +96,6 @@ fn unlock_all_drops_every_held_lock() {
         other => panic!("expected integer count, got {other:?}"),
     }
 
-    // And another conn can now take them.
     set_current_connection_id(702);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(10)"));
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(20)"));
@@ -120,16 +111,12 @@ fn blocking_advisory_lock_waits_for_release() {
     set_current_connection_id(801);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(99)"));
 
-    // Spawn a thread that pins conn 802 and calls the blocking
-    // variant. It should hang until the main thread unlocks.
     let rt_c = Arc::clone(&rt);
     let handle = thread::spawn(move || {
         set_current_connection_id(802);
-        // Blocks inside pg_advisory_lock until 801 releases.
         let _ = rt_c
             .execute_query("SELECT pg_advisory_lock(99)")
             .expect("blocking acquire");
-        // Confirm we now own it.
         let owned = rt_c
             .execute_query("SELECT pg_advisory_unlock(99)")
             .expect("unlock after acquire");
@@ -140,9 +127,7 @@ fn blocking_advisory_lock_waits_for_release() {
         worker_owned
     });
 
-    // Give the worker some time to enter pg_advisory_lock.
     thread::sleep(Duration::from_millis(100));
-    // Release on main; worker should proceed.
     set_current_connection_id(801);
     assert!(eval_bool(&rt, "SELECT pg_advisory_unlock(99)"));
 

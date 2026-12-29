@@ -1,5 +1,3 @@
-//! Native entity-value bytes, relocated from the server without changing tags,
-//! little-endian fields, varints, compression threshold or compression level.
 use crate::embedded::{RdbFileError, RdbFileResult};
 use crate::native_store::write_native_varu32 as write_varu32;
 use reddb_types::Value;
@@ -31,10 +29,6 @@ fn write_compressed_native_bytes_oneshot(
     false
 }
 
-/// Compress `src` at Zstd level 3 using a reusable thread-local `Compressor`
-/// and bounded scratch buffer on native targets, avoiding per-value `ZSTD_CCtx`
-/// allocation/free overhead while producing byte-for-byte identical frames to
-/// `zstd::bulk::compress(src, 3)`.
 #[cfg(not(target_family = "wasm"))]
 fn write_compressed_native_bytes(buf: &mut Vec<u8>, compressed_tag: u8, src: &[u8]) -> bool {
     use std::cell::RefCell;
@@ -98,8 +92,6 @@ fn invalid(error: impl std::fmt::Display) -> RdbFileError {
     RdbFileError::InvalidOperation(error.to_string())
 }
 
-/// Conservative accounting of allocations retained during one native decode.
-/// Hosts reserve this allowance in their global scratch pool before decoding.
 #[derive(Debug)]
 pub struct DecodeBudget {
     pub limit_bytes: usize,
@@ -144,8 +136,6 @@ impl DecodeBudget {
         if count == 0 {
             return Ok(());
         }
-        // Hash table capacity, controls, alignment and growth overlap. Admission
-        // precedes allocation; count alone underestimates small/null values.
         let bytes = count
             .max(2)
             .checked_next_power_of_two()
@@ -160,8 +150,6 @@ impl DecodeBudget {
     }
 }
 
-/// Zero-allocation borrowed scalar group key decoded straight from a B-tree
-/// leaf slice for streaming `GROUP BY` projection (`B-35c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BorrowedGroupValue<'a> {
     Null,
@@ -174,18 +162,15 @@ pub enum BorrowedGroupValue<'a> {
     Unsupported,
 }
 
-/// A stored number with its own type, read without heap allocation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BorrowedNumber {
     Null,
     Int(i64),
     BigInt(i64),
     Float(f64),
-    /// Anything else, including unsigned integers and decimals.
     Other,
 }
 
-/// Checked cursor shared by value decoding and the logical entity adapter.
 pub struct NativeReader<'a, 'p> {
     data: &'a [u8],
     reference_names: &'a [u8],
@@ -248,7 +233,6 @@ impl<'a, 'p> NativeReader<'a, 'p> {
         } else {
             self.owned_bytes()?
         };
-        // Text's shared owned representation may coexist with this Vec/String.
         self.reserve_bytes(bytes.len().saturating_add(2 * std::mem::size_of::<usize>()))?;
         Ok(Value::text(String::from_utf8(bytes).map_err(invalid)?))
     }
@@ -314,8 +298,6 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     pub fn string(&mut self) -> RdbFileResult<String> {
         String::from_utf8(self.owned_bytes()?).map_err(invalid)
     }
-    /// Read a name interned in the record's `RER2` reference vocabulary via a
-    /// varu32 byte offset, charging `DecodeBudget` identically to an inline string.
     pub fn reference_name(&mut self) -> RdbFileResult<&'a str> {
         let mut at = self.variable_u32()? as usize;
         let bytes = NativeReader::new(self.reference_names, &mut at).bytes()?;
@@ -328,16 +310,11 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     pub fn str_slice(&mut self) -> RdbFileResult<&'a str> {
         std::str::from_utf8(self.bytes()?).map_err(invalid)
     }
-    /// Skip one native value in place without allocating or decompressing
-    /// unused columns during projected streaming scans.
     #[inline]
     pub fn skip_value(&mut self) -> RdbFileResult<()> {
         let tag = self.byte()?;
         self.skip_value_after_tag(tag)
     }
-    /// Read a native value directly as the `f64` consumed by `SUM`/`AVG`
-    /// (`aggregate_value_to_f64`), skipping non-numeric values with zero heap
-    /// allocations.
     #[inline]
     pub fn read_aggregate_f64(&mut self) -> RdbFileResult<Option<f64>> {
         let tag = self.byte()?;
@@ -361,7 +338,6 @@ impl<'a, 'p> NativeReader<'a, 'p> {
             }
         }
     }
-    /// Read a native integer or float without losing its type.
     #[inline]
     pub fn read_number(&mut self) -> RdbFileResult<BorrowedNumber> {
         let tag = self.byte()?;
@@ -385,10 +361,6 @@ impl<'a, 'p> NativeReader<'a, 'p> {
             }
         }
     }
-    /// Read a native value directly into a borrowed group key without heap
-    /// allocation. Compressed text (`0x85`) and non-scalar types are skipped
-    /// and returned as [`BorrowedGroupValue::Unsupported`] so callers fall back
-    /// to full decoding seamlessly.
     #[inline]
     pub fn read_borrowed_group_value(&mut self) -> RdbFileResult<BorrowedGroupValue<'a>> {
         let tag = self.byte()?;
@@ -614,8 +586,6 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     }
 }
 
-/// Read one native value. Arrays use an explicit stack, retaining the same bytes
-/// without consuming the host call stack on deeply nested persisted values.
 pub fn read_native_value(data: &[u8], position: &mut usize) -> RdbFileResult<Value> {
     read_native_value_from_reader(&mut NativeReader::new(data, position))
 }
@@ -761,7 +731,6 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
     })
 }
 
-/// Append a value using the native writer's original byte layout and TOAST policy.
 pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
     use std::net::IpAddr;
 
@@ -784,9 +753,6 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             buf.extend_from_slice(&f.to_le_bytes());
         }
         Value::Text(s) => {
-            // C3 TOAST: compress Text values >= 2 KiB with zstd level 3.
-            // Type 0x85 = compressed Text; type 5 = uncompressed (existing).
-            // Layout for 0x85: [0x85][orig_len: varuint][comp_len: varuint][compressed bytes]
             if s.len() >= NATIVE_COMPRESS_THRESHOLD
                 && write_compressed_native_bytes(buf, 0x85, s.as_bytes())
             {
@@ -797,8 +763,6 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             buf.extend_from_slice(s.as_bytes());
         }
         Value::Blob(bytes) => {
-            // C3 TOAST: compress Blob values >= 2 KiB with zstd level 3.
-            // Type 0x86 = compressed Blob; type 6 = uncompressed (existing).
             if bytes.len() >= NATIVE_COMPRESS_THRESHOLD
                 && write_compressed_native_bytes(buf, 0x86, bytes.as_slice())
             {
@@ -1047,7 +1011,6 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
     }
 }
 
-/// Mandatory paged-file capabilities needed to decode this declared type.
 pub fn required_file_capabilities_for_data_type(data_type: reddb_types::DataType) -> u64 {
     match data_type {
         reddb_types::DataType::Temperature => crate::FILE_CAPABILITY_TEMPERATURE,
@@ -1060,7 +1023,6 @@ pub fn required_file_capabilities_for_data_type(data_type: reddb_types::DataType
     }
 }
 
-/// Mandatory paged-file capabilities needed to decode this value.
 pub fn required_file_capabilities(value: &Value) -> u64 {
     match value {
         Value::Cron(_) => required_file_capabilities_for_data_type(reddb_types::DataType::Cron),
@@ -1078,7 +1040,6 @@ pub fn required_file_capabilities(value: &Value) -> u64 {
     }
 }
 
-/// Decode under an explicit allowance for expanded native values.
 pub fn read_native_value_with_budget(
     data: &[u8],
     position: &mut usize,
@@ -1338,7 +1299,7 @@ mod skip_and_project_tests {
         fn build_payload(seed: usize) -> Value {
             let sizes = [0, 32, 2047, 2048, 2049, 4096, 8192, 16384];
             let len = if seed == 777 {
-                300 * 1024 // exercises scratch cap shrink (> 256 KiB)
+                300 * 1024
             } else {
                 sizes[seed % sizes.len()] + (seed % 19)
             };
@@ -1353,7 +1314,6 @@ mod skip_and_project_tests {
             };
             match seed % 5 {
                 0 => {
-                    // Structured repetitive ASCII JSON-like text (highly compressible).
                     let pattern = format!("{{\"row\":{seed},\"region\":\"us-east-1\",\"payload\":\"abcdefghij0123456789\"}}");
                     let mut s = String::with_capacity(len);
                     while s.len() < len {
@@ -1363,7 +1323,6 @@ mod skip_and_project_tests {
                     Value::text(s)
                 }
                 1 => {
-                    // Multi-byte UTF-8 text (compressible).
                     let pattern = format!("row-{seed}-café-東京-🚀-");
                     let mut s = String::with_capacity(len + 16);
                     while s.len() < len {
@@ -1372,7 +1331,6 @@ mod skip_and_project_tests {
                     Value::text(s)
                 }
                 2 => {
-                    // High-entropy printable ASCII text (incompressible / borderline).
                     let mut s = String::with_capacity(len);
                     for _ in 0..len {
                         s.push((0x20 + (next_byte() % 95)) as char);
@@ -1380,7 +1338,6 @@ mod skip_and_project_tests {
                     Value::text(s)
                 }
                 3 => {
-                    // Structured binary blob (compressible).
                     let mut b = Vec::with_capacity(len);
                     for i in 0..len {
                         b.push(((i / 4 + seed) & 0x3F) as u8);
@@ -1388,7 +1345,6 @@ mod skip_and_project_tests {
                     Value::Blob(b)
                 }
                 _ => {
-                    // Incompressible random PRNG blob (must take uncompressed fallback).
                     let mut b = Vec::with_capacity(len);
                     for _ in 0..len {
                         b.push(next_byte());
@@ -1424,7 +1380,6 @@ mod skip_and_project_tests {
         assert!(compressed_hits > 400, "expected compressed payloads");
         assert!(uncompressed_hits > 200, "expected uncompressed payloads");
 
-        // Multi-threaded isolation check: 4 concurrent threads compressing independently.
         std::thread::scope(|scope| {
             for tid in 0..4usize {
                 scope.spawn(move || {

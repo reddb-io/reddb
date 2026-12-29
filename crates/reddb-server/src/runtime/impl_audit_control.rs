@@ -1,14 +1,3 @@
-//! Runtime query-audit + control-event emission.
-//!
-//! Extracted verbatim from `impl_core.rs` (impl_core slice 7/10, issue #1628).
-//! Houses the query-audit planning helpers and the control-event ledger
-//! emission family:
-//!
-//! - **Free helpers** — `query_audit_plan`, `collect_query_audit_collections`,
-//!   `push_query_audit_collection`, `query_control_event_specs`,
-//!   `control_event_outcome_for_error`.
-//! - **Methods** — `emit_control_event`, `policy_mutation_control_ctx`,
-//!   `emit_query_audit`.
 use super::execution_context::{
     caller_account, current_auth_identity, current_connection_id, current_tenant,
 };

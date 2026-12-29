@@ -164,8 +164,6 @@ fn recover_pending_double_write_repairs_only_the_staged_copy() {
         reddb_file::file_format::DwbPhase::Preparing,
         reddb_file::file_format::DwbPhase::Consumed,
     ] {
-        // A crash can interrupt staging before homes are eligible, or clearing
-        // after both Consumed headers. Neither phase may replay partial bytes.
         let mut interrupted = before.clone();
         let offset = root as usize * 16384;
         interrupted[offset..offset + 16384].copy_from_slice(page.as_bytes());
@@ -433,7 +431,6 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
         String::from_utf8_lossy(&child.stderr)
     );
     let wal = reddb_file::unified_wal_path(&source);
-    // Versions up to v1.62.24 wrote this record for each vector as well.
     let id = String::from_utf8_lossy(&child.stdout)
         .split("vector-id=")
         .nth(1)
@@ -465,8 +462,6 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
         assert!(records.iter().any(|record| matches!(record, reddb_server::storage::wal::WalRecord::ProbabilisticDelta { kind: found, operation: 1, .. } if *found == kind)), "kind {kind}");
     }
     let snapshot = reddb_file::support_dir_for(&source).join("snapshots/embeddings.tv");
-    // Synthesize a legacy empty cache so recovery still validates and retires
-    // old derived artifacts, although new runtimes no longer publish them.
     assert!(!snapshot.exists());
     std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
     reddb_file::write_turboquant_snapshot(&snapshot, 2, 0x7155_8807_FED4_2913, 0, &[]).unwrap();
@@ -588,8 +583,6 @@ fn recover_interrupted_engine_checkpoint_from_committed_wal() {
         obsolete_page.set_cell_count(0);
         obsolete_page.update_checksum();
         let mut latest_page = page.clone();
-        // The content is the published generation; only its stale checksum
-        // needs refreshing during physical redo.
         latest_page.as_bytes_mut()[28] ^= 1;
         assert!(
             latest_page.verify_checksum().is_err(),
@@ -642,7 +635,6 @@ fn recover_interrupted_engine_checkpoint_from_committed_wal() {
     assert_eq!(std::fs::read(&source).unwrap(), before);
     assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
     assert_recovered_fixture(&output.join("source.rdb"));
-    // An older DWB image must be applied before the newer committed WAL image.
     let mut combined = before.clone();
     let mut old_page = page.clone();
     old_page.set_cell_count(0);
@@ -695,8 +687,6 @@ fn recover_interrupted_engine_checkpoint_from_committed_wal() {
     assert_eq!(std::fs::read(&wal).unwrap(), truncated);
 }
 
-// Prepare an interrupted physical redo with independently published authority
-// for its replacement image. A bare WAL image cannot redefine a sealed tree.
 fn restore_fixture_home(path: &std::path::Path, page: &Page) {
     use std::io::{Seek, SeekFrom, Write};
     let mut file = std::fs::OpenOptions::new()
@@ -1805,7 +1795,6 @@ fn interrupted_wal_copy_does_not_publish_or_modify_source() {
 
 fn fixture(path: &std::path::Path) {
     let pager = Arc::new(Pager::open_default(path).expect("new pager"));
-    // Reproduce abandoned allocations below the live root, not just a free tail.
     for _ in 0..512 {
         let page = pager
             .allocate_page(PageType::Overflow)
@@ -1843,7 +1832,6 @@ fn system_collection_aliases_persist_under_canonical_names_without_renaming_user
     let source = directory.path().join("names.rdb");
     let names = [
         ("red_index_registry", "red.index.registry"),
-        // Retired spelling: no longer mapped, so it persists under its own name.
         ("red_config", "red_config"),
         ("red_queue_meta", "red.queue.meta"),
         ("red.timeseries.meta", "red.timeseries.meta"),
@@ -3305,7 +3293,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
         }
     }
 
-    // A damaged operational manifest must not be copied as if it were verified.
     let manifest = source
         .with_file_name("source.rdb.ops")
         .join("manifest.json");
@@ -3329,7 +3316,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     assert!(!rejected.exists());
     std::fs::write(&manifest, manifest_bytes).unwrap();
 
-    // A valid page paired with the wrong published digest is also unsafe.
     let pager = Pager::open(
         &source,
         PagerConfig {
@@ -3362,9 +3348,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     pager.sync().unwrap();
     drop(pager);
 
-    // Older versions lost such pages in a kill (B-1000): blocks that were
-    // written, and none of the rows names them, and pages from the free list
-    // that still have the content of a dropped table.
     let pager = Pager::open(
         &source,
         PagerConfig {
@@ -3391,7 +3374,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     assert!(saved.contains("\"lost_pages\":4"), "{saved}");
     let checked = scrub_paged(&recovered.join("source.rdb")).expect("scrub");
     assert_eq!(checked.unclassified_pages, 0);
-    // Every row is there, with the same values, and no other one.
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(recovered.join("source.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
@@ -3423,8 +3405,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     runtime.graceful_shutdown(false).expect("close");
     drop(runtime);
 
-    // With a damaged tree of rows, a page without an owner can be a part of a
-    // row that can't be read. Then nothing is left out and nothing is written.
     let intact = std::fs::read(&source).unwrap();
     damage_page(&source, rows_root);
     let damaged_rows = std::fs::read(&source).unwrap();
@@ -3435,7 +3415,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     assert_eq!(std::fs::read(&source).unwrap(), damaged_rows);
     std::fs::write(&source, &intact).unwrap();
 
-    // An allocation with unknown ownership must not be silently discarded.
     let pager = Pager::open(
         &source,
         PagerConfig {
@@ -3455,8 +3434,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     assert!(!rejected.join("source.rdb").exists());
     assert_eq!(std::fs::read(&source).unwrap(), unclassified);
 
-    // A second damaged authority must not be silently repaired or omitted
-    // from a report that only describes index recovery.
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -3582,8 +3559,6 @@ fn salvage_rebuilds_valid_crc_indexes_only_with_intact_generation_authority() {
                 .expect("checkpoint rebuilt indexes");
         }
 
-        // Corrupting the independent map cannot turn it into permission to
-        // discard unknown pages, even when both page CRCs remain valid.
         let proof_root = proofs[&root].reference.page_id;
         let mut proof_page = pager.read_page(proof_root).expect("proof node");
         proof_page.as_bytes_mut()[100] ^= 1;
@@ -3808,9 +3783,6 @@ fn compact_repeat_has_stable_size() {
     let repeated = compact_paged(&first.join("source.rdb"), &second).expect("repeated compaction");
     assert_eq!(report.destination_bytes, repeated.destination_bytes);
     assert_eq!(report.records, repeated.records);
-    // st_blocks includes filesystem extent metadata: the same dense file can
-    // occupy different block counts on a fragmented filesystem. Require exact
-    // database size/record stability above, and actual space reclamation here.
     for compacted in [&report, &repeated] {
         if let (Some(original), Some(allocated)) = (
             report.source_allocated_bytes,
@@ -4067,8 +4039,6 @@ fn compact_repairs_historical_backlinks_but_refuses_forward_omissions() {
             let tree = BTree::with_root(Arc::clone(&pager), root.root_page);
             let leaves = structural_leaves(&pager, &tree);
             assert!(leaves.len() > 3);
-            // Historical split: A -> B -> C is intact, but C still points to A.
-            // A forward skip must instead fail, even if the leaf checksums pass.
             let (id, offset, link) = if forward {
                 (leaves[0], 4, leaves[2])
             } else {

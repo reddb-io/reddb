@@ -1,38 +1,22 @@
-//! DiskSpaceMonitor — edge-triggered disk space watchdog.
-//!
-//! Linux: opens a fanotify group watching FAN_CLOSE_WRITE on the
-//! data directory's mount point. Every write event triggers a
-//! statvfs check; if used% ≥ threshold and the debounce window has
-//! cleared, emits OperatorEvent::DiskSpaceCritical. Falls back to
-//! polling when fanotify_init returns EPERM (unprivileged container).
-//!
-//! Non-Linux: polls via a tokio timer at POLL_INTERVAL.
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::telemetry::operator_event::OperatorEvent;
 
-/// Debounce window: don't re-emit within this duration after the last emit.
 const DEBOUNCE: Duration = Duration::from_secs(30);
 
-/// Poll interval for the non-fanotify fallback path (non-Linux or EPERM).
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Emit when used% is at least this. The key can change while the server runs.
 pub const CRITICAL_PCT_KEY: &str = "disk_space.critical_pct";
 pub const DEFAULT_CRITICAL_PCT: u64 = 90;
 
-/// Reads the threshold as configured now.
 type CriticalPct = dyn Fn() -> u64 + Send + Sync;
 
-/// Background disk-space watchdog. Spawn with [`DiskSpaceMonitor::spawn`].
 pub struct DiskSpaceMonitor {
     path: PathBuf,
     critical_pct: Box<CriticalPct>,
 }
 
-/// The threshold for the next check, 1–99.
 fn threshold(critical_pct: &CriticalPct) -> u8 {
     critical_pct().clamp(1, 99) as u8
 }
@@ -48,10 +32,6 @@ impl DiskSpaceMonitor {
         }
     }
 
-    /// Spawn the monitor as detached background work. When the caller is inside
-    /// a Tokio runtime this uses that runtime; otherwise it creates a small
-    /// current-thread runtime for the monitor. The monitor is expected to live
-    /// for the full server lifetime, so no cancellation handle is exposed.
     pub fn spawn(self) {
         let path = self.path;
         let critical_pct = self.critical_pct;
@@ -80,17 +60,10 @@ async fn run(path: PathBuf, critical_pct: Box<CriticalPct>) {
         if run_fanotify(&path, &*critical_pct).await {
             return;
         }
-        // fanotify failed (EPERM / unsupported kernel) — fall through to poll.
     }
     run_poll(&path, &*critical_pct).await;
 }
 
-// ---------------------------------------------------------------------------
-// Shared: check disk usage and conditionally emit
-// ---------------------------------------------------------------------------
-
-/// Returns `true` if used% ≥ `critical_pct` and the event was (or would be)
-/// emitted. `last_emit` is updated on each actual emission.
 fn check(path: &Path, critical_pct: u8, last_emit: &mut Option<Instant>) -> bool {
     let (free, total) = match disk_free_total(path) {
         Some(pair) => pair,
@@ -130,10 +103,6 @@ fn disk_free_total(path: &Path) -> Option<(u64, u64)> {
     Some((free, total))
 }
 
-// ---------------------------------------------------------------------------
-// Linux: fanotify path
-// ---------------------------------------------------------------------------
-
 #[cfg(target_os = "linux")]
 async fn run_fanotify(path: &Path, critical_pct: &CriticalPct) -> bool {
     match FanotifyWatcher::open(path) {
@@ -157,7 +126,6 @@ impl FanotifyWatcher {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
 
-        // FAN_CLOEXEC | FAN_CLASS_NOTIF
         let fd = unsafe {
             libc::fanotify_init(
                 libc::FAN_CLOEXEC | libc::FAN_CLASS_NOTIF,
@@ -176,7 +144,6 @@ impl FanotifyWatcher {
             }
         };
 
-        // Watch FAN_CLOSE_WRITE on the directory (mark the mount).
         let rc = unsafe {
             libc::fanotify_mark(
                 fd,
@@ -194,8 +161,6 @@ impl FanotifyWatcher {
         Ok(Self { fd })
     }
 
-    /// Block-read fanotify events using a background blocking thread so the
-    /// tokio executor doesn't stall. Each event wakes a check.
     async fn run_loop(
         &self,
         path: &Path,
@@ -205,11 +170,8 @@ impl FanotifyWatcher {
         let fd = self.fd;
         let path = path.to_path_buf();
 
-        // Channel: blocking reader → async checker.
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(64);
 
-        // Blocking thread reads fanotify events. It doesn't need the
-        // event data — the occurrence is enough to trigger a statvfs check.
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
@@ -217,7 +179,6 @@ impl FanotifyWatcher {
                 if n <= 0 {
                     break;
                 }
-                // If receiver is gone, stop.
                 if tx.blocking_send(()).is_err() {
                     break;
                 }
@@ -237,10 +198,6 @@ impl Drop for FanotifyWatcher {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Polling fallback (non-Linux or when fanotify is unavailable)
-// ---------------------------------------------------------------------------
-
 async fn run_poll(path: &Path, critical_pct: &CriticalPct) {
     let mut last_emit: Option<Instant> = None;
     let mut interval = tokio::time::interval(POLL_INTERVAL);
@@ -251,10 +208,6 @@ async fn run_poll(path: &Path, critical_pct: &CriticalPct) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,14 +215,9 @@ mod tests {
 
     #[test]
     fn check_no_emit_below_threshold() {
-        // Tmp dir exists, so disk_free_total returns real values. With a 99%
-        // threshold on a host that isn't completely full this should be false.
         let path = std::env::temp_dir();
         let mut last: Option<Instant> = None;
-        // threshold=99 → only fires when disk is ≥99% full, extremely unlikely
         let fired = check(&path, 99, &mut last);
-        // We can't assert false in CI (disk could be full), but last_emit
-        // shouldn't advance unless fired.
         if !fired {
             assert!(last.is_none());
         }
@@ -292,8 +240,6 @@ mod tests {
     #[test]
     fn debounce_suppresses_second_emit() {
         let temp = tempfile::tempdir().unwrap();
-        // A zero threshold here forces the critical branch regardless of
-        // free space. The return value reports pressure, not event emission.
         let mut last = None;
         assert!(check(temp.path(), 0, &mut last));
         let first = last.expect("first emission");

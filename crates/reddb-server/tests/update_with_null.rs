@@ -1,6 +1,3 @@
-//! An expression with a `NULL` operand is `NULL`. An `UPDATE` stores that, and
-//! doesn't fail for the other rows (B-731).
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -55,14 +52,11 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> Vec<(Value, Value)> {
     rows
 }
 
-/// Without quotes: the table keeps every result in a `TEXT` column.
 fn text(rows: &[(Value, Value)]) -> Vec<String> {
     let line = |(id, v): &(Value, Value)| format!("{id} {v}").replace("'", "");
     rows.iter().map(line).collect()
 }
 
-/// Row 1 has every value, row 2 has `NULL`, and row 3 lacks the fields where a
-/// collection allows that.
 fn fill(runtime: &RedDBRuntime, kind: &str) {
     let sql: &[&str] = match kind {
         "table" => &[
@@ -107,7 +101,6 @@ fn an_update_stores_what_a_select_shows() {
             assert_eq!(text(&stored), text(&shown), "{case}");
             assert_eq!(text(&returned), text(&shown), "{case}");
             for (id, value) in &stored[1..] {
-                // `CONCAT` leaves out what is `NULL`.
                 let null = !expr.contains("COALESCE") && !expr.contains("CONCAT(");
                 assert_eq!(value.is_null(), null, "{case}, row {id}: {value:?}");
             }
@@ -166,7 +159,6 @@ fn insert_select_and_on_conflict_store_null_too() {
     assert_eq!(text(&run(&runtime, all)), ["1 NULL", "2 NULL", "3 NULL"]);
 }
 
-/// Everything else without a value is still an error, and changes no row.
 #[test]
 fn other_errors_and_not_null_still_refuse_the_update() {
     let runtime = runtime();

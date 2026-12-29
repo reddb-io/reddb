@@ -1,34 +1,3 @@
-//! Issue #792 — Analytics v0 end-to-end smoke: raw collections → metric
-//! descriptors → SLO.
-//!
-//! This smoke walks the whole v0 catalog story in one runtime, exactly as a
-//! user adopting Analytics v0 would, and pins that it is *descriptor/catalog*
-//! behaviour only — no derived-metric output is ever computed:
-//!
-//!   1. Ordinary RedDB collections hold the raw data (a plain `events` table
-//!      and an `http_requests` table). These are normal collections, writable
-//!      and readable like any other.
-//!   2. An event-shaped *analytics source* is registered over the normal
-//!      `events` collection (`CREATE ANALYTICS SOURCE ... ON events`). The
-//!      source is a profile over the existing collection — it does not create
-//!      a new raw collection of its own.
-//!   3. Three metric descriptors are declared, one per v0 role: `operational`
-//!      (raw infra signal), `kpi` (derived business signal over the event
-//!      source), and `sli` (derived reliability signal over the requests
-//!      source). The derived descriptors carry SOURCE/QUERY/WINDOW metadata
-//!      only — the inputs a future execution layer would consume.
-//!   4. An SLO descriptor is declared over the SLI metric.
-//!   5. Every descriptor is read back through its catalog virtual table
-//!      (`red.analytics.sources`, `red.analytics.metrics`, `red.analytics.slos`)
-//!      and the whole catalog survives a checkpoint/reopen cycle — proving the
-//!      descriptors are queryable and durable *without* executing any metric
-//!      output.
-//!
-//! A second test pins the v0 boundary directly: the descriptors stay
-//! catalog-queryable even though reading a metric's *output value*
-//! (`READ METRIC`) is explicitly unsupported in v0. Querying the catalog must
-//! never require metric-output execution.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -61,10 +30,7 @@ fn integer(row: &reddb::storage::query::UnifiedRecord, field: &str) -> i64 {
     }
 }
 
-/// Build the full v0 catalog story over a fresh runtime: raw collections, an
-/// event-shaped source, the three metric roles, and an SLO over the SLI metric.
 fn seed_catalog(rt: &reddb::RedDBRuntime) {
-    // 1. Ordinary raw collections — nothing analytics-specific about them.
     exec(
         rt,
         "CREATE TABLE events (ts INTEGER, event_name TEXT, actor_id TEXT, session_id TEXT, props TEXT)",
@@ -73,7 +39,6 @@ fn seed_catalog(rt: &reddb::RedDBRuntime) {
         rt,
         "CREATE TABLE http_requests (received_at INTEGER, route TEXT, status INTEGER)",
     );
-    // Raw data flows into the plain collection as usual.
     exec(
         rt,
         "INSERT INTO events (ts, event_name, actor_id, session_id, props) \
@@ -84,7 +49,6 @@ fn seed_catalog(rt: &reddb::RedDBRuntime) {
         "INSERT INTO http_requests (received_at, route, status) VALUES (1, '/checkout', 200)",
     );
 
-    // 2. An event-shaped source registered over the normal `events` collection.
     exec(
         rt,
         "CREATE ANALYTICS SOURCE product_events ON events \
@@ -92,13 +56,10 @@ fn seed_catalog(rt: &reddb::RedDBRuntime) {
          SESSION FIELD session_id PROPERTIES FIELD props",
     );
 
-    // 3. The three metric-descriptor roles.
-    //    operational: a raw infra signal, no derived inputs.
     exec(
         rt,
         "CREATE METRIC infra.api.qps TYPE counter ROLE operational",
     );
-    //    kpi: a derived business signal over the event source.
     exec(
         rt,
         "CREATE METRIC product.daily_active_users \
@@ -107,7 +68,6 @@ fn seed_catalog(rt: &reddb::RedDBRuntime) {
          QUERY 'count_distinct(actor_id)' \
          WINDOW 1 DAY",
     );
-    //    sli: a derived reliability signal over the requests source.
     exec(
         rt,
         "CREATE METRIC infra.api.success_ratio \
@@ -118,18 +78,13 @@ fn seed_catalog(rt: &reddb::RedDBRuntime) {
          TIME_FIELD received_at",
     );
 
-    // 4. An SLO over the SLI metric.
     exec(
         rt,
         "CREATE SLO infra.api.availability ON infra.api.success_ratio TARGET 0.999 WINDOW 30 DAYS",
     );
 }
 
-/// Assert the whole catalog reads back correctly. Runs against the live runtime
-/// and again after a checkpoint/reopen, so the same assertions prove both
-/// queryability and durability.
 fn assert_catalog_visible(rt: &reddb::RedDBRuntime) {
-    // The event-shaped source projects over the raw collection.
     let source = exec(
         rt,
         "SELECT name, collection, time_field, event_field, actor_field \
@@ -143,7 +98,6 @@ fn assert_catalog_visible(rt: &reddb::RedDBRuntime) {
     assert_eq!(text(row, "event_field"), "event_name");
     assert_eq!(text(row, "actor_field"), "actor_id");
 
-    // All three metric roles are present and read back with their roles intact.
     let metrics = exec(
         rt,
         "SELECT path, kind, role FROM red.analytics.metrics WHERE path STARTS WITH 'infra' \
@@ -184,8 +138,6 @@ fn assert_catalog_visible(rt: &reddb::RedDBRuntime) {
         "operational, KPI and SLI descriptors must all be catalog-visible"
     );
 
-    // The derived KPI descriptor carries its SOURCE/QUERY/WINDOW metadata —
-    // the inputs only, never an executed value.
     let kpi = exec(
         rt,
         "SELECT source, query, window_ms FROM red.analytics.metrics \
@@ -196,7 +148,6 @@ fn assert_catalog_visible(rt: &reddb::RedDBRuntime) {
     assert_eq!(text(row, "query"), "count_distinct(actor_id)");
     assert_eq!(integer(row, "window_ms"), 86_400_000);
 
-    // The SLO reads back over its SLI metric.
     let slo = exec(
         rt,
         "SELECT path, metric, target, window_ms FROM red.analytics.slos \
@@ -217,18 +168,12 @@ fn analytics_v0_raw_collection_to_metric_to_slo_smoke() {
 
     seed_catalog(&rt);
 
-    // The raw collections behind the catalog stay ordinary, writable
-    // collections — registering a source/metric does not turn them into
-    // something else.
     let raw = exec(&rt, "SELECT event_name FROM events");
     assert_eq!(raw.result.records.len(), 1);
     assert_eq!(text(&raw.result.records[0], "event_name"), "signup");
 
-    // Queryable now …
     assert_catalog_visible(&rt);
 
-    // … and durable across a checkpoint/reopen, with no metric output ever
-    // executed in between.
     let reopened = checkpoint_and_reopen(&path, rt);
     assert_catalog_visible(&reopened);
 }
@@ -238,11 +183,8 @@ fn analytics_v0_descriptors_query_without_metric_output_execution() {
     let rt = reddb::RedDBRuntime::in_memory().expect("runtime");
     seed_catalog(&rt);
 
-    // The catalog is fully queryable …
     assert_catalog_visible(&rt);
 
-    // … while reading a derived metric's *output value* is explicitly the v0
-    // boundary. Catalog visibility must not depend on that execution path.
     let err = rt
         .execute_query("READ METRIC product.daily_active_users")
         .expect_err("metric output read must remain unsupported in Analytics v0")
@@ -256,8 +198,6 @@ fn analytics_v0_descriptors_query_without_metric_output_execution() {
         "expected the v0 boundary to be named, got {err}"
     );
 
-    // The descriptor is still catalog-visible after the unsupported output
-    // read — the boundary is on execution, not on the descriptor.
     let still_there = exec(
         &rt,
         "SELECT path FROM red.analytics.metrics WHERE path = 'product.daily_active_users'",

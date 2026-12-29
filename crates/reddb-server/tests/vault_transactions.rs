@@ -463,7 +463,6 @@ fn checkpoint_and_backup_exclude_pending_vault_versions_after_runtime_drop() {
             runtime
                 .checkpoint()
                 .expect("checkpoint while transaction remains open");
-            // Drop without COMMIT; a separate test exercises actual pooled lease reuse.
         }
         clear_current_connection_id();
         let recovered = open(&path, operational);
@@ -493,7 +492,6 @@ fn returning_a_connection_to_the_pool_aborts_its_vault_transaction() {
     execute(&runtime, "BEGIN");
     execute(&runtime, "SET SECRET token = 'abandoned'");
     execute(&runtime, "SET SECRET uncommitted = 'abandoned-new-key'");
-    // A lease may be dropped on another thread or while another session is current.
     set_current_connection_id(999);
     execute(&runtime, "BEGIN");
     execute(&runtime, "SET SECRET survivor = 'other-session'");
@@ -536,7 +534,6 @@ fn serializable_vault_absence_and_listing_reads_prevent_write_skew() {
             &directory.path().join(format!("serializable-{listing}.rdb")),
             false,
         );
-        // Provision the empty default vault before either transaction takes a snapshot.
         execute(&runtime, "SET SECRET bootstrap = 'initial'");
         for (connection, missing, written) in [(101, "beta", "alpha"), (102, "alpha", "beta")] {
             set_current_connection_id(connection);

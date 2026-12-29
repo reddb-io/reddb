@@ -1,6 +1,3 @@
-//! `DROP` and `TRUNCATE` between the moment when a write has looked its
-//! collection up and the moment when it stores its rows (B-1140).
-
 use super::BEFORE_STORING;
 use crate::runtime::execution_context::set_current_connection_id;
 use crate::RedDBRuntime;
@@ -19,7 +16,6 @@ fn runtime(statements: &str) -> RedDBRuntime {
     runtime
 }
 
-/// Another client runs `statements` in the middle of the next write.
 fn in_the_middle(runtime: &RedDBRuntime, statements: &'static str) {
     let runtime = runtime.clone();
     BEFORE_STORING.set(Some(Box::new(move || {
@@ -83,7 +79,6 @@ fn a_message_does_not_bring_a_dropped_queue_back() {
             }
             assert!(!exists(&runtime, "q"), "{push}, {in_transaction}");
             assert_eq!(messages(&runtime, "waiting"), 1, "{push}, {in_transaction}");
-            // Its name is free again, and the new queue gets messages.
             run(&runtime, "CREATE QUEUE q;QUEUE PUSH q 'new'");
             assert_eq!(messages(&runtime, "q"), 1, "{push}, {in_transaction}");
         }
@@ -102,10 +97,8 @@ fn a_message_for_a_dropped_queue_is_not_for_the_next_one_with_its_name() {
     }
 }
 
-/// Three batches.
 const ROWS: usize = 5_000;
 
-/// `COPY` into `t` with `statements` after its first batch.
 fn copy(runtime: &RedDBRuntime, statements: &'static str) -> Result<(), String> {
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join("rows.csv");

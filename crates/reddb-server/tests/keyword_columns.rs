@@ -1,5 +1,3 @@
-//! A declared column whose name is a keyword gets the values that a statement
-//! writes to it without quotes, and its rules see them.
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
@@ -36,7 +34,6 @@ fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
     }
 }
 
-/// The text of `field` in every record that the statement gives.
 fn texts(runtime: &RedDBRuntime, sql: &str, field: &str) -> Vec<Option<String>> {
     let result = runtime
         .execute_query(sql)
@@ -194,12 +191,10 @@ fn returning_and_merge_use_the_declared_column() {
     assert_eq!(level(&rt, 2), stored("m"));
 }
 
-/// Only what the parser changed is put right. Everything else keeps its name.
 #[test]
 fn other_names_stay_as_they_are() {
     let rt = runtime(&[
         r#"CREATE TABLE t (id INT, "level" TEXT)"#,
-        // What the versions before stored.
         r#"INSERT INTO t (id, "LEVEL") VALUES (1, 'old')"#,
         "INSERT INTO t (id, level) VALUES (2, 'new') RETURNING id",
         r#"INSERT INTO t (id, level, "LEVEL") VALUES (3, 'a', 'b')"#,
@@ -298,8 +293,6 @@ fn a_denied_or_masked_column_stays_so_in_every_spelling() {
     );
 }
 
-/// A row without a tenant gets the tenant of its session in the declared
-/// column, where the policy of the table looks for it.
 #[test]
 fn a_tenant_column_has_its_declared_name() {
     let dir = tempfile::tempdir().expect("folder");
@@ -321,7 +314,6 @@ fn a_tenant_column_has_its_declared_name() {
     for table in tables {
         assert_eq!(saved(&rt, table), Some(Value::text("key")), "{table}");
     }
-    // What the versions before saved.
     rt.db()
         .store()
         .set_config_tree("tenant_tables.old.column", &reddb_server::json!("KEY"));

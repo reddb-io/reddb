@@ -1,7 +1,3 @@
-//! A statement reads one version of its tables. An `AS OF` that names another
-//! one further inside is refused. It was ignored before, so a DELETE could remove
-//! rows that it should keep (B-478).
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -11,8 +7,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
 }
 
-/// `users` has the row 1 with the email `old` at the tag `v1`. Now it has the
-/// email `new`, and there is a row 3.
 fn start() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -32,7 +26,6 @@ fn start() -> RedDBRuntime {
     runtime
 }
 
-/// The values of `column`, sorted.
 fn values(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec<String> {
     let answer = runtime
         .execute_query(sql)
@@ -110,7 +103,6 @@ fn the_version_of_the_statement_counts_everywhere_in_it() {
         "SELECT email FROM users u AS OF TAG 'v1' WHERE id > 0",
         "SELECT email FROM users AS OF TAG 'v1' WHERE id IN (SELECT id FROM users)",
         "SELECT email FROM users AS OF TAG 'v1' WHERE id IN (SELECT id FROM users AS OF TAG 'v1')",
-        // Any space or comment between the two words.
         "SELECT email FROM users AS  OF TAG 'v1'",
         "SELECT email FROM users as\tof tag 'v1'",
         "SELECT email FROM users AS\r\n    OF TAG 'v1'",
@@ -119,7 +111,6 @@ fn the_version_of_the_statement_counts_everywhere_in_it() {
     ] {
         assert_eq!(values(&runtime, sql, "email"), ["old"], "{sql}");
     }
-    // The words can also be part of a text.
     assert_eq!(
         values(
             &runtime,

@@ -1,10 +1,3 @@
-//! Analytics / ops `red.*` snapshot builders.
-//!
-//! Extracted from the `red_schema` dispatcher (issue #1639). Serves
-//! `red.analytics.metrics`, `red.analytics.slos`, `red.analytics.sources`,
-//! `red.schema_registry`, `red.subscriptions`, `red.retention`,
-//! `red.materialized_views`, `red.queue_pending`, and `red.queues`.
-
 use super::helpers::*;
 use super::*;
 
@@ -251,10 +244,6 @@ fn subscription_queue_mode(store: &UnifiedStore, queue: &str) -> String {
         _ => super::impl_queue::queue_mode_str(store, queue).to_string(),
     }
 }
-/// Issue #580 — DeclarativeRetention slice 1. Per-collection retention
-/// state: `(name, retention_duration, oldest_row_ts,
-/// expired_row_count_estimate)`. Materialised views are not subject to
-/// source retention in this slice.
 pub(super) fn retention_snapshot(
     runtime: &RedDBRuntime,
     visible_collections: Option<&std::collections::HashSet<String>>,
@@ -286,13 +275,6 @@ pub(super) fn retention_snapshot(
                 .as_ref()
                 .and_then(crate::runtime::retention_filter::resolve_timestamp_column);
 
-            // Cheap-ish single pass: walk the collection once,
-            // tracking the min timestamp and counting expired rows.
-            // The acceptance criterion explicitly allows an
-            // approximation here; we deliberately keep the scan
-            // simple rather than reach for zone-map min lookups
-            // that don't exist on the schemaless `created_at`
-            // axis yet.
             let cutoff = retention_ms.map(|ret| {
                 super::super::retention_sweeper::cutoff_ms(
                     u64::try_from(now_ms).unwrap_or(u64::MAX),
@@ -336,9 +318,6 @@ pub(super) fn retention_snapshot(
                 .map(Value::UnsignedInteger)
                 .unwrap_or(Value::Null);
             let oldest_value = oldest_ts.map(Value::BigInt).unwrap_or(Value::Null);
-            // Issue #584 slice 12 — sweeper state. `last_sweep_at == 0`
-            // means the collection has never been ticked; surface as
-            // NULL rather than the unix epoch.
             let sweeper_state = runtime.inner.retention_sweeper.read().get(&collection.name);
             let last_sweep_at = if sweeper_state.last_sweep_at_ms == 0 {
                 Value::Null
@@ -400,29 +379,6 @@ pub(super) fn materialized_views_snapshot(runtime: &RedDBRuntime) -> Vec<Unified
         })
         .collect()
 }
-/// Issue #536 — per-row pending-delivery drill-down.
-///
-/// Reads from the `red.queue.meta` rows that the user-facing
-/// `QUEUE READ` path writes (`kind = "queue_pending"` legacy and
-/// `kind = "queue_pending_lc"` lifecycle). Cold scan, no caching:
-/// every read walks the live meta collection.
-///
-/// Field mapping from the meta-row schema to the public columns:
-/// - `consumer`            -> `locked_by`
-/// - `delivery_count - 1`  -> `attempts` (delivery_count is incremented
-///   to 1 on the first deliver, so attempts
-///   starts at 0 and rises on NACK/redelivery)
-/// - `delivered_at_ns + queue.lock_deadline_ms`
-///   -> `lock_deadline` (the legacy plumbing does
-///   not persist the deadline; derive it
-///   from the queue descriptor's
-///   `lock_deadline_ms`).
-/// - opaque `delivery_id`  composed from `(queue, group, message_id,
-///   delivery_count)`. The legacy plumbing has
-///   no first-class delivery_id; this string
-///   is stable for a given delivery instance
-///   and changes when the message is
-///   re-delivered (delivery_count bumps).
 pub(super) fn queue_pending_snapshot(
     runtime: &RedDBRuntime,
     visible_collections: Option<&HashSet<String>>,
@@ -440,8 +396,6 @@ pub(super) fn queue_pending_snapshot(
         return Ok(Vec::new());
     };
 
-    // Queue → lock_deadline_ms lookup from the catalog descriptor hot
-    // fields. Falls back to the engine-wide default when unset.
     let snapshot = runtime.try_catalog()?;
     let queue_lock_ms: HashMap<String, u64> = snapshot
         .collections
@@ -552,16 +506,6 @@ pub(super) fn queue_pending_snapshot(
     }
     Ok(records)
 }
-/// Issue #535 — QueueLifecycle slice 8.
-///
-/// Per-queue introspection backing `red.queues` and the repointed
-/// `SHOW QUEUES` desugar. Hot fields (`mode`, `depth`, `dlq_target`,
-/// `attention`) come from the catalog descriptor — sub-ms reads, no
-/// B-tree walk per row. `total_pending` and `oldest_pending_age` are
-/// derived from a single pass over `red.queue.meta` queue_pending
-/// rows so they cannot drift from the source of truth that
-/// `red.queue_pending` and `queue_pending_gauge` already render
-/// from.
 pub(super) fn queues_snapshot(
     runtime: &RedDBRuntime,
     tenant: Option<&str>,
@@ -584,7 +528,6 @@ pub(super) fn queues_snapshot(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
-    // Single pass: per-queue (count, oldest delivered_at_ns).
     let queue_lock_ms: HashMap<String, u64> = snapshot
         .collections
         .iter()

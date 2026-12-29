@@ -1,9 +1,3 @@
-//! Local `red ui` bundle cache file contracts.
-//!
-//! Parallel to `ai_model_cache`: the server owns download policy and
-//! checksum verification; this module owns the persisted cache layout
-//! and manifest JSON shape. ADR 0050.
-
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,21 +9,13 @@ pub const UI_BUNDLE_STAGING_DIR_NAME: &str = ".staging";
 pub const UI_BUNDLE_PURGE_DIR_NAME: &str = ".purge";
 pub const UI_BUNDLE_MANIFEST_FILE: &str = "manifest.json";
 
-/// Persisted record for a cached `red-ui` bundle version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiBundleManifest {
     pub version: String,
-    /// SHA-256 of the original `.tgz` download, lower-case hex.
     pub sha256_hex: String,
-    /// Size of the original `.tgz` download in bytes.
     pub tgz_size_bytes: u64,
-    /// Unix epoch milliseconds when the bundle was cached.
     pub cached_at_unix_ms: u64,
 }
-
-// ---------------------------------------------------------------------------
-// Path helpers
-// ---------------------------------------------------------------------------
 
 pub fn ui_bundle_cache_root(base: &Path) -> PathBuf {
     base.join(UI_BUNDLE_CACHE_DIR_NAME)
@@ -63,19 +49,12 @@ pub fn ui_bundle_manifest_temp_path(dir: &Path) -> PathBuf {
     dir.join(format!("{UI_BUNDLE_MANIFEST_FILE}.tmp"))
 }
 
-// ---------------------------------------------------------------------------
-// I/O helpers
-// ---------------------------------------------------------------------------
-
 pub fn write_ui_bundle_manifest(dir: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = ui_bundle_manifest_temp_path(dir);
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, ui_bundle_manifest_path(dir))
 }
 
-/// Atomically promote a staging directory to the live version directory.
-/// Rolls back if the rename fails; best-effort removes the purge directory
-/// after a successful promotion.
 pub fn promote_ui_bundle_staging(
     cache_root: &Path,
     version: &str,
@@ -101,10 +80,6 @@ pub fn promote_ui_bundle_staging(
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Manifest JSON codec
-// ---------------------------------------------------------------------------
 
 pub fn encode_ui_bundle_manifest_json(manifest: &UiBundleManifest) -> io::Result<Vec<u8>> {
     serde_json::to_vec(&manifest_to_json(manifest)).map_err(|err| {

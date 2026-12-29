@@ -1,6 +1,3 @@
-//! A repeated statement must use its own values, also when the server reuses
-//! the stored form of an earlier one (B-353, B-357).
-
 use reddb_server::runtime::query_request::{
     ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
@@ -9,7 +6,6 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 const SETUP: &[&str] = &[
-    // Without this, a repeated read answers from the result cache.
     "SET CONFIG runtime.result_cache.enabled = false",
     "CREATE TABLE users (id INT, active BOOL, z INT, name TEXT)",
     "INSERT INTO users (id, active, z, name) VALUES (1, true, 1, 'ana'), (2, false, 2, 'bo'), (3, true, 1, NULL), (4, false, 3, 'di')",
@@ -56,8 +52,6 @@ impl Server {
         rows(&result.result.records)
     }
 
-    /// The answer of the same statement with its own comment. The server never
-    /// uses the stored form of another statement for it.
     fn own_answer(&mut self, sql: &str) -> Vec<String> {
         self.comments += 1;
         self.answer(&format!("{sql} -- {}", self.comments))
@@ -69,7 +63,6 @@ impl Server {
         self.answer(SESSIONS);
     }
 
-    /// Rows of both tables after `sql`, from the same rows each time.
     fn rows_after(&mut self, sql: &str) -> [Vec<String>; 2] {
         self.restore_sessions();
         self.answer(sql);
@@ -107,7 +100,6 @@ fn fill(statement: &str, values: &[&str]) -> String {
     })
 }
 
-/// Statements with two sets of values. Each value in `@` order.
 const READS: &[(&str, &[&str], &[&str])] = &[
     ("SELECT s FROM sessions WHERE who IN (SELECT id FROM users WHERE active = @)", &["false"], &["true"]),
     ("SELECT s FROM sessions WHERE who IN (SELECT id FROM users WHERE active = @)", &["true"], &["false"]),
@@ -142,7 +134,6 @@ const READS: &[(&str, &[&str], &[&str])] = &[
     ("SELECT s FROM sessions WHERE n = @", &["10"], &["'20'"]),
     ("SELECT s FROM sessions WHERE tag LIKE @", &["'a%'"], &["'%b'"]),
     ("SELECT s FROM sessions WHERE n > @ ORDER BY s LIMIT @", &["5", "1"], &["5", "3"]),
-    // The parser decodes a backslash in a string.
     ("SELECT s, @ AS v FROM sessions WHERE s = 1", &["'x'"], &[r"'a\nb'"]),
     ("SELECT s, @ AS v FROM sessions WHERE s = 1", &["'x'"], &[r"'C:\temp'"]),
     ("SELECT s, @ AS v FROM sessions WHERE s = 1", &["'x'"], &[r"'a\\b'"]),
@@ -175,8 +166,6 @@ const WRITES: &[(&str, &[&str], &[&str])] = &[
     ("MERGE INTO sessions USING users ON sessions.who = users.id AND users.z = @ WHEN MATCHED THEN UPDATE SET tag = @ WHEN NOT MATCHED THEN INSERT (s, who) VALUES (@, users.id)", &["1", "'x'", "8"], &["2", "'y'", "9"]),
 ];
 
-/// Statements prepared with the first values and executed with the others, and
-/// how many values the server asks for. With 0, it must refuse any value.
 const PREPARED: &[(&str, &[&str], &[&str], usize)] = &[
     ("SELECT s FROM sessions WHERE n = @", &["10"], &["20"], 1),
     ("SELECT s FROM sessions WHERE n - @ > @", &["5", "10"], &["10", "15"], 2),
@@ -195,7 +184,6 @@ const PREPARED: &[(&str, &[&str], &[&str], usize)] = &[
     ("INSERT INTO copied (s, who) VALUES (@, @)", &["1", "1"], &["2", "NULL"], 2),
 ];
 
-/// The same statement three times, then with other values, then back again.
 fn runs<'a>(first: &'a str, other: &'a str) -> [&'a str; 7] {
     [first, first, first, other, other, first, other]
 }
@@ -267,7 +255,6 @@ fn a_prepared_statement_uses_the_given_values_or_refuses_them() {
     }
 }
 
-/// The value that a client sends for this SQL text.
 fn given(value: &str) -> ParamValue {
     match value {
         "NULL" => ParamValue::Null,
@@ -281,7 +268,6 @@ fn given(value: &str) -> ParamValue {
 #[test]
 fn a_filter_on_a_view_is_kept() {
     let mut server = Server::new();
-    // The view, the filter, a value and the number of rows that match it.
     for (view, column, value, rows) in [
         ("small", "z", 1, 2),
         ("small", "z", 2, 1),
@@ -298,7 +284,6 @@ fn a_filter_on_a_view_is_kept() {
                 "{sql}"
             );
         }
-        // A repeat with the values in the text.
         assert_eq!(
             server.answer(&format!("SELECT * FROM {view} WHERE {column} = {value}")),
             own

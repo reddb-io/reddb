@@ -1,5 +1,3 @@
-//! Join query parsing (FROM ... JOIN GRAPH/PATH/TABLE/VECTOR ...)
-
 use super::error::ParseError;
 use super::filter::chain_filters;
 use super::joined_select::{check_joined_selects, JOINED_SELECT};
@@ -11,18 +9,9 @@ use crate::ast::{
 use crate::lexer::Token;
 use crate::sql_lowering::{filter_to_expr, projection_to_select_item};
 impl<'a> Parser<'a> {
-    /// Parse FROM ... JOIN (GRAPH / PATH / TABLE / VECTOR / HYBRID) query
     pub fn parse_from_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::From)?;
 
-        // Fase 1.7 unlock: `FROM (SELECT … FROM t) AS alias` — subquery
-        // in FROM position. Detect by peeking LParen before falling
-        // through to the legacy identifier-only parse_table_source.
-        // The subquery branch builds the outer TableQuery via
-        // `TableQuery::from_subquery` which sets `source` to
-        // `TableSource::Subquery` and marks `table` with a sentinel
-        // `__subq_<alias>` so code that still reads `table.as_str()`
-        // errors loudly instead of silently mis-resolving.
         let mut table_query = if self.check(&Token::LParen) {
             self.advance()?;
             if self.check(&Token::Vector) {
@@ -51,7 +40,6 @@ impl<'a> Parser<'a> {
             };
             TableQuery::from_subquery(inner, alias)
         } else {
-            // Parse table name and alias
             let table = self.parse_table_source()?;
             let alias = if self.consume(&Token::As)?
                 || (self.check(&Token::Ident("".into())) && !self.unaliased_asof_join()?)
@@ -86,7 +74,6 @@ impl<'a> Parser<'a> {
             }
         };
 
-        // Check for JOIN
         let asof = self.at_asof_join()?;
         if self.is_join_keyword() || asof {
             let mut join = self.parse_join_query(QueryExpr::Table(table_query))?;
@@ -97,20 +84,17 @@ impl<'a> Parser<'a> {
             return self.with_checked_selects(join);
         }
 
-        // Parse optional WHERE clause
         if self.consume(&Token::Where)? {
             let filter = self.parse_filter()?;
             table_query.where_expr = Some(filter_to_expr(&filter));
             table_query.filter = Some(filter);
         }
 
-        // Parse optional ORDER BY
         if self.consume(&Token::Order)? {
             self.expect(Token::By)?;
             table_query.order_by = self.parse_order_by_list()?;
         }
 
-        // Parse optional LIMIT/OFFSET
         if let Some((limit, limit_param)) = self.parse_limit_clause()? {
             table_query.limit = limit;
             table_query.limit_param = limit_param;
@@ -119,7 +103,6 @@ impl<'a> Parser<'a> {
             (table_query.offset, table_query.offset_param) = self.parse_offset_rows()?;
         }
 
-        // Check for RETURN (shorthand for column selection)
         if self.consume(&Token::Return)? {
             let (select_items, columns) = self.parse_select_items_and_projections(false)?;
             table_query.select_items = select_items;
@@ -129,8 +112,6 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::Table(table_query))
     }
 
-    /// `join`, unless it uses the columns of a SELECT that it joins in a way
-    /// that has no answer.
     pub(super) fn with_checked_selects(&self, join: QueryExpr) -> Result<QueryExpr, ParseError> {
         match check_joined_selects(&join) {
             Ok(()) => Ok(join),
@@ -138,7 +119,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Check if current token is a join keyword
     pub fn is_join_keyword(&self) -> bool {
         matches!(
             self.peek(),
@@ -185,7 +165,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse JOIN query
     pub(crate) fn parse_join_query(&mut self, left: QueryExpr) -> Result<QueryExpr, ParseError> {
         self.chained_joins += 1;
         self.check_chained_joins()?;
@@ -193,7 +172,6 @@ impl<'a> Parser<'a> {
             return self.parse_asof_join(left);
         }
 
-        // Parse join type
         let join_type = if self.consume(&Token::Inner)? {
             self.expect(Token::Join)?;
             JoinType::Inner
@@ -206,7 +184,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::Join)?;
             JoinType::RightOuter
         } else if self.consume(&Token::Full)? {
-            // `FULL JOIN` and `FULL OUTER JOIN` are aliases.
             self.consume(&Token::Outer)?;
             self.expect(Token::Join)?;
             JoinType::FullOuter
@@ -239,11 +216,9 @@ impl<'a> Parser<'a> {
         left: QueryExpr,
         join_type: JoinType,
     ) -> Result<QueryExpr, ParseError> {
-        // Parse graph pattern
         let pattern = self.parse_graph_pattern()?;
         let alias = self.parse_join_rhs_alias()?;
 
-        // Parse ON condition
         self.expect(Token::On)?;
         let on = self.parse_graph_join_condition()?;
         let (
@@ -355,8 +330,6 @@ impl<'a> Parser<'a> {
             table = format!("{JOINED_SELECT}{name}");
         }
 
-        // CROSS JOIN has no ON clause — emit a sentinel JoinCondition
-        // that the runtime join loops treat as "always matches".
         let mut using_columns = Vec::new();
         let mut on_filters = Vec::new();
         let on = if matches!(join_type, JoinType::Cross) {
@@ -420,7 +393,6 @@ impl<'a> Parser<'a> {
                     self.parse_inner_join_conditions(&left, &table, alias.as_deref())?;
                 on_filters = conditions;
                 key.unwrap_or_else(|| {
-                    // Without a key every combination of rows is tested.
                     join_type = JoinType::Cross;
                     cross_join_sentinel()
                 })
@@ -864,7 +836,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse join condition: table.col = node.prop
     fn parse_graph_join_condition(&mut self) -> Result<JoinCondition, ParseError> {
         let left_field = self.parse_join_column()?;
         self.expect(Token::Eq)?;
@@ -872,7 +843,6 @@ impl<'a> Parser<'a> {
         self.expect(Token::Dot)?;
         let right_second = self.expect_ident()?;
 
-        // Try to determine if right side is node property or ID
         let right_field = if right_second == "id" {
             FieldRef::NodeId { alias: right_first }
         } else {
@@ -899,8 +869,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse one side of a join key. `parse_field_ref` accepts any keyword as
-    /// a column name, and would also take `2` or `NULL` for one.
     fn parse_join_column(&mut self) -> Result<FieldRef, ParseError> {
         if matches!(
             self.peek(),
@@ -921,9 +889,6 @@ impl<'a> Parser<'a> {
         self.parse_field_ref()
     }
 
-    /// Parse the `ON` of an inner join. A condition keeps the same rows there
-    /// as in `WHERE`, so it is read as one: an equality between the two inputs
-    /// becomes the join key and the others filter the joined rows.
     fn parse_inner_join_conditions(
         &mut self,
         left: &QueryExpr,
@@ -941,7 +906,6 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // None when the qualifier is missing, unknown or names both inputs.
         let is_right = |field: &FieldRef| {
             let FieldRef::TableColumn { table: name, .. } = field else {
                 return None;
@@ -959,8 +923,6 @@ impl<'a> Parser<'a> {
                     .map(|(first, second)| (is_right(first), is_right(second)))
             })
             .collect();
-        // Prefer a pair that is known to span both inputs. Two columns of the
-        // same input cannot be the key.
         let key = sides
             .iter()
             .position(|side| matches!(side, Some((Some(first), Some(second))) if first != second))
@@ -981,7 +943,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// The two columns of a `column = column` condition.
 fn compared_columns(condition: &Filter) -> Option<(&FieldRef, &FieldRef)> {
     match condition {
         Filter::CompareFields {
@@ -998,7 +959,6 @@ fn compared_columns(condition: &Filter) -> Option<(&FieldRef, &FieldRef)> {
     }
 }
 
-/// Whether `name` is the table name or alias of an input in `query`.
 fn join_input_is_named(query: &QueryExpr, name: &str) -> bool {
     let is_named = |known: &str| known.eq_ignore_ascii_case(name);
     match query {
@@ -1032,10 +992,6 @@ fn normalize_table_join_return_projections(projections: Vec<Projection>) -> Vec<
         .collect()
 }
 
-/// Sentinel JoinCondition used for CROSS JOIN — neither field references
-/// anything real. The runtime join loops must detect
-/// `join_type == JoinType::Cross` and skip predicate evaluation entirely
-/// rather than resolving these empty fields.
 fn cross_join_sentinel() -> JoinCondition {
     JoinCondition {
         left_field: FieldRef::TableColumn {

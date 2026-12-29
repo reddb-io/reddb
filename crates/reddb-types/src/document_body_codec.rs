@@ -1,36 +1,8 @@
-//! Native binary container for document bodies (PRD-1398, ADR-0063).
-//!
-//! Encodes a named-field document (`&[(&str, &Value)]`) into a compact binary
-//! container with a **header offset table** that enables O(1) access to any
-//! top-level field value without decoding the entire document.
-//!
-//! ## Format — version 3
-//!
-//! ```text
-//! [0..4]  magic        = b"RDOC"
-//! [4]     version      = 0x03
-//! [5..7]  num_fields   : u16 LE          (max 65 535 fields per document)
-//! [7..]   offset table : num_fields × [key_len: u16 LE, val_offset: u32 LE]
-//!         keys section : concatenated UTF-8 field name bytes (key_len[i] each)
-//!         values section: concatenated value_codec-encoded bytes
-//! ```
-//!
-//! `val_offset` is an **absolute** byte offset from byte 0 of the container,
-//! allowing a single value to be decoded with [`decode_value_at_offset`] after
-//! reading only the header — the rest of the payload stays untouched.
-//!
-//! ## Flag-dark
-//!
-//! This codec is compiled and tested but not yet wired into any storage or
-//! query path.  Behaviour cutover happens in a later PRD-1398 slice.
-
 use crate::json::{Map, Value as JsonValue};
 use crate::key_dictionary::KeyDictionary;
 use crate::types::{read_varint, DataType, Value, ValueError};
 use crate::value_codec;
 
-/// Decode a self-describing binary document body into its canonical JSON value.
-/// Returns `None` for non-container bytes or invalid container data.
 pub fn decode_container_to_json(bytes: &[u8]) -> Option<JsonValue> {
     decode_container_with_fields(bytes, |_, _, _| {})
 }
@@ -55,9 +27,6 @@ pub fn decode_container_with_fields(
     Some(JsonValue::Object(map))
 }
 
-/// Decode a binary document body to change it and store it again. Every field
-/// that isn't changed comes back as the same value, see
-/// [`Value::to_stored_json`].
 pub fn decode_container_to_stored_json(bytes: &[u8]) -> Option<JsonValue> {
     if !bytes.starts_with(MAGIC) {
         return None;
@@ -71,66 +40,36 @@ pub fn decode_container_to_stored_json(bytes: &[u8]) -> Option<JsonValue> {
     ))
 }
 
-/// Magic bytes at the start of every document body container.
 pub const MAGIC: &[u8; 4] = b"RDOC";
 
-/// Format version byte for the plain (inline-keys-only) container.
 pub const VERSION: u8 = 0x03;
 
-/// Format version byte for the dictionary-aware container (PRD-1398).
-///
-/// Identical layout to the plain container except each offset-table entry carries a key *kind*
-/// tag: a field name is either a key-id into the per-collection
-/// [`KeyDictionary`] (common keys) or stored inline (rare/unique keys).
 pub const VERSION_DICT: u8 = 0x04;
 
 const SUPERSEDED_VERSION: u8 = 0x01;
 const SUPERSEDED_VERSION_DICT: u8 = 0x02;
 
-/// Byte size of one entry in the offset table: u16 key_len + u32 val_offset.
 const ENTRY_SIZE: usize = 6;
 
-/// Byte size of one v2 offset-table entry: u8 key_kind + u32 key_ref + u32 val_offset.
-///
-/// The key-id is stored as a fixed `u32` (rather than a varint) so the table
-/// keeps a fixed stride and field access stays O(1); homogeneous collections
-/// never approach `u32::MAX` distinct common keys.
 const DICT_ENTRY_SIZE: usize = 9;
 
-/// `key_kind` tag: the field name is a key-id into the [`KeyDictionary`].
 const KEY_KIND_DICT: u8 = 0x00;
 
-/// `key_kind` tag: the field name is stored inline in the keys section.
 const KEY_KIND_INLINE: u8 = 0x01;
 
-/// One parsed v2 offset-table entry: `(key_kind, key_ref, val_offset)`.
-///
-/// `key_ref` is a dictionary key-id when `key_kind == KEY_KIND_DICT`, or the
-/// inline key length when `key_kind == KEY_KIND_INLINE`.
 pub type DictEntry = (u8, u32, u32);
 
-/// Errors produced by the document body codec.
 #[derive(Debug, PartialEq)]
 pub enum DocBodyError {
-    /// Buffer is too short to hold the header or offset table.
     TruncatedData,
-    /// First 4 bytes do not match `b"RDOC"`.
     BadMagic,
-    /// Version byte is not a version this codec understands.
     UnsupportedVersion(u8),
-    /// Version byte is from a pre-lossless-integer format that must not be reinterpreted.
     SupersededVersion(u8),
-    /// A field name or value points outside the container buffer.
     OffsetOutOfBounds,
-    /// A field name is not valid UTF-8.
     InvalidFieldName,
-    /// The document has more than 65 535 fields, or a field name exceeds 65 535 bytes.
     FieldLimitExceeded,
-    /// A dictionary key-id in the body is absent from the supplied dictionary.
     UnknownKeyId(u32),
-    /// A v2 offset-table entry carried an unrecognised key-kind tag.
     BadKeyKind(u8),
-    /// The underlying value codec rejected a value.
     ValueCodecError(crate::types::ValueError),
 }
 
@@ -169,17 +108,8 @@ impl std::fmt::Display for DocBodyError {
 
 impl std::error::Error for DocBodyError {}
 
-/// Encode `fields` as a document body container, appending bytes to `out`.
-///
-/// Fields are written in iteration order.  Duplicate field names are allowed
-/// (deduplication is the caller's responsibility).
-///
-/// On a field limit or unrepresentable value offset, the existing bytes
-/// in `out` are preserved.
 pub fn encode(fields: &[(&str, &Value)], out: &mut Vec<u8>) -> Result<(), DocBodyError> {
     let count = u16::try_from(fields.len()).map_err(|_| DocBodyError::FieldLimitExceeded)?;
-    // Validate key lengths before writing. The first value starts after the
-    // fixed header, offset table and all UTF-8 field names.
     let directory_len = fields.len() * ENTRY_SIZE;
     let mut values_start = 7 + directory_len;
     for (key, _) in fields {
@@ -200,7 +130,6 @@ pub fn encode(fields: &[(&str, &Value)], out: &mut Vec<u8>) -> Result<(), DocBod
     out.push(VERSION);
     out.extend_from_slice(&count.to_le_bytes());
 
-    // Keep indices, not slices: appending keys and values can move the buffer.
     let directory = out.len();
     out.resize(directory + directory_len, 0);
     for (key, _) in fields {
@@ -208,7 +137,6 @@ pub fn encode(fields: &[(&str, &Value)], out: &mut Vec<u8>) -> Result<(), DocBod
     }
 
     for (i, (key, value)) in fields.iter().enumerate() {
-        // Offsets are relative to this container even when out has a prefix.
         let Ok(offset) = u32::try_from(out.len() - start) else {
             out.truncate(start);
             return Err(DocBodyError::OffsetOutOfBounds);
@@ -221,9 +149,6 @@ pub fn encode(fields: &[(&str, &Value)], out: &mut Vec<u8>) -> Result<(), DocBod
     Ok(())
 }
 
-/// Decode all fields from a document body container.
-///
-/// Fields are returned in the same order they were encoded.
 pub fn decode(data: &[u8]) -> Result<Vec<(String, Value)>, DocBodyError> {
     let fields = named_offsets(data)?;
     let mut result = Vec::with_capacity(fields.len());
@@ -234,7 +159,6 @@ pub fn decode(data: &[u8]) -> Result<Vec<(String, Value)>, DocBodyError> {
     Ok(result)
 }
 
-/// Visit selected top-level values in encode order, retaining duplicate names.
 pub fn visit_selected_fields(
     data: &[u8],
     includes: impl Fn(&str) -> bool,
@@ -265,15 +189,9 @@ fn named_offsets(
     }))
 }
 
-/// Return the top-level field names in encode order without decoding any value.
-///
-/// Reads only the offset table and the keys section — the values section is
-/// never touched. Used to build a field-name index/bloom over a stored body
-/// (e.g. so a `WHERE`/projection on a promoted field can route to the body)
-/// without paying the cost of a full [`decode`].
 pub fn field_names(data: &[u8]) -> Result<Vec<String>, DocBodyError> {
     let (n, table) = parse_header_entries(data)?;
-    let header_end = 7 + n * ENTRY_SIZE; // where the keys section begins
+    let header_end = 7 + n * ENTRY_SIZE;
     let mut key_cursor = header_end;
     let mut names = Vec::with_capacity(n);
 
@@ -292,11 +210,6 @@ pub fn field_names(data: &[u8]) -> Result<Vec<String>, DocBodyError> {
     Ok(names)
 }
 
-/// Read a single field by name without decoding any other value.
-///
-/// Returns `None` when the field is absent.  Only the matching field's
-/// encoded bytes are passed to [`value_codec::decode`]; everything else
-/// is skipped as raw bytes.
 pub fn read_field_by_name(data: &[u8], name: &str) -> Result<Option<Value>, DocBodyError> {
     let (n, table) = parse_header_entries(data)?;
     let header_end = 7 + n * ENTRY_SIZE;
@@ -319,11 +232,6 @@ pub fn read_field_by_name(data: &[u8], name: &str) -> Result<Option<Value>, DocB
     Ok(None)
 }
 
-/// Decode a single value using its **absolute** byte offset within the
-/// container.
-///
-/// This is the O(1) access path once the caller has read the offset table
-/// (e.g. via [`parse_header`]).  No other field is decoded.
 pub fn decode_value_at_offset(data: &[u8], val_offset: u32) -> Result<Value, DocBodyError> {
     let off = val_offset as usize;
     if off >= data.len() {
@@ -380,13 +288,6 @@ pub fn fold_text_array_at_offset<'a, T>(
     Ok(Some(state))
 }
 
-/// Zero-copy borrowed view of one encoded field value inside an `RDOC` container (`B-42`).
-///
-/// Primitive scalars (`Null`, `Bool`, `Integer`, `BigInt`, `UnsignedInteger`, `Float`,
-/// uncompressed `Text`, and nested `Json`) are loaded directly from the container slice
-/// without heap allocation. Compressed or rich semantic values return [`Self::Other`]
-/// carrying their byte offset so callers can lazily decode just that field via
-/// [`decode_value_at_offset`] without falling back to full entity decoding.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BorrowedDocValue<'a> {
     Null,
@@ -402,8 +303,6 @@ pub enum BorrowedDocValue<'a> {
 }
 
 impl<'a> BorrowedDocValue<'a> {
-    /// Materialize this borrowed value into an owned [`Value`], lazily falling back
-    /// to [`decode_value_at_offset`] only for compressed or rich semantic variants.
     #[inline]
     pub fn to_owned_value(self, data: &[u8]) -> Result<Value, DocBodyError> {
         match self {
@@ -421,9 +320,6 @@ impl<'a> BorrowedDocValue<'a> {
         }
     }
 
-    /// Direct numeric conversion for aggregate accumulators (`SUM` / `AVG`), using
-    /// guarded primitive loads and falling back to single-field [`decode_value_at_offset`]
-    /// for `Decimal` / `DecimalText` without full entity decoding.
     #[inline]
     pub fn to_aggregate_f64(self, data: &[u8]) -> Result<Option<f64>, DocBodyError> {
         match self {
@@ -445,12 +341,6 @@ impl<'a> BorrowedDocValue<'a> {
     }
 }
 
-/// Decode a single field value at `val_offset` into a zero-copy [`BorrowedDocValue`].
-///
-/// Validates tag and bounds directly on `&data[val_offset..]`, returning
-/// `BorrowedDocValue::Other { offset }` for valid non-inline or compressed types
-/// so callers can invoke [`decode_value_at_offset`] lazily without falling back
-/// to full document or entity decoding.
 #[inline]
 pub fn decode_borrowed_value_at_offset<'a>(
     data: &'a [u8],
@@ -513,9 +403,6 @@ pub fn decode_borrowed_value_at_offset<'a>(
     }
 }
 
-/// Walk every `(field_name, val_offset)` pair of an `RDOC` container (`VERSION`
-/// `0x03` or dictionary-encoded `VERSION_DICT` `0x04`) in encode order without
-/// allocating an offset table or decoding any values (`B-42`).
 #[inline]
 pub fn visit_field_offsets_with_dict<'a>(
     data: &'a [u8],
@@ -587,13 +474,6 @@ pub fn visit_field_offsets_with_dict<'a>(
     }
 }
 
-/// Resolve the winning value offset for every name in `requested` in a **single**
-/// zero-allocation pass over the `RDOC` directory (`VERSION` `0x03` or `VERSION_DICT`
-/// `0x04`), preserving exact **last-wins** duplicate-key precedence matching
-/// [`visit_selected_fields`] + `UnifiedRecord::set` (`B-42`).
-///
-/// `out_offsets` must have length `>= requested.len()`. Slots for absent fields are
-/// set to `None`.
 pub fn resolve_field_offsets_last_wins(
     data: &[u8],
     dict: Option<&KeyDictionary>,
@@ -615,7 +495,6 @@ pub fn resolve_field_offsets_last_wins(
     })
 }
 
-/// Single-field last-wins lookup over `VERSION` (`0x03`) or `VERSION_DICT` (`0x04`).
 pub fn read_field_by_name_last_wins(
     data: &[u8],
     dict: Option<&KeyDictionary>,
@@ -629,8 +508,6 @@ pub fn read_field_by_name_last_wins(
     }
 }
 
-/// Visit selected top-level values in encode order for both `VERSION` (`0x03`)
-/// and dictionary-encoded `VERSION_DICT` (`0x04`) bodies, retaining duplicate names.
 pub fn visit_selected_fields_with_dict(
     data: &[u8],
     dict: Option<&KeyDictionary>,
@@ -661,19 +538,11 @@ fn version_error(version: u8) -> DocBodyError {
     }
 }
 
-/// Parse the container header and return `(num_fields, offset_table)`.
-///
-/// Each table entry is `(key_len: u16, val_offset: u32)`.  The table may be
-/// empty for zero-field documents.
-///
-/// Does **not** validate that field names or values are within bounds — that
-/// is deferred to the decode functions that actually walk those sections.
 pub fn parse_header(data: &[u8]) -> Result<(usize, Vec<(u16, u32)>), DocBodyError> {
     let (count, entries) = parse_header_entries(data)?;
     Ok((count, entries.collect()))
 }
 
-/// Borrow the validated offset table; field reads need no temporary index allocation.
 fn parse_header_entries(
     data: &[u8],
 ) -> Result<(usize, impl ExactSizeIterator<Item = (u16, u32)> + '_), DocBodyError> {
@@ -701,18 +570,6 @@ fn parse_header_entries(
     Ok((n, entries))
 }
 
-/// Encode `fields` as a **dictionary-aware** (v2) document body container.
-///
-/// For each field `classify(name)` decides how the key is stored:
-///
-/// * `true`  — the key is *common*: it is interned into `dict` (appending a new
-///   id transactionally if it is not already present) and the body stores the
-///   compact key-id.
-/// * `false` — the key is *rare/unique*: it is stored **inline** in the body
-///   and never enters `dict`, so a heterogeneous collection cannot bloat the
-///   shared catalogue.
-///
-/// Decode with [`decode_with_dictionary`] using the (post-encode) dictionary.
 pub fn encode_with_dictionary(
     fields: &[(&str, &Value)],
     dict: &mut KeyDictionary,
@@ -724,8 +581,6 @@ pub fn encode_with_dictionary(
         return Err(DocBodyError::FieldLimitExceeded);
     }
 
-    // Inline key bytes (only for rare keys) and value bytes, plus per-field
-    // table data, are staged so absolute offsets can be computed up front.
     let mut key_buf: Vec<u8> = Vec::new();
     let mut val_buf: Vec<u8> = Vec::new();
     let mut kinds: Vec<u8> = Vec::with_capacity(n);
@@ -746,12 +601,10 @@ pub fn encode_with_dictionary(
             refs.push(kb.len() as u32);
             key_buf.extend_from_slice(kb);
         }
-        val_starts.push(val_buf.len() as u32); // relative for now
+        val_starts.push(val_buf.len() as u32);
         value_codec::encode(value, &mut val_buf);
     }
 
-    // Absolute offset of the values section within the final container:
-    //   magic(4) + version(1) + num_fields(2) + table(n * DICT_ENTRY_SIZE) + inline keys
     let vals_abs_start = 4 + 1 + 2 + n * DICT_ENTRY_SIZE + key_buf.len();
 
     out.extend_from_slice(MAGIC);
@@ -771,18 +624,12 @@ pub fn encode_with_dictionary(
     Ok(())
 }
 
-/// Decode all fields from a **dictionary-aware** (v2) document body container.
-///
-/// `dict` must be the per-collection dictionary that was used (and possibly
-/// extended) during [`encode_with_dictionary`]; dictionary key-ids are resolved
-/// back to field names through it, while inline keys are read straight from the
-/// body.  Fields are returned in encode order.
 pub fn decode_with_dictionary(
     data: &[u8],
     dict: &KeyDictionary,
 ) -> Result<Vec<(String, Value)>, DocBodyError> {
     let (n, table) = parse_dict_header(data)?;
-    let header_end = 7 + n * DICT_ENTRY_SIZE; // where the inline-keys section begins
+    let header_end = 7 + n * DICT_ENTRY_SIZE;
     let mut key_cursor = header_end;
     let mut result = Vec::with_capacity(n);
 
@@ -813,11 +660,6 @@ pub fn decode_with_dictionary(
     Ok(result)
 }
 
-/// Parse a **v2** container header, returning `(num_fields, table)` where each
-/// table entry is `(key_kind, key_ref, val_offset)`.
-///
-/// As with [`parse_header`], inline key names and values are not validated
-/// here — that is deferred to [`decode_with_dictionary`].
 pub fn parse_dict_header(data: &[u8]) -> Result<(usize, Vec<DictEntry>), DocBodyError> {
     if data.len() < 7 {
         return Err(DocBodyError::TruncatedData);
@@ -872,8 +714,6 @@ mod tests {
 
     #[test]
     fn b147h_v3_bytes_match_buffered_layout_with_prefix_and_duplicate_keys() {
-        // Independent layout oracle: encode values separately, then concatenate
-        // the header, directory, UTF-8 keys and payloads in their original order.
         fn buffered(fields: &[(&str, &Value)]) -> Vec<u8> {
             let mut bytes = b"RDOC\x03".to_vec();
             bytes.extend_from_slice(&(fields.len() as u16).to_le_bytes());
@@ -963,7 +803,6 @@ mod tests {
         }
     }
 
-    /// Every rich semantic type must survive the round-trip unchanged.
     #[test]
     fn rich_semantic_types_round_trip() {
         let fields = [
@@ -993,7 +832,6 @@ mod tests {
         }
     }
 
-    /// A single field can be read by name without decoding the rest.
     #[test]
     fn read_field_by_name_skips_other_fields() {
         let fields = [
@@ -1061,7 +899,6 @@ mod tests {
         }
         assert_eq!(read_field_by_name(&bytes, "absent"), Ok(None));
 
-        // Reading an early field must not decode an unrelated corrupt value.
         bytes[7 + 3 * ENTRY_SIZE + 2..7 + 4 * ENTRY_SIZE].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
             read_field_by_name(&bytes, "cidade"),
@@ -1093,7 +930,6 @@ mod tests {
         );
     }
 
-    /// `field_names` lists the keys in encode order without decoding values.
     #[test]
     fn field_names_lists_keys_in_encode_order() {
         let fields = [
@@ -1111,7 +947,6 @@ mod tests {
         assert!(field_names(&[]).is_err());
     }
 
-    /// decode_value_at_offset provides direct O(1) access given a known offset.
     #[test]
     fn decode_value_at_offset_matches_full_decode() {
         let fields = [("x", Value::Integer(100)), ("y", Value::Float(1.5))];
@@ -1203,7 +1038,6 @@ mod tests {
         );
     }
 
-    /// Verify the offset table points to the correct byte positions.
     #[test]
     fn offset_table_offsets_are_valid() {
         let fields = [("k", Value::Boolean(true))];
@@ -1214,20 +1048,14 @@ mod tests {
         let (n, table) = parse_header(&buf).expect("header");
         assert_eq!(n, 1);
         let (_klen, val_offset) = table[0];
-        // The value bytes at val_offset must decode to Boolean(true)
         let (v, _) = value_codec::decode(&buf[val_offset as usize..]).expect("decode at offset");
         assert_eq!(v, Value::Boolean(true));
     }
 
-    // ---- Dictionary-aware (v2) container ----------------------------------
-
-    /// Classify every key as common — exercises the homogeneous-collection path.
     fn all_common(_: &str) -> bool {
         true
     }
 
-    /// Common field names are interned in the dictionary and the body stores
-    /// compact key-ids, not the key strings.
     #[test]
     fn common_keys_are_interned_as_key_ids() {
         let fields = [
@@ -1240,24 +1068,19 @@ mod tests {
         let mut buf = Vec::new();
         encode_with_dictionary(&refs, &mut dict, all_common, &mut buf).expect("encode");
 
-        // All three keys entered the dictionary with dense ids.
         assert_eq!(dict.len(), 3);
         assert_eq!(dict.id_of("id"), Some(0));
         assert_eq!(dict.id_of("name"), Some(1));
         assert_eq!(dict.id_of("active"), Some(2));
 
-        // Every table entry is a dictionary reference, no inline keys.
         let (n, table) = parse_dict_header(&buf).expect("header");
         assert_eq!(n, 3);
         for (kind, _key_ref, _off) in &table {
             assert_eq!(*kind, KEY_KIND_DICT);
         }
-        // The string "name" is not repeated in the body bytes — only its id is.
         assert!(!buf.windows(4).any(|w| w == b"name"));
     }
 
-    /// Encoding a second document with a new common key appends to the existing
-    /// dictionary transactionally (alongside the write), reusing prior ids.
     #[test]
     fn new_common_key_appends_to_dictionary() {
         let mut dict = KeyDictionary::new();
@@ -1268,7 +1091,6 @@ mod tests {
         encode_with_dictionary(&r1, &mut dict, all_common, &mut b1).expect("encode 1");
         assert_eq!(dict.len(), 2);
 
-        // Second document reuses id/name and introduces a brand-new common key.
         let doc2 = [
             ("id", Value::Integer(2)),
             ("name", Value::text("Bob")),
@@ -1278,13 +1100,11 @@ mod tests {
         let mut b2 = Vec::new();
         encode_with_dictionary(&r2, &mut dict, all_common, &mut b2).expect("encode 2");
 
-        // Only the new key appended; existing ids are stable.
         assert_eq!(dict.len(), 3);
         assert_eq!(dict.id_of("id"), Some(0));
         assert_eq!(dict.id_of("name"), Some(1));
         assert_eq!(dict.id_of("email"), Some(2));
 
-        // Both documents decode losslessly against the shared dictionary.
         let g1 = decode_with_dictionary(&b1, &dict).expect("decode 1");
         assert_eq!(g1[1], ("name".to_string(), Value::text("Alice")));
         let g2 = decode_with_dictionary(&b2, &dict).expect("decode 2");
@@ -1297,10 +1117,8 @@ mod tests {
         );
     }
 
-    /// A rare/unique key is stored inline and never enters the dictionary.
     #[test]
     fn rare_key_stays_inline_and_out_of_dictionary() {
-        // "id"/"name" are common; anything else is rare.
         let common = |k: &str| k == "id" || k == "name";
         let fields = [
             ("id", Value::Integer(7)),
@@ -1312,11 +1130,9 @@ mod tests {
         let mut buf = Vec::new();
         encode_with_dictionary(&refs, &mut dict, common, &mut buf).expect("encode");
 
-        // The rare key never entered the catalogue.
         assert_eq!(dict.len(), 2);
         assert_eq!(dict.id_of("x9f3_one_off_attr"), None);
 
-        // Its kind tag is inline and its name bytes live in the body.
         let (_n, table) = parse_dict_header(&buf).expect("header");
         assert_eq!(table[0].0, KEY_KIND_DICT);
         assert_eq!(table[1].0, KEY_KIND_DICT);
@@ -1325,7 +1141,6 @@ mod tests {
             .windows("x9f3_one_off_attr".len())
             .any(|w| w == b"x9f3_one_off_attr"));
 
-        // And it round-trips losslessly.
         let got = decode_with_dictionary(&buf, &dict).expect("decode");
         assert_eq!(
             got[2],
@@ -1333,8 +1148,6 @@ mod tests {
         );
     }
 
-    /// Round-trip mixing dictionary keys and inline keys is lossless, including
-    /// rich semantic types and after persisting/reloading the dictionary.
     #[test]
     fn mixed_dictionary_and_inline_round_trip() {
         let common = |k: &str| matches!(k, "id" | "email" | "active");
@@ -1350,7 +1163,6 @@ mod tests {
         let mut buf = Vec::new();
         encode_with_dictionary(&refs, &mut dict, common, &mut buf).expect("encode");
 
-        // Persist and reload the dictionary, then decode against the reloaded copy.
         let mut dict_bytes = Vec::new();
         dict.encode(&mut dict_bytes);
         let reloaded = KeyDictionary::decode(&dict_bytes).expect("reload dict");
@@ -1373,8 +1185,6 @@ mod tests {
         assert!(dict.is_empty());
     }
 
-    /// A v2 body decoded against a dictionary that lacks the id is rejected,
-    /// not silently mis-decoded.
     #[test]
     fn unknown_key_id_is_rejected() {
         let fields = [("only_key", Value::Integer(1))];
@@ -1390,8 +1200,6 @@ mod tests {
         );
     }
 
-    /// v1 and v2 containers are distinguished by their version byte; decoding a
-    /// v2 body with the v1 path (and vice versa) fails on the version check.
     #[test]
     fn v1_and_v2_versions_do_not_alias() {
         let fields = [("k", Value::Integer(1))];
@@ -1406,7 +1214,6 @@ mod tests {
         encode_with_dictionary(&refs, &mut dict, all_common, &mut v2).expect("v2");
         assert_eq!(v2[4], VERSION_DICT);
 
-        // Cross-decoding hits the version guard.
         assert_eq!(
             decode(&v2),
             Err(DocBodyError::UnsupportedVersion(VERSION_DICT))
@@ -1431,7 +1238,6 @@ mod tests {
         let mut buf = Vec::new();
         encode(&refs, &mut buf).expect("encode");
 
-        // Verify legacy first-match vs last-wins divergence on duplicate keys.
         assert_eq!(
             read_field_by_name(&buf, "score"),
             Ok(Some(Value::Integer(10)))
@@ -1459,7 +1265,6 @@ mod tests {
             Ok(BorrowedDocValue::UnsignedInteger(750))
         );
 
-        // Compare against visit_selected_fields overwriting into a map (last wins).
         let mut expected = std::collections::HashMap::new();
         visit_selected_fields(
             &buf,
@@ -1493,7 +1298,6 @@ mod tests {
         let mut buf = Vec::new();
         encode_with_dictionary(&refs, &mut dict, common, &mut buf).expect("encode dict");
 
-        // Without dictionary, VERSION_DICT must be rejected cleanly.
         let mut offsets = [None; 6];
         let req = [
             "score",
@@ -1508,7 +1312,6 @@ mod tests {
             Err(DocBodyError::UnsupportedVersion(VERSION_DICT))
         );
 
-        // With dictionary, single-pass resolves both dict & inline keys with last-wins.
         resolve_field_offsets_last_wins(&buf, Some(&dict), &req, &mut offsets).expect("resolve");
         assert_eq!(
             decode_borrowed_value_at_offset(&buf, offsets[0].unwrap()),
@@ -1569,7 +1372,6 @@ mod tests {
             assert_eq!(borrowed.to_owned_value(&buf).expect("owned"), *expected);
         }
 
-        // Truncated integer value must fail cleanly.
         let int_off = offsets[2].unwrap() as usize;
         assert!(decode_borrowed_value_at_offset(&buf[..int_off + 4], int_off as u32).is_err());
     }

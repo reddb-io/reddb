@@ -1,6 +1,3 @@
-//! Runtime contract for nested query composition across SQL, graph TVFs,
-//! joins, and JSON literals.
-
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 

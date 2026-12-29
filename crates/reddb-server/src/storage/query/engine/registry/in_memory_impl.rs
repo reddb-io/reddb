@@ -1,26 +1,21 @@
 use super::*;
 
 impl InMemoryEngine {
-    /// Create empty engine
     pub fn new() -> Self {
         Self {
             data: Arc::new(HashMap::new()),
         }
     }
 
-    /// Create with data
     pub fn with_data(data: HashMap<String, Vec<Binding>>) -> Self {
         Self {
             data: Arc::new(data),
         }
     }
 
-    /// Execute BGP
     fn execute_bgp(&self, bgp: &OpBGP) -> Box<dyn BindingIterator> {
-        // For now, return empty. Real impl would lookup in data store
         let mut bindings = Vec::new();
 
-        // Simple pattern matching simulation
         for triple in &bgp.triples {
             if let Pattern::Uri(pred) = &triple.predicate {
                 if let Some(data) = self.data.get(pred) {
@@ -32,13 +27,11 @@ impl InMemoryEngine {
         Box::new(QueryIterBase::new(bindings))
     }
 
-    /// Execute triple
     fn execute_triple(&self, triple: &OpTriple) -> Box<dyn BindingIterator> {
         let bgp = OpBGP::from_triples(vec![triple.triple.clone()]);
         self.execute_bgp(&bgp)
     }
 
-    /// Execute join
     fn execute_join(
         &self,
         left: Box<dyn BindingIterator>,
@@ -54,7 +47,6 @@ impl InMemoryEngine {
         ))
     }
 
-    /// Execute filter
     fn execute_filter(
         &self,
         sub: Box<dyn BindingIterator>,
@@ -64,7 +56,6 @@ impl InMemoryEngine {
         Box::new(QueryIterFilter::new(sub, move |b| filter.evaluate(b)))
     }
 
-    /// Execute union
     fn execute_union(
         &self,
         left: Box<dyn BindingIterator>,
@@ -73,13 +64,11 @@ impl InMemoryEngine {
         Box::new(QueryIterUnion::new(vec![left, right]))
     }
 
-    /// Execute intersect (set intersection)
     fn execute_intersect(
         &self,
         left: Box<dyn BindingIterator>,
         mut right: Box<dyn BindingIterator>,
     ) -> Box<dyn BindingIterator> {
-        // Collect right side into a set for O(1) lookups
         let mut right_bindings: Vec<Binding> = Vec::new();
         while let Ok(Some(binding)) = right.next_binding() {
             right_bindings.push(binding);
@@ -87,13 +76,11 @@ impl InMemoryEngine {
         let right_set: std::collections::HashSet<_> =
             right_bindings.iter().map(binding_hash).collect();
 
-        // Filter left side to only include bindings that appear in right
         Box::new(QueryIterFilter::new(left, move |b| {
             right_set.contains(&binding_hash(b))
         }))
     }
 
-    /// Execute project
     fn execute_project(
         &self,
         sub: Box<dyn BindingIterator>,
@@ -102,12 +89,10 @@ impl InMemoryEngine {
         Box::new(QueryIterProject::new(sub, vars.to_vec()))
     }
 
-    /// Execute distinct
     fn execute_distinct(&self, sub: Box<dyn BindingIterator>) -> Box<dyn BindingIterator> {
         Box::new(QueryIterDistinct::new(sub))
     }
 
-    /// Execute slice
     fn execute_slice(
         &self,
         sub: Box<dyn BindingIterator>,
@@ -117,7 +102,6 @@ impl InMemoryEngine {
         Box::new(QueryIterSlice::new(sub, offset, limit))
     }
 
-    /// Execute order
     fn execute_order(
         &self,
         sub: Box<dyn BindingIterator>,
@@ -140,7 +124,6 @@ impl InMemoryEngine {
         Box::new(QueryIterSort::new(sub, sort_keys))
     }
 
-    /// Execute table
     fn execute_table(&self, table: &OpTable) -> Box<dyn BindingIterator> {
         let mut bindings = Vec::new();
 
@@ -299,7 +282,6 @@ impl InMemoryEngine {
         }
     }
 
-    /// Execute an Op recursively
     pub(crate) fn execute_op(&self, op: &Op) -> Box<dyn BindingIterator> {
         match op {
             Op::BGP(bgp) => self.execute_bgp(bgp),
@@ -309,7 +291,6 @@ impl InMemoryEngine {
                 self.execute_join(left, (*join.right).clone())
             }
             Op::LeftJoin(lj) => {
-                // Simplified: execute as regular join with null extension
                 let left = self.execute_op(&lj.left);
                 self.execute_join(left, (*lj.right).clone())
             }
@@ -331,7 +312,6 @@ impl InMemoryEngine {
                 self.execute_distinct(sub)
             }
             Op::Reduced(reduced) => {
-                // Reduced is like distinct but weaker - for now, same impl
                 let sub = self.execute_op(&reduced.sub_op);
                 self.execute_distinct(sub)
             }
@@ -347,25 +327,20 @@ impl InMemoryEngine {
             Op::Extend(extend) => self.execute_extend_op(extend),
             Op::Minus(minus) => self.execute_minus_op(minus),
             Op::RightJoin(rj) => {
-                // Right join: swap left/right, execute as left join, swap back
                 let right = self.execute_op(&rj.right);
-                // Simplified: execute right side, join with left
                 self.execute_join(right, (*rj.left).clone())
             }
             Op::CrossJoin(cj) => {
-                // Cross join: Cartesian product
                 let left = self.execute_op(&cj.left);
                 self.execute_join(left, (*cj.right).clone())
             }
             Op::Intersect(inter) => {
-                // Set intersection: only bindings that appear in both sides
                 let left = self.execute_op(&inter.left);
                 let right = self.execute_op(&inter.right);
                 self.execute_intersect(left, right)
             }
             Op::Table(table) => self.execute_table(table),
             Op::Sequence(seq) => {
-                // Execute in sequence, join results
                 if seq.ops.is_empty() {
                     return Box::new(QueryIterBase::single(Binding::empty()));
                 }
@@ -378,7 +353,6 @@ impl InMemoryEngine {
                 result
             }
             Op::Disjunction(disj) => {
-                // Union all branches
                 if disj.ops.is_empty() {
                     return Box::new(QueryIterBase::empty());
                 }

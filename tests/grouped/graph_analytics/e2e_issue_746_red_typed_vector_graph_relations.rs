@@ -1,28 +1,3 @@
-//! Issue #746 — typed `red.*` relations for vectors and graphs.
-//!
-//! Pins the contract that the Red UI toolbars depend on:
-//!
-//! 1. `red.vectors` exposes vector-shaped columns
-//!    (`name, dimensions, metric, vector_count, search_capable,
-//!    artifact_state, in_memory_bytes, on_disk_bytes, tenant_id,
-//!    internal`) — no table/document/graph noise.
-//! 2. `red.graphs` exposes graph-shaped columns
-//!    (`name, node_count, edge_count, node_labels, edge_labels,
-//!    supports_viewport, supports_algorithms, in_memory_bytes,
-//!    on_disk_bytes, internal`).
-//!    `supports_viewport` / `supports_algorithms` are stable
-//!    capability indicators (true — viewport contract landed in
-//!    #744; graph algorithm commands are always available).
-//! 3. Each relation only returns rows for its model — `red.vectors`
-//!    skips graphs, `red.graphs` skips vectors, etc.
-//! 4. Tenant scope is respected like other `red.*` surfaces: rows
-//!    created under a tenant are hidden from a different tenant's
-//!    session but visible to cluster admin.
-//! 5. When the vector introspection registry (#743) has not been
-//!    published yet, `red.vectors` surfaces explicit stable values
-//!    (`artifact_state = 'unavailable'`, `search_capable = false`)
-//!    rather than NULL — per the #746 thread-discussion decision.
-
 use std::collections::HashSet;
 
 use reddb::runtime::RedDBRuntime;
@@ -129,8 +104,6 @@ fn red_vectors_exposes_vector_shaped_columns() {
     let row = find_row(&result.result.records, "embeddings").expect("embeddings row");
     assert_eq!(uint(row, "dimensions"), 3);
     assert_eq!(text(row, "metric"), "cosine");
-    // No artifact has been published yet — the typed relation must
-    // surface explicit stable values per the #746 thread-discussion.
     assert_eq!(text(row, "artifact_state"), "unavailable");
     assert!(!boolean(row, "search_capable"));
     assert!(!boolean(row, "internal"));
@@ -227,7 +200,6 @@ fn red_vector_and_graph_relations_respect_tenant_scope() {
     exec(&rt, "CREATE VECTOR globex_vecs DIM 4 METRIC l2");
     exec(&rt, "CREATE GRAPH globex_graph");
 
-    // Globex session — only globex-owned rows visible.
     let vecs = names(&select(&rt, "SELECT name FROM red.vectors").result.records);
     assert!(
         vecs.contains("globex_vecs"),
@@ -248,7 +220,6 @@ fn red_vector_and_graph_relations_respect_tenant_scope() {
         "globex must not see acme's graph: {graphs:?}"
     );
 
-    // Cluster admin (no tenant) sees everything.
     exec(&rt, "SET TENANT NULL");
     let admin_vecs = names(&select(&rt, "SELECT name FROM red.vectors").result.records);
     assert!(admin_vecs.contains("acme_vecs"));

@@ -1,7 +1,5 @@
 use std::process::Command;
 
-/// A process-wide series limit also affects unrelated remote writes. Only the
-/// child running this exact test may inherit the override.
 pub fn with_metrics_budget(limit: &str, check: fn()) {
     const KEY: &str = "REDDB_METRICS_MAX_SERIES_PER_METRIC";
     if std::env::var(KEY).as_deref() == Ok(limit) {

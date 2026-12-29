@@ -1,17 +1,3 @@
-//! Hybrid Query Executor
-//!
-//! Executes HYBRID queries that combine structured (SQL/Graph) queries with
-//! vector similarity search, using various fusion strategies to merge results.
-//!
-//! # Fusion Strategies
-//!
-//! - **Rerank**: Re-ranks structured results by vector similarity
-//! - **FilterThenSearch**: Filters first, then searches vectors
-//! - **SearchThenFilter**: Searches vectors first, then applies structured filter
-//! - **RRF (Reciprocal Rank Fusion)**: Combines rankings fairly
-//! - **Intersection**: Only returns results matching both queries
-//! - **Union**: Returns results from either query with combined scores
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::thread;
@@ -28,16 +14,12 @@ use reddb_types::Value;
 
 use super::vector::VectorExecutor;
 
-/// Hybrid query executor that combines structured and vector results
 pub struct HybridExecutor {
-    /// Structured query executor
     unified: UnifiedExecutor,
-    /// Vector search executor
     vector: VectorExecutor,
 }
 
 impl HybridExecutor {
-    /// Create a new hybrid executor
     pub fn new(
         graph: Arc<GraphStore>,
         index: Arc<GraphTableIndex>,
@@ -49,17 +31,14 @@ impl HybridExecutor {
         Self { unified, vector }
     }
 
-    /// Add cross-reference support
     pub fn with_unified_index(mut self, index: Arc<UnifiedIndex>) -> Self {
         self.vector = self.vector.with_unified_index(index);
         self
     }
 
-    /// Execute a hybrid query
     pub fn execute(&self, query: &HybridQuery) -> Result<UnifiedResult, ExecutionError> {
         let start = std::time::Instant::now();
 
-        // Execute based on fusion strategy
         let mut result = match &query.fusion {
             FusionStrategy::Rerank { weight } => self.execute_rerank(query, *weight)?,
             FusionStrategy::FilterThenSearch => self.execute_filter_then_search(query)?,
@@ -72,66 +51,50 @@ impl HybridExecutor {
             } => self.execute_union(query, *structured_weight, *vector_weight)?,
         };
 
-        // Apply limit if specified
         if let Some(limit) = query.limit {
             result.records.truncate(limit);
         }
 
-        // Update stats
         result.stats.exec_time_us = start.elapsed().as_micros() as u64;
 
         Ok(result)
     }
 
-    // =========================================================================
-    // Fusion Strategies
-    // =========================================================================
-
-    /// Rerank: Execute structured query, then re-rank by vector similarity
     fn execute_rerank(
         &self,
         query: &HybridQuery,
         weight: f32,
     ) -> Result<UnifiedResult, ExecutionError> {
-        // 1. Execute structured query
         let structured_result = self.unified.execute(&query.structured)?;
 
         if structured_result.is_empty() {
             return Ok(structured_result);
         }
 
-        // 2. Execute vector query
         let vector_result = self.vector.execute(&query.vector)?;
 
-        // 3. Build vector distance lookup
         let mut vector_distances: HashMap<String, f32> = HashMap::new();
         for record in &vector_result.records {
             for vsr in &record.vector_results {
-                // Use vector ID as key
                 let key = format!("{}:{}", vsr.collection, vsr.id);
                 vector_distances.insert(key, vsr.distance);
             }
         }
 
-        // 4. Score and rerank structured results
         let mut scored: Vec<(String, UnifiedRecord, f32)> = structured_result
             .records
             .into_iter()
             .enumerate()
             .map(|(rank, record)| {
-                // Structured score: inverse rank (higher = better)
                 let struct_score = 1.0 / (rank as f32 + 1.0);
 
-                // Vector score: try to find matching vector via cross-reference
                 let vector_score = self.get_vector_score_for_record(&record, &vector_distances);
 
-                // Combined score
                 let combined = (1.0 - weight) * struct_score + weight * vector_score;
                 (self.record_to_key(&record), record, combined)
             })
             .collect();
 
-        // Sort by combined score (descending), then deterministic key
         scored.sort_by(
             |a, b| match b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal) {
                 std::cmp::Ordering::Equal => a.0.cmp(&b.0),
@@ -139,7 +102,6 @@ impl HybridExecutor {
             },
         );
 
-        // Build result
         let mut result = UnifiedResult::with_columns(structured_result.columns);
         result.stats = structured_result.stats;
 
@@ -151,24 +113,20 @@ impl HybridExecutor {
         Ok(result)
     }
 
-    /// FilterThenSearch: Use structured results to filter vector search space
     fn execute_filter_then_search(
         &self,
         query: &HybridQuery,
     ) -> Result<UnifiedResult, ExecutionError> {
-        // 1. Execute structured query to get filter candidates
         let structured_result = self.unified.execute(&query.structured)?;
 
         if structured_result.is_empty() {
             return Ok(structured_result);
         }
 
-        // 2. Extract IDs from structured results for filtering
         let candidate_ids: HashSet<u64> = structured_result
             .records
             .iter()
             .filter_map(|r| {
-                // Try to get ID from values
                 r.get("id").and_then(|v| match v {
                     Value::Integer(i) => Some(*i as u64),
                     _ => None,
@@ -176,18 +134,18 @@ impl HybridExecutor {
             })
             .collect();
 
-        // 3. Execute vector query
         let vector_result = self.vector.execute(&query.vector)?;
 
-        // 4. Filter vector results to only include structured candidates
         let mut result = UnifiedResult::with_columns(vector_result.columns.clone());
 
         for record in vector_result.records {
-            // Check if this vector result matches any structured candidate
             let matches = record.vector_results.iter().any(|vsr| {
-                candidate_ids.contains(&vsr.id) ||
-                // Also check linked row if available
-                vsr.linked_row.as_ref().map(|(_, row_id)| candidate_ids.contains(row_id)).unwrap_or(false)
+                candidate_ids.contains(&vsr.id)
+                    || vsr
+                        .linked_row
+                        .as_ref()
+                        .map(|(_, row_id)| candidate_ids.contains(row_id))
+                        .unwrap_or(false)
             });
 
             if matches {
@@ -199,22 +157,18 @@ impl HybridExecutor {
         Ok(result)
     }
 
-    /// SearchThenFilter: Vector search first, then apply structured filter
     fn execute_search_then_filter(
         &self,
         query: &HybridQuery,
     ) -> Result<UnifiedResult, ExecutionError> {
-        // 1. Execute vector query first
         let vector_result = self.vector.execute(&query.vector)?;
 
         if vector_result.is_empty() {
             return Ok(vector_result);
         }
 
-        // 2. Execute structured query
         let structured_result = self.unified.execute(&query.structured)?;
 
-        // 3. Extract IDs from structured results
         let structured_ids: HashSet<u64> = structured_result
             .records
             .iter()
@@ -226,7 +180,6 @@ impl HybridExecutor {
             })
             .collect();
 
-        // 4. Filter vector results to match structured query
         let mut result = UnifiedResult::with_columns(vector_result.columns.clone());
 
         for record in vector_result.records {
@@ -248,20 +201,6 @@ impl HybridExecutor {
         Ok(result)
     }
 
-    /// RRF: Reciprocal Rank Fusion
-    /// Combines rankings using: RRF(d) = Σ(1 / (k + rank(d)))
-    /// Execute structured and vector arms concurrently via
-    /// [`std::thread::scope`].
-    ///
-    /// Used by fusion strategies that always run both arms to completion
-    /// (RRF, Intersection, Union). Short-circuiting strategies (Rerank,
-    /// FilterThenSearch, SearchThenFilter) keep serial execution because
-    /// they check for early-exit conditions on the first arm before
-    /// deciding whether to run the second.
-    ///
-    /// Worst-case total latency collapses from `structured + vector` to
-    /// `max(structured, vector)` — the planner's pessimistic estimate for
-    /// hybrid queries is now tight when both arms dominate.
     fn execute_structured_and_vector_parallel(
         &self,
         query: &HybridQuery,
@@ -270,9 +209,6 @@ impl HybridExecutor {
             let structured_handle = s.spawn(|| self.unified.execute(&query.structured));
             let vector_handle = s.spawn(|| self.vector.execute(&query.vector));
 
-            // `join` returns `Result<T, Box<dyn Any + Send>>`; a panic in
-            // either arm is surfaced as an `ExecutionError` so callers
-            // don't see a raw thread panic.
             let structured = structured_handle
                 .join()
                 .map_err(|_| ExecutionError::new("hybrid: structured arm panicked"))??;
@@ -284,11 +220,9 @@ impl HybridExecutor {
     }
 
     fn execute_rrf(&self, query: &HybridQuery, k: u32) -> Result<UnifiedResult, ExecutionError> {
-        // 1. Execute both queries in parallel — RRF always consumes both.
         let (structured_result, vector_result) =
             self.execute_structured_and_vector_parallel(query)?;
 
-        // 2. Build rank maps (lower rank = better, starting from 1)
         let mut structured_ranks: HashMap<String, u32> = HashMap::new();
         for (rank, record) in structured_result.records.iter().enumerate() {
             let key = self.record_to_key(record);
@@ -301,7 +235,6 @@ impl HybridExecutor {
             vector_ranks.insert(key, (rank + 1) as u32);
         }
 
-        // 3. Calculate RRF scores for all unique records
         let all_keys: HashSet<_> = structured_ranks
             .keys()
             .chain(vector_ranks.keys())
@@ -324,7 +257,6 @@ impl HybridExecutor {
             })
             .collect();
 
-        // Sort by RRF score (descending)
         rrf_scores.sort_by(|a, b| {
             match b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal) {
                 std::cmp::Ordering::Equal => a.0.cmp(&b.0),
@@ -332,7 +264,6 @@ impl HybridExecutor {
             }
         });
 
-        // 4. Build result from scored records
         let mut record_map: HashMap<String, UnifiedRecord> = HashMap::new();
         for record in structured_result.records {
             let key = self.record_to_key(&record);
@@ -341,14 +272,12 @@ impl HybridExecutor {
         for record in vector_result.records {
             let key = self.record_to_key(&record);
             if let Some(existing) = record_map.get_mut(&key) {
-                // Merge vector results
                 existing.vector_results.extend(record.vector_results);
             } else {
                 record_map.insert(key, record);
             }
         }
 
-        // Build final result in RRF order
         let mut columns = structured_result.columns.clone();
         for col in &vector_result.columns {
             if !columns.contains(col) {
@@ -369,21 +298,16 @@ impl HybridExecutor {
         Ok(result)
     }
 
-    /// Intersection: Only return results present in both
     fn execute_intersection(&self, query: &HybridQuery) -> Result<UnifiedResult, ExecutionError> {
-        // 1. Execute both queries in parallel — intersection needs both
-        //    result sets before it can filter.
         let (structured_result, vector_result) =
             self.execute_structured_and_vector_parallel(query)?;
 
-        // 2. Build key sets
         let structured_keys: HashSet<String> = structured_result
             .records
             .iter()
             .map(|r| self.record_to_key(r))
             .collect();
 
-        // 3. Filter vector results to only those in structured
         let mut result = UnifiedResult::with_columns(vector_result.columns.clone());
 
         for record in vector_result.records {
@@ -397,35 +321,28 @@ impl HybridExecutor {
         Ok(result)
     }
 
-    /// Union: Combine results with weighted scores
     fn execute_union(
         &self,
         query: &HybridQuery,
         struct_weight: f32,
         vector_weight: f32,
     ) -> Result<UnifiedResult, ExecutionError> {
-        // 1. Execute both queries in parallel — union merges both result
-        //    sets with weighted scores, so neither arm can be skipped.
         let (structured_result, vector_result) =
             self.execute_structured_and_vector_parallel(query)?;
 
-        // 2. Score and collect all records
         let mut scored_records: HashMap<String, (UnifiedRecord, f32)> = HashMap::new();
 
-        // Add structured results with score based on rank
         for (rank, record) in structured_result.records.into_iter().enumerate() {
             let key = self.record_to_key(&record);
             let score = struct_weight * (1.0 / (rank as f32 + 1.0));
             scored_records.insert(key, (record, score));
         }
 
-        // Add/merge vector results
         for (rank, record) in vector_result.records.into_iter().enumerate() {
             let key = self.record_to_key(&record);
             let vector_score = vector_weight * (1.0 / (rank as f32 + 1.0));
 
             if let Some((existing, score)) = scored_records.get_mut(&key) {
-                // Merge: add vector score and vector results
                 *score += vector_score;
                 existing.vector_results.extend(record.vector_results);
             } else {
@@ -433,7 +350,6 @@ impl HybridExecutor {
             }
         }
 
-        // 3. Sort by combined score
         let mut sorted: Vec<(String, UnifiedRecord, f32)> = scored_records
             .into_iter()
             .map(|(key, (record, score))| (key, record, score))
@@ -445,7 +361,6 @@ impl HybridExecutor {
             },
         );
 
-        // 4. Build result
         let mut columns = structured_result.columns.clone();
         for col in &vector_result.columns {
             if !columns.contains(col) {
@@ -464,13 +379,7 @@ impl HybridExecutor {
         Ok(result)
     }
 
-    // =========================================================================
-    // Helper Methods
-    // =========================================================================
-
-    /// Get a unique key for a record (for deduplication)
     fn record_to_key(&self, record: &UnifiedRecord) -> String {
-        // Try various ways to identify the record
         if let Some(Value::Integer(id)) = record.get("id") {
             return format!("row:{}", id);
         }
@@ -480,48 +389,35 @@ impl HybridExecutor {
         if let Some(first_vsr) = record.vector_results.first() {
             return format!("vec:{}:{}", first_vsr.collection, first_vsr.id);
         }
-        // Fallback: hash of all visible fields
         let fields: Vec<_> = record.iter_fields().collect();
         format!("hash:{:?}", fields)
     }
 
-    /// Get vector similarity score for a structured record
     fn get_vector_score_for_record(
         &self,
         record: &UnifiedRecord,
         vector_distances: &HashMap<String, f32>,
     ) -> f32 {
-        // Try to find matching vector via ID
         if let Some(Value::Integer(id)) = record.get("id") {
-            // Check all collections in vector_distances
             for (key, distance) in vector_distances {
                 if key.ends_with(&format!(":{}", id)) {
-                    // Convert distance to similarity (lower distance = higher similarity)
                     return 1.0 / (1.0 + distance);
                 }
             }
         }
 
-        0.0 // No vector match found
+        0.0
     }
 }
 
-// ============================================================================
-// In-Memory Hybrid Executor for Testing
-// ============================================================================
-
 use super::vector::InMemoryVectorExecutor;
 
-/// In-memory hybrid executor for testing
 pub struct InMemoryHybridExecutor {
-    /// Records keyed by ID
     records: HashMap<u64, UnifiedRecord>,
-    /// Vector executor
     vector: InMemoryVectorExecutor,
 }
 
 impl InMemoryHybridExecutor {
-    /// Create a new in-memory hybrid executor
     pub fn new() -> Self {
         Self {
             records: HashMap::new(),
@@ -529,7 +425,6 @@ impl InMemoryHybridExecutor {
         }
     }
 
-    /// Add a structured record
     pub fn add_record(&mut self, id: u64, values: HashMap<String, Value>) {
         let mut record = UnifiedRecord::new();
         for (k, v) in values {
@@ -539,7 +434,6 @@ impl InMemoryHybridExecutor {
         self.records.insert(id, record);
     }
 
-    /// Add a vector with optional link to record
     pub fn add_vector(
         &mut self,
         collection: &str,
@@ -559,33 +453,26 @@ impl InMemoryHybridExecutor {
         self.vector.add_vector(collection, id, vector, meta);
     }
 
-    /// Execute a hybrid query with manual fusion
     pub fn execute_with_fusion(
         &self,
         structured_ids: &[u64],
         vector_query: &VectorQuery,
         fusion: &FusionStrategy,
     ) -> Result<UnifiedResult, ExecutionError> {
-        // Execute vector query
         let vector_result = self.vector.execute(vector_query)?;
 
-        // Get structured records
         let structured: Vec<_> = structured_ids
             .iter()
             .filter_map(|id| self.records.get(id).cloned())
             .collect();
 
-        // Apply fusion strategy
         match fusion {
             FusionStrategy::Rerank { weight } => {
                 self.fuse_rerank(structured, vector_result, *weight)
             }
             FusionStrategy::Intersection => self.fuse_intersection(structured, vector_result),
             FusionStrategy::RRF { k } => self.fuse_rrf(structured, vector_result, *k),
-            _ => {
-                // Default: just return vector results
-                Ok(vector_result)
-            }
+            _ => Ok(vector_result),
         }
     }
 
@@ -655,7 +542,6 @@ impl InMemoryHybridExecutor {
     ) -> Result<UnifiedResult, ExecutionError> {
         let k_f64 = k as f64;
 
-        // Build ID -> structured rank map
         let struct_ranks: HashMap<i64, u32> = structured
             .iter()
             .enumerate()
@@ -665,7 +551,6 @@ impl InMemoryHybridExecutor {
             })
             .collect();
 
-        // Calculate RRF scores for vector results
         let mut scored: Vec<(String, UnifiedRecord, f64)> = Vec::new();
 
         for (rank, record) in vector_result.records.into_iter().enumerate() {
@@ -731,10 +616,6 @@ impl Default for InMemoryHybridExecutor {
     }
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,7 +626,6 @@ mod tests {
     fn test_in_memory_hybrid_rerank() {
         let mut executor = InMemoryHybridExecutor::new();
 
-        // Add structured records
         let mut vals1 = HashMap::new();
         vals1.insert("name".to_string(), Value::text("host1".to_string()));
         executor.add_record(1, vals1);
@@ -758,10 +638,9 @@ mod tests {
         vals3.insert("name".to_string(), Value::text("host3".to_string()));
         executor.add_record(3, vals3);
 
-        // Add vectors (host3 is most similar to query)
         executor.add_vector("hosts", 1, vec![0.1, 0.0], Some(1));
         executor.add_vector("hosts", 2, vec![0.5, 0.5], Some(2));
-        executor.add_vector("hosts", 3, vec![0.99, 0.0], Some(3)); // Closest to query
+        executor.add_vector("hosts", 3, vec![0.99, 0.0], Some(3));
 
         let query = VectorQuery {
             mode: Default::default(),
@@ -776,7 +655,6 @@ mod tests {
             threshold: None,
         };
 
-        // With pure structural ranking (weight=0), order should be 1, 2, 3
         let result = executor
             .execute_with_fusion(&[1, 2, 3], &query, &FusionStrategy::Rerank { weight: 0.0 })
             .unwrap();
@@ -784,7 +662,6 @@ mod tests {
         assert_eq!(result.len(), 3);
         assert_eq!(result.records[0].get("id"), Some(&Value::Integer(1)));
 
-        // With pure vector ranking (weight=1), order should be 3, 1, 2
         let result = executor
             .execute_with_fusion(&[1, 2, 3], &query, &FusionStrategy::Rerank { weight: 1.0 })
             .unwrap();
@@ -797,14 +674,12 @@ mod tests {
     fn test_in_memory_hybrid_intersection() {
         let mut executor = InMemoryHybridExecutor::new();
 
-        // Add records 1-5
         for i in 1..=5 {
             let mut vals = HashMap::new();
             vals.insert("name".to_string(), Value::text(format!("host{}", i)));
             executor.add_record(i, vals);
         }
 
-        // Add vectors for only 2, 3, 4
         executor.add_vector("hosts", 2, vec![0.1, 0.0], Some(2));
         executor.add_vector("hosts", 3, vec![0.5, 0.5], Some(3));
         executor.add_vector("hosts", 4, vec![0.9, 0.0], Some(4));
@@ -822,7 +697,6 @@ mod tests {
             threshold: None,
         };
 
-        // Intersection of structured [1,2,3] and vectors [2,3,4] should be [2,3]
         let result = executor
             .execute_with_fusion(&[1, 2, 3], &query, &FusionStrategy::Intersection)
             .unwrap();
@@ -866,18 +740,12 @@ mod tests {
             threshold: None,
         };
 
-        // RRF with k=60
         let result = executor
-            .execute_with_fusion(
-                &[1, 2, 3, 4], // Structured order: 1, 2, 3, 4
-                &query,        // Vector order: 4, 3, 2, 1 (by distance to [1.0, 0.0])
-                &FusionStrategy::RRF { k: 60 },
-            )
+            .execute_with_fusion(&[1, 2, 3, 4], &query, &FusionStrategy::RRF { k: 60 })
             .unwrap();
 
         assert_eq!(result.len(), 4);
 
-        // All records should have RRF scores
         for record in &result.records {
             assert!(record.contains_column("_rrf_score"));
         }

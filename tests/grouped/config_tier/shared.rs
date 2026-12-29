@@ -20,8 +20,6 @@ pub fn open_runtime_with_options(options: RedDBOptions, context: &str) -> RedDBR
     RedDBRuntime::with_options(options).unwrap_or_else(|err| panic!("{context}: {err:?}"))
 }
 
-// Every runtime open can change process-global layout defaults, even in
-// unrelated tests in the same integration binary.
 pub fn ran_in_clean_process() -> bool {
     const CHILD: &str = "REDDB_TIER_TEST_CHILD";
     let thread = std::thread::current();

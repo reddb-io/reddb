@@ -1,52 +1,18 @@
-//! Partition pruning — given a table's partition spec, a list of
-//! child partitions with their bounds, and a simplified view of the
-//! WHERE clause, return the subset of partitions that can possibly
-//! contain rows matching the filter.
-//!
-//! This module is deliberately decoupled from the full planner AST:
-//! callers distill the relevant WHERE fragment into a [`PrunePredicate`]
-//! tree before invoking the pruner. That keeps this unit-testable
-//! end-to-end without dragging half the query engine into the test
-//! binary, and lets three different entry points (hypertable router,
-//! classic `PARTITION BY`, projection dispatcher) share the same
-//! pruning rules.
-//!
-//! **Pruning rules**
-//!
-//! * RANGE: keep a child when its `[low, high)` interval overlaps the
-//!   predicate's derived interval on the partition key column.
-//! * LIST: keep a child when its literal values intersect the
-//!   predicate's allowed set.
-//! * HASH: only equality predicates on the key are actionable —
-//!   otherwise every child is kept (nothing to prune safely).
-//!
-//! When the predicate references columns other than the partition
-//! key, the pruner is **conservative**: it keeps every child. That
-//! preserves correctness at the cost of missing some opportunities —
-//! exactly the Timescale / Postgres contract.
-
 use std::ops::Bound;
 
-/// Simplified predicate tree the planner hands to the pruner. Only
-/// the shapes we can actually act on are named; anything else the
-/// planner tags `Opaque`, which keeps every partition.
 #[derive(Debug, Clone)]
 pub enum PrunePredicate {
     And(Vec<PrunePredicate>),
     Or(Vec<PrunePredicate>),
-    /// `column op value`.
     Compare {
         column: String,
         op: PruneOp,
         value: PruneValue,
     },
-    /// `column IN (v1, v2, …)`.
     In {
         column: String,
         values: Vec<PruneValue>,
     },
-    /// Something we can't interpret. Acts as "every row possibly
-    /// matches" for pruning purposes.
     Opaque,
 }
 
@@ -60,10 +26,6 @@ pub enum PruneOp {
     NotEq,
 }
 
-/// Minimal typed value compared with bounds. Keeping it tiny and
-/// comparable in-crate avoids wiring against the massive `Value`
-/// enum from schema layer — callers lower their storage value to
-/// one of these variants before calling the pruner.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PruneValue {
     Int(i64),
@@ -87,8 +49,6 @@ impl PartialOrd for PruneValue {
     }
 }
 
-/// Partitioning strategy (mirrors `storage::query::PartitionKind` but
-/// kept local so this module has no upstream AST dependency).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PruneKind {
     Range,
@@ -96,32 +56,25 @@ pub enum PruneKind {
     Hash,
 }
 
-/// Spec + key column name. Hash prunes need a modulus count that
-/// matches the catalog — the pruner stores it as metadata only.
 #[derive(Debug, Clone)]
 pub struct PrunePartitioning {
     pub kind: PruneKind,
     pub column: String,
 }
 
-/// Bounds of a single RANGE child.
 #[derive(Debug, Clone)]
 pub struct RangeChild {
     pub name: String,
-    /// `None` on either side means "unbounded".
     pub low: Option<PruneValue>,
     pub high_exclusive: Option<PruneValue>,
 }
 
-/// A single LIST child that holds one or more literal values.
 #[derive(Debug, Clone)]
 pub struct ListChild {
     pub name: String,
     pub values: Vec<PruneValue>,
 }
 
-/// A single HASH child — `remainder` is the residue this partition
-/// owns, `modulus` is the global modulus.
 #[derive(Debug, Clone)]
 pub struct HashChild {
     pub name: String,
@@ -129,8 +82,6 @@ pub struct HashChild {
     pub remainder: u32,
 }
 
-/// The pruner's output: the subset of child names that cannot be
-/// proven to miss every matching row. Ordering mirrors the input.
 pub fn prune_range(
     partitioning: &PrunePartitioning,
     children: &[RangeChild],
@@ -181,18 +132,10 @@ pub fn prune_hash(
         .collect()
 }
 
-// -------------------------------------------------------------------------
-// Interval derivation (RANGE pruning)
-// -------------------------------------------------------------------------
-
-/// Closed/open interval on the partition key derived from the
-/// predicate. `low` uses `Bound::Included/Excluded` semantics.
 #[derive(Debug, Clone)]
 struct Interval {
     low: Bound<PruneValue>,
     high: Bound<PruneValue>,
-    /// A `NotEq(val)` hole — pruner ignores for RANGE (holes rarely
-    /// eliminate chunks) but LIST pruning uses the allowed set.
     _holes: Vec<PruneValue>,
 }
 
@@ -270,8 +213,6 @@ fn derive_interval(predicate: &PrunePredicate, column: &str) -> Interval {
             acc
         }
         PrunePredicate::Or(children) => {
-            // Conservative: union of child intervals. If any child is
-            // unbounded or opaque, the union is unbounded.
             let mut min: Option<Bound<PruneValue>> = None;
             let mut max: Option<Bound<PruneValue>> = None;
             for child in children {
@@ -394,8 +335,6 @@ fn tighter_high(a: &Bound<PruneValue>, b: &Bound<PruneValue>) -> Bound<PruneValu
 }
 
 fn child_range_overlaps(child: &RangeChild, interval: &Interval) -> bool {
-    // Child `[low, high_exclusive)` vs interval `[i.low, i.high]`.
-    // Conservatively report overlap whenever either side is unknown.
     let child_low_ok = match &interval.high {
         Bound::Unbounded => true,
         Bound::Included(upper) => match &child.low {
@@ -421,10 +360,6 @@ fn child_range_overlaps(child: &RangeChild, interval: &Interval) -> bool {
     child_low_ok && child_high_ok
 }
 
-// -------------------------------------------------------------------------
-// LIST pruning
-// -------------------------------------------------------------------------
-
 enum AllowedSet {
     Any,
     Only(Vec<PruneValue>),
@@ -441,7 +376,6 @@ fn derive_allowed_set(predicate: &PrunePredicate, column: &str) -> AllowedSet {
             AllowedSet::Only(values.clone())
         }
         PrunePredicate::And(children) => {
-            // AND tightens: start with Any, intersect as we go.
             let mut acc: Option<Vec<PruneValue>> = None;
             for child in children {
                 match derive_allowed_set(child, column) {
@@ -460,7 +394,6 @@ fn derive_allowed_set(predicate: &PrunePredicate, column: &str) -> AllowedSet {
             acc.map(AllowedSet::Only).unwrap_or(AllowedSet::Any)
         }
         PrunePredicate::Or(children) => {
-            // OR widens: union. Any opaque child makes the set Any.
             let mut merged: Vec<PruneValue> = Vec::new();
             for child in children {
                 match derive_allowed_set(child, column) {
@@ -479,10 +412,6 @@ fn derive_allowed_set(predicate: &PrunePredicate, column: &str) -> AllowedSet {
         _ => AllowedSet::Any,
     }
 }
-
-// -------------------------------------------------------------------------
-// HASH pruning
-// -------------------------------------------------------------------------
 
 fn derive_single_eq(predicate: &PrunePredicate, column: &str) -> Option<PruneValue> {
     match predicate {
@@ -504,7 +433,6 @@ fn derive_single_eq(predicate: &PrunePredicate, column: &str) -> Option<PruneVal
 }
 
 fn hash_prune_value(v: &PruneValue) -> u64 {
-    // FNV-1a 64-bit. Good-enough, zero-dep.
     const OFFSET: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
     let mut h = OFFSET;
@@ -652,7 +580,6 @@ mod tests {
             values: vec![pint(50), pint(250)],
         };
         let kept = prune_range(&spec_range(), &children, &pred);
-        // Conservative: covers [50, 250] so touches c0, c1, c2.
         assert_eq!(kept, vec!["c0", "c1", "c2"]);
     }
 
@@ -816,7 +743,6 @@ mod tests {
             },
         ]);
         let kept = prune_range(&spec_range(), &children, &pred);
-        // Conservative OR widens to [50, 250] → touches all 3 chunks.
         assert_eq!(kept, vec!["c0", "c1", "c2"]);
     }
 }

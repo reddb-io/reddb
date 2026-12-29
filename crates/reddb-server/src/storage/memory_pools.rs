@@ -1,45 +1,11 @@
-//! Budget shares and the one shared accounting pool — ADR 0073 §2 made
-//! executable.
-//!
-//! The budget resolved at boot (`memory_budget`, ADR 0073 §1) is divided into
-//! **named shares** by a single allocation policy. The big memory consumers
-//! pre-size their structures from those shares and report live usage into
-//! **one shared accounting pool**.
-//!
-//! Per-subsystem caps *without* shared accounting are explicitly rejected by
-//! the ADR: each subsystem stays individually "within limits" while the sum
-//! kills the process (OOM by summation). One pool, one total.
-//!
-//! The invariant that makes the pool meaningful is
-//!
-//! > **Σ(shares) ≤ budget**
-//!
-//! It holds by construction: every share is `(budget / 10_000) * basis_points`
-//! and the policy's basis points sum to at most `10_000`. Boot asserts both
-//! halves of that statement rather than trusting the arithmetic.
-//!
-//! Reporting uses one atomic per pool. Runtime admission also shares a short
-//! ledger lock for sampled storage, outstanding mutations and owned query
-//! buffers. The ledger never holds storage locks or samples storage itself;
-//! callbacks can reserve output while the sampler waits for their read locks.
-
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 
-/// Minimum resolved memory budget (`> 256 MiB`) required before enabling
-/// per-thread query-buffer headroom leases (`B-105`). Tight `<= 256 MiB`
-/// containers always run exact global CAS admission with zero idle lease.
 const TLS_QUERY_BUFFER_MIN_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Per-thread bounded query-buffer headroom lease chunk (`256 KiB`, `B-105`).
-/// Covers steady-state index-probe scratch reservations (`64–256 KiB`) purely
-/// in thread-local storage with zero cross-core atomic bus traffic.
 const TLS_QUERY_BUFFER_LEASE_BYTES: u64 = 256 * 1024;
 
-/// Number of 128-byte-padded stripes for `QueryBuffers` live usage (`64` on
-/// 64-bit servers to eliminate MESI cache-line bouncing on concurrent point
-/// reads; `1` on 32-bit embedded builds).
 #[cfg(target_pointer_width = "64")]
 const QUERY_BUFFER_STAT_STRIPES: usize = 64;
 #[cfg(not(target_pointer_width = "64"))]
@@ -61,9 +27,6 @@ fn current_query_buffer_stat_stripe() -> usize {
     }
 }
 
-/// Query-buffer bytes counted by the threads of one stripe. A buffer can be
-/// charged on one stripe and released on another. Both counters only grow, and
-/// wrap, so that a reader can compare all releases with all charges.
 #[repr(align(128))]
 #[derive(Debug, Default)]
 struct QueryBufferStripe {
@@ -71,18 +34,8 @@ struct QueryBufferStripe {
     released: AtomicU64,
 }
 
-/// Per-thread batched accounting slack (`1 MiB`, `Wave 5F-A / M-12B`).
-///
-/// Under 32–128 thread stress, updating shared pool atomics on every small
-/// allocation/release causes severe cross-core cache-line bouncing. Accumulating
-/// signed deltas per thread up to `±THREAD_LEDGER_SLACK_BYTES` and flushing at
-/// threshold or request/batch boundaries eliminates almost all shared atomic
-/// traffic while keeping total drift strictly bounded.
 pub const THREAD_LEDGER_SLACK_BYTES: u64 = 1024 * 1024;
 
-/// Cache-line-isolated (`128 B`) atomic `u64` preventing false sharing across
-/// both x86 adjacent-line prefetch pairs (128 B) and ARM64 Graviton / Apple
-/// Silicon coherency granules.
 #[repr(align(128))]
 #[derive(Debug)]
 struct PaddedAtomicU64(AtomicU64);
@@ -158,10 +111,6 @@ impl ThreadPoolLedger {
     }
 }
 
-/// Shared committed-bytes ledger owned by [`MemoryAccounting`] and referenced
-/// by thread-local query-buffer headroom leases (`B-105`) so thread exit can
-/// always return any remaining leased bytes safely even if `MemoryAccounting`
-/// has already been dropped.
 #[derive(Debug)]
 struct QueryBufferLeaseLedger {
     accounting_id: u64,
@@ -189,7 +138,6 @@ impl QueryBufferLeaseLedger {
             "admission committed ledger underflow on query buffer release"
         );
         if prev_committed < bytes {
-            // A wrapped ledger looks full and would refuse every later query.
             self.committed
                 .fetch_add(bytes - prev_committed, Ordering::Release);
         }
@@ -296,9 +244,6 @@ thread_local! {
     static QUERY_BUFFER_TLS_LEASE: RefCell<QueryBufferTlsLease> = const { RefCell::new(QueryBufferTlsLease::new()) };
 }
 
-/// RAII scope guard that flushes this thread's buffered [`MemoryAccounting`]
-/// deltas back to the shared 128-byte-padded pool atomics on drop (e.g. at
-/// request or batch completion).
 pub struct ThreadLedgerGuard<'a> {
     accounting: &'a MemoryAccounting,
 }
@@ -313,38 +258,20 @@ use super::engine::page_cache::MIN_CACHE_CAPACITY;
 use super::memory_budget::MemoryBudget;
 use super::profile::DeployProfile;
 
-/// Fixed page size the page-cache share is divided by to obtain a slot count.
-/// Pages are fixed size → slots are fixed size → the arena is preallocated.
 pub const PAGE_CACHE_PAGE_SIZE_BYTES: u64 = reddb_file::PAGED_PAGE_SIZE as u64;
 
-/// Denominator of the policy fractions. Shares are expressed in basis points
-/// (parts per ten thousand) so the whole policy is integer arithmetic — no
-/// float rounding standing between the budget and the invariant.
 pub const BASIS_POINTS_PER_WHOLE: u32 = 10_000;
 
-/// The big memory consumers that receive a slice of the budget.
-///
-/// Only structures whose growth is `O(data)` or `O(traffic)` belong here.
-/// L2's *disk* extent is not memory and stays out; its RAM-resident metadata
-/// (B+ tree index, synopsis filters) is accounted under [`MemoryPool::BlobCacheL1`]
-/// because it is the blob cache's RAM footprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryPool {
-    /// Pager page cache — preallocated 16 KiB slots (ADR 0033 SIEVE cache).
     PageCache,
-    /// Blob Cache RAM tier: L1 entries plus L2's RAM-resident metadata.
     BlobCacheL1,
-    /// Unified segment arena — active/retained segments and in-flight consolidation.
     SegmentArena,
-    /// Secondary-index memory — hash / bitmap / sorted / composite.
     IndexMemory,
-    /// WAL group-commit queue and writer buffers.
     WalBuffers,
-    /// Owned result and serialized query buffers, retained until their last owner drops.
     QueryBuffers,
 }
 
-/// Every pool, in the order `red.stats` reports them.
 pub const MEMORY_POOLS: [MemoryPool; MEMORY_POOL_COUNT] = [
     MemoryPool::PageCache,
     MemoryPool::BlobCacheL1,
@@ -354,11 +281,9 @@ pub const MEMORY_POOLS: [MemoryPool; MEMORY_POOL_COUNT] = [
     MemoryPool::QueryBuffers,
 ];
 
-/// Number of pools. Arrays are indexed by [`MemoryPool::index`].
 pub const MEMORY_POOL_COUNT: usize = 6;
 
 impl MemoryPool {
-    /// Stable label echoed by the boot log and the `red.stats` budget section.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PageCache => "page_cache",
@@ -370,7 +295,6 @@ impl MemoryPool {
         }
     }
 
-    /// Dense index into the share and usage arrays.
     pub const fn index(self) -> usize {
         match self {
             Self::PageCache => 0,
@@ -383,82 +307,31 @@ impl MemoryPool {
     }
 }
 
-/// The single allocation policy: named fractions per pool, profile-adjustable.
-///
-/// No subsystem computes its own fraction. Adding a pool means adding a
-/// fraction here and taking it from another pool or from the reserve — which
-/// is the point: the tradeoff is visible in one place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetSharePolicy {
     basis_points: [u32; MEMORY_POOL_COUNT],
 }
 
-/// Server-side profiles: the segment arena *is* the database (RAM-resident
-/// store), the page cache backs the paged tier and the B+ trees over it.
-/// The unnamed remainder (5%) absorbs plan caches, connection state and
-/// allocator slack — everything that is not a governed pool.
 const DEFAULT_POLICY: BudgetSharePolicy = BudgetSharePolicy {
-    basis_points: [
-        2_000, // page_cache
-        1_500, // blob_cache_l1
-        4_000, // segment_arena
-        1_000, // index_memory
-        500,   // wal_buffers
-        500,   // query_buffers
-    ],
+    basis_points: [2_000, 1_500, 4_000, 1_000, 500, 500],
 };
 
-/// Serverless: boundedness is a survival contract, not a tuning preference
-/// (ADR 0038 §1). A cold function instance has a small budget and a short
-/// life, and live rows are already RAM-resident in `SegmentArena`, so
-/// `page_cache` only needs a modest working set for headers, freelist and
-/// cold paged lookups while the unnamed reserve absorbs slack cleanly.
 const SERVERLESS_POLICY: BudgetSharePolicy = BudgetSharePolicy {
-    basis_points: [
-        250,   // page_cache (~6.4 MiB / ~409 pages at 256 MiB serverless budget)
-        1_000, // blob_cache_l1
-        4_000, // segment_arena
-        1_000, // index_memory
-        500,   // wal_buffers
-        1_000, // query_buffers
-    ],
+    basis_points: [250, 1_000, 4_000, 1_000, 500, 1_000],
 };
 
-/// Big-RAM mid tier (`4 GiB <= budget < 16 GiB`, `M-14` Pillar 4): shifts
-/// idle RAM into the sharded lock-free `PageCache` (`45%`) and L2/query caches
-/// (`10%`) while preserving `5%` unnamed headroom (`Σ = 9,500 bp <= 10,000`).
 const BIG_RAM_MID_POLICY: BudgetSharePolicy = BudgetSharePolicy {
-    basis_points: [
-        4_500, // page_cache (45%)
-        500,   // blob_cache_l1 (5%)
-        2_000, // segment_arena (20%)
-        800,   // index_memory (8%)
-        700,   // wal_buffers (7%)
-        1_000, // query_buffers (10%)
-    ],
+    basis_points: [4_500, 500, 2_000, 800, 700, 1_000],
 };
 
-/// Big-RAM server tier (`budget >= 16 GiB`, e.g., `32 GiB` / `128 GiB`, `M-14`
-/// Pillar 4): scales `PageCache` up to `65%` and query/L2 cache up to `15%` so
-/// large-memory servers behave like true in-RAM monsters while elastic pool
-/// borrowing still lets write-heavy or blob-heavy bursts borrow unused headroom
-/// safely (`Σ = 9,500 bp <= 10,000`).
 const BIG_RAM_LARGE_POLICY: BudgetSharePolicy = BudgetSharePolicy {
-    basis_points: [
-        6_500, // page_cache (65%)
-        100,   // blob_cache_l1 (1%)
-        800,   // segment_arena (8%)
-        400,   // index_memory (4%)
-        200,   // wal_buffers (2%)
-        1_500, // query_buffers (15%)
-    ],
+    basis_points: [6_500, 100, 800, 400, 200, 1_500],
 };
 
 const BIG_RAM_MID_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const BIG_RAM_LARGE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 impl BudgetSharePolicy {
-    /// The one policy for a deployment profile.
     pub const fn for_profile(profile: DeployProfile) -> Self {
         match profile {
             DeployProfile::Serverless => SERVERLESS_POLICY,
@@ -468,10 +341,6 @@ impl BudgetSharePolicy {
         }
     }
 
-    /// Big-RAM-aware share policy (`M-14` Pillar 4): preserves razor-lean
-    /// defaults for Serverless (`256 MiB`) and small `< 4 GiB` containers
-    /// (such as Raspberry Pi 4), and scales `PageCache` up to `65%` and
-    /// `QueryBuffers` up to `15%` when `budget_bytes >= 4 GiB`.
     pub const fn for_profile_and_budget(profile: DeployProfile, budget_bytes: u64) -> Self {
         match profile {
             DeployProfile::Serverless => SERVERLESS_POLICY,
@@ -487,24 +356,19 @@ impl BudgetSharePolicy {
         }
     }
 
-    /// This pool's fraction of the budget, in basis points.
     pub const fn basis_points(&self, pool: MemoryPool) -> u32 {
         self.basis_points[pool.index()]
     }
 
-    /// Sum of every pool's fraction. Never exceeds [`BASIS_POINTS_PER_WHOLE`].
     pub fn total_basis_points(&self) -> u32 {
         self.basis_points.iter().sum()
     }
 
-    /// The slice of the budget handed to no pool: plan caches, connection
-    /// state, allocator slack.
     pub fn reserve_basis_points(&self) -> u32 {
         BASIS_POINTS_PER_WHOLE - self.total_basis_points()
     }
 }
 
-/// The resolved per-pool shares of one process budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetShares {
     budget_bytes: u64,
@@ -513,20 +377,10 @@ pub struct BudgetShares {
 }
 
 impl BudgetShares {
-    /// Divide a resolved budget among the pools.
-    ///
-    /// Integer division comes *first* (`budget / 10_000` then `* basis_points`)
-    /// for two reasons: `budget * basis_points` overflows `u64` for budgets
-    /// above ~1.8 EiB, and dividing first makes Σ(shares) ≤ budget an identity
-    /// rather than a rounding accident. The cost is at most 9_999 bytes of
-    /// unallocated remainder per pool.
     pub fn resolve(budget: MemoryBudget, profile: DeployProfile) -> Self {
         Self::resolve_with_policy(budget, BudgetSharePolicy::for_profile(profile))
     }
 
-    /// Divide a resolved budget using Big-RAM auto-scaling (`>= 4 GiB` scales
-    /// `PageCache` up to `65%` and `QueryBuffers` up to `15%`, while keeping
-    /// `< 4 GiB` and Serverless strictly bounded).
     pub fn resolve_adaptive(budget: MemoryBudget, profile: DeployProfile) -> Self {
         let policy = BudgetSharePolicy::for_profile_and_budget(profile, budget.resolved_bytes);
         let mut shares = Self::resolve_with_policy(budget, policy);
@@ -538,9 +392,6 @@ impl BudgetShares {
         shares
     }
 
-    /// Carry the previous arena ceiling across a policy change. Only move the
-    /// increase in query buffers and then page cache above their old ceilings.
-    /// Pressure and admission still apply to the resulting shares.
     fn keep_new_rows_of(&mut self, below: &BudgetSharePolicy, limit: u64) {
         let at_limit = |pool: MemoryPool| {
             limit / u64::from(BASIS_POINTS_PER_WHOLE) * u64::from(below.basis_points(pool))
@@ -553,7 +404,6 @@ impl BudgetShares {
                 break;
             }
             let spare = self.share_bytes(donor).saturating_sub(at_limit(donor));
-            // Both operations are bounded, even if the policies change.
             let transfer = missing.min(spare);
             self.share_bytes[donor.index()] -= transfer;
             self.share_bytes[arena.index()] += transfer;
@@ -562,10 +412,6 @@ impl BudgetShares {
     }
 
     fn resolve_with_policy(budget: MemoryBudget, policy: BudgetSharePolicy) -> Self {
-        // Pair assertion: the policy claims a positive but not-more-than-whole
-        // fraction of the budget. Both halves, because a policy summing to 0
-        // is as broken as one summing to 12_000 and neither is caught by the
-        // other check.
         assert!(
             policy.total_basis_points() > 0,
             "invariant: budget share policy must claim some of the budget"
@@ -594,9 +440,6 @@ impl BudgetShares {
             share_bytes,
         };
 
-        // The property this whole module exists to guarantee, asserted at boot
-        // rather than assumed. Its negative space too: the shares are not all
-        // zero unless the budget itself is smaller than a basis point.
         assert!(
             shares.total_share_bytes() <= budget_bytes,
             "invariant: Σ(shares) = {} exceeds budget {budget_bytes}",
@@ -610,33 +453,22 @@ impl BudgetShares {
         shares
     }
 
-    /// The budget these shares divide.
     pub fn budget_bytes(&self) -> u64 {
         self.budget_bytes
     }
 
-    /// The policy that produced these shares, before new rows got their minimum
-    /// ([`Self::resolve_adaptive`]).
     pub fn policy(&self) -> BudgetSharePolicy {
         self.policy
     }
 
-    /// This pool's slice of the budget.
     pub fn share_bytes(&self, pool: MemoryPool) -> u64 {
         self.share_bytes[pool.index()]
     }
 
-    /// Σ(shares). Never exceeds [`Self::budget_bytes`].
     pub fn total_share_bytes(&self) -> u64 {
         self.share_bytes.iter().sum()
     }
 
-    /// Page-cache slot count: the share divided by the fixed page size.
-    ///
-    /// Clamped to the cache's structural minimum. A budget small enough to hit
-    /// the clamp buys a page cache slightly larger than its share; that is
-    /// visible in `red.stats` as `used_bytes > share_bytes` and, per ADR 0073
-    /// §4, is the enforcement slice's problem, not this one's.
     pub fn page_cache_slots(&self) -> usize {
         let slots = self.share_bytes(MemoryPool::PageCache) / PAGE_CACHE_PAGE_SIZE_BYTES;
         usize::try_from(slots)
@@ -644,14 +476,10 @@ impl BudgetShares {
             .max(MIN_CACHE_CAPACITY)
     }
 
-    /// Blob Cache L1 byte ceiling: the RAM tier's share, verbatim.
     pub fn blob_cache_l1_bytes(&self) -> usize {
         usize::try_from(self.share_bytes(MemoryPool::BlobCacheL1)).unwrap_or(usize::MAX)
     }
 
-    /// Emit one boot log line per pool naming its share. Guarded so a process
-    /// that opens several runtimes still logs exactly once, matching
-    /// `memory_budget::log_resolved_once`.
     pub fn log_once(&self) {
         static LOGGED: Once = Once::new();
         LOGGED.call_once(|| {
@@ -674,7 +502,6 @@ impl BudgetShares {
     }
 }
 
-/// One pool's row in the shared accounting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolUsage {
     pub pool: MemoryPool,
@@ -682,7 +509,6 @@ pub struct PoolUsage {
     pub used_bytes: u64,
 }
 
-/// Extended per-pool elastic-borrowing view surfaced to `/metrics` & `red.stats`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElasticPoolSnapshot {
     pub pool: MemoryPool,
@@ -693,7 +519,6 @@ pub struct ElasticPoolSnapshot {
     pub elastic_ceiling_bytes: u64,
 }
 
-/// Process-level enforcement counters surfaced by `red.stats`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryEnforcementSnapshot {
     pub admissions_denied: u64,
@@ -702,12 +527,6 @@ pub struct MemoryEnforcementSnapshot {
     pub high_water_bytes: u64,
 }
 
-/// The one shared accounting pool: fixed shares, live usage.
-///
-/// Usage is a relaxed atomic per pool. Reporting is a single store or
-/// fetch-add — no allocation, no lock, nothing a read hot path has to wait on.
-/// Relaxed is the right ordering because the counters are observability, not
-/// synchronisation: no other memory is published through them.
 #[derive(Debug)]
 pub struct MemoryAccounting {
     accounting_id: u64,
@@ -717,42 +536,20 @@ pub struct MemoryAccounting {
     effective_ledger_slack_bytes: u64,
     governor_reserve_bp: PaddedAtomicU64,
     governor_borrowing_paused: AtomicBool,
-    // Soft working-set targets only. Admission always uses the original budget.
     working_set_quarters: PaddedAtomicU64,
     used_bytes: [PaddedAtomicU64; MEMORY_POOL_COUNT],
-    /// Thread-striped counters for owned `QueryBuffers` reservations
-    /// (`B-105`), keeping exact live byte accounting with zero cross-core
-    /// atomic contention across concurrent point-read workers. Heap-boxed to
-    /// keep `MemoryAccounting::from_shares` stack footprint minimal.
     query_buffer_stripes: Box<[QueryBufferStripe]>,
-    /// Largest number of query-buffer bytes seen released without a charge.
     query_buffer_over_released_bytes: AtomicU64,
     admissions_denied: PaddedAtomicU64,
     pressure_reclamations_triggered: PaddedAtomicU64,
     pressure_bytes_reclaimed: PaddedAtomicU64,
     high_water_bytes: PaddedAtomicU64,
     ledger_flushes_total: PaddedAtomicU64,
-    // Owned disposable elastic acceleration bytes (live + free + retired/pinned
-    // tiles + auxiliary metadata/scratch). Charged before allocation, released
-    // exactly once, and never overwritten by sampled storage refreshes (`M-14` S3).
     elastic_accel_bytes: PaddedAtomicU64,
-    // Lazily initialized unified disposable `64 KiB` slab pool and SQL
-    // projection accelerator, linked back via `Weak<MemoryAccounting>` (acyclic).
     elastic_slab_pool: OnceLock<Arc<crate::storage::elastic_slab::ElasticSlabPool>>,
     elastic_sql_projections:
         OnceLock<Arc<crate::storage::elastic_projection::ElasticSqlProjectionCache>>,
-    // Single authoritative lock-free committed-bytes ledger equal to
-    // `admission_non_query_bytes + used_bytes[QueryBuffers] + elastic_accel_bytes + tls_leased_bytes`
-    // (`M-14` Part 3 + `B-105`). `try_charge_query_buffer` / `release_query_buffer`
-    // linearize directly on this ledger without acquiring `admission_non_query_bytes`,
-    // and large budgets (`> 256 MiB`, `>= 25%` free headroom) satisfy small
-    // `<= 256 KiB` reservations from a bounded per-thread lease with zero
-    // cross-core CAS traffic while preserving strict `<= budget` conservation.
     admission_committed_bytes: SharedCommittedBytes,
-    // Sampled storage plus outstanding mutation growth. This short ledger lock
-    // serializes storage sample reconciliations and mutation/elastic writers;
-    // it never covers sampling or storage access, and read-side query buffer
-    // admission never acquires it.
     admission_non_query_bytes: parking_lot::Mutex<u64>,
 }
 
@@ -763,21 +560,16 @@ impl Drop for MemoryAccounting {
 }
 
 impl MemoryAccounting {
-    /// Build the pool from a resolved budget and the profile's policy.
     pub fn new(budget: MemoryBudget, profile: DeployProfile) -> Self {
         Self::from_shares(budget, BudgetShares::resolve(budget, profile))
     }
 
-    /// Build the pool from shares already resolved (and already asserted).
     pub fn from_shares(budget: MemoryBudget, shares: BudgetShares) -> Self {
         assert_eq!(
             budget.resolved_bytes, shares.budget_bytes,
             "invariant: accounting shares must divide this process's budget"
         );
-        // Serverless strictly enforces static per-pool bounds (ADR 0038 §1).
         let elastic_borrowing_enabled = shares.policy() != SERVERLESS_POLICY;
-        // Scale per-thread ledger slack down cleanly for tiny budgets and
-        // disable slack on Serverless so strict per-pool bounds never overshoot.
         let effective_ledger_slack_bytes = if !elastic_borrowing_enabled
             || budget.resolved_bytes < 2 * THREAD_LEDGER_SLACK_BYTES
         {
@@ -814,42 +606,29 @@ impl MemoryAccounting {
         }
     }
 
-    /// Active per-thread `LEDGER_SLACK` threshold in bytes (`1 MiB` on normal
-    /// server budgets `>= 64 MiB`, `0` on Serverless or tiny `< 2 MiB` budgets).
     #[inline]
     pub fn effective_ledger_slack_bytes(&self) -> u64 {
         self.effective_ledger_slack_bytes
     }
 
-    /// Total thread-local ledger flushes committed to shared pool atomics.
     #[inline]
     pub fn ledger_flushes_total(&self) -> u64 {
         self.ledger_flushes_total.load(Ordering::Relaxed)
     }
 
-    /// Create an RAII scope guard that flushes this thread's batched ledger
-    /// deltas when dropped at request or batch completion.
     #[inline]
     pub fn thread_ledger_guard(&self) -> ThreadLedgerGuard<'_> {
         ThreadLedgerGuard { accounting: self }
     }
 
-    /// Whether elastic pool borrowing is enabled for this profile (`false` on Serverless).
     pub fn elastic_borrowing_enabled(&self) -> bool {
         self.elastic_borrowing_enabled
     }
 
-    /// Whether the runtime hardware governor has temporarily paused new elastic
-    /// borrowing due to host/cgroup pressure (always `true` on Serverless).
     pub fn elastic_borrowing_paused(&self) -> bool {
         !self.elastic_borrowing_enabled || self.governor_borrowing_paused.load(Ordering::Relaxed)
     }
 
-    /// Apply a live posture update from [`crate::utils::HardwareGovernor`].
-    ///
-    /// Clamps `reserve_bp` to `[1_000, 4_000]` (10%..40%) so neither aggressive
-    /// greedy mode nor yielding mode can violate safety headroom. Serverless
-    /// profiles remain strictly non-borrowing regardless of posture.
     pub fn apply_governor_posture(&self, reserve_bp: u64, pause_borrowing: bool) {
         let clamped_bp = reserve_bp.clamp(1_000, 4_000);
         self.governor_reserve_bp
@@ -860,13 +639,6 @@ impl MemoryAccounting {
         );
     }
 
-    /// Hard headroom reserved for OS, Tokio/gRPC state, and checkpoint/snapshot
-    /// scratch that elastic pool borrowing may never consume.
-    ///
-    /// Scales dynamically with the runtime hardware governor's reserve posture
-    /// (default 20% capped at `256 MiB`, tightening to 15% in solo `Greedy`
-    /// mode and widening to 30% capped at `384 MiB` in `Yielding` mode), while
-    /// never dropping below the policy's static reserve.
     pub fn elastic_reserve_bytes(&self) -> u64 {
         const MAX_STANDARD_RESERVE: u64 = 256 * 1024 * 1024;
         const MAX_YIELDING_RESERVE: u64 = 384 * 1024 * 1024;
@@ -885,15 +657,10 @@ impl MemoryAccounting {
         policy_reserve.max(dynamic_reserve.min(cap))
     }
 
-    /// Guaranteed minimum floor for `pool` (25% of its nominal share) that
-    /// other pools may never borrow away while `pool` is dormant.
     pub fn floor_bytes(&self, pool: MemoryPool) -> u64 {
         self.share_bytes(pool) / 4
     }
 
-    /// Live ceiling for `pool` including unused capacity safely borrowable from
-    /// idle sibling pools while preserving every pool's guaranteed floor and
-    /// [`Self::elastic_reserve_bytes`].
     pub fn elastic_ceiling_bytes(&self, pool: MemoryPool) -> u64 {
         let share = self.share_bytes(pool);
         if self.elastic_borrowing_paused() {
@@ -912,16 +679,10 @@ impl MemoryAccounting {
         share.max(elastic_limit)
     }
 
-    /// Bytes `pool` is currently borrowing above its nominal share and should
-    /// shed first when memory pressure rises.
     pub fn reclaimable_elastic_bytes(&self, pool: MemoryPool) -> u64 {
         self.used_bytes(pool).saturating_sub(self.share_bytes(pool))
     }
 
-    /// Atomically attempt to charge `bytes` to `pool` using elastic borrowing
-    /// from idle sibling pools while strictly maintaining
-    /// `Σ(used) ≤ budget - elastic_reserve_bytes` and respecting outstanding
-    /// admission reservations and owned elastic acceleration bytes.
     pub fn try_borrow_elastic(&self, pool: MemoryPool, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
@@ -953,15 +714,11 @@ impl MemoryAccounting {
         true
     }
 
-    /// Live owned bytes charged to disposable elastic accelerators (slab tiles,
-    /// free-list slabs, retired/pinned tiles, metadata, and scratch).
     #[inline]
     pub fn elastic_accel_bytes(&self) -> u64 {
         self.elastic_accel_bytes.load(Ordering::Relaxed)
     }
 
-    /// Lazily-initialized unified disposable `64 KiB` elastic slab pool bound to
-    /// this accounting instance via a non-owning `Weak` reference.
     pub fn elastic_slab_pool(
         self: &Arc<Self>,
     ) -> Arc<crate::storage::elastic_slab::ElasticSlabPool> {
@@ -971,8 +728,6 @@ impl MemoryAccounting {
         )
     }
 
-    /// Lazily-initialized journal-repaired narrow SQL projection cache backed
-    /// by [`Self::elastic_slab_pool`].
     pub fn elastic_sql_projections(
         self: &Arc<Self>,
     ) -> Arc<crate::storage::elastic_projection::ElasticSqlProjectionCache> {
@@ -985,16 +740,6 @@ impl MemoryAccounting {
         }))
     }
 
-    /// Atomically reserve `bytes` of owned disposable elastic acceleration
-    /// memory strictly BEFORE allocation, under the authoritative admission
-    /// ledger lock without re-acquiring it.
-    ///
-    /// Enforces:
-    /// - Elastic borrowing is active and not paused by the governor.
-    /// - `elastic_accel_bytes + bytes <= cap_bytes`.
-    /// - Total committed + sampled bytes + `bytes` stays strictly within
-    ///   `budget - elastic_reserve_bytes`.
-    /// - Every sibling pool's guaranteed floor remains protected.
     pub(crate) fn try_reserve_elastic_accel(&self, bytes: u64, cap_bytes: u64) -> bool {
         if bytes == 0 {
             return true;
@@ -1049,8 +794,6 @@ impl MemoryAccounting {
         true
     }
 
-    /// Release `bytes` of owned disposable elastic acceleration memory.
-    /// Charged once before allocation and released strictly once on free/drop.
     pub(crate) fn release_elastic_accel(&self, bytes: u64) {
         if bytes == 0 {
             return;
@@ -1069,16 +812,12 @@ impl MemoryAccounting {
         );
     }
 
-    /// Snapshot live telemetry from the unified elastic slab pool without
-    /// initializing it when unused.
     pub fn elastic_slab_pool_stats(
         &self,
     ) -> Option<crate::storage::elastic_slab::ElasticSlabPoolStats> {
         self.elastic_slab_pool.get().map(|pool| pool.stats())
     }
 
-    /// Snapshot live telemetry from the elastic SQL projection cache without
-    /// initializing it when unused.
     pub fn elastic_sql_projection_stats(
         &self,
     ) -> Option<crate::storage::elastic_projection::ElasticSqlProjectionStats> {
@@ -1087,13 +826,6 @@ impl MemoryAccounting {
             .map(|cache| cache.stats())
     }
 
-    /// Apply a live pressure/headroom update to any initialized disposable
-    /// elastic accelerators without initializing them when unused.
-    ///
-    /// When nominal RAM is healthy (`quarters == 4`, `!governor_trim`,
-    /// `!paused`) but Linux cgroup v2 `workingset_refault_file` advanced,
-    /// idle/free `64 KiB` slabs are returned to the OS FIRST before evicting
-    /// any live hot projections.
     pub(crate) fn shed_elastic_accelerators_under_pressure(
         &self,
         quarters: u64,
@@ -1122,8 +854,6 @@ impl MemoryAccounting {
         reclaimed
     }
 
-    /// Snapshot every pool's nominal share, floor, live usage, borrowed surplus,
-    /// and current elastic ceiling.
     pub fn elastic_snapshot(&self) -> [ElasticPoolSnapshot; MEMORY_POOL_COUNT] {
         MEMORY_POOLS.map(|pool| {
             let share_bytes = self.share_bytes(pool);
@@ -1139,12 +869,10 @@ impl MemoryAccounting {
         })
     }
 
-    /// The budget this process runs under.
     pub fn budget(&self) -> MemoryBudget {
         self.budget
     }
 
-    /// The shares this pool accounts against.
     pub fn shares(&self) -> BudgetShares {
         self.shares
     }
@@ -1157,19 +885,14 @@ impl MemoryAccounting {
         assert!((1..=4).contains(&quarters));
         self.working_set_quarters.store(quarters, Ordering::Relaxed);
         if quarters < 4 {
-            // Under memory pressure, instruct threads to return idle TLS
-            // query-buffer leases back to the global admission ledger.
             self.admission_committed_bytes.bump_epoch();
         }
     }
 
     pub(crate) fn working_set_target(&self, ceiling: u64) -> u64 {
-        // Divide last so small limits round down only once.
         (u128::from(ceiling) * u128::from(self.working_set_quarters()) / 4) as u64
     }
 
-    /// Overwrite a pool's live usage. The reporting shape for pools whose
-    /// footprint is a measured total rather than a running delta.
     pub fn report(&self, pool: MemoryPool, bytes: u64) {
         let id = self.accounting_id;
         let idx = pool.index();
@@ -1182,9 +905,6 @@ impl MemoryAccounting {
         self.used_bytes[idx].store(bytes, Ordering::Relaxed);
     }
 
-    /// Charge `bytes` to a pool. One relaxed fetch-add on a 128-byte-padded atomic.
-    /// Query buffers also count towards admission at once; the other pools reach
-    /// it through `reconcile_non_query_admission`.
     pub fn charge(&self, pool: MemoryPool, bytes: u64) {
         self.used_bytes[pool.index()].fetch_add(bytes, Ordering::Relaxed);
         if pool == MemoryPool::QueryBuffers {
@@ -1193,11 +913,6 @@ impl MemoryAccounting {
         }
     }
 
-    /// Return `bytes` to a pool, saturating at zero.
-    ///
-    /// Saturation rather than wrap: a double-release is a programmer error the
-    /// enforcement slice will assert on, but until then an accounting counter
-    /// underflowing to 18 exabytes would make `red.stats` lie spectacularly.
     pub fn release(&self, pool: MemoryPool, bytes: u64) {
         let slot = &self.used_bytes[pool.index()];
         let used = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -1210,10 +925,6 @@ impl MemoryAccounting {
         }
     }
 
-    /// High-concurrency hot-path charge backed by per-thread `±1 MiB`
-    /// `LEDGER_SLACK`. Accumulates in thread-local storage and only hits the
-    /// shared 128-byte-padded atomic when `|delta| >= effective_ledger_slack_bytes`
-    /// or when [`Self::flush_thread_ledger`] / [`ThreadLedgerGuard`] flushes.
     pub fn charge_batched(&self, pool: MemoryPool, bytes: u64) {
         if bytes == 0 {
             return;
@@ -1249,9 +960,6 @@ impl MemoryAccounting {
         }
     }
 
-    /// High-concurrency hot-path release paired with [`Self::charge_batched`].
-    /// Intra-request charge/release pairs cancel out in thread-local storage
-    /// with zero cross-core atomic bus traffic.
     pub fn release_batched(&self, pool: MemoryPool, bytes: u64) {
         if bytes == 0 {
             return;
@@ -1287,10 +995,6 @@ impl MemoryAccounting {
         }
     }
 
-    /// Flush all buffered per-thread `LEDGER_SLACK` deltas (and any idle TLS
-    /// query-buffer headroom lease) for this accounting instance into the shared
-    /// 128-byte-padded pool atomics. Returns the number of pools that had
-    /// non-zero deltas flushed.
     pub fn flush_thread_ledger(&self) -> usize {
         let id = self.accounting_id;
         QUERY_BUFFER_TLS_LEASE.with(|cell| {
@@ -1317,7 +1021,6 @@ impl MemoryAccounting {
         flushed
     }
 
-    /// Live pool usage including this thread's un-flushed `LEDGER_SLACK` delta.
     pub fn used_bytes_with_local_slack(&self, pool: MemoryPool) -> u64 {
         let global = self.used_bytes(pool);
         let id = self.accounting_id;
@@ -1359,10 +1062,6 @@ impl MemoryAccounting {
         }
     }
 
-    /// Publish a completed storage sample and its still-outstanding mutation
-    /// reservations. The runtime serializes samplers; owned query buffers and
-    /// owned elastic acceleration reservations remain accounted in
-    /// `admission_committed_bytes` and can never be overwritten by a sample.
     pub(crate) fn reconcile_non_query_admission(&self, bytes: u64) {
         let mut non_query = self.admission_non_query_bytes.lock();
         let old_bytes = *non_query;
@@ -1398,8 +1097,6 @@ impl MemoryAccounting {
             && !self.governor_borrowing_paused.load(Ordering::Relaxed)
     }
 
-    /// Whether a quarter of the budget stays free after `bytes` more. Never in
-    /// a small container.
     #[inline]
     pub(crate) fn has_plenty_of_room(&self, bytes: u64) -> bool {
         let budget = self.budget.resolved_bytes;
@@ -1408,8 +1105,6 @@ impl MemoryAccounting {
             && committed.saturating_add(bytes) <= budget - budget / 4
     }
 
-    /// Whether a sixteenth of the budget stays free after `bytes` more, with
-    /// everything booked since the last count still in the sum.
     #[inline]
     pub(crate) fn has_room_for_sure(&self, bytes: u64) -> bool {
         let budget = self.budget.resolved_bytes;
@@ -1424,9 +1119,6 @@ impl MemoryAccounting {
         budget.saturating_sub(committed) >= budget / 4
     }
 
-    /// Live query-buffer bytes. The stripes are read one after the other while
-    /// other threads change them, so a buffer that moves between threads can be
-    /// missed or make the sum negative for a moment. Report that as zero.
     #[inline]
     fn query_buffer_live_bytes(&self) -> u64 {
         let live = self.query_buffer_stripes.iter().fold(0u64, |sum, stripe| {
@@ -1436,13 +1128,6 @@ impl MemoryAccounting {
         u64::try_from(live as i64).unwrap_or(0)
     }
 
-    /// Find buffers that were released more than once, and report them without
-    /// stopping the server.
-    ///
-    /// Reads every release before the first charge. A buffer is charged before
-    /// it is released, so the charge of every release seen here is seen as well.
-    /// More released than charged bytes is therefore an ownership bug, never the
-    /// effect of reading the stripes while other threads change them.
     fn check_query_buffer_releases(&self) {
         let sum = |counter: fn(&QueryBufferStripe) -> &AtomicU64| {
             self.query_buffer_stripes.iter().fold(0u64, |sum, stripe| {
@@ -1455,7 +1140,6 @@ impl MemoryAccounting {
             let before = self
                 .query_buffer_over_released_bytes
                 .fetch_max(excess, Ordering::Relaxed);
-            // One line each time the size doubles, not one for every reader.
             if excess.checked_ilog2() > before.checked_ilog2() {
                 tracing::error!(
                     over_released_bytes = excess,
@@ -1472,7 +1156,6 @@ impl MemoryAccounting {
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// `Release` pairs with the `Acquire` in [`Self::check_query_buffer_releases`].
     #[inline]
     fn record_query_buffer_release(&self, bytes: u64) {
         self.query_buffer_stripes[current_query_buffer_stat_stripe()]
@@ -1490,15 +1173,6 @@ impl MemoryAccounting {
         committed.saturating_sub(accounted)
     }
 
-    /// Lock-free query-buffer admission (`M-14` Part 3 + `B-105`).
-    ///
-    /// On server budgets `> 256 MiB` with `>= 25%` free headroom and no active
-    /// memory pressure, serves small `<= 256 KiB` reservations from a bounded
-    /// per-thread lease (`256 KiB`) already committed against
-    /// `admission_committed_bytes`, eliminating 8-core CAS contention on
-    /// steady-state point-read probes. Tight `<= 256 MiB` containers,
-    /// Serverless, pressured states, and low-headroom regimes bypass the TLS
-    /// lease completely and linearize directly on `admission_committed_bytes`.
     #[inline]
     pub(crate) fn try_charge_query_buffer(&self, bytes: u64) -> bool {
         if bytes == 0 {
@@ -1521,8 +1195,6 @@ impl MemoryAccounting {
                         lease.remaining -= bytes;
                         return Some(true);
                     }
-                    // Refill one bounded `256 KiB` chunk from the global ledger
-                    // only if ample headroom (`>= 25%`) remains after checkout.
                     let refill = TLS_QUERY_BUFFER_LEASE_BYTES.saturating_sub(lease.remaining);
                     if refill == 0 {
                         return Some(false);
@@ -1585,7 +1257,6 @@ impl MemoryAccounting {
         }
     }
 
-    /// Hold growth until a later sample observes its completed publication.
     pub(crate) fn try_reserve_mutation_growth(&self, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
@@ -1618,9 +1289,6 @@ impl MemoryAccounting {
         true
     }
 
-    /// Owned buffers must be charged once and released once. A mismatch is an
-    /// ownership bug, not a sampled counter that can safely saturate: readers of
-    /// the total count and log it, see [`Self::check_query_buffer_releases`].
     #[inline]
     pub(crate) fn release_query_buffer(&self, bytes: u64) {
         if bytes == 0 {
@@ -1656,8 +1324,6 @@ impl MemoryAccounting {
                 }
             }
         } else {
-            // Headroom is tight, pressured, or ineligible: also drain any stale
-            // idle TLS lease on this thread so every byte returns immediately.
             QUERY_BUFFER_TLS_LEASE.with(|cell| {
                 cell.borrow_mut().drain_if_matching(self.accounting_id);
             });
@@ -1667,7 +1333,6 @@ impl MemoryAccounting {
             .return_query_buffer_bytes(bytes);
     }
 
-    /// This pool's live usage.
     pub fn used_bytes(&self, pool: MemoryPool) -> u64 {
         let base = self.used_bytes[pool.index()].load(Ordering::Relaxed);
         if pool == MemoryPool::QueryBuffers {
@@ -1678,20 +1343,15 @@ impl MemoryAccounting {
         }
     }
 
-    /// This pool's share of the budget.
     pub fn share_bytes(&self, pool: MemoryPool) -> u64 {
         self.shares.share_bytes(pool)
     }
 
-    /// The bytes that admission has counted: the last sample, everything
-    /// reserved since, and the query buffers.
     #[inline]
     pub(crate) fn admission_committed_bytes(&self) -> u64 {
         self.admission_committed_bytes.load(Ordering::Acquire)
     }
 
-    /// Σ(used) across every pool plus owned elastic acceleration bytes — the
-    /// single process total the enforcement slice gates on.
     pub fn total_used_bytes(&self) -> u64 {
         MEMORY_POOLS.iter().map(|pool| self.used_bytes(*pool)).fold(
             self.elastic_accel_bytes.load(Ordering::Relaxed),
@@ -1699,12 +1359,10 @@ impl MemoryAccounting {
         )
     }
 
-    /// Σ(shares). Never exceeds the budget.
     pub fn total_share_bytes(&self) -> u64 {
         self.shares.total_share_bytes()
     }
 
-    /// Every pool's share and usage, in [`MEMORY_POOLS`] order.
     pub fn snapshot(&self) -> [PoolUsage; MEMORY_POOL_COUNT] {
         MEMORY_POOLS.map(|pool| PoolUsage {
             pool,
@@ -1713,7 +1371,6 @@ impl MemoryAccounting {
         })
     }
 
-    /// Record a sampled total as the shared accounting high-water mark.
     pub fn observe_total_used(&self, total: u64) {
         let mut current = self.high_water_bytes.load(Ordering::Relaxed);
         while total > current {
@@ -1792,8 +1449,6 @@ mod tests {
         }
     }
 
-    /// The property: for any resolved budget across the valid range, and any
-    /// profile, Σ(shares) ≤ B. Boot asserts the same thing (see `resolve`).
     #[test]
     fn sum_of_shares_never_exceeds_the_budget() {
         let budgets = [
@@ -1822,7 +1477,6 @@ mod tests {
                     "{profile:?} budget {bytes}: Σ(shares) = {}",
                     shares.total_share_bytes()
                 );
-                // Positive space too: nothing above a basis point starves.
                 if bytes >= u64::from(BASIS_POINTS_PER_WHOLE) {
                     for pool in MEMORY_POOLS {
                         assert!(
@@ -1836,14 +1490,11 @@ mod tests {
         }
     }
 
-    /// Exhaustive over a dense sweep — the same property, walked rather than
-    /// sampled, so an off-by-one in the basis-point arithmetic cannot hide
-    /// between the hand-picked budgets above.
     #[test]
     fn sum_of_shares_never_exceeds_the_budget_across_a_dense_sweep() {
         for profile in PROFILES {
             for step in 0..2_000_u64 {
-                let bytes = 1 + step * 7_919; // prime stride: hits every residue mod 10_000
+                let bytes = 1 + step * 7_919;
                 let shares = BudgetShares::resolve(budget(bytes), profile);
                 assert!(
                     shares.total_share_bytes() <= bytes,
@@ -1914,8 +1565,6 @@ mod tests {
             budget(super::super::memory_budget::SERVERLESS_PROFILE_BUDGET_BYTES),
             DeployProfile::Serverless,
         );
-        // The old hardcoded 256 MiB L1 would have been the *entire* serverless
-        // budget on its own. That is the default this slice deletes.
         assert!(
             shares.blob_cache_l1_bytes() < crate::storage::cache::blob::DEFAULT_BLOB_L1_BYTES_MAX,
             "serverless L1 = {} bytes",
@@ -1970,7 +1619,6 @@ mod tests {
         accounting.charge(MemoryPool::QueryBuffers, 64 * MIB);
         assert!(!accounting.try_charge_query_buffer(1));
 
-        // Releasing too much returns only what was charged.
         accounting.release(MemoryPool::QueryBuffers, 65 * MIB);
         assert!(!accounting.try_charge_query_buffer(64 * MIB + 1));
         assert!(accounting.try_charge_query_buffer(64 * MIB));
@@ -2011,7 +1659,6 @@ mod tests {
         let accounting = MemoryAccounting::new(budget(1 * GIB), DeployProfile::Embedded);
         assert!(accounting.elastic_borrowing_enabled());
         let reserve = accounting.elastic_reserve_bytes();
-        // 20% of 1 GiB = 204.8 MiB (< 256 MiB cap), exceeding the 5% policy reserve.
         assert_eq!(reserve, (1 * GIB) / 5);
 
         let seg_share = accounting.share_bytes(MemoryPool::SegmentArena);
@@ -2020,7 +1667,6 @@ mod tests {
             seg_ceiling > seg_share,
             "SegmentArena should borrow idle capacity from unused sibling pools (ceiling={seg_ceiling}, share={seg_share})"
         );
-        // Floors of all other pools + reserve must remain protected.
         let other_floors: u64 = MEMORY_POOLS
             .iter()
             .filter(|&&p| p != MemoryPool::SegmentArena)
@@ -2028,7 +1674,6 @@ mod tests {
             .sum();
         assert!(seg_ceiling + other_floors + reserve <= 1 * GIB);
 
-        // Borrow into SegmentArena above its nominal share.
         let borrow_target = seg_share + 64 * MIB;
         assert!(accounting.try_borrow_elastic(MemoryPool::SegmentArena, borrow_target));
         assert_eq!(
@@ -2039,7 +1684,6 @@ mod tests {
         let seg_row = snap[MemoryPool::SegmentArena.index()];
         assert_eq!(seg_row.borrowed_bytes, 64 * MIB);
 
-        // Cannot borrow past global usable budget (budget - reserve).
         let huge = 1 * GIB;
         assert!(!accounting.try_borrow_elastic(MemoryPool::PageCache, huge));
     }
@@ -2060,7 +1704,6 @@ mod tests {
     #[test]
     fn large_node_caps_elastic_reserve_at_256_mib() {
         let accounting = MemoryAccounting::new(budget(4 * GIB), DeployProfile::Cluster);
-        // 20% of 4 GiB is 819 MiB, capped to 256 MiB; policy reserve is 5% = 204.8 MiB.
         assert_eq!(accounting.elastic_reserve_bytes(), 256 * MIB);
     }
 
@@ -2069,14 +1712,12 @@ mod tests {
         let accounting = MemoryAccounting::new(budget(1 * GIB), DeployProfile::Embedded);
         let balanced_ceiling = accounting.elastic_ceiling_bytes(MemoryPool::SegmentArena);
 
-        // Greedy (15% reserve) unlocks extra borrowable capacity safely.
         accounting.apply_governor_posture(1_500, false);
         assert!(!accounting.elastic_borrowing_paused());
         let greedy_ceiling = accounting.elastic_ceiling_bytes(MemoryPool::SegmentArena);
         assert!(greedy_ceiling > balanced_ceiling);
         assert!(greedy_ceiling + accounting.elastic_reserve_bytes() <= 1 * GIB);
 
-        // Yielding (30% reserve + paused) blocks new elastic borrowing immediately.
         accounting.apply_governor_posture(3_000, true);
         assert!(accounting.elastic_borrowing_paused());
         assert_eq!(
@@ -2085,7 +1726,6 @@ mod tests {
         );
         assert!(!accounting.try_borrow_elastic(MemoryPool::SegmentArena, 4096));
 
-        // Serverless stays non-borrowing even if Greedy posture is applied.
         let sl = MemoryAccounting::new(budget(256 * MIB), DeployProfile::Serverless);
         sl.apply_governor_posture(1_500, false);
         assert!(sl.elastic_borrowing_paused());
@@ -2109,8 +1749,6 @@ mod tests {
 
         {
             let _guard = accounting.thread_ledger_guard();
-            // Intra-request charge+release pairs cancel out completely in TLS with
-            // zero shared atomic traffic.
             for _ in 0..2_000 {
                 accounting.charge_batched(MemoryPool::QueryBuffers, 16 * 1024);
                 accounting.release_batched(MemoryPool::QueryBuffers, 16 * 1024);
@@ -2118,7 +1756,6 @@ mod tests {
             assert_eq!(accounting.ledger_flushes_total(), 0);
             assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
 
-            // Net accumulation below 1 MiB stays buffered locally.
             accounting.charge_batched(MemoryPool::SegmentArena, 512 * 1024);
             assert_eq!(accounting.ledger_flushes_total(), 0);
             assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), 0);
@@ -2127,12 +1764,10 @@ mod tests {
                 512 * 1024
             );
 
-            // Crossing 1 MiB flushes automatically in a single shared atomic op.
             accounting.charge_batched(MemoryPool::SegmentArena, 512 * 1024);
             assert_eq!(accounting.ledger_flushes_total(), 1);
             assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), MIB);
 
-            // Remaining 128 KiB delta flushes automatically when `_guard` drops.
             accounting.charge_batched(MemoryPool::SegmentArena, 128 * 1024);
             assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), MIB);
         }
@@ -2167,7 +1802,6 @@ mod tests {
         for h in handles {
             h.join().expect("worker join");
         }
-        // 16 threads × 1,000 × net +2,048 B = 32 MiB exact, with far fewer flushes than 32,000 ops!
         assert_eq!(
             accounting.used_bytes(MemoryPool::SegmentArena),
             16 * 1_000 * 2048
@@ -2181,7 +1815,6 @@ mod tests {
 
     #[test]
     fn big_ram_adaptive_policy_scales_page_cache_to_65_pct_while_preserving_sum_le_budget() {
-        // Small Pi 4 (3 GiB) and Serverless (256 MiB) stay razor-lean.
         let pi = BudgetShares::resolve_adaptive(budget(3 * GIB), DeployProfile::Cluster);
         assert_eq!(pi.policy().basis_points(MemoryPool::PageCache), 2_000);
         assert!(pi.total_share_bytes() <= 3 * GIB);
@@ -2190,14 +1823,12 @@ mod tests {
         assert_eq!(sl.policy().basis_points(MemoryPool::PageCache), 250);
         assert!(sl.total_share_bytes() <= 256 * MIB);
 
-        // 8 GiB mid-tier -> 45% PageCache, 10% QueryBuffers.
         let mid = BudgetShares::resolve_adaptive(budget(8 * GIB), DeployProfile::Cluster);
         assert_eq!(mid.policy().basis_points(MemoryPool::PageCache), 4_500);
         assert_eq!(mid.policy().basis_points(MemoryPool::QueryBuffers), 1_000);
         assert_eq!(mid.policy().total_basis_points(), 9_500);
         assert!(mid.total_share_bytes() <= 8 * GIB);
 
-        // 32 GiB & 128 GiB monster tiers -> 65% PageCache, 15% QueryBuffers!
         for big in [32 * GIB, 128 * GIB] {
             let shares = BudgetShares::resolve_adaptive(budget(big), DeployProfile::Cluster);
             assert_eq!(shares.policy().basis_points(MemoryPool::PageCache), 6_500);
@@ -2210,8 +1841,6 @@ mod tests {
         }
     }
 
-    /// New rows had 1.6 GiB just below 4 GiB and 0.8 from there on, 3.2 GiB just
-    /// below 16 GiB and 1.3 from there on.
     #[test]
     fn more_memory_never_leaves_less_for_new_rows_pages_or_queries() {
         let pools = [
@@ -2240,8 +1869,6 @@ mod tests {
 
     #[test]
     fn adaptive_transfers_preserve_the_reserve_at_byte_boundaries() {
-        // First byte of each tier, last donor change and return to the
-        // original arena fraction. Shares round down in 10,000-byte steps.
         for boundary in [
             4 * GIB,
             6_442_440_000,
@@ -2292,8 +1919,6 @@ mod tests {
             };
             MEMORY_POOLS.map(moved)
         };
-        // page_cache, blob_cache_l1, segment_arena, index_memory, wal_buffers,
-        // query_buffers, in MiB.
         assert_eq!(shares(4 * 1024 - 1), [0; MEMORY_POOL_COUNT]);
         assert_eq!(shares(4 * 1024), [-614, 0, 819, 0, 0, -204]);
         assert_eq!(shares(6 * 1024), [0, 0, 409, 0, 0, -409]);
@@ -2335,13 +1960,10 @@ mod tests {
         let reserve = acc.elastic_reserve_bytes();
         let usable = GIB - reserve;
 
-        // Reserve 64 MiB for elastic acceleration.
         assert!(acc.try_reserve_elastic_accel(64 * MIB, 128 * MIB));
         assert_eq!(acc.elastic_accel_bytes(), 64 * MIB);
         assert_eq!(acc.total_used_bytes(), 64 * MIB);
 
-        // Storage sample reconciliation NEVER erases owned elastic acceleration
-        // or query buffer reservations.
         assert!(acc.try_charge_query_buffer(32 * MIB));
         acc.report(MemoryPool::SegmentArena, 128 * MIB);
         acc.reconcile_non_query_admission(128 * MIB);
@@ -2349,24 +1971,18 @@ mod tests {
         assert_eq!(acc.used_bytes(MemoryPool::QueryBuffers), 32 * MIB);
         assert_eq!(acc.total_used_bytes(), (128 + 32 + 64) * MIB);
 
-        // Mutation growth + query buffer checks see elastic_accel_bytes ONCE:
-        // trying to push total committed past `budget` is rejected.
         let remaining_to_budget = GIB - (128 + 32 + 64) * MIB;
         assert!(!acc.try_reserve_mutation_growth(remaining_to_budget + 1));
         assert!(!acc.try_charge_query_buffer(remaining_to_budget + 1));
         assert!(acc.try_reserve_mutation_growth(remaining_to_budget));
-        // Now committed == GIB, so further elastic reservation must fail closed.
         assert!(!acc.try_reserve_elastic_accel(64 * 1024, 128 * MIB));
 
-        // Reset sample to modest usage; elastic borrowing respects usable_global
-        // (never consuming elastic_reserve_bytes) and sibling pool floors.
         acc.report(MemoryPool::SegmentArena, 0);
         acc.reconcile_non_query_admission(0);
         let huge = usable;
         assert!(!acc.try_reserve_elastic_accel(huge, GIB));
         assert!(!acc.try_borrow_elastic(MemoryPool::SegmentArena, huge));
 
-        // Exact-once release restores zero balance cleanly.
         acc.release_elastic_accel(64 * MIB);
         acc.release_query_buffer(32 * MIB);
         assert_eq!(acc.elastic_accel_bytes(), 0);
@@ -2380,15 +1996,11 @@ mod tests {
             budget(64 * MIB),
             DeployProfile::Cluster,
         ));
-        // Zero-byte charge/release no-ops cleanly.
         assert!(acc.try_charge_query_buffer(0));
         acc.release_query_buffer(0);
         assert_eq!(acc.used_bytes(MemoryPool::QueryBuffers), 0);
         assert_eq!(acc.admission_committed_bytes.load(Ordering::Acquire), 0);
 
-        // Proof of lock-freedom: while `admission_non_query_bytes` is held by
-        // this thread, another thread MUST complete `try_charge_query_buffer`
-        // and `release_query_buffer` without ever blocking on the mutex.
         {
             let _held = acc.admission_non_query_bytes.lock();
             let acc_clone = Arc::clone(&acc);
@@ -2403,9 +2015,6 @@ mod tests {
                 .expect("lock-free query buffer charge/release must not block on non-query mutex");
         }
 
-        // High-concurrency linearizability stress across 16 threads:
-        // 12 query-buffer reader threads + 2 mutation/reconcile threads + 2 elastic-accel threads
-        // all racing against a tight 4 MiB budget.
         let tight = Arc::new(MemoryAccounting::new(
             budget(4 * MIB),
             DeployProfile::Cluster,
@@ -2437,7 +2046,6 @@ mod tests {
                     if a.try_reserve_mutation_growth(req) {
                         let cur = a.admission_committed_bytes.load(Ordering::Acquire);
                         peak.fetch_max(cur, Ordering::Relaxed);
-                        // Reconcile drops outstanding mutation growth cleanly.
                         a.reconcile_non_query_admission(0);
                     }
                 }
@@ -2480,7 +2088,6 @@ mod tests {
         ));
         let mut workers = Vec::new();
         for _ in 0..4 {
-            // One thread charges every buffer, the other one releases it once.
             let (sender, receiver) = std::sync::mpsc::sync_channel::<u64>(0);
             let charging = Arc::clone(&accounting);
             workers.push(std::thread::spawn(move || {
@@ -2541,7 +2148,6 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
 
-        // 1. Tight `<= 256 MiB` container budget and Serverless profile MUST strictly bypass TLS lease.
         for (cap, profile) in [
             (256 * MIB, DeployProfile::Cluster),
             (64 * MIB, DeployProfile::Embedded),
@@ -2557,8 +2163,6 @@ mod tests {
             assert_eq!(acc.admission_committed_bytes.load(Ordering::Acquire), 0);
         }
 
-        // 2. Large `1 GiB` server budget uses bounded TLS leases across 8 concurrent threads
-        //    plus cross-thread charge/release transfer, and reclaims 100% on thread exit.
         let large = Arc::new(MemoryAccounting::new(budget(GIB), DeployProfile::Cluster));
         let bar = Arc::new(std::sync::Barrier::new(8));
         let mut workers = Vec::with_capacity(8);
@@ -2580,12 +2184,10 @@ mod tests {
         for w in workers {
             w.join().expect("b105 tls worker");
         }
-        // Thread exit must automatically drain every worker's TLS lease back to 0.
         assert_eq!(large.used_bytes(MemoryPool::QueryBuffers), 0);
         assert_eq!(large.tls_query_buffer_leased_bytes(), 0);
         assert_eq!(large.admission_committed_bytes.load(Ordering::Acquire), 0);
 
-        // Cross-thread charge on Thread A + release on Thread B preserves exact conservation.
         let a_ref = Arc::clone(&large);
         let (tx, rx) = std::sync::mpsc::channel();
         let t_a = std::thread::spawn(move || {
@@ -2603,7 +2205,6 @@ mod tests {
         assert_eq!(large.tls_query_buffer_leased_bytes(), 0);
         assert_eq!(large.admission_committed_bytes.load(Ordering::Acquire), 0);
 
-        // 3. Free headroom `< 25%` or working_set_quarters < 4 immediately drains & bypasses TLS lease.
         assert!(large.try_charge_query_buffer(64 * 1024));
         large.release_query_buffer(64 * 1024);
         assert_eq!(
@@ -2611,7 +2212,7 @@ mod tests {
             TLS_QUERY_BUFFER_LEASE_BYTES
         );
 
-        large.reconcile_non_query_admission(800 * MIB); // < 25% free on 1 GiB
+        large.reconcile_non_query_admission(800 * MIB);
         assert!(large.try_charge_query_buffer(64 * 1024));
         large.release_query_buffer(64 * 1024);
         assert_eq!(
@@ -2624,7 +2225,6 @@ mod tests {
             800 * MIB
         );
 
-        // Restore headroom, warm lease again, then trigger pressure via quarters < 4.
         large.reconcile_non_query_admission(0);
         assert!(large.try_charge_query_buffer(64 * 1024));
         large.release_query_buffer(64 * 1024);

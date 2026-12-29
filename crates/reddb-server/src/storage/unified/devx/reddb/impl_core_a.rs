@@ -30,11 +30,6 @@ fn write_optional_snapshot_sidecar(
 fn store_config_from_options(
     options: &RedDBOptions,
 ) -> Result<UnifiedStoreConfig, crate::storage::InvalidMemoryBudget> {
-    // ADR 0073 §2 — the page cache is pre-sized from its share of the one
-    // budget this process resolved at boot, never from a hardcoded slot count.
-    // Resolution is a pure function of the profile and the operator's setting,
-    // so re-deriving it here yields the same number `RedDBRuntime` logged; a
-    // nonsensical setting fails the open rather than falling back to a guess.
     let profile = options.storage_profile.deploy_profile;
     let budget =
         crate::storage::memory_budget::resolve_for_boot(profile, options.memory_budget_bytes)?;
@@ -77,9 +72,6 @@ fn store_config_from_options(
         config.automatic_resident_bytes = Some(arena);
     }
     if options.replication.role != crate::replication::ReplicationRole::Standalone {
-        // All rows stay in memory. Small segments grow and lose their deleted
-        // rows with little memory of their own; to merge them would need a
-        // second copy of the rows.
         config.manager_config.seal_between_batches = true;
         config.manager_config.max_sealed_segments = usize::MAX;
     }
@@ -117,8 +109,6 @@ fn store_config_from_options(
     Ok(config.with_group_commit(group_commit))
 }
 
-/// Materialise the support directories the tiered layout demands
-/// (logs/wal/snapshots/etc). Failure degrades the layout, never the open.
 fn ensure_tier_support_dirs(options: &RedDBOptions) {
     if options.read_only || embedded_single_file_selected(options) {
         return;
@@ -135,7 +125,6 @@ fn ensure_tier_support_dirs(options: &RedDBOptions) {
     }
 }
 
-/// The outermost ancestor of `path` that does not exist yet, if any.
 fn first_missing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut missing = None;
     let mut current = path.parent();
@@ -149,8 +138,6 @@ fn first_missing_ancestor(path: &Path) -> Option<PathBuf> {
     missing
 }
 
-/// Remove the empty directories between `path` and `top` (inclusive),
-/// innermost first, stopping at the first one that is not empty.
 fn remove_empty_dirs_up_to(path: &Path, top: &Path) {
     let mut current = path.parent();
     while let Some(dir) = current {
@@ -275,7 +262,6 @@ fn operational_store_from_embedded_artifact(
     }
     let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(path)?;
     let (artifact, snapshot) = EmbeddedRdbArtifact::try_open_with_snapshot(path)?;
-    // The conversion replaces this file, so it must hold every commit.
     EmbeddedRdbArtifact::check_recovered_wal(&artifact)?;
     let source = match snapshot {
         Some(snapshot) => UnifiedStore::load_from_bytes_with_config(&snapshot, config.clone())?,
@@ -286,7 +272,6 @@ fn operational_store_from_embedded_artifact(
     }
     source.normalize_red_config_keys()?;
 
-    // Keep the embedded file intact until its paged catalog and rows are durable.
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -321,8 +306,6 @@ fn operational_store_from_embedded_artifact(
     let aux = source.aux_metadata();
     store.persist()?;
     if !aux.is_empty() {
-        // Embedded files keep the full declaration in the snapshot/WAL. Paged
-        // recovery reads it from the internal physical metadata record instead.
         let contracts = crate::physical::deserialize_collection_contracts(&aux)?;
         let staged = RedDB::finish_open(
             &RedDBOptions::persistent(path),
@@ -373,19 +356,6 @@ impl RedDB {
         options.default_backup_head_key()
     }
 
-    /// Parse `RED_RESTORE_TO_TIMESTAMP` into the millis-since-epoch
-    /// representation `PointInTimeRecovery::restore_to` expects.
-    /// Accepts:
-    ///   - bare integer (millis since UNIX epoch)
-    ///   - `unix:<secs>` or `unix_ms:<millis>` shorthand
-    ///   - bare integer in seconds when value is small enough to be
-    ///     unambiguous (< 1e12 = roughly year 33658 in millis, which
-    ///     is impossible — so anything < 1e12 is treated as seconds)
-    ///
-    /// Full RFC3339 parsing is deliberately not pulled in to keep
-    /// the engine cargo-free of a date/time crate; operators that
-    /// want a human-readable timestamp can use `date -d '...' +%s`
-    /// at the env-injection site.
     fn parse_restore_timestamp(raw: &str) -> Option<u64> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -411,7 +381,6 @@ impl RedDB {
         let Some(backend) = &options.remote_backend else {
             return Ok(options.remote_key.clone());
         };
-        // Every online backup uploads this file first, so it is never older.
         if let Some(key) = options.remote_key.as_ref().filter(|_| prefer_last_copy) {
             if backend.exists(key)? {
                 return Ok(Some(key.clone()));
@@ -452,7 +421,6 @@ impl RedDB {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         std::fs::create_dir_all(folder)?;
-        // A replica that was stopped during the copy leaves its part behind.
         let prefix = format!(
             "{}.first-copy-",
             local_path.file_name().unwrap_or_default().to_string_lossy()
@@ -462,7 +430,6 @@ impl RedDB {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        // Publish the image last. Its presence tells the next boot it can skip bootstrap.
         let mut image = tempfile::Builder::new()
             .prefix(&prefix)
             .tempfile_in(folder)?;
@@ -500,18 +467,14 @@ impl RedDB {
         Ok(Some(snapshot_lsn))
     }
 
-    /// Construct an ephemeral RedDB instance backed by a unique tempfile.
-    ///
     pub fn new() -> Self {
         Self::open_with_options(&RedDBOptions::temporary()).expect("failed to open ephemeral RedDB")
     }
 
-    /// Open or create a RedDB instance with persistence
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
         Self::open_with_options(&RedDBOptions::persistent(path.as_ref()))
     }
 
-    /// Open using the crate-level runtime options.
     pub fn open_with_options(options: &RedDBOptions) -> Result<Self, Box<dyn std::error::Error>> {
         if options.mode == StorageMode::InMemory {
             if options.data_path.is_some()
@@ -541,9 +504,6 @@ impl RedDB {
                 "bounded disk residency requires standalone single-file local storage".into(),
             );
         }
-        // Readers keep a shared fence across format probes until the native
-        // pager owns its lock. The probes themselves are nonblocking, including
-        // for writable opens: native writers hold the data lock for their lifetime.
         let _read_only_open_lock = if options.read_only {
             let file = File::open(options.resolved_path(reddb_file::default_database_path()))?;
             file.try_lock_shared().map_err(std::io::Error::from)?;
@@ -551,16 +511,7 @@ impl RedDB {
         } else {
             None
         };
-        // Tier wiring: flip the six tier-flag global toggles from the
-        // resolved StorageLayout, then materialise the support
-        // directories the layout demands (logs/wal/snapshots/etc).
-        // Must run before any physical-layer call site reads the
-        // toggles, so it sits at the top of open_with_options.
         options.apply_tier_defaults();
-        // `create_if_missing = false` means the data must already exist: no
-        // support directory is materialised until the data file is proven to
-        // hold a store (after any replica/remote hydration below), so a
-        // refused boot leaves nothing behind.
         let require_existing = !options.create_if_missing;
         if !require_existing {
             ensure_tier_support_dirs(options);
@@ -613,10 +564,7 @@ impl RedDB {
             }
         }
 
-        // Keep the writer fence across hydration and open: replacing a cached
-        // snapshot must never overwrite another live runtime's local artifact.
         let mut bootstrap_writer_lock = None;
-        // If remote backend configured, download before opening
         if let Some(backend) = &options.remote_backend {
             let local_path = options.resolved_path(reddb_file::default_database_path());
             if let Some(snapshot_key) = &options.remote_bootstrap_key {
@@ -638,8 +586,6 @@ impl RedDB {
                         if bootstrap_writer_lock.is_some() {
                             std::fs::copy(snapshot.path(), &local_path)?;
                         } else {
-                            // Operational hydration must use an isolated cache,
-                            // never replace a live native pager or reuse its WAL.
                             let mut output = std::fs::OpenOptions::new()
                                 .write(true)
                                 .create_new(true)
@@ -662,26 +608,12 @@ impl RedDB {
                     }
                 }
             } else if !local_path.exists() {
-                // Ensure parent directory exists for the download target
                 if let Some(parent) = local_path.parent() {
                     if !parent.exists() {
                         std::fs::create_dir_all(parent)?;
                     }
                 }
 
-                // PLAN.md (cloud-agnostic) Phase 3.1 — auto-restore
-                // from remote when /data is empty AND a backend is
-                // configured AND `RED_AUTO_RESTORE=true` (default).
-                // Uses the PITR pipeline so the restored database
-                // includes WAL replay since the latest snapshot,
-                // honoring `RED_RESTORE_TO_TIMESTAMP` /
-                // `RED_RESTORE_TO_LSN` overrides.
-                //
-                // PITR requires a published snapshot manifest. When
-                // the operator hasn't published one yet (e.g. the
-                // remote was seeded with only the default database blob),
-                // we fall through to the legacy single-key download
-                // path below.
                 let auto_restore_requested = std::env::var("RED_AUTO_RESTORE")
                     .ok()
                     .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
@@ -705,15 +637,12 @@ impl RedDB {
                     .with_head_key(options.default_backup_head_key())
                     .with_last_copy(options.remote_key.clone())
                     .allow_incomplete(allow_incomplete);
-                    // Only a store without a usable backup may fall back to the single
-                    // file. After any other error that would be older data without a word.
                     let restored = match recovery.plan_restore(target_time_ms) {
                         Ok(plan) => {
                             let report =
                                 recovery
                                     .execute_restore(&plan, &local_path)
                                     .map_err(|err| {
-                                        // The next start must not use a part of a backup.
                                         let _ = std::fs::remove_file(&local_path);
                                         format!("restore from the remote store failed: {err}")
                                     })?;
@@ -746,9 +675,6 @@ impl RedDB {
                                 error = %err,
                                 "PITR auto-restore unavailable; falling back to direct snapshot key"
                             );
-                            // Wipe whatever partial bytes the failed
-                            // download left so the legacy fallback
-                            // doesn't open a corrupt file.
                             let _ = std::fs::remove_file(&local_path);
                         }
                     }
@@ -759,10 +685,8 @@ impl RedDB {
                         Self::resolve_remote_bootstrap_key(options, !auto_restore_requested)
                             .map_err(|e| format!("remote bootstrap key resolution failed: {e}"))?;
                     if let Some(key) = remote_key {
-                        // Download from remote to local cache
                         match backend.download(&key, &local_path) {
-                            Ok(true) => { /* downloaded successfully */ }
-                            // The description of the newest backup names this file.
+                            Ok(true) => {}
                             Ok(false)
                                 if !allow_incomplete
                                     && options.remote_key.as_ref() != Some(&key) =>
@@ -774,7 +698,7 @@ impl RedDB {
                                 )
                                 .into());
                             }
-                            Ok(false) => { /* doesn't exist remotely, will create fresh */ }
+                            Ok(false) => {}
                             Err(e) => {
                                 return Err(format!("remote backend download failed: {e}").into());
                             }
@@ -786,16 +710,10 @@ impl RedDB {
 
         let path_buf = options.resolved_path(reddb_file::default_database_path());
         if require_existing {
-            // Hydration (staged replica rebootstrap, replica snapshot, remote
-            // restore) has had its chance; from here on every open path would
-            // initialise a fresh store, so this is the one gate.
             if let Err(message) = crate::storage::existing_store::require_existing_store(&path_buf)
             {
                 drop(bootstrap_writer_lock);
                 if let Some(ancestor) = &created_ancestor {
-                    // Directories that did not exist when this open began
-                    // (staged for a remote download) are removed while empty;
-                    // anything holding bytes is left for the operator.
                     remove_empty_dirs_up_to(&path_buf, ancestor);
                 }
                 return Err(message.into());
@@ -803,12 +721,8 @@ impl RedDB {
             ensure_tier_support_dirs(options);
         }
         let store_config = store_config_from_options(options)?;
-        // Existing snapshots keep their writer lock and factory. Native files
-        // decide residency from the locked superblock inside the pager open.
         let create_paged =
             store_config.automatic_resident_bytes.is_some() && !path_buf.try_exists()?;
-        // Bootstrapping runtime catalogs may update the resident view. A
-        // read-only open must never attach a writer to the source artifact.
         let embedded_store_config = if options.read_only {
             store_config.clone()
         } else {
@@ -816,9 +730,6 @@ impl RedDB {
                 .clone()
                 .with_embedded_wal_path(path_buf.clone())
         };
-        // Taken before reading the snapshot: every writer holds the whole
-        // store in memory and checkpoints it on close, so a second writer
-        // process would silently discard the first one's commits.
         let embedded_writer_lock = if bootstrap_writer_lock.is_some() {
             bootstrap_writer_lock
         } else if embedded_single_file_selected(options)
@@ -828,8 +739,6 @@ impl RedDB {
             && (path_buf.exists() || options.create_if_missing)
             && (!path_buf.exists()
                 || Self::is_binary_dump(&path_buf)?
-                // Detect the embedded container without validating/copying its
-                // snapshot a second time before the actual open below.
                 || crate::storage::EmbeddedRdbArtifact::try_open_strict_manifest(&path_buf).is_ok())
         {
             Some(reddb_file::EmbeddedRdbWriterLock::acquire(&path_buf)?)
@@ -837,9 +746,6 @@ impl RedDB {
             None
         };
         let embedded_open = if options.bounded_disk_residency || create_paged {
-            // The snapshot-backed embedded factory has no durable page ownership
-            // coordinator. Explicit residency must create/open the native pager,
-            // including on the very first boot, before registering disk indexes.
             if !path_buf.exists() && !options.create_if_missing {
                 return Err(format!(
                     "database path does not exist and create_if_missing is false: {}",
@@ -864,10 +770,6 @@ impl RedDB {
                 }
                 UnifiedStore::open_with_config(&path_buf, store_config.clone())?
             };
-            // Every brand-new, empty writable paged database selects the current
-            // native codec (>= V12) and persists page 1 metadata BEFORE accepting
-            // any WAL records so crash-recovery replays WAL under the same codec
-            // (`B-88a`). Existing/legacy files NEVER enter this branch.
             if !existed_before && !options.read_only && store.list_collections().is_empty() {
                 store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
                 store.flush_paged_registry()?;
@@ -905,13 +807,6 @@ impl RedDB {
                                     && artifact.manifest.snapshot_bytes == 0
                                     && artifact.manifest.wal_live_bytes == 0
                                 {
-                                    // A brand-new empty embedded container (created under
-                                    // `embedded_writer_lock` with zero snapshot and zero live
-                                    // WAL bytes) selects the current native codec (>= V12) and
-                                    // persists an empty snapshot BEFORE accepting WAL writes so
-                                    // crash-recovery replays WAL under the same codec. Any
-                                    // existing snapshotless container with live WAL bytes is
-                                    // never blindly promoted.
                                     store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
                                     let empty_snapshot =
                                         store.to_binary_dump_bytes().map_err(|err| {
@@ -1045,11 +940,6 @@ impl RedDB {
                 .into());
             }
             let store = UnifiedStore::open_with_config(&path_buf, store_config)?;
-            // Every brand-new, empty writable paged database (Standalone,
-            // 3N Cluster, PrimaryReplica Primary/Replica, Serverless, etc.)
-            // selects the current native codec (>= V12) and persists page 1
-            // metadata BEFORE accepting any WAL, CDC, or bootstrap traffic
-            // (`B-88a`). Existing/legacy files never enter this branch.
             if !options.read_only && store.list_collections().is_empty() {
                 store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
                 store.flush_paged_registry()?;
@@ -1076,8 +966,6 @@ impl RedDB {
         replica_bootstrap: Option<(u64, String)>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if options.read_only {
-            // A tool may read such a store. A server would answer without the
-            // settings, so without tenancy.
             if options
                 .metadata
                 .contains_key(crate::api::SERVER_METADATA_KEY)
@@ -1128,8 +1016,6 @@ impl RedDB {
                 ));
             }
         }
-        // Embedded WAL replay may have advanced the result-cache epoch after
-        // loading the snapshot; publish that recovered value before boot writes.
         store.load_result_cache_epoch()?;
         if let Some((snapshot_lsn, replica_id)) = &replica_bootstrap {
             store.try_set_config_tree(
@@ -1141,7 +1027,6 @@ impl RedDB {
                 }),
             )?;
         }
-        // Initialize primary replication state if configured as primary.
         let replication = match &options.replication.role {
             ReplicationRole::Primary if !options.read_only => {
                 Some(Arc::new(PrimaryReplication::new_with_store(
@@ -1153,10 +1038,6 @@ impl RedDB {
             _ => None,
         };
 
-        // Initialise quorum coordinator alongside primary replication.
-        // Async mode (default) is the historical behaviour — wait-for-quorum
-        // returns instantly so no write path changes are required. Sync /
-        // Regions modes kick in only when the caller overrides the config.
         let quorum = replication.as_ref().map(|primary| {
             Arc::new(crate::replication::quorum::QuorumCoordinator::new(
                 Arc::clone(primary),
@@ -1209,15 +1090,6 @@ impl RedDB {
         Ok(db)
     }
 
-    /// Flush changes to disk (if persistence is enabled).
-    /// Consolidates all pending EC transactions before persisting.
-    ///
-    /// Two-phase: local fsync first, then optional remote upload. The
-    /// runtime gates the remote phase on serverless writer-lease state
-    /// (PLAN.md Phase 5 / W6) — losing the lease must not silently
-    /// blast over a peer's snapshot. Callers that need lease-fenced
-    /// behaviour use `flush_local_only()` + `upload_to_remote_backend()`
-    /// separately so the gate fits between the two halves.
     pub fn flush(&self) -> Result<(), Box<dyn std::error::Error>> {
         if self.options.read_only {
             return Ok(());
@@ -1227,15 +1099,10 @@ impl RedDB {
         Ok(())
     }
 
-    /// Local fsync without touching the remote backend. Used by
-    /// shutdown / checkpoint paths where the runtime decides whether
-    /// the remote upload is allowed (lease, dry-run, read-only).
     pub fn flush_local_only(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.flush_local_only_with(Default::default())
     }
 
-    /// `flush_local_only`, which may leave a collection a reader holds where
-    /// the previous checkpoint published it.
     pub(crate) fn flush_local_only_with(
         &self,
         deferral: crate::storage::unified::store::ReaderDeferral,
@@ -1264,8 +1131,6 @@ impl RedDB {
         self.finish_local_flush()
     }
 
-    /// The caller owns publication through the first durable data cut. It
-    /// retires its runtime overlays and releases publication in finish_cut.
     pub(crate) fn flush_local_after_runtime_snapshots(
         &self,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
@@ -1299,11 +1164,6 @@ impl RedDB {
         flush_local_only_qualification_phase(&qualification_started, "ec-consolidation");
         if let Some(path) = &self.path {
             if self.paged_mode {
-                // The physical metadata of the checkpoint is written first, so
-                // that its record and native pages go out in the same catalog
-                // publication as the data: one publication per checkpoint
-                // instead of a second one for the metadata alone. Nothing in
-                // the metadata depends on the data publication.
                 self.persist_metadata_with(
                     super::impl_metadata::CatalogPublication::WithCheckpoint,
                 )?;
@@ -1347,8 +1207,6 @@ impl RedDB {
             {
                 continue;
             }
-            // The caller holds the checkpoint publication fence. Use the
-            // durable tenant catalog even during replica/catalog transitions.
             let tenant_column = match self
                 .store
                 .try_get_config(&format!("tenant_tables.{}.column", contract.name))?
@@ -1430,8 +1288,6 @@ impl RedDB {
             let _publication = self.store.vault_publication_lock.lock();
             #[cfg(test)]
             let qualification_started = std::time::Instant::now();
-            // A paged store published its metadata with the data. Writes
-            // committed after that cut stay in the WAL until the next one.
             if !self.paged_mode {
                 self.persist_metadata_with(
                     super::impl_metadata::CatalogPublication::WithCheckpoint,
@@ -1443,20 +1299,11 @@ impl RedDB {
                 );
             }
             self.remove_imported_metadata_sidecars(path)?;
-            // Issue #674 — tie `vector.turbo` `.tv` snapshot dumps to
-            // the WAL checkpoint cycle. Each turbo collection with a
-            // resolved snapshot path spawns at most one in-flight
-            // dump; the dump itself is fully async so checkpoint
-            // completion latency is unaffected. Embedded mode
-            // (`StorageLayout::Minimal`) has no snapshot path and is
-            // a no-op.
             self.dump_turbo_snapshots(0);
         }
         Ok(())
     }
 
-    /// WAL records that no checkpoint has covered yet. The commits of one append
-    /// share a record, so this can be lower than the number of commits.
     pub fn embedded_pending_wal_records(&self) -> Option<u64> {
         if self.paged_mode || !embedded_single_file_selected(&self.options) {
             return None;
@@ -1467,11 +1314,6 @@ impl RedDB {
         Some((payloads.len() as u64).saturating_add(self.store.embedded_async_buffered_count()))
     }
 
-    /// Walk the registered `vector.turbo` collections and trigger one
-    /// async snapshot dump per collection. `lsn` is recorded in the
-    /// snapshot header; pass `0` when the runtime layer doesn't track
-    /// a precise checkpoint LSN (snapshot loading does not rely on
-    /// LSN ordering — see `vector_turbo_kind::ensure_populated`).
     pub(crate) fn dump_turbo_snapshots(&self, lsn: u64) {
         let Some(map) = self.turbo_collections.get() else {
             return;
@@ -1486,11 +1328,6 @@ impl RedDB {
         }
     }
 
-    /// Push the on-disk database file to the configured remote
-    /// backend. Caller is responsible for any lease / role / read-only
-    /// check that gates the upload — this is a raw side-effect.
-    /// No-op when the runtime is in-memory or no remote backend is
-    /// configured.
     pub fn upload_to_remote_backend(&self) -> Result<(), Box<dyn std::error::Error>> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -1510,38 +1347,31 @@ impl RedDB {
         Ok(())
     }
 
-    /// List all collections in the store
     pub fn collections(&self) -> Vec<String> {
         self.store.list_collections()
     }
 
-    /// Get path to the current persistent database, if any.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    /// Get the options used to construct this database.
     pub fn options(&self) -> &RedDBOptions {
         &self.options
     }
 
-    /// Whether this database is backed by the page-based storage backend.
     pub fn is_paged(&self) -> bool {
         self.paged_mode
     }
 
-    /// Return aggregated store statistics.
     pub fn stats(&self) -> StoreStats {
         self.store.stats()
     }
 
-    /// Project the expected native file header from the current persisted physical metadata.
     pub fn expected_native_header(&self) -> Option<PhysicalFileHeader> {
         self.physical_metadata()
             .map(|metadata| Self::native_header_from_metadata(&metadata))
     }
 
-    /// Compare the page-0 native header against the persisted physical metadata.
     pub fn inspect_native_header(&self) -> Option<NativeHeaderInspection> {
         let native = self.store.physical_file_header()?;
         let metadata = self.physical_metadata()?;
@@ -1550,7 +1380,6 @@ impl RedDB {
         ))
     }
 
-    /// Read native collection roots persisted in the paged file, when available.
     pub fn native_collection_roots(&self) -> Option<BTreeMap<String, u64>> {
         let header = self.store.physical_file_header()?;
         self.store
@@ -1558,7 +1387,6 @@ impl RedDB {
             .ok()
     }
 
-    /// Read native manifest summary persisted in the paged file, when available.
     pub fn native_manifest_summary(&self) -> Option<NativeManifestSummary> {
         let header = self.store.physical_file_header()?;
         self.store
@@ -1566,7 +1394,6 @@ impl RedDB {
             .ok()
     }
 
-    /// Read native operational registry summary persisted in the paged file, when available.
     pub fn native_registry_summary(&self) -> Option<NativeRegistrySummary> {
         let header = self.store.physical_file_header()?;
         self.store
@@ -1574,7 +1401,6 @@ impl RedDB {
             .ok()
     }
 
-    /// Read native snapshot/export summary persisted in the paged file, when available.
     pub fn native_recovery_summary(&self) -> Option<NativeRecoverySummary> {
         let header = self.store.physical_file_header()?;
         self.store
@@ -1582,7 +1408,6 @@ impl RedDB {
             .ok()
     }
 
-    /// Read native catalog summary persisted in the paged file, when available.
     pub fn native_catalog_summary(&self) -> Option<NativeCatalogSummary> {
         let header = self.store.physical_file_header()?;
         self.store
@@ -1590,7 +1415,6 @@ impl RedDB {
             .ok()
     }
 
-    /// Read native metadata status persisted in the paged file, when available.
     pub fn native_metadata_state_summary(&self) -> Option<NativeMetadataStateSummary> {
         let header = self.store.physical_file_header()?;
         self.store
@@ -1598,12 +1422,10 @@ impl RedDB {
             .ok()
     }
 
-    /// Read the consolidated native physical publication state from the paged file.
     pub fn native_physical_state(&self) -> Option<NativePhysicalState> {
         self.store.read_native_physical_state().ok()
     }
 
-    /// Read native vector artifact pages persisted in the paged file, when available.
     pub fn native_vector_artifact_pages(&self) -> Option<Vec<NativeVectorArtifactPageSummary>> {
         let header = self.store.physical_file_header()?;
         self.store
@@ -1847,7 +1669,6 @@ impl RedDB {
         self.inspect_native_vector_artifacts()
     }
 
-    /// Inspect which physical source is currently authoritative for operational recovery.
     pub fn physical_authority_status(&self) -> PhysicalAuthorityStatus {
         if self.options.mode != StorageMode::Persistent {
             return PhysicalAuthorityStatus {
@@ -1968,13 +1789,11 @@ impl RedDB {
         }
     }
 
-    /// Decide how to reconcile page-0 native state against persisted physical metadata.
     pub fn native_header_repair_policy(&self) -> Option<NativeHeaderRepairPolicy> {
         let inspection = self.inspect_native_header()?;
         Some(Self::repair_policy_for_inspection(&inspection))
     }
 
-    /// Repair the native header from persisted physical metadata when it is safe to do so.
     pub fn repair_native_header_from_metadata(
         &self,
     ) -> Result<NativeHeaderRepairPolicy, Box<dyn std::error::Error>> {
@@ -1996,7 +1815,6 @@ impl RedDB {
         Ok(policy)
     }
 
-    /// Republish the full native physical publication state from the current physical metadata view.
     pub fn repair_native_physical_state_from_metadata(
         &self,
     ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -2012,7 +1830,6 @@ impl RedDB {
         Ok(true)
     }
 
-    /// Provide a compact catalog snapshot for management/runtime layers.
     pub fn catalog_snapshot(&self) -> CatalogSnapshot {
         let mut stats_by_collection = std::collections::BTreeMap::new();
         for name in self.store.list_collections() {
@@ -2046,16 +1863,10 @@ impl RedDB {
         }
     }
 
-    /// Full logical catalog snapshot including inferred collection models and indices.
-    ///
-    /// After a restart, queues show the default settings here until their settings
-    /// are in memory. `stored_catalog_model_snapshot` reads them.
     pub fn catalog_model_snapshot(&self) -> CatalogModelSnapshot {
         self.model_snapshot(crate::catalog::resident_queue_policies(&self.store))
     }
 
-    /// The same, with the settings of every queue. It reads all deliveries that
-    /// are not finished, so it is for views, not for each statement.
     pub(crate) fn stored_catalog_model_snapshot(
         &self,
     ) -> Result<CatalogModelSnapshot, crate::storage::StoreError> {
@@ -2089,7 +1900,6 @@ impl RedDB {
         )
     }
 
-    /// Read complete catalog observations without hydrating persistent collections.
     pub fn try_catalog_model_snapshot(
         &self,
         read_bytes_max: usize,
@@ -2117,10 +1927,6 @@ impl RedDB {
         )
     }
 
-    /// Read catalog inventory for only the requested collections. Declared
-    /// model/schema and manager counters stay on the metadata path; payload
-    /// observation is reserved for requested legacy collections without a
-    /// persisted contract.
     pub fn try_catalog_model_snapshot_for_collections(
         &self,
         collection_names: Option<&std::collections::HashSet<String>>,
@@ -2194,8 +2000,6 @@ impl RedDB {
         let query_allowed = if self.options.mode == StorageMode::Persistent && !embedded_single_file
         {
             let authority = self.physical_authority_status();
-            // The native registry is sampled. A database that outgrows it can
-            // still recover from its complete, in-sync internal metadata record.
             let internal_ready = authority.preference == "internal_record"
                 && authority.native_header_repair_policy.as_deref() == Some("in_sync");
             (internal_ready
@@ -2226,9 +2030,6 @@ impl RedDB {
             return (query_allowed, write_allowed, repair_allowed);
         }
 
-        // Readiness needs only native completeness. Full authority diagnostics
-        // also reconcile physical metadata, unnecessarily waiting behind
-        // checkpoint publication for each query/write/repair flag.
         let native_bootstrap_ready = self
             .native_physical_state()
             .as_ref()
@@ -2279,8 +2080,6 @@ mod serverless_readiness_tests {
             send.send(flags).expect("readiness receiver");
         });
         let flags = receive.recv_timeout(std::time::Duration::from_secs(2));
-        // Release before asserting so a regression cannot leave a blocked
-        // worker behind. The old authority-diagnostic path waits on this lock.
         drop(publication);
         worker.join().expect("readiness worker");
         assert_eq!(
@@ -2425,7 +2224,6 @@ mod b73_embedded_atomicity_tests {
         rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, payload TEXT)")
             .expect("create table");
 
-        // Committed baseline in snapshot (25 rows) + prior acknowledged WAL txn (25 rows).
         rt.execute_query("BEGIN").expect("begin seed1");
         for id in 1..=25_i64 {
             rt.execute_query_with_params(
@@ -2464,7 +2262,6 @@ mod b73_embedded_atomicity_tests {
             .len();
         let before = std::fs::read(&path).expect("read before image");
 
-        // Unacknowledged multi-statement transaction: 100 individual prepared INSERTs.
         rt.execute_query("BEGIN").expect("begin txn");
         for i in 1..=100_i64 {
             let id = baseline + i;
@@ -2514,7 +2311,6 @@ mod b73_embedded_atomicity_tests {
             "100-statement transaction must emit exactly ONE V3 WAL frame (before={before_wal_frames}, after={after_wal_frames})"
         );
 
-        // Every torn prefix must reopen cleanly to strictly baseline + 0 rows.
         for (label, cut) in torn_cuts(diff_start, diff_end) {
             let torn_path = dir.path().join(format!("torn_{label}.rdb"));
             let mut torn = before.clone();
@@ -2536,7 +2332,6 @@ mod b73_embedded_atomicity_tests {
             verify_baseline_rows(&reopened, "items", baseline);
         }
 
-        // Corrupted last byte of the committed frame must also roll back completely.
         {
             let corrupt_path = dir.path().join("corrupt_tail.rdb");
             let mut corrupt = after.clone();
@@ -2551,7 +2346,6 @@ mod b73_embedded_atomicity_tests {
             verify_baseline_rows(&reopened, "items", baseline);
         }
 
-        // Intact post-commit image must recover all baseline + 100 rows.
         {
             let intact_path = dir.path().join("intact.rdb");
             std::fs::write(&intact_path, &after).expect("write intact image");
@@ -2565,7 +2359,6 @@ mod b73_embedded_atomicity_tests {
 
     #[test]
     fn b73_embedded_strict_async_and_result_cache_modes_preserve_txn_atomicity() {
-        // 1. Strict durability + result cache enabled (exercises extra_actions epoch bundling).
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("strict_cache.rdb");
@@ -2595,7 +2388,6 @@ mod b73_embedded_atomicity_tests {
                 .expect("seed row");
             }
             rt.execute_query("COMMIT").expect("commit seed");
-            // Warm result cache so subsequent write appends a ResultCacheEpoch extra action.
             assert_eq!(query_count(&rt, "items"), 10);
             rt.checkpoint().expect("checkpoint seed");
 
@@ -2663,7 +2455,6 @@ mod b73_embedded_atomicity_tests {
             assert_eq!(query_count(&reopened, "items"), 70);
         }
 
-        // 2. Async durability mode: two multi-statement txns flushed together preserve per-txn atomicity.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("async_atomic.rdb");
@@ -2709,7 +2500,6 @@ mod b73_embedded_atomicity_tests {
                 }
                 rt.execute_query("COMMIT").expect("commit async tx");
             }
-            // Flush async buffer to WAL without checkpointing so both envelopes sit in WAL.
             rt.db()
                 .store()
                 .flush_embedded_async_buffer(&path)
@@ -2719,8 +2509,6 @@ mod b73_embedded_atomicity_tests {
             let after_frames = EmbeddedRdbArtifact::read_wal_payloads(&after_artifact)
                 .expect("read async wal")
                 .len();
-            // One flush is one frame. The async window may expire in between and
-            // flush the first transaction on its own.
             assert!((1..=2).contains(&after_frames), "{after_frames} V3 frames");
             let after = std::fs::read(&path).expect("read after async");
             drop(rt);
@@ -2774,9 +2562,6 @@ mod b73_embedded_atomicity_tests {
             .expect("create table");
         rt.checkpoint().expect("initial checkpoint");
 
-        // Advance the circular WAL append pointer until it sits within 3 KiB of the
-        // end of the 64 KiB WAL ring, then checkpoint so wal_live_bytes == 0 while
-        // wal_recovery_boundary stays right near the tail of the ring.
         let mut next_id = 1_i64;
         let filler_payload = "W".repeat(900);
         loop {
@@ -2817,7 +2602,6 @@ mod b73_embedded_atomicity_tests {
         );
         let before = std::fs::read(&path).expect("read before wrap");
 
-        // Commit a 100-statement transaction (~10 KiB) that MUST wrap around the ring.
         rt.execute_query("BEGIN").expect("begin wrapped txn");
         for i in 0..100_i64 {
             let id = baseline + 1 + i;
@@ -2850,7 +2634,6 @@ mod b73_embedded_atomicity_tests {
         drop(rt);
         assert_eq!(before.len(), after.len());
 
-        // Tear 1: partial tail written before wrap boundary (512 B).
         let tear_cases: Vec<(&str, Vec<u8>)> = vec![
             ("tail_512b", {
                 let mut img = before.clone();
@@ -2858,13 +2641,11 @@ mod b73_embedded_atomicity_tests {
                     .copy_from_slice(&after[tail_start..tail_start + 512]);
                 img
             }),
-            // Tear 2: entire tail segment written, wrapped head segment completely unwritten.
             ("tail_only_no_head", {
                 let mut img = before.clone();
                 img[tail_start..wal_end].copy_from_slice(&after[tail_start..wal_end]);
                 img
             }),
-            // Tear 3: entire tail segment + first 512 B of wrapped head written.
             ("tail_plus_head_512b", {
                 let mut img = before.clone();
                 img[tail_start..wal_end].copy_from_slice(&after[tail_start..wal_end]);
@@ -2872,7 +2653,6 @@ mod b73_embedded_atomicity_tests {
                 img[wal_start..head_cut].copy_from_slice(&after[wal_start..head_cut]);
                 img
             }),
-            // Tear 4: entire tail + all of wrapped head except the very last byte.
             ("tail_plus_head_minus_1", {
                 let mut img = before.clone();
                 img[tail_start..wal_end].copy_from_slice(&after[tail_start..wal_end]);
@@ -2880,7 +2660,6 @@ mod b73_embedded_atomicity_tests {
                     .copy_from_slice(&after[wal_start..after_boundary - 1]);
                 img
             }),
-            // Tear 5: intact wrapped write with corrupted final byte.
             ("corrupt_wrapped_last_byte", {
                 let mut img = after.clone();
                 img[after_boundary - 1] ^= 0x5A;
@@ -2903,7 +2682,6 @@ mod b73_embedded_atomicity_tests {
             verify_baseline_rows(&reopened, "items", baseline);
         }
 
-        // Intact wrapped image recovers baseline + 100 rows cleanly.
         let intact_path = dir.path().join("wrap_intact.rdb");
         std::fs::write(&intact_path, &after).expect("write wrapped intact");
         let reopened = crate::RedDBRuntime::with_options(
@@ -2931,7 +2709,6 @@ mod b73_embedded_atomicity_tests {
                     .expect("create table");
                 rt.checkpoint().expect("checkpoint empty table");
 
-                // Incompressible ~900 B rows * 120 statements > initial 64 KiB WAL region.
                 rt.execute_query("BEGIN").expect("begin oversized txn");
                 for id in 1..=120_i64 {
                     let mut state = (id as u64)
@@ -2953,7 +2730,6 @@ mod b73_embedded_atomicity_tests {
                 }
                 rt.execute_query("COMMIT").expect("commit oversized txn");
 
-                // Follow up with a second multi-statement txn into the expanded WAL.
                 rt.execute_query("BEGIN").expect("begin followup txn");
                 for id in 121..=140_i64 {
                     rt.execute_query_with_params(
@@ -3003,7 +2779,6 @@ mod b73_embedded_atomicity_tests {
             rt.db().store().format_version()
         };
 
-        // Append two legacy raw single-action V3 WAL frames directly (first byte == 0x01).
         let legacy_1 = {
             let mut e = UnifiedEntity::table_row(
                 EntityId::new(1001),
@@ -3026,13 +2801,11 @@ mod b73_embedded_atomicity_tests {
         };
         assert!(!reddb_file::is_store_wal_tx_batch_envelope(&legacy_1));
         assert!(!reddb_file::is_store_wal_tx_batch_envelope(&legacy_2));
-        // One append each: payloads of the same append would share a frame.
         for legacy in [legacy_1, legacy_2] {
             EmbeddedRdbArtifact::append_wal_payloads(&path, &[legacy])
                 .expect("append legacy v3 frame");
         }
 
-        // Reopen, verify legacy frames replayed, then commit a new RDBETXB1 batch txn.
         {
             let rt = crate::RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
@@ -3047,7 +2820,6 @@ mod b73_embedded_atomicity_tests {
             rt.execute_query("COMMIT").expect("commit mixed txn");
         }
 
-        // Verify all 5 rows (snapshot + legacy single frames + new RDBETXB1 batch) survive reopen.
         let rt = crate::RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
@@ -3071,8 +2843,6 @@ mod b73_embedded_atomicity_tests {
         rt.execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, grp INT, val INT, body TEXT)")
             .expect("create table");
 
-        // Seed 6,000 baseline rows in one bulk-style seed + checkpoint to model
-        // an existing embedded table with a compact ZSTD-compressed snapshot.
         let mut seed_sql = String::from("INSERT INTO accounts (id, grp, val, body) VALUES ");
         for id in 1..=6_000_i64 {
             if id > 1 {
@@ -3090,7 +2860,6 @@ mod b73_embedded_atomicity_tests {
         rt.checkpoint().expect("checkpoint baseline");
 
         let overflows_before = rt.db().store().embedded_wal_overflow_checkpoint_count();
-        // Run 200 explicit multi-statement transactions (100 single-row INSERTs each = 20,000 rows).
         for batch in 0..200_i64 {
             rt.execute_query("BEGIN").expect("begin batch");
             for slot in 0..100_i64 {
@@ -3128,7 +2897,6 @@ mod b73_embedded_atomicity_tests {
             open_after_200.manifest.wal_region_bytes
         );
 
-        // Verify B-73 atomicity stays 100% intact on the dynamically expanded WAL ring.
         let before = std::fs::read(&path).expect("read before 201st txn");
         rt.execute_query("BEGIN").expect("begin 201st txn");
         for slot in 0..100_i64 {
@@ -3274,9 +3042,6 @@ mod b73_embedded_atomicity_tests {
                 Some(&Value::Integer(40))
             );
 
-            // Simulate an abrupt process exit before any checkpoint or drop snapshot
-            // rewrite so reopen MUST replay the embedded WAL directly on top of the
-            // initialized empty V14 snapshot.
             let before_drop = EmbeddedRdbArtifact::open(&path).expect("open artifact before drop");
             assert!(
                 before_drop.manifest.snapshot_bytes > 0,
@@ -3363,8 +3128,6 @@ mod b73_embedded_atomicity_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b88d_legacy_wal_only.rdb");
 
-        // Construct a snapshotless embedded container (`snapshot_bytes == 0`) with
-        // a pre-existing legacy V11 WAL frame (`wal_live_bytes > 0`).
         EmbeddedRdbArtifact::create_with_snapshot(&path, &[]).expect("create snapshotless");
         let legacy_row = UnifiedEntity::table_row(
             EntityId::new(1),

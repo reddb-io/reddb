@@ -1,4 +1,3 @@
-//! Opening a native paged store with embedded options must not take a second file lock.
 use reddb_server::storage::{UnifiedStore, UnifiedStoreConfig};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use std::sync::mpsc;

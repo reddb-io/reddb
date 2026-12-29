@@ -1,15 +1,6 @@
-//! Filesystem detection and storage-behavior profiling (`R-11`).
-//!
-//! Probes the underlying filesystem (`fstatfs` on Linux/macOS,
-//! `GetVolumeInformationByHandleW` + `FILE_STORAGE_INFO` on Windows) so the
-//! WAL, pager, and runtime can adapt durability, preallocation, CoW flags,
-//! group-commit coalescing, and operator warnings to the real storage medium
-//! instead of assuming every mount behaves like local NVMe `ext4`/`NTFS`.
-
 use std::fmt;
 use std::path::Path;
 
-/// Recognized host filesystem families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FsKind {
     Ext4,
@@ -59,52 +50,26 @@ impl fmt::Display for FsKind {
     }
 }
 
-/// Capabilities and operational recommendations derived from a probed
-/// filesystem.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsProfile {
     pub kind: FsKind,
-    /// Raw OS filesystem name when available (e.g. `"NTFS"`, `"ext4"`, `"apfs"`).
     pub fs_name: String,
-    /// Physical/atomic sector size in bytes (defaults to `4096`).
     pub physical_sector_bytes: u32,
-    /// False for network filesystems (`NFS`, `SMB`/`CIFS`).
     pub is_local: bool,
-    /// True for copy-on-write filesystems (`Btrfs`, `ZFS`, `APFS`, `ReFS`).
     pub is_cow: bool,
-    /// True for non-persistent RAM-backed filesystems (`tmpfs`, `ramfs`).
     pub is_volatile: bool,
-    /// True when running inside a container union layer (`overlayfs`).
     pub is_overlay: bool,
-    /// Whether opening preallocated V4 WAL files with OS write-through
-    /// (`FILE_FLAG_WRITE_THROUGH` / `O_DSYNC`) is safe and beneficial.
-    ///
-    /// False on CoW filesystems (unless `FS_NOCOW_FL` was applied to a new
-    /// Btrfs file), network mounts (where every frame becomes a synchronous
-    /// network RPC), FAT32/exFAT, and `overlayfs`.
     pub fua_write_through_safe: bool,
-    /// Whether `fallocate` / extent reservation is natively supported without
-    /// slow synchronous zero-fills.
     pub supports_fallocate: bool,
-    /// Whether POSIX directory `fsync` is supported and meaningful.
     pub supports_dir_sync: bool,
-    /// Hard maximum single-file size enforced by the filesystem, if bounded
-    /// below multi-terabyte scale (e.g. `4 GiB - 1` on `FAT32`).
     pub max_file_bytes: Option<u64>,
-    /// Optional cap on V4 WAL preallocation bursts for slow/removable media
-    /// (`FAT32` / `exFAT`).
     pub recommended_wal_prealloc_cap: Option<u64>,
-    /// Suggested minimum group-commit coalescing window (ms) when the user left
-    /// `window_ms = 0` (e.g. `2 ms` on `NFS`/`SMB` to amortize network RTT).
     pub recommended_group_commit_window_ms: Option<u64>,
 }
 
-/// Maximum file size on FAT32 volumes (`2^32 - 1` bytes = 4 GiB - 1).
 pub const FAT32_MAX_FILE_BYTES: u64 = 0xFFFF_FFFF;
 
 impl FsProfile {
-    /// Deterministic constructor from a classified [`FsKind`], raw OS name, and
-    /// physical sector size. Used both by OS probes and cross-platform tests.
     pub fn from_kind(kind: FsKind, fs_name: impl Into<String>, physical_sector_bytes: u32) -> Self {
         let sector = if physical_sector_bytes == 0 {
             4096
@@ -118,10 +83,6 @@ impl FsProfile {
         );
         let is_volatile = matches!(kind, FsKind::Tmpfs);
         let is_overlay = matches!(kind, FsKind::OverlayFs);
-        // Local journaling filesystems (ext4, xfs, ntfs) and unknown local
-        // mounts benefit from preallocated write-through (NVMe FUA). CoW,
-        // network, overlay, and FAT mounts intentionally avoid blind O_DSYNC
-        // prealloc overwrites.
         let fua_write_through_safe = matches!(
             kind,
             FsKind::Ext4 | FsKind::Xfs | FsKind::Ntfs | FsKind::Unknown
@@ -163,13 +124,10 @@ impl FsProfile {
         }
     }
 
-    /// Fallback profile when filesystem probing is unavailable (e.g. in-memory
-    /// test VFS or WASI).
     pub fn unknown() -> Self {
         Self::from_kind(FsKind::Unknown, "unknown", 4096)
     }
 
-    /// Classify a Windows or macOS filesystem name string (case-insensitive).
     pub fn from_fs_name(name: &str, physical_sector_bytes: u32, is_remote: bool) -> Self {
         let trimmed = name.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -215,9 +173,7 @@ impl FsProfile {
         Self::from_kind(kind, trimmed, physical_sector_bytes)
     }
 
-    /// Classify a Linux `statfs.f_type` magic number.
     pub fn from_linux_magic(f_type: i64, block_size: u32) -> Self {
-        // Magic constants from Linux `include/uapi/linux/magic.h`.
         const EXT4_SUPER_MAGIC: i64 = 0xEF53;
         const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
         const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
@@ -250,8 +206,6 @@ impl FsProfile {
         Self::from_kind(kind, kind.as_str(), block_size)
     }
 
-    /// Probe the filesystem hosting `path` (walking up to the nearest existing
-    /// parent directory if `path` has not been created yet).
     pub fn probe_path(path: &Path) -> Self {
         let mut cursor = Some(path);
         while let Some(candidate) = cursor {
@@ -263,13 +217,10 @@ impl FsProfile {
         Self::unknown()
     }
 
-    /// Probe the filesystem of an already-open [`std::fs::File`].
     pub fn probe_file(file: &std::fs::File) -> Self {
         probe_open_file(file)
     }
 
-    /// Return actionable operational warnings for hazardous or suboptimal
-    /// mount types (suitable for startup logs and `SHOW STORAGE` diagnostics).
     pub fn diagnostic_warnings(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         match self.kind {
@@ -299,7 +250,6 @@ impl FsProfile {
         out
     }
 
-    /// Concise single-line human/agent summary for boot logs.
     pub fn summary(&self) -> String {
         let mut flags = Vec::with_capacity(5);
         flags.push(if self.is_local { "local" } else { "network" });
@@ -322,10 +272,6 @@ impl FsProfile {
     }
 }
 
-/// On Linux Btrfs, attempt to set `FS_NOCOW_FL` (`chattr +C`) on an empty
-/// newly-created WAL file so fixed-VDL overwrites do not trigger CoW
-/// fragmentation and write amplification. Returns `true` iff the flag was
-/// applied.
 pub fn try_disable_cow_on_file(file: &std::fs::File) -> bool {
     #[cfg(all(
         target_os = "linux",
@@ -339,18 +285,12 @@ pub fn try_disable_cow_on_file(file: &std::fs::File) -> bool {
     ))]
     {
         use std::os::unix::io::AsRawFd;
-        // Linux generic ioctl encoding:
-        // `FS_IOC_GETFLAGS` = _IOR('f', 1, long),
-        // `FS_IOC_SETFLAGS` = _IOW('f', 2, long),
-        // `FS_NOCOW_FL`     = 0x0080_0000.
         const LONG_BYTES: u32 = std::mem::size_of::<libc::c_long>() as u32;
         const FS_IOC_GETFLAGS: u32 = (2u32 << 30) | (LONG_BYTES << 16) | ((b'f' as u32) << 8) | 1;
         const FS_IOC_SETFLAGS: u32 = (1u32 << 30) | (LONG_BYTES << 16) | ((b'f' as u32) << 8) | 2;
         const FS_NOCOW_FL: libc::c_int = 0x0080_0000;
         let fd = file.as_raw_fd();
         let mut flags: libc::c_int = 0;
-        // SAFETY: `fd` is a valid open file descriptor and `flags` is an
-        // initialized `c_int` matching the kernel's expected `int *` argument.
         if unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS as _, &mut flags) } != 0 {
             return false;
         }
@@ -358,7 +298,6 @@ pub fn try_disable_cow_on_file(file: &std::fs::File) -> bool {
             return true;
         }
         flags |= FS_NOCOW_FL;
-        // SAFETY: same valid `fd` and initialized `flags` pointer.
         unsafe { libc::ioctl(fd, FS_IOC_SETFLAGS as _, &flags) == 0 }
     }
     #[cfg(not(all(
@@ -385,7 +324,6 @@ fn probe_existing_path(path: &Path) -> FsProfile {
         return FsProfile::unknown();
     };
     let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `cpath` is NUL-terminated and `buf` is valid writable memory.
     if unsafe { libc::statfs(cpath.as_ptr(), &mut buf) } != 0 {
         return FsProfile::unknown();
     }
@@ -399,7 +337,6 @@ fn probe_existing_path(path: &Path) -> FsProfile {
 fn probe_open_file(file: &std::fs::File) -> FsProfile {
     use std::os::unix::io::AsRawFd;
     let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `file` owns a live fd and `buf` is valid writable memory.
     if unsafe { libc::fstatfs(file.as_raw_fd(), &mut buf) } != 0 {
         return FsProfile::unknown();
     }
@@ -417,7 +354,6 @@ fn probe_existing_path(path: &Path) -> FsProfile {
         return FsProfile::unknown();
     };
     let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `cpath` is NUL-terminated and `buf` is valid writable memory.
     if unsafe { libc::statfs(cpath.as_ptr(), &mut buf) } != 0 {
         return FsProfile::unknown();
     }
@@ -433,7 +369,6 @@ fn probe_open_file(file: &std::fs::File) -> FsProfile {
     use std::ffi::CStr;
     use std::os::unix::io::AsRawFd;
     let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `file` owns a live fd and `buf` is valid writable memory.
     if unsafe { libc::fstatfs(file.as_raw_fd(), &mut buf) } != 0 {
         return FsProfile::unknown();
     }
@@ -490,7 +425,6 @@ fn is_windows_remote_path(path: &Path) -> bool {
         root.push(b'\\' as u16);
     }
     root.push(0);
-    // SAFETY: `root` is a NUL-terminated UTF-16 drive root string.
     unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
 }
 
@@ -503,7 +437,6 @@ fn probe_windows_handle(file: &std::fs::File, is_remote: bool) -> FsProfile {
     };
     let handle = file.as_raw_handle();
     let mut fs_name_buf = [0u16; 64];
-    // SAFETY: `handle` is live; output buffer pointer and length are valid.
     let ok = unsafe {
         GetVolumeInformationByHandleW(
             handle,
@@ -527,7 +460,6 @@ fn probe_windows_handle(file: &std::fs::File, is_remote: bool) -> FsProfile {
     };
 
     let mut storage_info: FILE_STORAGE_INFO = unsafe { std::mem::zeroed() };
-    // SAFETY: `handle` is live and `storage_info` matches `FileStorageInfo`.
     let storage_ok = unsafe {
         GetFileInformationByHandleEx(
             handle,
@@ -566,17 +498,11 @@ fn probe_open_file(_file: &std::fs::File) -> FsProfile {
     FsProfile::unknown()
 }
 
-/// Coarse storage performance tier derived from filesystem type, block device
-/// topology, and boot-time `fdatasync` latency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StorageTier {
-    /// Local multi-queue NVMe or ultra-low-latency solid-state storage (<800 µs fsync).
     Nvme,
-    /// Local SATA/cloud SSD storage (~0.8–3 ms fsync).
     Ssd,
-    /// High-latency flash/SD/MMC, rotational HDD, or network-attached storage (>=3 ms fsync).
     SdOrNetwork,
-    /// Volatile RAM-backed filesystem (`tmpfs`/`ramfs`) or in-memory store.
     Tmpfs,
 }
 
@@ -597,25 +523,16 @@ impl fmt::Display for StorageTier {
     }
 }
 
-/// Hardware-level storage probe combining [`FsProfile`] with block-device queue
-/// topology, available volume capacity, and a fast preallocated `fdatasync`
-/// latency sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageHardwareProbe {
     pub fs: FsProfile,
     pub tier: StorageTier,
-    /// Fastest preallocated 4 KiB `sync_data()` in microseconds (`0` for
-    /// volatile / in-memory / read-only mounts where no probe ran).
     pub baseline_fsync_us: u64,
-    /// Detected hardware I/O queue count (e.g. NVMe multi-queue count on Linux).
-    /// Always `>= 1`.
     pub hw_queues: usize,
-    /// Available free bytes on the target volume (`0` if undetectable).
     pub available_disk_bytes: u64,
 }
 
 impl StorageHardwareProbe {
-    /// Zero-I/O probe used for `:memory:` runtimes and deterministic tests.
     pub fn in_memory() -> Self {
         Self {
             fs: FsProfile::from_kind(FsKind::Tmpfs, "memory", 4096),
@@ -626,8 +543,6 @@ impl StorageHardwareProbe {
         }
     }
 
-    /// Deterministic storage-tier classifier used by both live probes and
-    /// cross-platform unit tests.
     pub fn classify_tier(
         fs: &FsProfile,
         is_nvme: bool,
@@ -639,8 +554,6 @@ impl StorageHardwareProbe {
             return StorageTier::Tmpfs;
         }
         let quick = baseline_fsync_us > 0 && baseline_fsync_us < 800;
-        // Virtual disks often call themselves rotational. A real one needs
-        // several milliseconds for a write.
         let rotational = is_rotational == Some(true);
         if !fs.is_local || is_mmc_or_sd || (rotational && !quick) {
             return StorageTier::SdOrNetwork;
@@ -654,8 +567,6 @@ impl StorageHardwareProbe {
         StorageTier::Ssd
     }
 
-    /// Probe filesystem, block-device queues, free space, and (optionally)
-    /// fastest preallocated 4 KiB `sync_data()` for `path`.
     pub fn probe_path(path: &Path, run_fsync_probe: bool) -> Self {
         let fs = FsProfile::probe_path(path);
         let existing = nearest_existing_dir(path);
@@ -714,9 +625,6 @@ fn nearest_existing_dir(path: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
-/// The fastest of a few writes, in microseconds. The server keeps the result
-/// until its next start. Other work on the disk makes a write slower, never
-/// faster, so one quick write is enough to show a fast disk (B-1023).
 #[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
 fn fastest_write_us(mut write: impl FnMut(u64) -> Option<std::time::Duration>) -> Option<u64> {
     use std::time::Duration;
@@ -727,7 +635,6 @@ fn fastest_write_us(mut write: impl FnMut(u64) -> Option<std::time::Duration>) -
         let took = write(number)?;
         fastest = fastest.min(took);
         total += took;
-        // A slow disk must not hold up the start.
         if number >= 3 && total >= Duration::from_millis(100) {
             break;
         }
@@ -735,13 +642,6 @@ fn fastest_write_us(mut write: impl FnMut(u64) -> Option<std::time::Duration>) -
     Some(u64::try_from(fastest.as_micros()).map_or(u64::MAX, |us| us.max(1)))
 }
 
-/// Measure the fastest preallocated 4 KiB `sync_data()` in microseconds.
-/// Uses a temporary hidden file in `dir` that is always unlinked before return.
-///
-/// Results are cached per directory within the process (bounded to 64 entries;
-/// disable via `REDDB_DISABLE_FSYNC_PROBE_CACHE=1`) so repeated embedded opens
-/// in the same process pay zero temp-file creations and zero blocking
-/// `sync_data()` probes.
 #[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
 fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
     use std::collections::HashMap;
@@ -795,8 +695,6 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
         .open(&probe_path)
         .ok()?;
 
-    // Preallocate 16 KiB once so the timed overwrites measure steady-state
-    // preallocated WAL `sync_data()` rather than fresh inode block allocation.
     let page = [0xA5u8; 4096];
     for _ in 0..4 {
         file.write_all(&page).ok()?;
@@ -835,7 +733,6 @@ fn probe_available_disk_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `cpath` is NUL-terminated and `buf` is valid writable memory.
     if unsafe { libc::statvfs(cpath.as_ptr(), &mut buf) } != 0 {
         return None;
     }
@@ -872,7 +769,6 @@ fn probe_available_disk_bytes(dir: &Path) -> Option<u64> {
     let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
     wide.push(0);
     let mut free_avail: u64 = 0;
-    // SAFETY: `wide` is NUL-terminated UTF-16 and `free_avail` is valid writable memory.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
@@ -889,9 +785,6 @@ fn probe_available_disk_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 
-/// Decode Linux `st_dev` (`dev_t`) into `(major, minor)` per Linux
-/// `sysmacros.h` bit layout without depending on libc macro availability across
-/// glibc/musl/32-bit targets.
 #[cfg(any(target_os = "linux", test))]
 fn linux_dev_major_minor(dev: u64) -> (u32, u32) {
     let major =
@@ -911,8 +804,6 @@ fn probe_block_device_info(dir: &Path) -> BlockDeviceInfo {
     let Ok(resolved) = std::fs::canonicalize(&sys_dev) else {
         return BlockDeviceInfo::default();
     };
-    // Walk up if `resolved` points to a partition (e.g. `.../nvme0n1/nvme0n1p2`
-    // or `.../mmcblk0/mmcblk0p2`) so we reach the parent disk directory holding `queue/`.
     let disk_dir = if resolved.join("queue").is_dir() {
         resolved
     } else if let Some(parent) = resolved.parent() {
@@ -971,13 +862,11 @@ mod tests {
             let tier = StorageHardwareProbe::classify_tier(&fs, false, None, false, fastest);
             (tier, writes)
         };
-        // Other work delays most of the writes.
         assert_eq!(
             tier(&[9_000, 7_000, 12_000, 400, 8_000]),
             (StorageTier::Nvme, 8)
         );
         assert_eq!(tier(&[9_000, 1_500, 12_000, 7_000]), (StorageTier::Ssd, 8));
-        // Each write is slow. The start doesn't wait for all of them.
         assert_eq!(tier(&[6_000]), (StorageTier::SdOrNetwork, 8));
         assert_eq!(tier(&[60_000]), (StorageTier::SdOrNetwork, 3));
         assert_eq!(fastest_write_us(|_| None), None);
@@ -1113,8 +1002,6 @@ mod tests {
             leftovers.is_empty(),
             "probe must clean up temp files, found: {leftovers:?}"
         );
-        // Repeat probe on the exact same directory hits the process-local cache
-        // and returns identical latency without creating a new temp file.
         let second = StorageHardwareProbe::probe_path(&dir.path().join("db.rdb"), true);
         assert_eq!(second.baseline_fsync_us, probe.baseline_fsync_us);
         assert_eq!(second.tier, probe.tier);
@@ -1122,11 +1009,8 @@ mod tests {
 
     #[test]
     fn linux_dev_major_minor_decodes_standard_and_extended_devices() {
-        // NVMe partition 259:2 -> (259 << 8) | 2
         assert_eq!(linux_dev_major_minor((259u64 << 8) | 2), (259, 2));
-        // Raspberry Pi microSD mmcblk0p2 -> 179:2
         assert_eq!(linux_dev_major_minor((179u64 << 8) | 2), (179, 2));
-        // Extended minor (> 255): major 259, minor 300 (0x12c -> low 0x2c, high 0x100 << 12)
         let ext = (259u64 << 8) | 0x2c | (0x100u64 << 12);
         assert_eq!(linux_dev_major_minor(ext), (259, 300));
     }

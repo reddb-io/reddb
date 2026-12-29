@@ -1,7 +1,3 @@
-//! Query Optimizer
-//!
-//! Provides filter ranking, cost-based optimization, and subquery decorrelation.
-
 pub mod decorrelate;
 pub mod filter_rank;
 pub mod stats;

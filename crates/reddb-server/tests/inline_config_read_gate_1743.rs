@@ -1,10 +1,3 @@
-//! #1743 — the inline `$config` / `CONFIG()` / `KV('red.config', …)` resolver
-//! must gate reads on `config:read`, mirroring the `$secret` sibling. An
-//! authenticated tenant without `config:read` is refused (deny → SQL NULL);
-//! a principal that holds `config:read` still reads an ordinary key. A key in
-//! a sensitive namespace (`ai.`, `secret.`, `backup.`, …) stays NULL for any
-//! non-admin, by the same rule as `SHOW CONFIG` redaction (#3284).
-
 use std::sync::Arc;
 
 use reddb_server::auth::policies::Policy;
@@ -46,10 +39,6 @@ fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Whether the inline resolver expression matched the staged secret. The
-/// predicate `'sk-secret' = <resolver>` yields one row when the resolver
-/// returns the value and zero rows when it is denied (→ SQL NULL, which never
-/// compares equal).
 fn resolver_matches(rt: &RedDBRuntime, resolver_expr: &str) -> bool {
     let sql = format!("SELECT id FROM t WHERE 'sk-secret' = {resolver_expr}");
     let result = rt
@@ -62,7 +51,6 @@ fn resolver_matches(rt: &RedDBRuntime, resolver_expr: &str) -> bool {
 fn inline_config_resolver_gates_on_config_read() {
     let rt = RedDBRuntime::in_memory().expect("runtime boots");
 
-    // Seed a table row and a sensitive config value before IAM is engaged.
     rt.execute_query("CREATE TABLE t (id INT)")
         .expect("create t");
     rt.execute_query("INSERT INTO t (id) VALUES (1)")
@@ -72,13 +60,9 @@ fn inline_config_resolver_gates_on_config_read() {
     rt.execute_query("SET CONFIG app.feature.key = 'sk-secret'")
         .expect("stage ordinary config key");
 
-    // Wire IAM: `reader` holds `config:read`, `tenant` does not. The first
-    // policy write flips `iam_authorization_enabled` on.
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user("reader", "p", Role::Read).expect("reader");
     auth.create_user("tenant", "p", Role::Read).expect("tenant");
-    // Both principals may read table `t`; only `reader` additionally holds
-    // `config:read`, isolating the inline-config gate as the sole difference.
     let table_read = put_policy(&auth, allow_policy("p-table-read", "select", "table:*"));
     let config_read = put_policy(
         &auth,
@@ -89,7 +73,6 @@ fn inline_config_resolver_gates_on_config_read() {
     attach(&auth, &UserId::platform("tenant"), &table_read);
     rt.set_auth_store(auth);
 
-    // Tenant without `config:read`: every inline path denies → SQL NULL.
     as_user("tenant", Role::Read, || {
         for key in ["app.feature.key", "ai.openrouter.default.key"] {
             for expr in [
@@ -105,8 +88,6 @@ fn inline_config_resolver_gates_on_config_read() {
         }
     });
 
-    // Principal with `config:read`: an ordinary key resolves through every
-    // path; a sensitive one stays hidden from a non-admin.
     as_user("reader", Role::Read, || {
         for expr in [
             "$config.app.feature.key",

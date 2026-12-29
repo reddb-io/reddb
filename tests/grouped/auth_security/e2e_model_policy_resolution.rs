@@ -1,4 +1,3 @@
-//! Cross-model policy resolution and policy-change regressions.
 use reddb::auth::Role;
 use reddb::json::{Map, Value as Json};
 use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
@@ -263,8 +262,6 @@ fn document_graph_vector_policy_corpus() -> Result<(), Box<dyn std::error::Error
     record.insert("valid".into(), Json::Bool(result.is_ok()));
     if let Err(error) = result {
         record.insert("error".into(), Json::String(error.to_string()));
-        // The documented legacy TABLE policy also applies to vector entities.
-        // Use it to test enforcement independently of the syntax failure.
         rt.execute_query(
             "CREATE POLICY own_vectors ON embeddings USING (metadata.owner=CURRENT_USER())",
         )?;

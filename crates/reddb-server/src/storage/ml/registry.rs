@@ -1,15 +1,3 @@
-//! Model registry — catalogues models, their immutable versions, and
-//! which version is currently active.
-//!
-//! Versions are never mutated in place. Every `CREATE MODEL` /
-//! `ALTER MODEL` allocates a new version number (monotonic per model
-//! name) and stores its weights + metadata. The `active_version`
-//! pointer is the only mutable piece — rollback is a single pointer
-//! swap.
-//!
-//! Persistence: the server stores the active version of each model and
-//! brings it back with [`ModelRegistry::restore`] at the start.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -17,19 +5,12 @@ use super::jobs::now_ms;
 use super::persist::{key, ns, MlPersistence};
 use crate::json::{Map, Value as JsonValue};
 
-/// Error surface for registry operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelRegistryError {
-    /// The model name is not registered.
     UnknownModel(String),
-    /// The (model, version) pair is not registered.
     UnknownVersion { model: String, version: u32 },
-    /// `USE VERSION` pointed at an archived version.
     VersionArchived { model: String, version: u32 },
-    /// Internal mutex poisoned — should not happen in practice, but
-    /// the surface needs a variant because we never panic on poison.
     LockPoisoned,
-    /// Wrapped error from the persistence backend.
     Backend(String),
 }
 
@@ -62,12 +43,6 @@ impl<T> From<PoisonError<T>> for ModelRegistryError {
     }
 }
 
-/// Snapshot of a single model version.
-///
-/// The `weights_blob` and `metrics_json` / `hyperparams_json` are
-/// opaque to the registry — the caller decides encoding. SHA-256
-/// fingerprints let callers detect drift / corruption without
-/// re-materialising the full blob.
 #[derive(Debug, Clone)]
 pub struct ModelVersion {
     pub model: String,
@@ -75,20 +50,14 @@ pub struct ModelVersion {
     pub weights_blob: Vec<u8>,
     pub hyperparams_json: String,
     pub metrics_json: String,
-    /// SHA-256 of the training dataset's bytes — reproducibility check.
     pub training_data_hash: Option<String>,
-    /// Raw SQL used to produce the training dataset.
     pub training_sql: Option<String>,
-    /// `Some(n)` when this version was fine-tuned from version `n`.
     pub parent_version: Option<u32>,
-    /// Epoch millis.
     pub created_at_ms: u64,
-    /// Free-form caller identifier (user name, session id, etc.).
     pub created_by: Option<String>,
     pub archived: bool,
 }
 
-/// Summary row suitable for `SELECT * FROM ML_MODELS_DASHBOARD`.
 #[derive(Debug, Clone)]
 pub struct ModelSummary {
     pub name: String,
@@ -103,12 +72,6 @@ struct ModelState {
     active_version: Option<u32>,
 }
 
-/// Thread-safe registry with optional durable backend.
-///
-/// Cloning is cheap — the `Arc`s shared. Mutations flush to the
-/// attached [`MlPersistence`] (when present) so state survives
-/// restart. Without a backend the registry is pure in-memory, which
-/// is what the unit tests use.
 #[derive(Clone)]
 pub struct ModelRegistry {
     inner: Arc<Mutex<HashMap<String, ModelState>>>,
@@ -137,24 +100,15 @@ impl ModelRegistry {
         Self::default()
     }
 
-    /// Build a registry that persists mutations to `backend` and
-    /// rehydrates from any existing entries. Callers typically
-    /// construct this once at startup via the runtime helper.
     pub fn with_backend(backend: Arc<dyn MlPersistence>) -> Self {
         let registry = Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
             backend: Some(backend),
         };
-        // Best-effort rehydrate — persistence errors become `Default`
-        // state rather than failing startup. Operators see empty
-        // registry + a logged error on next mutation.
         let _ = registry.load_from_backend();
         registry
     }
 
-    /// Read every persisted model + version back into memory. Called
-    /// implicitly by [`Self::with_backend`]; also exposed so tests
-    /// can assert round-trip.
     pub fn load_from_backend(&self) -> Result<(), ModelRegistryError> {
         let Some(backend) = self.backend.as_ref() else {
             return Ok(());
@@ -211,13 +165,6 @@ impl ModelRegistry {
         }
     }
 
-    /// Register a new version of `model`. Returns the new version
-    /// number, which is always `max(existing) + 1`.
-    ///
-    /// The registered version becomes the active one automatically
-    /// unless `make_active = false` — callers who want to validate
-    /// before publishing pass `false` and later call
-    /// [`Self::set_active_version`].
     pub fn register_version(
         &self,
         model: impl Into<String>,
@@ -254,7 +201,6 @@ impl ModelRegistry {
         Ok(next_version)
     }
 
-    /// Bring back a stored version under its own number, as the active one.
     pub(crate) fn restore(&self, version: ModelVersion) {
         if let Ok(mut guard) = self.inner.lock() {
             let state = ModelState {
@@ -266,8 +212,6 @@ impl ModelRegistry {
         }
     }
 
-    /// Point the `active_version` at `version`. Errors if the version
-    /// does not exist or is archived.
     pub fn set_active_version(&self, model: &str, version: u32) -> Result<(), ModelRegistryError> {
         let mut guard = self.inner.lock()?;
         let state = guard
@@ -291,10 +235,6 @@ impl ModelRegistry {
         Ok(())
     }
 
-    /// Flag a version as archived. Archived versions remain readable
-    /// (so offline audits work) but cannot be made active. If the
-    /// archived version was the active one, `active_version` is
-    /// cleared — operator must explicitly pick a new active version.
     pub fn archive_version(&self, model: &str, version: u32) -> Result<(), ModelRegistryError> {
         let mut guard = self.inner.lock()?;
         let state = guard
@@ -320,8 +260,6 @@ impl ModelRegistry {
         Ok(())
     }
 
-    /// Fetch a specific version. Clones because callers typically
-    /// need an owned blob.
     pub fn get_version(
         &self,
         model: &str,
@@ -342,7 +280,6 @@ impl ModelRegistry {
             })
     }
 
-    /// Fetch the currently-active version of `model`, if one is set.
     pub fn get_active(&self, model: &str) -> Result<Option<ModelVersion>, ModelRegistryError> {
         let guard = self.inner.lock()?;
         let Some(state) = guard.get(model) else {
@@ -354,7 +291,6 @@ impl ModelRegistry {
         Ok(state.versions.iter().find(|v| v.version == active).cloned())
     }
 
-    /// List every version of `model`, oldest first.
     pub fn list_versions(&self, model: &str) -> Result<Vec<ModelVersion>, ModelRegistryError> {
         let guard = self.inner.lock()?;
         let state = guard
@@ -365,7 +301,6 @@ impl ModelRegistry {
         Ok(out)
     }
 
-    /// One-line summary per model.
     pub fn summaries(&self) -> Result<Vec<ModelSummary>, ModelRegistryError> {
         let guard = self.inner.lock()?;
         let mut out: Vec<ModelSummary> = guard
@@ -381,13 +316,6 @@ impl ModelRegistry {
         Ok(out)
     }
 }
-
-// ---- JSON serialisation --------------------------------------------------
-//
-// Each model version is persisted as a compact JSON object. The
-// `weights_blob` ships as lowercase hex so the KV backend only ever
-// handles UTF-8 text — avoids base64 edge cases and keeps logs
-// human-readable for small models.
 
 impl ModelVersion {
     pub fn to_json(&self) -> String {
@@ -701,8 +629,6 @@ mod tests {
         reg.register_version("m", fresh_version(), true).unwrap();
         reg.register_version("m", fresh_version(), true).unwrap();
 
-        // Fresh registry sharing the same backend should rehydrate
-        // exactly the same state.
         let reg2 = ModelRegistry::with_backend(backend);
         let active = reg2.get_active("m").unwrap().unwrap();
         assert_eq!(active.version, 2);

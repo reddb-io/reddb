@@ -1,4 +1,3 @@
-//! Deterministic logical inputs for frozen native-codec golden bytes.
 use reddb_engine::storage::entity::*;
 use reddb_types::Value;
 use std::collections::HashMap;

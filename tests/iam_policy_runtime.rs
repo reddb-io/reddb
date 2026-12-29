@@ -1,9 +1,3 @@
-//! Runtime authorization tests for IAM policies.
-//!
-//! The kernel tests prove matching semantics. These tests prove the SQL
-//! executor actually consults IAM policies instead of only the legacy
-//! GRANT table.
-
 #[allow(dead_code)]
 mod support;
 
@@ -22,12 +16,6 @@ fn runtime_with_auth() -> (support::TempDataDir, RedDBRuntime, Arc<AuthStore>) {
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb")))
         .expect("runtime");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
-    // The runtime IAM tests below assume the strict posture — "no
-    // matching policy → deny". Under the default `LegacyRbac` mode
-    // (#712 / S5A) the principal would fall back to the role-based
-    // decision and many tests would accidentally pass via the
-    // legacy fallback. Pin `PolicyOnly` so each test exercises the
-    // policy evaluator directly.
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
     store.create_user("admin", "p", Role::Admin).unwrap();
     store.create_user("alice", "p", Role::Write).unwrap();
@@ -119,7 +107,6 @@ fn sql_create_attach_and_show_iam_policy_applies_at_runtime() {
     rt.execute_query("CREATE TABLE orders (id INT)").unwrap();
     rt.execute_query("INSERT INTO orders (id) VALUES (1)")
         .unwrap();
-    // Until the first policy the role decides (B-869). This one names nobody.
     let other = r#"{"id":"other-table","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:other"]}]}"#;
     store
         .put_policy(reddb::auth::policies::Policy::from_json_str(other).unwrap())
@@ -189,10 +176,6 @@ fn audit_body(rt: &RedDBRuntime) -> String {
 
 #[test]
 fn admin_explicit_deny_matches_between_simulator_and_sql_path() {
-    // Policy-first: an admin principal with an allow-all policy must still
-    // be denied by an explicit Deny. The policy simulator and the runtime
-    // SQL projection gate must report the same decision for the
-    // allow-all-plus-deny shape.
     let (_dir, rt, store) = runtime_with_auth();
     setup_users_table(&rt);
     attach_policy(
@@ -208,7 +191,6 @@ fn admin_explicit_deny_matches_between_simulator_and_sql_path() {
         }"#,
     );
 
-    // Runtime SQL path: admin SELECT of the denied column is rejected.
     let denied = as_user("admin", Role::Admin, || {
         rt.execute_query("SELECT id, email FROM users")
     });
@@ -218,8 +200,6 @@ fn admin_explicit_deny_matches_between_simulator_and_sql_path() {
         "SQL path got {err}"
     );
 
-    // Policy simulator: same principal, same allow-all-plus-deny shape,
-    // same Deny decision on the denied column.
     let sim = store.simulate(
         &reddb::auth::UserId::platform("admin"),
         "select",
@@ -232,7 +212,6 @@ fn admin_explicit_deny_matches_between_simulator_and_sql_path() {
         sim.decision
     );
 
-    // And the broad allow still holds for a non-denied column.
     let allowed_sim = store.simulate(
         &reddb::auth::UserId::platform("admin"),
         "select",
@@ -435,7 +414,6 @@ fn select_column_policy_denies_wildcard_when_any_declared_column_denied() {
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM users")
     }));
-    // The statement does not name the column, so the refusal does not either.
     assert!(
         err.contains("a column of `users`") && !err.contains("email"),
         "got {err}"
@@ -705,10 +683,6 @@ fn vector_search_blocks_denied_content_projection() {
     )
     .unwrap();
 
-    // Issue #756 added a granular `vector:search` gate on the
-    // `vector:<collection>` resource. Grant it so the test continues
-    // to exercise the column-level deny that this case pins, rather
-    // than failing at the new search gate.
     attach_platform_policy(
         &store,
         r#"{
@@ -961,9 +935,6 @@ fn group_policy_applies_through_alter_user_membership() {
         rt.execute_query("SHOW POLICIES FOR GROUP analysts")
             .unwrap()
     });
-    // #712 / S5A: SHOW POLICIES now prepends a synthetic header row
-    // that reports the active enforcement mode. The group's actual
-    // policies follow — one in this case.
     assert_eq!(show.result.records.len(), 2);
     let header_id = match show.result.records[0].get("id").unwrap() {
         reddb_types::Value::Text(text) => text.to_string(),
@@ -1092,7 +1063,6 @@ fn revoke_removes_synthetic_grant_policy() {
     assert!(denied.is_err(), "revoke should remove the allow policy");
 }
 
-/// Which of the four statements `alice` may run on `orders`.
 fn rights_on_orders(rt: &RedDBRuntime) -> [bool; 4] {
     [
         "SELECT id FROM orders",
@@ -1106,7 +1076,6 @@ fn rights_on_orders(rt: &RedDBRuntime) -> [bool; 4] {
 #[test]
 fn revoke_takes_away_only_what_it_names() {
     let nothing = [false; 4];
-    // The statements, what works after them, and the policies that are left.
     let cases: &[(&[&str], [bool; 4], usize)] = &[
         (
             &["GRANT SELECT, INSERT", "REVOKE INSERT"],
@@ -1130,7 +1099,6 @@ fn revoke_takes_away_only_what_it_names() {
             1,
         ),
         (&["GRANT ALL", "REVOKE INSERT", "REVOKE ALL"], nothing, 0),
-        // Each grant that has the right loses it.
         (
             &["GRANT INSERT", "GRANT SELECT, INSERT", "REVOKE INSERT"],
             [true, false, false, false],
@@ -1207,7 +1175,6 @@ fn with_needs_only_the_rights_to_the_tables_it_reads() {
         "WITH q AS (SELECT id FROM orders) SELECT id FROM q WHERE id IN (SELECT id FROM salaries)",
         "WITH p AS (SELECT id FROM salaries), q AS (SELECT id FROM p WHERE id > 1) SELECT id FROM q",
         "WITH q AS (SELECT id FROM orders WHERE id IN (SELECT id FROM salaries)) SELECT id FROM q",
-        // The name of the WITH is not a way to a table of that name.
         "WITH salaries AS (SELECT id FROM salaries) SELECT id FROM salaries",
     ] {
         let error = read(sql).expect_err(sql).to_string();

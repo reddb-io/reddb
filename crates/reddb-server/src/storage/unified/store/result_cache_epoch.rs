@@ -43,8 +43,6 @@ impl ResultCacheRowUpdate {
         }
         let (before, _) = UnifiedStore::deserialize_entity_record(before, format_version).ok()?;
         let (after, _) = UnifiedStore::deserialize_entity_record(after, format_version).ok()?;
-        // A native MVCC update publishes the old and replacement versions
-        // as a pair. Two arbitrary bulk upserts cannot prove prior keys.
         if !matches!(before.kind, EntityKind::TableRow { .. })
             || !matches!(after.kind, EntityKind::TableRow { .. })
             || before.id == after.id
@@ -91,7 +89,6 @@ impl ResultCacheRowUpdate {
 
 struct CachePublication {
     epoch: u64,
-    // None covers DDL and changes whose effects cannot be limited to collections.
     collections: Option<HashSet<String>>,
     row_updates: Option<Vec<ResultCacheRowUpdate>>,
 }
@@ -155,8 +152,6 @@ impl UnifiedStore {
             .load(Ordering::Acquire)
     }
 
-    /// Publish the epoch marker once after a checkpoint so both embedded
-    /// superblocks name the fenced snapshot before cached results are written.
     pub(crate) fn seal_result_cache_snapshot(&self) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         let id = EntityId::new(self.result_cache_epoch.id.load(Ordering::SeqCst));
@@ -179,9 +174,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Remove every cached result. The epoch marker is a row of the same
-    /// collection, so the store goes back to the state before its first cached
-    /// result; otherwise the next write would look for the marker and fail.
     pub(crate) fn drop_result_cache(&self) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         if self.get_collection(CACHE_COLLECTION).is_some() {
@@ -196,8 +188,6 @@ impl UnifiedStore {
         *self.result_cache_epoch.on_pending.lock() = hook;
     }
 
-    // Boot telemetry and checkpoint bookkeeping cannot change user-table
-    // results. Never include a schema change or a user write in this scope.
     pub(crate) fn with_non_data_publication<T>(&self, f: impl FnOnce() -> T) -> T {
         struct Reset(bool);
         impl Drop for Reset {
@@ -242,7 +232,6 @@ impl UnifiedStore {
         }
     }
 
-    /// Load only after WAL replay, before any caller can mutate the store.
     pub(crate) fn load_result_cache_epoch(&self) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         self.result_cache_epoch.history.lock().clear();
@@ -268,10 +257,6 @@ impl UnifiedStore {
                 .store(marker_fenced && format_fenced, Ordering::Release);
         } else {
             self.result_cache_epoch.epoch.store(0, Ordering::SeqCst);
-            // Reserve the marker identity while the store is still loading,
-            // before the runtime raises the allocator to FIRST_USER_ENTITY_ID.
-            // Creating the marker lazily from the first statement must not
-            // consume the first documented user identity.
             if !self.is_read_only()
                 && self.result_cache_epoch.id.load(Ordering::SeqCst) == 0
                 && self.resident.next_entity_id.load(Ordering::SeqCst)
@@ -287,7 +272,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// None fences caching while a publication is pending or its outcome is uncertain.
     pub(crate) fn result_cache_epoch(&self) -> Option<u64> {
         let state = &self.result_cache_epoch;
         if state.poisoned.load(Ordering::SeqCst) || state.pending.load(Ordering::SeqCst) != 0 {
@@ -303,8 +287,6 @@ impl UnifiedStore {
         (epoch != 0).then_some(epoch)
     }
 
-    /// A pending publication can be read across only after checking an
-    /// individual result's dependencies with `result_cache_unchanged_since`.
     pub(crate) fn result_cache_read_epoch(&self) -> Option<u64> {
         let state = &self.result_cache_epoch;
         let _history = state.history.lock();
@@ -363,8 +345,6 @@ impl UnifiedStore {
                                         .is_some_and(|other| name.eq_ignore_ascii_case(other))
                                 })
                         }) && !range.is_some_and(|range| {
-                            // Exact names only. Qualified/canonical aliases retain the
-                            // conservative collection invalidation above.
                             collection == &range.table
                                 && publication.row_updates.as_ref().is_some_and(|updates| {
                                     let mut matching = updates
@@ -385,8 +365,6 @@ impl UnifiedStore {
         next == current.saturating_add(1)
     }
 
-    /// Activate epoch tracking before a result can be persisted. Cache rows
-    /// written by older versions have another payload format and are ignored.
     pub(crate) fn ensure_result_cache_epoch(&self) -> Result<u64, StoreError> {
         if let Some(epoch) = self.result_cache_epoch() {
             return Ok(epoch);
@@ -478,8 +456,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Called with the publication fence held. Its guard must be committed
-    /// only after the data and marker WAL batch is known durable.
     pub(super) fn append_result_cache_epoch_action(
         &self,
         actions: &mut Vec<StoreWalAction>,
@@ -490,8 +466,6 @@ impl UnifiedStore {
         Ok(guard)
     }
 
-    /// Borrowing variant that avoids cloning large `actions` slices (e.g.
-    /// 25k-row `BulkUpsertEntityRecords`) in embedded/grouped WAL commits.
     pub(super) fn append_result_cache_epoch_action_for(
         &self,
         actions: &[StoreWalAction],
@@ -605,9 +579,6 @@ impl UnifiedStore {
         Ok(Some(guard))
     }
 
-    /// Single-collection counterpart to [`Self::append_result_cache_epoch_action_for`]
-    /// for preframed bulk-insert batches (`M-15` Slice 2), avoiding constructing
-    /// or cloning a `StoreWalAction::BulkUpsertEntityRecords`.
     pub(super) fn append_result_cache_epoch_action_for_collection(
         &self,
         collection: &str,

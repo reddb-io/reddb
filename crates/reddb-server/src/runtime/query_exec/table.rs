@@ -1,16 +1,3 @@
-//! Canonical table query executor.
-//!
-//! Houses the path for plain `FROM table` queries: the
-//! [`RuntimeTableExecutionContext`] struct and the dispatch
-//! functions (`execute_runtime_canonical_table_query_indexed` and
-//! `execute_runtime_canonical_table_node`) that walk the canonical
-//! plan and produce `UnifiedRecord`s.
-//!
-//! Split out of `query_exec.rs` to isolate the ~400 lines of table
-//! scan logic from the entry point and the expression router. Uses
-//! `use super::*;` to inherit the parent executor's imports, plus
-//! explicit imports from sibling helpers/indexed_scan submodules.
-
 use super::helpers::{
     extract_all_eq_candidates, extract_select_column_names, extract_zone_predicates,
     find_equality_index,
@@ -360,14 +347,6 @@ fn resident_series_maximum(
     Ok(Some((entity, stats)))
 }
 
-/// Lazy 256-row physical-block Top-K acceleration for filtered `ORDER BY <time_column> DESC LIMIT K`
-/// queries on backed Hypertables (`B-79b`).
-///
-/// - Inspects all dirty overlay rows first so recent/uncheckpointed writes are never missed.
-/// - Walks physical 256-row blocks newest-to-oldest, skipping blocks only on strict `max_ts < kth_ts`
-///   and stopping early only on strict `prefix_max_ts < kth_ts` (ties `==` are always examined).
-/// - Retains every matching candidate with `ts >= kth_ts` in ascending physical `EntityId` order
-///   so the caller's canonical `ORDER BY` + `OFFSET` + `LIMIT` delivers bit-exact SQL tie-breaking.
 #[allow(clippy::too_many_arguments)]
 fn try_scan_hypertable_filtered_top_k_records(
     db: &RedDB,
@@ -503,8 +482,6 @@ fn try_scan_hypertable_filtered_top_k_records(
         else {
             return Ok(None);
         };
-        // Fence learning accepts only exact i64 timestamps. An aggregate can
-        // publish a partial fence, leaving an unseen NULL that would sort first.
         if first_clause.nulls_first && fence.total_rows != view.total_entities() {
             return Ok(None);
         }
@@ -537,7 +514,6 @@ fn try_scan_hypertable_filtered_top_k_records(
                         }
                     }
                 } else if ts == kth {
-                    // Retain every tie at the k-th timestamp for exact canonical tie-breaking.
                     candidates.push((ts, id, rec));
                 }
             }
@@ -545,8 +521,6 @@ fn try_scan_hypertable_filtered_top_k_records(
 
         let mut seen = 0u32;
 
-        // 1. Always inspect dirty resident overlay rows FIRST so uncheckpointed writes
-        //    and shadowed rows are 100% reflected before any base-block occlusion.
         let resident_ids = view.resident_identities();
         let mut resident_set: HashSet<crate::storage::EntityId> =
             HashSet::with_capacity(resident_ids.len());
@@ -609,7 +583,6 @@ fn try_scan_hypertable_filtered_top_k_records(
             }
         }
 
-        // 2. Walk physical blocks newest-to-oldest with strict `<` occlusion & prefix early-stop.
         let total_blocks = fence.blocks.len();
         let mut blocks_skipped = 0usize;
         let mut early_stopped = false;
@@ -747,8 +720,6 @@ fn try_scan_hypertable_filtered_top_k_records(
                 candidates.retain(|(c_ts, _, _)| *c_ts >= kth);
             }
         }
-        // Sort surviving candidates by physical EntityId ascending so ties without a
-        // secondary ORDER BY key match the canonical forward scan order identically.
         candidates.sort_by_key(|(_, id, _)| *id);
         let result: Vec<UnifiedRecord> = candidates.into_iter().map(|(_, _, rec)| rec).collect();
         Ok(Some(result))
@@ -760,13 +731,6 @@ fn try_scan_hypertable_filtered_top_k_records(
     Ok(outcome?.flatten())
 }
 
-/// Streaming bounded-heap Top-K for unfiltered single-column `ORDER BY col ASC|DESC LIMIT k`
-/// queries (`B-51`), avoiding materializing the entire collection into `Vec<UnifiedRecord>`.
-///
-/// For paged hypertables ordered by their declared `time_column`, uses chunk metadata to
-/// narrow the initial pass via `SealedTimeFilter` (skipping LZ4 decompression of older/newer
-/// sealed blocks outside the tail/head chunks), falling back transparently to an unbounded
-/// streaming Top-K scan if visibility or cutoff verification requires more rows.
 fn try_scan_unfiltered_top_k_records(
     db: &RedDB,
     manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
@@ -811,7 +775,6 @@ fn try_scan_unfiltered_top_k_records(
         }
     }
 
-    // Do not bypass computed-alias ORDER BY resolution (`SELECT a + b AS x ... ORDER BY x`).
     let order_col = match &clause.field {
         FieldRef::TableColumn { table, column }
             if table.is_empty() || table == table_name || table == table_alias =>
@@ -929,10 +892,6 @@ fn try_scan_unfiltered_top_k_records(
         Ok(Some(heap.into_sorted_vec()))
     };
 
-    // Hypertable chunk-cutoff optimization: when ordering a paged hypertable by
-    // its time column with NULLs last, probe the newest (DESC) or oldest (ASC)
-    // chunk suffix/prefix covering at least `top_k` rows via `SealedTimeFilter`
-    // so blocks outside that window skip LZ4 decompression completely.
     let mut ordered_entries: Option<Vec<StreamingTopKEntry>> = None;
     if manager.has_backing() && !effective_nulls_first {
         if let (Some(col), Some(spec)) = (order_col, db.hypertables().get(table_name)) {
@@ -1089,10 +1048,6 @@ fn optional_compiled_entity_filter_matches(
     }
 }
 
-/// Filter borrowed index candidates before copying their projected fields.
-/// Batch visitors may visit growing rows before sealed rows, so restore the
-/// index's order explicitly. A finite window uses ordered single-ID visits to
-/// avoid copying or evaluating candidates beyond the accepted prefix.
 pub(super) fn indexed_table_records(
     db: &RedDB,
     table: &str,
@@ -1104,13 +1059,10 @@ pub(super) fn indexed_table_records(
     indexed_table_records_from_rows(db, table, entity_ids, None, columns, limit, matches, None)
 }
 
-/// False when a walk of the table can stop early, at the `LIMIT`.
 fn needs_every_row(query: &TableQuery) -> bool {
     query.limit.is_none() || !query.order_by.is_empty()
 }
 
-// Feed either source through the same MVCC resolution, masking, residual
-// filter and projection. A finite window must stop at the same accepted row.
 fn visit_index_candidates(
     manager: &crate::storage::unified::SegmentManager,
     ids: &[EntityId],
@@ -1129,7 +1081,6 @@ fn visit_index_candidates(
             }
         }
     } else {
-        // Neighbours in the index are often in the same page.
         if ids.is_sorted() {
             manager.try_for_each_sorted_id(ids, usize::MAX, visit)?;
         } else {
@@ -1139,8 +1090,6 @@ fn visit_index_candidates(
     Ok(())
 }
 
-/// The rows that these index entries belong to. An entry whose version is gone
-/// stands for the row with its own id.
 fn rows_of_entries(
     manager: &crate::storage::unified::SegmentManager,
     ids: &[EntityId],
@@ -1246,9 +1195,6 @@ fn indexed_table_records_from_rows(
                     })
             }
             (_, false) => {
-                // Keep the owned materializer's model-specific behavior.
-                // Compact recovered rows also need their collection schema.
-                // At most one accepted entity is copied at a time.
                 let mut owned = entity.clone();
                 if let EntityData::Row(row) = &mut owned.data {
                     if row.schema.is_none() {
@@ -1302,8 +1248,6 @@ fn indexed_table_records_from_rows(
             let logical_id = unresolved.or_else(|| (!found).then_some(*id));
             if let Some(logical_id) = logical_id {
                 let entity = other_versions.resolve(logical_id, |walks| {
-                    // The limit may need only a few entries: look a little
-                    // ahead, and further with each walk.
                     let ahead = 1024usize.saturating_mul(8usize.saturating_pow(walks));
                     let end = position.saturating_add(ahead).min(entity_ids.len());
                     rows_of_entries(
@@ -1355,8 +1299,6 @@ fn indexed_table_records_from_rows(
         if let Some(error) = failure.take() {
             return Err(error);
         }
-        // A missing, invisible or already consumed version cannot establish
-        // ordering. Resolving another version could cross the interval boundary.
         if strict && seen_logical_ids.len() - before != entity_ids.len() {
             return Ok(None);
         }
@@ -1400,9 +1342,6 @@ fn indexed_table_records_from_rows(
     ))
 }
 
-/// Build the JSON result from a set of entity IDs (from index lookup).
-/// Scan entities sequentially but only process those in the candidate set (from hash index).
-/// Faster than individual store.get() because HashMap iteration is sequential/cache-friendly.
 pub(crate) struct RuntimeTableExecutionContext<'a> {
     pub(crate) query: &'a TableQuery,
     pub(crate) table_name: &'a str,
@@ -1472,7 +1411,6 @@ fn append_order_by_columns(cols: &mut Vec<String>, query: &TableQuery) -> bool {
     }
     let original_len = cols.len();
     let mut add = |column: String| {
-        // `info.n` is a field inside the column `info`.
         let object = column.split_once('.').map(|(object, _)| object.to_string());
         for name in object.into_iter().chain([column]) {
             if !cols.contains(&name) {
@@ -1665,7 +1603,6 @@ fn projection_requires_runtime_projection(projection: &Projection) -> bool {
         projection,
         Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:")
     ) || matches!(
-        // Names no column of the row, and no column would mean all of them.
         projection,
         Projection::Field(field, _) if !matches!(field, FieldRef::TableColumn { .. })
     )
@@ -1696,20 +1633,13 @@ fn can_project_filtered_documents(projections: &[Projection], order_by: &[OrderB
     })
 }
 
-/// Which rows the condition of a candidate scan is tested on.
 #[derive(Clone, Copy)]
 enum CandidateRows {
-    /// Load each candidate.
     ById,
-    /// Walk the table past the other rows: cheaper when there are few others.
     Candidates,
-    /// The whole table.
     All,
 }
 
-/// The rows that `candidates` and the whole filter name. `candidates` are
-/// sorted and hold every match, unless `can_miss_rows` says that a change since
-/// the snapshot can have taken one away. Then the table is read as well.
 fn execute_candidate_scan(
     db: &RedDB,
     query: &TableQuery,
@@ -1729,8 +1659,6 @@ fn execute_candidate_scan(
     let schema = manager.column_schema();
     let compiled =
         super::filter_compiled::CompiledEntityFilter::compile(filter, table_name, table_alias);
-    // The normal plan sorts, and reads the paths inside a document. It gets the
-    // ids of the rows that match. Without that each row is read once.
     let needs_plan = !query.order_by.is_empty()
         || effective_projections
             .iter()
@@ -1777,7 +1705,6 @@ fn execute_candidate_scan(
                     hydrated,
                     schema.as_deref().map(Vec::as_slice),
                 );
-                // The same test as in a read of the whole table.
                 if !compiled_entity_filter_matches(
                     db,
                     &compiled,
@@ -1848,8 +1775,6 @@ fn execute_candidate_scan(
     Ok(records)
 }
 
-/// The rows of a geo predicate. `candidates` are the sorted ids that the H3
-/// index names: every match and rows near it.
 fn execute_geo_candidate_scan(
     db: &RedDB,
     query: &TableQuery,
@@ -1857,26 +1782,13 @@ fn execute_geo_candidate_scan(
     effective_projections: &[Projection],
     candidates: &[EntityId],
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    // A change since the snapshot can have moved a row away from its cell.
     let moved =
         || crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(&query.table);
     execute_candidate_scan(db, query, filter, effective_projections, candidates, moved)
 }
 
-/// How long a statement keeps looking for a moment without writers of its
-/// table before it scans instead.
 const TABLE_WRITERS_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// [`execute_runtime_canonical_table_query_indexed`] for a statement that
-/// reads this one table and nothing else.
-///
-/// While an UPDATE or DELETE of the table is in flight its indexes are behind
-/// the statement's snapshot, and the read would have to scan the collection.
-/// Outside a transaction any committed state since the statement began is a
-/// valid answer, so it waits the few milliseconds such a writer takes and
-/// reads again from a snapshot taken after it, for as long as
-/// [`TABLE_WRITERS_WAIT`]. The scan costs far more than the wait. A row found
-/// by its unique key waits for nobody: [`try_row_by_unique_key`].
 pub(crate) fn execute_runtime_canonical_table_query_current(
     db: &RedDB,
     query: &TableQuery,
@@ -1891,8 +1803,6 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     ) else {
         return execute_runtime_canonical_table_query_indexed(db, query, queryable);
     };
-    // A transaction, AS OF or a branch pins the snapshot: nothing to wait
-    // for, and no newer one to read with.
     if (snapshot.requires_index_fallback && !snapshot.hidden_writers_only)
         || !indexed_query_can_retry(db, query, store)
         || crate::runtime::function_budget::stored_function_active()
@@ -1925,22 +1835,15 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     execute_runtime_canonical_table_query_indexed(db, query, index_store)
 }
 
-/// The row that has the unique key of `query`, whatever other writers do.
-///
-/// While they are in flight an index can miss a row of this snapshot, so it
-/// never proves that there is none: then this is `None`. But no snapshot shows
-/// two rows with the same unique key, so the one that is found is the answer.
 fn try_row_by_unique_key(
     db: &RedDB,
     query: &TableQuery,
     index_store: &super::index_store::IndexStore,
     snapshot: &crate::runtime::impl_core::SnapshotContext,
 ) -> Option<Vec<UnifiedRecord>> {
-    // A transaction, AS OF or a branch has rows of its own.
     if (snapshot.requires_index_fallback && !snapshot.hidden_writers_only)
         || snapshot.branch.is_some()
         || snapshot.serializable_reader.is_some()
-        // A snapshot of a replica can show one half of an UPDATE.
         || snapshot.manager.replays_changes()
         || is_universal_query_source(&query.table)
         || !indexed_query_can_retry(db, query, index_store)
@@ -1950,7 +1853,6 @@ fn try_row_by_unique_key(
     }
     let filter = super::bound_table_filter(db, query)?;
     let (key, index) = find_equality_index(&filter, &query.table, index_store)?;
-    // With a literal of another type, two different keys could equal it.
     if !index.unique || !super::helpers::hash_miss_answers_filter(db, &query.table, &filter) {
         return None;
     }
@@ -1961,8 +1863,6 @@ fn try_row_by_unique_key(
     let ids = index_store
         .hash_lookup(&query.table, index.hash_lookup_name().as_ref(), &key)
         .ok()?;
-    // The executor walks the collection for a version that it doesn't see.
-    // It must see one of them, and the others must be the same row.
     if ids.is_empty() || ids.len() > 1 && query.limit.is_some() {
         return None;
     }
@@ -1983,7 +1883,6 @@ fn try_row_by_unique_key(
     (!rows.is_empty()).then_some(rows)
 }
 
-/// The answer of the indexes under `snapshot`, or `None` if they have none.
 fn try_index(
     db: &RedDB,
     query: &TableQuery,
@@ -1991,7 +1890,6 @@ fn try_index(
     snapshot: &crate::runtime::impl_core::SnapshotContext,
 ) -> Option<RedDBResult<Vec<UnifiedRecord>>> {
     let by_key = || try_row_by_unique_key(db, query, index_store, snapshot).map(Ok);
-    // The other read waits for the rows that are just being inserted.
     if snapshot.requires_index_fallback || index_store.has_pending_insert_publications(&query.table)
     {
         if let Some(rows) = by_key() {
@@ -2002,9 +1900,6 @@ fn try_index(
     try_indexed_table_query(db, query, index_store, snapshot.clone()).or_else(by_key)
 }
 
-/// One optimistic indexed read under `snapshot`. `None` when a writer raced
-/// it or the indexes of the table are behind the snapshot: the caller scans
-/// or tries again.
 fn try_indexed_table_query(
     db: &RedDB,
     query: &TableQuery,
@@ -2014,14 +1909,9 @@ fn try_indexed_table_query(
     if snapshot.index_is_behind(&query.table) {
         return None;
     }
-    // Any hidden writers change other collections, and a transaction's own
-    // changes are in the indexes: for this read they are current. The executor
-    // consults the installed snapshot, which still tells the versions apart.
     snapshot.requires_index_fallback = false;
     snapshot.hidden_writers_only = false;
     let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot.clone());
-    // Only mutations of this collection (and those that name none) can leave
-    // its indexes behind this read.
     let start = index_store.indexed_mutation_generation_for(&query.table);
     if !indexed_query_can_retry(db, query, index_store)
         || crate::runtime::function_budget::stored_function_active()
@@ -2041,9 +1931,6 @@ fn try_indexed_table_query(
         Ok(None) => execute_runtime_canonical_table_query_inner(db, query, Some(index_store)),
         Err(error) => Err(error),
     };
-    // The writers come last. An open transaction reports its first change of
-    // the table before it touches an index entry (`write_xid`), so a change
-    // that this read met is reported by now, whatever the generation says.
     if index_store.indexed_mutation_active_for(&query.table)
         || start != index_store.indexed_mutation_generation_for(&query.table)
         || snapshot.writer_began_after(&query.table)
@@ -2077,16 +1964,11 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     if let Some(result) = try_listed_index_query(db, query, index_store, &snapshot) {
         return result;
     }
-    // The indexes cannot answer for this snapshot: read the collection.
     snapshot.requires_index_fallback = true;
     let _guard = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
     execute_runtime_canonical_table_query_inner(db, query, Some(index_store))
 }
 
-/// The rows of a geo predicate, through the H3 index of its column. The read
-/// above gives up on every function call, because it may have to repeat it.
-/// The conditions here can be repeated, and the rest of the statement runs
-/// once. `None` if the index can't answer for this snapshot.
 fn try_geo_index_query(
     db: &RedDB,
     query: &TableQuery,
@@ -2127,7 +2009,6 @@ fn try_geo_index_query(
     {
         return None;
     }
-    // Any hidden writers change other collections, as in the read above.
     let mut current = snapshot.clone();
     current.requires_index_fallback = false;
     current.hidden_writers_only = false;
@@ -2152,10 +2033,6 @@ fn try_geo_index_query(
     ))
 }
 
-/// The rows of a table that writers change at the moment, or that this
-/// transaction reads as they were before later changes: through an index and
-/// the list of the row versions that were closed since. `None` if only the
-/// table itself can tell.
 fn try_listed_index_query(
     db: &RedDB,
     query: &TableQuery,
@@ -2188,7 +2065,6 @@ fn try_listed_index_query(
     }
     let runtime = db.runtime.get()?.upgrade()?;
     let rows = db.store().get_collection(table)?.count();
-    // The lookups below ask for the entries that the indexes hold now.
     let mut current = snapshot.clone();
     current.requires_index_fallback = false;
     current.hidden_writers_only = false;
@@ -2210,8 +2086,6 @@ fn try_listed_index_query(
     ))
 }
 
-/// Whether the only functions in `filter` test a point against a circle or a
-/// polygon. They cannot fail, and a second test of a row changes nothing.
 fn tests_only_points(filter: &Filter) -> bool {
     fn plain(expr: &Expr) -> bool {
         match expr {
@@ -2243,9 +2117,6 @@ fn universal_scan_once_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var(UNIVERSAL_SCAN_ONCE_ENV).as_deref() == Ok("1"))
 }
 
-// Select the scan before the writer-wait loop. With no index handle the
-// executor cannot switch to a secondary lookup, even if DDL publishes one
-// during the scan. Paged providers on other tables say nothing about this plan.
 fn canonical_table_indexes<'a>(
     db: &RedDB,
     query: &TableQuery,
@@ -2253,14 +2124,14 @@ fn canonical_table_indexes<'a>(
 ) -> Option<&'a super::index_store::IndexStore> {
     let store =
         index_store.filter(|store| super::runtime_indexes_queryable(&query.table, store))?;
-    if universal_scan_once_enabled() && is_universal_query_source(&query.table)
+    if universal_scan_once_enabled()
+        && is_universal_query_source(&query.table)
         && query.source.is_none()
         && query.alias.is_none()
         && query.as_of.is_none()
         && query.sessionize.is_none()
         && query.grouping_sets.is_empty()
         && query.distinct_on.is_empty()
-        // Plain named tables and the implicit ANY source share an AST shape.
         && db.store().get_collection(&query.table).is_none()
         && db.collection_contract_arc(&query.table).is_none()
         && global_attribute_scan_shape(query, &effective_table_projections(query))
@@ -2277,11 +2148,6 @@ fn canonical_table_indexes<'a>(
     Some(store)
 }
 
-// The optimistic path may repeat a read when a writer races it. Never repeat
-// arbitrary expressions, subqueries, graph expansion, or metered work.
-// `try_row_by_unique_key` needs this rule to be right, not only to be fast: it
-// reads the index beside open writers, and a subquery would read other tables
-// in the same way.
 fn indexed_query_can_retry(
     db: &RedDB,
     query: &TableQuery,
@@ -2310,7 +2176,6 @@ fn indexed_query_can_retry(
         )
     });
     let filter = super::bound_table_filter(db, query);
-    // Pure trailing expression conjuncts are applied to index candidates (#3074).
     let expression_residual = filter.as_ref().is_some_and(|filter| {
         runtime_filter_contains_compare_expr(filter)
             && !is_universal_query_source(&query.table)
@@ -2344,7 +2209,6 @@ fn indexed_query_can_retry(
         && query.as_of.is_none()
 }
 
-/// Only a bound timestamp or a constant timestamp cast is safe to probe.
 fn cron_timestamp_literal(expr: &Expr) -> Option<i64> {
     use reddb_engine::query::runtime::value_functions::cron_timestamp_ms;
     match expr {
@@ -2389,8 +2253,6 @@ fn cron_call_window(expr: &Expr) -> Option<(&str, &str, i64, i64)> {
 }
 
 fn cron_filter_window<'a>(filter: &'a Filter, query: &TableQuery) -> Option<(&'a str, i64, i64)> {
-    // A leading positive test may skip the right side of AND exactly as the
-    // residual would. Never push through NOT, OR, or a preceding fallible test.
     if let Filter::And(left, right) = filter {
         if runtime_filter_contains_compare_expr(right) {
             return None;
@@ -2475,9 +2337,6 @@ fn indexed_pure_expr(expr: &reddb_rql::ast::Expr) -> bool {
     }
 }
 
-// A plain TEXT prefix has the same byte order in LIKE and in the index.
-// BETWEEN admits the upper endpoint too. Only use it to find candidates,
-// keeping the original LIKE predicate for the row check before LIMIT.
 fn like_prefix_candidates(db: &RedDB, table: &str, filter: &Filter) -> Option<Filter> {
     let Filter::Like { field, pattern } = filter else {
         return None;
@@ -2507,7 +2366,6 @@ fn like_prefix_candidates(db: &RedDB, table: &str, filter: &Filter) -> Option<Fi
     })
 }
 
-/// The steps after WHERE for rows that no collection holds.
 fn finish_derived_rows(
     db: &RedDB,
     query: &TableQuery,
@@ -2515,11 +2373,8 @@ fn finish_derived_rows(
     projections: &[Projection],
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let alias = query.alias.as_deref();
-    // A window sees every row, so it runs before OFFSET and LIMIT.
     crate::runtime::window_phase::apply(Some(db), &mut records, projections, alias, alias)?;
     if !query.order_by.is_empty() {
-        // Issue #769 — the ORDER BY buffer is materialized in
-        // full before sorting; cap it.
         crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
         let name = alias.unwrap_or(&query.table);
         let order_by =
@@ -2575,8 +2430,6 @@ fn execute_runtime_canonical_table_query_inner(
     let effective_filter = super::bound_table_filter(db, query);
     let effective_group_by = effective_table_group_by_exprs(query);
     let effective_having = effective_table_having_filter(query);
-    // Filtered/index-only shortcuts materialize source column names. An
-    // alias needs the canonical projection node to rename the result.
     let requires_runtime_projection =
         projections_require_runtime_projection(&effective_projections)
             || (effective_filter.is_some()
@@ -2622,15 +2475,6 @@ fn execute_runtime_canonical_table_query_inner(
         return finish_derived_rows(db, query, records, &effective_projections);
     }
 
-    // Hypertable chunk pruning (PRD #850, Phase 0): when this table is a
-    // hypertable and the WHERE clause constrains the time column, consult
-    // the per-chunk time bounds. If no chunk overlaps the predicate
-    // window, the scan is skipped entirely — by the pruner's soundness
-    // contract there is provably no matching row, so returning an empty
-    // result is exact, not a heuristic. Non-temporal predicates and
-    // non-hypertable collections fall through untouched: the pruner keeps
-    // every chunk conservatively, so `kept` is non-empty and the scan
-    // proceeds as before.
     let spec = db.hypertables().get(&query.table);
     if let Some(spec) = spec.filter(|spec| spec.chunks_complete) {
         let chunks = db.hypertables().show_chunks(&query.table);
@@ -2647,30 +2491,12 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── FROM SUBQUERY PATH (Fase 1.7 / W4 rebind): when the query's
-    // source is a `(SELECT …) AS alias`, execute the inner query
-    // recursively to get its records, then apply the outer query's
-    // WHERE / ORDER BY / OFFSET / LIMIT on top of those records so
-    // the user sees the canonical SQL semantics.
-    //
-    // Column scope: the outer sees the inner's projection aliases
-    // verbatim because UnifiedRecord keys are string column names.
-    // If the user writes `SELECT score FROM (SELECT a + b AS score
-    // FROM t) AS s WHERE score > 10 ORDER BY score DESC LIMIT 5`,
-    // the inner emits records keyed by `score` and the outer's
-    // filter / sort resolve against that key directly.
-    //
-    // Only QueryExpr::Table nested shapes are supported here —
-    // joins / unions / CTEs in FROM-subquery position error loudly.
     if let Some(reddb_rql::ast::TableSource::Subquery(inner)) = &query.source {
         match inner.as_ref() {
             reddb_rql::ast::QueryExpr::Table(inner_table) => {
-                // Run it like the same statement on its own: the table scan
-                // alone skips GROUP BY, aggregates and DISTINCT.
                 let result =
                     super::execute_runtime_table_query_materialized(db, inner_table, index_store)?;
                 let mut records = result.records;
-                // A group also holds its key under the name of the table's column.
                 if !inner_table.group_by_exprs.is_empty() {
                     let names = result.columns.iter().map(|name| name.as_str().into());
                     let schema = std::sync::Arc::new(names.collect::<Vec<std::sync::Arc<str>>>());
@@ -2682,11 +2508,6 @@ fn execute_runtime_canonical_table_query_inner(
                     }
                 }
 
-                // Outer WHERE: re-evaluate the legacy filter walker
-                // against each materialised record. The alias is the
-                // outer query's alias (or the synthetic sentinel if
-                // unaliased) so qualified column references resolve
-                // back onto the inner projection keys.
                 let outer_alias = query.alias.as_deref();
                 if let Some(ref outer_filter) = effective_filter {
                     records = filter_records_result(records, |record| {
@@ -2712,7 +2533,6 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── ULTRA-FAST PATH: entity_id lookup bypasses planner entirely ──
     if !requires_runtime_projection {
         if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
             if query.limit == Some(0) || query.offset.unwrap_or(0) > 0 {
@@ -2754,7 +2574,6 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── FAST PATH: `WHERE rid IN (...)` resolves O(k) candidates directly ──
     if !is_universal_query_source(&query.table) {
         if let Some(candidate_ids) =
             super::helpers::extract_entity_ids_in_from_filter(&effective_filter)
@@ -2790,7 +2609,6 @@ fn execute_runtime_canonical_table_query_inner(
         if let Some((column, start, end)) = cron_filter_window(filter, query) {
             if indexed_query_can_retry(db, query, store) && !is_universal_query_source(&query.table)
             {
-                // Keep exact WHERE, projection, ordering and pagination in the normal plan.
                 let ids = store.cron_candidates(&query.table, column, start, end);
                 if let Some(ids) = &ids {
                     if super::expression_residual::index_trace_enabled() {
@@ -2807,11 +2625,6 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── EXPRESSION RESIDUAL PATH (#3074) ──
-    // The plain conjuncts name the candidates; the scan's plan operators
-    // apply the complete WHERE, trailing expressions included, with ORDER BY
-    // and the window, to them. Without candidates the plan reads the
-    // collection, as it did before.
     if let (false, Some(store), Some(filter)) = (
         requires_mvcc_index_fallback,
         index_store,
@@ -2830,7 +2643,6 @@ fn execute_runtime_canonical_table_query_inner(
                 else {
                     return execute_table_plan_with_candidates(db, query, None);
                 };
-                // The scan's operators, without its catalog-wide statistics.
                 let plan = CanonicalPlanner::new(db).build_over_candidates(query, ids.len());
                 let table_name = query.table.as_str();
                 let context = RuntimeTableExecutionContext {
@@ -2844,12 +2656,6 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── GEO H3 CANDIDATE PATH ─────────────────────────────────────────────────
-    // `WHERE GEO_DISTANCE(col, lat, lon) < r` over an H3-indexed column can
-    // use the same covering-ring candidate set as SEARCH SPATIAL RADIUS, and
-    // `WHERE GEO_WITHIN(col, POLYGON(...))` the same polyfill cover as SEARCH
-    // SPATIAL WITHIN POLYGON. The full WHERE expression is still evaluated
-    // after candidate pruning, so the index remains a pure optimization.
     if let (false, Some(_), Some(ref filter)) =
         (requires_mvcc_index_fallback, index_store, &effective_filter)
     {
@@ -2877,23 +2683,8 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // Two paths below ask for it; a statement looks it up at most once.
     let equality_index = std::cell::OnceCell::new();
 
-    // ── INDEX-ASSISTED PATH: sorted (BTREE) index for BETWEEN / >/>= ──
-    //
-    // Piggy-backs on `try_sorted_index_lookup`, which already knows how
-    // to walk a `SortedIndexManager` for range predicates. Previously
-    // the main execution path only looked at hash (equality) indices,
-    // so `WHERE age BETWEEN 30 AND 40` always fell through to a full
-    // scan even when a BTREE index on `age` existed.
-    //
-    // BUT: for `WHERE city='X' AND age > Y`, a bare sorted lookup on
-    // `age` returns almost the entire table (e.g. `age > 18` = 99% of
-    // rows). The real win is intersecting with the hash index on city
-    // (5% of rows). Skip the sorted-only path when the filter has a
-    // hash-indexed equality AND a sorted range predicate — the
-    // cross-index bitmap block below does the right thing.
     let has_cross_index_candidate = index_store
         .zip(effective_filter.as_ref())
         .and_then(|(idx_store, filter)| {
@@ -2917,10 +2708,7 @@ fn execute_runtime_canonical_table_query_inner(
             } else {
                 None
             };
-        // The lookup reads each row to check its entry. A few rows stay in
-        // memory for the answer, so that they are not read twice.
         let mut validated = None;
-        // The keys of an index on `n` are not in the order of `deep.n`.
         let alias = query.alias.as_deref().unwrap_or(&query.table);
         let key_order = if query.order_by.iter().any(|clause| {
             super::helpers::names_nested_field(db, &query.table, alias, &clause.field)
@@ -2949,7 +2737,6 @@ fn execute_runtime_canonical_table_query_inner(
                 sorted_lookup_limit,
             ),
         };
-        // An equality index, below, names fewer rows than a wide range.
         let has_equality_index = || match filter {
             Filter::In {
                 field: FieldRef::TableColumn { column, .. },
@@ -2975,13 +2762,9 @@ fn execute_runtime_canonical_table_query_inner(
         }
         if let Some(entity_ids) = sorted_res {
             cluster_scatter_read_record_sorted_probe(&query.table);
-            // Even covered projections must fetch the candidate row so MVCC
-            // can reject stale or tombstoned index IDs before materialization.
             let mut explicit_cols = extract_select_column_names(&effective_projections);
             let has_added_order_by_columns = append_order_by_columns(&mut explicit_cols, query);
 
-            // Check the full filter again. The lookup can use only a part of
-            // it, and a row can change between the lookup and the read.
             let table_name = query.table.as_str();
             let table_alias = query.alias.as_deref().unwrap_or(table_name);
             let schema_arc = db
@@ -3072,17 +2855,6 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── CROSS-INDEX BITMAP AND: hash eq ∩ sorted range ──────────────────────────
-    // Handles `WHERE city = 'X' AND age > 30` when city has a hash index and
-    // age has a sorted index.
-    //
-    // Current single-index path: fetch ALL ~50K hash candidates → filter by age.
-    // This path: iterate sorted range for age, check each ID against a HashSet
-    // built from the hash candidates. Only fetch the ~1K intersection.
-    //
-    // Equivalent to PG's bitmap heap scan where two bitmap indexes are AND-ed
-    // at word level before touching heap pages. Here we use HashSet instead of
-    // actual bitmaps but the reduction in entity fetches is the same.
     if let (false, false, Some(idx_store), Some(ref filter), false) = (
         requires_mvcc_index_fallback,
         requires_runtime_projection,
@@ -3094,7 +2866,6 @@ fn execute_runtime_canonical_table_query_inner(
             extract_cross_index_predicates(filter, &query.table, idx_store)
         {
             if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, &eq_col) {
-                // Keep candidate ownership through the resident intersection.
                 if let Some(hash_ids) = idx_store
                     .hash
                     .lookup_union_owned(
@@ -3105,18 +2876,13 @@ fn execute_runtime_canonical_table_query_inner(
                     .map_err(|error| RedDBError::Internal(error.to_string()))?
                 {
                     if !hash_ids.is_empty() {
-                        // The range index orders candidates by its own key, not
-                        // by ORDER BY. Keep the full set until the SQL window is
-                        // applied, including when OFFSET appears without a sort.
                         let limit = if query.order_by.is_empty() && query.offset.is_none() {
                             query.limit.map(|l| l as usize).unwrap_or(usize::MAX)
                         } else {
                             usize::MAX
                         };
-                        // Build HashSet from the smaller (hash) candidate set
                         let hash_set =
                             idx_store.candidate_set(hash_ids.iter().map(|id| id.raw()))?;
-                        // Stream sorted range, collect only IDs in hash_set
                         let lookup = |limit| {
                             try_sorted_index_filtered_by_set(
                                 range_filter,
@@ -3206,17 +2972,6 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── MULTI-INDEX AND PATH: intersect multiple resident hash indexes ────────
-    // `WHERE a = 1 AND b = 2 [AND range_col op val]` with hash indexes on a, b
-    // and optional sorted index on range_col:
-    // - Look up each equality index → admitted `HashCandidates`
-    // - Intersect adaptively (`IndexStore::intersect_candidates`, `selection/README.md` §3):
-    //   empty short-circuit, verified-sorted binary search (`small <= big / 64`),
-    //   stack-only 64-bucket unordered bitset (`small <= 64`, chain `<= 4`), or
-    //   admitted 64-bit `RoaringTreemap` fallback for comparable large lists
-    // - Optionally narrow further via sorted range scan filtered by the intersection set
-    // - Fetch only the surviving rows; re-apply full compiled filter for residual predicates
-    // Only fires when ≥2 indexed equality columns exist in the filter.
     if let (false, false, Some(idx_store), Some(ref filter), false) = (
         requires_mvcc_index_fallback,
         requires_runtime_projection,
@@ -3226,9 +2981,6 @@ fn execute_runtime_canonical_table_query_inner(
     ) {
         let mut eq_candidates: Vec<(String, Vec<u8>, reddb_types::Value)> = Vec::new();
         extract_all_eq_candidates(filter, &mut eq_candidates);
-        // Avoid allocating candidate metadata for predicates without resident
-        // postings. Each lookup below rechecks the backing after this hint.
-        // One equality has nothing to intersect with.
         if eq_candidates.len() >= 2 {
             eq_candidates.retain(|(column, _, _)| {
                 idx_store
@@ -3271,7 +3023,6 @@ fn execute_runtime_canonical_table_query_inner(
                 }
             }
 
-            // Only use multi-index AND when we have ≥2 resident lists (otherwise single-index path below)
             if candidate_lists.len() >= 2 {
                 cluster_scatter_read_record_hash_probe(&query.table);
                 let intersected = idx_store.intersect_candidates(candidate_lists)?;
@@ -3287,8 +3038,6 @@ fn execute_runtime_canonical_table_query_inner(
                     .store()
                     .get_collection(table_name)
                     .and_then(|m| m.column_schema());
-                // Always re-apply the full filter — residual predicates (range, OR, etc.)
-                // not captured by the eq-intersection path must still be checked.
                 let compiled_filter = match schema_arc.as_ref() {
                     Some(schema) => {
                         super::filter_compiled::CompiledEntityFilter::compile_with_schema(
@@ -3312,10 +3061,6 @@ fn execute_runtime_canonical_table_query_inner(
                 };
                 let mut explicit_cols = extract_select_column_names(&effective_projections);
                 let has_added_order_by_columns = append_order_by_columns(&mut explicit_cols, query);
-                // Optional: narrow via sorted range index filtered by the eq-intersection set.
-                // Handles `WHERE city='NYC' AND status='active' AND age > 30` fully in-index.
-                // Uses find_range_predicate_with_sorted_index (not extract_cross_index_predicates)
-                // because the eq predicates are already handled by the intersection above.
                 let read = |ids: &[EntityId]| {
                     indexed_table_records(db, &query.table, ids, &explicit_cols, limit, |entity| {
                         compiled_entity_filter_matches(
@@ -3334,7 +3079,6 @@ fn execute_runtime_canonical_table_query_inner(
                     let filter_set =
                         idx_store.candidate_set(intersected.iter().map(|id| id.raw()))?;
                     drop(intersected);
-                    // Sorted-range scan filtered by the eq-intersection set
                     let mut answered = false;
                     if let Some(ids) = try_sorted_index_filtered_by_set(
                         range_filter,
@@ -3351,8 +3095,6 @@ fn execute_runtime_canonical_table_query_inner(
                     if answered {
                         None
                     } else {
-                        // Sorted range not applicable, or it stopped too early:
-                        // the equality conditions name every row that can match.
                         let mut candidates = idx_store
                             .collect_candidates(filter_set.iter().copied().map(EntityId::new))?;
                         candidates
@@ -3361,7 +3103,6 @@ fn execute_runtime_canonical_table_query_inner(
                         Some(candidates)
                     }
                 } else {
-                    // Already deduplicated and sorted ascending by EntityId for sequential access
                     Some(intersected)
                 };
                 if let Some(ids) = candidates {
@@ -3384,7 +3125,6 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── INDEX-ASSISTED PATH: use hash index for O(1) equality lookups ──
     if let (false, false, Some(idx_store), Some(ref filter), false) = (
         requires_mvcc_index_fallback,
         requires_runtime_projection,
@@ -3400,9 +3140,6 @@ fn execute_runtime_canonical_table_query_inner(
             let entity_ids = idx_store
                 .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), value_bytes)
                 .map_err(|err| RedDBError::Internal(format!("hash index lookup failed: {err}")))?;
-            // No row has the key: answer now instead of walking the
-            // collection to find nothing. UPDATE and DELETE already take
-            // the index at its word, under the same mutation guard.
             if entity_ids.is_empty()
                 && super::helpers::hash_miss_answers_filter(db, &query.table, filter)
                 && !idx_store.indexed_mutation_active_for(&query.table)
@@ -3419,8 +3156,6 @@ fn execute_runtime_canonical_table_query_inner(
                 let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(query)
                     .unwrap_or(usize::MAX);
 
-                // A sequential scan may fill an unordered window sooner than
-                // the index when many candidates also need a residual filter.
                 let is_simple_eq = matches!(
                     effective_filter.as_ref(),
                     Some(Filter::Compare {
@@ -3429,14 +3164,6 @@ fn execute_runtime_canonical_table_query_inner(
                     })
                 );
                 if is_simple_eq || entity_ids.len() <= limit.saturating_mul(20) {
-                    // Compile and re-apply the FULL filter.
-                    // The hash lookup extracted only one equality predicate from the AND tree
-                    // (e.g. city = 'X'); secondary predicates (e.g. age > 30) would be silently
-                    // dropped without this step, producing wrong row counts.
-                    //
-                    // Use compile_with_schema when the collection schema is available so that
-                    // user column accesses use O(1) index lookup (RowFieldFast) instead of
-                    // O(n) linear search (RowField) — matters for 50K+ candidate sets.
                     let table_name = query.table.as_str();
                     let table_alias = query.alias.as_deref().unwrap_or(table_name);
                     let schema_arc = db
@@ -3498,8 +3225,6 @@ fn execute_runtime_canonical_table_query_inner(
             values,
         } = filter
         {
-            // A key costs what a walk of the table takes for about eight rows,
-            // and more when its pages are cold.
             let keys_max = db
                 .store()
                 .get_collection(&query.table)
@@ -3641,14 +3366,6 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── GLOBAL ATTRIBUTE PATH: `SELECT * WHERE passport = '...'` ──
-    //
-    // SELECT without FROM parses as the universal source (`table = "any"`).
-    // Before falling back to the canonical universal scan, narrow the
-    // collection set using declared collection contracts / column schemas when
-    // the WHERE clause references plain attributes. Collections with unknown
-    // shape stay in the candidate set so dynamic graph/document collections
-    // can still match.
     if effective_filter.is_some() && global_attribute_scan_shape(query, &effective_projections) {
         let filter = effective_filter.as_ref().ok_or_else(|| {
             RedDBError::Internal("global attribute scan selected without a WHERE clause".into())
@@ -3725,9 +3442,6 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── B-42: Paged RDOC nested dotted-path SELECT fast path ──
-    // Handles `WHERE meta.org = '...'` / `SELECT id, meta.org FROM docs ...`
-    // directly over borrowed V14 leaf payloads without materializing every row.
     if effective_group_by.is_empty()
         && effective_having.is_none()
         && query.expand.is_none()
@@ -3755,11 +3469,6 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── FAST PATH: Simple filtered scan — bypass planner for basic WHERE queries ──
-    // Evaluates the filter directly on raw entity data to avoid materializing
-    // UnifiedRecord for every entity in the collection.
-    // Excludes universal entity sources (e.g. "any") which span all collections.
-    // The tag index holds the stored values and replaces the condition.
     let tag_series_candidates_for_filter = db
         .collection_contract(&query.table)
         .filter(|contract| {
@@ -3812,14 +3521,6 @@ fn execute_runtime_canonical_table_query_inner(
         let table_name = query.table.as_str();
         let table_alias = query.alias.as_deref().unwrap_or(table_name);
         let explicit_limit = query.limit;
-        // Issue #550 — the sequential scan terminates once `records.len()
-        // >= limit` so the cap must cover the rows OFFSET will skip later;
-        // otherwise `WHERE … LIMIT N OFFSET M` returns `N - M` rows instead
-        // of `N`. ORDER BY is applied after the scan, so when a sort key is
-        // present the cap is invalidated (capping at `off + lim` would
-        // surface whichever rows the storage layer happens to yield first,
-        // not the sort-ordered slice). Matches the unfiltered fast path's
-        // `scan_cap` shape further down in this file.
         let limit = match (query.offset, explicit_limit) {
             _ if !query.order_by.is_empty() => usize::MAX,
             (Some(off), Some(lim)) => (off as usize).saturating_add(lim as usize),
@@ -3827,16 +3528,12 @@ fn execute_runtime_canonical_table_query_inner(
             _ => usize::MAX,
         };
 
-        // A logical rid can refer to a paged row or outlive its original physical
-        // version after VACUUM. A miss among resident physical IDs cannot rule it out.
         let residual_filter = if tag_series_candidates.is_some() {
             super::super::impl_timeseries::strip_indexed_timeseries_tag_filter(filter)
         } else {
             Some(filter.clone())
         };
 
-        // Zone map: extract range/equality predicates for segment-level pruning.
-        // Sealed segments whose column min/max proves no row can match are skipped.
         let mut zone_raw: Vec<(
             String,
             reddb_types::Value,
@@ -3847,7 +3544,6 @@ fn execute_runtime_canonical_table_query_inner(
                 extract_zone_predicates(filter, &mut zone_raw);
             }
         }
-        // Reconstruct lifetime-bound ZoneColPred refs from the owned Vec.
         let zone_preds: Vec<(&str, crate::storage::unified::segment::ZoneColPred<'_>)> = zone_raw
             .iter()
             .map(|(col, val, kind)| {
@@ -3863,14 +3559,9 @@ fn execute_runtime_canonical_table_query_inner(
             })
             .collect();
 
-        // Extract explicit column names for projection pushdown
         let mut select_cols = extract_select_column_names(&effective_projections);
         let has_added_order_by_columns = append_order_by_columns(&mut select_cols, query);
 
-        // Compile the filter ONCE before iterating. When the collection
-        // schema is available, use compile_with_schema to pre-resolve
-        // user column names to positional indices — O(1) access per field
-        // per row instead of O(n schema search) for bulk-inserted entities.
         let schema_arc = manager.column_schema();
         let compiled = residual_filter
             .as_ref()
@@ -3887,18 +3578,6 @@ fn execute_runtime_canonical_table_query_inner(
                     table_alias,
                 ),
             });
-        // Pre-filter at entity level, only materialize records that pass.
-        // Uses zone-map-aware iteration: sealed segments whose column zones
-        // prove no row can match the predicate are skipped entirely.
-        //
-        // B3 optimisation: when select_cols is non-empty, use the ref-based
-        // projected materialiser — avoids cloning the whole entity, only
-        // clones the K selected field values instead of all N.
-        //
-        // Schema-index precomputation: for bulk-inserted (columnar) entities,
-        // resolve projected column names → schema positions once before the
-        // scan loop. Each row then does O(1) indexed access instead of
-        // O(schema_len) linear search per (row, column) pair.
         let schema_col_indices: Option<Vec<(usize, usize)>> = if !select_cols.is_empty() {
             schema_arc.as_ref().map(|schema| {
                 select_cols
@@ -3911,14 +3590,7 @@ fn execute_runtime_canonical_table_query_inner(
             None
         };
 
-        // A5 — parallel scan: when there's no explicit LIMIT and the collection
-        // is large enough, project borrowed entities while parallelising filter eval
-        // across sealed segments using std::thread::scope. Sequential path kept
-        // for LIMIT queries so the early-exit optimisation still works.
         let entity_count = manager.count();
-        // Secret evaluation uses statement-local key and authorization context,
-        // which storage scan workers do not inherit. Undeclared schemas may
-        // contain SECRET values even when no column type advertises them.
         let filter_requires_statement_context = residual_filter.as_ref().is_some_and(|filter| {
             if crate::runtime::where_subquery::reads_as_caller(filter) {
                 return true;
@@ -3952,9 +3624,6 @@ fn execute_runtime_canonical_table_query_inner(
             && explicit_limit.is_none()
             && entity_count >= crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
 
-        // SELECT * with lean materialization: skip the 6 heavy red_* system fields
-        // (collection, kind, type, capabilities, sequence_id, row_id) while keeping
-        // the two timestamp fields that external adapters commonly parse.
         let lean_select_star = select_cols.is_empty();
 
         let mut records: Vec<UnifiedRecord> = Vec::new();
@@ -3995,9 +3664,6 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
         if hypertable_topk_handled {
-            // `records` already contains all exact Top-K candidates (including all ties
-            // at the k-th timestamp) in ascending physical EntityId order; lines below
-            // apply canonical ORDER BY + OFFSET + LIMIT.
         } else if use_parallel {
             let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
             cancel.check()?;
@@ -4253,7 +3919,7 @@ fn execute_runtime_canonical_table_query_inner(
                     },
                     |entity| {
                         if records.len() >= limit {
-                            return Ok(false); // stop iteration
+                            return Ok(false);
                         }
                         if !db.entity_visible_at_read(&query.table, entity) {
                             return Ok(true);
@@ -4283,7 +3949,6 @@ fn execute_runtime_canonical_table_query_inner(
                             table_alias,
                         )? {
                             let record = if !select_cols.is_empty() {
-                                // Fast columnar path: use pre-computed schema indices when available.
                                 if let Some(ref idx_map) = schema_col_indices {
                                     super::super::record_search::runtime_table_record_with_col_indices(
                                 &hydrated,
@@ -4321,7 +3986,7 @@ fn execute_runtime_canonical_table_query_inner(
                         } else {
                             rejected += 1;
                         }
-                        Ok(true) // continue
+                        Ok(true)
                     },
                 )?;
                 super::super::record_search::record_document_scan(
@@ -4334,10 +3999,7 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
 
-        // Apply ORDER BY — Schwartzian transform extracts keys once (O(n))
-        // instead of per-comparison (O(n log n) HashMap lookups).
         if !query.order_by.is_empty() {
-            // Issue #769 — cap the materialized sort buffer.
             crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
             let resolved_order_by = resolve_order_by_projection_aliases(
                 &query.order_by,
@@ -4356,11 +4018,6 @@ fn execute_runtime_canonical_table_query_inner(
             )?;
         }
 
-        // Apply OFFSET, then LIMIT. Order matters: SQL semantics drop the
-        // first `OFFSET` filtered rows, then keep the next `LIMIT`. The
-        // scan above terminates at `offset + limit` records (when there is
-        // no ORDER BY) so we still get the right slice; with ORDER BY the
-        // scan is uncapped above and the sort runs before OFFSET/LIMIT.
         if let Some(offset) = query.offset {
             let offset = offset as usize;
             if offset < records.len() {
@@ -4384,10 +4041,6 @@ fn execute_runtime_canonical_table_query_inner(
         );
     }
 
-    // ── FAST PATH: Unfiltered scan — bypass planner for simple SELECT * ──
-    // Skipped when the projection list contains scalar function calls
-    // (e.g. VERIFY_PASSWORD(...), UPPER(...)), since the fast path
-    // returns raw records without running project_runtime_record.
     if effective_filter.is_none()
         && effective_group_by.is_empty()
         && effective_having.is_none()
@@ -4397,8 +4050,6 @@ fn execute_runtime_canonical_table_query_inner(
     {
         let table_name = query.table.as_str();
         let table_alias = query.alias.as_deref().unwrap_or(table_name);
-        // An unordered finite window can discard its prefix during the scan.
-        // Ordered queries retain their full input for the downstream sort.
         let pushed_window = query.limit.filter(|_| query.order_by.is_empty());
         let mut borrowed_doc_records = None;
         let mut streaming_top_k_ordered = false;
@@ -4465,7 +4116,6 @@ fn execute_runtime_canonical_table_query_inner(
         };
 
         if !query.order_by.is_empty() && !streaming_top_k_ordered {
-            // Issue #769 — cap the materialized sort buffer.
             crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
             let resolved_order_by = resolve_order_by_projection_aliases(
                 &query.order_by,
@@ -4499,10 +4149,6 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
 
-        // Explicit column names and aliases must be projected on the fast
-        // scan too. Returning raw records silently turns SELECT col AS alias
-        // into SELECT *, including when the name is quoted.
-        // SESSIONIZE consumes its key/time inputs in the outer executor.
         if query.sessionize.is_none()
             && !matches!(effective_projections.as_slice(), [Projection::All])
         {
@@ -4513,11 +4159,6 @@ fn execute_runtime_canonical_table_query_inner(
                     .iter()
                     .any(|col| col.data_type.eq_ignore_ascii_case("secret"))
             });
-            // Columnar projection fast path: when all rows share one schema
-            // (no overflow map) and projections are plain column/field refs,
-            // build one shared `Arc<Vec<Arc<str>>>` output schema (projected
-            // columns + system envelope) and slice by O(1) index instead of
-            // allocating a HashMap and 11 Arc<str> keys per row.
             if !has_secret_col && !records.is_empty() {
                 let first_cols = records[0].columns();
                 if !first_cols.is_empty()
@@ -4646,8 +4287,6 @@ fn execute_runtime_canonical_table_query_inner(
                         false,
                         false,
                     )?;
-                    // Keep the system envelope for wire metadata and stream
-                    // resume; result.columns still describes only the SELECT.
                     for key in [
                         crate::storage::query::unified::sys_key_rid(),
                         crate::storage::query::unified::sys_key_rcollection(),
@@ -4694,18 +4333,6 @@ fn execute_table_plan_with_candidates(
     execute_runtime_canonical_table_node(db, &plan.root, &context)
 }
 
-/// Materialize computed SELECT-alias values referenced by ORDER BY onto the
-/// records before sorting (#1982). The planner places the sort node *below*
-/// the projection node, so a computed alias such as `GEO_DISTANCE(...) AS dist`
-/// is not yet a column when the sort runs — resolving the bare name yields
-/// `None` for every row, the comparator treats all rows as equal, and the
-/// stable sort leaves them in nondeterministic scan order (ORDER BY silently
-/// no-ops). We compute the alias with the same `project_runtime_record_with_db`
-/// the projection node uses — which resolves document-body fields correctly on
-/// the lean records — and inject it as a virtual column; the sort then finds
-/// it, and the projection node re-projects it idempotently. Re-evaluating the
-/// expression directly at sort time does NOT work: the lean records do not
-/// expose document-body fields to the bare expression evaluator.
 fn materialize_order_by_computed_keys(
     db: &RedDB,
     records: &mut [UnifiedRecord],
@@ -4776,8 +4403,6 @@ pub(crate) fn execute_runtime_canonical_table_node(
     execute_table_node_with_input(db, node, context, None)
 }
 
-/// Each interval runs the normal scan and residual. The final pass consumes
-/// their output once, preserving the original sort, window and projection.
 pub(super) enum OrderedInput<'a> {
     Interval {
         seen: &'a std::cell::RefCell<std::collections::HashSet<EntityId>>,
@@ -4864,7 +4489,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     |_| Ok(true),
                     Some(&mut seen.borrow_mut()),
                 )?;
-                // Never append a full-table fallback to earlier intervals.
                 if rows.is_none() {
                     incomplete.set(true);
                 }
@@ -4877,13 +4501,11 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
             {
                 return Ok(rows);
             }
-            // A dangling posting cannot prove coverage. Use the authoritative snapshot.
             if cluster_scatter_read_scoped(context.table_name) {
                 return scan_cluster_scatter_owned_records(db, context.table_name, 0, usize::MAX);
             }
             return scan_runtime_table_source_records_limited(db, context.table_name, None);
         }
-        // ── FAST PATH 1: Direct entity_id lookup ──
         if !projections_require_runtime_projection(&effective_projections)
             && !uses_document_projection
         {
@@ -4926,10 +4548,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
             }
         }
 
-        // ── FAST PATH 2: Filtered scan with entity-level pre-filter ──
-        // Evaluates the WHERE clause directly on raw entity data, only
-        // creating UnifiedRecord for entities that match the filter.
-        // Skip for universal sources ("any") which need cross-collection scanning.
         if effective_filter.is_some()
                 && !effective_filter
                     .as_ref()
@@ -4989,8 +4607,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         table_alias,
                     ),
                 };
-                // Schema-index precomputation: same optimisation as the indexed scan path.
-                // Resolve projected column names → schema positions once before the loop.
                 let schema_col_indices: Option<Vec<(usize, usize)>> = if !select_cols.is_empty() {
                     schema_arc.as_ref().map(|schema| {
                         select_cols
@@ -5125,9 +4741,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 return Ok(records);
             }
 
-        // ── DEFAULT: Full scan with LIMIT pushdown ──
-        // Fallback predicates run above the source, so a scan cap may
-        // only count raw rows for an unfiltered query.
         let scan_cap = if effective_filter.is_none() {
             reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
         } else {
@@ -5145,7 +4758,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
     }
     fn try_filter_lookup(&self) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
         if self.ordered.is_some() || self.context.candidate_ids.is_some() {
-            return Ok(None); // the filter must recheck every calendar candidate
+            return Ok(None);
         }
         let db = self.db;
         let context = self.context;
@@ -5153,7 +4766,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         let effective_projections = effective_table_projections(context.query);
         let uses_document_projection =
             runtime_projections_use_document_path(&effective_projections, context.query);
-        // ── FAST PATH: Direct entity_id lookup ──
         if !projections_require_runtime_projection(&effective_projections)
             && !uses_document_projection
         {
@@ -5220,8 +4832,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
             let Some(record) = complete.as_deref() else {
                 return Ok(false);
             };
-            // Preserve the document capability/root gate for JSON-column tenant paths.
-            // A vector whose metadata was looked up has what the filter reads.
             let vector = matches!(complete, Some(std::borrow::Cow::Owned(_)));
             if document_gate
                 && !vector
@@ -5247,11 +4857,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         let db = self.db;
         let context = self.context;
         if !context.query.order_by.is_empty() {
-            // Issue #769 — cap the materialized sort buffer.
             crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
-            // #1982 — materialize computed SELECT aliases referenced by
-            // ORDER BY before sorting, so the sort finds the column instead
-            // of resolving it to None and leaving rows unordered.
             let effective_projections = effective_table_projections(context.query);
             let resolved_order_by = resolve_order_by_projection_aliases(
                 &context.query.order_by,
@@ -5320,13 +4926,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         let document_projection = node.operator == "document_projection";
         let entity_projection = node.operator == "entity_projection";
         let effective_projections = effective_table_projections(context.query);
-        // Issue #590 slice 7b — apply the window phase (ROW_NUMBER,
-        // RANK, DENSE_RANK, LAG, LEAD) between filter/sort and the
-        // final per-row projection. The window phase materialises a
-        // virtual column on each record under the projection's
-        // alias; the `Projection::Window` arm in
-        // `project_runtime_record_with_db` then reads that column
-        // back like any other field.
         if !self.window_applied.get() {
             crate::runtime::window_phase::apply(
                 Some(db),
@@ -5356,14 +4955,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
     }
 }
 
-/// Does `record` carry the root column of every document path the
-/// filter traverses? Used to relax the `document_path_filter`
-/// capability gate for dotted tenant/JSON-column predicates on plain
-/// tables (#638): `meta.tenant` resolves against the row's real `meta`
-/// column, so the row should be evaluated even without a "document"
-/// capability. Returns `false` when the filter references no resolvable
-/// dotted root (e.g. a foreign-table qualifier with no dotted path), so
-/// genuine non-document rows in a document collection stay gated.
 fn runtime_record_carries_filter_document_roots(
     record: &UnifiedRecord,
     filter: &Filter,
@@ -5378,11 +4969,6 @@ fn runtime_record_carries_filter_document_roots(
         })
 }
 
-/// Collect, for each document-path field the filter references, the
-/// root column its path traverses (`meta` for `meta.tenant`). A
-/// document-path field with no dotted root (a bare foreign-table
-/// qualifier) contributes `None` so the caller treats it as
-/// unresolvable. Mirrors the shape of `runtime_filter_uses_document_path`.
 fn collect_filter_document_path_roots(
     filter: &Filter,
     query: &TableQuery,
@@ -5461,8 +5047,6 @@ fn collect_expr_document_path_roots(
             collect_expr_document_path_roots(low, query, out);
             collect_expr_document_path_roots(high, query, out);
         }
-        // Opaque shapes can't be proven to traverse a known root —
-        // contribute an unresolvable marker so the gate stays strict.
         Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => out.push(None),
     }
 }
@@ -5490,11 +5074,6 @@ fn runtime_projection_uses_document_path(projection: &Projection, query: &TableQ
     }
 }
 
-/// Push the resolvable document-path root for `field`, if it is one.
-/// A dotted column (`meta.tenant`) yields `Some("meta")`. A bare
-/// foreign-table qualifier (document-path by virtue of the qualifier,
-/// not a dotted name) yields `None` — unresolvable for presence checks.
-/// Flat same-table columns are not document paths and contribute nothing.
 fn push_field_document_path_root(
     field: &FieldRef,
     query: &TableQuery,
@@ -5527,11 +5106,6 @@ fn runtime_filter_uses_document_path(filter: &Filter, query: &TableQuery) -> boo
             runtime_field_ref_uses_document_path(left, query)
                 || runtime_field_ref_uses_document_path(right, query)
         }
-        // Mirror the planner's `filter_uses_document_path`: only route
-        // a CompareExpr to the document-path path when an operand
-        // actually traverses a document path. Flat predicates such as
-        // the tenant-iso policy `col = CURRENT_TENANT()` stay on the
-        // regular filter path.
         Filter::CompareExpr { lhs, rhs, .. } => {
             runtime_expr_uses_document_path(lhs, query)
                 || runtime_expr_uses_document_path(rhs, query)
@@ -5544,9 +5118,6 @@ fn runtime_filter_uses_document_path(filter: &Filter, query: &TableQuery) -> boo
     }
 }
 
-/// Runtime twin of the planner's `expr_uses_document_path` — must stay
-/// in sync so FAST PATH 2 gating agrees with the operator the planner
-/// chose. See `planner::logical_helpers::expr_uses_document_path`.
 fn runtime_expr_uses_document_path(expr: &reddb_rql::ast::Expr, query: &TableQuery) -> bool {
     use reddb_rql::ast::Expr;
     match expr {
@@ -5662,9 +5233,6 @@ fn visit_universal_filter_field_roots(
             visit_universal_filter_field_roots(left, query, visit)
                 && visit_universal_filter_field_roots(right, query, visit)
         }
-        // OR/NOT and expression filters can be soundly executed by the
-        // existing universal plan. Keep them there until we have a candidate
-        // algebra that can prove union/complement collection sets.
         Filter::Or(_, _) | Filter::Not(_) | Filter::CompareExpr { .. } => false,
     }
 }
@@ -5720,15 +5288,9 @@ fn is_universal_runtime_field(field: &str) -> bool {
 fn universal_collection_may_have_fields(db: &RedDB, collection: &str, fields: &[String]) -> bool {
     use crate::catalog::{CollectionModel, SchemaMode};
 
-    // Only a closed table schema can prove absence. Resident entities miss
-    // paged rows, and their raw fields need not include every field exposed
-    // by the document, graph, or time-series record conversion.
     let Some(contract) = db.collection_contract_arc(collection) else {
         return true;
     };
-    // ALTER TABLE increments the contract version. Switching to STRICT
-    // prevents new custom fields but preserves existing ones, so only the
-    // original strict CREATE TABLE contract proves a closed schema.
     if contract.declared_model != CollectionModel::TABLE
         || contract.schema_mode != SchemaMode::Strict
         || !matches!(contract.origin, crate::physical::ContractOrigin::Explicit)
@@ -6000,8 +5562,6 @@ mod tests {
             Arc::clone(store.pager().expect("pager")),
             root,
         ));
-        // Install the real storage read seam without enabling the unfinished
-        // runtime profile or changing any managed deployment configuration.
         manager.install_backing(
             Arc::new(PagedCollection::new(tree)),
             root,
@@ -6118,8 +5678,6 @@ mod tests {
                 entity.data = EntityData::Row(row);
                 manager.insert(entity).expect("row");
             }
-            // One growing segment keeps the allocation observation on this
-            // thread while exercising the parallel-eligible query branch.
             assert_eq!(manager.stats().sealed_count, 0);
             let sql = "SELECT id FROM projected_scan WHERE cohort >= 0";
             runtime.execute_query(sql).expect("warm planner");
@@ -6429,16 +5987,13 @@ mod tests {
             &runtime,
             &format!("INSERT INTO gone (id, v) VALUES {}", rows.join(", ")),
         );
-        // Two entries for one row, and both versions have ended.
         exec(&runtime, "UPDATE gone SET v = v + 1000 WHERE id < 200");
         exec(&runtime, "DELETE FROM gone WHERE id < 200");
         exec(&runtime, "DELETE FROM gone WHERE id >= 200 AND id < 400");
-        // These rows live on under a value that one of the reads leaves out.
         exec(
             &runtime,
             "UPDATE gone SET v = v + 2000 WHERE id >= 400 AND id < 500",
         );
-        // What a start does: every stored version gets an entry.
         runtime
             .rebuild_runtime_indexes_for_table("gone")
             .expect("rebuild");
@@ -7285,8 +6840,6 @@ mod tests {
         );
     }
 
-    // Commit after the first physical scan but before optimistic validation.
-    // A DOCUMENT insert advances the unscoped writer watermark.
     pub(super) fn after_universal_scan() {
         let Some((runtime, next, passes)) = SCAN_RACE.take() else {
             return;
@@ -7300,7 +6853,6 @@ mod tests {
     }
 
     fn scan_test_mode(test: &str) -> Option<bool> {
-        // Isolate the process-wide OnceLock and environment from parallel tests.
         const CHILD: &str = "REDDB_B131_TEST_MODE";
         let Ok(mode) = std::env::var(CHILD) else {
             for mode in ["default", "opt-in"] {
@@ -7402,7 +6954,6 @@ mod tests {
             assert!(keeps_indexes(sql), "{sql}");
         }
 
-        // A named read still observes the index publication fence across DDL.
         let sql = "SELECT * FROM unrelated WHERE code = 'seven'";
         let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
             panic!("expected table query");
@@ -7428,7 +6979,6 @@ mod tests {
             assert_eq!(rows[0].get("id"), Some(&Value::Integer(7)));
         }
 
-        // DDL can give a universal source spelling a real collection.
         exec(&runtime, "CREATE TABLE mixed (id INT, marker TEXT)");
         exec(
             &runtime,
@@ -7459,7 +7009,6 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             seen.sort_unstable();
-            // Only the default retry may advance to a newer statement snapshot.
             assert!(seen.len() == next - 1 || (!enabled && seen.len() == next));
             assert_eq!(seen, (1..=seen.len() as i64).collect::<Vec<_>>());
         }
@@ -7546,7 +7095,6 @@ mod tests {
         transaction("UPDATE others SET marker = 'changed' WHERE id = 1");
         assert_eq!(by_index(&snapshot().0), Some(1), "another table changed");
 
-        // The change comes after the snapshot and before the read.
         let earlier = snapshot();
         transaction("SAVEPOINT s");
         transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
@@ -7557,7 +7105,6 @@ mod tests {
         assert_eq!(by_index(&earlier.0), None);
         assert_eq!(by_index(&snapshot().0), Some(1), "the change is undone");
 
-        // The change comes while the read runs.
         let running = snapshot();
         let change = std::sync::Mutex::new(Some(transaction.clone()));
         *store.mutation_hook.lock() = Some(std::sync::Arc::new(move |table: &str, phase| {
@@ -7576,8 +7123,6 @@ mod tests {
         assert_eq!(by_index(&earlier.0), None, "it still sees the old value");
     }
 
-    /// B-1020: a session with a login reads a row by its key on this way, and
-    /// waited for every UPDATE of the table, or walked the whole table.
     #[test]
     fn b1020_a_read_by_unique_key_does_not_wait_for_the_writers_of_its_table() {
         let runtime = rt();
@@ -7634,9 +7179,6 @@ mod tests {
         transaction("UPDATE items SET code = 'z' WHERE id = 2");
         transaction("DELETE FROM items WHERE id = 3");
         for context in [&earlier.0, &snapshot().0] {
-            // A row that nobody changes, one that another writer changes, and
-            // rows that another writer is moving or deleting: either the row as
-            // the snapshot shows it, or no answer. Never "there is none".
             for sql in [
                 "SELECT * FROM items WHERE id = 1",
                 "SELECT * FROM items WHERE code = 'a'",
@@ -7656,7 +7198,6 @@ mod tests {
                 None
             );
             assert_eq!(by_key("SELECT * FROM items WHERE id = 9", context), None);
-            // Two rows can have the same marker.
             assert_eq!(
                 by_key("SELECT * FROM items WHERE marker = 'old'", context),
                 None
@@ -7686,8 +7227,6 @@ mod tests {
             );
         }
 
-        // Another row is open for longer than anybody waits: the read by key
-        // still answers at once, and from the index.
         transaction("BEGIN");
         transaction("UPDATE items SET marker = 'open' WHERE id = 2");
         std::thread::sleep(super::TABLE_WRITERS_WAIT);
@@ -7699,7 +7238,6 @@ mod tests {
         );
     }
 
-    /// What a read by a unique key finds from a snapshot taken now.
     fn number_by_key(runtime: &RedDBRuntime, sql: &str) -> Option<Vec<Option<Value>>> {
         let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
             panic!("expected a table query")
@@ -7731,7 +7269,6 @@ mod tests {
         let (probe, phases) = (runtime.clone(), seen.clone());
         *store.mutation_hook.lock() = Some(std::sync::Arc::new(move |table: &str, phase| {
             if table == "items" {
-                // On this thread the read would take the snapshot of the write.
                 let (send, answer) = std::sync::mpsc::channel();
                 let probe = probe.clone();
                 std::thread::spawn(move || {
@@ -7761,7 +7298,6 @@ mod tests {
             assert!(other.is_none() || *other == row(20), "{phase:?} {other:?}");
             assert_eq!(*none, None, "{phase:?}");
         }
-        // The deletion counts from this moment, and the index still has the row.
         assert!(while_deleting.iter().any(|(phase, [deleted, ..])| {
             *phase == MutationTestPhase::DeleteVisibilityCommitted && deleted.is_none()
         }));
@@ -7826,7 +7362,6 @@ mod tests {
             "BEGIN",
             "UPDATE plain SET n = 1 WHERE id = 3",
             "UPDATE session SET n = 1 WHERE id = 3",
-            // Not visible to anybody yet: the row is still the one of Bob.
             "UPDATE plain SET owner = 'alice' WHERE id = 2",
             "UPDATE session SET owner = 'alice' WHERE id = 2",
         ]);
@@ -7835,7 +7370,6 @@ mod tests {
         check("it was undone");
     }
 
-    /// The policy reads a second table that an open transaction changes.
     #[test]
     fn b1020_a_read_by_unique_key_beside_a_policy_with_a_subquery() {
         use crate::runtime::execution_context::{
@@ -7878,7 +7412,6 @@ mod tests {
         check("nobody writes");
         transaction(&[
             "BEGIN",
-            // Nobody else sees any of this yet.
             "DELETE FROM blocked WHERE id = 2",
             "UPDATE blocked SET id = 9 WHERE id = 3",
             "UPDATE notes SET n = 1 WHERE id = 1",
@@ -8095,7 +7628,6 @@ mod tests {
             ("code = 2 LIMIT 1", 1),
             ("code = 9", 0),
             ("code = 2 AND note > 'x'", 1),
-            // Without an index the answer "there is none" is kept too.
             ("item = 'b'", 1),
         ] {
             let sql = format!("SELECT item FROM searched_once WHERE {condition}");
@@ -8131,7 +7663,6 @@ mod tests {
             &format!("INSERT INTO pk_big (id, label) VALUES {values}"),
         );
 
-        // Verify BIGINT uses the compact 8-byte hash key encoding and hits the PK hash index directly.
         let key = super::super::helpers::hash_lookup_key(&Value::BigInt(12))
             .expect("BIGINT must produce a hash lookup key");
         assert_eq!(key.as_ref(), &12_i64.to_le_bytes());
@@ -8145,7 +7676,6 @@ mod tests {
             .expect("hash lookup");
         assert_eq!(hits.len(), 1, "BIGINT PK hash lookup must find exact row");
 
-        // Point equality hit and miss.
         let hit = rt
             .execute_query("SELECT id, label FROM pk_big WHERE id = 12")
             .expect("pk eq");
@@ -8160,7 +7690,6 @@ mod tests {
             .expect("pk eq miss");
         assert!(miss.result.records.is_empty());
 
-        // IN lookup via hash index deduplicates repeated keys and ignores absent keys.
         let in_hit = rt
             .execute_query(
                 "SELECT id, label FROM pk_big WHERE id IN (3, 7, 3, 15, 999) ORDER BY id",
@@ -8235,7 +7764,6 @@ mod tests {
             assert_eq!(a.get("score"), b.get("score"));
         }
 
-        // NULL bound on BETWEEN must preserve SQL 3VL (returns 0 rows).
         let null_between = rt
             .execute_query_with_params(
                 "SELECT id FROM page_items WHERE org_id = $1 AND score BETWEEN $2 AND $3",
@@ -8244,7 +7772,6 @@ mod tests {
             .expect("null between");
         assert!(null_between.result.records.is_empty());
 
-        // Parameterized IN ($1, $2, $3) lowers to Filter::In and hits PK Hash index.
         let param_in = rt
             .execute_query_with_params(
                 "SELECT id, title FROM page_items WHERE id IN ($1, $2, $3) ORDER BY id",
@@ -8278,7 +7805,6 @@ mod tests {
             rt.execute_query(sql).expect("ddl");
         }
 
-        // 1,024 rows: `common = 1` matches 1,000 rows, `rare = 1` matches 8 rows (IDs 100..=800 step 100).
         for batch in (0..1024i64).step_by(128) {
             let vals: Vec<String> = (batch..batch + 128)
                 .map(|id| {
@@ -8310,7 +7836,6 @@ mod tests {
                 .collect()
         };
 
-        // 1. Skewed sorted fast path (8 vs 1,000) with residual filter, ORDER BY, LIMIT, OFFSET.
         let r1 = rt
             .execute_query(
                 "SELECT id FROM skew_and WHERE rare = 1 AND common = 1 AND tag = 'keep' \
@@ -8319,14 +7844,11 @@ mod tests {
             .expect("skewed eq");
         assert_eq!(extract_ids(&r1), vec![700, 600, 500]);
 
-        // 2. Empty predicate short-circuit.
         let empty = rt
             .execute_query("SELECT id FROM skew_and WHERE rare = 9999 AND common = 1")
             .expect("empty eq");
         assert!(empty.result.records.is_empty());
 
-        // 3. Delete rows in the middle of `common = 1` so HashIndex::swap_remove disorders its
-        //    posting list, exercising the tiny 64-bucket unordered bitset path!
         rt.execute_query("DELETE FROM skew_and WHERE id IN (5, 50, 200, 350)")
             .expect("delete to disorder postings");
         let r2 = rt
@@ -8334,7 +7856,6 @@ mod tests {
             .expect("disordered eq");
         assert_eq!(extract_ids(&r2), vec![100, 300, 400, 500, 600, 700, 800]);
 
-        // 4. Combined multi-index eq AND + sorted range filter + ORDER BY + LIMIT/OFFSET.
         let r3 = rt
             .execute_query(
                 "SELECT id FROM skew_and \
@@ -8356,7 +7877,6 @@ mod tests {
     fn b152_filtered_topk_requires_complete_non_null_timestamps() {
         use crate::runtime::impl_timeseries::hypertable_block_cache as ht_cache;
 
-        // Admission and skip counters are process-wide.
         if crate::ran_with_test_env(&[]) {
             return;
         }
@@ -8429,7 +7949,6 @@ mod tests {
         assert_eq!(after.topk_blocks_skipped - before.topk_blocks_skipped, 144);
         assert_eq!(after.topk_blocks_total - before.topk_blocks_total, 176);
 
-        // First the matching NULL is resident, then it is in the sealed base.
         exec(
             &rt,
             "INSERT INTO ht_chrono (ts,device_id,metric_val) VALUES (NULL,7,999555)",
@@ -8452,7 +7971,6 @@ mod tests {
             );
         }
 
-        // An aggregate can publish a partial fence missing the final NULL row.
         let manager = rt
             .db()
             .store()
@@ -8507,7 +8025,6 @@ mod tests {
                     .collect()
             };
 
-            // 1. Plain 4-row table: DESC/ASC x NULLS LAST / NULLS FIRST / default
             assert_eq!(
                 single(
                     "SELECT amount FROM b107_orders ORDER BY amount DESC NULLS LAST LIMIT 1",
@@ -8583,7 +8100,6 @@ mod tests {
                 "{phase}: full DESC NULLS FIRST"
             );
 
-            // 2. Top-K quickselect & streaming Top-K path (> 50 rows, LIMIT 2)
             assert_eq!(
                 col_vals(
                     "SELECT amount FROM b107_big ORDER BY amount DESC NULLS LAST LIMIT 2",
@@ -8617,7 +8133,6 @@ mod tests {
                 "{phase}: big Top-K ASC NULLS FIRST"
             );
 
-            // 3. GROUP BY SUM(amount) DESC NULLS LAST / FIRST + alias + NULL group key
             let grp_last = rt
                 .execute_query(
                     "SELECT bucket, SUM(amount) AS s FROM b107_orders \
@@ -8663,7 +8178,6 @@ mod tests {
                 "{phase}: GROUP BY SUM DESC NULLS FIRST"
             );
 
-            // GROUP BY nullable key DESC NULLS LAST vs DESC NULLS FIRST
             assert_eq!(
                 col_vals(
                     "SELECT grp, COUNT(*) AS c FROM b107_null_grp \
@@ -8683,7 +8197,6 @@ mod tests {
                 "{phase}: GROUP BY key DESC NULLS FIRST"
             );
 
-            // 4. Window function OVER (ORDER BY amount DESC NULLS LAST / FIRST)
             let win_last = rt
                 .execute_query(
                     "SELECT doc_id, ROW_NUMBER() OVER (ORDER BY amount DESC NULLS LAST) AS rn \
@@ -8730,7 +8243,6 @@ mod tests {
             );
         };
 
-        // Phase 1: resident without index, then with BTREE(amount), then checkpointed.
         {
             let rt = crate::runtime::RedDBRuntime::with_options(opts.clone()).expect("open");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -8783,7 +8295,6 @@ mod tests {
             verify_all(&rt, "backed_btree");
         }
 
-        // Phase 2: cold reopen from disk.
         {
             let rt = crate::runtime::RedDBRuntime::with_options(opts).expect("reopen");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -8816,7 +8327,6 @@ mod tests {
                     .collect()
             };
 
-            // 1. Unaliased control
             assert_eq!(
                 doc_ids(
                     "SELECT doc_id, score FROM b107_docs ORDER BY score DESC, doc_id ASC LIMIT 2"
@@ -8830,7 +8340,6 @@ mod tests {
                 "{phase}: non-projected ORDER BY score DESC"
             );
 
-            // 2. ORDER BY source column on aliased projection (must preserve alias output column!)
             let src_res = rt
                 .execute_query(
                     "SELECT doc_id, score AS ord_score FROM b107_docs \
@@ -8854,7 +8363,6 @@ mod tests {
                 "{phase}: source col row 1"
             );
 
-            // 3. ORDER BY output alias (unfiltered)
             let alias_res = rt
                 .execute_query(
                     "SELECT doc_id, score AS ord_score FROM b107_docs \
@@ -8883,7 +8391,6 @@ mod tests {
                 "{phase}: output alias ord_score 1"
             );
 
-            // 4. ORDER BY output alias (filtered WHERE clause)
             let filt_res = rt
                 .execute_query(
                     "SELECT doc_id, score AS ord_score FROM b107_docs \
@@ -8902,7 +8409,6 @@ mod tests {
                 "{phase}: filtered output alias row 1"
             );
 
-            // 5. ORDER BY output alias with NULLS LAST / FIRST
             let null_alias_res = rt
                 .execute_query(
                     "SELECT doc_id, amount AS ord_amt FROM b107_docs \
@@ -8920,7 +8426,6 @@ mod tests {
                 "{phase}: nullable output alias value"
             );
 
-            // 6. Computed expression alias in ORDER BY
             let expr_res = rt
                 .execute_query(
                     "SELECT doc_id, score + 1 AS ord_score FROM b107_docs \

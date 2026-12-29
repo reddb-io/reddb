@@ -1,16 +1,12 @@
-//! Exact checkpoint proofs backed by the existing durable WAL, without retaining payloads.
 use super::*;
 
 pub(super) const ROW_REFERENCES_MAX: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
 const REFERENCE_BATCH_BYTES_MAX: usize = 8 * 1024 * 1024;
 
-/// Both inline (0) and vocabulary-backed (6) table names encode a table row.
 const TABLE_ROW_KINDS: [u8; 2] = [0, 6];
 const IN_PLACE_KINDS: [u8; 6] = [0, 1, 2, 3, 4, 6];
 
-/// The prepared write has the original kind. Keep this in step with the
-/// on-disk tags in IN_PLACE_KINDS without changing the engine's row flag.
 fn changes_in_place(kind: &reddb_engine::storage::entity::EntityKind) -> bool {
     use reddb_engine::storage::entity::EntityKind;
     match kind {
@@ -23,7 +19,6 @@ fn changes_in_place(kind: &reddb_engine::storage::entity::EntityKind) -> bool {
     }
 }
 
-/// The ID of a table row, or `None` for any other kind.
 pub(super) fn table_row_id(entity: &[u8]) -> std::io::Result<Option<EntityId>> {
     let (id, kind) = id_and_kind(entity)?;
     Ok(kind
@@ -31,8 +26,6 @@ pub(super) fn table_row_id(entity: &[u8]) -> std::io::Result<Option<EntityId>> {
         .then_some(id))
 }
 
-/// The ID of a record that a checkpoint may write over the published one.
-/// Only the ID and kind are needed here. Publication compares the full image.
 fn in_place_id(entity: &[u8]) -> std::io::Result<Option<EntityId>> {
     let (id, kind) = id_and_kind(entity)?;
     Ok(kind
@@ -67,11 +60,6 @@ pub(super) struct CheckpointWalRow {
     reference: WalRowReference,
 }
 
-/// Precomputed checkpoint proof metadata for one record inside a flat
-/// `BulkUpsertEntityRecords` WAL action (`M-15` Slice 2).
-///
-/// `offset` is relative to byte 0 of the encoded action; `checksum` is the
-/// exact `crc32fast::hash` of the native entity record slice, computed off-lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PrecomputedWalRowRef {
     pub(crate) entity_id: EntityId,
@@ -81,13 +69,6 @@ pub(crate) struct PrecomputedWalRowRef {
     pub(crate) plain_record: bool,
 }
 
-/// Complete off-lock prepared bulk-insert WAL payload (`M-15` Slice 2):
-/// - single contiguous `BulkUpsertEntityRecords` action buffer (1 allocation
-///   instead of `N` per-row `Vec<u8>`s),
-/// - precomputed outer `[action_len || action_bytes]` `crc32fast::Hasher`
-///   ready for O(1) `Hasher::combine` under the WAL staging mutex, and
-/// - precomputed per-row checkpoint proofs (`row_refs`) ready for O(N) integer
-///   relocation with zero action re-parsing or hashing under lock.
 pub(crate) struct PreparedBulkWalAction {
     pub(crate) collection: String,
     pub(crate) preframed: reddb_file::PreframedCommitAction,
@@ -111,7 +92,6 @@ impl PreparedBulkWalAction {
                 format_version,
             )?;
         let mut row_refs = Vec::with_capacity(flat_refs.len());
-        // The encoder emits one span per input entity, in input order.
         debug_assert_eq!(flat_refs.len(), entities.len());
         for (flat, entity) in flat_refs.into_iter().zip(entities) {
             debug_assert_eq!(flat.entity_id, entity.id);
@@ -150,20 +130,14 @@ pub(super) struct CheckpointWalBatch {
     unlisted: Unlisted,
 }
 
-/// The collections whose changed rows a batch does not list. What was known
-/// about their rows before is out of date.
 #[derive(Debug, Default, PartialEq, Eq)]
 enum Unlisted {
     #[default]
     Nothing,
-    /// Too many rows for the list. These are all collections of the commit,
-    /// and the batch has no rows.
     Collections(std::collections::BTreeSet<String>),
-    /// The commit could not be read.
     Everything,
 }
 
-/// What the list takes of the memory for one row, roughly.
 fn row_reference_bytes(collection: &str) -> usize {
     collection.len().saturating_add(192)
 }
@@ -188,9 +162,6 @@ impl CheckpointWalBatch {
         Ok((bytes, batch))
     }
 
-    /// Build exact row references from already-framed action slices after
-    /// dropping the staging mutex (`M-15` Slice 2), avoiding an intermediate
-    /// frame buffer allocation on the non-preframed path.
     pub(super) fn from_encoded_actions(
         frame_len: usize,
         actions: &[Vec<u8>],
@@ -214,9 +185,6 @@ impl CheckpointWalBatch {
         Ok(batch)
     }
 
-    /// Materialize checkpoint row proofs directly from off-lock precomputed
-    /// offsets and CRC32 checksums (`M-15` Slice 2), eliminating action
-    /// re-parsing, frame decoding, and per-row CRC32 hashing on the commit path.
     pub(super) fn from_precomputed(
         collection: &str,
         pre_refs: &[PrecomputedWalRowRef],
@@ -263,9 +231,6 @@ impl CheckpointWalBatch {
         })
     }
 
-    /// Recover exact row references from the span and unmodified action bytes of
-    /// a CRC-validated commit frame. The framing code derives each action's
-    /// position from the length-prefixed suffix shared by both WAL versions.
     pub(super) fn replayed(
         span: std::ops::Range<u64>,
         actions: &[Vec<u8>],
@@ -297,7 +262,6 @@ impl CheckpointWalBatch {
         batch
     }
 
-    /// A frame whose rows cannot be proven: forget what was known.
     pub(super) fn unknown() -> Self {
         Self {
             unlisted: Unlisted::Everything,
@@ -305,8 +269,6 @@ impl CheckpointWalBatch {
         }
     }
 
-    /// The commit has too many rows for the list: from here on only the names
-    /// of its collections count, also of those whose rows are listed already.
     fn list_only_collections(&mut self) {
         if self.unlisted == Unlisted::Nothing {
             self.unlisted = Unlisted::Collections(Default::default());
@@ -324,7 +286,6 @@ impl CheckpointWalBatch {
 
     fn add_unlisted(&mut self, collection: &str) {
         if let Unlisted::Collections(names) = &mut self.unlisted {
-            // A commit can have an action for each of its rows.
             if !names.contains(collection) {
                 names.insert(collection.to_owned());
             }
@@ -427,17 +388,12 @@ impl WalRowReferences {
         self.collections.get(collection)?.get(&id).copied()
     }
 
-    /// Record a batch of WAL row proofs. Returns `true` when every row in the
-    /// batch was retained (i.e. it lists them all and no eviction dropped rows
-    /// from the batch).
     pub(super) fn remember(&mut self, batch: CheckpointWalBatch, limit: usize) -> bool {
         if batch.unlisted == Unlisted::Everything || self.bytes > limit {
             *self = Self::default();
             return false;
         }
         if let Unlisted::Collections(names) = &batch.unlisted {
-            // Only these. A large commit made the next checkpoint copy every
-            // other changed collection too (B-1126).
             for name in names {
                 self.forget_collection(name);
             }
@@ -504,9 +460,6 @@ impl WalRowReferences {
         }
     }
 
-    /// Recovery cut an incomplete frame off the end of the WAL, which starts
-    /// a new generation. Every row remembered so far was read from a complete
-    /// frame before the cut, and none of them moved.
     pub(super) fn carry_past_tail_cut(&mut self, generation: u64) {
         for bucket in self.collections.values_mut() {
             for reference in bucket.values_mut() {
@@ -515,7 +468,6 @@ impl WalRowReferences {
         }
     }
 
-    /// Keep the references of `kept` collections only.
     pub(super) fn retain_collections(&mut self, kept: &std::collections::HashSet<&str>) {
         self.collections
             .retain(|name, _| kept.contains(name.as_str()));
@@ -536,12 +488,6 @@ impl WalRowReferences {
     }
 }
 
-/// Reusable, buffered WAL reader for sparse checkpoint proof verification.
-///
-/// Opens at most one file handle per active WAL lane and reads sequential
-/// `64 KiB` windows, eliminating per-row `File::open` + `seek` + `read` +
-/// `close` syscalls while preserving exact generation, durable-LSN, CRC32,
-/// and byte-for-byte equality verification.
 pub(super) struct CheckpointWalReader<'a> {
     store: &'a UnifiedStore,
     verify_after_read: bool,
@@ -733,7 +679,6 @@ impl<'a> CheckpointWalReader<'a> {
             return Ok(bytes_match);
         }
 
-        // Streaming path for records larger than 64 KiB using the already-open file handle.
         let (checksum_ok, bytes_match, truncated) = {
             let Some(open) = self.ensure_lane(lane_id, reference.generation, end)? else {
                 return Ok(false);
@@ -894,7 +839,6 @@ mod tests {
             let mut encoded = current.clone();
             if version == WAL_FILE_VERSION_V2 {
                 encoded.truncate(encoded.len() - size_of::<u32>());
-                // Version 2 has no term or ownership epoch after the type tag.
                 encoded.drain(1..1 + 2 * size_of::<u64>());
                 encoded.extend_from_slice(&crc32fast::hash(&encoded).to_le_bytes());
             }
@@ -918,8 +862,6 @@ mod tests {
         }
     }
 
-    /// A commit with too many rows for the list makes it forget the rows of
-    /// that commit's collections, however the rows are packed, and no others.
     #[test]
     fn a_large_commit_forgets_only_its_own_collections() {
         const TOO_MANY: usize = ROW_REFERENCES_MAX + 1;
@@ -984,7 +926,6 @@ mod tests {
         }
     }
 
-    /// Nobody knows which rows an unreadable commit changed.
     #[test]
     fn an_unreadable_commit_forgets_everything() {
         let mut list = WalRowReferences::default();
@@ -1107,8 +1048,6 @@ mod tests {
             cfg
         }
 
-        /// Reference oracle for M-18 B-33a sparse-checkpoint WAL references,
-        /// generation cuts, cross-lane isolation, and snapshot/reopen invariants.
         struct B33aSparseCheckpointOracle;
 
         impl B33aSparseCheckpointOracle {
@@ -1201,15 +1140,10 @@ mod tests {
 
         #[derive(Clone, Copy)]
         enum BuggyRememberMode {
-            /// Reverses generation & same-lane offset freshness ordering so an
-            /// older/lower reference overwrites a newer one.
             ReversedOrdering,
-            /// Treats offsets from different WAL lanes as one global clock.
             GlobalCrossLaneClock,
         }
 
-        /// Known-bad test double proving the B-33a oracle catches both reversed
-        /// ordering bugs and cross-lane offset-comparison bugs.
         struct BuggyWalRowReferences {
             mode: BuggyRememberMode,
             rows: HashMap<(String, EntityId), WalRowReference>,
@@ -1233,8 +1167,6 @@ mod tests {
                     if let Some(existing) = self.rows.get(&key) {
                         match self.mode {
                             BuggyRememberMode::ReversedOrdering => {
-                                // Deliberately reversed: keep the older/lower reference
-                                // and reject the newer one, or allow older to overwrite newer.
                                 let incoming_is_newer = row.reference.generation
                                     > existing.generation
                                     || (row.reference.generation == existing.generation
@@ -1245,8 +1177,6 @@ mod tests {
                                 }
                             }
                             BuggyRememberMode::GlobalCrossLaneClock => {
-                                // Deliberately buggy: compares offsets across DIFFERENT
-                                // lanes as if they shared one global monotonic clock!
                                 if existing.generation > row.reference.generation
                                     || (existing.generation == row.reference.generation
                                         && row.reference.offset < existing.offset)
@@ -1287,7 +1217,6 @@ mod tests {
                         .expect("a before remember"),
                     Decision::Continue
                 );
-                // Lock acquired strictly AFTER controlled cut-point (never held while waiting).
                 refs_a.lock().remember(batch_a, limit);
             });
 
@@ -1304,7 +1233,6 @@ mod tests {
                     Decision::Continue
                 );
                 refs_b.lock().remember(batch_b, limit);
-                // Signal completion after remember so Actor A only runs strictly after B!
                 assert_eq!(
                     actor_b
                         .arrive(Point::BeforeVisibility)
@@ -1313,8 +1241,6 @@ mod tests {
                 );
             });
 
-            // Scripted interleaving: A and B both build proofs, then B enters
-            // `WalRowReferences::remember` and finishes BEFORE stale A arrives.
             ctrl.expect_and_decide(Step::new(0, Point::ProofReady, 0), Decision::Continue)
                 .expect("a ProofReady");
             ctrl.wait_for_parked(Step::new(0, Point::BeforeRemember, 0))
@@ -1403,9 +1329,6 @@ mod tests {
                     const LIMIT: usize = 1024 * 1024;
                     let row_id = EntityId::new(7);
 
-                    // 1. Same generation, same lane: build A then B, deliver B then A via
-                    //    ChannelSimController -> B is retained, stale A is ignored, and
-                    //    recorded trace replays authoritatively.
                     {
                         let dir = tempfile::tempdir().expect("tempdir");
                         let coordinator = StoreCommitCoordinator::open(
@@ -1452,7 +1375,6 @@ mod tests {
                         )
                         .expect("oracle: same-gen reversed B then A");
 
-                        // Verify authoritative ReplaySchedule matches trace and rejects divergence.
                         let replay = ReplaySchedule::from_trace(&trace);
                         for (step, decision) in &trace.decisions {
                             assert_eq!(replay.arrive(*step), *decision);
@@ -1462,8 +1384,6 @@ mod tests {
                             .expect("B-33a trace replay must succeed");
                     }
 
-                    // 2. Across a generation cut: old generation high offset vs new generation
-                    //    low offset, testing BOTH B-then-A (reversed) and A-then-B (in-order).
                     {
                         let dir = tempfile::tempdir().expect("tempdir");
                         let coordinator = StoreCommitCoordinator::open(
@@ -1472,7 +1392,6 @@ mod tests {
                             zero_window_group_commit(),
                         )
                         .expect("open coordinator");
-                        // Pad generation 0 so A lands at a high offset (> 2 KiB).
                         for pad_id in 100..112u64 {
                             let (pad_act, _) = table_row_action("pad", pad_id, pad_id as i64, 256);
                             coordinator
@@ -1494,7 +1413,6 @@ mod tests {
                             unlisted: Unlisted::Nothing,
                         };
 
-                        // Real generation cut: truncates WAL and increments generation.
                         coordinator.truncate().expect("generation cut truncate");
 
                         let (action_b, bytes_b) = table_row_action("rows", 7, 200, 48);
@@ -1526,7 +1444,6 @@ mod tests {
                             "generation cut must invalidate old-generation proof A"
                         );
 
-                        // Reversed: new (G1, low) then old (G0, high).
                         let refs_rev = Arc::new(Mutex::new(WalRowReferences::default()));
                         let _trace = deliver_two_batches_reversed(
                             "b33a_gen_cut_reversed",
@@ -1546,7 +1463,6 @@ mod tests {
                         )
                         .expect("oracle: gen-cut reversed");
 
-                        // In-order: old (G0, high) then new (G1, low).
                         let mut refs_ord = WalRowReferences::default();
                         refs_ord.remember(batch_a_ord, LIMIT);
                         refs_ord.remember(batch_b_ord, LIMIT);
@@ -1561,9 +1477,6 @@ mod tests {
                         .expect("oracle: gen-cut ordered");
                     }
 
-                    // 3. Multi-lane safety: NEVER compare offsets across different WAL lanes
-                    //    as a global clock (lane 0 high offset followed by newer lane 1 low
-                    //    offset in the SAME generation must accept lane 1!).
                     {
                         let dir = tempfile::tempdir().expect("tempdir");
                         let coordinator = StoreCommitCoordinator::open_with_options(
@@ -1575,7 +1488,6 @@ mod tests {
                         )
                         .expect("open 2-lane coordinator");
 
-                        // Pick an EntityId whose single-action upsert stripes onto lane 1.
                         let mut lane1_id = None;
                         for candidate in 1..=64u64 {
                             let (probe_act, _) = table_row_action("rows", candidate, 1, 16);
@@ -1590,7 +1502,6 @@ mod tests {
                         let target_raw = lane1_id.expect("2-lane striping must hit lane 1");
                         let target_id = EntityId::new(target_raw);
 
-                        // Pad lane 0 heavily via multi-collection batches (always route to lane 0).
                         for pad in 0..10u64 {
                             let (p1, _) = table_row_action("pad_a", 500 + pad, pad as i64, 300);
                             let (p2, _) = table_row_action("pad_b", 600 + pad, pad as i64, 300);
@@ -1599,7 +1510,6 @@ mod tests {
                                 .expect("pad lane 0");
                         }
 
-                        // Write A for `target_id` inside a multi-collection batch -> lane 0, HIGH offset.
                         let (pad_other, _) = table_row_action("other", 999, 1, 64);
                         let (action_a, bytes_a) = table_row_action("rows", target_raw, 111, 24);
                         let batch_a_full = coordinator
@@ -1612,7 +1522,6 @@ mod tests {
                             .expect("rows ref A")
                             .reference;
 
-                        // Write newer B for `target_id` as a single action -> lane 1, LOW offset.
                         let (action_b, bytes_b) = table_row_action("rows", target_raw, 222, 36);
                         let batch_b = coordinator
                             .append_checkpoint_actions(&[action_b])
@@ -1642,9 +1551,6 @@ mod tests {
                         .expect("oracle: cross-lane must never compare offsets globally");
                     }
 
-                    // 4. End-to-end persistent runtime: hold an old MVCC snapshot across
-                    //    update + reclaim + sparse checkpoint -> release snapshot -> prune +
-                    //    update + second sparse checkpoint -> cold reopen from disk.
                     {
                         let dir = tempfile::tempdir().expect("tempdir");
                         let path = dir.path().join("b33a_snapshot_sparse.rdb");
@@ -1671,7 +1577,6 @@ mod tests {
                         rt.checkpoint().expect("baseline checkpoint");
                         let _ = take_republished_collections();
 
-                        // Hold an old snapshot before updating row id=3.
                         let (old_snap, old_guard) =
                             rt.snapshot_manager().fresh_retained_snapshot();
                         let old_rows_before = visible_rows_for_snapshot(&rt, "b33a_items", &old_snap);
@@ -1684,7 +1589,6 @@ mod tests {
                         assert_eq!(old_row3_before.4, 103);
                         assert_eq!(old_row3_before.5, "v1");
 
-                        // Perform two updates to id=3 while the old snapshot is held.
                         rt.execute_query(
                             "UPDATE b33a_items SET val = 203, tag = 'v2' WHERE id = 3",
                         )
@@ -1695,8 +1599,6 @@ mod tests {
                         )
                         .expect("upsert v3");
 
-                        // Reclaim while old snapshot is still held: intermediate dead v2 may
-                        // reclaim, while v1 MUST stay pinned for old_snap.
                         for _ in 0..4 {
                             rt.try_reclaim_history_burst_for_test();
                         }
@@ -1709,8 +1611,6 @@ mod tests {
                         )
                         .expect("oracle: no unintended republish while snapshot held");
 
-                        // Old snapshot MUST still observe exact v1 row (same EntityId, xmin,
-                        // values, and canonical record bytes) after update + reclaim + checkpoint!
                         let old_rows_after_ckpt =
                             visible_rows_for_snapshot(&rt, "b33a_items", &old_snap);
                         assert_eq!(old_rows_after_ckpt.len(), 8);
@@ -1738,7 +1638,6 @@ mod tests {
                             "superseded v1 row must carry committed xmax while still visible to old_snap"
                         );
 
-                        // Fresh current snapshot MUST observe v3 (303, 'v3') with newer EntityId/xmin.
                         let (live_snap, live_guard) =
                             rt.snapshot_manager().fresh_retained_snapshot();
                         let live_rows = visible_rows_for_snapshot(&rt, "b33a_items", &live_snap);
@@ -1752,8 +1651,6 @@ mod tests {
                         assert!(live_row3.1 > old_row3_before.1);
                         drop(live_guard);
 
-                        // Release old snapshot, prune dead history, update to v4, and verify
-                        // post-prune sparse checkpoint has ZERO mismatch / full republish!
                         drop(old_guard);
                         for _ in 0..8 {
                             rt.try_reclaim_history_burst_for_test();
@@ -1792,7 +1689,6 @@ mod tests {
                         drop(pre_reopen_guard);
                         drop(rt);
 
-                        // Cold reopen from disk: verify exact rows, bytes, and visible versions.
                         let mut reopened =
                             RedDBRuntime::with_options(options).expect("reopen runtime");
                         reopened.stop_background_tasks_for_test();
@@ -1836,8 +1732,6 @@ mod tests {
         fn m18_b33a_negative_control_reversed_ordering_and_cross_lane_clock_trip_oracle() {
             let row_id = EntityId::new(7);
 
-            // Negative control 1: same generation, same lane, reversed delivery B then A
-            // into a test double with reversed ordering MUST fail the B-33a oracle.
             {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let coordinator = StoreCommitCoordinator::open(
@@ -1874,8 +1768,6 @@ mod tests {
                 );
             }
 
-            // Negative control 2: across generation cut (old high offset vs new low offset)
-            // with reversed ordering double MUST fail with stale generation.
             {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let coordinator = StoreCommitCoordinator::open(
@@ -1917,8 +1809,6 @@ mod tests {
                 );
             }
 
-            // Negative control 3: comparing offsets across DIFFERENT WAL lanes as a global
-            // clock MUST fail the B-33a oracle when lane 1 has a lower offset than lane 0.
             {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let coordinator = StoreCommitCoordinator::open_with_options(
@@ -2105,7 +1995,6 @@ mod tests {
             let start_lsn = 4096u64;
             let lane = 0u8;
 
-            // Legacy encode + rescan path
             let encoded_actions = vec![prepared.action_bytes().to_vec()];
             let (legacy_blob, mut legacy_batch) =
                 CheckpointWalBatch::encode(tx_id, &encoded_actions, generation)
@@ -2114,7 +2003,6 @@ mod tests {
                 .relocate_on_lane(start_lsn, lane)
                 .expect("relocate legacy");
 
-            // M-15 Slice 2 preframed + precomputed path
             let mut fast_blob = Vec::new();
             let primary_offset = reddb_file::encode_preframed_tx_commit_batch_into(
                 tx_id,
@@ -2166,9 +2054,6 @@ mod tests {
         store.create_collection("rows").expect("create rows");
         let commit = store.commit.as_ref().expect("commit coordinator");
 
-        // 1. Append >128 KiB of incompressible records (spanning multiple 64 KiB
-        //    reader windows) plus one oversized record (> 64 KiB) to test both
-        //    sliding-window and direct-stream paths.
         let mut prng: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next_ascii = |len: usize| -> String {
             let mut out = String::with_capacity(len);
@@ -2210,7 +2095,6 @@ mod tests {
             "expected multi-window WAL span > 64 KiB"
         );
 
-        // Oversized record (> CHECKPOINT_WAL_WINDOW_BYTES = 64 KiB).
         let big_payload = next_ascii(90_000);
         let mut big_entity = UnifiedEntity::table_row(EntityId::new(999), "rows", 999, vec![]);
         big_entity.data = EntityData::Row(RowData::with_names(
@@ -2233,8 +2117,6 @@ mod tests {
         let big_ref = big_batch.rows[0].reference;
         commit.force_sync().expect("force sync");
 
-        // Verify both in-lock (`verify_after_read=false`) and off-lock (`true`) readers:
-        // sequential, reverse/out-of-order, oversized, wrong bytes, and bad CRC.
         for verify_after_read in [false, true] {
             let mut reader = CheckpointWalReader::new(&store, verify_after_read);
             for (reference, bytes) in &expected_rows {
@@ -2269,14 +2151,12 @@ mod tests {
                 big_record
             );
 
-            // Mutated expected bytes must return Ok(false) (not panic/accept).
             let mut wrong = expected_rows[0].1.clone();
             wrong[0] ^= 0xff;
             assert!(!reader
                 .checkpoint_row_matches(expected_rows[0].0, &wrong)
                 .expect("mismatch returns Ok(false)"));
 
-            // Corrupt checksum in reference must fail closed with InvalidData.
             let mut bad_crc = expected_rows[0].0;
             bad_crc.checksum ^= 0xdead_beef;
             let err = reader
@@ -2285,8 +2165,6 @@ mod tests {
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         }
 
-        // 2. Truncate / rotate WAL generation and verify reader rejects stale
-        //    generation cleanly AND re-opens the rotated WAL for new generation!
         let mut reader = CheckpointWalReader::new(&store, true);
         assert!(reader
             .checkpoint_row_matches(expected_rows[0].0, &expected_rows[0].1)
@@ -2299,8 +2177,6 @@ mod tests {
             "reader must reject stale WAL generation after rotation"
         );
 
-        // Append fresh row in the new generation and verify the SAME reader
-        // transparently re-opens the rotated WAL file and matches it.
         let mut fresh_entity = UnifiedEntity::table_row(EntityId::new(1001), "rows", 1001, vec![]);
         fresh_entity.data = EntityData::Row(RowData::with_names(
             vec![Value::Integer(1001), Value::Text(Arc::from("after-rotate"))],

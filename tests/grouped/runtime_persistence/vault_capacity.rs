@@ -1,19 +1,3 @@
-//! Vault capacity scale test.
-//!
-//! Lifts confidence that the dynamic-page-chain vault works for large
-//! user populations (the old fixed two-page format capped out around
-//! ~22 users). We populate a vault with thousands of users, save,
-//! reload from a fresh `Vault` handle, and verify the round-trip is
-//! byte-identical at the `VaultState` level.
-//!
-//! What this test guards against:
-//!   * Off-by-one fragment splits when ciphertext spans many pages.
-//!   * Page-id collision between the fixed header page and the
-//!     pager's dynamic allocator.
-//!   * Page-count not growing monotonically as the payload grows.
-//!   * AES-GCM tag accidentally being split across pages without
-//!     reassembly (would surface as a Decryption error).
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -27,8 +11,6 @@ use reddb::storage::engine::pager::{Pager, PagerConfig};
 
 const TEST_CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
-/// Shared scratch dir per test invocation. Bytes don't survive
-/// across runs but the directory is unique per (pid, counter).
 fn scratch_path(label: &str) -> (support::TempDataDir, std::path::PathBuf) {
     let dir = support::temp_data_dir(&format!("vault-capacity-{label}"));
     let path = dir.join("vault.rdb");
@@ -42,8 +24,6 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-/// Build a `VaultState` with `n` users — enough text to overflow the
-/// header page and force a multi-page chain even at modest counts.
 fn synth_state(n: usize) -> VaultState {
     let now = now_ms();
     let mut users = Vec::with_capacity(n);
@@ -81,8 +61,6 @@ fn synth_state(n: usize) -> VaultState {
     }
 }
 
-/// Compare two states field-by-field. Lighter than deriving Eq across
-/// the whole auth tree.
 fn assert_states_eq(a: &VaultState, b: &VaultState) {
     assert_eq!(a.bootstrapped, b.bootstrapped);
     assert_eq!(a.master_secret, b.master_secret);
@@ -102,8 +80,6 @@ fn assert_states_eq(a: &VaultState, b: &VaultState) {
         assert_eq!(l.updated_at, r.updated_at);
     }
 
-    // api_keys is HashMap-ish iteration on the way in, so compare as
-    // sorted sets to dodge ordering noise.
     let key_for = |id: &UserId, k: &ApiKey| {
         let tenant = id.tenant.clone().unwrap_or_default();
         format!("{}:{}:{}", tenant, id.username, k.key)
@@ -145,9 +121,6 @@ fn vault_round_trip_5000_users() {
         pages_after_save
     );
 
-    // Drop and re-open the pager to force on-disk rather than cached
-    // reads. This is the bit that catches "wrote it to cache, never
-    // hit the file" bugs.
     drop(vault);
     drop(pager);
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
@@ -166,21 +139,16 @@ fn vault_round_trip_5000_users() {
     );
 }
 
-/// Drive the chain through three sizes so we exercise grow → grow →
-/// shrink. The shrink leg verifies that surplus pages are returned to
-/// the freelist (page_count must not blow up unboundedly).
 #[test]
 fn vault_grows_and_shrinks_monotonically() {
     let (_dir, db_path) = scratch_path("growshrink");
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
 
-    // 1) small — fits comfortably
     let small = synth_state(10);
     vault.save(&pager, &small).unwrap();
     let pc_small = pager.page_count().unwrap();
 
-    // 2) big — forces the chain to grow
     let big = synth_state(2_000);
     vault.save(&pager, &big).unwrap();
     let pc_big = pager.page_count().unwrap();
@@ -192,17 +160,11 @@ fn vault_grows_and_shrinks_monotonically() {
     let loaded_big = vault.load(&pager).unwrap().expect("must load big state");
     assert_states_eq(&big, &loaded_big);
 
-    // 3) back down — chain pages should be freed (page_count may
-    //    stay flat because the file doesn't shrink, but the freelist
-    //    must absorb the unused ids — re-saving big shouldn't grow
-    //    the file again).
     vault.save(&pager, &small).unwrap();
     let pc_small_again = pager.page_count().unwrap();
     let loaded_small = vault.load(&pager).unwrap().expect("must load shrunk state");
     assert_states_eq(&small, &loaded_small);
 
-    // Re-save the big state. Because step 3 freed pages, this should
-    // recycle them rather than extending the file beyond pc_big.
     vault.save(&pager, &big).unwrap();
     let pc_big_again = pager.page_count().unwrap();
     assert!(
@@ -216,9 +178,6 @@ fn vault_grows_and_shrinks_monotonically() {
     );
 }
 
-/// One user — the chain should have zero data pages because the
-/// payload fits in the header alone. This is the "no chain at all"
-/// edge case the spec explicitly calls out.
 #[test]
 fn vault_single_user_fits_in_header_page() {
     let (_dir, db_path) = scratch_path("single");
@@ -229,10 +188,6 @@ fn vault_single_user_fits_in_header_page() {
     vault.save(&pager, &state).unwrap();
 
     let pages_after = pager.page_count().unwrap();
-    // A fresh store reserves the metadata/vault pages plus the ADR 0038
-    // phase-3 in-file double-write zone (DWB_ZONE_START_PAGE=3 + 64 zone
-    // pages => FIRST_ALLOCATABLE_PAGE=67). A one-user payload allocates no
-    // data pages, so page_count sits at exactly that reserved boundary.
     assert_eq!(
         pages_after, 67,
         "one-user vault should not allocate any data pages; got page_count={pages_after}"

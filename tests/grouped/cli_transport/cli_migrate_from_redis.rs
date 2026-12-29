@@ -1,7 +1,3 @@
-//! Public CLI coverage for the Redis-to-Blob-Cache migration command.
-//! These tests spawn the real `red` binary so help text, flag parsing,
-//! exit status, and JSON envelopes stay wired through main().
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;

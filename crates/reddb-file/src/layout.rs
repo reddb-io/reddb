@@ -1,17 +1,9 @@
-//! Canonical file and sidecar path derivation.
-//!
-//! These helpers are pure: they do not touch the filesystem. Runtime crates
-//! use them so filename contracts live in `reddb-file` instead of being
-//! reassembled at call sites.
-
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 pub const SUPPORT_DIR_SUFFIX: &str = "red";
 pub const UNIFIED_WAL_EXTENSION: &str = "rdb-uwal";
-/// Maximum number of parallel striped main-WAL lanes (`lane 0` through
-/// `lane MAX_WAL_LANES - 1`). Matches `AutoTuningPlan::wal_lanes` upper bound.
 pub const MAX_WAL_LANES: usize = 4;
 pub const LOGICAL_WAL_SUFFIX: &str = "logical.wal";
 pub const TEMP_EXTENSION: &str = "rdb-tmp";
@@ -46,23 +38,17 @@ pub const LOCAL_CAS_LOCK_SUFFIX: &str = "cas.lock";
 pub const EMBEDDED_WRITER_LOCK_SUFFIX: &str = "writer.lock";
 pub const LOCAL_UPLOAD_TEMP_TAG: &str = "tmp";
 
-/// Storage layout preset for tier-aware RedDB file placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[derive(Default)]
 pub enum StorageLayout {
-    /// Keep only required durability sidecars next to the data file.
     Minimal,
-    /// Default balance: shared support directory for durable metadata.
     #[default]
     Standard,
-    /// Put hot write/read artifacts into dedicated directories.
     Performance,
-    /// Enable every known dedicated tier directory.
     Max,
 }
 
-/// Optional per-toggle override applied after preset expansion.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LayoutOverrides {
@@ -73,12 +59,10 @@ pub struct LayoutOverrides {
     pub dedicated_blob_dir: Option<bool>,
     pub dedicated_temp_dir: Option<bool>,
     pub dedicated_metrics_dir: Option<bool>,
-    /// Per-log routing overrides. See [`LogRoutingOverrides`].
     #[serde(default)]
     pub logs: LogRoutingOverrides,
 }
 
-/// Where a log stream should be written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "kind", content = "path")]
 pub enum LogDestination {
@@ -88,7 +72,6 @@ pub enum LogDestination {
 }
 
 impl LogDestination {
-    /// Human-readable destination tag for status and diagnostics.
     pub fn describe(&self) -> String {
         match self {
             Self::Stderr => "stderr".to_string(),
@@ -97,7 +80,6 @@ impl LogDestination {
         }
     }
 
-    /// Returns the file path if this destination writes to a file.
     pub fn file_path(&self) -> Option<&Path> {
         match self {
             Self::File(path) => Some(path.as_path()),
@@ -106,7 +88,6 @@ impl LogDestination {
     }
 }
 
-/// Per-log destination overrides. `None` keeps the tier default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogRoutingOverrides {
@@ -114,7 +95,6 @@ pub struct LogRoutingOverrides {
     pub slow_log: Option<LogDestination>,
 }
 
-/// Fully expanded layout toggles after applying a preset and overrides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutToggles {
     pub dedicated_wal_dir: bool,
@@ -127,7 +107,6 @@ pub struct LayoutToggles {
 }
 
 impl StorageLayout {
-    /// Default audit-log destination for this tier, before any override.
     pub fn default_audit_log_in(self, support_dir: &Path) -> LogDestination {
         match self {
             Self::Performance | Self::Max => LogDestination::File(audit_log_path_in(support_dir)),
@@ -135,7 +114,6 @@ impl StorageLayout {
         }
     }
 
-    /// Default slow-query log destination for this tier, before any override.
     pub fn default_slow_log_in(self, support_dir: &Path) -> LogDestination {
         match self {
             Self::Performance | Self::Max => {
@@ -211,7 +189,6 @@ impl StorageLayout {
     }
 }
 
-/// Deterministic paths derived from a data file and expanded layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TieredLayoutPaths {
     pub data_file: PathBuf,
@@ -332,7 +309,6 @@ impl TieredLayoutPaths {
         Ok(())
     }
 
-    /// Path for a `vector.turbo` collection's `.tv` snapshot.
     pub fn turbo_snapshot_path(&self, collection: &str) -> Option<PathBuf> {
         if !self.toggles.dedicated_snapshot_dir {
             return None;
@@ -386,7 +362,6 @@ pub fn sidecar_file_name(path: &Path, extension: &str) -> String {
         .to_string()
 }
 
-/// Durable audit log inside a store's support directory.
 pub fn audit_log_path_in(support_dir: &Path) -> PathBuf {
     support_dir.join("logs").join("audit.log")
 }
@@ -396,7 +371,6 @@ pub fn support_dir_for(data_path: &Path) -> PathBuf {
     sibling_path(data_path, &format!("{file_name}.{SUPPORT_DIR_SUFFIX}"))
 }
 
-/// Live bearer grants are private control state, isolated from SQL and data snapshots.
 pub fn credential_registry_path(data_path: &Path) -> PathBuf {
     support_dir_for(data_path).join("credentials.v1")
 }
@@ -411,13 +385,6 @@ pub fn unified_wal_path_in(support_dir: &Path, data_path: &Path) -> PathBuf {
         .join(sidecar_file_name(data_path, UNIFIED_WAL_EXTENSION))
 }
 
-/// Derive the on-disk path for striped main-WAL lane `lane` from the primary
-/// lane-0 WAL path (`*.rdb-uwal` or explicit path).
-///
-/// Lane `0` always resolves to `primary_wal_path` unchanged so single-lane
-/// databases remain 100% byte- and path-compatible with existing tooling.
-/// Secondary lanes (`1..MAX_WAL_LANES`) sit alongside lane 0 with a
-/// deterministic `.lane{n}` suffix (e.g. `main.rdb-uwal.lane1`).
 pub fn unified_wal_lane_path(primary_wal_path: &Path, lane: usize) -> PathBuf {
     if lane == 0 {
         return primary_wal_path.to_path_buf();
@@ -427,8 +394,6 @@ pub fn unified_wal_lane_path(primary_wal_path: &Path, lane: usize) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Derive the atomic temporary rewrite path used when checkpoint retention
-/// compacts a WAL lane file in place.
 pub fn unified_wal_retain_temp_path(
     wal_path: &Path,
     instance_id: impl std::fmt::Display,
@@ -523,9 +488,6 @@ pub fn backup_temp_json_file_name(
     start_lsn: Option<u64>,
     end_lsn: Option<u64>,
 ) -> String {
-    // `unique` is a process-global monotonic counter so two stagings can
-    // never share a path even when `nanos` collides under coarse clock
-    // resolution or when concurrent archives stage the same LSN range.
     match (start_lsn, end_lsn) {
         (Some(start_lsn), Some(end_lsn)) => {
             format!("{prefix}-{process_id}-{start_lsn}-{end_lsn}-{nanos}-{unique}.json")
@@ -608,24 +570,12 @@ pub fn pager_shadow_sidecar_paths(_data_path: &Path) -> [PathBuf; 0] {
     []
 }
 
-/// Filenames the live layout contract no longer recognises.
-///
-/// ADR 0038 §4 phase 1 moved the pager header and the internal manifest inside
-/// the `.rdb` file, retiring `rdb-hdr` and `rdb-meta`. Nothing in the engine's
-/// read or write path may derive these paths: they exist here solely so the
-/// offline migration tool can find a legacy store, and so `Pager::open` can
-/// refuse one didactically instead of reading it silently.
-///
-/// A new artifact must never be created at any of these paths.
 pub mod retired {
     use super::path_with_dash_suffix;
     use std::path::{Path, PathBuf};
 
-    /// Retired: the pager header sidecar, now superblock copy 0/1 in-file.
     pub const PAGER_HEADER_EXTENSION_V0: &str = "rdb-hdr";
-    /// Retired: the pager metadata sidecar, now the in-file manifest zone.
     pub const PAGER_META_EXTENSION_V0: &str = "rdb-meta";
-    /// Retired: the pager double-write sidecar, now the in-file DWB zone.
     pub const PAGER_DWB_EXTENSION_V0: &str = "rdb-dwb";
 
     pub fn pager_header_path_v0(data_path: &Path) -> PathBuf {
@@ -652,9 +602,6 @@ pub mod retired {
         path_with_dash_suffix(data_path, "dwb")
     }
 
-    /// Every retired phase-1 artifact path derived from `data_path`. For a
-    /// `.rdb` data file the extension and shadow forms coincide, so the list
-    /// de-duplicates naturally at the filesystem.
     pub fn phase1_sidecar_paths(data_path: &Path) -> [PathBuf; 4] {
         [
             pager_header_path_v0(data_path),
@@ -664,15 +611,12 @@ pub mod retired {
         ]
     }
 
-    /// The first retired phase-1 sidecar that exists next to `data_path`, if
-    /// any. Drives the didactic open-time refusal and the census assertion.
     pub fn first_present_phase1_sidecar(data_path: &Path) -> Option<PathBuf> {
         phase1_sidecar_paths(data_path)
             .into_iter()
             .find(|path| path.exists())
     }
 
-    /// Every retired phase-3 DWB artifact path derived from `data_path`.
     pub fn phase3_dwb_sidecar_paths(data_path: &Path) -> [PathBuf; 2] {
         [
             pager_dwb_path_v0(data_path),
@@ -750,8 +694,6 @@ pub fn local_nfs_cas_lock_path(dest: &Path) -> PathBuf {
     dest.with_file_name(format!("{file_name}.nfs.{LOCAL_CAS_LOCK_SUFFIX}"))
 }
 
-/// Lock file that fences an embedded single-file store to one writer process
-/// for the writer's whole lifetime (see `EmbeddedRdbWriterLock`).
 pub fn embedded_writer_lock_path(data_path: &Path) -> PathBuf {
     let file_name = data_file_name(data_path);
     data_path.with_file_name(format!(".{file_name}.{EMBEDDED_WRITER_LOCK_SUFFIX}"))
@@ -788,46 +730,30 @@ pub fn primary_replica_root(data_path: &Path) -> PathBuf {
     data_path.with_extension(PRIMARY_REPLICA_ROOT_EXTENSION)
 }
 
-/// Durable term-fence file for a data node. Stored outside the `.rdb` file
-/// under `primary_replica_root` so an online rebootstrap snapshot restore can
-/// never roll back an adopted replication term.
 pub fn replication_term_path(data_path: &Path) -> PathBuf {
     primary_replica_root(data_path).join(REPLICATION_TERM_FILE_NAME)
 }
 
-/// Durable last-vote file for a data node participating in supervisor elections.
-/// Stored alongside [`replication_term_path`] outside `.rdb` so snapshot
-/// replacement never forgets a granted vote.
 pub fn election_last_vote_path(data_path: &Path) -> PathBuf {
     primary_replica_root(data_path).join(ELECTION_LAST_VOTE_FILE_NAME)
 }
 
-/// Durable monotonic commit-watermark sidecar for a witness node, placed beside
-/// its `last_vote_path`.
 pub fn witness_watermark_path(last_vote_path: &Path) -> PathBuf {
     sibling_path(last_vote_path, WITNESS_WATERMARK_FILE_NAME)
 }
 
-/// Durable control-plane consensus log for a data node, stored under
-/// `primary_replica_root` alongside the term and last-vote files so snapshot
-/// replacement never truncates committed control-plane metadata.
 pub fn control_plane_log_path(data_path: &Path) -> PathBuf {
     primary_replica_root(data_path).join(CONTROL_PLANE_LOG_FILE_NAME)
 }
 
-/// Durable control-plane consensus log sidecar for a witness node, placed
-/// beside its `last_vote_path`.
 pub fn witness_control_plane_log_path(last_vote_path: &Path) -> PathBuf {
     sibling_path(last_vote_path, CONTROL_PLANE_LOG_FILE_NAME)
 }
 
-/// Canonical supervisor-only state file paths for a witness directory
-/// (`--role witness`, zero `.rdb` database artifacts).
 pub fn witness_last_vote_path(state_dir: &Path) -> PathBuf {
     state_dir.join(ELECTION_LAST_VOTE_FILE_NAME)
 }
 
-/// Canonical durable term file inside a witness state directory.
 pub fn witness_term_path(state_dir: &Path) -> PathBuf {
     state_dir.join(REPLICATION_TERM_FILE_NAME)
 }
@@ -1177,8 +1103,6 @@ mod tests {
     #[test]
     fn retired_phase1_and_phase3_names_stay_reachable_only_for_migration_and_refusal() {
         let path = Path::new("/var/lib/reddb/main.rdb");
-        // For a `.rdb` data file the extension and shadow forms coincide,
-        // which is why a single glob catches both on a real store.
         assert_eq!(
             retired::phase1_sidecar_paths(path),
             [
@@ -1195,8 +1119,6 @@ mod tests {
                 PathBuf::from("/var/lib/reddb/main.rdb-dwb"),
             ]
         );
-        // A non-`.rdb` data file (the blob-cache L2 store) shows the two forms
-        // diverging, so both must be probed.
         let l2 = Path::new("/var/lib/reddb/main.result-cache.l2");
         assert_eq!(
             retired::pager_header_path_v0(l2),

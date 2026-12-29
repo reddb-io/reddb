@@ -1,24 +1,3 @@
-//! `red.registry` — governance metadata surface for RedDB-owned resources.
-//!
-//! Tracer slice for #648. The registry governs metadata about config
-//! resources (type/schema, mutability, sensitivity, managed status,
-//! required action/resource, evidence requirement). Values themselves
-//! live in their native stores — `red.config`, `red.vault`, the policy
-//! store; the registry only describes how those values are validated
-//! and authorized.
-//!
-//! Invariants:
-//!
-//! * The active surface returns the current version for any registered
-//!   resource.
-//! * History records every superseded version with actor, time, and a
-//!   change reason.
-//! * Entries are mutated only through this module's governance API
-//!   ([`ConfigRegistry::register`] / [`ConfigRegistry::supersede`]),
-//!   which calls into [`AuthStore::check_policy_authz`]. There is no
-//!   SQL surface — ordinary DML cannot reach these entries by
-//!   construction.
-
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -31,16 +10,12 @@ use crate::runtime::control_events::{
     Sensitivity as ControlSensitivity,
 };
 
-/// How a config resource may be changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mutability {
-    /// Fixed at registration — supersede is rejected.
     Immutable,
-    /// Mutable only via governance commands (registry API), never via DML.
     MutableViaGovernance,
 }
 
-/// Data classification of the underlying value the entry governs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sensitivity {
     Public,
@@ -49,9 +24,6 @@ pub enum Sensitivity {
     Secret,
 }
 
-/// Evidence the Control Event Ledger must capture for mutations of the
-/// underlying resource. Metadata-only is the default; `Full` includes
-/// the previous and next normalized value fingerprints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceRequirement {
     None,
@@ -59,64 +31,36 @@ pub enum EvidenceRequirement {
     Full,
 }
 
-/// A single registry entry — the governance metadata for one config
-/// resource (a config key, a vault path, a policy id, an audit surface).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigRegistryEntry {
-    /// Canonical resource id (e.g. `"red.config.audit.enabled"`).
     pub id: String,
-    /// Monotonically increasing version. Starts at 1 on register; each
-    /// `supersede` increments by one.
     pub version: u64,
-    /// Logical type of the resource — e.g. `"config_key"`, `"vault_path"`,
-    /// `"policy"`, `"audit_surface"`.
     pub resource_type: String,
-    /// Schema / value-shape description (free-form for the tracer; a
-    /// future slice can promote this to a structured schema id).
     pub schema: String,
     pub mutability: Mutability,
     pub sensitivity: Sensitivity,
-    /// `true` for operator-owned guardrail entries (managed-policy /
-    /// managed-config namespace style). `false` for ordinary entries.
     pub managed: bool,
-    /// Policy action a caller must satisfy to mutate the underlying
-    /// resource (not the registry entry itself).
     pub required_action: String,
-    /// Policy resource the action applies to.
     pub required_resource: String,
     pub evidence_requirement: EvidenceRequirement,
-    /// Display form of the principal who last wrote this entry.
     pub updated_by: String,
-    /// Unix ms when this version became active.
     pub updated_at_ms: u128,
 }
 
-/// One row of registry history — a superseded version plus the
-/// who/when/why metadata for the change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigRegistryHistoryRecord {
     pub entry: ConfigRegistryEntry,
-    /// Unix ms when the entry was superseded (i.e. when the *next*
-    /// version became active).
     pub superseded_at_ms: u128,
-    /// Display form of the principal that wrote the superseding entry.
     pub superseded_by: String,
     pub change_reason: String,
 }
 
-/// Errors surfaced by the registry's governance API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryError {
-    /// Caller failed the policy-first authorization check.
     Unauthorized { action: String, resource: String },
-    /// Lookup target does not exist.
     NotFound(String),
-    /// Tried to supersede an `Immutable` entry.
     Immutable(String),
-    /// Tried to register an id that already has an active entry.
     AlreadyRegistered(String),
-    /// The registry mutation succeeded locally, but compliance mode
-    /// required durable control-event evidence and the ledger rejected it.
     ControlEvent(String),
 }
 
@@ -137,9 +81,6 @@ impl std::fmt::Display for RegistryError {
 
 impl std::error::Error for RegistryError {}
 
-/// Draft used when calling [`ConfigRegistry::register`] or
-/// [`ConfigRegistry::supersede`]. The registry stamps `version`,
-/// `updated_by`, and `updated_at_ms` itself so callers can't forge them.
 #[derive(Debug, Clone)]
 pub struct ConfigRegistryDraft {
     pub id: String,
@@ -153,27 +94,20 @@ pub struct ConfigRegistryDraft {
     pub evidence_requirement: EvidenceRequirement,
 }
 
-/// Control-event dependencies for audited registry mutations.
 pub struct ConfigRegistryControl<'a> {
     pub ctx: &'a ControlEventCtx<'a>,
     pub ledger: &'a dyn ControlEventLedger,
     pub config: ControlEventConfig,
 }
 
-/// In-process registry. Accessed only through governance methods; never
-/// exposed as a SQL collection or wire surface.
 #[derive(Default)]
 pub struct ConfigRegistry {
     active: RwLock<HashMap<String, ConfigRegistryEntry>>,
     history: RwLock<HashMap<String, Vec<ConfigRegistryHistoryRecord>>>,
 }
 
-/// Policy action for creating a new registry entry.
 pub const ACTION_REGISTER: &str = "red.registry:register";
-/// Policy action for superseding (mutating) an existing registry entry.
 pub const ACTION_SUPERSEDE: &str = "red.registry:supersede";
-/// Resource kind used when building the [`ResourceRef`] for the
-/// authorization check.
 pub const RESOURCE_KIND: &str = "registry";
 
 impl ConfigRegistry {
@@ -181,11 +115,6 @@ impl ConfigRegistry {
         Self::default()
     }
 
-    /// Register a new entry. Returns `AlreadyRegistered` if an active
-    /// version already exists; use [`Self::supersede`] in that case.
-    ///
-    /// Authorization: `auth.check_policy_authz(actor, "red.registry:register",
-    /// registry:<id>, ctx)` must return `true`.
     pub fn register(
         &self,
         auth: &AuthStore,
@@ -261,13 +190,6 @@ impl ConfigRegistry {
         }
     }
 
-    /// Supersede the active entry for `id`. The previous version is
-    /// pushed into history with `superseded_at_ms == now_ms` and the
-    /// caller-supplied `change_reason`. Rejected if the active entry is
-    /// `Immutable`.
-    ///
-    /// Authorization: `auth.check_policy_authz(actor, "red.registry:supersede",
-    /// registry:<id>, ctx)` must return `true`.
     pub fn supersede(
         &self,
         auth: &AuthStore,
@@ -367,12 +289,10 @@ impl ConfigRegistry {
         }
     }
 
-    /// Active surface — current version for `id`, or `None`.
     pub fn get_active(&self, id: &str) -> Option<ConfigRegistryEntry> {
         self.active.read().ok().and_then(|m| m.get(id).cloned())
     }
 
-    /// All currently-active entries (id-sorted for deterministic output).
     pub fn list_active(&self) -> Vec<ConfigRegistryEntry> {
         let map = match self.active.read() {
             Ok(g) => g,
@@ -383,8 +303,6 @@ impl ConfigRegistry {
         out
     }
 
-    /// History for `id`, oldest first. Empty when the id never had a
-    /// supersede (or never existed).
     pub fn history(&self, id: &str) -> Vec<ConfigRegistryHistoryRecord> {
         self.history
             .read()
@@ -393,10 +311,6 @@ impl ConfigRegistry {
             .unwrap_or_default()
     }
 
-    /// Restore an active entry that was already accepted through a trusted
-    /// bootstrap path and persisted in internal config state. This is not a
-    /// governance mutation; it only rehydrates the process-local registry
-    /// after `system.bootstrap.completed` makes the manifest file optional.
     pub(crate) fn restore_bootstrap_entry(
         &self,
         entry: ConfigRegistryEntry,
@@ -729,12 +643,9 @@ mod tests {
 
     #[test]
     fn ordinary_user_without_registry_policy_is_denied() {
-        // Non-admin principal, no policy granting `red.registry:*` →
-        // policy-first DefaultDeny rejects the mutation.
         let store = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
         store.create_user("alice", "p", Role::Write).unwrap();
         let uid = UserId::platform("alice");
-        // Insert any policy so IAM is the authoritative path.
         store
             .put_policy(
                 Policy::from_json_str(

@@ -1,8 +1,3 @@
-//! Resumable validation of version-one append-only segment frames.
-//!
-//! Rows delivered to the callback are provisional until `complete` is true:
-//! the frame and all checksums are verified only at the end of the stream.
-
 use std::io;
 
 use zstd::stream::raw::{Decoder, Operation};
@@ -97,7 +92,6 @@ impl Checksums {
     }
 }
 
-/// A single immutable segment, read and decompressed in bounded increments.
 pub struct StreamingAppendOnlySegment<F: VfsFile> {
     file: F,
     file_len: u64,
@@ -165,7 +159,6 @@ impl<F: VfsFile> StreamingAppendOnlySegment<F> {
         })
     }
 
-    /// Metadata is trusted only after the entire frame has been verified.
     pub fn verified_metadata(&self) -> Option<(AppendOnlySegmentCodec, u64)> {
         self.complete.then(|| {
             let header = self.header.as_ref().expect("completed stream has a header");
@@ -234,8 +227,6 @@ impl<F: VfsFile> StreamingAppendOnlySegment<F> {
         Ok(())
     }
 
-    /// Read at most `file_budget` bytes and process at most `plain_budget`
-    /// decompressed bytes and `row_budget` rows during this call.
     pub fn step(
         &mut self,
         file_budget: usize,

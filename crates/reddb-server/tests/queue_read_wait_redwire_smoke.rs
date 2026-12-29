@@ -1,19 +1,3 @@
-//! Issue #917 / PRD #915 — RedWire live queue-wait end-to-end happy
-//! path.
-//!
-//! A RedWire client opens a wait on an empty queue, then a producer
-//! makes a message deliverable *after* the wait opened. The awaiting
-//! session — parked on the queue-wait registry's async wake head, with
-//! no blocking OS thread — re-probes the normal delivery path on wake
-//! and pushes a `QueueEventPush` carrying the delivered message.
-//!
-//! The delivery test runs on a **current-thread** tokio runtime on
-//! purpose: the producer (the test task) and the awaiting session task
-//! share one OS thread, so if the wait held that thread the push could
-//! never run and the test would deadlock against its own timeout. A
-//! clean pass is therefore also the AC that the session does not hold a
-//! blocking OS thread for the wait duration.
-
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream as StdTcpStream};
 use std::sync::Arc;
@@ -115,8 +99,6 @@ fn attach_policy(store: &AuthStore, principal: UserId, id: &str, statements: &st
         .unwrap();
 }
 
-/// Read one full RedWire frame off the socket: 16-byte header, then the
-/// declared payload length, then decode.
 async fn read_frame(stream: &mut TcpStream) -> Frame {
     timeout(EXCHANGE_TIMEOUT, read_frame_async(stream))
         .await
@@ -196,14 +178,10 @@ fn read_redwire_wait_function_source() -> String {
     after_sig[..=end].to_string()
 }
 
-/// Drive the anonymous handshake and return the connected, authed
-/// stream ready for the data-plane frame loop.
 async fn connect_and_handshake(addr: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
-    // Startup magic + negotiated minor version byte.
     stream.write_all(&[REDWIRE_MAGIC]).await.unwrap();
     stream.write_all(&[MAX_KNOWN_MINOR_VERSION]).await.unwrap();
-    // Hello: advertise v1 + anonymous.
     write_frame(
         &mut stream,
         &build_client_hello_frame(1, ["anonymous"], 0, Some("redwire-smoke")).expect("hello frame"),
@@ -211,7 +189,6 @@ async fn connect_and_handshake(addr: SocketAddr) -> TcpStream {
     .await;
     let ack = read_frame(&mut stream).await;
     assert_eq!(ack.kind, MessageKind::HelloAck, "expected HelloAck");
-    // AuthResponse: anonymous carries no proof.
     write_frame(
         &mut stream,
         &build_auth_response_frame(2, build_auth_response_anonymous_payload())
@@ -333,21 +310,15 @@ async fn wait_opened_then_post_open_push_is_delivered() {
 
     let mut client = connect_and_handshake(server.addr).await;
 
-    // Open the wait on the (currently empty) queue, stream_id 3.
     let open = queue_wait_open_with(77, 3, "jobs", "c1", 1, 5000);
     write_frame(&mut client, &open).await;
 
-    // Make a message deliverable AFTER the wait opened — it did not
-    // exist at open time. The producer is this (single) thread; if the
-    // session held a blocking OS thread for the wait, this push could
-    // not run and the read below would hit its timeout.
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server
         .runtime
         .execute_query("QUEUE PUSH jobs 'hello-live'")
         .expect("push");
 
-    // The push frame arrives over the session writer-drain.
     let push = read_frame(&mut client).await;
     assert_eq!(
         push.kind,
@@ -411,8 +382,6 @@ async fn native_waiters_do_not_consume_execution_workers() {
     wait_for_waiters(&server.runtime, "", "jobs", 2).await;
 
     assert_eq!(execution_limits.http_execution_workers(), 2);
-    // A waiter reads the queue once more after it has registered. It holds a
-    // worker for that read only, not while it waits.
     timeout(Duration::from_secs(1), async {
         while execution_limits.http_execution_active() != 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -470,8 +439,6 @@ async fn multiple_waiters_single_delivery_uses_normal_arbitration() {
         .expect("create group");
 
     let mut client = connect_and_handshake(server.addr).await;
-    // The server starts the deadline before the first blocking probe. Under
-    // load, give all five probes time to park before testing arbitration.
     let (wait_ms, registration) = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
         (700, Duration::from_secs(3))
     } else {
@@ -667,15 +634,6 @@ async fn authz_denial_and_tenant_scope_apply_to_redwire_wait() {
     clear_current_tenant();
 }
 
-/// Issue #919 / AC #1, #2, #4 — a wait that elapses with no deliverable
-/// message returns a distinct `QueueWaitTimeout` frame (not a
-/// `QueueEventPush`, not a `StreamError`), and the session stays
-/// responsive afterwards.
-///
-/// Runs on a **current-thread** runtime: the test task and the awaiting
-/// session task share one OS thread, so a clean pass also proves the
-/// expired wait held no blocking OS thread and released its worker —
-/// the Ping/Pong round-trip after the timeout would deadlock otherwise.
 #[tokio::test(flavor = "current_thread")]
 async fn wait_times_out_with_distinct_frame() {
     let server = start_server().await;
@@ -690,8 +648,6 @@ async fn wait_times_out_with_distinct_frame() {
 
     let mut client = connect_and_handshake(server.addr).await;
 
-    // Open a 300 ms wait on the (empty) queue, stream_id 9. No producer
-    // ever makes a message deliverable, so the budget elapses.
     let open = queue_wait_open_with(42, 9, "jobs", "c1", 1, 300);
     let started = std::time::Instant::now();
     write_frame(&mut client, &open).await;
@@ -732,9 +688,6 @@ async fn wait_times_out_with_distinct_frame() {
         "should park ~the budget before timing out, elapsed={elapsed:?}"
     );
 
-    // The session is still reading frames on this connection — Ping →
-    // Pong proves the expired wait released its worker (AC #4) and did
-    // not wedge the session loop.
     write_frame(&mut client, &build_ping_frame(43).expect("ping frame")).await;
     let pong = read_frame(&mut client).await;
     assert_eq!(
@@ -766,10 +719,6 @@ async fn wait_times_out_with_distinct_frame() {
     );
 }
 
-/// Issue #920/#922 — a server-side cancellation over the live RedWire
-/// queue-wait path is a normal wait outcome: distinct StreamError on
-/// the wire, Prometheus counter + duration sample, no audit/operator
-/// event channel involved.
 #[tokio::test(flavor = "current_thread")]
 async fn wait_cancelled_records_prometheus_counter() {
     let server = start_server().await;
@@ -820,9 +769,6 @@ async fn wait_cancelled_records_prometheus_counter() {
     server.runtime.queue_wait_registry().reset_cancelled();
 }
 
-/// Issue #922 — multiple live RedWire waiters share the registry's
-/// wake-all path. Metrics must count every waiter that resolves through
-/// delivery, not just the first waiter on the slot.
 #[tokio::test(flavor = "current_thread")]
 async fn wake_all_waiters_record_prometheus_counters() {
     let server = start_server().await;
@@ -886,10 +832,6 @@ async fn wake_all_waiters_record_prometheus_counters() {
     );
 }
 
-/// Issue #919 / AC #3 — a wait whose requested budget exceeds the
-/// server's maximum cap is rejected with an explicit `StreamError`
-/// (carrying the cap code and naming the config key), not silently
-/// shortened and never parked.
 #[tokio::test(flavor = "current_thread")]
 async fn wait_above_server_cap_is_rejected() {
     let server = start_server().await;
@@ -904,8 +846,6 @@ async fn wait_above_server_cap_is_rejected() {
 
     let mut client = connect_and_handshake(server.addr).await;
 
-    // Default cap is 60_000 ms; ask for 1 hour. The request must be
-    // refused before any parking, so the reply arrives promptly.
     let open = queue_wait_open_with(55, 11, "jobs", "c1", 1, 3_600_000);
     let started = std::time::Instant::now();
     write_frame(&mut client, &open).await;
@@ -939,18 +879,6 @@ async fn wait_above_server_cap_is_rejected() {
     );
 }
 
-/// Issue #920 AC #2/#4 — server shutdown mid-wait surfaces a distinct
-/// cancellation error to an in-flight RedWire waiter.
-///
-/// The waiter opens on an empty queue and parks. We then drive the
-/// shutdown signal the way every sibling transport's smoke test does —
-/// `QueueWaitRegistry::cancel_all()`, the sanctioned in-process analogue
-/// of a server drain (AC #4: the same cancel that wakes the synchronous
-/// condvar waiters wakes the async one). The waiter must emit a
-/// `StreamError` carrying the `queue_wait_cancelled` code — a wire
-/// outcome distinct from a `QueueEventPush` delivery and from the silent
-/// no-frame timeout — echoing the open's correlation and stream so the
-/// client pairs it with the wait it opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_shutdown_mid_wait_emits_distinct_cancellation_error() {
     let server = start_server().await;
@@ -965,13 +893,9 @@ async fn server_shutdown_mid_wait_emits_distinct_cancellation_error() {
 
     let mut client = connect_and_handshake(server.addr).await;
 
-    // Open a long wait on the empty queue — it will still be parked when
-    // the shutdown signal fires.
     let open = queue_wait_open_with(91, 4, "jobs", "c1", 1, 5000);
     write_frame(&mut client, &open).await;
 
-    // Wait for the session to register its waiter, then drive
-    // the shutdown drain through the registry.
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server.runtime.queue_wait_registry().cancel_all();
 
@@ -998,18 +922,6 @@ async fn server_shutdown_mid_wait_emits_distinct_cancellation_error() {
     );
 }
 
-/// Issue #920 AC #1/#3 — closing the connection mid-wait aborts the
-/// in-flight wait and releases its registry slot promptly, rather than
-/// stranding the waiter (and a tokio worker) until the `wait_ms`
-/// deadline.
-///
-/// Observability hook: `QueueWaitRegistry::live_waiters` counts the
-/// `Arc<Slot>` references held by parked waiters on a key. The waiter
-/// opens with a deliberately long `wait_ms`; once parked the count is 1.
-/// After the client socket is dropped, the session's frame loop hits EOF
-/// and returns, dropping the connection-scoped `JoinSet` and aborting
-/// the wait — so the count must fall back to 0 far inside the wait
-/// budget, distinct from a timeout that would only fire at the deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_close_mid_wait_releases_registry_slot() {
     let server = start_server().await;
@@ -1024,15 +936,11 @@ async fn connection_close_mid_wait_releases_registry_slot() {
 
     let mut client = connect_and_handshake(server.addr).await;
 
-    // A 30s budget: a release observed within a couple of seconds is
-    // unambiguously the connection-close abort, not the wait deadline.
     let open = queue_wait_open_with(55, 6, "jobs", "c1", 1, 30_000);
     write_frame(&mut client, &open).await;
 
     let registry = server.runtime.queue_wait_registry();
 
-    // Wait for the session to park its waiter (live_waiters → 1). The
-    // scope is the default (empty) tenant the RedWire path resolves to.
     let mut parked = false;
     for _ in 0..200 {
         if registry.live_waiters("", "jobs") == 1 {
@@ -1043,10 +951,8 @@ async fn connection_close_mid_wait_releases_registry_slot() {
     }
     assert!(parked, "waiter should be parked before we close the socket");
 
-    // Close the connection mid-wait.
     drop(client);
 
-    // The slot reference must be released well before the 30s deadline.
     let mut released = false;
     for _ in 0..300 {
         if registry.live_waiters("", "jobs") == 0 {
@@ -1061,7 +967,6 @@ async fn connection_close_mid_wait_releases_registry_slot() {
     );
 }
 
-/// Open a subscription and wait until the server confirms it.
 async fn subscribe(stream: &mut TcpStream, consumer: &str, credits: u16) {
     write_frame(stream, &queue_subscribe(consumer, credits)).await;
     let ack = read_frame(stream).await;
@@ -1085,7 +990,6 @@ fn queue_subscribe(consumer: &str, credits: u16) -> Frame {
     .expect("subscription frame")
 }
 
-/// The next frame ends the wait, and its text says why.
 async fn assert_ends_with(stream: &mut TcpStream, kind: MessageKind, reason: &str) {
     let frame = read_frame(stream).await;
     let body = String::from_utf8_lossy(&frame.payload).into_owned();
@@ -1093,8 +997,6 @@ async fn assert_ends_with(stream: &mut TcpStream, kind: MessageKind, reason: &st
     assert!(body.contains(reason), "{body}");
 }
 
-/// Exactly these messages are left for the other consumers of the group, and
-/// no refused delivery counted as an attempt.
 fn assert_left_for_others(runtime: &RedDBRuntime, expected: &[&str]) {
     let left = runtime
         .execute_query("QUEUE READ jobs GROUP workers CONSUMER other COUNT 10")
@@ -1108,7 +1010,6 @@ fn assert_left_for_others(runtime: &RedDBRuntime, expected: &[&str]) {
     }
 }
 
-/// The queue `jobs`, which alice may read, and her login.
 async fn start_server_with_reader() -> (ServerHandle, String) {
     let server = start_auth_server().await;
     for sql in [
@@ -1128,7 +1029,6 @@ async fn start_server_with_reader() -> (ServerHandle, String) {
     (server, token)
 }
 
-/// `QUEUE READ ... WAIT` of alice, on its own thread because it blocks.
 async fn sql_wait_of_alice(server: &ServerHandle) -> thread::JoinHandle<Result<usize, String>> {
     let started = wait_count(
         &server.runtime.queue_telemetry_snapshot().wait_started,
@@ -1157,7 +1057,6 @@ async fn open_waits_end_when_the_right_to_read_is_revoked() {
         server.runtime.execute_query(&sql).expect("push");
     };
 
-    // The first message uses up the only credit of this subscription.
     let mut without_credit = connect_and_handshake_bearer(server.addr, &token).await;
     subscribe(&mut without_credit, "busy", 1).await;
     push("before");
@@ -1194,7 +1093,6 @@ async fn open_waits_end_when_the_user_is_deleted() {
     subscribe(&mut subscribed, "idle", 8).await;
     let sql = sql_wait_of_alice(&server).await;
 
-    // The new alice has the same name and rights, but did not open the waits.
     store.delete_user("alice").expect("delete alice");
     store.create_user("alice", "new", Role::Write).unwrap();
     store
@@ -1267,7 +1165,6 @@ async fn a_read_only_server_delivers_nothing_to_waits() {
         assert_ends_with(stream, MessageKind::StreamError, "read_only").await;
     }
 
-    // A message that is already there stays there too.
     gate.set_read_only(false);
     server
         .runtime

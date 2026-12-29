@@ -1,14 +1,3 @@
-//! Integration test for issue #934 (PRD #930): the async HTTP edge must
-//! bound any *single* principal's concurrent in-flight requests and refuse
-//! over-cap requests with a structured `429` that a client can back off on
-//! — while leaving the global cap (total backpressure) and other principals
-//! untouched.
-//!
-//! Determinism: a per-principal cap of 1 plus a slow-inject hook (the same
-//! test hook the deadline test uses) holds one request in flight long enough
-//! to fire follow-up requests against a parked permit, so no real load race
-//! is needed.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -19,10 +8,6 @@ use std::time::Duration;
 
 use reddb::server::RedDBServer;
 
-/// Send one buffered `POST /query` carrying `Authorization: Bearer <token>`
-/// and return the full raw response text. The body is a trivial `SELECT 1`
-/// so the engine call is cheap; the slow-inject hook (not the query) is what
-/// keeps the request in flight.
 fn post_query(addr: &str, token: &str) -> String {
     let mut tcp = TcpStream::connect(addr).expect("connect");
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -55,17 +40,11 @@ fn boot(cap: usize, slow_ms: u64) -> (support::TempDbFile, String, RedDBServer) 
 
 #[test]
 fn over_cap_principal_gets_structured_429_others_unaffected_then_recovers() {
-    // cap=1 per principal; each request parks ~700ms in flight.
     let (_db, addr, server) = boot(1, 700);
 
-    // Fire request A for principal `alice` in the background; it acquires
-    // the single per-principal slot and holds it while the slow-inject
-    // sleeps inside the engine call.
     let addr_a = addr.clone();
     let a = thread::spawn(move || post_query(&addr_a, "alice-token"));
 
-    // Wait until A is actually in flight (its permit is held). One
-    // principal tracked == A occupies its slot.
     let mut in_flight = false;
     for _ in 0..200 {
         if server.principal_limiter().tracked_principals() >= 1 {
@@ -76,8 +55,6 @@ fn over_cap_principal_gets_structured_429_others_unaffected_then_recovers() {
     }
     assert!(in_flight, "request A should be in flight holding its slot");
 
-    // Request B for the SAME principal must be refused: alice is at her
-    // cap of 1. Structured 429 with Retry-After and the backoff fields.
     let b = post_query(&addr, "alice-token");
     assert!(
         b.starts_with("HTTP/1.1 429"),
@@ -96,16 +73,12 @@ fn over_cap_principal_gets_structured_429_others_unaffected_then_recovers() {
         "refusal must report the principal's limit, got: {b:?}"
     );
 
-    // Request C for a DIFFERENT principal shares no budget with alice and
-    // must be admitted (it routes normally — any non-429 from the limiter).
     let c = post_query(&addr, "bob-token");
     assert!(
         !c.starts_with("HTTP/1.1 429"),
         "a different principal must not be throttled by alice's cap, got: {c:?}"
     );
 
-    // A completes; alice's slot frees. The metric counter saw exactly the
-    // one refusal (B) — C and D were admitted, not refused.
     let _ = a.join().unwrap();
     assert_eq!(
         server.principal_limiter().rejected_total(),
@@ -113,8 +86,6 @@ fn over_cap_principal_gets_structured_429_others_unaffected_then_recovers() {
         "exactly one over-cap refusal expected"
     );
 
-    // Recovery: with alice's slot drained, a fresh alice request is
-    // admitted again (not a limiter 429).
     let d = post_query(&addr, "alice-token");
     assert!(
         !d.starts_with("HTTP/1.1 429"),
@@ -124,9 +95,6 @@ fn over_cap_principal_gets_structured_429_others_unaffected_then_recovers() {
 
 #[test]
 fn disabled_cap_admits_unlimited_concurrency_per_principal() {
-    // cap=0 disables the per-principal gate entirely; many concurrent
-    // requests for one principal all get through (bounded only by the
-    // global cap, which is the default and far above this handful).
     let (_db, addr, _server) = boot(0, 300);
 
     let mut handles = Vec::new();

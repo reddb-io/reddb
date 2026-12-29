@@ -1,11 +1,7 @@
-//! `INSERT INTO ... SELECT *` stores each value in the column that the order of
-//! the statement gives it, or it is refused (B-1150).
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 const SETUP: &[&str] = &[
-    // The columns are not in alphabetical order.
     "CREATE TABLE a (name TEXT, code TEXT, id INTEGER)",
     "INSERT INTO a (name, code, id) VALUES ('ann', 'c1', 1), ('bob', 'c2', 2)",
     "CREATE TABLE other (title TEXT, label TEXT, num INTEGER)",
@@ -55,7 +51,6 @@ fn rows(runtime: &RedDBRuntime, table: &str, columns: &[&str]) -> Vec<String> {
     rows
 }
 
-/// Runs the statement, reads the target `b` and empties it again.
 fn stored(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
     let affected = run(runtime, sql);
     let stored = rows(runtime, "b", &["x", "y", "z"]);
@@ -116,7 +111,6 @@ fn a_select_in_from_a_with_and_a_view_give_their_own_columns() {
     }
 }
 
-/// Two texts change places without any error if the order is lost.
 #[test]
 fn computed_columns_keep_their_places() {
     let runtime = runtime();
@@ -131,7 +125,6 @@ fn computed_columns_keep_their_places() {
             "{sql}"
         );
     }
-    // Each name now stands for the other column.
     assert_eq!(
         stored(
             &runtime,
@@ -167,8 +160,6 @@ fn a_union_needs_the_names_of_the_columns() {
     }
 }
 
-/// A row can have fields that the table does not declare. `*` has no place for
-/// them, and their values must not disappear.
 #[test]
 fn a_value_without_a_declared_column_is_refused_by_name() {
     let runtime = runtime();
@@ -193,7 +184,6 @@ fn a_value_without_a_declared_column_is_refused_by_name() {
             assert!(error.contains(&expected), "{sql}: {error}");
         }
         assert!(rows(&runtime, "b", &["x", "y", "z"]).is_empty());
-        // Only the rows that are copied count, and names always work.
         for sql in [
             "INSERT INTO b SELECT * FROM a WHERE id < 3",
             "INSERT INTO b SELECT name, code, id FROM a WHERE id < 3",
@@ -226,7 +216,6 @@ fn a_table_with_timestamps_and_changed_rows_can_be_copied() {
     ] {
         assert_eq!(stored(&runtime, sql), BOTH, "{sql}");
     }
-    // The target fills its own times, also when a column comes after them.
     run(
         &runtime,
         "CREATE TABLE copied (name TEXT, code TEXT, id INTEGER) WITH timestamps = true",
@@ -324,7 +313,6 @@ fn a_source_without_a_known_order_is_refused() {
         assert!(error.contains("name the columns"), "{sql}: {error}");
     }
     assert!(rows(&runtime, "b", &["x", "y", "z"]).is_empty());
-    // The way that the message names.
     assert_eq!(
         stored(&runtime, "INSERT INTO b SELECT name, code, id FROM papers"),
         ["ann|c1|1"]

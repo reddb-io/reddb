@@ -1,42 +1,9 @@
-//! Proptest strategies that emit syntactically valid Graph DSL
-//! statements (issue #99).
-//!
-//! Mirrors the layout of `sql_grammar.rs` and `migration_grammar.rs`:
-//! each strategy returns a `String` that, when fed back through
-//! `parser::parse`, must not panic. Valid-shape strategies must
-//! additionally succeed.
-//!
-//! The graph DSL surface covered here is the parser's read-only
-//! Cypher-flavoured grammar (`crates/reddb-server/src/storage/query/
-//! parser/graph.rs` + `path.rs` + `graph_commands.rs`):
-//!
-//!   - `MATCH (a:label)-[r:edge]->(b:label) [WHERE ...] RETURN ...`
-//!   - Multi-hop pattern paths `(a)-[r1]->(b)-[r2]->(c)`
-//!   - Variable-length edges `-[r*1..3]->`
-//!   - Property filters `(a:label {name: 'value'})`
-//!   - Optional WHERE inside MATCH
-//!   - `PATH FROM selector TO selector [VIA ...] [WHERE ...] [RETURN ...]`
-//!   - `GRAPH NEIGHBORHOOD/SHORTEST_PATH/TRAVERSE/...` traversals
-//!
-//! The grammar does not currently include a `CREATE NODE` /
-//! `CREATE EDGE` statement form — those operations are reached
-//! through API entry points (`CreateNodeInput`/`CreateEdgeInput`).
-//! The `create_node_attempt_stmt` / `create_edge_attempt_stmt`
-//! generators emit the *user-attempted* shapes (which the parser
-//! must Err on without panicking) so the snapshot suite can pin the
-//! error path and the property suite can confirm panic-safety.
-
 use proptest::prelude::*;
 
-/// Identifier suitable for node aliases / property names. Stays well
-/// below the `max_identifier_chars` cap.
 pub fn ident() -> impl Strategy<Value = String> {
     "id_[a-z0-9_]{0,12}".prop_map(|s| s)
 }
 
-/// Node label drawn from a small set of canonical labels recognised
-/// by `parse_node_label` plus a free-form identifier so the
-/// "forward unknown labels verbatim" path is also exercised.
 pub fn node_label() -> impl Strategy<Value = String> {
     prop_oneof![
         Just("person".to_string()),
@@ -48,8 +15,6 @@ pub fn node_label() -> impl Strategy<Value = String> {
     ]
 }
 
-/// Edge label drawn from a small set of canonical labels plus a
-/// free-form identifier. Mirrors `node_label`.
 pub fn edge_label() -> impl Strategy<Value = String> {
     prop_oneof![
         Just("HAS_SERVICE".to_string()),
@@ -61,18 +26,14 @@ pub fn edge_label() -> impl Strategy<Value = String> {
     ]
 }
 
-/// Small string literal with no embedded quotes.
 pub fn str_lit() -> impl Strategy<Value = String> {
     "[a-zA-Z0-9 ]{0,12}".prop_map(|s| format!("'{}'", s))
 }
 
-/// Small non-negative integer literal.
 pub fn int_lit() -> impl Strategy<Value = String> {
     (0u64..1000u64).prop_map(|n| n.to_string())
 }
 
-/// Property literal usable inside `{key: value}` filters and on
-/// the RHS of WHERE comparisons.
 pub fn prop_value() -> impl Strategy<Value = String> {
     prop_oneof![
         int_lit(),
@@ -82,15 +43,10 @@ pub fn prop_value() -> impl Strategy<Value = String> {
     ]
 }
 
-/// `key: value` pair for a brace-property filter.
 pub fn prop_pair() -> impl Strategy<Value = String> {
     (ident(), prop_value()).prop_map(|(k, v)| format!("{}: {}", k, v))
 }
 
-/// `{k1: v1, k2: v2, ...}` brace property filter (1..3 pairs).
-/// Property names are drawn from a numbered pool (`prop_0`,
-/// `prop_1`, …) so the parser never sees a duplicate key in the
-/// same brace.
 pub fn brace_props() -> impl Strategy<Value = String> {
     (1usize..=3usize, proptest::collection::vec(prop_value(), 3)).prop_map(|(n, vals)| {
         let pairs: Vec<String> = (0..n).map(|i| format!("prop_{}: {}", i, vals[i])).collect();
@@ -98,8 +54,6 @@ pub fn brace_props() -> impl Strategy<Value = String> {
     })
 }
 
-/// Node pattern `(alias)`, `(alias:label)`, or
-/// `(alias:label {props})`. The alias is required by the grammar.
 pub fn node_pattern() -> impl Strategy<Value = String> {
     (
         ident(),
@@ -121,9 +75,6 @@ pub fn node_pattern() -> impl Strategy<Value = String> {
         })
 }
 
-/// Edge body bracket: `[]`, `[r]`, `[:LABEL]`, `[r:LABEL]`,
-/// `[r:LABEL*1..3]`, `[*]`. The grammar requires `LBracket … RBracket`
-/// even for the unfiltered case.
 pub fn edge_body() -> impl Strategy<Value = String> {
     (
         proptest::option::of(ident()),
@@ -140,11 +91,6 @@ pub fn edge_body() -> impl Strategy<Value = String> {
                 s.push(':');
                 s.push_str(&l);
             }
-            // Variable-length edge spec. Emit either `*`, `*N`, or
-            // `*N..M` so the `parse_edge_and_node` star-handling
-            // branches are all exercised. The grammar requires
-            // `min..max` (DotDot) when both are present, with
-            // integers on both sides.
             match (min_hops, max_hops) {
                 (Some(mn), Some(mx)) => {
                     let lo = mn.min(mx);
@@ -160,7 +106,6 @@ pub fn edge_body() -> impl Strategy<Value = String> {
         })
 }
 
-/// Edge with direction: `-[…]->`, `<-[…]-`, or `-[…]-` (any).
 pub fn edge_with_direction() -> impl Strategy<Value = String> {
     (edge_body(), 0u8..3u8).prop_map(|(body, dir)| match dir {
         0 => format!("-{}->", body),
@@ -169,22 +114,13 @@ pub fn edge_with_direction() -> impl Strategy<Value = String> {
     })
 }
 
-/// `MATCH (a)-[r]->(b) RETURN a` — single-hop pattern.
-///
-/// This is the canonical valid-shape strategy: every emitted
-/// statement must parse.
 pub fn match_simple_stmt() -> impl Strategy<Value = String> {
     (node_pattern(), edge_with_direction(), node_pattern()).prop_map(|(a, e, b)| {
-        // Extract the alias of the first node so the RETURN list
-        // references something the pattern actually defined. Aliases
-        // are the substring between `(` and the next `:` / ` ` / `)`.
         let alias = first_alias(&a);
         format!("MATCH {}{}{} RETURN {}", a, e, b, alias)
     })
 }
 
-/// `MATCH (a)-[]->(b)-[]->(c) ... RETURN a` — multi-hop pattern
-/// path with 2..4 nodes (1..3 edges).
 pub fn match_pattern_path_stmt() -> impl Strategy<Value = String> {
     (
         node_pattern(),
@@ -203,8 +139,6 @@ pub fn match_pattern_path_stmt() -> impl Strategy<Value = String> {
         })
 }
 
-/// `MATCH (a)-[r]->(b) WHERE a.prop = lit RETURN a` —
-/// MATCH with an inline WHERE clause.
 pub fn match_with_where_stmt() -> impl Strategy<Value = String> {
     (
         node_pattern(),
@@ -222,8 +156,6 @@ pub fn match_with_where_stmt() -> impl Strategy<Value = String> {
         })
 }
 
-/// `PATH FROM <selector> TO <selector> [VIA […]] [LIMIT N] RETURN …`
-/// — exercises the path-query surface (`parser/path.rs`).
 pub fn path_query_stmt() -> impl Strategy<Value = String> {
     (
         str_lit(),
@@ -244,13 +176,8 @@ pub fn path_query_stmt() -> impl Strategy<Value = String> {
         })
 }
 
-/// `GRAPH NEIGHBORHOOD 'src' [DEPTH n] [DIRECTION dir]`,
-/// `GRAPH TRAVERSE 'src' [STRATEGY s] [DEPTH n] [DIRECTION dir]`,
-/// `GRAPH SHORTEST_PATH 'src' TO 'tgt' [ALGORITHM …]`,
-/// `GRAPH CENTRALITY [ALGORITHM …]`.
 pub fn graph_traversal_stmt() -> impl Strategy<Value = String> {
     prop_oneof![
-        // NEIGHBORHOOD
         (
             str_lit(),
             proptest::option::of(1u32..10),
@@ -271,7 +198,6 @@ pub fn graph_traversal_stmt() -> impl Strategy<Value = String> {
                 }
                 s
             },),
-        // TRAVERSE
         (
             str_lit(),
             proptest::option::of(any::<bool>()),
@@ -296,7 +222,6 @@ pub fn graph_traversal_stmt() -> impl Strategy<Value = String> {
                 }
                 s
             }),
-        // SHORTEST_PATH
         (str_lit(), str_lit(), proptest::option::of(0u8..2u8)).prop_map(|(src, tgt, algo)| {
             let mut s = format!("GRAPH SHORTEST_PATH {} TO {}", src, tgt);
             if let Some(a) = algo {
@@ -308,7 +233,6 @@ pub fn graph_traversal_stmt() -> impl Strategy<Value = String> {
             }
             s
         }),
-        // CENTRALITY
         proptest::option::of(0u8..3u8).prop_map(|algo| {
             let mut s = String::from("GRAPH CENTRALITY");
             if let Some(a) = algo {
@@ -324,11 +248,6 @@ pub fn graph_traversal_stmt() -> impl Strategy<Value = String> {
     ]
 }
 
-/// User-attempted `CREATE NODE` shape. The parser does not
-/// implement this form (CREATE NODE is reached through API
-/// entrypoints, not the SQL surface), so every emitted string
-/// must Err — but never panic. Used only by the panic-safety
-/// proptest, never by the valid-shape one.
 pub fn create_node_attempt_stmt() -> impl Strategy<Value = String> {
     (ident(), node_label(), proptest::option::of(brace_props())).prop_map(
         |(alias, label, props)| {
@@ -338,17 +257,11 @@ pub fn create_node_attempt_stmt() -> impl Strategy<Value = String> {
     )
 }
 
-/// User-attempted `CREATE EDGE` shape. Same caveat as
-/// [`create_node_attempt_stmt`]: parser must Err, must not panic.
 pub fn create_edge_attempt_stmt() -> impl Strategy<Value = String> {
     (ident(), ident(), edge_label())
         .prop_map(|(from, to, label)| format!("CREATE EDGE ({})-[:{}]->({})", from, to, label))
 }
 
-/// Top-level union: any of the valid-shape graph DSL strategies.
-/// `match_simple_stmt`, `match_pattern_path_stmt`,
-/// `match_with_where_stmt`, `path_query_stmt`,
-/// `graph_traversal_stmt` all emit shapes the parser accepts.
 pub fn any_valid_graph_stmt() -> impl Strategy<Value = String> {
     prop_oneof![
         match_simple_stmt(),
@@ -359,10 +272,6 @@ pub fn any_valid_graph_stmt() -> impl Strategy<Value = String> {
     ]
 }
 
-/// Helper: extract the alias of a freshly-emitted node pattern.
-/// The pattern is `(alias…)`; the alias is the substring between
-/// the leading `(` and the next character that ends the alias
-/// (`:`, ` `, or `)`).
 fn first_alias(node: &str) -> String {
     debug_assert!(node.starts_with('('));
     let body = &node[1..];

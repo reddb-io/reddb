@@ -1,20 +1,3 @@
-//! E2E tests for policy-aware direct HTTP collection endpoints (#754).
-//!
-//! Spins a real `RedDBServer` with an `AuthStore` carrying a Policy
-//! and exercises representative read/write endpoints on a real
-//! collection. The legacy role gate stays satisfied (alice is Admin
-//! so the middleware lets her through); the new policy gate then
-//! decides allow vs deny based on installed policies.
-//!
-//! These tests pin the contract of issue #754:
-//!  - HTTP collection endpoints share the `/auth/can` action vocabulary.
-//!  - Allow-granted reads/writes succeed.
-//!  - Deny-by-default-deny reads/writes return a structured 403
-//!    envelope (`action`, `resource`, `reason`) without leaking
-//!    forbidden resources.
-//!  - When IAM is inactive (no policies installed), the gate is a
-//!    no-op and existing clients keep their current behavior.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -82,9 +65,6 @@ fn http(
     body: Option<&str>,
 ) -> (u16, String) {
     let mut tcp = TcpStream::connect(addr).expect("connect");
-    // Hang guard, not a latency budget: login hashes passwords, and on a
-    // CPU-saturated host a 5 s bound expired before the reply and surfaced
-    // as status 0.
     tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(30)))
         .unwrap();
@@ -243,18 +223,11 @@ fn assert_public_policy_deny(body: &str, action: &str, collection: &str) -> Valu
     value
 }
 
-// ---------------------------------------------------------------------------
-// Legacy preservation: no policies installed → existing behavior is intact.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn no_policy_installed_legacy_behavior_preserved() {
     let h = spawn("legacy");
     create_collection(&h.addr, &h.token, "legacy_coll");
 
-    // No policy has been installed → iam_authorization_enabled() is false →
-    // the new policy gate is a no-op. Alice (Admin) reads succeed via the
-    // legacy role gate.
     let (status, body) = http(
         &h.addr,
         "GET",
@@ -265,17 +238,12 @@ fn no_policy_installed_legacy_behavior_preserved() {
     assert_eq!(status, 200, "scan should pass legacy gate; body={body}");
 }
 
-// ---------------------------------------------------------------------------
-// Allow path: a matching policy grants `select` on the collection.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn allow_policy_grants_scan_and_metadata() {
     let h = spawn("allow_read");
     create_collection(&h.addr, &h.token, "orders");
     install_collection_policy(&h.store, "p_read_orders", "allow", &["select"], "orders");
 
-    // Scan over an empty collection still returns 200.
     let (status, body) = http(
         &h.addr,
         "GET",
@@ -285,7 +253,6 @@ fn allow_policy_grants_scan_and_metadata() {
     );
     assert_eq!(status, 200, "scan allowed; body={body}");
 
-    // Catalog metadata endpoint also runs through the gate (`select`).
     let (status, body) = http(
         &h.addr,
         "GET",
@@ -296,22 +263,10 @@ fn allow_policy_grants_scan_and_metadata() {
     assert_eq!(status, 200, "metadata allowed; body={body}");
 }
 
-// ---------------------------------------------------------------------------
-// Deny path: a policy permits `select` only → an `insert` falls to
-// DefaultDeny under PolicyEnforcementMode::LegacyRbac for a Write/Admin
-// role only when the verb is not in the legacy_rbac_decision allow-set
-// for that role; under LegacyRbac mode admin would normally still
-// pass. To force a clean deny on the new gate without depending on the
-// enforcement-mode fallback, install an explicit `Deny` for the verb.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn explicit_deny_blocks_insert_with_structured_body() {
     let h = spawn("deny_insert");
     create_collection(&h.addr, &h.token, "audit");
-    // Explicit Deny on `insert` for `collection:audit` → policy gate must
-    // short-circuit even an Admin caller, since an explicit Deny wins
-    // over both Allow and the LegacyRbac fallback.
     install_collection_policy(
         &h.store,
         "p_deny_audit_insert",
@@ -329,14 +284,10 @@ fn explicit_deny_blocks_insert_with_structured_body() {
         Some(row_body),
     );
     assert_eq!(status, 403, "insert denied; body={body}");
-    // The deny body uses the shared action/resource vocabulary so the
-    // UI can render it the same way it renders `/auth/can` denies.
     assert!(body.contains("\"action\":\"insert\""), "body={body}");
     assert!(body.contains("\"kind\":\"collection\""), "body={body}");
     assert!(body.contains("\"name\":\"audit\""), "body={body}");
     assert!(body.contains("\"reason\""), "body={body}");
-    // Reason must not leak the collection name beyond the resource
-    // envelope (no other forbidden-resource enumeration).
     assert!(body.contains("\"ok\":false"), "body={body}");
 }
 
@@ -364,18 +315,12 @@ fn explicit_deny_blocks_scan_with_structured_body() {
     assert!(body.contains("\"name\":\"vault_logs\""), "body={body}");
 }
 
-// ---------------------------------------------------------------------------
-// Unknown / missing token → 401, never a leak of forbidden resources.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn unknown_token_returns_401_when_iam_active() {
     let h = spawn("unknown_token");
     create_collection(&h.addr, &h.token, "orders2");
     install_collection_policy(&h.store, "p_orders2_read", "allow", &["select"], "orders2");
 
-    // The legacy auth middleware already rejects unknown tokens with 401
-    // when require_auth=true. We assert the surface is consistent.
     let (status, _) = http(
         &h.addr,
         "GET",
@@ -385,10 +330,6 @@ fn unknown_token_returns_401_when_iam_active() {
     );
     assert_eq!(status, 401);
 }
-
-// ---------------------------------------------------------------------------
-// KV PUT/DELETE pass through the gate with `insert`/`delete` actions.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn kv_write_denied_when_policy_denies_insert() {

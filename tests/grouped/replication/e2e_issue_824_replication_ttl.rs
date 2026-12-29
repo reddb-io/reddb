@@ -1,10 +1,3 @@
-//! Issue #824 — primary-authoritative TTL expiry under replication.
-//!
-//! TTL/expiry decisions are owned by the primary. Replicas replay the
-//! primary's delete record, and their read path hides records whose
-//! absolute expiry has already passed while they are still waiting for
-//! that delete to arrive.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;

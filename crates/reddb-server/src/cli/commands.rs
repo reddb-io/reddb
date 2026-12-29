@@ -1,14 +1,5 @@
-/// RedDB command definitions.
-///
-/// Defines the command tree, Flag and Route types used by help and completion
-/// generators, and the schema for each built-in command.
 use super::types::FlagSchema;
 
-// ============================================================================
-// Help-layer types (used by help.rs and complete.rs)
-// ============================================================================
-
-/// Lightweight flag descriptor used by the help generator.
 #[derive(Debug, Clone)]
 pub struct Flag {
     pub short: Option<char>,
@@ -45,7 +36,6 @@ impl Flag {
     }
 }
 
-/// A single routable verb within a resource.
 #[derive(Debug, Clone)]
 pub struct Route {
     pub verb: &'static str,
@@ -53,11 +43,6 @@ pub struct Route {
     pub usage: &'static str,
 }
 
-// ============================================================================
-// RedDB command definitions
-// ============================================================================
-
-/// Command descriptor for a top-level RedDB command.
 pub struct CommandDef {
     pub name: &'static str,
     pub summary: &'static str,
@@ -65,7 +50,6 @@ pub struct CommandDef {
     pub flags: Vec<FlagSchema>,
 }
 
-/// Return all RedDB commands.
 pub fn all_commands() -> Vec<CommandDef> {
     vec![
     CommandDef {
@@ -297,10 +281,6 @@ pub fn all_commands() -> Vec<CommandDef> {
   ]
 }
 
-/// Build the parser schema for one top-level command.
-///
-/// This is the single argv-schema authority used by the `red` binary and the
-/// help/completion surfaces in this module.
 pub fn flags_for_command(command: Option<&str>) -> Vec<FlagSchema> {
     let mut flags = super::types::global_flags();
     if matches!(command, Some("dump")) {
@@ -324,7 +304,6 @@ pub fn flags_for_command(command: Option<&str>) -> Vec<FlagSchema> {
     flags
 }
 
-/// Return the help text for the main `red` command.
 pub fn main_help_text() -> String {
     let mut out = String::with_capacity(1024);
 
@@ -380,7 +359,6 @@ pub fn main_help_text() -> String {
     out
 }
 
-/// Return help text for a specific command.
 pub fn command_help_text(name: &str) -> Option<String> {
     let cmds = all_commands();
     let cmd = cmds.iter().find(|c| c.name == name)?;
@@ -427,10 +405,6 @@ pub fn command_help_text(name: &str) -> Option<String> {
 
     Some(out)
 }
-
-// ============================================================================
-// Per-command flag schemas
-// ============================================================================
 
 fn server_flags() -> Vec<FlagSchema> {
     vec![
@@ -990,10 +964,6 @@ fn mcp_flags() -> Vec<FlagSchema> {
             .with_description("Remote or embedded MCP connection URI; overrides REDDB_MCP_URI"),
         FlagSchema::new("token")
             .with_description("Bearer token fallback when --url has no userinfo"),
-        // MCP tools are driven by a model reading rows, documents and error
-        // strings other people wrote, so the tool list is the security
-        // boundary. Mutating and credential-bearing tools are therefore
-        // opt-in rather than on by default.
         FlagSchema::boolean("allow-write")
             .with_description("Permit tools and statements that modify data or schema"),
         FlagSchema::boolean("allow-admin")
@@ -1165,11 +1135,6 @@ fn storage_preset_flag() -> FlagSchema {
         ])
 }
 
-// ============================================================================
-// Completion data helpers
-// ============================================================================
-
-/// Return domain data for completion scripts.
 pub fn completion_domains() -> Vec<(String, Vec<String>)> {
     vec![
         ("server".to_string(), vec![]),
@@ -1201,7 +1166,6 @@ pub fn completion_domains() -> Vec<(String, Vec<String>)> {
     ]
 }
 
-/// Return global flag data for completion scripts.
 pub fn completion_global_flags() -> Vec<(&'static str, Option<char>)> {
     vec![
         ("help", Some('h')),
@@ -1252,7 +1216,6 @@ mod tests {
         let flag_names: Vec<&str> = server.flags.iter().map(|f| f.long.as_str()).collect();
         assert!(flag_names.contains(&"path"));
         assert!(flag_names.contains(&"bind"));
-        // HTTP admission and execution knobs.
         assert!(flag_names.contains(&"http-max-handlers"));
         assert!(flag_names.contains(&"http-execution-workers"));
         assert!(flag_names.contains(&"http-handler-timeout-ms"));

@@ -1,4 +1,3 @@
-//! Exercise real spill files through failure, ownership cleanup and retry.
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -254,8 +253,6 @@ fn partition_drain_merges_each_key_once_across_batches_and_residual() {
     let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
     for batch in 1..=4 {
         for key in 0..128 {
-            // Key zero is present even in the residual, and some keys are
-            // absent from alternate batches.
             if key == 0 || (key + batch) % 3 != 0 {
                 aggregation
                     .accumulate(key, CountState(batch))

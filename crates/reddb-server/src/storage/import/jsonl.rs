@@ -1,31 +1,3 @@
-//! JSONL (JSON Lines) Importer
-//!
-//! Imports data from JSONL (newline-delimited JSON) files into Store.
-//! Supports streaming import for large files.
-//!
-//! # Format
-//!
-//! Each line is a valid JSON object:
-//! ```text
-//! {"id": "1", "name": "Alice", "embedding": [0.1, 0.2, 0.3]}
-//! {"id": "2", "name": "Bob", "embedding": [0.4, 0.5, 0.6]}
-//! ```
-//!
-//! # Usage
-//!
-//! ```no_run
-//! use reddb_server::storage::{Store, import::jsonl::*};
-//! let mut store = Store::new();
-//! let importer = JsonlImporter::new(JsonlConfig {
-//!     id_field: Some("id".to_string()),
-//!     embedding_field: Some("embedding".to_string()),
-//!     batch_size: 1000,
-//!     ..Default::default()
-//! });
-//! let stats = importer.import_file("data.jsonl", &mut store)?;
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-
 use crate::storage::Store;
 use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity, VectorData};
 use reddb_types::types::Value;
@@ -35,20 +7,13 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::Arc;
 
-/// JSONL import configuration
 #[derive(Debug, Clone)]
 pub struct JsonlConfig {
-    /// Field to use as entity ID (auto-generated if None)
     pub id_field: Option<String>,
-    /// Field containing vector embedding (if any)
     pub embedding_field: Option<String>,
-    /// Collection/table name
     pub collection: String,
-    /// Number of records to process in each batch
     pub batch_size: usize,
-    /// Skip lines that fail to parse
     pub skip_errors: bool,
-    /// Maximum lines to import (None for all)
     pub max_lines: Option<usize>,
 }
 
@@ -65,36 +30,27 @@ impl Default for JsonlConfig {
     }
 }
 
-/// Import statistics
 #[derive(Debug, Clone, Default)]
 pub struct ImportStats {
-    /// Total lines processed
     pub lines_processed: usize,
-    /// Records successfully imported
     pub records_imported: usize,
-    /// Lines skipped due to errors
     pub errors_skipped: usize,
-    /// Import duration in milliseconds
     pub duration_ms: u64,
 }
 
-/// JSONL importer
 pub struct JsonlImporter {
     config: JsonlConfig,
 }
 
 impl JsonlImporter {
-    /// Create a new JSONL importer with configuration
     pub fn new(config: JsonlConfig) -> Self {
         Self { config }
     }
 
-    /// Create a default importer
     pub fn with_defaults() -> Self {
         Self::new(JsonlConfig::default())
     }
 
-    /// Import from a file path
     pub fn import_file<P: AsRef<Path>>(
         &self,
         path: P,
@@ -105,7 +61,6 @@ impl JsonlImporter {
         self.import_reader(reader, store)
     }
 
-    /// Import from any reader (for flexibility)
     pub fn import_reader<R: BufRead>(
         &self,
         reader: R,
@@ -115,7 +70,6 @@ impl JsonlImporter {
         let mut stats = ImportStats::default();
 
         for (line_num, line_result) in reader.lines().enumerate() {
-            // Check max lines limit
             if let Some(max) = self.config.max_lines {
                 if stats.lines_processed >= max {
                     break;
@@ -135,13 +89,11 @@ impl JsonlImporter {
                 }
             };
 
-            // Skip empty lines
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
 
-            // Parse JSON
             match self.parse_and_insert(&line, store) {
                 Ok(()) => {
                     stats.records_imported += 1;
@@ -160,11 +112,9 @@ impl JsonlImporter {
         Ok(stats)
     }
 
-    /// Parse a single JSON line and insert into store
     fn parse_and_insert(&self, line: &str, store: &mut Store) -> Result<(), String> {
         let json = parse_json_object(line)?;
 
-        // Extract embedding if configured
         let embedding = if let Some(ref emb_field) = self.config.embedding_field {
             json.get(emb_field).and_then(|v| {
                 if let JsonValue::Array(arr) = v {
@@ -184,10 +134,8 @@ impl JsonlImporter {
             None
         };
 
-        // Convert JSON to row data
         let mut named = HashMap::new();
         for (key, value) in &json {
-            // Skip embedding field (handled separately)
             if self
                 .config
                 .embedding_field
@@ -201,14 +149,10 @@ impl JsonlImporter {
             named.insert(key.clone(), json_to_value(value));
         }
 
-        // Generate IDs
         let entity_id = store.next_entity_id();
         let row_id = entity_id.0;
 
-        // Create entity
         let entity = if let Some(emb) = embedding {
-            // Entity with embedding - store as vector
-
             UnifiedEntity::new(
                 entity_id,
                 EntityKind::Vector {
@@ -221,7 +165,6 @@ impl JsonlImporter {
                 })),
             )
         } else {
-            // Plain row entity
             let row_data = RowData {
                 columns: Vec::new(),
                 named: Some(Box::new(named)),
@@ -245,7 +188,6 @@ impl JsonlImporter {
     }
 }
 
-/// JSONL import error
 #[derive(Debug)]
 pub enum JsonlError {
     Io(String),
@@ -263,11 +205,6 @@ impl std::fmt::Display for JsonlError {
 
 impl std::error::Error for JsonlError {}
 
-// ============================================================================
-// Simple JSON Parser (no external dependencies)
-// ============================================================================
-
-/// Simple JSON value representation
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
     Null,
@@ -278,11 +215,9 @@ pub enum JsonValue {
     Object(HashMap<String, JsonValue>),
 }
 
-/// Parse a JSON object from a string
 pub fn parse_json_object(s: &str) -> Result<HashMap<String, JsonValue>, String> {
     let mut chars = s.trim().chars().peekable();
 
-    // Expect opening brace
     match chars.next() {
         Some('{') => {}
         _ => return Err("Expected '{'".to_string()),
@@ -290,7 +225,6 @@ pub fn parse_json_object(s: &str) -> Result<HashMap<String, JsonValue>, String> 
 
     skip_whitespace(&mut chars);
 
-    // Empty object
     if chars.peek() == Some(&'}') {
         chars.next();
         return Ok(HashMap::new());
@@ -301,12 +235,10 @@ pub fn parse_json_object(s: &str) -> Result<HashMap<String, JsonValue>, String> 
     loop {
         skip_whitespace(&mut chars);
 
-        // Parse key
         let key = parse_string(&mut chars)?;
 
         skip_whitespace(&mut chars);
 
-        // Expect colon
         match chars.next() {
             Some(':') => {}
             _ => return Err("Expected ':'".to_string()),
@@ -314,14 +246,12 @@ pub fn parse_json_object(s: &str) -> Result<HashMap<String, JsonValue>, String> 
 
         skip_whitespace(&mut chars);
 
-        // Parse value
         let value = parse_value(&mut chars)?;
 
         result.insert(key, value);
 
         skip_whitespace(&mut chars);
 
-        // Check for comma or closing brace
         match chars.next() {
             Some(',') => continue,
             Some('}') => break,
@@ -339,7 +269,6 @@ fn parse_value(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonV
         Some('"') => Ok(JsonValue::String(parse_string(chars)?)),
         Some('[') => parse_array(chars),
         Some('{') => {
-            // Collect the object as a string and parse it
             let mut depth = 0;
             let mut obj_str = String::new();
             for c in chars.by_ref() {
@@ -364,7 +293,6 @@ fn parse_value(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonV
 }
 
 fn parse_string(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<String, String> {
-    // Expect opening quote
     match chars.next() {
         Some('"') => {}
         _ => return Err("Expected '\"'".to_string()),
@@ -425,7 +353,6 @@ fn parse_number(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<Json
 }
 
 fn parse_array(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonValue, String> {
-    // Expect opening bracket
     match chars.next() {
         Some('[') => {}
         _ => return Err("Expected '['".to_string()),
@@ -433,7 +360,6 @@ fn parse_array(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonV
 
     skip_whitespace(chars);
 
-    // Empty array
     if chars.peek() == Some(&']') {
         chars.next();
         return Ok(JsonValue::Array(Vec::new()));
@@ -502,7 +428,6 @@ fn skip_whitespace(chars: &mut std::iter::Peekable<std::str::Chars>) {
     }
 }
 
-/// Convert JsonValue to storage Value
 fn json_to_value(jv: &JsonValue) -> Value {
     match jv {
         JsonValue::Null => Value::Null,

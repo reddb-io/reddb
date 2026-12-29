@@ -1,15 +1,9 @@
-//! Compatibility exports for SCRAM-SHA-256 client primitives.
-//!
-//! The protocol authority and handshake drivers live in `reddb-wire`.
-
 pub use reddb_wire::redwire::scram::{hmac_sha256, sha256, xor};
 
-/// PBKDF2-HMAC-SHA256 with a fixed 32-byte derived length.
 pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iter: u32) -> [u8; 32] {
     reddb_wire::redwire::scram::salted_password(password, salt, iter)
 }
 
-/// Compute the client proof for a SCRAM exchange.
 pub fn client_proof(password: &[u8], salt: &[u8], iter: u32, auth_message: &[u8]) -> Vec<u8> {
     let salted = pbkdf2_sha256(password, salt, iter);
     let client_key = hmac_sha256(&salted, b"Client Key");
@@ -17,8 +11,6 @@ pub fn client_proof(password: &[u8], salt: &[u8], iter: u32, auth_message: &[u8]
     reddb_wire::redwire::scram::client_proof(&stored_key, auth_message, &client_key)
 }
 
-/// Verify the server's signature on the way in (proves the server
-/// also knew the verifier, prevents impersonation).
 pub fn verify_server_signature(
     password: &[u8],
     salt: &[u8],
@@ -42,11 +34,8 @@ pub fn verify_server_signature(
 mod tests {
     use super::*;
 
-    /// PBKDF2 RFC 6070 vector (single iteration) — sanity that
-    /// our hand-rolled HMAC matches the standard.
     #[test]
     fn hmac_sha256_known_vector() {
-        // RFC 4231 test case 1
         let key = [0x0bu8; 20];
         let data = b"Hi There";
         let mac = hmac_sha256(&key, data);
@@ -60,7 +49,6 @@ mod tests {
 
     #[test]
     fn pbkdf2_smoke() {
-        // Trivial roundtrip — same inputs produce same output.
         let a = pbkdf2_sha256(b"password", b"salt", 1024);
         let b = pbkdf2_sha256(b"password", b"salt", 1024);
         assert_eq!(a, b);

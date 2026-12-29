@@ -1,29 +1,3 @@
-//! Chaos: data-migration batch checkpoint resume (issue #37).
-//!
-//! Pins the contract that a `BATCH N ROWS` data migration which was
-//! interrupted between batches resumes from the persisted checkpoint
-//! and never double-applies a row.
-//!
-//! ## Why not SIGKILL?
-//!
-//! The acceptance criterion for #37 calls for a SIGKILL-based chaos
-//! drill against a 100k-row backfill. That requires subprocess
-//! management infrastructure (boot a `red` server child, kill it
-//! mid-batch, restart, re-attach) which the autonomous test loop is
-//! not set up to provide today. This test instead exercises the
-//! resume code path **in-process** by:
-//!
-//! 1. Setting up a target collection with N rows missing a column.
-//! 2. Manually writing a partial checkpoint into `red.migration.definitions`
-//!    (simulating "we crashed after batch K of N/batch").
-//! 3. Re-issuing `APPLY MIGRATION` and asserting the engine resumes
-//!    from the checkpoint without re-applying the first K batches.
-//!
-//! That verifies the apply-batched resume logic. The follow-up
-//! SIGKILL drill stays open as a separate issue once subprocess infra
-//! lands; this test guards against regressions in the resume code in
-//! the meantime.
-
 use reddb::{RedDBOptions, RedDBRuntime};
 
 fn rt() -> RedDBRuntime {
@@ -43,29 +17,8 @@ fn count_with_predicate(rt: &RedDBRuntime, table: &str, where_clause: &str) -> u
     res.result.records.len() as u64
 }
 
-// NOTE: `UPDATE … LIMIT N` is supported as of #37 follow-up — the
-// previous parser blocker that made `apply_batched` non-functional
-// was lifted. Two tests below pin the contract end-to-end:
-//
-// 1. `batched_migration_idempotent_where_clause_protects_against_replay`
-//    proves that the WHERE clause is load-bearing — even if the
-//    engine were to lose its checkpoint and re-run the UPDATE from
-//    row zero, the result stays correct.
-// 2. `apply_migration_batched_runs_to_completion_in_chunks` proves
-//    `BATCH N ROWS` actually runs to completion through multiple
-//    iterations and updates every matching row exactly once.
-
 #[test]
 fn batched_migration_idempotent_where_clause_protects_against_replay() {
-    // The on-the-wire claim from `docs/migrations/overview.md` is
-    // that batched migrations "resume on crash". The mechanism is
-    // (a) the migration's WHERE clause must filter out rows that
-    // were already updated, and (b) the engine persists a
-    // `rows_processed` checkpoint after every batch.
-    //
-    // This test pins (a): even if the engine re-runs the UPDATE
-    // from row zero (worst case after a crash with a lost
-    // checkpoint), the WHERE clause keeps the result correct.
     let rt = rt();
     rt.execute_query("CREATE TABLE replay_targets (id BIGINT, status TEXT)")
         .expect("create");
@@ -76,10 +29,6 @@ fn batched_migration_idempotent_where_clause_protects_against_replay() {
         .expect("seed");
     }
 
-    // Run the same UPDATE shape three times back-to-back — the
-    // second and third runs must not produce different counts than
-    // a single run. This is the property the migration body relies
-    // on; the test is defensive belt-and-suspenders for regressions.
     let r1 = affected_rows(
         &rt,
         "UPDATE replay_targets SET status = 'done' WHERE status = 'pending'",
@@ -102,10 +51,6 @@ fn batched_migration_idempotent_where_clause_protects_against_replay() {
 
 #[test]
 fn update_limit_caps_affected_rows() {
-    // Direct guard on the new `UPDATE ... LIMIT N` parser + executor
-    // wiring. `apply_batched` relies on this — without `LIMIT`, every
-    // batch would re-process every row. Match-first-N semantics: the
-    // engine truncates the candidate-id vec before applying.
     let rt = rt();
     rt.execute_query("CREATE TABLE limit_targets (id BIGINT, status TEXT)")
         .expect("create");
@@ -128,9 +73,6 @@ fn update_limit_caps_affected_rows() {
 
 #[test]
 fn apply_migration_batched_runs_to_completion_in_chunks() {
-    // Real APPLY MIGRATION end-to-end. 25 rows, BATCH 7 ROWS — should
-    // converge in ~4 iterations. Asserts every row is updated exactly
-    // once, no skip, no double-apply.
     let rt = rt();
     rt.execute_query("CREATE TABLE batch_targets (id BIGINT, status TEXT)")
         .expect("create");

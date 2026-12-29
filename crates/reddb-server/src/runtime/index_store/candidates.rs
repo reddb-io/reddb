@@ -1,5 +1,3 @@
-//! Owned resident index candidates and intersection workspaces.
-
 use super::*;
 use crate::storage::unified::hash_index::HashCandidates;
 use crate::{RedDBError, RedDBResult};
@@ -18,7 +16,6 @@ impl std::ops::Deref for CandidateSet {
     }
 }
 
-/// Keep the full EntityId. The old u32 TID cast could alias unrelated rows.
 pub(crate) struct CandidateBitmap {
     ids: roaring::RoaringTreemap,
     _owner: Option<Box<dyn Send + Sync>>,
@@ -39,16 +36,10 @@ impl CandidateBitmap {
     }
 }
 
-/// Minimum size ratio (`big.len() >= small.len() * 64`) before choosing
-/// verified-sorted binary search over Roaring bitmaps (`selection/README.md` §3).
 const SORTED_INTERSECT_MIN_RATIO: usize = 64;
 
-/// Maximum deduplicated small-side cardinality eligible for the stack-only
-/// 64-bucket unordered bitset intersection (`selection/README.md` §3).
 const TINY_UNORDERED_MAX_LEN: usize = 64;
 
-/// Maximum hash-bucket collision chain allowed in the 64-bucket unordered
-/// bitset intersection before falling back to Roaring bitmaps.
 const TINY_UNORDERED_MAX_CHAIN: u32 = 4;
 
 #[cfg(test)]
@@ -67,8 +58,6 @@ fn tiny_intersect_bucket(raw_id: u64) -> usize {
     (raw_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
 }
 
-/// Sort `candidates` ascending by `EntityId::raw()` and deduplicate in-place
-/// with zero heap allocation.
 fn sort_and_dedup_candidates(candidates: &mut HashCandidates) {
     let slice = candidates.as_mut_slice();
     if slice.len() <= 1 {
@@ -85,7 +74,6 @@ fn sort_and_dedup_candidates(candidates: &mut HashCandidates) {
     candidates.truncate(write);
 }
 
-/// Filter `candidates` in-place while preserving ascending sorted order.
 fn retain_candidates_in_place<F>(candidates: &mut HashCandidates, mut keep: F)
 where
     F: FnMut(usize, EntityId) -> bool,
@@ -107,13 +95,6 @@ fn is_sorted_by_raw(ids: &[EntityId]) -> bool {
     ids.windows(2).all(|pair| pair[0].raw() <= pair[1].raw())
 }
 
-/// Intersect a sorted, deduplicated small slice (`acc.len() <= 64`) against an
-/// arbitrary (possibly unsorted) `other` slice using a stack-only 64-bucket
-/// bitset directory (`512 B`, zero heap allocation).
-///
-/// Returns `true` when intersection completed in-place on `acc`, or `false`
-/// when a collision chain exceeded `TINY_UNORDERED_MAX_CHAIN` (caller falls
-/// back to Roaring bitmaps).
 fn try_tiny_unordered_intersect(acc: &mut HashCandidates, other: &[EntityId]) -> bool {
     let len = acc.len();
     debug_assert!(len <= TINY_UNORDERED_MAX_LEN);
@@ -170,8 +151,6 @@ impl IndexStore {
             .map_err(read_error)
     }
 
-    /// The caller samples before acquiring index/storage locks. Counting and
-    /// copying use the same immutable iterator while the postings are frozen.
     fn collect_candidates_from_sample<I>(&self, ids: I) -> RedDBResult<HashCandidates>
     where
         I: Iterator<Item = EntityId> + Clone,
@@ -211,8 +190,6 @@ impl IndexStore {
         I: Iterator<Item = u64> + Clone,
     {
         let count = ids.clone().count();
-        // std/hashbrown: power-of-two buckets, <=7/8 load, 8-byte value and
-        // one control byte per bucket. Include rounding, control tail/alignment.
         let bytes = count
             .checked_mul(32)
             .and_then(|n| n.checked_add(64))
@@ -241,18 +218,6 @@ impl IndexStore {
         })
     }
 
-    /// Intersect one or more admitted candidate lists, returning deduplicated
-    /// `EntityId`s sorted ascending by `EntityId::raw()`.
-    ///
-    /// Selects the cheapest exact intersection algorithm per pair (`selection/README.md` §3):
-    /// 1. Empty short-circuit if any input list is empty (zero sorting / allocation).
-    /// 2. Verified-sorted binary search when `small.len() <= big.len() / 64`
-    ///    and `big` is verified sorted on its owned slice.
-    /// 3. Stack-only 64-bucket bitset (`512 B`, zero heap allocation) when
-    ///    `small.len() <= 64` and every bucket collision chain is `<= 4`.
-    /// 4. Admitted 64-bit `RoaringTreemap` fallback for comparable large lists
-    ///    or forced collision chains, transparently switching back to paths 2/3
-    ///    if the intermediate intersection shrinks into the tiny/skewed regime.
     pub(crate) fn intersect_candidates(
         &self,
         lists: Vec<HashCandidates>,
@@ -290,9 +255,6 @@ impl IndexStore {
         let mut acc_bitmap: Option<CandidateBitmap> = None;
 
         for other in iter {
-            // If we are currently in Roaring bitmap mode, check whether the
-            // intermediate result has shrunk enough to switch back to the
-            // allocation-free sorted/tiny paths before touching a huge `other`.
             if let Some(bm) = acc_bitmap.take() {
                 if bm.is_empty() {
                     return Ok((Vec::new().into(), used_mask));
@@ -321,7 +283,6 @@ impl IndexStore {
                 return Ok((Vec::new().into(), used_mask));
             }
 
-            // Fast-Path 1: verified-sorted binary search on highly skewed slices.
             if acc.len() <= other.len() / SORTED_INTERSECT_MIN_RATIO && is_sorted_by_raw(&other) {
                 retain_candidates_in_place(&mut acc, |_, id| {
                     other.binary_search_by_key(&id.raw(), |x| x.raw()).is_ok()
@@ -334,7 +295,6 @@ impl IndexStore {
                 continue;
             }
 
-            // Fast-Path 2: stack-only 64-bucket unordered bitset for tiny sets.
             if acc.len() <= TINY_UNORDERED_MAX_LEN && try_tiny_unordered_intersect(&mut acc, &other)
             {
                 drop(other);
@@ -345,7 +305,6 @@ impl IndexStore {
                 continue;
             }
 
-            // Fast-Path 3: admitted 64-bit Roaring bitmap intersection.
             let mut bm = self.candidate_bitmap(acc)?;
             let other_bm = self.candidate_bitmap(other)?;
             bm.intersect_with(&other_bm);
@@ -371,8 +330,6 @@ impl IndexStore {
             return Ok((Vec::new().into(), used_mask));
         }
 
-        // Release oversized input reservations when intersection shrank a large
-        // starting list down to a small surviving set.
         if original_acc_len > 256 && acc.len().saturating_mul(4) <= original_acc_len {
             if let Ok(shrunk) = self.collect_candidates(acc.iter().copied()) {
                 drop(acc);
@@ -528,9 +485,6 @@ impl IndexStore {
         }
     }
 
-    /// Memory-admitted composite B-tree skip-scan lookup on the resident
-    /// [`super::SortedCompositeIndex`]. Returns `Ok(None)` when the index is
-    /// absent or the cost guardrail defers to a sequential/morsel scan.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn composite_skip_scan_candidates(
         &self,
@@ -572,11 +526,6 @@ impl IndexStore {
     }
 }
 
-/// roaring 0.11: a 16-bit container uses a geometrically grown u16 array or
-/// an 8-KiB bitmap. Budget three payload capacities for array growth/conversion
-/// and intersection scratch. Container Vec growth costs <=128 bytes/container;
-/// each high-32 partition also reserves its BTree node, minimum Vec capacity and
-/// the temporary removal-key list used by RoaringTreemap's in-place AND.
 fn bitmap_workspace_bytes(ids: &[EntityId]) -> RedDBResult<usize> {
     let mut bytes = 0usize;
     let mut start = 0;
@@ -695,7 +644,6 @@ mod tests {
     fn intersect_candidates_selects_sorted_tiny_and_bitmap_strategies_cleanly() {
         let store = IndexStore::new();
 
-        // 1. Empty short-circuit
         let (ids, strat) = store
             .intersect_candidates_strategy_for_test(vec![
                 Vec::new().into(),
@@ -705,7 +653,6 @@ mod tests {
         assert!(ids.is_empty());
         assert_eq!(strat, IntersectionStrategy::Empty);
 
-        // 2. Skewed sorted (8 vs 65,536, including duplicate on small side) -> SortedBinarySearch
         let big_sorted: Vec<EntityId> = (0..65_536u64)
             .map(|j| EntityId::new(j * 3 + (1u64 << 35)))
             .collect();
@@ -723,7 +670,6 @@ mod tests {
         assert_eq!(got.as_ref(), expected.as_slice());
         assert_eq!(strat, IntersectionStrategy::SortedBinarySearch);
 
-        // 3. Unordered big (swap-removed / reversed pair) with tiny small (<=64) -> TinyUnorderedBitset
         let mut big_unsorted = big_sorted.clone();
         big_unsorted.swap(100, 65_000);
         let expected_unsorted = bitmap_oracle(&store, &[big_unsorted.clone(), small.clone()]);
@@ -733,7 +679,6 @@ mod tests {
         assert_eq!(got.as_ref(), expected_unsorted.as_slice());
         assert_eq!(strat, IntersectionStrategy::TinyUnorderedBitset);
 
-        // 4. Forced 64-way hash collision in bucket 0 -> falls back safely to RoaringBitmap
         let forced_same_bucket: Vec<EntityId> = (0..10_000u64)
             .filter(|&x| tiny_intersect_bucket(x) == 0)
             .take(64)
@@ -749,7 +694,6 @@ mod tests {
         assert_eq!(got.as_ref(), forced_same_bucket.as_slice());
         assert_eq!(strat, IntersectionStrategy::RoaringBitmap);
 
-        // 5. Comparable large sizes (32,768 vs 65,536) -> RoaringBitmap
         let half: Vec<EntityId> = (0..32_768u64)
             .map(|j| EntityId::new(j * 6 + (1u64 << 35)))
             .collect();
@@ -760,8 +704,6 @@ mod tests {
         assert_eq!(got.as_ref(), expected_half.as_slice());
         assert_eq!(strat, IntersectionStrategy::RoaringBitmap);
 
-        // 6. 3-way hybrid: two comparable medium sets shrink to 8 IDs -> switches out of bitmap
-        //    before touching a 65,536-entry 3rd list!
         let med_a: Vec<EntityId> = (0..500u64)
             .map(|j| EntityId::new(j * 3 + (1u64 << 35)))
             .collect();
@@ -805,7 +747,6 @@ mod tests {
                 b.extend([EntityId::new(u64::MAX), EntityId::new(0), EntityId::new(0)]);
             }
             if i % 5 == 0 {
-                // High-32 bits distinct from low-32 bits (must never alias u32).
                 a.push(EntityId::new((1u64 << 32) + 7));
                 b.push(EntityId::new(7));
             }

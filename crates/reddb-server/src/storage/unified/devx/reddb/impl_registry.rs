@@ -41,8 +41,6 @@ impl RedDB {
             .unwrap_or_default()
     }
 
-    /// Every definition with this name. There is more than one while a
-    /// transaction that dropped a tree and made it again can still go back.
     pub fn tree_definitions_named(
         &self,
         collection: &str,
@@ -129,10 +127,6 @@ impl RedDB {
             .map(|arc| (**arc).clone())
     }
 
-    /// Arc-bumping variant — callers that only need read access skip
-    /// the per-call full `CollectionContract` clone. Deep clones cost
-    /// ~200-400 ns each (vec of declared columns + string allocs);
-    /// the UPDATE fast path hits this 2-3× per mutation.
     pub fn collection_contract_arc(
         &self,
         collection: &str,
@@ -142,10 +136,6 @@ impl RedDB {
             .map(std::sync::Arc::clone)
     }
 
-    /// Return (or lazily build) the in-memory contract map.
-    /// Reparses PhysicalMetadataFile JSON only once per invalidation.
-    /// Called 3× per insert (ensure_model, enforce_uniqueness, normalize_fields)
-    /// so the cache is load-bearing for insert throughput.
     pub(crate) fn contract_cache_map(
         &self,
     ) -> std::sync::Arc<
@@ -187,13 +177,6 @@ impl RedDB {
         self.collection_contract_cache.invalidate();
     }
 
-    /// Single-file artifact only: mirror the current contract set into the
-    /// store's auxiliary-metadata blob so it rides the binary dump. Without
-    /// this the contracts live only in the in-memory cache and a collection's
-    /// declared model (e.g. `kv`) is lost on reopen — recovery would re-infer
-    /// it from the stored entities and a KV collection would come back as a
-    /// table. No-op for other profiles, which persist contracts via the
-    /// metadata sidecar.
     pub(crate) fn sync_single_file_contract_blob(&self) -> Result<(), Box<dyn std::error::Error>> {
         let contracts = self.collection_contracts();
         let bytes = crate::physical::serialize_collection_contracts(&contracts);
@@ -201,9 +184,6 @@ impl RedDB {
         Ok(())
     }
 
-    /// The embedded format has no pager. Carry routing and the derived RDCC
-    /// bytes in an optional field of the snapshot's existing contract array.
-    /// Never publish the block bytes in a catalog mutation or the WAL.
     pub(super) fn embedded_snapshot_bytes(&self) -> Result<Vec<u8>, crate::storage::StoreError> {
         use crate::json::Value as Json;
         use reddb_types::encoding::base64::Base64;
@@ -212,8 +192,6 @@ impl RedDB {
         if registry.is_empty() {
             return self.store.to_binary_dump_bytes();
         }
-        // Preserve the persisted declarations, including their order. A
-        // dropped hypertable must not inherit a previous snapshot's blocks.
         let Ok(Json::Array(mut entries)) = crate::json::from_slice(&self.store.aux_metadata())
         else {
             return self.store.to_binary_dump_bytes();
@@ -254,10 +232,6 @@ impl RedDB {
         self.store.snapshot_with_catalog(Some(catalog.as_bytes()))
     }
 
-    /// Seed the in-memory contract cache from the store's auxiliary-metadata
-    /// blob (single-file artifact). Called on open so a collection's declared
-    /// model survives a restart. Does nothing when the blob is absent (older
-    /// V9 dumps) or empty.
     pub(crate) fn seed_contract_cache_from_store_aux(&self) -> std::io::Result<()> {
         let bytes = self.store().aux_metadata();
         if bytes.is_empty() {
@@ -280,9 +254,6 @@ impl RedDB {
             .into_iter()
             .map(|contract| (contract.name.clone(), std::sync::Arc::new(contract)))
             .collect();
-        // Restore the per-collection state derived from contracts (context
-        // index enablement + default TTLs) so the full collection definition —
-        // not just the declared model — survives a restart.
         let store = self.store();
         let index = store.context_index();
         if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
@@ -319,10 +290,6 @@ impl RedDB {
             return Err("database path is not available".into());
         };
 
-        // Paged contracts live in an internal record protected by the WAL.
-        // Native artifact summaries are not a complete contract representation.
-        // A definition edit must not rebuild every collection's search indexes.
-        // Retain publication serialization and the canonical atomic writer.
         let _publication = self.store.vault_publication_lock.lock();
         let mut metadata = self.load_or_bootstrap_physical_metadata(false)?;
         let result = mutator(&mut metadata);
@@ -330,8 +297,6 @@ impl RedDB {
         Ok(result)
     }
 
-    /// Supply missing system contracts during read-only boot without creating
-    /// a metadata sidecar. Runtime schema rehydration consumes this private view.
     pub(crate) fn cache_read_only_bootstrap_contract(
         &self,
         contract: crate::physical::CollectionContract,
@@ -341,7 +306,6 @@ impl RedDB {
         self.collection_contract_cache.insert(contract);
     }
 
-    /// Replace the publication and all of its table memberships in one catalog write.
     pub(crate) fn change_pg_publication(
         &self,
         name: &str,
@@ -396,7 +360,6 @@ impl RedDB {
         Ok(())
     }
 
-    /// Fence the actual embedded container before a WAL batch can refer to the new schema.
     pub(crate) fn fence_contract_capabilities(
         &self,
         required: u64,
@@ -428,9 +391,6 @@ impl RedDB {
         Ok(())
     }
 
-    /// True when `save_collection_contract` / `save_collection_contracts_batch`
-    /// already publishes full physical metadata + paged registry immediately,
-    /// so an immediate follow-up `persist_metadata()` would be a duplicate flush.
     pub(crate) fn contract_save_publishes_immediately(&self) -> bool {
         self.paged_mode
             && (self.options.storage_profile.deploy_profile
@@ -439,8 +399,6 @@ impl RedDB {
                     != crate::storage::StoragePackaging::SingleFile)
     }
 
-    /// Save multiple collection contracts in a single metadata publication
-    /// (used at boot to avoid N redundant metadata/registry fsync storms).
     pub(crate) fn save_collection_contracts_batch(
         &self,
         contracts: Vec<crate::physical::CollectionContract>,
@@ -527,8 +485,6 @@ impl RedDB {
         Ok(())
     }
 
-    /// Save a contract. The first one of a collection also stores the tenant
-    /// that creates it, however it does: with a statement or a first row.
     pub fn save_collection_contract(
         &self,
         contract: crate::physical::CollectionContract,
@@ -536,16 +492,12 @@ impl RedDB {
         let name = &contract.name;
         let saved = {
             let _publication = self.store.vault_publication_lock.lock();
-            // Old collections can have rows and no contract. Whoever writes to
-            // one now did not create it.
             let created = self.collection_contract_arc(name).is_none()
                 && self
                     .store
                     .get_collection(name)
                     .is_none_or(|rows| rows.count() == 0);
             if created {
-                // Before the contract, so that a server that stops in between
-                // leaves no collection that its creator cannot change.
                 let tenant = crate::runtime::tenant_of_new_collection(name);
                 let created_at = contract.created_at_unix_ms;
                 crate::storage::UnifiedStore::outside_deferred_capture(|| {
@@ -558,7 +510,6 @@ impl RedDB {
         Ok(saved)
     }
 
-    /// Save a contract that came from a replication record.
     pub(crate) fn save_received_contract(
         &self,
         contract: crate::physical::CollectionContract,
@@ -686,8 +637,6 @@ impl RedDB {
             manager.set_column_schema_if_empty(columns);
         }
 
-        // Existing paged files can be opened with embedded options. Their
-        // checkpoints do not encode the binary dump's auxiliary contract blob.
         if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
             && self.options.storage_profile.packaging
                 == crate::storage::StoragePackaging::SingleFile
@@ -740,7 +689,6 @@ impl RedDB {
             return Err("physical metadata operations are not allowed in read-only mode".into());
         }
         let _publication = self.store.vault_publication_lock.lock();
-        // The next collection with this name belongs to whoever creates it.
         crate::runtime::set_collection_tenant(&self.store, collection, None, 0)?;
         if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
             defaults.remove(collection);
@@ -766,19 +714,6 @@ impl RedDB {
             let Some(_) = self.path() else {
                 return Err("database path is not available".into());
             };
-            // DROP already published the native collection registry before it
-            // reaches this contract edit.  Rebuild only the small physical
-            // metadata catalogue from its last durable roots, removing the
-            // dropped root and descriptors explicitly.  Calling the generic
-            // metadata updater here used to fingerprint every row in changed
-            // internal collections (notably append-heavy red.config) while
-            // holding the publication lock, turning a tiny DROP after cold
-            // boot into work proportional to the database's history.
-            //
-            // Other collection fingerprints describe their last checkpoint,
-            // just as they do between ordinary DML and the next checkpoint;
-            // the canonical checkpoint path remains responsible for
-            // recomputing changed fingerprints.
             let previous = self.load_or_bootstrap_physical_metadata(false)?;
             let mut roots = previous.superblock.collection_roots.clone();
             roots.remove(collection);
@@ -858,13 +793,6 @@ impl RedDB {
         }
     }
 
-    /// Snapshot the live hypertable registry (specs + every chunk)
-    /// into the sidecar-serialisable form. Called from
-    /// [`persist_metadata`] so the chunk routing spine is durable on
-    /// the same metadata path as collection contracts — issue #866.
-    /// Returns an empty vec (and touches nothing) when no hypertable
-    /// has ever been declared, so non-hypertable databases pay no
-    /// persist cost.
     pub(crate) fn hypertable_registry_snapshot(&self) -> Vec<crate::physical::PhysicalHypertable> {
         let registry = self.hypertables();
         if registry.is_empty() {
@@ -904,11 +832,6 @@ impl RedDB {
             .collect()
     }
 
-    /// Rehydrate the hypertable registry from the physical metadata
-    /// sidecar at boot. Mirror of
-    /// [`load_collection_ttl_defaults_from_metadata`] — specs and
-    /// chunks are restored verbatim so bounds / routing / TTL are
-    /// identical to the pre-restart state (issue #866).
     pub(super) fn load_hypertables_from_metadata(&self, metadata: &PhysicalMetadataFile) {
         if metadata.hypertables.is_empty() {
             return;
@@ -983,19 +906,16 @@ impl RedDB {
         Ok(())
     }
 
-    /// Path to the physical metadata sidecar, if persistent.
     pub fn metadata_path(&self) -> Option<PathBuf> {
         self.path
             .as_ref()
             .map(|path| PhysicalMetadataFile::metadata_path_for(path))
     }
 
-    /// Inspect the current physical metadata view without publishing repairs.
     pub fn physical_metadata(&self) -> Option<PhysicalMetadataFile> {
         self.load_or_bootstrap_physical_metadata(false).ok()
     }
 
-    /// Physical index registry derived for the current database state.
     pub fn physical_indexes(&self) -> Vec<PhysicalIndexState> {
         let indexes = self
             .physical_metadata()
@@ -1018,7 +938,6 @@ impl RedDB {
         self.reconcile_index_states_with_native_artifacts(indexes)
     }
 
-    /// List registered named exports from the current physical metadata view.
     pub fn exports(&self) -> Vec<ExportDescriptor> {
         self.physical_metadata()
             .map(|metadata| metadata.exports)
@@ -1029,7 +948,6 @@ impl RedDB {
             .unwrap_or_default()
     }
 
-    /// List recorded snapshots from the current physical metadata view.
     pub fn snapshots(&self) -> Vec<crate::physical::SnapshotDescriptor> {
         if let Some(metadata) = self.physical_metadata() {
             if !metadata.snapshots.is_empty() {
@@ -1041,7 +959,6 @@ impl RedDB {
             .unwrap_or_default()
     }
 
-    /// List persisted named graph projections from the current physical metadata view.
     pub fn graph_projections(&self) -> Vec<PhysicalGraphProjection> {
         self.physical_metadata()
             .map(|metadata| metadata.graph_projections)
@@ -1052,14 +969,12 @@ impl RedDB {
             .unwrap_or_default()
     }
 
-    /// List graph projections declared in the catalog view.
     pub fn declared_graph_projections(&self) -> Vec<PhysicalGraphProjection> {
         self.physical_metadata()
             .map(|metadata| metadata.graph_projections)
             .unwrap_or_default()
     }
 
-    /// List graph projections currently observed in the operational view.
     pub fn operational_graph_projections(&self) -> Vec<PhysicalGraphProjection> {
         self.graph_projections()
             .into_iter()
@@ -1070,7 +985,6 @@ impl RedDB {
             .collect()
     }
 
-    /// List persisted analytics job metadata from the current physical metadata view.
     pub fn analytics_jobs(&self) -> Vec<PhysicalAnalyticsJob> {
         self.physical_metadata()
             .map(|metadata| metadata.analytics_jobs)
@@ -1081,14 +995,12 @@ impl RedDB {
             .unwrap_or_default()
     }
 
-    /// List analytics jobs declared in the catalog view.
     pub fn declared_analytics_jobs(&self) -> Vec<PhysicalAnalyticsJob> {
         self.physical_metadata()
             .map(|metadata| metadata.analytics_jobs)
             .unwrap_or_default()
     }
 
-    /// List analytics jobs currently observed in the operational view.
     pub fn operational_analytics_jobs(&self) -> Vec<PhysicalAnalyticsJob> {
         self.analytics_jobs()
             .into_iter()
@@ -1102,22 +1014,18 @@ impl RedDB {
             .collect()
     }
 
-    /// List indexes declared in the catalog view.
     pub fn declared_indexes(&self) -> Vec<PhysicalIndexState> {
         self.index_view().declared.clone()
     }
 
-    /// List indexes currently observed in the operational view.
     pub fn operational_indexes(&self) -> Vec<PhysicalIndexState> {
         self.index_view().operational.clone()
     }
 
-    /// List reconciled index status entries from the catalog snapshot.
     pub fn index_statuses(&self) -> Vec<CatalogIndexStatus> {
         self.index_view().statuses.clone()
     }
 
-    /// Resolve one index status entry from the catalog snapshot.
     pub fn index_status(&self, name: &str) -> Option<CatalogIndexStatus> {
         self.index_view()
             .statuses
@@ -1126,7 +1034,6 @@ impl RedDB {
             .cloned()
     }
 
-    /// Upsert a named graph projection in the persisted physical metadata.
     pub fn save_graph_projection(
         &self,
         name: impl Into<String>,
@@ -1180,7 +1087,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a declared graph projection as materialized in the current physical metadata.
     pub fn materialize_graph_projection(
         &self,
         name: &str,
@@ -1207,7 +1113,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a declared graph projection as materializing.
     pub fn mark_graph_projection_materializing(
         &self,
         name: &str,
@@ -1233,7 +1138,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a graph projection as failed.
     pub fn fail_graph_projection(
         &self,
         name: &str,
@@ -1259,7 +1163,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a graph projection as stale while preserving any last materialized sequence.
     pub fn mark_graph_projection_stale(
         &self,
         name: &str,
@@ -1311,7 +1214,6 @@ impl RedDB {
         }
     }
 
-    /// Declare or update analytics job metadata without marking it as executed.
     pub fn save_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -1370,7 +1272,6 @@ impl RedDB {
         })
     }
 
-    /// Record or update analytics job metadata in the persisted physical metadata.
     pub fn record_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -1424,7 +1325,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a declared analytics job as running.
     pub fn queue_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -1477,7 +1377,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a declared analytics job as running.
     pub fn start_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -1530,7 +1429,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a declared analytics job as failed.
     pub fn fail_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -1569,7 +1467,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a declared analytics job as stale.
     pub fn mark_analytics_job_stale(
         &self,
         kind: impl Into<String>,
@@ -1608,7 +1505,6 @@ impl RedDB {
         })
     }
 
-    /// Create a named export by copying the current database file, including its internal metadata.
     pub fn create_named_export(
         &self,
         name: impl Into<String>,
@@ -1666,14 +1562,11 @@ impl RedDB {
             .retain(|export| export.name != descriptor.name);
         metadata.exports.push(descriptor.clone());
         self.prune_export_registry(&mut metadata.exports);
-        // The file header counts the exports too. Written only here, the two
-        // differ and the health check fails until the next checkpoint.
         self.persist_native_physical_header(&metadata)?;
 
         Ok(descriptor)
     }
 
-    /// Enable or disable a physical index entry in the persisted registry.
     pub fn set_index_enabled(
         &self,
         name: &str,
@@ -1708,7 +1601,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a declared physical index as building in the persisted registry.
     pub fn mark_index_building(
         &self,
         name: &str,
@@ -1736,7 +1628,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a declared physical index as failed in the persisted registry.
     pub fn fail_index(
         &self,
         name: &str,
@@ -1761,7 +1652,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a declared physical index as stale in the persisted registry.
     pub fn mark_index_stale(
         &self,
         name: &str,
@@ -1790,7 +1680,6 @@ impl RedDB {
         })
     }
 
-    /// Mark a declared physical index as ready in the persisted registry.
     pub fn mark_index_ready(
         &self,
         name: &str,
@@ -1798,7 +1687,6 @@ impl RedDB {
         self.warmup_index(name)
     }
 
-    /// Mark a physical index as warmed up/refreshed in the persisted registry.
     pub fn warmup_index(
         &self,
         name: &str,
@@ -1848,7 +1736,6 @@ impl RedDB {
         })
     }
 
-    /// Rebuild physical index metadata from the current catalog, optionally restricted to one collection.
     pub fn rebuild_index_registry(
         &self,
         collection: Option<&str>,

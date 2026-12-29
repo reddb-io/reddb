@@ -14,8 +14,6 @@ pub(super) fn materialize_graph_with_projection(
     Ok(graph)
 }
 
-/// Resolve properties from one visible, RLS-admitted version. Exact logical IDs
-/// take precedence over labels, matching the topology resolver's public contract.
 pub(super) fn resolve_graph_node_properties(
     runtime: &RedDBRuntime,
     source: &str,
@@ -144,12 +142,6 @@ pub(super) fn ensure_graph_node(graph: &GraphStore, id: &str) -> RedDBResult<()>
     }
 }
 
-/// Resolve a user-supplied graph node reference to its canonical entity id.
-///
-/// Accepts either a numeric entity id (e.g. `"177"`) — returned as-is when the
-/// node exists — or a node label (e.g. `"cinderella"`) resolved via the label
-/// secondary index. Errors when the label resolves to more than one node, so
-/// callers can fall back to the numeric id form.
 pub(super) fn resolve_graph_node_id(graph: &GraphStore, input: &str) -> RedDBResult<String> {
     if graph.has_node(input) {
         return Ok(input.to_string());
@@ -418,8 +410,6 @@ pub(super) fn push_runtime_edge(
     }
 }
 
-/// The path with the smallest sum of weights in any direction, also with
-/// negative weights.
 pub(super) fn bellman_ford_runtime(
     graph: &GraphStore,
     source: &str,
@@ -572,10 +562,6 @@ pub(super) fn top_runtime_scores(
         .collect()
 }
 
-/// Normalise a user-supplied node-type token to its canonical lower-snake-case
-/// form. Pentest-flavoured aliases (`tech`, `cert`) are kept as a courtesy
-/// but the result is just a label string the caller can intern into the
-/// [`crate::storage::engine::graph_store::LabelRegistry`].
 pub(super) fn graph_node_label(input: &str) -> String {
     let token = normalize_graph_token(input);
     match token.as_str() {
@@ -583,13 +569,11 @@ pub(super) fn graph_node_label(input: &str) -> String {
         | "user" | "domain" | "certificate" => token,
         "tech" => "technology".to_string(),
         "cert" => "certificate".to_string(),
-        // Unknown token: pass through so callers can register new labels.
         _ if !token.is_empty() => token,
         _ => "endpoint".to_string(),
     }
 }
 
-/// Edge-label counterpart to [`graph_node_label`].
 pub(super) fn graph_edge_label(input: &str) -> String {
     let token = normalize_graph_token(input);
     match token.as_str() {

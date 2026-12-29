@@ -1,43 +1,20 @@
-//! ASK planner-first typed plan (ADR 0068, issue #1747).
-//!
-//! The planner runs *after* the deterministic AskPipeline funnel has
-//! narrowed the schema slice (candidate collections + columns + scores).
-//! The narrowed slice — never the raw catalog — is the only schema the
-//! planner LLM ever sees. The model emits a **typed plan** whose `query`
-//! step carries a read-only RQL candidate; the candidate is re-validated
-//! through the production parser and the read-only classifier
-//! ([`super::ask_rql_planner`]) before it can execute.
-//!
-//! This module is pure: it holds the plan types, the JSON plan parser, the
-//! narrowed-slice prompt builder, and the routing/refusal decision. The LLM
-//! transport, auto-execution, and synthesis live in the orchestrator
-//! ([`super::super::impl_search`]). The [`PlannerModel`] closure seam lets
-//! the routing/refusal logic be unit-tested without any HTTP round-trip.
-
 use std::collections::BTreeSet;
 
 use crate::api::{RedDBError, RedDBResult};
-/// Typed calls and phases from the protocol-neutral RedDB tool registry.
 pub use crate::runtime::agent_tools::{QueryPhase, RedToolCall as PlannerToolCall};
 
 use super::ask_rql_planner::{validate_candidate, CandidateDisposition, ValidatedCandidate};
 
 pub const ASK_PLANNER_SYSTEM_PROMPT: &str = include_str!("prompts/ask_planner.txt");
 
-/// The intent the planner routes a question to (ADR 0068 §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AskIntent {
-    /// "what happened to passport 123?" — generate read-only RQL over the
-    /// full read-only surface, auto-execute, synthesize over the rows.
     Factual,
-    /// "summarise yesterday's incidents" — retrieval-RAG cited answer.
     Synthesis,
-    /// "how would I capture events into a queue?" — suggestion envelope.
     HowTo,
 }
 
 impl AskIntent {
-    /// Canonical lowercase label (audit / plan summary).
     pub fn as_str(&self) -> &'static str {
         match self {
             AskIntent::Factual => "factual",
@@ -56,7 +33,6 @@ impl AskIntent {
     }
 }
 
-/// A single funnel-narrowed candidate collection with its retrieval score.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoredCollection {
     pub collection: String,
@@ -64,15 +40,12 @@ pub struct ScoredCollection {
     pub columns: Vec<String>,
 }
 
-/// The funnel-narrowed schema slice handed to the planner. This is the
-/// *only* schema the model sees — the raw catalog never reaches it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NarrowedSlice {
     pub collections: Vec<ScoredCollection>,
 }
 
 impl NarrowedSlice {
-    /// Collection names in the slice, in narrowed order.
     pub fn collection_names(&self) -> Vec<&str> {
         self.collections
             .iter()
@@ -80,70 +53,42 @@ impl NarrowedSlice {
             .collect()
     }
 
-    /// The funnel grounded nothing: no candidate collection survived the
-    /// narrowing. An empty slice must never reach the planner LLM — grounding
-    /// failure is answered honestly, not by inventing a query over `(none)`.
     pub fn is_empty(&self) -> bool {
         self.collections.is_empty()
     }
 }
 
-/// One bounded metadata result returned to the next planner round. Tool
-/// output is untrusted database content and is rendered as JSON data in the
-/// prompt, never as instructions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannerObservation {
     pub call: PlannerToolCall,
     pub output: String,
 }
 
-/// A raw suggested statement the planner emitted for a how-to question,
-/// before parser validation. `rql` is the candidate statement text exactly as
-/// the model produced it; it is never trusted until it passes the parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawSuggestion {
     pub rql: String,
     pub rationale: String,
 }
 
-/// A parser-validated suggested statement in the how-to envelope. It carries
-/// the `mutating` flag and canonical statement kind and is **advisory only**:
-/// suggested statements — including mutating/DDL ones — are NEVER executed by
-/// ASK. A future apply-command consumes this envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuggestedStatement {
-    /// The candidate RQL, trimmed, exactly as it parsed.
     pub rql: String,
-    /// True when the statement writes / drops / alters / otherwise mutates
-    /// state (or is any non-read-only kind). Advisory — never a licence to run.
     pub mutating: bool,
-    /// Canonical statement-type label (`select`, `insert`, `create_queue`, …).
     pub statement_type: &'static str,
-    /// Why the planner suggested this statement.
     pub rationale: String,
 }
 
-/// The typed plan the planner LLM emits, before candidate validation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AskPlan {
     pub intent: AskIntent,
-    /// The `query` step's read-only RQL candidate (factual intent).
     pub query: Option<String>,
-    /// Optional typed tool call. Factual plans must carry exactly one of
-    /// `query` (legacy-compatible) or `tool`.
     pub tool: Option<PlannerToolCall>,
-    /// The natural-language answer explaining the approach (how-to intent).
-    /// Empty for the factual/synthesis paths, which synthesize their answer.
     pub answer: String,
-    /// The how-to suggestion: raw statements before parser validation. Each is
-    /// re-validated through the production parser by [`route_plan`].
     pub suggestion: Vec<RawSuggestion>,
-    /// Model rationale / self-critique, surfaced to plan summary + audit.
     pub rationale: String,
 }
 
 impl AskPlan {
-    /// A short, single-line plan summary for the audit row.
     pub fn summary(&self) -> String {
         let mut out = format!("intent={}", self.intent.as_str());
         if let Some(query) = &self.query {
@@ -158,16 +103,9 @@ impl AskPlan {
     }
 }
 
-/// Validate each suggested statement through the production parser, **dropping**
-/// any that do not parse (unparseable model output is never returned raw), and
-/// flag each read-only vs mutating. Mutating/DDL statements are kept in the
-/// envelope — so a future apply-command can consume them — but ASK never runs
-/// them; this function only classifies, it never executes.
 pub fn validate_suggestions(raw: &[RawSuggestion]) -> Vec<SuggestedStatement> {
     let mut out = Vec::new();
     for item in raw {
-        // A candidate that fails the production parser is dropped, never
-        // returned raw. The suggestion is advisory regardless of disposition.
         if let Ok(candidate) = validate_candidate(&item.rql) {
             out.push(SuggestedStatement {
                 mutating: !candidate.is_read_only(),
@@ -180,12 +118,6 @@ pub fn validate_suggestions(raw: &[RawSuggestion]) -> Vec<SuggestedStatement> {
     out
 }
 
-/// A model that turns a planner prompt into a typed-plan JSON document.
-///
-/// The blanket impl over `Fn(&str) -> RedDBResult<String>` lets callers
-/// pass a closure wrapping the configured planner provider (production) or
-/// a canned string (tests / mock model) without a bespoke type — this is
-/// the closure-model seam the routing/refusal unit tests use.
 pub trait PlannerModel {
     fn plan(&self, prompt: &str) -> RedDBResult<String>;
 }
@@ -199,9 +131,6 @@ where
     }
 }
 
-/// Structured model seam used by production providers and deterministic
-/// harnesses. It mirrors RedCode's model boundary: the runner owns the
-/// transcript and tools, while the adapter only performs one model turn.
 pub trait PlannerChatModel {
     fn chat(
         &self,
@@ -226,7 +155,6 @@ where
     }
 }
 
-/// Typed registry shared by every ASK provider adapter.
 pub fn ask_tool_definitions() -> Vec<crate::ai::AiToolDefinition> {
     crate::runtime::agent_tools::definitions(crate::runtime::agent_tools::ToolSurface::Ask)
         .into_iter()
@@ -238,41 +166,29 @@ pub fn ask_tool_definitions() -> Vec<crate::ai::AiToolDefinition> {
         .collect()
 }
 
-/// How the planner routed a plan after candidate validation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlanRouting {
-    /// Factual intent with a validated **read-only** candidate ready to
-    /// auto-execute under the caller's EffectiveScope.
     Execute {
         candidate: ValidatedCandidate,
         params: Vec<crate::json::Value>,
         purpose: String,
     },
-    /// A bounded metadata call whose result is fed into a later planner
-    /// round. The orchestrator charges the step before executing it.
-    UseTool { call: PlannerToolCall },
-    /// Factual intent whose candidate is **mutating** — a structured
-    /// refusal. Mutating candidates are never executed under any flag; the
-    /// suggestion envelope arrives in a later slice.
+    UseTool {
+        call: PlannerToolCall,
+    },
     RefuseMutating {
         statement_type: &'static str,
         rql: String,
     },
-    /// How-to intent: an advisory suggestion envelope. `answer` explains the
-    /// approach in natural language; `suggestion` carries the parser-validated
-    /// statements, each flagged `mutating`, plus their rationale. Suggested
-    /// statements — including mutating/DDL ones — are NEVER executed; a future
-    /// apply-command consumes this envelope.
     Suggest {
         answer: String,
         suggestion: Vec<SuggestedStatement>,
     },
-    /// A remaining non-factual intent (synthesis). The orchestrator decides
-    /// the fallback (retrieval-RAG cited answer).
-    Unsupported { intent: AskIntent },
+    Unsupported {
+        intent: AskIntent,
+    },
 }
 
-/// A planner pass: the prompt sent, the parsed plan, and the routing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedRoute {
     pub prompt: String,
@@ -280,16 +196,10 @@ pub struct PlannedRoute {
     pub routing: PlanRouting,
 }
 
-/// Assemble the planner prompt from *only* the narrowed slice. A catalog
-/// with many collections never reaches the model raw: the slice is the
-/// anti-drowning gate (ADR 0068 §1).
 pub fn build_planner_prompt(question: &str, slice: &NarrowedSlice) -> String {
     build_planner_prompt_with_observations(question, slice, &[])
 }
 
-/// Build a planner prompt for one bounded agent round. Previous metadata
-/// observations are included as JSON data so the model can discover schema
-/// before producing the terminal read-only query.
 pub fn build_planner_prompt_with_observations(
     question: &str,
     slice: &NarrowedSlice,
@@ -368,8 +278,6 @@ fn build_planner_prompt_for_round(
     prompt
 }
 
-/// Parse the planner model's output into a typed plan. Tolerates code
-/// fences and surrounding prose by extracting the outermost JSON object.
 pub fn parse_plan(raw: &str) -> RedDBResult<AskPlan> {
     let json = extract_json_object(raw)
         .ok_or_else(|| RedDBError::Query("ASK planner returned no JSON plan object".to_string()))?;
@@ -459,10 +367,6 @@ fn parse_native_tool_call(call: &crate::ai::AiToolCall) -> RedDBResult<PlannerTo
     )
 }
 
-/// Read the `suggestion` array of a how-to plan into raw statements. Each item
-/// may be a bare RQL string or a `{ "rql": "...", "rationale": "..." }` object;
-/// items without any statement text are skipped. Parser validation happens
-/// later in [`validate_suggestions`], not here.
 fn parse_suggestions(items: &[crate::json::Value]) -> Vec<RawSuggestion> {
     let mut out = Vec::new();
     for item in items {
@@ -497,9 +401,6 @@ fn parse_suggestions(items: &[crate::json::Value]) -> Vec<RawSuggestion> {
     out
 }
 
-/// Route a parsed plan: validate the factual candidate through the parser +
-/// read-only classifier, refuse mutating candidates, and mark non-factual
-/// intents unsupported for this slice.
 pub fn route_plan(plan: &AskPlan) -> RedDBResult<PlanRouting> {
     match plan.intent {
         AskIntent::Factual => match (&plan.query, &plan.tool) {
@@ -526,9 +427,6 @@ pub fn route_plan(plan: &AskPlan) -> RedDBResult<PlanRouting> {
             )),
         },
         AskIntent::HowTo => {
-            // Parser-validate every suggested statement; unparseable ones are
-            // dropped. Mutating/DDL statements survive in the envelope but are
-            // never executed — the suggestion is advisory.
             let suggestion = validate_suggestions(&plan.suggestion);
             Ok(PlanRouting::Suggest {
                 answer: plan.answer.clone(),
@@ -545,8 +443,6 @@ fn route_query_candidate(
     purpose: &str,
     phase: QueryPhase,
 ) -> RedDBResult<PlanRouting> {
-    // Re-validate through the production parser; malformed candidates are
-    // rejected here and never execute.
     let candidate = validate_candidate(rql)?;
     match candidate.disposition {
         CandidateDisposition::ReadOnly if phase == QueryPhase::Explore => {
@@ -571,8 +467,6 @@ fn route_query_candidate(
     }
 }
 
-/// Full planner pass: build the narrowed-slice prompt, call the model,
-/// parse the plan, and route it. The model is the closure-model seam.
 pub fn plan_and_route<M: PlannerModel>(
     question: &str,
     slice: &NarrowedSlice,
@@ -581,8 +475,6 @@ pub fn plan_and_route<M: PlannerModel>(
     plan_and_route_with_observations(question, slice, &[], model)
 }
 
-/// One agent-loop planner round over the narrowed schema plus prior bounded
-/// metadata observations.
 pub fn plan_and_route_with_observations<M: PlannerModel>(
     question: &str,
     slice: &NarrowedSlice,
@@ -609,9 +501,6 @@ pub enum AgentLoopOutcome {
     BudgetExhausted(BudgetExhausted),
 }
 
-/// Run the bounded metadata-tool loop until the planner returns a terminal
-/// route or the shared step budget is exhausted. A terminal query is charged
-/// here too, which keeps planner rounds and executable steps linear.
 pub fn run_bounded_agent_loop<M, E>(
     question: &str,
     slice: &NarrowedSlice,
@@ -648,9 +537,6 @@ where
         };
         match &route.routing {
             PlanRouting::UseTool { call } => {
-                // Metadata and exploratory reads must not consume the final
-                // reserved step. This guarantees that exploration can never
-                // leave ASK without an evidence-producing final query.
                 if budget.remaining() <= 1 {
                     return Ok(AgentLoopOutcome::BudgetExhausted(BudgetExhausted {
                         attempted: planner_tool_step(call),
@@ -746,9 +632,6 @@ fn native_planner_messages(
 }
 
 fn plan_from_chat_response(response: &crate::ai::AiChatResponse) -> RedDBResult<AskPlan> {
-    // Many models call several tools at once although the prompt asks for one.
-    // Only the first call runs and enters the transcript, so the model sees its
-    // result and can ask for the next one.
     if let Some(tool_call) = response.tool_calls.first() {
         let call = parse_native_tool_call(tool_call)?;
         return Ok(AskPlan {
@@ -766,8 +649,6 @@ fn plan_from_chat_response(response: &crate::ai::AiChatResponse) -> RedDBResult<
     parse_plan(output)
 }
 
-/// One native-tool planning turn, used by `ASK ... PLAN` without executing a
-/// tool or query.
 pub fn plan_and_route_chat<M: PlannerChatModel>(
     question: &str,
     slice: &NarrowedSlice,
@@ -785,9 +666,6 @@ pub fn plan_and_route_chat<M: PlannerChatModel>(
     })
 }
 
-/// Run the bounded ASK harness with a provider-native tool transcript. The
-/// same transcript/request boundary is reusable by deterministic test models.
-/// The executor also gets the messages so far, so its result fits the prompt.
 pub fn run_bounded_chat_agent_loop<M, E>(
     question: &str,
     slice: &NarrowedSlice,
@@ -833,7 +711,6 @@ where
         };
         let routing = match (route_plan(&plan), final_sql) {
             (Err(error), Some(sql)) => {
-                // One new try, even on the last step: rejected SQL never runs, so it uses no step.
                 messages.push(crate::ai::AiChatMessage::User(format!(
                     "The proposed final SQL failed validation and was not executed.\nSQL: {sql}\nError: {error}\nCall reddb_final_query with exactly one corrected read-only statement answering the current question."
                 )));
@@ -924,29 +801,15 @@ where
     }
 }
 
-// ===========================================================================
-// Plan budget (ADR 0068 §4, issue #1748)
-// ===========================================================================
-
-/// Default `ai.ask.max_plan_steps` cap when unset.
 pub const DEFAULT_MAX_PLAN_STEPS: usize = 3;
 
-/// A budgeted step in the executed plan. Every retrieval refinement, metadata
-/// tool, and terminal query consumes exactly one step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanStep {
-    /// A single re-funnel with expanded tokens after grounding fails on the
-    /// first pass (ADR 0013 single-retry analogy).
     RefineRetrieval,
-    /// List a bounded visible catalog summary.
     Catalog,
-    /// Describe one visible collection.
     DescribeCollection,
-    /// Find visible collections containing an exact field.
     FindField,
-    /// One bounded exploratory read whose result may guide a later round.
     ExploreQuery,
-    /// The read-only RQL candidate the planner emitted.
     Query,
 }
 
@@ -979,9 +842,6 @@ impl PlanStep {
     }
 }
 
-/// Resolve the effective plan-step budget: a per-query `STEPS N` request is
-/// clamped to the configured `max_plan_steps` cap and never exceeds it; an
-/// absent request falls back to the cap. The result is always at least 1.
 pub fn clamp_plan_steps(requested: Option<usize>, cap: usize) -> usize {
     let cap = cap.max(1);
     match requested {
@@ -990,9 +850,6 @@ pub fn clamp_plan_steps(requested: Option<usize>, cap: usize) -> usize {
     }
 }
 
-/// The budget was exhausted mid-plan: a step was attempted after the cap was
-/// already reached. The orchestrator turns this into a structured
-/// partial-with-warning result rather than looping unbounded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetExhausted {
     pub attempted: PlanStep,
@@ -1000,8 +857,6 @@ pub struct BudgetExhausted {
     pub max_steps: usize,
 }
 
-/// A bounded plan-step counter. Total executed steps can never exceed
-/// `max_steps` — the anti-unbounded-loop guard (ADR 0068 §4).
 #[derive(Debug, Clone)]
 pub struct PlanBudget {
     max_steps: usize,
@@ -1009,8 +864,6 @@ pub struct PlanBudget {
 }
 
 impl PlanBudget {
-    /// Build a budget from a per-query `STEPS N` request and the config cap.
-    /// The request is clamped so it can never exceed the cap.
     pub fn new(requested_steps: Option<usize>, cap: usize) -> Self {
         Self {
             max_steps: clamp_plan_steps(requested_steps, cap),
@@ -1018,28 +871,22 @@ impl PlanBudget {
         }
     }
 
-    /// The clamped ceiling on total executed steps.
     pub fn max_steps(&self) -> usize {
         self.max_steps
     }
 
-    /// How many steps have executed so far.
     pub fn executed_count(&self) -> usize {
         self.executed.len()
     }
 
-    /// Steps still available before the budget is exhausted.
     pub fn remaining(&self) -> usize {
         self.max_steps.saturating_sub(self.executed.len())
     }
 
-    /// The executed steps, in order — surfaced to the audit row.
     pub fn executed_steps(&self) -> &[PlanStep] {
         &self.executed
     }
 
-    /// Charge one plan step. Returns `Err(BudgetExhausted)` — without
-    /// recording the step — when the cap is already reached.
     pub fn charge(&mut self, step: PlanStep) -> Result<(), BudgetExhausted> {
         if self.executed.len() >= self.max_steps {
             return Err(BudgetExhausted {
@@ -1053,13 +900,6 @@ impl PlanBudget {
     }
 }
 
-// ===========================================================================
-// Grounding critique + single refine_retrieval retry (ADR 0068 §4)
-// ===========================================================================
-
-/// The funnel behind a closure seam so the retry/refusal logic is unit-tested
-/// without a live retrieval pass. `expanded` requests the refine_retrieval
-/// widening (expanded tokens, relaxed score floor) on the single retry.
 pub trait RetrievalFunnel {
     fn funnel(&self, expanded: bool) -> RedDBResult<NarrowedSlice>;
 }
@@ -1073,23 +913,12 @@ where
     }
 }
 
-/// The outcome of the grounding critique: either a grounded slice (possibly
-/// after the single refine_retrieval retry) or an honest "no matching
-/// sources" — never an invented answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GroundingOutcome {
-    /// A slice that grounds. `refined` is true when the single
-    /// refine_retrieval retry produced it.
     Grounded { slice: NarrowedSlice, refined: bool },
-    /// Both the first funnel pass and the single refine_retrieval retry
-    /// grounded nothing. ASK answers honestly instead of inventing.
     NoMatchingSources,
 }
 
-/// Fold the self-critique into grounding: run the funnel; if it grounds
-/// nothing, re-funnel **exactly once** with expanded tokens (mirroring the
-/// single citation retry of ADR 0013); if that still grounds nothing, report
-/// `NoMatchingSources` so ASK answers honestly rather than inventing.
 pub fn ground_with_refine<F: RetrievalFunnel>(funnel: &F) -> RedDBResult<GroundingOutcome> {
     let first = funnel.funnel(false)?;
     if !first.is_empty() {
@@ -1098,7 +927,6 @@ pub fn ground_with_refine<F: RetrievalFunnel>(funnel: &F) -> RedDBResult<Groundi
             refined: false,
         });
     }
-    // Exactly one refine_retrieval re-funnel with expanded tokens.
     let refined = funnel.funnel(true)?;
     if !refined.is_empty() {
         return Ok(GroundingOutcome::Grounded {
@@ -1109,8 +937,6 @@ pub fn ground_with_refine<F: RetrievalFunnel>(funnel: &F) -> RedDBResult<Groundi
     Ok(GroundingOutcome::NoMatchingSources)
 }
 
-/// Extract the outermost `{...}` JSON object from a model response that may
-/// carry code fences or surrounding prose.
 fn extract_json_object(raw: &str) -> Option<&str> {
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
@@ -1144,8 +970,6 @@ mod tests {
         }
     }
 
-    /// A mock planner model that returns a fixed plan JSON regardless of the
-    /// prompt — stands in for the configured planner provider.
     fn mock_model(plan_json: &'static str) -> impl PlannerModel {
         move |_prompt: &str| Ok(plan_json.to_string())
     }
@@ -1212,7 +1036,6 @@ mod tests {
         assert!(prompt.contains("travelers"));
         assert!(prompt.contains("trips"));
         assert!(prompt.contains("passport"));
-        // A collection outside the narrowed slice must never appear.
         assert!(!prompt.contains("secret_ledger"));
     }
 
@@ -1373,7 +1196,6 @@ mod tests {
             panic!("expected routed outcome")
         };
         assert_eq!(observations.len(), 1);
-        // Providers reject a transcript in which a tool call has no result.
         let requests = model.requests.borrow();
         let calls: Vec<&str> = requests[1]
             .0
@@ -1731,9 +1553,6 @@ mod tests {
 
     #[test]
     fn synthesis_intent_carries_the_routed_intent_for_the_rag_fallthrough() {
-        // #1749: a summarise/explain question routes to the RAG path. The
-        // routing carries the intent so the orchestrator can record it on the
-        // downstream audit row without re-classifying.
         let route = plan_and_route(
             "summarise the incidents from yesterday",
             &slice(),
@@ -1751,11 +1570,6 @@ mod tests {
 
     #[test]
     fn calculation_question_routes_factual_not_synthesis() {
-        // ADR 0013 conformance boundary (#1749): a calculation-shaped question
-        // must land on the *factual* intent — a read-only aggregate the engine
-        // computes — never synthesis, where the LLM would be free to invent the
-        // number. The planner emits `factual` + a read-only aggregate SELECT;
-        // routing executes it and never falls through to RAG synthesis.
         let route = plan_and_route(
             "how many trips went to Lisbon?",
             &slice(),
@@ -1782,9 +1596,6 @@ mod tests {
 
     #[test]
     fn how_to_intent_routes_to_a_validated_suggestion_envelope() {
-        // A how-to plan carries a natural-language answer plus a suggestion of
-        // parser-validated statements — a read-only SELECT, a mutating DDL
-        // CREATE QUEUE, and a mutating EVENTS BACKFILL.
         let route = plan_and_route(
             "how would I capture events from orders into a queue?",
             &slice(),
@@ -1802,8 +1613,6 @@ mod tests {
             PlanRouting::Suggest { answer, suggestion } => {
                 assert!(answer.contains("Create a queue"));
                 assert_eq!(suggestion.len(), 3);
-                // DDL / mutating statements are present and flagged mutating,
-                // and are NEVER executed — this envelope is advisory only.
                 assert!(suggestion[0].mutating, "CREATE QUEUE is mutating DDL");
                 assert!(suggestion[1].mutating, "EVENTS BACKFILL is mutating");
                 assert!(!suggestion[2].mutating, "the SELECT is read-only");
@@ -1816,8 +1625,6 @@ mod tests {
 
     #[test]
     fn how_to_suggestion_drops_unparseable_statements_never_returns_them_raw() {
-        // The middle statement is not valid RQL; it is dropped, and only the
-        // two parser-valid statements survive in the envelope.
         let route = plan_and_route(
             "how do I list travelers?",
             &slice(),
@@ -1835,7 +1642,6 @@ mod tests {
             PlanRouting::Suggest { suggestion, .. } => {
                 assert_eq!(suggestion.len(), 2, "the unparseable statement is dropped");
                 assert_eq!(suggestion[0].statement_type, "select");
-                // A bare-string suggestion item is accepted and validated too.
                 assert_eq!(suggestion[1].statement_type, "delete");
                 assert!(suggestion[1].mutating);
                 for s in &suggestion {
@@ -1851,8 +1657,6 @@ mod tests {
 
     #[test]
     fn routing_distinguishes_how_to_from_factual_at_the_closure_model_seam() {
-        // Same slice + question, only the model's intent classification differs
-        // — the closure-model seam is what routes factual vs how-to.
         let factual = plan_and_route(
             "how would I capture events into a queue?",
             &slice(),
@@ -1874,20 +1678,12 @@ mod tests {
         assert!(matches!(how_to.routing, PlanRouting::Suggest { .. }));
     }
 
-    // -----------------------------------------------------------------------
-    // Plan budget: STEPS clamp + bounded step counter (#1748).
-    // -----------------------------------------------------------------------
-
     #[test]
     fn steps_clause_is_clamped_to_the_config_cap_never_exceeding_it() {
-        // Above the cap → clamped down to the cap.
         assert_eq!(clamp_plan_steps(Some(9), 3), 3);
-        // At/below the cap → honored verbatim.
         assert_eq!(clamp_plan_steps(Some(2), 3), 2);
         assert_eq!(clamp_plan_steps(Some(3), 3), 3);
-        // Absent → falls back to the cap.
         assert_eq!(clamp_plan_steps(None, 3), 3);
-        // Never below 1, even for a zero cap or a zero request.
         assert_eq!(clamp_plan_steps(Some(0), 3), 1);
         assert_eq!(clamp_plan_steps(None, 0), 1);
     }
@@ -1907,18 +1703,15 @@ mod tests {
             &[PlanStep::RefineRetrieval, PlanStep::Query]
         );
 
-        // The third step exhausts the budget — no unbounded loop.
         let err = budget.charge(PlanStep::Query).unwrap_err();
         assert_eq!(err.max_steps, 2);
         assert_eq!(err.executed_steps, 2);
         assert_eq!(err.attempted, PlanStep::Query);
-        // The refused step is not recorded.
         assert_eq!(budget.executed_count(), 2);
     }
 
     #[test]
     fn plan_budget_request_above_cap_cannot_buy_extra_steps() {
-        // STEPS 5 with a cap of 1 → only one step ever executes.
         let mut budget = PlanBudget::new(Some(5), 1);
         assert_eq!(budget.max_steps(), 1);
         assert!(budget.charge(PlanStep::Query).is_ok());
@@ -2118,12 +1911,6 @@ mod tests {
         assert!(budget.executed_steps().is_empty());
     }
 
-    // -----------------------------------------------------------------------
-    // Grounding critique + single refine_retrieval retry (#1748).
-    // -----------------------------------------------------------------------
-
-    /// A funnel closure that counts calls and returns empty/non-empty per the
-    /// script `[first, refined]`.
     fn scripted_funnel(
         script: Vec<bool>,
     ) -> (impl RetrievalFunnel, std::rc::Rc<std::cell::Cell<usize>>) {
@@ -2155,7 +1942,6 @@ mod tests {
 
     #[test]
     fn empty_first_pass_triggers_exactly_one_refine_retrieval() {
-        // First pass grounds nothing; the single refine retry grounds.
         let (funnel, calls) = scripted_funnel(vec![false, true]);
         let outcome = ground_with_refine(&funnel).unwrap();
         assert_eq!(calls.get(), 2, "exactly one refine re-funnel");
@@ -2167,8 +1953,6 @@ mod tests {
 
     #[test]
     fn second_grounding_failure_returns_no_matching_sources_not_an_invented_answer() {
-        // Both passes ground nothing → honest no-matching-sources; the funnel
-        // is called exactly twice and never a third time.
         let (funnel, calls) = scripted_funnel(vec![false, false]);
         let outcome = ground_with_refine(&funnel).unwrap();
         assert_eq!(calls.get(), 2, "exactly one refine retry, then give up");

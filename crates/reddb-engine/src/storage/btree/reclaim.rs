@@ -1,10 +1,6 @@
 use super::*;
 
 impl<P: PageStore> BTree<P> {
-    /// Authenticate a frozen legacy generation without moving or rewriting its
-    /// data. The host must fence the reader capability and deferred reclamation,
-    /// sync the new proof pages, and publish their root before allowing reuse.
-    /// Existing cursors retain their retirement pin across this transition.
     pub fn prepare_legacy_page_proofs(&self) -> BTreeResult<Self> {
         let _writer = self.writer.lock();
         let pages = self.retired_pages()?;
@@ -22,9 +18,6 @@ impl<P: PageStore> BTree<P> {
         Arc::strong_count(&self.retirement_pin) != 1
     }
 
-    /// Enumerate a sealed generation's authenticated ownership without reading
-    /// its data. Recovery may discard these pages even when their images fail
-    /// verification. This does not certify the contents of any data page.
     pub fn published_owned_pages(&self) -> BTreeResult<Option<Vec<u32>>> {
         let pages = self.pager.published_owned_pages()?;
         if let Some(pages) = &pages {
@@ -38,9 +31,6 @@ impl<P: PageStore> BTree<P> {
         Ok(pages)
     }
 
-    /// Every page of a retired generation, for the allocator. A sealed proof
-    /// already lists them, one proof node for 256 pages, so the generation is
-    /// not read page by page; without one the tree is walked.
     pub fn reclaimable_pages(&self) -> BTreeResult<Vec<u32>> {
         let Ok(Some(pages)) = self.published_owned_pages() else {
             return self.retired_pages();
@@ -55,9 +45,6 @@ impl<P: PageStore> BTree<P> {
         Ok(pages)
     }
 
-    /// Enumerate a retired generation before changing the allocator. Never
-    /// follow leaf sibling links as additional ownership edges: interior
-    /// children already own every leaf. Validate overflow chains as well.
     pub fn retired_pages(&self) -> BTreeResult<Vec<u32>> {
         let mut pending = vec![self.root_page_id()];
         let mut seen = std::collections::HashSet::new();
@@ -116,9 +103,6 @@ impl<P: PageStore> BTree<P> {
         Ok(pages)
     }
 
-    /// Stream the verified leaves of a damaged tree. Only checksum failures at
-    /// the proven leaf depth may be skipped. The caller must separately prove
-    /// that no allocated pages remain unowned before publishing any output.
     pub fn visit_recoverable_leaves<C, R>(
         &self,
         mut claim: C,

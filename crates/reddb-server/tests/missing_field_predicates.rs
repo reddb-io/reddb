@@ -1,6 +1,3 @@
-//! Missing nullable fields must behave like SQL NULL in every read path, and
-//! fields added by UPDATE must immediately become visible to predicates.
-
 use std::path::Path;
 
 use reddb_server::{RedDBOptions, RedDBRuntime};

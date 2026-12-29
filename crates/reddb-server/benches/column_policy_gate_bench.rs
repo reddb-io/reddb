@@ -1,12 +1,3 @@
-//! ColumnPolicyGate select hot-path benchmark.
-//!
-//! Run with:
-//!   cargo bench -p reddb-server --bench column_policy_gate_bench
-//!
-//! This harness keeps the workload intentionally small: the baseline is the
-//! existing table-level IAM policy evaluation, and the measured cells add the
-//! resolved projection check performed by ColumnPolicyGate.
-
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use reddb_server::auth::policies::{evaluate, EvalContext, Policy, ResourceRef};
 use reddb_server::auth::{ColumnAccessRequest, ColumnPolicyGate};

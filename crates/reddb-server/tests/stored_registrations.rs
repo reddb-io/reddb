@@ -1,5 +1,3 @@
-//! Aggregates of `CA_REGISTER` and models of `MODEL_REGISTER` after a restart.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -19,7 +17,6 @@ fn names(runtime: &RedDBRuntime, call: &str) -> Vec<String> {
     names
 }
 
-/// A model that gives `class` when the first feature is the larger one.
 fn model(class: usize) -> String {
     let rows = ["[5.0,-5.0]", "[-5.0,5.0]"];
     format!(
@@ -68,14 +65,12 @@ fn registrations_are_there_after_a_restart() {
         assert_eq!(scalar(&runtime, class), Value::Integer(1));
         stop(runtime);
 
-        // Twice, because the second start reads what the first one kept.
         for start in 1..=2 {
             let runtime = open();
             let case = format!("checkpoint {checkpoint}, start {start}");
             assert_eq!(names(&runtime, "CA_LIST()"), ["changed", "one"], "{case}");
             assert_eq!(names(&runtime, "LIST_MODELS()"), ["side"], "{case}");
             assert_eq!(scalar(&runtime, class), Value::Integer(1), "{case}");
-            // The results are not stored, so a refresh has to come first.
             for (name, value) in [("one", 15.0), ("changed", 20.0)] {
                 let query = format!("CA_QUERY('{name}', 0, 'v')");
                 assert_eq!(scalar(&runtime, &query), Value::Null, "{case}");
@@ -260,8 +255,6 @@ fn ca_refresh_lookback_rebuilds_recent_buckets_after_reopen() {
     assert_eq!(query(START + MINUTE), Value::Float(16.0));
 }
 
-/// The list holds what the user passed to the functions, so it is not a setting
-/// that `SHOW CONFIG` prints.
 #[test]
 fn registrations_are_no_settings() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");

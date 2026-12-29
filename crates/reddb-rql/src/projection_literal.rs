@@ -1,9 +1,3 @@
-//! Constants of a select list.
-//!
-//! A constant is a column named `LIT:` and its text, and is read back by its
-//! looks: `LIT:7` is an integer and `LIT:` is NULL. A value that would come back
-//! different names its type: the text `'007'` is `LIT:@T:007` and the number
-//! `2.0` is `LIT:@F:2`. Other types travel as a typed expression.
 use crate::ast::{CompareOp, Expr, Filter, Projection};
 use crate::sql_lowering::{case_condition_projection, render_projection_literal};
 use reddb_types::Value;
@@ -13,12 +7,10 @@ const TEXT: &str = "@T:";
 const FLOAT: &str = "@F:";
 const TYPED: &str = "__TYPED_LITERAL";
 
-/// The projection of a constant that isn't a secret or a boolean.
 pub(crate) fn projection_of(value: &Value) -> Projection {
     let text = render_projection_literal(value);
     let column = format!("{LITERAL}{text}");
     let same = match value {
-        // These have always been read back as `Integer`.
         Value::UnsignedInteger(number) => i64::try_from(*number).is_ok(),
         Value::BigInt(_) => true,
         _ => decode_projection_literal(&column).as_ref() == Some(value),
@@ -34,7 +26,6 @@ pub(crate) fn projection_of(value: &Value) -> Projection {
     }
 }
 
-/// The value of a constant that travels as a typed expression.
 pub fn typed_literal(projection: &Projection) -> Option<&Value> {
     let Projection::Function(name, args) = projection else {
         return None;
@@ -59,8 +50,6 @@ pub fn typed_literal(projection: &Projection) -> Option<&Value> {
     }
 }
 
-/// The text that names a constant which travels as a typed expression. Dates
-/// have always been named after the expression instead.
 pub fn literal_label(projection: &Projection) -> Option<String> {
     match typed_literal(projection)? {
         Value::Timestamp(_) | Value::TimestampMs(_) | Value::Cron(_) => None,
@@ -68,7 +57,6 @@ pub fn literal_label(projection: &Projection) -> Option<String> {
     }
 }
 
-/// The text of a constant column, without the name of its type.
 pub fn literal_text(column: &str) -> Option<&str> {
     let literal = column.strip_prefix(LITERAL)?;
     let typed = literal
@@ -77,10 +65,6 @@ pub fn literal_text(column: &str) -> Option<&str> {
     Some(typed.unwrap_or(literal))
 }
 
-/// Decode the native legacy projection sentinel, including its text fallback.
-/// This is intentionally not a JSON parser; quoted comma/bracket quirks remain
-/// compatible with the native dispatcher. Composite nesting is bounded by the
-/// canonical RQL JSON depth cap (root at depth zero).
 pub fn decode_projection_literal(column: &str) -> Option<Value> {
     let literal = column.strip_prefix(LITERAL)?;
     if let Some(text) = literal.strip_prefix(TEXT) {
@@ -106,10 +90,6 @@ pub fn decode_projection_literal(column: &str) -> Option<Value> {
     Some(Value::text(literal.to_string()))
 }
 
-/// Parse the `@RL:` sentinel payload written by
-/// `crate::sql_lowering::serialize_value_json`. Handles arrays `[...]`, vectors
-/// `V[...]`, and scalar fallbacks. Not a full JSON parser — only
-/// covers the shapes the serializer emits.
 fn parse_rl_literal(payload: &str, depth: u32) -> Option<Value> {
     if depth > crate::limits::JSON_LITERAL_MAX_DEPTH {
         return None;
@@ -133,8 +113,6 @@ fn parse_rl_literal(payload: &str, depth: u32) -> Option<Value> {
         }
         return Some(Value::Array(out));
     }
-    // An incomplete composite must not bounce between literal/atom parsing
-    // without consuming input or increasing depth.
     if trimmed.starts_with('[') || trimmed.starts_with("V[") {
         return None;
     }

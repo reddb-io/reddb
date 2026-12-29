@@ -478,7 +478,6 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                 node
             }
         }
-        // DML/DDL statements produce a simple passthrough plan node
         QueryExpr::Insert(_)
         | QueryExpr::Update(_)
         | QueryExpr::Delete(_)
@@ -603,7 +602,6 @@ impl reddb_engine::query::planning::TablePlanningHost for NativeTablePlanningHos
         } else if access.path == "index_seek"
             && reddb_rql::sql_lowering::effective_table_filter(query).is_some()
         {
-            // A seek yields the predicate's candidates, not the collection (#2895).
             table_filtered_cardinality(self.0, query)
         } else {
             base_collection_cardinality(self.0, query.table.as_str())
@@ -624,11 +622,6 @@ impl reddb_engine::query::planning::TablePlanningHost for NativeTablePlanningHos
     }
 }
 
-/// The canonical table operators for a read whose rows are a known set of
-/// index candidates (#3074). Execution follows only the operators, which are
-/// the ones [`NativeTablePlanningHost`] yields for the same query; the
-/// catalog-wide access path and statistics, which walk every resident entity,
-/// are not consulted.
 pub(super) fn table_plan_node_over_candidates(
     db: &RedDB,
     query: &TableQuery,

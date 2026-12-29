@@ -1,5 +1,3 @@
-//! A SELECT over a view of many rows keeps the limits of the server (B-350).
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
 fn count(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
@@ -10,7 +8,6 @@ fn count(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
-/// 20000 rows in `big`, in statements that the parser accepts.
 fn runtime_with_rows() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     run(&runtime, "CREATE TABLE big (id INT, n INT)");
@@ -38,7 +35,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 
 #[test]
 fn an_aggregate_over_a_view_keeps_the_row_and_time_limits() {
-    // The runtime reads this when it starts. It is the only test in this file.
     std::env::set_var("RED_MAX_QUERY_DURATION_MS", "60000");
     let runtime = runtime_with_rows();
     run(&runtime, "CREATE VIEW v_rows AS SELECT id, n FROM big");
@@ -55,7 +51,6 @@ fn an_aggregate_over_a_view_keeps_the_row_and_time_limits() {
         &runtime,
         "SET CONFIG stream.executor.max_materialized_rows = 1000",
     );
-    // The view only picks columns, so the rows are counted as on the table.
     assert_eq!(
         count(&runtime, "SELECT COUNT(*) AS c FROM big"),
         Ok("20000".into())
@@ -68,7 +63,6 @@ fn an_aggregate_over_a_view_keeps_the_row_and_time_limits() {
         count(&runtime, "SELECT COUNT(*) AS c FROM v_first"),
         Ok("50".into())
     );
-    // Only the rows that match are kept.
     let few = "SELECT MAX(n) AS c FROM v_twice WHERE id < 7";
     assert_eq!(count(&runtime, few), Ok("12".into()));
     let error =

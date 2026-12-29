@@ -14,7 +14,6 @@ fn main() {
     })
     .expect("create");
 
-    // Test A: 100-row batch
     let rows: Vec<_> = (0..100u64)
         .map(|i| CreateRowInput {
             collection: "t".into(),
@@ -41,13 +40,11 @@ fn main() {
         found_a
     );
 
-    // CREATE INDEX between A and B
     uc_q.execute(ExecuteQueryInput {
         query: "CREATE INDEX idx_name ON t (name) USING HASH".into(),
     })
     .expect("idx");
 
-    // Test B: create_rows_batch with 1-row
     for i in 10..13u64 {
         let r = uc_e
             .create_rows_batch(CreateRowsBatchInput {
@@ -73,7 +70,6 @@ fn main() {
         );
     }
 
-    // Test C: create_rows_batch with 3 rows
     let rows: Vec<_> = (20..23u64)
         .map(|i| CreateRowInput {
             collection: "t".into(),

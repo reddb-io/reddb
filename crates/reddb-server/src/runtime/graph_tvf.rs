@@ -1,31 +1,9 @@
-//! Graph inline-TVF & analytics materialization.
-//!
-//! Extracted verbatim from `impl_core.rs` (impl_core slice 4/10, issue #1625).
-//! Houses the graph table-valued-function family that PRD #1619 keeps out of
-//! the central dispatch file:
-//!
-//! - **Inline-TVF free fns** — `is_graph_tvf_name`, `analytics_view_algorithm`,
-//!   argument parsing/validation, node/edge inlining, and the small
-//!   `Value`-to-node-id / weight coercions.
-//! - **Analytics dispatch methods** — `execute_inline_graph_function`,
-//!   `materialize_whole_graph_abstract`, `try_resolve_analytics_view`,
-//!   `dispatch_graph_algorithm`, the per-algorithm TVF executors, and
-//!   `materialize_graph_with_rls` (which routes every entity through the RLS
-//!   gate — see `super::rls_injection`).
-//!
-//! Names, signatures and visibility are preserved so the central dispatch and
-//! sibling-file callers need no edits; a few formerly-private free fns are
-//! bumped to `pub(crate)` and re-exported from `impl_core` for the call sites
-//! that still live there.
 use super::authz::policy_columns::parse_positive_iterations;
 use super::execution_context::{capture_current_snapshot, current_auth_identity};
 use super::rls_injection::{edge_passes_rls, node_passes_rls};
 use super::*;
 use crate::storage::unified::segment::GraphEntityKind;
 
-/// The graph-analytics table-valued functions recognized in FROM position.
-/// Both the graph-collection form and the inline `nodes => / edges =>` form
-/// (issue #799) accept these names.
 pub(crate) fn is_graph_tvf_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("components")
         || name.eq_ignore_ascii_case("louvain")
@@ -36,12 +14,6 @@ pub(crate) fn is_graph_tvf_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("pagerank")
 }
 
-/// Map a declared `WITH ANALYTICS` view to the concrete graph algorithm name
-/// and named-argument list that [`RedDBRuntime::dispatch_graph_algorithm`]
-/// consumes (issue #800). The `using` option selects the algorithm inside the
-/// output family; unsupported algorithms and the options that do not apply to
-/// the chosen algorithm are rejected so a view never silently ignores a
-/// declared parameter.
 fn analytics_view_algorithm(
     graph: &str,
     view: &crate::catalog::AnalyticsViewDescriptor,
@@ -107,7 +79,6 @@ fn analytics_view_algorithm(
     Ok((algorithm, named_args))
 }
 
-/// Reject any named arguments for a TVF that accepts none.
 fn reject_named_args(name: &str, named_args: &[(String, f64)]) -> RedDBResult<()> {
     if let Some((key, _)) = named_args.first() {
         return Err(RedDBError::Query(format!(
@@ -117,8 +88,6 @@ fn reject_named_args(name: &str, named_args: &[(String, f64)]) -> RedDBResult<()
     Ok(())
 }
 
-/// Resolve louvain's optional `resolution` named arg (γ, default 1.0). Any
-/// other named key, or a non-finite / non-positive resolution, is rejected.
 fn louvain_resolution(named_args: &[(String, f64)]) -> RedDBResult<f64> {
     let mut resolution = 1.0_f64;
     for (key, value) in named_args {
@@ -138,10 +107,6 @@ fn louvain_resolution(named_args: &[(String, f64)]) -> RedDBResult<f64> {
     Ok(resolution)
 }
 
-/// Undirected degree centrality over abstract inputs: each edge contributes
-/// 1 to both of its endpoints. Returns `(node_id, degree)` deterministically
-/// in ascending node-id order, so identical input always yields identical
-/// rows.
 pub(crate) fn abstract_degree_centrality(
     nodes: &[String],
     edges: &[(
@@ -161,8 +126,6 @@ pub(crate) fn abstract_degree_centrality(
     degree.into_iter().collect()
 }
 
-/// Ordered column names for a materialized subquery result: the projection
-/// columns when present, else the first record's field order.
 fn ordered_result_columns(result: &crate::storage::query::unified::UnifiedResult) -> Vec<String> {
     if !result.columns.is_empty() {
         return result.columns.clone();
@@ -180,9 +143,6 @@ fn ordered_result_columns(result: &crate::storage::query::unified::UnifiedResult
         .unwrap_or_default()
 }
 
-/// Canonical node-id string for a cell value, so the node universe (from the
-/// `nodes` subquery) and the edge endpoints (from the `edges` subquery)
-/// compare equal regardless of integer-vs-text typing. `Null` is not a node.
 fn value_to_node_id(value: &reddb_types::Value) -> Option<String> {
     use reddb_types::Value;
     match value {
@@ -195,7 +155,6 @@ fn value_to_node_id(value: &reddb_types::Value) -> Option<String> {
     }
 }
 
-/// Numeric edge weight from a cell value (the optional third `edges` column).
 fn value_to_weight(value: &reddb_types::Value) -> Option<f32> {
     use reddb_types::Value;
     match value {
@@ -206,9 +165,6 @@ fn value_to_weight(value: &reddb_types::Value) -> Option<f32> {
     }
 }
 
-/// Build the node universe from a materialized `nodes` subquery result: the
-/// first projected column of each row is the node id (issue #799). Zero rows
-/// is a valid empty node set; a row set with no columns is a shape error.
 fn inline_node_ids(
     name: &str,
     result: &crate::storage::query::unified::UnifiedResult,
@@ -231,10 +187,6 @@ fn inline_node_ids(
     Ok(ids)
 }
 
-/// Build the edge list from a materialized `edges` subquery result: the first
-/// two projected columns are `(source, target)` and an optional third column
-/// is the numeric weight (defaulting to 1.0). Fewer than two columns is a
-/// shape error (issue #799).
 fn inline_edges(
     name: &str,
     result: &crate::storage::query::unified::UnifiedResult,
@@ -264,7 +216,6 @@ fn inline_edges(
             record.get(src_col).and_then(value_to_node_id),
             record.get(dst_col).and_then(value_to_node_id),
         ) else {
-            // A null/absent endpoint is not a valid edge; skip it.
             continue;
         };
         let weight = match weight_col {
@@ -284,15 +235,6 @@ fn inline_edges(
 }
 
 impl RedDBRuntime {
-    /// Dispatch an inline-graph table-valued function call in FROM position
-    /// (e.g. `SELECT * FROM components(nodes => (…), edges => (…))`, issue
-    /// #799).
-    ///
-    /// Materializes the two subqueries through the normal read path (so RLS,
-    /// column authz, and MVCC visibility all apply), constructs the abstract
-    /// graph — the first column of `nodes` is the node id; the first two-or-
-    /// three columns of `edges` are `(source, target [, weight])` — then runs
-    /// the same algorithm path used by the graph-collection form. Read-only.
     pub(crate) fn execute_inline_graph_function(
         &self,
         name: &str,
@@ -313,8 +255,6 @@ impl RedDBRuntime {
         self.dispatch_graph_algorithm(name, nodes, edges, named_args)
     }
 
-    /// Materialize the whole active graph read-only into the abstract
-    /// `(nodes, edges)` inputs the pure graph algorithms consume.
     pub(crate) fn materialize_whole_graph_abstract(
         &self,
     ) -> RedDBResult<(
@@ -337,20 +277,6 @@ impl RedDBRuntime {
         Ok((nodes, edges))
     }
 
-    /// Resolve a `<graph>.<output>` analytics virtual view (issue #800).
-    ///
-    /// Returns `Ok(None)` when `table` is not an analytics view — either the
-    /// name is not dotted, a real collection of that exact name exists (a real
-    /// collection always wins; no shadowing), the suffix is not a recognised
-    /// analytics output, or the parent is not a graph. Returns `Ok(Some(_))`
-    /// with the freshly computed result when it does resolve, and an error when
-    /// the parent graph exists but the output is not enabled, a declared
-    /// algorithm is unsupported, or the parent collection's policy denies the
-    /// read.
-    ///
-    /// The view is recomputed on every call (no result-cache write) so it
-    /// always reflects the current graph data, satisfying the on-demand
-    /// recompute contract for this slice.
     pub(crate) fn try_resolve_analytics_view(
         &self,
         table: &TableQuery,
@@ -360,7 +286,6 @@ impl RedDBRuntime {
         let Some(dot) = full.rfind('.') else {
             return Ok(None);
         };
-        // A real collection literally named `g.communities` always wins.
         if self
             .inner
             .db
@@ -389,16 +314,11 @@ impl RedDBRuntime {
             .iter()
             .find(|view| view.output == output)
         else {
-            // The parent graph exists but this output was not declared — a
-            // clear error beats the misleading "collection not found".
             return Err(RedDBError::Query(format!(
                 "analytics output '{output_name}' is not enabled on graph '{graph_name}'; declare it with WITH ANALYTICS (...)"
             )));
         };
 
-        // Policy inheritance (AC5): route through the parent graph collection's
-        // read authorization. A policy or RLS rule that denies the parent
-        // denies its analytics views transitively.
         let parent_query = TableQuery::new(graph_name);
         if self
             .authorize_relational_table_select(parent_query, frame)?
@@ -415,12 +335,6 @@ impl RedDBRuntime {
         Ok(Some(result))
     }
 
-    /// Shared algorithm dispatch over abstract `(nodes, edges)` inputs.
-    ///
-    /// Both the graph-collection form and the inline-graph form route here so
-    /// named-argument validation and the projected row shape stay identical
-    /// across the two signatures (issue #799). Projects each algorithm's
-    /// native output shape.
     pub(crate) fn dispatch_graph_algorithm(
         &self,
         name: &str,
@@ -451,10 +365,6 @@ impl RedDBRuntime {
         }
 
         if name.eq_ignore_ascii_case("louvain") {
-            // The only supported named argument is `resolution` (γ). It
-            // defaults to 1.0 (classic modularity) and must be a finite,
-            // strictly positive number — a non-positive (or NaN/inf)
-            // resolution has no sensible meaning.
             let resolution = louvain_resolution(named_args)?;
             let assignment = graph_algorithms::louvain(&nodes, &edges, resolution);
             let mut result =
@@ -482,11 +392,6 @@ impl RedDBRuntime {
         }
 
         if name.eq_ignore_ascii_case("shortest_path") {
-            // Scalar named arguments: `src` and `dst` are required node ids,
-            // `max_hops` is an optional non-negative edge-count cap. Node ids
-            // in the graph store are integer entity ids rendered as strings, so
-            // each id arg must be a non-negative whole number; reject anything
-            // else (fractional, negative, NaN/inf) with a clear message.
             let mut src: Option<String> = None;
             let mut dst: Option<String> = None;
             let mut max_hops: Option<usize> = None;
@@ -527,12 +432,6 @@ impl RedDBRuntime {
                 )
             })?;
 
-            // Columns are always present; an unreachable pair (within the
-            // optional `max_hops` budget) simply yields zero rows — never an
-            // error. `hop` is the 0-based index from the source;
-            // `cumulative_weight` is the running path weight (0 at the source,
-            // the total at the destination). Edges are treated as undirected,
-            // consistent with `components` / `louvain`.
             let mut result = UnifiedResult::with_columns(vec![
                 "hop".into(),
                 "node_id".into(),
@@ -551,10 +450,6 @@ impl RedDBRuntime {
             }
             return Ok(result);
         }
-        // ── Centrality family (issue #797): each returns rows `(node_id,
-        // score)` over the abstract `(nodes, edges)` graph. Like the other
-        // graph TVFs the graph is treated as undirected and scores are
-        // deterministic; the inline-graph form shares this dispatch. ──
         if name.eq_ignore_ascii_case("betweenness") {
             reject_named_args(name, named_args)?;
             return Ok(Self::centrality_result(graph_algorithms::betweenness(
@@ -562,8 +457,6 @@ impl RedDBRuntime {
             )));
         }
         if name.eq_ignore_ascii_case("eigenvector") {
-            // Optional `max_iterations` (positive integer, default 100) and
-            // `tolerance` (finite, strictly positive, default 1e-6).
             let mut max_iterations = 100_usize;
             let mut tolerance = 1e-6_f64;
             for (key, value) in named_args {
@@ -590,8 +483,6 @@ impl RedDBRuntime {
             )));
         }
         if name.eq_ignore_ascii_case("pagerank") {
-            // Optional `damping` (in (0, 1), default 0.85) and `max_iterations`
-            // (positive integer, default 100).
             let mut damping = 0.85_f64;
             let mut max_iterations = 100_usize;
             for (key, value) in named_args {
@@ -620,12 +511,6 @@ impl RedDBRuntime {
         Err(RedDBError::Query(format!("unknown table function: {name}")))
     }
 
-    /// `components(<graph_collection>)` — returns rows `(node_id, island_id)`.
-    ///
-    /// Materializes the active graph (nodes + weighted edges) read-only and
-    /// runs the pure `graph_algorithms::connected_components`. Edges are
-    /// treated as undirected; island ids are deterministic (ascending order of
-    /// each component's smallest node).
     fn execute_components_tvf(
         &self,
         _collection: &str,
@@ -634,14 +519,8 @@ impl RedDBRuntime {
         use crate::storage::query::unified::UnifiedResult;
         use reddb_types::Value;
 
-        // Read-only materialization of the full active graph. The named
-        // collection identifies the active graph scope; passing `None` for the
-        // projection uses the full graph store (the same result
-        // `active_graph_projection` yields when no projection is registered).
-        // Materialization never mutates any store.
         let graph = super::graph_dsl::materialize_graph_with_projection(self, None)?;
 
-        // Materialize abstract inputs for the pure algorithm.
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let edges: Vec<(String, String, graph_algorithms::Weight)> = graph
             .iter_all_edges()
@@ -651,7 +530,6 @@ impl RedDBRuntime {
 
         let assignment = graph_algorithms::connected_components(&nodes, &edges);
 
-        // Project into a UnifiedResult with columns ["node_id", "island_id"].
         let mut result = UnifiedResult::with_columns(vec!["node_id".into(), "island_id".into()]);
         for (node_id, island_id) in assignment {
             let mut record = UnifiedRecord::new();
@@ -662,15 +540,6 @@ impl RedDBRuntime {
         Ok(result)
     }
 
-    /// `louvain(<graph> [, resolution => <f64>])` — returns rows
-    /// `(node_id, community_id)` (issue #796).
-    ///
-    /// Materializes the active graph (nodes + weighted edges) read-only and
-    /// runs the pure, deterministic `graph_algorithms::louvain`. Edges are
-    /// treated as undirected; community ids are assigned in ascending order of
-    /// each community's smallest node, so identical input + resolution always
-    /// yields identical rows. Like `components`, the v0 form runs over the
-    /// whole graph store regardless of the collection argument value.
     fn execute_louvain_tvf(
         &self,
         _collection: &str,
@@ -691,7 +560,6 @@ impl RedDBRuntime {
 
         let assignment = graph_algorithms::louvain(&nodes, &edges, resolution);
 
-        // Project into a UnifiedResult with columns ["node_id", "community_id"].
         let mut result = UnifiedResult::with_columns(vec!["node_id".into(), "community_id".into()]);
         for (node_id, community_id) in assignment {
             let mut record = UnifiedRecord::new();
@@ -702,8 +570,6 @@ impl RedDBRuntime {
         Ok(result)
     }
 
-    /// Project `(node_id, score)` centrality rows into a `UnifiedResult` with
-    /// columns `["node_id", "score"]`; scores are `Value::Float`.
     fn centrality_result(
         rows: Vec<(String, f64)>,
     ) -> crate::storage::query::unified::UnifiedResult {
@@ -719,14 +585,6 @@ impl RedDBRuntime {
         result
     }
 
-    /// Materialise the entire graph store while applying MVCC visibility
-    /// AND per-collection RLS to each candidate node and edge. Mirrors
-    /// `materialize_graph` but routes every entity through the same
-    /// gate the SELECT path uses, with the correct `PolicyTargetKind`
-    /// per entity kind (`Nodes` for graph nodes, `Edges` for graph
-    /// edges). Returns the filtered `GraphStore` plus the
-    /// `node_id → properties` map the executor needs for `RETURN n.*`
-    /// projections.
     pub(crate) fn materialize_graph_with_rls(
         &self,
     ) -> RedDBResult<(
@@ -762,9 +620,6 @@ impl RedDBRuntime {
         let mut allowed_nodes: HashSet<String> = HashSet::new();
         let mut endpoint_aliases: HashMap<String, Option<String>> = HashMap::new();
 
-        // Per-collection cached compiled filters — Nodes-kind for
-        // first pass, Edges-kind for the second. None entries mean
-        // "RLS enabled, zero matching policy → deny all of this kind".
         let mut node_rls: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
         let mut edge_rls: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
@@ -777,8 +632,6 @@ impl RedDBRuntime {
         let node_types = projection.and_then(|p| normalize_token_filter_list(p.node_types.clone()));
         let edge_labels = projection.and_then(|p| normalize_edge_filters(p.edge_labels.clone()));
 
-        // A MATCH leaves out the properties that the caller may not read. The
-        // statement gate has refused a MATCH that names one of them.
         let readable =
             |denied: &Option<super::authz::denied_columns::DeniedColumns>,
              mut properties: HashMap<String, reddb_types::Value>| {
@@ -790,7 +643,6 @@ impl RedDBRuntime {
                 properties
             };
 
-        // First pass — gather nodes.
         for collection in &collections {
             let Some(manager) = store.get_collection(collection) else {
                 continue;
@@ -816,7 +668,6 @@ impl RedDBRuntime {
                             node_types.as_ref(),
                         )
                     };
-                    // With a mask the filter has to wait until after it.
                     if mask.is_none() && !selected(node) {
                         return Ok(());
                     }
@@ -824,8 +675,6 @@ impl RedDBRuntime {
                     {
                         return Ok(());
                     }
-                    // Policies test the stored values, everything after them
-                    // only what the caller may see.
                     if let Some(mask) = &mask {
                         mask.mask_entity_in_place(&mut entity, None);
                     }
@@ -854,9 +703,6 @@ impl RedDBRuntime {
             )?;
         }
 
-        // Second pass — gather edges. An edge appears only when both
-        // endpoint nodes survived the RLS pass AND the edge itself
-        // passes its own RLS gate.
         for collection in &collections {
             let Some(manager) = store.get_collection(collection) else {
                 continue;
@@ -935,19 +781,12 @@ impl RedDBRuntime {
             )?;
         }
 
-        // Suppress unused-PolicyAction/PolicyTargetKind warnings — both
-        // are used inside the helper closures via the per-kind helpers
-        // declared at the bottom of this file.
         let _ = (PolicyAction::Select, PolicyTargetKind::Nodes);
 
         Ok((graph, node_properties, edge_properties))
     }
 }
 
-/// Legacy edges can reference any retained physical version. Identity lookup
-/// does not grant visibility: the caller must gate endpoints by snapshot/RLS
-/// before exposing or traversing them. Cache misses too, so dangling edges do
-/// not repeat probes.
 pub(super) fn resolve_materialized_graph_endpoint<'a>(
     endpoint: &str,
     allowed_nodes: &'a std::collections::HashSet<String>,
@@ -969,7 +808,6 @@ pub(super) fn resolve_materialized_graph_endpoint<'a>(
                 let identity = manager.graph_node_logical_id(EntityId::new(physical), || {
                     super::function_budget::charge(1).is_ok()
                 })?;
-                // A stopped probe must propagate the sticky budget error.
                 super::function_budget::charge(0)?;
                 if let Some((identity, ..)) = identity {
                     logical = Some(identity.raw().to_string());
@@ -986,8 +824,6 @@ pub(super) fn resolve_materialized_graph_endpoint<'a>(
         .map(String::as_str))
 }
 
-/// Capture the paged view under the publication lock, then visit owned rows so
-/// policy evaluation can re-enter storage safely.
 pub(super) fn visit_graph_materialization_entities(
     store: &UnifiedStore,
     manager: &crate::storage::unified::manager::SegmentManager,
@@ -1036,7 +872,6 @@ fn visit_resident_graph_materialization_entities(
     if let Some(cause) = failure {
         return Err(cause);
     }
-    // A stopped cursor leaves a sticky budget error; never return a partial graph.
     super::function_budget::charge(0)
 }
 

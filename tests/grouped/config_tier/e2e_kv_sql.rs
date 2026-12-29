@@ -1,10 +1,3 @@
-//! `$kv.*` plain (non-encrypted) user KV store — resolver + `SET KV` /
-//! `DELETE KV` DDL + `kv:read` / `kv:write` IAM gates (#1602).
-//!
-//! Sibling to `e2e_secret_sql.rs`: same shape, but the KV store is a
-//! separate flat-map with no vault encryption, so projected values are
-//! returned verbatim (not masked with `***`).
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -102,11 +95,9 @@ fn set_kv_stores_plain_entry_and_dollar_kv_resolves_verbatim() {
     rt.execute_query("SET KV acme.key = 'plain-val'")
         .expect("SET KV should succeed");
 
-    // Stored in the plain KV flat-map, NOT the encrypted vault (#1602).
     assert_eq!(auth.plain_kv_get("acme.key").as_deref(), Some("plain-val"));
     assert!(auth.vault_kv_get("acme.key").is_none());
 
-    // Unlike secrets, the projected value is returned verbatim (not `***`).
     let projected = rt
         .execute_query("SELECT $kv.acme.key AS kv_value FROM items LIMIT 1")
         .expect("project kv");
@@ -115,7 +106,6 @@ fn set_kv_stores_plain_entry_and_dollar_kv_resolves_verbatim() {
         Some(&Value::Text("plain-val".into()))
     );
 
-    // Resolves in filter position too.
     let filtered = rt
         .execute_query("SELECT id FROM items WHERE val = $kv.acme.key")
         .expect("filter by kv");
@@ -157,7 +147,6 @@ fn dollar_kv_reference_requires_kv_read_policy_in_policy_only_mode() {
         &["table:items", "column:items.id", "column:items.val"],
     );
 
-    // Denied reads resolve to NULL — the filter matches nothing, no error.
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT id FROM items WHERE val = $kv.acme.key")
     })

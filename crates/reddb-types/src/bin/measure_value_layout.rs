@@ -1,14 +1,3 @@
-//! Reports the in-memory layout of [`Value`] and identifies which variants
-//! drive the enum size.
-//!
-//! Run with:
-//! ```text
-//! cargo run -p reddb-io-types --bin measure_value_layout
-//! ```
-//!
-//! This binary is a pure measurement harness — no I/O, no side effects, no
-//! changes to value semantics.
-
 use std::mem::{align_of, size_of};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -23,26 +12,16 @@ fn print_report() {
     let enum_size = size_of::<Value>();
     let enum_align = align_of::<Value>();
 
-    // Each entry: (name, category, inner_payload_bytes)
-    //   inner_payload_bytes = size of the variant's data fields in isolation,
-    //   NOT including the enum discriminant or any enum-level padding.
-    //   The true enum size = discriminant_slot + max(inner_payload_bytes),
-    //   all rounded up to enum_align.
     let variants: &[(&str, &str, usize)] = &[
-        // unit / zero
         ("Null", "zero", 0),
-        // compact scalars — ≤ 1 byte payload
         ("Boolean", "scalar", size_of::<bool>()),
         ("EnumValue", "scalar", size_of::<u8>()),
-        // compact scalars — 2 bytes
         ("Country2", "scalar", size_of::<[u8; 2]>()),
         ("Lang2", "scalar", size_of::<[u8; 2]>()),
         ("Port", "scalar", size_of::<u16>()),
-        // compact scalars — 3 bytes
         ("Color", "scalar", size_of::<[u8; 3]>()),
         ("Country3", "scalar", size_of::<[u8; 3]>()),
         ("Currency", "scalar", size_of::<[u8; 3]>()),
-        // compact scalars — 4 bytes
         ("ColorAlpha", "scalar", size_of::<[u8; 4]>()),
         ("Date", "scalar", size_of::<i32>()),
         ("Ipv4", "scalar", size_of::<u32>()),
@@ -51,11 +30,8 @@ fn print_report() {
         ("PageRef", "scalar", size_of::<u32>()),
         ("Semver", "scalar", size_of::<u32>()),
         ("Time", "scalar", size_of::<u32>()),
-        // compact scalars — 5 bytes
         ("Lang5", "scalar", size_of::<[u8; 5]>()),
-        // compact scalars — 6 bytes
         ("MacAddr", "scalar", size_of::<[u8; 6]>()),
-        // compact scalars — 8 bytes (word-size)
         ("BigInt", "scalar", size_of::<i64>()),
         ("Cidr", "scalar", size_of::<(u32, u8)>()),
         ("Decimal", "scalar", size_of::<i64>()),
@@ -68,12 +44,10 @@ fn print_report() {
         ("Timestamp", "scalar", size_of::<i64>()),
         ("TimestampMs", "scalar", size_of::<i64>()),
         ("UnsignedInt", "scalar", size_of::<u64>()),
-        // 16-byte scalars (inline arrays / arc-ptr)
         ("IpAddr", "scalar", size_of::<IpAddr>()),
         ("Ipv6", "scalar", size_of::<[u8; 16]>()),
         ("Text", "arc-ptr", size_of::<Arc<str>>()),
         ("Uuid", "scalar", size_of::<[u8; 16]>()),
-        // heap-allocating variants — single String (24 bytes on x86-64)
         ("AssetCode", "heap", size_of::<String>()),
         ("EdgeRef", "heap", size_of::<String>()),
         ("Email", "heap", size_of::<String>()),
@@ -81,17 +55,14 @@ fn print_report() {
         ("Password", "heap", size_of::<String>()),
         ("TableRef", "heap", size_of::<String>()),
         ("Url", "heap", size_of::<String>()),
-        // heap-allocating variants — Vec (24 bytes header on x86-64)
         ("Array", "heap", size_of::<Vec<Value>>()),
         ("Blob", "heap", size_of::<Vec<u8>>()),
         ("Json", "heap", size_of::<Vec<u8>>()),
         ("Secret", "heap", size_of::<Vec<u8>>()),
         ("Vector", "heap", size_of::<Vec<f32>>()),
-        // heap-allocating variants — Arc<str> + scalar (24 bytes on x86-64)
         ("DocRef", "heap", size_of::<(Arc<str>, u64)>()),
         ("RowRef", "heap", size_of::<(Arc<str>, u64)>()),
         ("VectorRef", "heap", size_of::<(Arc<str>, u64)>()),
-        // boxed rare variants (8 bytes inline pointer on x86-64)
         ("Money", "heap", size_of::<Box<MoneyValue>>()),
         ("KeyRef", "heap", size_of::<Box<(String, String)>>()),
     ];
@@ -117,7 +88,7 @@ fn print_report() {
         overhead
     );
 
-    let scalar_payload = size_of::<i64>(); // Integer / Float — most common value
+    let scalar_payload = size_of::<i64>();
     let waste_per_scalar = enum_size.saturating_sub(scalar_payload);
     println!(
         "  waste/scalar    = {} bytes  (enum_size − {}B Integer/Float payload)",
@@ -125,7 +96,6 @@ fn print_report() {
     );
     println!();
 
-    // Sort descending by payload size for easy scanning
     let mut sorted = variants.to_vec();
     sorted.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
 
@@ -161,9 +131,6 @@ fn print_report() {
     println!("Verdict");
     println!("──────────────────────────────────────────────────────────────────");
 
-    // The threshold for justifying a boxing/splitting follow-up:
-    // waste ≥ 24 bytes per common scalar means every Integer/Float carries
-    // an extra cache line of dead space.
     let justified = waste_per_scalar >= 24;
 
     if justified {

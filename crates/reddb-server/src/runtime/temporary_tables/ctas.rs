@@ -38,7 +38,6 @@ impl TemporaryTables {
         } else if refs.is_empty() {
             (primary, *source.query)
         } else {
-            // Use the primary catalog's identifier rules and run its authorization checks.
             let parsed = reddb_rql::parser::parse(&source.sql)
                 .map_err(|err| RedDBError::Query(err.to_string()))?;
             (primary, parsed.query)
@@ -79,7 +78,6 @@ impl TemporaryTables {
             .map(|item| ctas_column(item, declared))
             .collect::<RedDBResult<Vec<_>>>();
         if self.names.contains(&table.name) {
-            // PostgreSQL analyzes the source before checking the destination name.
             columns?;
             if table.if_not_exists {
                 return Ok(RuntimeQueryResult::ok_message(

@@ -111,8 +111,6 @@ fn analyze_unique_constraints(
             "not_null_updated_at".to_string(),
         ]);
     }
-    // Reserve every explicit name before generating anonymous names, so declaration
-    // order cannot make an otherwise valid user-chosen name collide.
     for constraint in &query.unique_constraints {
         if let Some(name) = &constraint.name {
             if name.is_empty() || !names.insert(name.to_ascii_lowercase()) {

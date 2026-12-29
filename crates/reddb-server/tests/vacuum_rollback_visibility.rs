@@ -1,4 +1,3 @@
-//! Vacuum must not forget transaction outcomes still referenced by row versions.
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
 fn fixture() -> RedDBRuntime {
@@ -72,7 +71,6 @@ fn repeated_full_vacuum_preserves_rollback_visibility() {
 fn vacuum_checkpoint_and_reopen_do_not_publish_aborted_inserts() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fixture.rdb");
-    // Exercise the legacy paged-file boundary as well as in-memory visibility.
     drop(reddb_server::storage::UnifiedStore::open(&path).unwrap());
     {
         let runtime = fixture_with_options(RedDBOptions::persistent(&path));

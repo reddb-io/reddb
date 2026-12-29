@@ -1,5 +1,3 @@
-//! The rows and definitions that `red dump` exports.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use reddb_engine::catalog::schema::resolved_contract_columns;
@@ -15,8 +13,6 @@ use crate::storage::{MetadataValue, UnifiedEntity};
 use crate::{RedDBError, RedDBResult};
 use reddb_types::Value;
 
-/// When a dumped row expires, in Unix milliseconds, and the time to live it was
-/// written with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RowExpiry {
     pub expires_at_ms: Option<u64>,
@@ -24,14 +20,6 @@ pub struct RowExpiry {
 }
 
 impl RedDBRuntime {
-    /// Visit the current version of every row in `collection`, in ID order,
-    /// until `visit` returns `false`.
-    ///
-    /// Rows that a checkpoint moved to disk are read one at a time, so the
-    /// collection doesn't have to fit in memory. A row that can't be read is
-    /// an error, not a gap. This reads without permission checks, policies or
-    /// masks: it is for the owner of the database file. `visit` runs under
-    /// storage locks and must not use the database.
     pub fn for_each_dump_row(
         &self,
         collection: &str,
@@ -53,7 +41,6 @@ impl RedDBRuntime {
                     _ => None,
                 },
             });
-            // An expired row can still be stored.
             let expired = expiry
                 .expires_at_ms
                 .is_some_and(|deadline_ms| deadline_ms <= now_ms);
@@ -67,8 +54,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// What makes `collection` again, protections included. This is for the
-    /// owner of the database file. `None`: `red dump` can't export its kind.
     pub fn dump_definition(&self, collection: &str) -> RedDBResult<Option<TableDefinition>> {
         let Some(contract) = self.db().collection_contract(collection) else {
             return Ok(Some(TableDefinition::default()));
@@ -94,7 +79,6 @@ impl RedDBRuntime {
         names
     }
 
-    /// Make a table that no one declared, before its first row.
     pub fn create_undeclared_table(&self, table: &str) -> RedDBResult<()> {
         let db = self.db();
         db.store()
@@ -103,7 +87,6 @@ impl RedDBRuntime {
         CollectionContractWriteEnforcer::new(self, &db, table).ensure_model(CollectionModel::TABLE)
     }
 
-    /// The columns of `table` that are declared as `VECTOR(n)`, and their `n`.
     pub fn vector_lengths(&self, table: &str) -> Vec<(String, usize)> {
         let contract = self.db().collection_contract(table);
         contract
@@ -114,7 +97,6 @@ impl RedDBRuntime {
             .collect()
     }
 
-    /// Let the identity `column` go on after `last`, unless it is further already.
     pub fn advance_identity(&self, table: &str, column: &str, last: i64) -> RedDBResult<()> {
         let current = self.identity_values(table)?;
         if !current
@@ -144,9 +126,6 @@ impl RedDBRuntime {
             .collect()
     }
 
-    /// The owner records that can be rebound to a restored table's new time.
-    /// The ordinary config rows retain even unconfirmed names. Without a
-    /// matching record, restore explicitly marks their ownership as uncertain.
     pub fn dump_owners(&self, left_out: &mut Vec<String>) -> RedDBResult<Vec<(String, String)>> {
         use super::control_events::CONTROL_EVENTS_COLLECTION;
 
@@ -177,8 +156,6 @@ impl RedDBRuntime {
                         uncertain(&name);
                         continue;
                     };
-                    // The old writer logged CREATE HYPERTABLE as a time-series
-                    // event. Use the same distinction as table_definition.
                     let hypertable = contract.declared_model == CollectionModel::TABLE
                         && db.hypertables().get(&name).is_some();
                     legacy.insert(
@@ -213,10 +190,6 @@ impl RedDBRuntime {
     }
 }
 
-/// Old owner rows have only second precision. Within one physical store the
-/// owner row is inserted before the DDL completion event. Checkpoints keep
-/// their global entity IDs. A logical restore writes a bound or zero record
-/// instead, so it never compares IDs from different stores.
 struct LegacyOwner {
     tenant: String,
     row_id: u64,
@@ -275,9 +248,6 @@ impl LegacyOwner {
     }
 }
 
-/// The owners in a dump. One that came without a record that it counts, as in
-/// every dump of v1.62.24 and earlier, is restored as one that doesn't: only an
-/// administrator without a tenant changes that table.
 #[derive(Default)]
 pub struct RestoredOwners {
     named: BTreeMap<String, String>,
@@ -285,8 +255,6 @@ pub struct RestoredOwners {
 }
 
 impl RestoredOwners {
-    /// Take note of a restored row of `red.config`. The row itself is gone
-    /// when the first row of a collection creates it later in the restore.
     pub fn note(&mut self, key: &str, value: &Value) {
         if let Some(name) = key.strip_prefix(CREATOR_KEYS) {
             self.certain.insert(name.to_string());
@@ -298,7 +266,6 @@ impl RestoredOwners {
         }
     }
 
-    /// Store the owners for the tables that the restore has created.
     pub fn store(&self, runtime: &RedDBRuntime) -> RedDBResult<()> {
         let db = runtime.inner.db.snapshot();
         let store = db.store();
@@ -415,8 +382,6 @@ mod tests {
                 .set_config_tree(&creator_key(name), &crate::json!(null));
         }
         clear_current_tenant();
-        // Model the history left by the old writer without relying on a race
-        // against the next whole second. A failed drop never retires an owner.
         for (name, outcome) in [("stable", Outcome::Denied), ("reused", Outcome::Allowed)] {
             rt.emit_control_event(
                 EventKind::SchemaDdl,
@@ -437,8 +402,6 @@ mod tests {
             Vec::new(),
         )
         .expect("server create");
-        // With no corresponding create after this config entry, timing alone
-        // cannot certify the name, even if it is a known tenant.
         let key = "collection_tenants.unlogged";
         rt.db()
             .store()
@@ -484,7 +447,6 @@ mod tests {
         clear_current_tenant();
         let store = source.db().store();
         store.set_config_tree(&creator_key("wrong"), &crate::json!("1 acme"));
-        // As v1.62.24 left it: only the name, stored right after the table.
         store.set_config_tree(&creator_key("older"), &crate::json!(null));
         let mut left_out = Vec::new();
         let mut dumped = source.dump_owners(&mut left_out).expect("dump owners");
@@ -503,7 +465,6 @@ mod tests {
             owners.note(&key, &Value::text(value));
         }
         for name in tables {
-            // Without a tenant, this takes the restored entry away.
             let create = format!("CREATE TABLE {name} (id INT)");
             target.execute_query(&create).expect("create");
         }

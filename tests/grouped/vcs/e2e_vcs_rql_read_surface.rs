@@ -1,5 +1,3 @@
-//! Issue #1569: VCS read surface through RQL virtual tables.
-
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, CreateTagInput,
     VcsUseCases,

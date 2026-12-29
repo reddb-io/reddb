@@ -1,5 +1,3 @@
-//! Runtime-backed virtual `red.*` schema tables.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -50,7 +48,6 @@ const POLICY_COLUMNS: [&str; 8] = [
     "enabled",
 ];
 
-// Issue #1787 — `red.stats` is the long-format computed profiling view.
 const STATS_COLUMNS: [&str; 4] = ["collection", "entity", "metric", "value"];
 
 const REGISTRY_COLUMNS: [&str; 12] = [
@@ -253,8 +250,6 @@ fn file_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
                     .strip_prefix(base)
                     .expect("relative path")
                     .to_path_buf();
-                // Windows can deny reads of the empty writer lock while
-                // the database is open. Keep its name and length in the snapshot.
                 let bytes = if metadata.len() == 0 {
                     Vec::new()
                 } else {
@@ -478,12 +473,10 @@ fn select_from_red_collections_materializes_catalog_rows() {
             "queue_mode",
             "dimension",
             "metric",
-            // Timeseries session columns (#576); red.* is additive-only (ADR 0011).
             "session_key",
             "session_gap_ms",
             "description",
             "description_generated",
-            // Canonical collection taxonomy columns (ADR 0087).
             "profile",
             "traits",
         ]
@@ -572,12 +565,10 @@ fn red_schema_introspection_is_stable_across_virtual_tables() {
                 "queue_mode",
                 "dimension",
                 "metric",
-                // Timeseries session columns (#576); red.* is additive-only (ADR 0011).
                 "session_key",
                 "session_gap_ms",
                 "description",
                 "description_generated",
-                // Canonical collection taxonomy columns (ADR 0087).
                 "profile",
                 "traits",
             ],
@@ -650,7 +641,6 @@ fn show_stats_row_table_returns_long_format_metric_set() {
         "every SHOW STATS row is scoped to the requested collection: {rows:?}"
     );
 
-    // Collection-wide `row_count` carries a NULL entity.
     let row_count = rows
         .iter()
         .find(|row| row[2] == Value::text("row_count"))
@@ -658,7 +648,6 @@ fn show_stats_row_table_returns_long_format_metric_set() {
     assert_eq!(row_count[1], Value::Null);
     assert_eq!(row_count[3], Value::UnsignedInteger(3));
 
-    // Per-column null / distinct counts for `email` (one NULL, two distinct).
     let email_nulls = rows
         .iter()
         .find(|row| row[1] == Value::text("email") && row[2] == Value::text("null_count"))
@@ -670,7 +659,6 @@ fn show_stats_row_table_returns_long_format_metric_set() {
         .expect("email distinct_count present");
     assert_eq!(email_distinct[3], Value::UnsignedInteger(2));
 
-    // Most-common-values is emitted per column as an array.
     assert!(
         rows.iter().any(|row| row[1] == Value::text("email")
             && row[2] == Value::text("most_common_values")
@@ -678,7 +666,6 @@ fn show_stats_row_table_returns_long_format_metric_set() {
         "email most_common_values array present: {rows:?}"
     );
 
-    // The long format is directly filterable/joinable on `metric`.
     let (_, filtered) = query_snapshot(
         &rt,
         "SELECT * FROM red.stats WHERE collection = 'users' AND metric = 'distinct_count'",
@@ -928,15 +915,12 @@ fn show_stats_requires_tenant_for_non_admin_identity() {
     set_current_connection_id(24403);
     set_current_auth_identity("alice".to_string(), Role::Read);
 
-    // `red.stats` follows the shared `red.*` tenant gate: a tenant-less
-    // non-admin identity is rejected before any profiling scan runs.
     let err = rt
         .execute_query("SHOW STATS")
         .expect_err("tenant-less non-admin should be rejected")
         .to_string();
     assert!(err.contains("active tenant"), "error was: {err}");
 
-    // With an active tenant the scan runs and stays scoped to the tenant.
     set_current_tenant("acme".to_string());
     let scoped = rt
         .execute_query(
@@ -1153,10 +1137,6 @@ fn governance_and_evidence_views_are_queryable_and_minimize_secret_material() {
     cleanup_scope();
 }
 
-// Issue #709 — `red.policy.actions` virtual table contract. Verifies
-// the six-column shape, that the catalog deprecated entry surfaces a
-// non-NULL `replacement` + `since_version` pair, that active rows
-// expose NULL there, and that WHERE / ORDER BY work as advertised.
 #[test]
 fn red_policy_actions_virtual_table_surfaces_catalog() {
     cleanup_scope();
@@ -1168,15 +1148,9 @@ fn red_policy_actions_virtual_table_surfaces_catalog() {
         .result;
 
     assert_eq!(result.columns, POLICY_ACTION_COLUMNS.map(str::to_string));
-    // Matches the catalog cardinality so a stray addition trips the
-    // test; the count is intentionally read off the live catalog
-    // rather than hard-coded.
     let catalog_len = reddb::auth::action_catalog::ACTIONS.len();
     assert_eq!(result.records.len(), catalog_len);
 
-    // Every catalog entry has all six columns populated (replacement
-    // and since_version are NULL for Active entries, populated for
-    // Deprecated entries — both shapes are valid).
     for record in &result.records {
         assert!(matches!(record.get("name"), Some(Value::Text(_))));
         assert!(matches!(record.get("category"), Some(Value::Text(_))));
@@ -1190,7 +1164,6 @@ fn red_policy_actions_virtual_table_surfaces_catalog() {
         ));
     }
 
-    // Vault category WHERE filter.
     let vault = rt
         .execute_query("SELECT * FROM red.policy.actions WHERE category = 'vault'")
         .expect("vault filter")
@@ -1200,7 +1173,6 @@ fn red_policy_actions_virtual_table_surfaces_catalog() {
         assert_eq!(record.get("category"), Some(&Value::text("vault")));
     }
 
-    // Deprecated entry: replacement + since_version populated.
     let dep = rt
         .execute_query("SELECT * FROM red.policy.actions WHERE name = 'vault:unseal_history'")
         .expect("deprecated lookup")
@@ -1214,7 +1186,6 @@ fn red_policy_actions_virtual_table_surfaces_catalog() {
     );
     assert_eq!(row.get("since_version"), Some(&Value::text("0.5.0")));
 
-    // Active entry: replacement + since_version are NULL.
     let active = rt
         .execute_query("SELECT * FROM red.policy.actions WHERE name = 'policy:put'")
         .expect("active lookup")
@@ -1232,8 +1203,6 @@ fn red_policy_actions_virtual_table_surfaces_catalog() {
 fn lint_policy_json_returns_diagnostic_rows() {
     cleanup_scope();
     let rt = runtime();
-    // No auth_store needed for the JSON form — the linter walks the
-    // literal directly.
     let result = rt
         .execute_query(
             "LINT POLICY JSON '{\"id\":\"p\",\"version\":1,\"statements\":[\
@@ -1253,13 +1222,9 @@ fn lint_policy_json_returns_diagnostic_rows() {
             "location".to_string(),
         ]
     );
-    // 3 diagnostics: UnknownAction (error), DeprecatedAction (warning),
-    // SuspectResource (warning).
     assert_eq!(result.records.len(), 3, "rows={:?}", result.records);
-    // Errors sort before warnings.
     assert_eq!(text(&result.records[0], "severity"), "error");
     assert_eq!(text(&result.records[0], "code"), "unknown_action");
-    // The deprecated diagnostic carries the catalog's replacement hint.
     let dep = result
         .records
         .iter()
@@ -1284,19 +1249,16 @@ fn lint_policy_by_id_matches_lint_policy_json() {
     auth.put_policy(policy).expect("put policy");
     rt.set_auth_store(auth.clone());
 
-    // By id — fetches the stored document and lints it.
     let by_id = rt
         .execute_query("LINT POLICY 'shadowed'")
         .expect("LINT POLICY id")
         .result;
-    // By JSON literal — same diagnostic shape, no auth_store touch.
     let by_json_sql = format!("LINT POLICY JSON '{}'", policy_json.replace('\'', "''"));
     let by_json = rt
         .execute_query(&by_json_sql)
         .expect("LINT POLICY JSON")
         .result;
 
-    // Same diagnostic set in the same order.
     assert!(!by_id.records.is_empty());
     assert_eq!(by_id.records.len(), by_json.records.len());
     for (a, b) in by_id.records.iter().zip(by_json.records.iter()) {
@@ -1491,7 +1453,6 @@ fn select_from_red_stats_materializes_long_format_profiling_rows() {
         .iter()
         .all(|row| row.get("collection") == Some(&Value::text("users"))));
 
-    // Collection-wide row_count with a NULL entity.
     let row_count = result
         .result
         .records
@@ -1501,7 +1462,6 @@ fn select_from_red_stats_materializes_long_format_profiling_rows() {
     assert_eq!(row_count.get("entity"), Some(&Value::Null));
     assert_eq!(row_count.get("value"), Some(&Value::UnsignedInteger(1)));
 
-    // Per-column metrics carry the column name as `entity`.
     assert!(result.result.records.iter().any(|row| {
         row.get("entity") == Some(&Value::text("name"))
             && row.get("metric") == Some(&Value::text("distinct_count"))
@@ -1510,9 +1470,6 @@ fn select_from_red_stats_materializes_long_format_profiling_rows() {
     cleanup_scope();
 }
 
-// Issue #1958 (ADR 0073 §1) — the process memory budget is queryable through
-// the public RQL surface as a `red.stats` section, with the per-pool and live
-// accounting fields present-but-empty until the downstream slices fill them.
 const MEMORY_BUDGET_COLLECTION: &str = "red.memory_budget";
 
 const MEMORY_BUDGET_SOURCES: [&str; 5] = [
@@ -1523,8 +1480,6 @@ const MEMORY_BUDGET_SOURCES: [&str; 5] = [
     "physical-fraction",
 ];
 
-// Issue #1962 (ADR 0073 §2) — the pools that receive shares of that budget,
-// in the order `red.stats` reports them.
 const MEMORY_POOL_NAMES: [&str; 6] = [
     "page_cache",
     "blob_cache_l1",
@@ -1556,7 +1511,6 @@ fn budget_unsigned(rt: &RedDBRuntime, metric: &str) -> u64 {
     }
 }
 
-/// One pool's `share_bytes` or `used_bytes` row (`entity` = the pool name).
 fn pool_metric(rt: &RedDBRuntime, pool: &str, metric: &str) -> u64 {
     let sql = format!(
         "SELECT * FROM red.stats WHERE collection = '{MEMORY_BUDGET_COLLECTION}' \
@@ -1622,7 +1576,6 @@ fn red_stats_reports_retained_request_result_ownership_through_clones() {
 #[test]
 fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() {
     cleanup_scope();
-    // A fresh local store uses the native pager and its WAL writer.
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("data.rdb");
     let rt =
@@ -1662,7 +1615,6 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
         "documented budget field names, in order"
     );
 
-    // The per-pool rows are keyed by pool name, in the documented order.
     let pools = result
         .result
         .records
@@ -1678,12 +1630,9 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
         .collect::<Vec<_>>();
     assert_eq!(pools, expected_pools);
 
-    // The budget always exists and is never zero — there is no unlimited mode.
     let resolved = budget_unsigned(&rt, "resolved_bytes");
     assert!(resolved > 0, "resolved budget must be positive");
 
-    // Source is whichever tier the host resolved through; on an unconfigured
-    // embedded runtime that is a detection tier, never `config`.
     match budget_metric(&rt, "source") {
         Value::Text(source) => {
             assert!(
@@ -1695,8 +1644,6 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
         other => panic!("source should be text, got {other:?}"),
     }
 
-    // ADR 0073 §2's property, observed through the public surface: the shares
-    // come out of one budget and never oversubscribe it.
     let total_share = budget_unsigned(&rt, "total_share_bytes");
     let summed_shares: u64 = MEMORY_POOL_NAMES
         .iter()
@@ -1721,9 +1668,6 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
             &format!("INSERT INTO budget_probe (id, body) VALUES ({id}, 'payload-{id}')"),
         );
     }
-    // One snapshot for the sum identity: usage moves between queries (each
-    // red.stats read refreshes the sampler, and the result cache itself is a
-    // governed pool), so total and parts must come from the same rows.
     let section = rt
         .execute_query(&format!(
             "SELECT * FROM red.stats WHERE collection = '{MEMORY_BUDGET_COLLECTION}'"
@@ -1758,7 +1702,6 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
         "the paged store accounts for its resident WAL writer"
     );
 
-    // The section is part of the unfiltered profiling scan too.
     let (_, all_stats) = query_snapshot(&rt, "SHOW STATS");
     assert!(
         all_stats
@@ -1851,9 +1794,6 @@ fn scrub_reports_corrupt_manifest_finding_without_repairing_store() {
         rt.checkpoint().expect("checkpoint before corruption");
     }
 
-    // Flip one byte in BOTH manifest slots: the ping-pong (ADR 0038 §2)
-    // means either slot may be the active one, and the inactive slot is
-    // not consulted.
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1874,11 +1814,6 @@ fn scrub_reports_corrupt_manifest_finding_without_repairing_store() {
     file.sync_all().expect("sync corruption");
     drop(file);
 
-    // With both slots corrupt, neither superblock generation can be
-    // validated, so the open fails didactically at the zone that roots the
-    // store (ADR 0038 §2 fail-closed reads). The common pager error cannot
-    // distinguish formats, so it advises preserving the files and restoring a
-    // verified backup. SQL is unreachable here; scrub uses the offline API.
     let open_err = RedDBRuntime::with_options(
         RedDBOptions::persistent(&db_path).with_bounded_disk_residency(false),
     )
@@ -1944,10 +1879,6 @@ fn scrub_background_tick_is_bounded_and_visible_in_red_stats() {
     };
     assert!(total > 1, "small budget should leave work for later ticks");
 
-    // Drain the rest with small paced ticks. The object census includes the
-    // store's system catalog and grows with the engine, so bound the loop by
-    // the reported total rather than a magic constant — BUDGET 2 per tick
-    // means `total` ticks always suffice.
     let mut ticks = 0;
     while stat_value(&rt, "red.scrub", Value::Null, "background_status") != Value::text("complete")
     {
@@ -1975,8 +1906,6 @@ fn scrub_background_tick_is_bounded_and_visible_in_red_stats() {
 fn segment_and_index_usage_move_under_load() {
     cleanup_scope();
     let rt = runtime();
-    // The server also removes deleted rows in the background. Without this, it can shrink
-    // the segment arena before this test reads it.
     exec(&rt, "SET CONFIG runtime.mvcc.autovacuum.enabled = false");
 
     let baseline_segment = pool_metric(&rt, "segment_arena", "used_bytes");
@@ -1990,14 +1919,12 @@ fn segment_and_index_usage_move_under_load() {
         );
     }
 
-    // Inserting rows grows the segment arena.
     let loaded_segment = pool_metric(&rt, "segment_arena", "used_bytes");
     assert!(
         loaded_segment > baseline_segment,
         "segment arena should grow under insert load: {baseline_segment} -> {loaded_segment}"
     );
 
-    // Building an index over those rows grows index memory.
     exec(&rt, "CREATE INDEX hosts_region ON hosts (region)");
     let indexed = pool_metric(&rt, "index_memory", "used_bytes");
     assert!(
@@ -2005,8 +1932,6 @@ fn segment_and_index_usage_move_under_load() {
         "index memory should grow when an index is built: {baseline_index} -> {indexed}"
     );
 
-    // Deleting the indexed rows returns index memory; the arena keeps the
-    // tombstoned rows until consolidation reclaims them (ADR 0073 §5).
     exec(&rt, "DELETE FROM hosts WHERE id > 0");
     let after_delete = pool_metric(&rt, "index_memory", "used_bytes");
     assert!(
@@ -2015,9 +1940,6 @@ fn segment_and_index_usage_move_under_load() {
     );
     assert!(pool_metric(&rt, "segment_arena", "used_bytes") >= loaded_segment);
 
-    // Whatever moved, the shared total stays the sum of its parts. Read one
-    // snapshot because each red.stats query refreshes live accounting and may
-    // itself move governed result/query buffers.
     let section = rt
         .execute_query(&format!(
             "SELECT * FROM red.stats WHERE collection = '{MEMORY_BUDGET_COLLECTION}'"
@@ -2065,7 +1987,6 @@ fn red_stats_echoes_an_explicitly_configured_memory_budget() {
 #[test]
 fn small_budget_denies_live_entity_growth_didactically_and_keeps_serving() {
     cleanup_scope();
-    // Include the boot catalog payloads while leaving room for live inserts.
     let budget = 64 * 1024;
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
         .expect("runtime with a tiny explicit budget");
@@ -2120,7 +2041,6 @@ fn small_budget_denies_live_entity_growth_didactically_and_keeps_serving() {
 
     assert_eq!(budget_unsigned(&rt, "admissions_denied"), 1);
 
-    // Metadata growth is not part of the entity admission contract above.
     rt.execute_query("CREATE TABLE still_writable (id INT)")
         .expect("runtime remains writable after a denial");
 
@@ -2130,15 +2050,11 @@ fn small_budget_denies_live_entity_growth_didactically_and_keeps_serving() {
 #[test]
 fn sealed_deletes_allow_growth_under_memory_pressure() {
     cleanup_scope();
-    // The budget includes boot catalog key lookups, row payloads and zone bounds.
     let budget = 168 * 1024;
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
         .expect("runtime with a small explicit budget");
 
     exec(&rt, "CREATE TABLE reclaim_gate (id INT, body TEXT)");
-    // The live seed fits, but reserving all 160 rows plus their index in one
-    // operation exceeds this small budget. Release estimate slack between
-    // bounded seed batches while preserving the same consolidation workload.
     for first_id in (0..160).step_by(40) {
         let rows = (first_id..first_id + 40)
             .map(|id| format!("({id}, '{}')", "x".repeat(96)))
@@ -2156,10 +2072,6 @@ fn sealed_deletes_allow_growth_under_memory_pressure() {
         .expect("collection exists")
         .force_seal()
         .expect("force seal");
-    // Undo ownership can exceed this tiny budget even while the live seed
-    // fits. A refusal must preserve every row and release its reservations;
-    // bounded statements then prepare the same workload. DELETE itself can
-    // trigger pressure, so measure from before the first attempt.
     let before_reclamations = budget_unsigned(&rt, "pressure_reclamations_triggered");
     if let Err(error) = rt.execute_query("DELETE FROM reclaim_gate WHERE id < 159") {
         let message = error.to_string();
@@ -2187,9 +2099,6 @@ fn sealed_deletes_allow_growth_under_memory_pressure() {
         }
     }
 
-    // Ending a version in place need not create any physical tombstones.
-    // The admission test sealed_tombstones_make_room_for_growth_under_pressure
-    // checks that consolidation frees space when there are dead slots.
     let pressure_rows = (10_000..10_048)
         .map(|id| format!("({id}, 'pressure')"))
         .collect::<Vec<_>>()
@@ -2537,8 +2446,6 @@ fn show_stats_desugars_to_red_stats() {
     let single = rt
         .execute_query("SHOW STATS users")
         .expect("show stats users");
-    // Long-format: every row is scoped to `users` and carries a
-    // NULL-entity `row_count` row plus per-column metric rows.
     assert!(single
         .result
         .records
@@ -2678,9 +2585,6 @@ fn red_schema_dml_is_read_only() {
     cleanup_scope();
 }
 
-// Issue #1961 (ADR 0073 §5) — consolidation is the budget's reclamation tool,
-// so what it reclaimed and what arms it are both queryable through the public
-// RQL surface.
 const CONSOLIDATION_COLLECTION: &str = "red.consolidation";
 
 const CONSOLIDATION_COUNTERS: [&str; 5] = [
@@ -2726,7 +2630,6 @@ fn red_stats_exposes_the_process_consolidation_thresholds() {
         assert_eq!(row.get("entity"), Some(&Value::Null));
     }
 
-    // The two ratios are fractions; the pacing bound is a positive entity count.
     for metric in ["tombstone_ratio_threshold", "fragmentation_ratio_threshold"] {
         let value = result
             .result
@@ -2778,12 +2681,9 @@ fn red_stats_exposes_per_collection_consolidation_counters() {
             .find(|row| row.get("metric") == Some(&Value::text(metric)))
             .unwrap_or_else(|| panic!("{metric} present for a user collection"));
         assert_eq!(row.get("entity"), Some(&Value::Null));
-        // A fresh collection has consolidated nothing — a real zero, not an
-        // absent row.
         assert_eq!(row.get("value"), Some(&Value::UnsignedInteger(0)));
     }
 
-    // The dead `compact_ops` counter is gone: nothing reports it any more.
     assert!(
         !result
             .result

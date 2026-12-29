@@ -136,8 +136,6 @@ impl UnifiedStore {
 
         let root_page = page_ids[0];
         let mut detached = self.detached_native_blob_pages.lock();
-        // A retry after an unsuccessful summary publication may retain a root
-        // previously staged for removal. Its current pages are live again.
         for page in &page_ids[..page_count as usize] {
             detached.remove(page);
         }
@@ -186,9 +184,6 @@ impl UnifiedStore {
             return Ok((0, 0, Vec::new()));
         };
 
-        // This data is derived. Older versions cut the list at the end of its
-        // page, and such a list must not stop this publication: its artifacts
-        // are written again to new pages, and the old ones stay as they are.
         let existing = existing_page
             .map(|page| {
                 self.read_native_vector_artifact_store(page)
@@ -303,9 +298,6 @@ impl UnifiedStore {
         !self.detached_native_blob_pages.lock().is_empty()
     }
 
-    /// Call only after the native summary and physical header have been synced.
-    /// A failed publication retains these pages; a crash before ledger admission
-    /// can leave conservative garbage, but never returns a live page for reuse.
     pub(crate) fn publish_detached_native_blob_pages(&self) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         let Some(pager) = &self.pager else {
@@ -322,8 +314,6 @@ impl UnifiedStore {
             detached.remove(&page);
         }
         drop(detached);
-        // Use the existing RDF1 publication fence. Pages cannot enter the
-        // allocator until a later durable catalog forgets this quarantine.
         self.flush_paged_registry()
     }
 }
@@ -394,8 +384,6 @@ mod tests {
         let large = ("rows".into(), "text.fulltext".into(), vec![7; capacity * 4]);
         let small = ("rows".into(), "text.fulltext".into(), vec![9; capacity / 2]);
         publish_artifacts(&store, std::slice::from_ref(&large));
-        // The first publication has no previous allocatable catalog root.
-        // Prime the copy-on-write root swap before measuring blob churn.
         let pager = store.pager().expect("pager");
         let first_root = pager.manifest_page_id().expect("first catalog root");
         let first_size = std::fs::metadata(&path).expect("first publication").len();
@@ -436,8 +424,6 @@ mod tests {
                 >= 2,
             "one reclaimed page hosts the allocator trunk"
         );
-        // One three-page tail may still be quarantined when the next large
-        // artifact is allocated. After that warmup, equal churn must plateau.
         let maximum_size = size + 3 * crate::storage::engine::PAGE_SIZE as u64;
         let mut plateau = None;
         for cycle in 0..8 {
@@ -477,8 +463,6 @@ mod tests {
             .expect("released quarantine")
             .0
             .is_empty());
-        // Trunk pages are also reclaimed on allocation; check actual reuse
-        // rather than counting only the free IDs stored inside those trunks.
         publish_artifacts(&store, std::slice::from_ref(&large));
         assert!(std::fs::metadata(&path).expect("reuse after drop").len() <= maximum_size);
         assert_eq!(

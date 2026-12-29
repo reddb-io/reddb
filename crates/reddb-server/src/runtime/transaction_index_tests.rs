@@ -1,6 +1,3 @@
-//! Reads by index inside of a transaction (B-715). Every answer is compared
-//! with a full read of the same table by the same connection.
-
 use super::index_store::MutationTestPhase;
 use crate::auth::Role;
 use crate::runtime::impl_core::{
@@ -14,20 +11,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 thread_local! {
-    /// [`Server::by_index`] of this thread alone.
     pub(super) static READS_BY_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) struct Server {
     pub(super) runtime: RedDBRuntime,
     by_index: Arc<AtomicUsize>,
-    /// Connection 1 has the role `read`, all others are administrators.
     login: AtomicBool,
     _directory: tempfile::TempDir,
 }
 
 impl Server {
-    /// `items` has the rows 0 to 299, with 30 values of `v`.
     pub(super) fn start(method: &str, on_disk: bool) -> Self {
         let directory = tempfile::tempdir().expect("directory");
         let options = RedDBOptions::persistent(directory.path().join("data.rdb"))
@@ -69,7 +63,6 @@ impl Server {
         server
     }
 
-    /// Calls `action` at every step of a change of `items`.
     pub(super) fn at_phase(&self, action: impl Fn(MutationTestPhase) + Send + Sync + 'static) {
         let count = Arc::clone(&self.by_index);
         let hook = move |table: &str, phase| {
@@ -135,8 +128,6 @@ impl Server {
         ids
     }
 
-    /// The rows with this value, by the index and by a full read. Also
-    /// whether the index was allowed to answer.
     fn with_value(&self, connection: u64, v: i64) -> (Vec<i64>, bool) {
         let before = self.by_index.load(Ordering::SeqCst);
         let found = self.ids(connection, &format!("v = {v}"));
@@ -153,7 +144,6 @@ impl Server {
     }
 }
 
-/// The rows of [`Server::start`] with this value.
 pub(super) fn first_rows(v: i64) -> Vec<i64> {
     (0..10).map(|n| v + n * 30).collect()
 }
@@ -198,7 +188,6 @@ fn a_transaction_finds_its_own_changes_through_an_index() {
                 check(7, without(first_rows(7), &[7]), true);
                 assert_eq!(server.run(1, "DELETE FROM items WHERE v = 6"), 10);
                 check(6, vec![], true);
-                // A key that the transaction gave up is free, any other is not.
                 server.run(1, "INSERT INTO items (id, v, owner) VALUES (6, 6, 1)");
                 check(6, vec![6], true);
 
@@ -211,8 +200,6 @@ fn a_transaction_finds_its_own_changes_through_an_index() {
                 server.run(1, "RELEASE SAVEPOINT deeper");
                 check(60, vec![5, 7, 35, 65, 95], true);
                 server.run(1, "ROLLBACK TO SAVEPOINT here");
-                // Undone numbers count as those of another writer. A statement
-                // with a newer view does not meet them.
                 let newer = !level.is_empty();
                 check(5, with(first_rows(5), &[7, 1000]), newer);
                 check(50, vec![], newer);
@@ -238,10 +225,8 @@ fn a_transaction_reads_the_table_when_others_changed_it() {
         for commits in [true, false] {
             let server = Server::start(method, on_disk);
             let end = if commits { "COMMIT" } else { "ROLLBACK" };
-            // Open before the reader, and it changed the table before.
             server.run(2, "BEGIN");
             server.run(2, "UPDATE items SET v = 50 WHERE id = 5");
-            // Open before the reader, and it changes the table after.
             server.run(3, "BEGIN");
             server.run(3, "INSERT INTO others (id) VALUES (1)");
 
@@ -272,14 +257,12 @@ fn a_transaction_reads_the_table_when_others_changed_it() {
             assert_eq!(server.with_value(1, 5), (now, false));
             server.run(1, "COMMIT");
 
-            // A statement without a transaction.
             server.run(1, "BEGIN");
             assert!(server.with_value(1, 9).1);
             server.run(2, "INSERT INTO items (id, v, owner) VALUES (2000, 9, 1)");
             assert_eq!(server.with_value(1, 9), (first_rows(9), true), "only added");
             server.run(2, "UPDATE items SET v = 90 WHERE id = 9");
             assert_eq!(server.with_value(1, 9), (first_rows(9), false));
-            // The transaction's own change does not hide that of the other.
             server.run(1, "UPDATE items SET v = 9 WHERE id = 10");
             let own = with(first_rows(9), &[10]);
             assert_eq!(server.with_value(1, 9), (own, false));
@@ -301,7 +284,6 @@ fn an_index_built_later_does_not_answer_for_an_older_transaction() {
             assert_eq!(server.with_value(1, 5), (first_rows(5), false), "{how}");
             server.run(1, "COMMIT");
 
-            // Nobody changed a row, and the index is new.
             server.run(1, "BEGIN");
             assert!(server.with_value(1, 6).1);
             server.run(2, "DROP INDEX items_v ON items");
@@ -325,7 +307,6 @@ fn a_serializable_transaction_reads_the_table() {
 
 #[test]
 fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
-    // Rows of `owner` 1, which is `org1`, with v = 5: 5, 65, 125, 185, 245.
     let first = [5, 65, 125, 185, 245];
     for (method, on_disk) in SETUPS {
         for tenancy in [false, true] {
@@ -363,7 +344,6 @@ fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
             assert_eq!(server.run(2, "UPDATE items SET v = 5 WHERE id = 1"), 1);
             check("changed after", &first);
             if !tenancy {
-                // One row becomes hidden, another one visible.
                 server.run(2, "UPDATE items SET owner = 2 WHERE id = 65");
                 server.run(2, "UPDATE items SET owner = 1 WHERE id = 35");
                 check("another owner", &first);
@@ -389,9 +369,6 @@ fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
     }
 }
 
-/// Four connections, each with rows of its own to change, in random order.
-/// Most steps stay with the connection of the step before, so that a
-/// transaction often has the table for itself.
 #[test]
 fn random_transactions_get_the_answer_of_a_full_read() {
     let mut inside_by_index = 0;

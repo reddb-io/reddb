@@ -1,10 +1,3 @@
-//! Server-facing wrapper for the RedDB file artifact layer.
-//!
-//! The physical `.rdb` format, WAL, checkpoint, locking, and recovery
-//! implementation lives in `reddb-file`. This module keeps the historical
-//! `crate::storage::EmbeddedRdbArtifact` API and maps file-layer errors onto
-//! `RedDBError`.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -39,9 +32,6 @@ struct EmbeddedAsyncBuffer {
     bytes: u64,
     statements: usize,
     oldest: Option<Instant>,
-    /// Set when a background timer flush hit `"embedded wal region full"`:
-    /// payloads remain buffered so the next foreground call under
-    /// `UnifiedStore` runs `recover_full_embedded_wal_inner`.
     needs_overflow_checkpoint: bool,
     background_error: Option<String>,
     flushing: bool,
@@ -140,9 +130,6 @@ impl EmbeddedAsyncState {
                 Err(RedDBError::InvalidOperation(msg))
                     if msg.contains("embedded wal region full") =>
                 {
-                    // Restore drained payloads in strict FIFO order ahead of any
-                    // concurrent arrivals so the next foreground call under
-                    // `UnifiedStore` expands the WAL region via snapshot.
                     let newer = std::mem::take(&mut buf.payloads);
                     let mut combined = drained_payloads;
                     combined.extend(newer);
@@ -161,11 +148,6 @@ impl EmbeddedAsyncState {
     }
 }
 
-/// RAII fence held across embedded snapshot writes (`write_snapshot`,
-/// `compact_snapshot`, `write_snapshot_with_wal_capacity`) under
-/// `vault_publication_lock`. Ensures no background async WAL flush overlaps
-/// with snapshot publication and clears superseded buffered payloads only once
-/// the snapshot succeeds.
 pub(crate) struct EmbeddedSnapshotFence {
     state: Option<Arc<EmbeddedAsyncState>>,
 }
@@ -348,10 +330,6 @@ impl EmbeddedCommitSession {
         }
     }
 
-    /// Enqueue WAL payloads under `DurabilityMode::Async` (or a per-collection
-    /// `async_window` override). Returns `Ok(None)` when buffered asynchronously
-    /// with zero disk syncs, or `Ok(Some(drained))` when a bounded watermark /
-    /// overflow-recovery / wasm window requires an immediate foreground flush.
     pub(crate) fn enqueue_async_payloads(
         &self,
         payloads: Vec<Vec<u8>>,
@@ -434,9 +412,6 @@ impl EmbeddedCommitSession {
         Ok(None)
     }
 
-    /// Wait for any in-flight background async flush and drain all remaining
-    /// buffered payloads so the caller can flush them synchronously under
-    /// `vault_publication_lock`.
     pub(crate) fn drain_async_payloads(&self) -> RedDBResult<Vec<Vec<u8>>> {
         let mut buf = self.async_state.lock_buf();
         while buf.flushing {
@@ -608,7 +583,6 @@ impl EmbeddedRdbArtifact {
         ))
     }
 
-    /// Report how recovery found the WAL of a file about to be served.
     pub(crate) fn check_recovered_wal(open: &EmbeddedRdbOpen) -> RedDBResult<()> {
         map_result(open.check_wal())?;
         if let Some(tail) = open.ignored_wal_tail {
@@ -706,8 +680,6 @@ fn map_error(err: reddb_file::RdbFileError) -> RedDBError {
     match err {
         reddb_file::RdbFileError::InvalidOperation(msg) => RedDBError::InvalidOperation(msg),
         reddb_file::RdbFileError::Io(err) => RedDBError::Io(err),
-        // The zone message names the zone and points at scrub/salvage
-        // (ADR 0074 §2/§4); keep it verbatim rather than flattening it.
         err @ (reddb_file::RdbFileError::ZoneUnrecoverable { .. }
         | reddb_file::RdbFileError::ReadLimitExceeded { .. }) => {
             RedDBError::InvalidOperation(err.to_string())

@@ -1,20 +1,11 @@
-//! MCP tool definitions for RedDB.
-//!
-//! Each tool exposes a specific RedDB capability to AI agents with a
-//! typed JSON Schema input specification.
-
 use crate::application::{OperationContextFactory, OperationContextInput};
 use crate::json::{Map, Value as JsonValue};
 use crate::server::route_catalog::{
     CommandAuthorizer, CommandPolicyEngine, CommandSpec, RouteAuth,
 };
 
-/// Canonical command behind the `reddb.ask` tool. That tool is built from the
-/// AI runtime's descriptor rather than from [`all_tools`], so its command id
-/// lives here instead of on a [`ToolDef`].
 pub const ASK_TOOL_COMMAND_ID: &str = "ai.ask";
 
-/// Definition of an MCP tool exposed by the RedDB server.
 pub struct ToolDef {
     pub name: &'static str,
     pub description: &'static str,
@@ -53,9 +44,6 @@ pub fn ask_descriptor() -> JsonValue {
     descriptor
 }
 
-/// Build standard MCP tool annotations (`readOnlyHint`, `destructiveHint`,
-/// `idempotentHint`, `openWorldHint`) so AI clients can safely auto-approve
-/// read-only introspection tools and gate destructive mutations.
 pub fn tool_annotations(
     tool_name: &str,
     session_capability: crate::mcp::capability::McpCapability,
@@ -137,11 +125,6 @@ impl CommandPolicyEngine for McpCommandPolicyEngine {
         _operation_context: &crate::application::OperationContext,
         _command: &CommandSpec,
     ) -> bool {
-        // Remote MCP is a client-side proxy: only the remote endpoint can
-        // verify the presented credential and evaluate its IAM policies.
-        // This local catalog gate establishes the mandatory-credential
-        // posture before connector work; the forwarded transport request
-        // remains the authoritative policy decision.
         !matches!(self.posture, McpIdentityPosture::RemoteCredentialsMissing)
     }
 }
@@ -195,12 +178,6 @@ fn command_auth_label(auth: RouteAuth) -> &'static str {
     }
 }
 
-/// Definition of a read-only MCP knowledge resource (ADR 0061).
-///
-/// The body is produced lazily by `body()` from the engine's own authorities
-/// (e.g. `reddb_rql::knowledge` reads the lexer keyword set and the
-/// `reddb-io-types` function catalog), so the served text cannot drift from the
-/// engine and the resource carries no mutable state.
 pub struct ResourceDef {
     pub uri: &'static str,
     pub title: &'static str,
@@ -209,10 +186,6 @@ pub struct ResourceDef {
     pub body: fn() -> String,
 }
 
-/// The static set of knowledge resources `red mcp` serves. Each domain is
-/// generated from the engine's own authorities (ADR 0061): the RQL reference
-/// from `reddb-io-rql`, and the value-type catalog + multi-model map from
-/// `reddb-io-types`, and the connection model from `reddb-io-wire`.
 pub fn knowledge_resources() -> Vec<ResourceDef> {
     vec![
         ResourceDef {
@@ -239,7 +212,6 @@ pub fn knowledge_resources() -> Vec<ResourceDef> {
     ]
 }
 
-/// Build a JSON Schema object from a list of field descriptors.
 fn schema(properties: Vec<(&str, &str, &str)>, required: Vec<&str>) -> JsonValue {
     let mut props = Map::new();
     for (name, field_type, description) in properties {
@@ -273,7 +245,6 @@ fn schema(properties: Vec<(&str, &str, &str)>, required: Vec<&str>) -> JsonValue
     JsonValue::Object(obj)
 }
 
-/// Build a JSON Schema object that accepts items with flexible inner types.
 fn schema_with_nested(properties: Vec<(&str, JsonValue)>, required: Vec<&str>) -> JsonValue {
     let mut props = Map::new();
     for (name, descriptor) in properties {
@@ -296,7 +267,6 @@ fn schema_with_nested(properties: Vec<(&str, JsonValue)>, required: Vec<&str>) -
     JsonValue::Object(obj)
 }
 
-/// Simple string field descriptor.
 fn string_field(description: &str) -> JsonValue {
     let mut f = Map::new();
     f.insert("type".to_string(), JsonValue::String("string".to_string()));
@@ -307,7 +277,6 @@ fn string_field(description: &str) -> JsonValue {
     JsonValue::Object(f)
 }
 
-/// Simple number field descriptor.
 fn number_field(description: &str) -> JsonValue {
     let mut f = Map::new();
     f.insert("type".to_string(), JsonValue::String("number".to_string()));
@@ -318,7 +287,6 @@ fn number_field(description: &str) -> JsonValue {
     JsonValue::Object(f)
 }
 
-/// Simple integer field descriptor.
 fn integer_field(description: &str) -> JsonValue {
     let mut f = Map::new();
     f.insert("type".to_string(), JsonValue::String("integer".to_string()));
@@ -329,7 +297,6 @@ fn integer_field(description: &str) -> JsonValue {
     JsonValue::Object(f)
 }
 
-/// Simple boolean field descriptor.
 fn boolean_field(description: &str) -> JsonValue {
     let mut f = Map::new();
     f.insert("type".to_string(), JsonValue::String("boolean".to_string()));
@@ -349,7 +316,6 @@ fn type_field(field_type: &str) -> JsonValue {
     JsonValue::Object(f)
 }
 
-/// Object field descriptor (accepts arbitrary JSON object).
 fn object_field(description: &str) -> JsonValue {
     let mut f = Map::new();
     f.insert("type".to_string(), JsonValue::String("object".to_string()));
@@ -360,7 +326,6 @@ fn object_field(description: &str) -> JsonValue {
     JsonValue::Object(f)
 }
 
-/// Array-of-numbers field descriptor.
 fn number_array_field(description: &str) -> JsonValue {
     let mut items = Map::new();
     items.insert("type".to_string(), JsonValue::String("number".to_string()));
@@ -375,7 +340,6 @@ fn number_array_field(description: &str) -> JsonValue {
     JsonValue::Object(f)
 }
 
-/// Array-of-strings field descriptor.
 fn string_array_field(description: &str) -> JsonValue {
     let mut items = Map::new();
     items.insert("type".to_string(), JsonValue::String("string".to_string()));
@@ -390,7 +354,6 @@ fn string_array_field(description: &str) -> JsonValue {
     JsonValue::Object(f)
 }
 
-/// Return all tool definitions exposed by the RedDB MCP server.
 pub fn all_tools() -> Vec<ToolDef> {
     let mut tools =
         crate::runtime::agent_tools::definitions(crate::runtime::agent_tools::ToolSurface::Mcp)
@@ -705,7 +668,6 @@ pub fn all_tools() -> Vec<ToolDef> {
                 vec!["source", "target"],
             ),
         },
-        // Auth tools
         ToolDef {
             name: "reddb_auth_bootstrap",
             command_id: "auth.bootstrap",
@@ -762,7 +724,6 @@ pub fn all_tools() -> Vec<ToolDef> {
             description: "List all database users and their roles.",
             input_schema: schema(vec![], vec![]),
         },
-        // Update / Scan tools
         ToolDef {
             name: "reddb_update",
             command_id: "collections.entities.patch",
@@ -800,7 +761,6 @@ pub fn all_tools() -> Vec<ToolDef> {
                 vec!["collection"],
             ),
         },
-        // Graph analytics tools
         ToolDef {
             name: "reddb_graph_centrality",
             command_id: "graph.analytics.centrality",
@@ -873,7 +833,6 @@ pub fn all_tools() -> Vec<ToolDef> {
             description: "Compute clustering coefficient for the graph.",
             input_schema: schema(vec![], vec![]),
         },
-        // DDL tools
         ToolDef {
             name: "reddb_create_collection",
             command_id: "collections.create",
@@ -892,9 +851,6 @@ pub fn all_tools() -> Vec<ToolDef> {
                 vec!["name"],
             ),
         },
-        // RQL knowledge tools (ADR 0061): parse a submitted query through the
-        // real `reddb-io-rql` parser so an agent learns the dialect by
-        // submitting, not by guessing.
         ToolDef {
             name: "reddb_rql_validate",
             command_id: "query.contract",
@@ -913,8 +869,6 @@ pub fn all_tools() -> Vec<ToolDef> {
                 vec!["rql"],
             ),
         },
-        // Type knowledge tool (ADR 0061): answer a type/cast lookup from the
-        // generated reddb-io-types catalog.
         ToolDef {
             name: "reddb_type_of",
             command_id: "catalog.snapshot",
@@ -942,9 +896,6 @@ pub fn all_tools() -> Vec<ToolDef> {
                 vec![],
             ),
         },
-        // Connection knowledge tool (ADR 0061): project the canonical
-        // reddb-wire connection-string parser into agent-readable transport
-        // and topology facts.
         ToolDef {
             name: "reddb_explain_connection",
             command_id: "ops.capabilities",
@@ -958,8 +909,6 @@ pub fn all_tools() -> Vec<ToolDef> {
                 vec!["uri"],
             ),
         },
-        // VCS sandbox tools: Git-style branching, checkpoints, and merges so
-        // AI agents can safely isolate and verify schema or data changes.
         ToolDef {
             name: "reddb_vcs_status",
             command_id: "query.execute",
@@ -1122,7 +1071,6 @@ mod tests {
         assert!(names.contains(&"reddb_health"));
         assert!(names.contains(&"reddb_graph_traverse"));
         assert!(names.contains(&"reddb_graph_shortest_path"));
-        // New tools
         assert!(names.contains(&"reddb_update"));
         assert!(names.contains(&"reddb_scan"));
         assert!(names.contains(&"reddb_graph_centrality"));
@@ -1132,12 +1080,9 @@ mod tests {
         assert!(names.contains(&"reddb_graph_clustering"));
         assert!(names.contains(&"reddb_create_collection"));
         assert!(names.contains(&"reddb_drop_collection"));
-        // RQL knowledge tools (ADR 0061).
         assert!(names.contains(&"reddb_rql_validate"));
         assert!(names.contains(&"reddb_rql_explain"));
-        // Type knowledge tool (ADR 0061).
         assert!(names.contains(&"reddb_type_of"));
-        // Connection knowledge tool (ADR 0061).
         assert!(names.contains(&"reddb_explain_connection"));
     }
 
@@ -1268,7 +1213,6 @@ mod tests {
             .unwrap();
         let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
         assert!(required_strs.contains(&"collection"));
-        // limit and offset are optional
         assert!(!required_strs.contains(&"limit"));
         assert!(!required_strs.contains(&"offset"));
     }
@@ -1337,7 +1281,6 @@ mod tests {
             .get("required")
             .and_then(|v| v.as_array())
             .unwrap();
-        // mode is optional (has default)
         let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
         assert!(required_strs.is_empty());
     }
@@ -1361,7 +1304,6 @@ mod tests {
             .get("required")
             .and_then(|v| v.as_array())
             .unwrap();
-        // All optional
         let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
         assert!(required_strs.is_empty());
     }
@@ -1378,7 +1320,6 @@ mod tests {
             .get("properties")
             .and_then(|v| v.as_object())
             .unwrap();
-        // No required properties - takes no arguments
         assert!(props.is_empty());
     }
 
@@ -1440,8 +1381,6 @@ mod tests {
             .get("properties")
             .and_then(|v| v.as_object())
             .unwrap();
-        // Accepts either a type name or a literal value; neither is required so
-        // the handler can validate "exactly one of" and surface a clear error.
         assert!(props.contains_key("type"));
         assert!(props.contains_key("value"));
         let required = tool

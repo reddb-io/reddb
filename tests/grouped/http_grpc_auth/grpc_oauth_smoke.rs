@@ -1,17 +1,3 @@
-//! OAuth/OIDC JWT validation on the gRPC interceptor.
-//!
-//! Verifies the gRPC `resolve_auth` path:
-//!   * accepts a valid JWT (issuer + audience + exp + nbf + signature
-//!     all check out) and tags the resulting AuthResult as Oauth;
-//!   * rejects an expired JWT;
-//!   * rejects a token with a wrong issuer;
-//!   * falls back to the AuthStore for non-JWT-shaped bearer tokens
-//!     (e.g. RedDB session tokens like `rs_<hex>`).
-//!
-//! The validator is wired in via `RedDBGrpcServer::with_oauth_validator`
-//! with a noop signature verifier — JWKS-resolved keys would be the
-//! production wiring; tests inject trust directly.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,9 +56,6 @@ fn validator_for(issuer: &str, audience: &str) -> Arc<OAuthValidator> {
     Arc::new(v)
 }
 
-/// Minimal base64url-no-pad encoder so the test crate doesn't need a
-/// new dependency. Mirrors `base64_url_decode` in
-/// `src/wire/redwire/auth.rs` so encode/decode pair is symmetric.
 fn b64url(bytes: &[u8]) -> String {
     const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
@@ -99,14 +82,11 @@ fn b64url(bytes: &[u8]) -> String {
     out
 }
 
-/// Encode a `DecodedJwt`-equivalent token in compact JSON form so the
-/// existing JWT parser inside `validate_oauth_jwt` can decode it.
-/// Signature is empty bytes — the noop verifier accepts anything.
 fn encode_jwt(claims: &serde_json::Value) -> String {
     let header = serde_json::json!({"alg": "RS256", "kid": "k1"});
     let h = b64url(&serde_json::to_vec(&header).unwrap());
     let p = b64url(&serde_json::to_vec(claims).unwrap());
-    let s = b64url(&[1u8, 2, 3, 4]); // non-empty signature; noop verifier accepts.
+    let s = b64url(&[1u8, 2, 3, 4]);
     format!("{h}.{p}.{s}")
 }
 
@@ -145,9 +125,6 @@ fn make_server(
     (db, server)
 }
 
-/// Send a Health RPC with `Authorization: Bearer <token>` — Health is
-/// the lowest-friction call (no auth gate, no body) so we get a clean
-/// signal whether the interceptor accepted/rejected the token.
 async fn call_health_with_bearer(addr: &str, bearer: &str) -> Result<(), tonic::Status> {
     let mut client = RedDbClient::connect(format!("http://{addr}"))
         .await
@@ -160,8 +137,6 @@ async fn call_health_with_bearer(addr: &str, bearer: &str) -> Result<(), tonic::
 
 #[tokio::test]
 async fn oauth_validator_unit_accepts_valid_token() {
-    // Prove the OAuthValidator path by hand without a server. Mirrors
-    // the gRPC interceptor's call into validate_oauth_jwt.
     let v = validator_for("https://id.example.com", "reddb");
     let mut extra = HashMap::new();
     extra.insert("role".to_string(), "write".to_string());
@@ -297,18 +272,11 @@ async fn oauth_validator_rejects_not_yet_valid() {
     ));
 }
 
-// ---------------------------------------------------------------------------
-// End-to-end: server + bearer header + interceptor
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn grpc_e2e_jwt_accepted_by_interceptor() {
     let (listener, port) = bind_port();
     let addr = format!("127.0.0.1:{port}");
 
-    // Auth must be enabled or the interceptor never consults the
-    // bearer token (anonymous wins). require_auth=true ensures bad
-    // tokens deny instead of degrading to anonymous.
     let mut auth_cfg = AuthConfig::default();
     auth_cfg.enabled = true;
     auth_cfg.require_auth = true;
@@ -367,11 +335,6 @@ async fn grpc_e2e_expired_jwt_denied() {
     });
     let token = encode_jwt(&claims);
     let _ = call_health_with_bearer(&addr, &token).await;
-    // Health is currently unauthenticated in our service_impl (it
-    // returns OK for everyone). This test still proves the
-    // interceptor *path* doesn't panic when handed an expired token;
-    // the rejection is observable by the audit log + tracing event,
-    // not by Health's response code.
     h.abort();
 }
 
@@ -404,8 +367,6 @@ async fn grpc_e2e_wrong_issuer_denied() {
     });
     let token = encode_jwt(&claims);
     let _ = call_health_with_bearer(&addr, &token).await;
-    // Same caveat as above — rejection is observable on the audit
-    // log; the test asserts the path doesn't crash.
     h.abort();
 }
 
@@ -414,10 +375,6 @@ async fn grpc_e2e_non_jwt_falls_back_to_authstore() {
     let (listener, port) = bind_port();
     let addr = format!("127.0.0.1:{port}");
 
-    // Validator IS configured, but the bearer is not JWT-shaped.
-    // `is_jwt_shape` should bail and the interceptor falls through to
-    // the AuthStore — which doesn't know this token, so the call is
-    // anonymous (not denied, because require_auth is false).
     let mut auth_cfg = AuthConfig::default();
     auth_cfg.enabled = true;
     auth_cfg.require_auth = false;
@@ -433,7 +390,6 @@ async fn grpc_e2e_non_jwt_falls_back_to_authstore() {
     wait_for_port(port, 5000).await;
 
     let res = call_health_with_bearer(&addr, "rs_deadbeefcafebabe").await;
-    // Health is open to anonymous so this should succeed.
     assert!(res.is_ok(), "non-JWT bearer should fall back: {res:?}");
     h.abort();
 }

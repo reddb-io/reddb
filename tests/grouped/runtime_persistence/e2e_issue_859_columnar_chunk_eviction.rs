@@ -1,16 +1,3 @@
-//! Issue #859 — Phase 1 (verify): sealed *columnar* chunks evict via the
-//! EXISTING hypertable TTL / `drop_chunks` / partition-prune path.
-//!
-//! PRD #850 decision: reuse the live hypertable time-partition + TTL — do
-//! not rebuild it. A columnar chunk is one whose `ChunkMeta.columnar_page`
-//! is `Some(..)` (the RDCC `ColumnBlock` discriminant). These end-to-end
-//! tests inject such a chunk through the public registry (the same
-//! `restore_chunk` call the boot path uses) and drive eviction + pruning
-//! over the SQL scalar surface, proving the retention path is storage-form
-//! agnostic: columnar chunks drop in O(1) metadata work (no per-row
-//! delete) and are pruned out of time-range queries exactly like row
-//! chunks. No new TTL/partition subsystem is involved.
-
 use reddb::application::ExecuteQueryInput;
 use reddb::storage::engine::PageLocation;
 use reddb::storage::timeseries::{ChunkId, ChunkMeta};
@@ -23,8 +10,6 @@ fn rt() -> RedDBRuntime {
     RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
-/// A sealed columnar chunk: carries an RDCC `columnar_page` and one row at
-/// `max_ts_ns` so it has a finite TTL expiry.
 fn columnar_chunk(hypertable: &str, start_ns: u64, max_ts_ns: u64) -> ChunkMeta {
     let mut meta = ChunkMeta::new(
         ChunkId {
@@ -45,14 +30,11 @@ fn columnar_chunk(hypertable: &str, start_ns: u64, max_ts_ns: u64) -> ChunkMeta 
 fn columnar_chunk_evicts_via_sweep_expired_over_sql() {
     let rt = rt();
     let q = &rt;
-    // 1-hour chunks, 1-hour TTL — a chunk with max_ts=0 expires at 1h.
     q.execute(ExecuteQueryInput {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'".into(),
     })
     .expect("create ok");
 
-    // Inject a sealed columnar chunk — the read-bridge / INSERT→seal wiring
-    // is out of scope (#861); we restore the chunk the boot path would.
     rt.db()
         .hypertables()
         .restore_chunk(columnar_chunk("metrics", 0, 0));
@@ -63,7 +45,6 @@ fn columnar_chunk_evicts_via_sweep_expired_over_sql() {
         "precondition: the chunk is columnar-backed"
     );
 
-    // Sweep at 3h via the existing scalar — the columnar chunk must drop.
     let now_ns = 3 * HOUR_NS;
     let r = q
         .execute(ExecuteQueryInput {
@@ -108,8 +89,6 @@ fn columnar_chunk_drops_via_drop_chunks_before_over_sql() {
 
 #[test]
 fn columnar_chunk_is_pruned_outside_time_range_over_sql() {
-    // Acceptance #2: partition pruning (Phase 0 #902) holds for columnar
-    // chunks — the pruner selects on chunk bounds, never on columnar_page.
     let rt = rt();
     let q = &rt;
     q.execute(ExecuteQueryInput {
@@ -122,7 +101,6 @@ fn columnar_chunk_is_pruned_outside_time_range_over_sql() {
     reg.restore_chunk(columnar_chunk("metrics", HOUR_NS, HOUR_NS));
     reg.restore_chunk(columnar_chunk("metrics", 2 * HOUR_NS, 2 * HOUR_NS));
 
-    // Window [1h, 2h) overlaps exactly the middle columnar chunk.
     let r = q
         .execute(ExecuteQueryInput {
             query: format!(

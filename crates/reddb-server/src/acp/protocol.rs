@@ -1,5 +1,3 @@
-//! ACP v1 newline-delimited JSON-RPC helpers.
-
 use std::io::{self, Write};
 
 use crate::json::{Map, Value as JsonValue};

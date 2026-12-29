@@ -7,7 +7,6 @@ use crate::entity_json;
 use crate::runtime::masking::tests::as_user;
 
 const RAW: &str = "alice@example.com";
-/// The three ways to deny `email`, and a user without a denial.
 const DENIED: [&str; 3] = ["named", "in_body", "anywhere"];
 const COLLECTIONS: [&str; 2] = ["docs", "people"];
 
@@ -36,7 +35,6 @@ fn runtime(binary: bool) -> (RedDBRuntime, Arc<AuthStore>) {
     for sql in [
         &format!("SET CONFIG storage.binary_document_body = {binary}"),
         "CREATE DOCUMENT docs",
-        // The first document has no email: one row does not speak for all.
         "INSERT INTO docs DOCUMENT VALUES ({\"n\":0,\"note\":\"first\"})",
         "INSERT INTO docs DOCUMENT VALUES ({\"n\":1,\"note\":\"words\",\"email\":\"alice@example.com\"})",
         "CREATE TABLE people (n INT PRIMARY KEY, email TEXT, note TEXT)",
@@ -70,7 +68,6 @@ fn as_writer<R>(user: &str, f: impl FnOnce() -> R) -> R {
     as_user(user, Role::Write, f)
 }
 
-/// The id of the row that holds the email.
 fn row_id(runtime: &RedDBRuntime, collection: &str) -> EntityId {
     let page = runtime
         .scan_collection(collection, None, 10)
@@ -82,8 +79,6 @@ fn row_id(runtime: &RedDBRuntime, collection: &str) -> EntityId {
         .logical_id()
 }
 
-/// A denial by a pattern doesn't take the whole collection out of a search, so
-/// every step has to look at the row. The scan of all rows didn't.
 #[test]
 fn context_search_leaves_out_rows_with_a_denied_column() {
     for (binary, reindex) in [(true, true), (true, false), (false, true), (false, false)] {
@@ -114,14 +109,12 @@ fn context_search_leaves_out_rows_with_a_denied_column() {
                 assert!(!text.contains("alice"), "{binary} {user} {query}: {text}");
             }
         }
-        // The pattern hides only the rows that have the field.
         let text = as_writer("anywhere", || search("first", true));
         assert!(text.contains("first"), "{binary}: {text}");
         let text = as_writer("free", || search("words", true));
         let rows: Vec<_> = text.lines().collect();
         assert_eq!(rows.len(), 2, "{binary}: {text}");
         assert!(rows.iter().all(|row| row.contains(RAW)), "{binary}: {text}");
-        // The answer to `free` filled the index.
         for user in DENIED {
             let text = as_writer(user, || search("words", false));
             assert!(!text.contains("alice"), "{binary} {user}: {text}");
@@ -181,7 +174,6 @@ fn a_whole_row_with_a_denied_column_is_refused() {
                 assert!(!control || status == 403, "{user} {collection}: {text}");
             }
         }
-        // Other collections stay as they were, for every form of the denial.
         for user in DENIED.into_iter().chain(["free"]) {
             for collection in ["notes", "side"] {
                 let page = as_writer(user, || runtime.scan_collection(collection, None, 10));
@@ -307,13 +299,11 @@ fn a_patch_with_ttl_has_one_answer_for_every_document() {
         assert_eq!(shown(&stored()), before, "{binary}");
 
         for id in ids {
-            // Here the name is the lifetime for every document.
             for payload in [r#"{"ttl":"30m"}"#, r#"{"body":{"a":1},"ttl":"30m"}"#] {
                 let answer = patch("no_ttl", id, payload);
                 assert_eq!(answer, Ok(()), "{binary} {payload}");
             }
         }
-        // Without the denial the document decides.
         assert_eq!(patch("free", ids[0], r#"{"a":2,"ttl":"gold"}"#), Ok(()));
         assert!(patch("free", ids[1], r#"{"a":2,"ttl":"gold"}"#).is_err());
         assert!(shown(&stored()).contains("gold"), "{binary}");
@@ -359,7 +349,6 @@ fn a_statement_reads_the_field_it_names() {
         ] {
             let error = refused(user, "docs", &["n", name]);
             let error = error.unwrap_or_else(|| panic!("{user} may read {name}"));
-            // The refusal names the column only if the read did.
             let expected = match name.to_lowercase().contains("email") {
                 true => "column `email` of `docs`",
                 false => "a column of `docs`",
@@ -368,7 +357,6 @@ fn a_statement_reads_the_field_it_names() {
         }
         assert!(refused(user, "people", &["*"]).is_some(), "{user}");
         assert!(refused(user, "people", &["Email"]).is_some(), "{user}");
-        // Neither another field, nor a longer name that starts the same way.
         for (collection, name) in [
             ("docs", "n"),
             ("docs", "body.note"),
@@ -389,8 +377,6 @@ fn a_statement_reads_the_field_it_names() {
         ("docs", "body", true),
         ("docs", "*", true),
         ("docs", "payment.brand", false),
-        // A document without `open` answers this with its `salary`. A path in
-        // the body reads nothing else.
         ("docs", "open.salary", true),
         ("docs", "f.salary", true),
         ("docs", "f.open.SALARY", true),
@@ -422,7 +408,6 @@ fn a_statement_reads_the_field_it_names() {
         error.contains("column `body.payment` of `docs`") && !error.contains("card"),
         "{error}"
     );
-    // `*` can come with the columns it stands for.
     for user in DENIED {
         let error = refused(user, "people", &["*", "note", "email"]).expect(user);
         assert!(
@@ -430,12 +415,10 @@ fn a_statement_reads_the_field_it_names() {
             "{user}: {error}"
         );
     }
-    // The server itself and embedded use carry no identity.
     assert!(runtime.check_columns_read("docs", ["*"]).is_ok());
     assert!(refused("free", "docs", &["*", "email"]).is_none());
 }
 
-/// `home.city` also reads the JSON in a text, so the text shows the field.
 #[test]
 fn a_text_with_json_in_it_shows_its_fields() {
     let (runtime, auth) = runtime(true);
@@ -462,7 +445,6 @@ fn a_text_with_json_in_it_shows_its_fields() {
     }
 }
 
-/// A generated column shows what it was computed from.
 #[test]
 fn a_generated_column_is_denied_with_its_source() {
     let (runtime, auth) = runtime(true);
@@ -513,8 +495,6 @@ fn a_generated_column_is_denied_with_its_source() {
             run(user, sql).expect(sql);
         }
     }
-    // A policy can allow a generated column by its own name, and with it the
-    // column that is computed from this one.
     let row = run("partly", "SELECT low, twice FROM made").expect("allowed by name");
     assert_eq!(row.result.records[0].get("low"), Some(&Value::text(RAW)));
     for column in ["virt", "email"] {
@@ -614,7 +594,6 @@ fn a_plan_needs_the_rights_of_its_statement() {
         assert_eq!(plans(sql), [true; 3], "embedded use: {sql}");
         assert_eq!(as_writer("free", || plans(sql)), [true; 3], "{sql}");
         assert_eq!(as_writer("side_only", || plans(sql)), [false; 3], "{sql}");
-        // The refusal says nothing that the statement didn't say itself.
         let refused = as_writer("side_only", || runtime.explain_query(sql).err());
         let refused = refused.expect(sql).to_string();
         assert!(refused.contains("permission denied"), "{sql}: {refused}");
@@ -645,11 +624,8 @@ fn the_search_for_a_denied_field_stops_with_its_statement() {
     assert!(error.to_string().contains("query_cancelled"), "{error}");
 }
 
-/// The value of `email` that a user may read in `has`.
 const OWN: &str = "own@example.com";
 
-/// `has` and `later` have an `email` of their own, not in every row; `lacks`
-/// has none. The third row of `people` has no partner.
 fn runtime_with_joins() -> (RedDBRuntime, Arc<AuthStore>) {
     let (runtime, auth) = runtime(true);
     for sql in [
@@ -678,7 +654,6 @@ fn read(runtime: &RedDBRuntime, user: &str, sql: &str) -> Result<String, String>
         .map_err(|error| error.to_string())
 }
 
-/// The executor finds a column behind any name that it doesn't know.
 #[test]
 fn a_foreign_name_does_not_show_a_denied_column() {
     let (runtime, _auth) = runtime_with_joins();
@@ -740,7 +715,6 @@ fn a_foreign_name_does_not_show_a_denied_column() {
     }
 }
 
-/// A row of `has` without an `email` has none; it is not that of `people`.
 #[test]
 fn a_join_reads_the_column_of_the_relation_it_names() {
     let (runtime, _auth) = runtime_with_joins();
@@ -800,7 +774,6 @@ fn a_join_reads_the_column_of_the_relation_it_names() {
         ] {
             let shown = match read(&runtime, "named", &sql) {
                 Ok(shown) => shown,
-                // Not every form runs with every relation, for anyone.
                 Err(error) => {
                     assert!(!error.contains("denies you"), "{sql}: {error}");
                     assert!(read(&runtime, "free", &sql).is_err(), "{sql}: {error}");
@@ -817,8 +790,6 @@ fn a_join_reads_the_column_of_the_relation_it_names() {
             assert!(result.result.records.is_empty(), "{sql}");
         }
     }
-    // A view keeps its own columns in a join. A form that can't be read is
-    // refused; none of them shows the value of `people`.
     for (with, from) in [
         ("", "has_view o JOIN people p ON o.n = p.n"),
         ("", "people p JOIN has_view o ON o.n = p.n"),
@@ -863,7 +834,6 @@ fn a_join_reads_the_column_of_the_relation_it_names() {
     assert!(!crate::runtime::masking::tests::seen(&copies).contains("alice"));
 }
 
-/// Only a join that needs them gets the extra names.
 #[test]
 fn a_join_has_no_extra_columns() {
     let (runtime, _auth) = runtime_with_joins();
@@ -895,8 +865,6 @@ fn a_join_has_no_extra_columns() {
     }
 }
 
-/// The parser marks a constant with `LIT:` and the type of a cast with `TYPE:`.
-/// A quoted name can start like that too.
 #[test]
 fn a_name_that_looks_like_a_constant_is_checked() {
     let (runtime, _auth) = runtime_with_joins();
@@ -904,7 +872,6 @@ fn a_name_that_looks_like_a_constant_is_checked() {
         "lacks l JOIN people p ON l.n = p.n",
         "people p JOIN lacks l ON l.n = p.n",
     ];
-    // A point can be a constant too.
     for sql in [
         "CREATE TABLE homes (n INT, home GEOPOINT, base GEOPOINT)",
         "INSERT INTO homes (n, home, base) VALUES (1, '10.5,20.5', '1,1')",
@@ -951,7 +918,6 @@ fn a_name_that_looks_like_a_constant_is_checked() {
         let sql = format!("SELECT UPPER(\"LIT:zz\".email) AS x FROM {from}");
         let error = read(&runtime, "named", &sql).expect_err(&sql);
         assert!(error.contains("denies you"), "{sql}: {error}");
-        // Constants and casts of the statement itself.
         let sql = format!(
             "SELECT 'x.email' AS a, CONCAT('b.email', p.note) AS b, CAST(p.n AS TEXT) AS c FROM {from} WHERE p.n = 1"
         );
@@ -978,8 +944,6 @@ fn a_name_that_looks_like_a_constant_is_checked() {
     }
 }
 
-/// A value of the joined row has the name of its relation, so two relations
-/// must not have the same.
 #[test]
 fn a_join_with_a_shared_name_is_refused_for_a_denied_column() {
     let (runtime, _auth) = runtime_with_joins();
@@ -1007,8 +971,6 @@ fn a_join_with_a_shared_name_is_refused_for_a_denied_column() {
         let error = read(&runtime, "named", sql).expect_err(sql);
         assert!(error.contains("its own alias"), "{sql}: {error}");
     }
-    // Without a denied or masked column nothing changes, and neither do joins
-    // in which each table has its own name.
     for (user, sql) in [
         (
             "free",
@@ -1035,8 +997,6 @@ fn a_join_with_a_shared_name_is_refused_for_a_denied_column() {
     }
 }
 
-/// Rows of one answer share their list of names. A mask, a denied column and
-/// a hidden tenant answer as they do for one row.
 #[test]
 fn rows_that_share_their_names_hide_the_same_values() {
     let (runtime, auth) = runtime(true);
@@ -1052,7 +1012,6 @@ fn rows_that_share_their_names_hide_the_same_values() {
         run(&format!(
             "INSERT INTO staff (id, b, email, secret, tenant_id) VALUES ({id}, {id}, 'alice@example.com', 'hush', 'acme')"
         ));
-        // Every fourth document lacks a field and has a layout of its own.
         let b = if id % 4 == 3 { "" } else { r#""b":1,"# };
         run(&format!(
             r#"INSERT INTO files DOCUMENT VALUES ({{"id":{id},{b}"secret":"hush","tenant_id":"acme"}})"#

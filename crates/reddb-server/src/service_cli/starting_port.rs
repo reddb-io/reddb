@@ -1,10 +1,3 @@
-//! The HTTP and gRPC ports are open before the database is. A client that
-//! connects during a long recovery waits in the queue of the port, just as it
-//! would wait for a server that hangs. [`StartingPort`] answers
-//! `GET /health/live` in the meantime, so that `red health` can tell the two
-//! apart, and keeps every other connection for the server. Those include the
-//! questions whether it is ready: they stay open until it is.
-
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,8 +7,6 @@ use std::time::Duration;
 
 const ASKS_LIVE: &[u8] = b"GET /health/live ";
 pub(super) const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 37\r\nconnection: close\r\n\r\n{\"status\":\"alive\",\"phase\":\"starting\"}";
-/// Above this the oldest connection is closed. During a long start most of them
-/// are readiness checks that gave up.
 const MOST_CONNECTIONS: usize = 1024;
 const PAUSE: Duration = Duration::from_millis(50);
 
@@ -27,13 +18,11 @@ pub(super) struct StartingPort {
 enum Opening {
     AsksLive,
     Other,
-    /// Too little has arrived.
     Unknown,
     Closed,
 }
 
 impl StartingPort {
-    /// `None` when the port can't be shared. Clients then wait, as described above.
     pub(super) fn answer(listener: &TcpListener) -> Option<Self> {
         let listener = listener.try_clone().ok()?;
         listener.set_nonblocking(true).ok()?;
@@ -49,7 +38,6 @@ impl StartingPort {
         })
     }
 
-    /// The connections that the server has to serve.
     pub(super) fn finish(mut self) -> Vec<TcpStream> {
         self.stop()
     }
@@ -64,7 +52,6 @@ impl StartingPort {
     }
 }
 
-/// A start that failed must not keep the port.
 impl Drop for StartingPort {
     fn drop(&mut self) {
         self.stop();
@@ -116,7 +103,6 @@ fn opening(stream: &TcpStream) -> Opening {
     }
 }
 
-/// The request is small and the socket new, so neither call waits.
 fn answer(mut stream: TcpStream) {
     let mut request = [0u8; 8192];
     let _ = stream.read(&mut request);
@@ -160,8 +146,6 @@ mod tests {
         assert!(port.finish().len() <= MOST_CONNECTIONS);
     }
 
-    /// Only `/health/live` may say yes: a load balancer must not send requests
-    /// before the server is ready.
     #[test]
     fn questions_whether_it_is_ready_get_no_answer_yet() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -222,7 +206,6 @@ mod tests {
         openings.sort();
         assert_eq!(openings, ["POST ", "later"]);
 
-        // The server takes over the same port.
         listener.set_nonblocking(false).expect("blocking");
         let _late = TcpStream::connect(address).expect("connect");
         listener.accept().expect("accept");

@@ -93,7 +93,6 @@ pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
 
     async fn query_with(&self, sql: &str, params: &[Value]) -> Result<QueryResult>;
 
-    /// Preserve the server envelope for language bindings with richer value types.
     async fn query_json(
         &self,
         _sql: &str,

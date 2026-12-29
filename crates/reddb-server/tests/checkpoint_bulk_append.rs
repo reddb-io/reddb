@@ -1,4 +1,3 @@
-//! A small ingest batch beside a pending writer must not scan old payloads.
 use reddb_server::runtime::mvcc::set_current_connection_id;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 
@@ -42,8 +41,6 @@ fn small_bulk_append_with_pending_writer_keeps_checkpoint_bounded() {
             .expect("payload history");
     }
     runtime.checkpoint().expect("baseline");
-    // Retirement retains the preceding published generation for one more
-    // checkpoint. Drain fixture construction before measuring the new batch.
     runtime.checkpoint().expect("retire baseline generation");
     set_current_connection_id(9364);
     runtime.execute_query("BEGIN").expect("pending writer");
@@ -58,8 +55,6 @@ fn small_bulk_append_with_pending_writer_keeps_checkpoint_bounded() {
         .expect("committed micro batch");
     let pager = runtime.db().store().pager().expect("pager").clone();
     let before = pager.cache_stats();
-    // Measure the paged checkpoint itself. Runtime metadata publication has
-    // additional catalog work independent of sparse row projection.
     runtime
         .db()
         .store()

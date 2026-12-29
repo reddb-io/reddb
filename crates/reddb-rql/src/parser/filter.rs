@@ -1,5 +1,3 @@
-//! Filter parsing for WHERE clauses
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{BinOp, CompareOp, Expr, FieldRef, Filter, Span, UnaryOp};
@@ -50,11 +48,6 @@ fn token_is_bare_zero_arg_function(token: &Token) -> bool {
     }
 }
 
-/// Combine `filters` in their order with `AND` or `OR`.
-///
-/// Every step that walks a filter goes one call deeper for each level of this
-/// tree. A chain leans to the left, so a long one is first combined in pairs:
-/// thousands of conditions then take a few levels instead of thousands.
 pub(super) fn chain_filters(
     mut filters: Vec<Filter>,
     combine: fn(Box<Filter>, Box<Filter>) -> Filter,
@@ -76,12 +69,10 @@ pub(super) fn chain_filters(
 }
 
 impl<'a> Parser<'a> {
-    /// Parse a filter expression (WHERE condition)
     pub fn parse_filter(&mut self) -> Result<Filter, ParseError> {
         self.parse_or_expr()
     }
 
-    /// Parse OR expression
     fn parse_or_expr(&mut self) -> Result<Filter, ParseError> {
         let first = self.parse_and_expr()?;
         if !self.check(&Token::Or) {
@@ -94,7 +85,6 @@ impl<'a> Parser<'a> {
         Ok(chain_filters(filters, Filter::Or).expect("at least two filters"))
     }
 
-    /// Parse AND expression
     fn parse_and_expr(&mut self) -> Result<Filter, ParseError> {
         let first = self.parse_not_expr()?;
         if !self.check(&Token::And) {
@@ -107,14 +97,6 @@ impl<'a> Parser<'a> {
         Ok(chain_filters(filters, Filter::And).expect("at least two filters"))
     }
 
-    /// Parse NOT expression
-    ///
-    /// `NOT` recurses into itself for chained negations (`NOT NOT NOT x`).
-    /// Each frame must enter the depth counter — otherwise an
-    /// adversarial payload like `NOT NOT NOT … (10k×) … x` overflows
-    /// the Rust stack BEFORE `ParserLimits::max_depth` fires (the leaf
-    /// only reaches `parse_expr_prec`, which tracks depth, after the
-    /// stack has already blown). Bracket the recursion explicitly.
     fn parse_not_expr(&mut self) -> Result<Filter, ParseError> {
         if self.consume(&Token::Not)? {
             self.enter_depth()?;
@@ -128,7 +110,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse primary filter (comparison, parenthesized, etc.)
     fn parse_primary_filter(&mut self) -> Result<Filter, ParseError> {
         let filter = self.parse_primary_filter_leaf()?;
         if self.peek_distinctness_comparison()?.is_some() {
@@ -149,11 +130,6 @@ impl<'a> Parser<'a> {
                 .map(|expression| crate::sql_lowering::expr_to_filter(&expression));
         }
 
-        // Infix `NOT IN` / `NOT LIKE` / `NOT BETWEEN`. A prefix `NOT` is consumed
-        // earlier at `parse_not_expr`, so reaching this point with `NOT` means the
-        // user wrote the infix negated form `lhs NOT IN (...)` / `lhs NOT LIKE '…'`.
-        // Only `IN`, `LIKE`, `ILIKE` and `BETWEEN` follow an infix NOT here; anything
-        // else stays an error so we don't silently swallow malformed input.
         let negated = if self.check(&Token::Not) {
             match self.peek_next()? {
                 Token::In | Token::Like | Token::Between => true,
@@ -203,7 +179,6 @@ impl<'a> Parser<'a> {
                 }
             }
 
-            // The same condition as `NOT (lhs BETWEEN low AND high)`.
             return Ok(negate_if(
                 negated,
                 crate::sql_lowering::expr_to_filter(&Expr::Between {
@@ -216,23 +191,15 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        // IN
         if self.consume(&Token::In)? {
             if lhs_field.is_some() {
                 self.expect(Token::LParen)?;
                 if self.check(&Token::Select) {
-                    // Bracket the subquery recursion in the depth counter so a
-                    // deeply nested `x IN (SELECT … WHERE x IN (…))` payload
-                    // hits `max_depth` and errors instead of overflowing the
-                    // Rust stack before the limit can fire (mirrors
-                    // `parse_not_expr`).
                     self.enter_depth()?;
                     let query = self.parse_select_query();
                     self.exit_depth();
                     let query = query?;
                     self.expect(Token::RParen)?;
-                    // Keep NOT IN within the expression so a NULL comparison
-                    // stays unknown until the WHERE truth test.
                     return Ok(Filter::CompareExpr {
                         lhs: super::expr::in_select_expr(lhs, query, negated, Span::synthetic()),
                         op: CompareOp::Eq,
@@ -247,8 +214,6 @@ impl<'a> Parser<'a> {
                 }
                 let values = self.parse_filter_expr_list()?;
                 self.expect(Token::RParen)?;
-                // Keep bound placeholders as expressions. With only known
-                // literals the lowering retains the indexed membership path.
                 let typed_not = negated && values.iter().any(|value| !matches!(value, Expr::Literal { value, .. } if !matches!(value, Value::Null)));
                 let expr = Expr::InList {
                     target: Box::new(lhs),
@@ -288,7 +253,6 @@ impl<'a> Parser<'a> {
             return Ok(crate::sql_lowering::expr_to_filter(&predicate));
         }
 
-        // LIKE
         if self.consume(&Token::Like)? {
             if matches!(self.peek(), Token::Integer(_) | Token::Float(_)) {
                 return Err(ParseError::expected(
@@ -301,7 +265,6 @@ impl<'a> Parser<'a> {
             return Ok(crate::sql_lowering::expr_to_filter(&predicate));
         }
 
-        // STARTS WITH
         if self.consume(&Token::Starts)? {
             let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
@@ -314,7 +277,6 @@ impl<'a> Parser<'a> {
             return Ok(Filter::StartsWith { field, prefix });
         }
 
-        // ENDS WITH
         if self.consume(&Token::Ends)? {
             let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
@@ -327,7 +289,6 @@ impl<'a> Parser<'a> {
             return Ok(Filter::EndsWith { field, suffix });
         }
 
-        // CONTAINS
         if self.consume(&Token::Contains)? {
             let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
@@ -339,21 +300,10 @@ impl<'a> Parser<'a> {
             return Ok(Filter::Contains { field, substring });
         }
 
-        // A boolean-valued expression is its own predicate. Two ways in:
-        // a booleanish *shape* sitting at a clause boundary, or a call to
-        // a function that returns boolean — the latter is recognised
-        // wherever it appears (before `ORDER BY`, `LIMIT`, …) as long as
-        // the user did not go on to compare it, as in `... = TRUE`.
         let compared = matches!(
             self.peek(),
             Token::Eq | Token::Ne | Token::Lt | Token::Le | Token::Gt | Token::Ge
         );
-        // Every predicate operator that can follow an operand (IS, BETWEEN,
-        // IN, LIKE, CONTAINS) was consumed above, so an uncompared operand ends
-        // the predicate here: before AND/OR/`)`/EOF and equally before
-        // ORDER BY, LIMIT, GROUP BY, RETURNING, `;` and the other clauses.
-        // `... AND (a IS NULL OR a <= $5) ORDER BY id` used to fail with
-        // "expected: =, <>, ...".
         let at_clause_boundary = !compared;
         if at_clause_boundary && lhs_field.is_some() {
             return Ok(crate::sql_lowering::strict_boolean_predicate(lhs));
@@ -366,9 +316,6 @@ impl<'a> Parser<'a> {
                     Expr::BinaryOp { op, .. } if op.is_distinctness_comparison()
                 ))
         {
-            // Parentheses carry no meaning of their own: `(id = $1)` and
-            // `(id = $1 OR id = $2)` lower to the typed form they have
-            // without them, which index selection and DML targeting match.
             return Ok(crate::sql_lowering::expr_to_filter(&lhs));
         }
         if !compared && expr_is_boolean_function_call(&lhs) {
@@ -382,12 +329,6 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // Comparison operator — now accepts an `Expr` RHS so users
-        // can write `WHERE age = price + 1`, `WHERE status = CAST(flag AS TEXT)`,
-        // or `WHERE name = UPPER(alias)`. The parser uses a cheap
-        // token lookahead to pick the fast `Filter::Compare` form
-        // when the RHS is a bare literal, and falls back to
-        // `Filter::CompareExpr` when it sees anything expression-shaped.
         let op = self.parse_compare_op()?;
         if let Some(field) = lhs_field {
             if self.rhs_looks_like_bare_field_ref()? {
@@ -433,7 +374,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_filter_operand_expr(&mut self) -> Result<Expr, ParseError> {
-        // Comparison and postfix predicate operators stay at the Filter layer.
         self.parse_expr_with_min_precedence(35)
     }
 
@@ -453,14 +393,8 @@ impl<'a> Parser<'a> {
         Ok(values)
     }
 
-    /// Returns true when the next token starts an expression-shaped
-    /// RHS (function call, CAST, CASE, parenthesised, unary sign, or
-    /// any identifier that isn't already in the literal-value set).
-    /// Used by `parse_primary_filter` to decide between the fast
-    /// `Compare` form and the general `CompareExpr` form.
     fn rhs_looks_like_expression(&mut self) -> Result<bool, ParseError> {
         Ok(match self.peek() {
-            // Literal tokens stay on the fast path.
             Token::Integer(_)
             | Token::Float(_)
             | Token::String(_)
@@ -475,12 +409,7 @@ impl<'a> Parser<'a> {
                     | Token::JsonContains
                     | Token::LBracket
             ),
-            // Minus is ambiguous — `-5` is a literal, `-col` is an
-            // expression. The legacy `parse_value` already handles
-            // the literal case, so err on the literal side.
             Token::Dash => false,
-            // Anything else that can start a primary expression goes
-            // through the Expr path.
             Token::Dollar | Token::Question => true,
             Token::LParen => true,
             token if token_can_start_field_ref(token) => true,
@@ -488,9 +417,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Bare RHS identifiers should stay on the `CompareFields` fast
-    /// path unless they are immediately followed by `(`, which makes
-    /// them a function call and therefore a general expression.
     fn rhs_looks_like_bare_field_ref(&mut self) -> Result<bool, ParseError> {
         match self.peek() {
             Token::Dollar | Token::Question => Ok(false),
@@ -531,10 +457,6 @@ impl<'a> Parser<'a> {
 
     fn parse_between_bound(&mut self, column_target: bool) -> Result<Expr, ParseError> {
         let expr = self.parse_filter_operand_expr()?;
-        // Fold a standalone signed numeric literal (`-1`, `-2.5`) back into
-        // `Expr::Literal` so column-target `BETWEEN` keeps range-index
-        // eligibility, while still allowing full arithmetic expressions like
-        // `temp BETWEEN -2 + $1 AND $2`.
         if column_target {
             if let Expr::UnaryOp {
                 op: UnaryOp::Neg,
@@ -578,7 +500,6 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    /// Parse comparison operator
     pub(super) fn parse_compare_op(&mut self) -> Result<CompareOp, ParseError> {
         let op = match self.peek() {
             Token::Eq => CompareOp::Eq,
@@ -599,7 +520,6 @@ impl<'a> Parser<'a> {
         Ok(op)
     }
 
-    /// Parse field reference (table.column or just column)
     pub fn parse_field_ref(&mut self) -> Result<FieldRef, ParseError> {
         let first = self.parse_field_ref_segment()?;
         let (table, column) = if self.consume(&Token::Dot)? {
@@ -660,9 +580,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Wrap `filter` in `Filter::Not` when `negated` is set. Used by the infix
-/// `NOT IN` / `NOT LIKE` forms, which reuse the positive predicate construction
-/// and negate the whole result.
 fn negate_if(negated: bool, filter: Filter) -> Filter {
     if negated {
         Filter::Not(Box::new(filter))
@@ -706,9 +623,6 @@ fn expr_is_booleanish(expr: &Expr) -> bool {
     }
 }
 
-/// Scalar functions that already return a boolean and therefore stand
-/// alone as a WHERE predicate — `WHERE GEO_WITHIN(loc, POLYGON(...))`
-/// needs no `= TRUE` to be a filter.
 fn expr_is_boolean_function_call(expr: &Expr) -> bool {
     matches!(expr, Expr::FunctionCall { name, .. }
         if name.eq_ignore_ascii_case("GEO_WITHIN")
@@ -821,12 +735,10 @@ mod tests {
                 parser.peek()
             );
         }
-        // A comparison after the parentheses still compares the expression.
         assert!(matches!(
             parse("(a = 1) = TRUE"),
             Filter::CompareExpr { .. }
         ));
-        // An operand known to be non-boolean before a clause is still an error.
         let mut parser = Parser::new("1 ORDER BY id").unwrap();
         assert!(parser.parse_filter().is_err());
     }
@@ -1154,7 +1066,6 @@ mod tests {
         };
         assert!(matches!(*inner, Filter::Like { .. }));
 
-        // Any other value or pattern stays a function call.
         for input in [
             "LOWER(name) LIKE 'a%'",
             "name LIKE $1",

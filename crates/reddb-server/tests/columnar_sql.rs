@@ -41,14 +41,11 @@ fn sql_range_latency() {
 #[test]
 #[ignore = "release SQL latency across a persistent restart"]
 fn persistent_sql_range_latency() {
-    // The default persistent store can move rows to disk during ingestion.
-    // Use a second profile to isolate a complete seal from that effect.
     let single_file = std::env::var_os("REDDB_BENCH_SINGLE_FILE").is_some();
     const CHILD_DB: &str = "REDDB_BENCH_CHILD_DB";
     let Some(path) = std::env::var_os(CHILD_DB) else {
         let dir = tempfile::tempdir().expect("benchmark directory");
         let path = dir.path().join("cpu.rdb");
-        // The writer must exit before the reader starts. No runtime or cache is shared.
         for phase in ["checkpoint", "restart"] {
             assert_eq!(path.exists(), phase == "restart");
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -87,7 +84,6 @@ fn persistent_sql_range_latency() {
     let bytes = path.metadata().unwrap().len();
     assert!(bytes > 0);
     let chunks = rt.db().hypertables().show_chunks("cpu");
-    // Page zero identifies a block stored inline with the embedded snapshot.
     let page = chunks
         .first()
         .and_then(|c| c.columnar_page)
@@ -106,7 +102,6 @@ fn persistent_sql_range_latency() {
         total.result.records[0].get("n"),
         Some(&Value::Integer(50_000))
     );
-    // A page location alone does not establish coverage of the SQL source.
     let scan = rt
         .columnar_chunk_range_scan("cpu", 0, 0, u64::MAX)
         .expect("read persisted RDCC");
@@ -325,7 +320,6 @@ fn persistent_aggregates(single_file: bool) {
     check_pair(&rt, "ts BETWEEN 2 AND 7", 7, Value::Integer(369));
 }
 
-// A filtered columnar COUNT visits no row entities, even for an empty range.
 fn check_count(rt: &RedDBRuntime, predicate: &str, expected: i64, columnar: bool) {
     let sql = format!("SELECT COUNT(*) AS n FROM cpu WHERE {predicate}");
     let count = || {
@@ -340,7 +334,6 @@ fn check_count(rt: &RedDBRuntime, predicate: &str, expected: i64, columnar: bool
         metrics.count_scan.expect("observed count")
     };
     let mut scan = count();
-    // A count beside a save reads the rows instead of waiting for the save.
     for _ in 0..100 {
         if !columnar || scan.resident + scan.decoded == 0 {
             break;
@@ -442,8 +435,6 @@ fn inexact_sum_preserves_the_original_scan_order() {
     );
 }
 
-/// B-588: a sealed block stores every value as `f64`. A SUM over it still has
-/// the type that the rows give, before and after a checkpoint and a restart.
 #[test]
 fn sealed_sums_keep_the_type_of_the_rows() {
     let dir = tempfile::tempdir().unwrap();
@@ -466,7 +457,6 @@ fn sealed_sums_keep_the_type_of_the_rows() {
             ["1.0", "2.0", "3.0", "4.0"],
             [float(10.0), float(5.0), float(4.0)],
         ),
-        // 0.5 + 0.5 is a FLOAT, and the single 2 is a whole number.
         (
             "mixed",
             ["1", "0.5", "0.5", "2"],

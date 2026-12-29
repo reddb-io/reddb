@@ -1,5 +1,3 @@
-//! Parser for CREATE/DROP TIMESERIES
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
@@ -10,7 +8,6 @@ use crate::lexer::Token;
 use reddb_types::catalog::CollectionModel;
 
 impl<'a> Parser<'a> {
-    /// Parse CREATE TIMESERIES body (after CREATE TIMESERIES consumed)
     pub fn parse_create_timeseries_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
@@ -22,7 +19,6 @@ impl<'a> Parser<'a> {
         let mut session_gap_ms: Option<u64> = None;
         let mut columnar = true;
 
-        // Parse optional clauses in any order
         loop {
             if self.consume(&Token::Retention)? {
                 let value = self.parse_float()?;
@@ -47,11 +43,6 @@ impl<'a> Parser<'a> {
                     downsample_policies.push(self.parse_downsample_policy_spec()?);
                 }
             } else if self.consume(&Token::With)? {
-                // `WITH SESSION_KEY <col> SESSION_GAP <duration>` — both
-                // clauses are paired so the SESSIONIZE operator (slice
-                // 2+) has a complete default. Order is fixed
-                // (SESSION_KEY first) to keep the grammar simple; one
-                // without the other is a parse error.
                 self.parse_with_session_clause(&mut session_key, &mut session_gap_ms)?;
             } else {
                 break;
@@ -71,10 +62,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse `SESSION_KEY <ident> SESSION_GAP <duration>` after a
-    /// `WITH` token has been consumed. Both clauses are required; a
-    /// SESSION_KEY without a SESSION_GAP (or vice-versa) is rejected
-    /// at parse time so the descriptor never carries half a pairing.
     fn parse_with_session_clause(
         &mut self,
         session_key: &mut Option<String>,
@@ -100,10 +87,6 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parse CREATE METRICS body (after CREATE METRICS consumed).
-    ///
-    /// v0 intentionally establishes only the collection contract. Ingestion,
-    /// series registry, and Prometheus adapter slices build on this metadata.
     pub fn parse_create_metrics_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
@@ -164,7 +147,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse CREATE METRIC body (after CREATE METRIC consumed).
     pub fn parse_create_metric_body(&mut self) -> Result<QueryExpr, ParseError> {
         let mut path = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         while self.consume(&Token::Dot)? {
@@ -228,16 +210,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse ALTER METRIC body (after ALTER METRIC consumed).
-    ///
-    /// Grammar:
-    ///   ALTER METRIC <dotted.path> SET ROLE <ident>
-    ///   ALTER METRIC <dotted.path> SET KIND <ident>      -- rejected at runtime
-    ///   ALTER METRIC <dotted.path> SET TYPE <ident>      -- rejected at runtime
-    ///   ALTER METRIC <dotted.path> SET PATH <dotted>     -- rejected at runtime
-    ///
-    /// Immutable-field attempts parse so the runtime can return a
-    /// structured "field X cannot be changed" error explaining *why*.
     pub fn parse_alter_metric_body(&mut self) -> Result<QueryExpr, ParseError> {
         let mut path = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         while self.consume(&Token::Dot)? {
@@ -284,18 +256,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse CREATE SLO body (after CREATE SLO consumed).
-    ///
-    /// Grammar:
-    ///   CREATE SLO <dotted.path>
-    ///     ON <metric.dotted.path>
-    ///     TARGET <number>
-    ///     WINDOW <number> <duration_unit>
-    ///
-    /// Clauses are positional after the SLO path so the grammar stays
-    /// tight; the parser leaves semantic validation (metric exists, role
-    /// = sli, target in range) to the runtime catalog where the error
-    /// wording can reference the live catalog state.
     pub fn parse_create_slo_body(&mut self) -> Result<QueryExpr, ParseError> {
         let mut path = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         while self.consume(&Token::Dot)? {
@@ -350,19 +310,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse CREATE HYPERTABLE body — TimescaleDB-style.
-    ///
-    ///   CREATE HYPERTABLE metrics
-    ///     TIME_COLUMN ts
-    ///     CHUNK_INTERVAL '1d'
-    ///     [SPACE_COLUMN host | PARTITION BY HASH (host)]
-    ///     [TTL '90d']
-    ///     [RETENTION 90 DAYS]          -- collection-level TTL (ms)
-    ///
-    /// Produces the same `CreateTimeSeriesQuery` AST as `CREATE
-    /// TIMESERIES`, with the `hypertable` field populated. The
-    /// runtime dispatcher registers the spec on the RedDB-wide
-    /// `HypertableRegistry` alongside creating the collection.
     pub fn parse_create_hypertable_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
@@ -440,24 +387,17 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Accept a string-literal duration (`'1d'`, `'5m'`, `'30s'`, …) and
-    /// resolve it to nanoseconds using the shared retention grammar.
     fn parse_duration_ns_literal(&mut self, clause: &str) -> Result<u64, ParseError> {
         let pos = self.position();
         let value = self.parse_literal_value()?;
         match value {
-            reddb_types::types::Value::Text(s) => {
-                reddb_types::duration::parse_duration_ns(&s).ok_or_else(|| {
+            reddb_types::types::Value::Text(s) => reddb_types::duration::parse_duration_ns(&s)
+                .ok_or_else(|| {
                     ParseError::new(
-                        // F-05: `s` is caller-controlled string-literal bytes.
-                        // Render via `{:?}` so CR/LF/NUL/quotes are escaped
-                        // before reaching downstream serialization sinks.
-                        // `clause` is a static internal label and stays bare.
                         format!("{clause} duration {s:?} is not a valid duration literal"),
                         pos,
                     )
-                })
-            }
+                }),
             other => Err(ParseError::new(
                 format!("{clause} expects a string duration literal, got {other:?}"),
                 pos,
@@ -465,7 +405,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse DROP TIMESERIES body (after DROP TIMESERIES consumed)
     pub fn parse_drop_timeseries_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_exists = self.match_if_exists()?;
         let name = self.parse_drop_collection_name()?;
@@ -475,14 +414,7 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse a duration unit and return the multiplier in milliseconds
     pub fn parse_duration_unit(&mut self) -> Result<f64, ParseError> {
-        // Aggregate-function keywords (`MIN`, `MAX`, `AVG`) lex as
-        // dedicated tokens, not `Token::Ident`, so they need their
-        // own arms. `MIN` is the minute alias; `MAX` and `AVG` have
-        // no canonical duration meaning today but were silently
-        // falling through to the seconds default — surface a clear
-        // error instead.
         match self.peek().clone() {
             Token::Ident(ref unit) => {
                 let mult = match unit.to_ascii_lowercase().as_str() {
@@ -493,10 +425,6 @@ impl<'a> Parser<'a> {
                     "d" | "day" | "days" => 86_400_000.0,
                     other => {
                         return Err(ParseError::new(
-                            // F-05: `other` is caller-controlled identifier
-                            // text. Render via `{:?}` so embedded CR/LF/NUL/
-                            // quotes are escaped before the message reaches
-                            // downstream serialization sinks.
                             format!("unknown duration unit {other:?}, expected s/m/h/d"),
                             self.position(),
                         ));
@@ -506,21 +434,17 @@ impl<'a> Parser<'a> {
                 Ok(mult)
             }
             Token::Min => {
-                // `MIN` keyword used as the minute alias.
                 self.advance()?;
                 Ok(60_000.0)
             }
             Token::Max | Token::Avg => {
-                // These keywords have no duration semantics; reject
-                // explicitly so a stray aggregate keyword does not
-                // silently default to seconds.
                 let kw = self.peek().clone();
                 Err(ParseError::new(
                     format!("unknown duration unit '{}', expected s/m/h/d", kw),
                     self.position(),
                 ))
             }
-            _ => Ok(1_000.0), // default: seconds
+            _ => Ok(1_000.0),
         }
     }
 

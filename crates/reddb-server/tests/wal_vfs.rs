@@ -25,14 +25,11 @@ struct RecordingVfs {
 #[derive(Debug, Default)]
 struct State {
     bytes: Vec<u8>,
-    /// What a power cut leaves behind.
     on_disk: Vec<u8>,
     events: Vec<Event>,
     write_budget: Option<usize>,
-    /// No file can get longer. Writes inside of a file still work.
     disk_full: bool,
     sync_full: bool,
-    /// The lengths the file was cut to.
     cuts: Vec<usize>,
 }
 
@@ -114,7 +111,6 @@ impl VfsFile for RecordingFile {
             .lock()
             .expect("recording VFS lock should not be poisoned");
         let position = usize::try_from(self.position).expect("test position should fit usize");
-        // Behind the end of a file there is nothing to read.
         let rest = state.bytes.get(position..).unwrap_or_default();
         let count = rest.len().min(bytes.len());
         bytes[..count].copy_from_slice(&rest[..count]);
@@ -187,9 +183,6 @@ impl Vfs for RecordingVfs {
         unreachable!("WAL append does not sync directories")
     }
 
-    // The namespace half of the trait: the WAL append path opens one file and
-    // writes to it, so a call here means the code under test grew a
-    // filesystem dependency this fixture no longer models.
     fn create_dir_all(&self, _dir: &Path) -> io::Result<()> {
         unreachable!("WAL append does not create directories")
     }
@@ -250,8 +243,6 @@ fn wal_append_and_sync_use_the_injected_vfs_in_order() {
     );
 }
 
-/// A kill between the write of a record and its flush, a start, a confirmed
-/// record, a power cut: everything the start read must still be there.
 #[test]
 fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
     for write_through in [false, true] {
@@ -271,8 +262,6 @@ fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
         writer.sync().unwrap();
         let end = usize::try_from(writer.current_lsn()).unwrap();
         drop(writer);
-        // The process was killed after its write: the system's memory has the
-        // record, the disk does not.
         let killed_bytes = killed.encode();
         vfs.state.lock().unwrap().bytes[end..end + killed_bytes.len()]
             .copy_from_slice(&killed_bytes);
@@ -305,8 +294,6 @@ fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
     }
 }
 
-/// The next write is judged by the mark in front of it, so an opened log gets
-/// one behind its last record. A log without records needs none.
 #[test]
 fn an_opened_log_ends_with_a_mark() {
     let vfs = RecordingVfs::default();
@@ -335,7 +322,6 @@ fn an_opened_log_ends_with_a_mark() {
         .expect("marks are no records");
     assert_eq!(records, [(start, record)]);
 
-    // Marks alone hold nothing: the log is empty again.
     {
         let mut state = vfs.state.lock().unwrap();
         let (from, to) = (start as usize, (start + mark) as usize);
@@ -407,7 +393,6 @@ fn wave(position: u64, records: &[WalRecord]) -> Vec<u8> {
     wave
 }
 
-/// The records a start finds. Behind them can stand a write that stopped.
 fn records_of(vfs: &RecordingVfs) -> Vec<WalRecord> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal");
@@ -422,8 +407,6 @@ fn records_of(vfs: &RecordingVfs) -> Vec<WalRecord> {
     records
 }
 
-/// A start that the disk refuses names the log and the cause, and the next one
-/// reads every record.
 #[test]
 fn a_start_on_a_full_disk_loses_nothing() {
     let records = [
@@ -452,8 +435,6 @@ fn a_start_on_a_full_disk_loses_nothing() {
         true
     };
 
-    // The last write is written again, and a mark follows: each can stop at
-    // any byte.
     let last_write = wave(0, &records).len();
     let mut stops = 0;
     loop {
@@ -469,7 +450,6 @@ fn a_start_on_a_full_disk_loses_nothing() {
     }
     assert_eq!(stops, last_write + reddb_file::WAL_WAVE_MARK_BYTES);
 
-    // Without room in the file: a whole log needs none.
     let vfs = log(&records);
     let end = reddb_file::WAL_FILE_HEADER_BYTES + last_write;
     vfs.state.lock().unwrap().bytes.truncate(end);
@@ -477,8 +457,6 @@ fn a_start_on_a_full_disk_loses_nothing() {
     assert!(!refused(&vfs));
     assert_eq!(records_of(&vfs), records);
 
-    // Its last write never finished. It is cut away, and what follows the cut
-    // needs room.
     let first = end - records[1].encode().len();
     vfs.state.lock().unwrap().bytes.truncate(end - 100);
     let mut writer = open(&vfs).unwrap();
@@ -529,7 +507,6 @@ fn v4_failed_growth_fences_small_appends_and_preserves_the_durable_prefix() {
             operands: vec![vec![42; if write_through { 300 * 1024 } else { 80 * 1024 }]],
         }
         .encode();
-        // On the bulk path these fail in the frame, its zero padding, and the sync.
         for budget in [Some(17), Some(batch.len() + 17), None] {
             let vfs = RecordingVfs {
                 write_through,
@@ -563,8 +540,6 @@ fn v4_failed_growth_fences_small_appends_and_preserves_the_durable_prefix() {
             if write_through {
                 assert_eq!(&image[end..end + 17], &batch[..17]);
             }
-            // The small retry fits the old reserve but the file position or
-            // the outcome of the previous bulk write is now uncertain.
             assert!(writer.append(&WalRecord::Commit { tx_id: 2 }).is_err());
             assert!(writer.sync().is_err());
             assert!(writer.truncate().is_err());
@@ -585,8 +560,6 @@ fn v4_interrupted_checkpoint_keeps_a_readable_wal() {
         writer.sync().unwrap();
         assert!(writer.current_lsn() > 4096 + reddb_file::WAL_FILE_HEADER_BYTES as u64);
 
-        // Interrupt at the first sync or after a partial zero fill. Previously
-        // the leading zero page hid the rest of the old checkpointed records.
         {
             let mut state = vfs.state.lock().unwrap();
             state.sync_full = budget.is_none();
@@ -607,7 +580,6 @@ fn v4_interrupted_checkpoint_keeps_a_readable_wal() {
             .expect("checkpoint interruption must not leave records past a zero sentinel");
         assert!(records.is_empty());
 
-        // A failed reset leaves the writer position uncertain until reopen.
         {
             let mut state = vfs.state.lock().unwrap();
             state.sync_full = false;
@@ -619,7 +591,6 @@ fn v4_interrupted_checkpoint_keeps_a_readable_wal() {
     }
 }
 
-/// Also a log that a power cut left with zeros only.
 #[test]
 fn a_new_log_has_its_header_on_the_disk_before_the_zeros() {
     let header = reddb_file::encode_marked_wal_file_header();
@@ -638,8 +609,6 @@ fn a_new_log_has_its_header_on_the_disk_before_the_zeros() {
     }
 }
 
-/// A cut inside of a block zeroes the rest of the block, and the disk can get
-/// these zeros before the new length: zeros in front of old records.
 #[test]
 fn a_checkpoint_never_cuts_the_log_inside_of_a_block() {
     let vfs = RecordingVfs::default();
@@ -702,7 +671,6 @@ fn disk_full_wal_never_retries_a_partial_batch_or_flushes_it_on_drop() {
         let partial = vfs.state.lock().expect("VFS state").bytes.clone();
         assert_eq!(&partial[8..durable as usize], committed);
 
-        // Space returning does not make the unknown write offset safe to reuse.
         vfs.state.lock().expect("VFS state").write_budget = None;
         assert!(writer.append(&WalRecord::Commit { tx_id: 3 }).is_err());
         assert!(writer.sync().is_err());

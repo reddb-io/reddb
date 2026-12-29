@@ -1,41 +1,3 @@
-//! Bookmark-aware routing table (issue #831, PRD #819).
-//!
-//! Projects the merged [`crate::topology::ClusterMembership`] into a
-//! *driver-consumable* routing table:
-//!
-//! * **Write endpoint** — the current primary, keyed by replication
-//!   `term`. Writes always route here; the term lets a caller detect
-//!   that it is talking to a primary from a stale election.
-//! * **Read endpoints** — every advertised replica carries its
-//!   applied frontier (`last_applied_lsn`) and a *bookmark-eligibility*
-//!   flag computed against a target bookmark. A replica is eligible
-//!   when it is healthy and its contiguous applied frontier already
-//!   covers the bookmark's commit LSN.
-//!
-//! ## Bounded-wait-then-fallback for causal reads
-//!
-//! [`RoutingTable::route_causal_read`] is the deep entry point. Given a
-//! causal bookmark it:
-//!
-//! 1. Picks a *target* read replica (region-preferred, else the first
-//!    healthy replica in advertised order).
-//! 2. If that target's snapshot frontier already covers the bookmark,
-//!    routes there immediately ([`RouteKind::EligibleTarget`]).
-//! 3. Otherwise it waits, polling the target's live frontier through an
-//!    injected [`BookmarkWaiter`], until either the target catches up
-//!    ([`RouteKind::CaughtUpTarget`]) or the bounded deadline elapses.
-//! 4. On deadline, it transparently falls back to *another* node whose
-//!    snapshot frontier is already past the bookmark
-//!    ([`RouteKind::FallbackReplica`]); if none qualifies, it falls back
-//!    to the primary ([`RouteKind::FallbackPrimary`]), which is by
-//!    definition past every committed bookmark.
-//!
-//! The method **never returns an error**: a lagging replica degrades a
-//! causal read into a fallback hop, never a hard failure (issue #831
-//! acceptance criterion 3). The wait/probe transport (an RPC against
-//! the replica) is abstracted behind [`BookmarkWaiter`] so the routing
-//! logic stays pure and unit-testable without a clock or a network.
-
 use std::time::Duration;
 
 use reddb_wire::replication::CausalBookmark;
@@ -43,11 +5,8 @@ use reddb_wire::topology::{Endpoint, ReplicaInfo};
 
 use crate::topology::ClusterMembership;
 
-/// Backwards-compatible client name for the wire causal bookmark token.
 pub type BookmarkTarget = CausalBookmark;
 
-/// The write-path endpoint: the current primary, tagged with the
-/// replication term it is serving.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteEndpoint {
     pub addr: String,
@@ -56,14 +15,10 @@ pub struct WriteEndpoint {
 }
 
 impl WriteEndpoint {
-    /// True when this write endpoint serves `term`. A caller holding a
-    /// bookmark from a newer term can use this to detect that the
-    /// routing table is stale and force a topology refresh.
     pub fn serves_term(&self, term: u64) -> bool {
         self.term == term
     }
 
-    /// Project back to the wire `Endpoint` shape for dialling.
     pub fn endpoint(&self) -> Endpoint {
         Endpoint {
             addr: self.addr.clone(),
@@ -72,33 +27,19 @@ impl WriteEndpoint {
     }
 }
 
-/// A read-path endpoint candidate carrying its applied frontier and
-/// whether it is eligible to serve a given bookmark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadEndpoint {
     pub addr: String,
     pub region: String,
     pub healthy: bool,
-    /// Lag estimate carried straight from the advertisement.
     pub lag_ms: u32,
-    /// Contiguous applied frontier (`ReplicaInfo::last_applied_lsn`).
     pub frontier_lsn: u64,
-    /// `true` while this replica is re-bootstrapping (issue #837). Its
-    /// advertised frontier describes data it is about to discard, so it
-    /// is never eligible for a causal read regardless of how far ahead
-    /// that frontier sits.
     pub rebootstrapping: bool,
-    /// `true` when this replica can serve the bookmark *now*: healthy,
-    /// **not** re-bootstrapping, and its frontier already covers the
-    /// bookmark commit LSN.
     pub bookmark_eligible: bool,
 }
 
 impl ReadEndpoint {
     fn from_replica(info: &ReplicaInfo, bookmark: BookmarkTarget) -> Self {
-        // A re-bootstrapping replica is excluded even when its frontier
-        // covers the bookmark: that frontier describes data it is about
-        // to throw away on the atomic swap (issue #837).
         let eligible =
             info.healthy && !info.rebootstrapping && info.last_applied_lsn >= bookmark.commit_lsn();
         Self {
@@ -120,120 +61,62 @@ impl ReadEndpoint {
     }
 }
 
-/// Why a causal read landed on the endpoint it did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteKind {
-    /// The request required a strong read, so it routed to the
-    /// primary/range-owner path.
     StrongPrimary,
-    /// The chosen target replica's snapshot frontier already covered
-    /// the bookmark — no wait was needed.
     EligibleTarget,
-    /// The target replica was behind but caught up within the deadline
-    /// while we waited.
     CaughtUpTarget,
-    /// The target stayed behind past the deadline; routed to another
-    /// replica already past the bookmark.
     FallbackReplica,
-    /// No replica was past the bookmark; routed to the primary, which
-    /// is always past every committed bookmark.
     FallbackPrimary,
-    /// Bounded-staleness routing found a healthy replica within the
-    /// caller's declared lag bound.
     BoundedStalenessReplica,
-    /// Local routing selected a healthy replica without making any
-    /// freshness claim.
     LocalReplica,
 }
 
 impl RouteKind {
-    /// True when the read was served by a fallback hop rather than the
-    /// originally-chosen target replica.
     pub fn is_fallback(self) -> bool {
         matches!(self, Self::FallbackReplica | Self::FallbackPrimary)
     }
 }
 
-/// The resolved route for a causal read. Always present — the routing
-/// table never turns a lagging replica into a hard error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteDecision {
-    /// The endpoint to dial.
     pub endpoint: Endpoint,
-    /// How the decision was reached.
     pub kind: RouteKind,
-    /// How long the bounded wait took before the decision settled.
     pub waited: Duration,
 }
 
-/// Drives the bounded wait against a target replica.
-///
-/// Each [`Self::poll`] blocks for one poll interval (clamped by the
-/// remaining deadline), then reports the target replica's *current*
-/// contiguous applied frontier — in production by issuing a lightweight
-/// frontier RPC. [`Self::elapsed`] reports the time spent so far so the
-/// routing table can enforce the deadline without owning a clock.
-///
-/// Keeping the transport behind this trait lets the wait-then-fallback
-/// logic be exercised deterministically with a scripted fake.
 pub trait BookmarkWaiter {
-    /// Time elapsed since the wait began.
     fn elapsed(&self) -> Duration;
-    /// Block for one poll interval, then return the target's current
-    /// applied frontier LSN.
     fn poll(&mut self, target_addr: &str) -> u64;
 }
 
-/// Policy applied when a causal read's target replica cannot verify the
-/// requested bookmark within [`CausalReadOptions::deadline`] or becomes
-/// unavailable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CausalFallback {
-    /// Fall back to another server-verified endpoint (a caught-up replica or
-    /// the primary) with `deadline = Duration::ZERO`. The fallback endpoint
-    /// still verifies `(term, commit_lsn)` server-side and fails closed if it
-    /// is behind the bookmark or on a different term.
     #[default]
     Primary,
-    /// Do not hop to a fallback endpoint on deadline expiry or replica
-    /// unavailability; return the error directly.
     FailClosed,
 }
 
-/// Options for a causal read route.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CausalReadOptions {
-    /// Region the caller prefers to read from (locality). When set, a
-    /// healthy replica in this region is chosen as the wait target
-    /// ahead of out-of-region replicas.
     pub preferred_region: Option<String>,
-    /// Upper bound on how long to wait for the target to catch up
-    /// before applying [`Self::fallback`].
     pub deadline: Duration,
-    /// Fallback policy when the target replica misses `deadline` or becomes
-    /// unavailable.
     pub fallback: CausalFallback,
 }
 
-/// Per-request read consistency level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadConsistency {
-    /// Route to the primary/range owner so the read never observes
-    /// state before the commit watermark.
     Strong,
-    /// Route using the session bookmark path.
     Causal {
         bookmark: BookmarkTarget,
         opts: CausalReadOptions,
     },
-    /// Allow any healthy replica whose advertised lag is within
-    /// `max_lag`.
-    BoundedStaleness { max_lag: Duration },
-    /// Allow any healthy member; does not block or claim freshness.
+    BoundedStaleness {
+        max_lag: Duration,
+    },
     Local,
 }
 
-/// Per-request query routing options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryOptions {
     pub consistency: ReadConsistency,
@@ -272,7 +155,6 @@ impl Default for QueryOptions {
 }
 
 impl CausalReadOptions {
-    /// Bounded wait with the given deadline and no region preference.
     pub fn with_deadline(deadline: Duration) -> Self {
         Self {
             preferred_region: None,
@@ -281,28 +163,22 @@ impl CausalReadOptions {
         }
     }
 
-    /// Prefer reads from `region`.
     pub fn prefer_region(mut self, region: impl Into<String>) -> Self {
         self.preferred_region = Some(region.into());
         self
     }
 
-    /// Set the explicit fallback policy for deadline expiry or replica failure.
     pub fn with_fallback(mut self, fallback: CausalFallback) -> Self {
         self.fallback = fallback;
         self
     }
 
-    /// Fail closed on deadline expiry or replica unavailability instead of
-    /// hopping to a fallback endpoint.
     pub fn fail_closed_on_deadline(mut self) -> Self {
         self.fallback = CausalFallback::FailClosed;
         self
     }
 }
 
-/// Driver-consumable routing table derived from a topology
-/// advertisement plus the current replication term.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutingTable {
     write: WriteEndpoint,
@@ -311,9 +187,6 @@ pub struct RoutingTable {
 }
 
 impl RoutingTable {
-    /// Build a routing table from a merged membership snapshot and the
-    /// current replication `term`. The primary becomes the write
-    /// endpoint; the advertised replicas become the read pool.
     pub fn from_membership(membership: ClusterMembership, term: u64) -> Self {
         let ClusterMembership {
             primary,
@@ -331,19 +204,14 @@ impl RoutingTable {
         }
     }
 
-    /// Epoch of the advertisement this table was built from.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
 
-    /// The write endpoint — the current primary, keyed by term.
     pub fn write_endpoint(&self) -> &WriteEndpoint {
         &self.write
     }
 
-    /// The read endpoints with per-node frontier and bookmark
-    /// eligibility computed against `bookmark`. Order matches the
-    /// advertisement.
     pub fn read_endpoints(&self, bookmark: BookmarkTarget) -> Vec<ReadEndpoint> {
         self.replicas
             .iter()
@@ -351,16 +219,6 @@ impl RoutingTable {
             .collect()
     }
 
-    /// Pick the index of the wait target: a healthy, non-rebuilding
-    /// replica, preferring `preferred_region`, otherwise the first such
-    /// replica in advertised order. `None` when no replica can serve a
-    /// causal read.
-    ///
-    /// A re-bootstrapping replica is skipped entirely (issue #837):
-    /// there is no point waiting on or polling a node whose frontier
-    /// describes data it is about to discard — it can never become a
-    /// valid causal target until its swap completes and it re-advertises
-    /// without the flag.
     fn pick_target_index(&self, preferred_region: Option<&str>) -> Option<usize> {
         if let Some(region) = preferred_region {
             if let Some(i) = self
@@ -376,8 +234,6 @@ impl RoutingTable {
             .position(|r| r.healthy && !r.rebootstrapping)
     }
 
-    // The advertised LSN is only a hint for selecting a fallback. Both
-    // endpoints must validate the bookmark in the actual query RPC.
     #[cfg(feature = "grpc")]
     pub(crate) fn causal_rpc_endpoints(
         &self,
@@ -394,10 +250,6 @@ impl RoutingTable {
         (target, Some(fallback))
     }
 
-    /// Resolve a causal read with bounded-wait-then-fallback.
-    ///
-    /// Never errors: a lagging target degrades to a fallback hop
-    /// (another caught-up replica, else the primary).
     pub fn route_causal_read(
         &self,
         bookmark: BookmarkTarget,
@@ -409,8 +261,6 @@ impl RoutingTable {
         if let Some(idx) = target_idx {
             let target = &self.replicas[idx];
 
-            // Fast path: the snapshot already shows the target past the
-            // bookmark — route immediately, no wait.
             if target.last_applied_lsn >= bookmark.commit_lsn() {
                 return RouteDecision {
                     endpoint: Endpoint {
@@ -422,8 +272,6 @@ impl RoutingTable {
                 };
             }
 
-            // Bounded wait: poll the target's live frontier until it
-            // catches up or the deadline elapses.
             let addr = target.addr.clone();
             let region = target.region.clone();
             while waiter.elapsed() < opts.deadline {
@@ -437,18 +285,12 @@ impl RoutingTable {
                 }
             }
 
-            // Deadline blown — fall back below, excluding the target.
             return self.fall_back(bookmark, Some(idx), waiter.elapsed());
         }
 
-        // No healthy replica at all — fall back straight away.
         self.fall_back(bookmark, None, waiter.elapsed())
     }
 
-    /// Resolve a read for the requested per-request consistency
-    /// level. Causal delegates to the bookmark route. Strong and
-    /// fallback routes use the primary, which is the range-owner path
-    /// at the current client routing layer.
     pub fn route_read(
         &self,
         options: &QueryOptions,
@@ -509,8 +351,6 @@ impl RoutingTable {
         }
     }
 
-    /// Fallback selection: a healthy replica (other than `exclude`)
-    /// already past the bookmark, else the primary.
     fn fall_back(
         &self,
         bookmark: BookmarkTarget,
@@ -578,9 +418,6 @@ mod tests {
         }
     }
 
-    /// A re-bootstrapping replica: healthy and far ahead on its
-    /// advertised frontier, but rebuilding — so never causally
-    /// eligible (issue #837).
     fn rebuilding_replica(addr: &str, region: &str, frontier: u64) -> ReplicaInfo {
         ReplicaInfo {
             addr: addr.into(),
@@ -600,10 +437,6 @@ mod tests {
         }
     }
 
-    /// Scripted waiter: returns the next frontier in `steps` on each
-    /// poll, advancing the elapsed clock by `tick` per poll. Once the
-    /// script is exhausted it keeps returning the last value so the
-    /// deadline (not the script) terminates the loop.
     struct ScriptedWaiter {
         steps: Vec<u64>,
         idx: usize,
@@ -642,8 +475,6 @@ mod tests {
         }
     }
 
-    // ---- write endpoint: primary by term ----
-
     #[test]
     fn write_endpoint_is_primary_keyed_by_term() {
         let table = RoutingTable::from_membership(membership(vec![]), 9);
@@ -654,8 +485,6 @@ mod tests {
         assert!(w.serves_term(9));
         assert!(!w.serves_term(10));
     }
-
-    // ---- read endpoints: per-node frontier + eligibility ----
 
     #[test]
     fn read_endpoints_carry_frontier_and_eligibility() {
@@ -671,15 +500,12 @@ mod tests {
         let reads = table.read_endpoints(bookmark);
         assert_eq!(reads.len(), 3);
 
-        // Past the bookmark and healthy → eligible.
         assert_eq!(reads[0].frontier_lsn, 200);
         assert!(reads[0].bookmark_eligible);
 
-        // Healthy but behind the commit LSN → ineligible.
         assert_eq!(reads[1].frontier_lsn, 90);
         assert!(!reads[1].bookmark_eligible);
 
-        // Past the bookmark but unhealthy → ineligible.
         assert!(reads[2].frontier_lsn >= 100);
         assert!(!reads[2].healthy);
         assert!(!reads[2].bookmark_eligible);
@@ -689,17 +515,12 @@ mod tests {
     fn eligibility_boundary_is_inclusive_at_commit_lsn() {
         let table =
             RoutingTable::from_membership(membership(vec![replica("r:5050", "r1", true, 100)]), 1);
-        // frontier == commit_lsn must count as eligible.
         let reads = table.read_endpoints(BookmarkTarget::new(1, 100));
         assert!(reads[0].bookmark_eligible);
     }
 
-    // ---- rebootstrapping replicas are excluded from causal reads ----
-
     #[test]
     fn rebootstrapping_replica_is_never_bookmark_eligible_despite_frontier() {
-        // Frontier 999 is well past the bookmark, but the node is
-        // rebuilding — its frontier describes data it will discard.
         let table = RoutingTable::from_membership(
             membership(vec![rebuilding_replica("rebuild:5050", "us-east-1", 999)]),
             1,
@@ -715,9 +536,6 @@ mod tests {
 
     #[test]
     fn route_skips_rebuilding_node_and_falls_back_to_caught_up_peer() {
-        // The rebuilding node is first in advertised order and far
-        // ahead, but causal reads must bounce to the caught-up peer —
-        // without ever polling the rebuilding node.
         let table = RoutingTable::from_membership(
             membership(vec![
                 rebuilding_replica("rebuild:5050", "us-east-1", 999),
@@ -731,8 +549,6 @@ mod tests {
             &CausalReadOptions::with_deadline(Duration::from_millis(500)),
             &mut waiter,
         );
-        // The caught-up peer is the target chosen straight away; the
-        // rebuilding node was never selected as the wait target.
         assert_eq!(decision.endpoint.addr, "caught-up:5050");
         assert!(!decision.kind.is_fallback());
         assert!(
@@ -743,8 +559,6 @@ mod tests {
 
     #[test]
     fn route_falls_back_to_primary_when_every_replica_is_rebuilding() {
-        // All replicas are rebuilding (and ahead of the bookmark);
-        // a causal read must still resolve — to the primary.
         let table = RoutingTable::from_membership(
             membership(vec![
                 rebuilding_replica("rebuild-a:5050", "us-east-1", 999),
@@ -768,10 +582,6 @@ mod tests {
 
     #[test]
     fn rebuilding_node_excluded_as_fallback_target() {
-        // The wait target (region-preferred, lagging) never catches up;
-        // the only frontier-ahead peer is rebuilding, so the fallback
-        // skips it and lands on the primary rather than serving a
-        // bookmark from data about to be discarded.
         let table = RoutingTable::from_membership(
             membership(vec![
                 replica("east-lag:5050", "us-east-1", true, 10),
@@ -788,8 +598,6 @@ mod tests {
         assert_eq!(decision.kind, RouteKind::FallbackPrimary);
         assert_eq!(decision.endpoint.addr, "primary:5050");
     }
-
-    // ---- route: immediate eligible target (no wait) ----
 
     #[test]
     fn route_picks_eligible_target_without_waiting() {
@@ -828,16 +636,12 @@ mod tests {
         assert_eq!(decision.endpoint.addr, "west:5050");
     }
 
-    // ---- route: target catches up within the deadline ----
-
     #[test]
     fn route_waits_and_routes_to_target_once_it_catches_up() {
         let table = RoutingTable::from_membership(
             membership(vec![replica("r-lag:5050", "us-east-1", true, 50)]),
             1,
         );
-        // Target is behind in the snapshot (50 < 100); it advances to
-        // 100 on the third poll.
         let mut waiter = ScriptedWaiter::new(vec![60, 80, 100], Duration::from_millis(10));
         let decision = table.route_causal_read(
             BookmarkTarget::new(1, 100),
@@ -850,21 +654,15 @@ mod tests {
         assert_eq!(waiter.polled_addrs.len(), 3);
     }
 
-    // ---- route: target stays behind → fall back to a caught-up node ----
-
     #[test]
     fn route_falls_back_to_caught_up_replica_when_target_stays_behind() {
         let table = RoutingTable::from_membership(
             membership(vec![
-                // Region-preferred target that never catches up.
                 replica("east-lag:5050", "us-east-1", true, 10),
-                // Out-of-region replica already past the bookmark.
                 replica("west-ok:5050", "us-west-2", true, 300),
             ]),
             1,
         );
-        // Deadline 25ms, tick 10ms → 3 polls, target frontier never
-        // reaches 100.
         let mut waiter = ScriptedWaiter::new(vec![10, 20, 30], Duration::from_millis(10));
         let decision = table.route_causal_read(
             BookmarkTarget::new(1, 100),
@@ -874,11 +672,8 @@ mod tests {
         assert_eq!(decision.kind, RouteKind::FallbackReplica);
         assert_eq!(decision.endpoint.addr, "west-ok:5050");
         assert!(decision.waited >= Duration::from_millis(25));
-        // The fallback target was never the polled (lagging) node.
         assert!(waiter.polled_addrs.iter().all(|a| a == "east-lag:5050"));
     }
-
-    // ---- route: no caught-up replica → fall back to primary ----
 
     #[test]
     fn route_falls_back_to_primary_when_no_replica_is_caught_up() {
@@ -912,7 +707,6 @@ mod tests {
             &CausalReadOptions::with_deadline(Duration::from_millis(500)),
             &mut waiter,
         );
-        // No healthy replica → straight to primary, no polling.
         assert_eq!(decision.kind, RouteKind::FallbackPrimary);
         assert_eq!(decision.endpoint.addr, "primary:5050");
         assert!(waiter.polled_addrs.is_empty());
@@ -931,12 +725,8 @@ mod tests {
         assert_eq!(decision.endpoint.addr, "primary:5050");
     }
 
-    // ---- a lagging replica never produces a hard error ----
-
     #[test]
     fn lagging_replica_never_errors_always_resolves_an_endpoint() {
-        // Whatever the topology shape, route_causal_read returns a
-        // dialable endpoint — never a panic, never an Err.
         let shapes = vec![
             vec![],
             vec![replica("a:5050", "r1", true, 0)],

@@ -1,8 +1,3 @@
-//! Integration test for issue #570 slice 1: clear-text HTTP accept
-//! loop must reject connections beyond the limiter cap with
-//! `HTTP/1.1 503 Service Unavailable` + `Retry-After`, then recover
-//! once existing connections drain.
-
 #[allow(dead_code)]
 mod support;
 
@@ -71,7 +66,6 @@ fn boot_with_health_cap(
     thread::spawn(move || {
         let _ = server_clone.serve_on(listener);
     });
-    // Small wait so the accept thread is parked on `incoming()`.
     thread::sleep(Duration::from_millis(80));
     (db, addr, server)
 }
@@ -81,7 +75,6 @@ fn health_reserve_is_exact_bounded_and_independent() {
     let (_db, addr, server) = boot_with_health_cap(1, 1);
     server.set_test_slow_inject_ms(2_000);
 
-    // Fill the one-slot health reserve without consuming normal capacity.
     let held_health_addr = addr.clone();
     let held_health = thread::spawn(move || send_request(&held_health_addr, "/health/live"));
     for _ in 0..50 {
@@ -93,7 +86,6 @@ fn health_reserve_is_exact_bounded_and_independent() {
     assert_eq!(server.health_limiter().current(), 1);
     assert_eq!(server.http_limiter().current(), 0);
 
-    // The reserve is bounded: a second exact health request is refused.
     let rejected_health = send_request(&addr, "/health/startup");
     assert!(
         rejected_health.starts_with("HTTP/1.1 503"),
@@ -101,7 +93,6 @@ fn health_reserve_is_exact_bounded_and_independent() {
     );
     assert!(rejected_health.contains("health_reserve_exhausted"));
 
-    // Health saturation does not consume the normal query pool.
     let held_query_addr = addr.clone();
     let held_query = thread::spawn(move || send_request(&held_query_addr, "/__test/normal-query"));
     for _ in 0..50 {
@@ -113,7 +104,6 @@ fn health_reserve_is_exact_bounded_and_independent() {
     assert_eq!(server.http_limiter().current(), 1);
     assert_eq!(server.health_limiter().current(), 1);
 
-    // Prefix lookalikes and non-GET methods do not enter the reserve.
     for (method, path) in [("GET", "/health/live/extra"), ("POST", "/health/live")] {
         let rejected = send_method(&addr, method, path);
         assert!(
@@ -140,9 +130,6 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
     let cap = 1;
     let (_db, addr, server) = boot(cap);
 
-    // The async HTTP edge limits in-flight requests, not idle TCP
-    // connections. Saturate the cap with real requests held inside the
-    // test slow-inject hook.
     server.set_test_slow_inject_ms(u64::MAX);
     let mut held = Vec::new();
     for _ in 0..cap {
@@ -160,7 +147,6 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
         "cap should be saturated by the held request"
     );
 
-    // A normal request must still be rejected with 503.
     let text = send_request(&addr, "/__test/rejected-query");
     assert!(
         text.starts_with("HTTP/1.1 503"),
@@ -178,10 +164,6 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
     assert!(text.contains("\"resource\":\"http_inflight_requests\""));
     assert!(text.contains("\"incident_id\":\"overload-"));
 
-    // Kubernetes health probes must retain a small, separately bounded
-    // reserve even while normal query capacity is exhausted. Otherwise a
-    // busy but healthy process is removed from its EndpointSlice and the
-    // overload cascades into a full service outage.
     let health = send_request(&addr, "/health/ready");
     assert_eq!(
         server.http_limiter().current(),
@@ -193,7 +175,6 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
         "health must remain available while normal capacity is saturated: {health:?}"
     );
 
-    // Drain the held request by releasing the deterministic gate.
     server.set_test_slow_inject_ms(0);
     for handle in held {
         let body = handle.join().expect("held request thread");
@@ -202,7 +183,6 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
             "held non-health request should complete normally, got: {body:?}"
         );
     }
-    // Wait for permits to drop back down.
     for _ in 0..100 {
         if server.http_limiter().current() == 0 {
             break;
@@ -215,11 +195,8 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
         "permits should drain back to zero"
     );
 
-    // Brief settle: the accept loop may still be processing the just-
-    // drained sockets when the assertion above sees `current()==0`.
     thread::sleep(Duration::from_millis(100));
 
-    // A fresh request now succeeds (use `/health` — always wired).
     let mut tcp = TcpStream::connect(&addr).expect("connect-recovered");
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -229,9 +206,6 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
     let mut buf = Vec::new();
     let _ = tcp.read_to_end(&mut buf);
     let resp = String::from_utf8_lossy(&buf);
-    // The fresh connection must NOT be the limiter's capacity 503.
-    // The request itself is allowed to return any status — the point is
-    // that it was admitted past the limiter and routed normally.
     let resp_lower = resp.to_ascii_lowercase();
     let is_limiter_reject = resp.starts_with("HTTP/1.1 503")
         && resp_lower.contains("retry-after: 5")
@@ -273,8 +247,6 @@ fn queues_admitted_requests_without_exceeding_execution_workers() {
         "the request envelope should reject only after its active and queued slots fill: {rejected:?}"
     );
 
-    // The active request keeps its original sleep, but queued requests read
-    // the cleared hook only after receiving the single execution slot.
     server.set_test_slow_inject_ms(0);
     for handle in held {
         let response = handle.join().expect("admitted request thread");

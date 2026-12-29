@@ -1,21 +1,3 @@
-//! Crate-private deterministic failure-simulation & interleaving controller
-//! (`M-18` Slice 1).
-//!
-//! Strictly compiled under `#[cfg(test)]` with **zero production overhead**,
-//! **zero process-global active hooks**, **zero live sleeps**, and **zero
-//! unbounded barriers**:
-//! - Every test creates its own isolated [`SimController`] instance.
-//! - Hooks invoked inside a held lock use [`SimController::arrive_inline`]
-//!   (pure observation or synchronous fault injection; never parks waiting on
-//!   another worker that might need that lock).
-//! - Hooks at lock-free actor boundaries use [`SimController::arrive_controlled`]
-//!   over bounded per-actor channels so the controller dictates every
-//!   scheduling decision deterministically.
-//! - Failures and hang deadlines dump a reproducible [`SimTrace`] containing
-//!   `actual_steps`, `seed`, `config`, `build_revision`, `minimal_input`, and
-//!   `outcome`. [`ReplaySchedule`] replays recorded steps authoritatively and
-//!   rejects any divergence.
-
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,8 +6,6 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-/// Controlled cut-points across RedDB storage, replication, and cluster paths
-/// (`IMPLEMENTATION.md` §M-18).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub(crate) enum Point {
     MirrorAdmitted,
@@ -46,7 +26,6 @@ pub(crate) enum Point {
     BeforeReclaim,
 }
 
-/// One concrete arrival at a controlled cut-point.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct Step {
     pub(crate) actor: u8,
@@ -64,7 +43,6 @@ impl Step {
     }
 }
 
-/// Action instructed by a [`Schedule`] at a specific [`Step`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Decision {
     Continue,
@@ -72,14 +50,10 @@ pub(crate) enum Decision {
     StopBeforeNextStage,
 }
 
-/// Core scheduling & fault-injection interface shared by scripted schedules,
-/// authoritative replays, and seeded interleaving explorers.
 pub(crate) trait Schedule: Send + Sync {
     fn arrive(&self, step: Step) -> Decision;
 }
 
-/// Metadata captured on every deterministic simulation run for failure triage
-/// and exact replay.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SimConfig {
     pub(crate) name: String,
@@ -112,7 +86,6 @@ impl SimConfig {
     }
 }
 
-/// Recorded execution history from a deterministic simulation run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SimTrace {
     pub(crate) config: SimConfig,
@@ -146,9 +119,6 @@ impl fmt::Display for SimTrace {
     }
 }
 
-/// Inline scripted schedule matching exact `(actor, point, occurrence)` rules
-/// (or wildcard rules via [`ScriptedSchedule::on_step`]) and recording the
-/// actual ordered steps observed during execution.
 pub(crate) struct ScriptedSchedule {
     config: SimConfig,
     rules: HashMap<Step, Decision>,
@@ -199,8 +169,6 @@ impl Schedule for ScriptedSchedule {
     }
 }
 
-/// Authoritative replay schedule that takes a recorded `Vec<(Step, Decision)>`
-/// and rejects any step divergence or missing/extra arrival.
 pub(crate) struct ReplaySchedule {
     config: SimConfig,
     expected: Vec<(Step, Decision)>,
@@ -277,8 +245,6 @@ impl Schedule for ReplaySchedule {
     }
 }
 
-/// Per-coordinator `#[cfg(test)]` hook installed on a single
-/// [`super::LiveClusterCoordinator`] instance (never process-global!).
 pub(crate) struct CoordinatorSimHook {
     actor: u8,
     schedule: Arc<dyn Schedule>,
@@ -296,8 +262,6 @@ impl CoordinatorSimHook {
         })
     }
 
-    /// Observe or inject an error inline (safe inside held locks: never blocks
-    /// on another worker!).
     pub(crate) fn arrive_inline(&self, point: Point) -> Decision {
         let occurrence = {
             let mut map = self.occurrences.lock();
@@ -317,16 +281,11 @@ impl CoordinatorSimHook {
     }
 }
 
-/// Arrival message sent by a controlled worker to [`ChannelSimController`].
 struct WorkerArrival {
     step: Step,
     reply: mpsc::SyncSender<Decision>,
 }
 
-/// Handle passed to one named actor running under [`ChannelSimController`].
-/// Never sleeps and never uses process-global state; coordinates strictly over
-/// bounded channels and releases cleanly when [`ChannelSimController::release_all`]
-/// runs.
 #[derive(Clone)]
 pub(crate) struct ActorHandle {
     actor: u8,
@@ -341,11 +300,6 @@ impl ActorHandle {
         self.actor
     }
 
-    /// Arrive at a lock-free controlled boundary and wait for the controller's
-    /// scheduling decision.
-    ///
-    /// **Rule (`IMPLEMENTATION.md`):** Never call this while holding a mutex
-    /// that another controlled actor requires.
     pub(crate) fn arrive(&self, point: Point) -> Result<Decision, String> {
         if self.aborted.load(Ordering::Acquire) {
             return Ok(Decision::StopBeforeNextStage);
@@ -376,8 +330,6 @@ impl ActorHandle {
     }
 }
 
-/// Multi-actor channel-controlled deterministic scheduler supporting both
-/// exact scripted interleavings and reproducible seeded exploration.
 pub(crate) struct ChannelSimController {
     config: SimConfig,
     events_tx: mpsc::SyncSender<WorkerArrival>,
@@ -417,9 +369,6 @@ impl ChannelSimController {
         }
     }
 
-    /// Wait until `expected` is parked at its controlled boundary WITHOUT
-    /// releasing it yet (used by scripted schedules to guarantee a prior
-    /// actor's action completed before scheduling the next actor).
     pub(crate) fn wait_for_parked(&mut self, expected: Step) -> Result<(), String> {
         let start = Instant::now();
         loop {
@@ -471,8 +420,6 @@ impl ChannelSimController {
         }
     }
 
-    /// Wait until `expected` arrives (parking any other arriving actors along
-    /// the way without letting them advance) and deliver `decision` to it.
     pub(crate) fn expect_and_decide(
         &mut self,
         expected: Step,
@@ -531,9 +478,6 @@ impl ChannelSimController {
         }
     }
 
-    /// Wait until at least `min_parked` actors are parked at controlled
-    /// boundaries, then deterministically pick one runnable actor from the
-    /// stable ordered `BTreeMap` using the configured PRNG `seed`.
     pub(crate) fn step_seeded(
         &mut self,
         min_parked: usize,
@@ -564,8 +508,6 @@ impl ChannelSimController {
                 }
             }
         }
-        // Drain any already-queued arrivals non-blockingly so the runnable set
-        // is deterministic before selection.
         while let Ok(arrival) = self.events_rx.try_recv() {
             self.parked
                 .insert(arrival.step.actor, (arrival.step, arrival.reply));
@@ -583,8 +525,6 @@ impl ChannelSimController {
         Ok(step)
     }
 
-    /// Replay a previously recorded `Vec<(Step, Decision)>` step-by-step on
-    /// live controlled actors, rejecting any divergence.
     pub(crate) fn replay_recorded(&mut self, recorded: &[(Step, Decision)]) -> Result<(), String> {
         let mut queue: VecDeque<(Step, Decision)> = recorded.iter().copied().collect();
         while let Some((step, decision)) = queue.pop_front() {
@@ -603,7 +543,6 @@ impl ChannelSimController {
         Ok(())
     }
 
-    /// Release every parked worker cleanly so join never hangs on test failure.
     pub(crate) fn release_all(&mut self) {
         self.aborted.store(true, Ordering::Release);
         for (_, (_, reply)) in std::mem::take(&mut self.parked) {
@@ -685,7 +624,6 @@ mod tests {
         assert_eq!(trace.actual_steps.len(), all_points.len());
         assert!(trace.to_string().contains("seed=42"));
 
-        // Exact replay succeeds.
         let replay_ok = ReplaySchedule::from_trace(&trace);
         for (idx, &point) in all_points.iter().enumerate() {
             let got = replay_ok.arrive(Step::new(0, point, 0));
@@ -693,7 +631,6 @@ mod tests {
         }
         replay_ok.verify_complete().expect("exact replay must pass");
 
-        // Mutated arrival MUST be rejected as divergence.
         let replay_bad = ReplaySchedule::from_trace(&trace);
         let _ = replay_bad.arrive(Step::new(0, Point::MirrorStaged, 0));
         let err = replay_bad
@@ -732,8 +669,6 @@ mod tests {
             );
         });
 
-        // Force Actor 1 to advance and reach its completion barrier BEFORE
-        // Actor 0 passes BeforeCutover!
         ctrl.expect_and_decide(Step::new(1, Point::ProofReady, 0), Decision::Continue)
             .expect("step a1");
         ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
@@ -750,7 +685,6 @@ mod tests {
         let observed = order.lock().clone();
         assert_eq!(observed, vec!["a1-advanced", "a0-after-cutover", "a0-done"]);
 
-        // Hang-deadline detection dumps a structured trace instead of hanging.
         let mut hang_ctrl = ChannelSimController::new(
             SimConfig::new("hang_dump", 99, "no-workers").with_deadline(Duration::from_millis(25)),
         );

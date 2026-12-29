@@ -1,14 +1,7 @@
-//! Test-fixture generator for token-shaped strings.
-//!
-//! Slim mirror of `reddb-server`'s generator — kept duplicated so
-//! `reddb-wire`'s test tree does not depend on the server crate's
-//! support modules.
-
 #![allow(dead_code)]
 
 const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
-/// Deterministic alphanumeric body of length `len`.
 pub fn body(seed: u64, len: usize) -> String {
     let mut s = String::with_capacity(len);
     let mut x = seed.wrapping_add(1).wrapping_mul(2862933555777941757);
@@ -20,7 +13,6 @@ pub fn body(seed: u64, len: usize) -> String {
     s
 }
 
-/// Build an api-key shape from atomic prefix segments.
 pub fn api_key_token(prefix_parts: &[&str], body_len: usize, seed: u64) -> String {
     let body = body(seed, body_len);
     let mut s = String::new();
@@ -35,7 +27,6 @@ pub fn api_key_token(prefix_parts: &[&str], body_len: usize, seed: u64) -> Strin
     s
 }
 
-/// Build a JWT-shaped string assembled from atoms.
 pub fn jwt(seed: u64) -> String {
     let header_marker: String = ['e', 'y', 'J'].iter().collect();
     let header = format!("{}{}", header_marker, body(seed, 12));
@@ -44,7 +35,6 @@ pub fn jwt(seed: u64) -> String {
     format!("{}.{}.{}", header, payload, signature)
 }
 
-/// Build a `Bearer <body>` header.
 pub fn bearer_header(seed: u64) -> String {
     let body = body(seed, 32);
     format!("{} {}", "Bearer", body)

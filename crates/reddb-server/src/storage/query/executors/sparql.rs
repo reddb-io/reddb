@@ -1,18 +1,3 @@
-//! SPARQL Query Executor
-//!
-//! Implements Jena-inspired SPARQL execution with:
-//! - Variable bindings propagated through pattern matching
-//! - FILTER evaluation with expression types
-//! - OPTIONAL blocks with left-join semantics
-//!
-//! # Architecture (inspired by Jena)
-//!
-//! ```text
-//! SparqlQuery → BasicPattern → TriplePattern matching → Binding propagation
-//!                    ↓                    ↓
-//!               FILTER eval          OPTIONAL (left-join)
-//! ```
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -26,34 +11,23 @@ use reddb_rql::modes::sparql::{
 };
 use reddb_types::Value;
 
-/// A variable binding represents a mapping from variable names to values
 #[derive(Debug, Clone, Default)]
 pub struct Binding {
-    /// Variable bindings: varname → value
     values: HashMap<String, BoundValue>,
-    /// Parent binding for scoped lookups
     parent: Option<Box<Binding>>,
 }
 
-/// A bound value in SPARQL
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundValue {
-    /// Node reference
     Node(String),
-    /// Edge reference (from, label, to)
     Edge(String, String, String),
-    /// Literal string
     Literal(String),
-    /// Literal integer
     Integer(i64),
-    /// Literal float
     Float(f64),
-    /// Literal boolean
     Boolean(bool),
 }
 
 impl BoundValue {
-    /// Get as node ID if this is a node
     pub fn as_node_id(&self) -> Option<&str> {
         match self {
             Self::Node(id) => Some(id),
@@ -61,7 +35,6 @@ impl BoundValue {
         }
     }
 
-    /// Convert to string representation
     pub fn to_string_value(&self) -> String {
         match self {
             Self::Node(id) => id.clone(),
@@ -75,12 +48,10 @@ impl BoundValue {
 }
 
 impl Binding {
-    /// Create empty binding
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Create binding with parent scope
     pub fn with_parent(parent: Binding) -> Self {
         Self {
             values: HashMap::new(),
@@ -88,14 +59,11 @@ impl Binding {
         }
     }
 
-    /// Bind a variable
     pub fn bind(&mut self, var: &str, value: BoundValue) {
-        // Remove leading ? if present
         let var_name = var.strip_prefix('?').unwrap_or(var);
         self.values.insert(var_name.to_string(), value);
     }
 
-    /// Get a binding
     pub fn get(&self, var: &str) -> Option<&BoundValue> {
         let var_name = var.strip_prefix('?').unwrap_or(var);
         self.values
@@ -103,19 +71,16 @@ impl Binding {
             .or_else(|| self.parent.as_ref().and_then(|p| p.get(var_name)))
     }
 
-    /// Check if variable is bound
     pub fn contains(&self, var: &str) -> bool {
         self.get(var).is_some()
     }
 
-    /// Merge with another binding (for join)
     pub fn merge(&self, other: &Binding) -> Option<Binding> {
         let mut result = self.clone();
         for (var, value) in &other.values {
             if let Some(existing) = result.get(var) {
-                // Check compatibility
                 if existing != value {
-                    return None; // Conflict
+                    return None;
                 }
             } else {
                 result.bind(var, value.clone());
@@ -124,7 +89,6 @@ impl Binding {
         Some(result)
     }
 
-    /// Get all variable names
     pub fn vars(&self) -> Vec<String> {
         let mut vars: HashSet<_> = self.values.keys().cloned().collect();
         if let Some(ref parent) = self.parent {
@@ -136,53 +100,42 @@ impl Binding {
     }
 }
 
-/// SPARQL executor with variable binding semantics
 pub struct SparqlExecutor {
     graph: Arc<GraphStore>,
 }
 
 impl SparqlExecutor {
-    /// Create a new SPARQL executor
     pub fn new(graph: Arc<GraphStore>) -> Self {
         Self { graph }
     }
 
-    /// Execute a SPARQL query string
     pub fn execute(&self, query: &str) -> Result<UnifiedResult, ExecutionError> {
         let parsed = SparqlParser::parse(query).map_err(|e| ExecutionError::new(e.to_string()))?;
         self.execute_query(&parsed)
     }
 
-    /// Execute a parsed SPARQL query
     pub fn execute_query(&self, query: &SparqlQuery) -> Result<UnifiedResult, ExecutionError> {
         let mut stats = QueryStats::default();
 
-        // Start with empty binding
         let initial = vec![Binding::new()];
 
-        // Execute WHERE clause patterns
         let mut bindings = self.execute_patterns(&query.where_patterns, initial, &mut stats)?;
 
-        // Apply FILTER clauses
         for filter in &query.filters {
             bindings = self.apply_filter(bindings, filter)?;
         }
 
-        // Execute OPTIONAL blocks
         for optional in &query.optionals {
             bindings = self.execute_optional(bindings, optional, &mut stats)?;
         }
 
-        // Apply LIMIT if present
         if let Some(limit) = query.limit {
             bindings.truncate(limit as usize);
         }
 
-        // Project to selected variables
         self.project_results(&query.select, bindings, stats)
     }
 
-    /// Execute triple patterns
     fn execute_patterns(
         &self,
         patterns: &[TriplePattern],
@@ -201,7 +154,6 @@ impl SparqlExecutor {
         Ok(current)
     }
 
-    /// Match a single triple pattern
     fn match_pattern(
         &self,
         pattern: &TriplePattern,
@@ -211,46 +163,37 @@ impl SparqlExecutor {
         let mut results = Vec::new();
 
         for binding in bindings {
-            // Resolve subject
             let subjects = self.resolve_term(&pattern.subject, &binding, stats);
 
             for subject in subjects {
-                // Check if subject is a node
                 let subject_id = match &subject {
                     BoundValue::Node(id) => id.clone(),
                     BoundValue::Literal(s) => s.clone(),
                     _ => continue,
                 };
 
-                // Get edges from subject
                 for (edge_type, target, _weight) in self.graph.outgoing_edges(&subject_id) {
                     stats.edges_scanned += 1;
 
-                    // Check predicate match
                     if !self.predicate_matches(&pattern.predicate, edge_type.as_str(), &binding) {
                         continue;
                     }
 
-                    // Check object match
                     let object_value = self.resolve_object(&pattern.object, &binding, &target);
                     if object_value.is_none() {
                         continue;
                     }
 
-                    // Create new binding with matched values
                     let mut new_binding = binding.clone();
 
-                    // Bind subject if variable
                     if let SparqlTerm::Variable(var) = &pattern.subject {
                         new_binding.bind(var, subject.clone());
                     }
 
-                    // Bind predicate if variable
                     if let SparqlTerm::Variable(var) = &pattern.predicate {
                         new_binding.bind(var, BoundValue::Literal(format!("{:?}", edge_type)));
                     }
 
-                    // Bind object if variable
                     if let SparqlTerm::Variable(var) = &pattern.object {
                         if let Some(obj) = object_value {
                             new_binding.bind(var, obj);
@@ -260,7 +203,6 @@ impl SparqlExecutor {
                     results.push(new_binding);
                 }
 
-                // Also check for node type patterns (rdf:type / 'a')
                 if self.is_type_predicate(&pattern.predicate) {
                     if let Some(node) = self.graph.get_node(&subject_id) {
                         stats.nodes_scanned += 1;
@@ -286,7 +228,6 @@ impl SparqlExecutor {
         Ok(results)
     }
 
-    /// Resolve a SPARQL term to possible values
     fn resolve_term(
         &self,
         term: &SparqlTerm,
@@ -295,11 +236,9 @@ impl SparqlExecutor {
     ) -> Vec<BoundValue> {
         match term {
             SparqlTerm::Variable(var) => {
-                // Check if bound
                 if let Some(value) = binding.get(var) {
                     return vec![value.clone()];
                 }
-                // Unbound variable - return all nodes
                 self.graph
                     .iter_nodes()
                     .map(|n| {
@@ -317,7 +256,6 @@ impl SparqlExecutor {
                 vec![BoundValue::Node(id)]
             }
             SparqlTerm::Iri(iri) => {
-                // Extract local name from IRI
                 let id = iri
                     .rsplit('/')
                     .next()
@@ -343,7 +281,6 @@ impl SparqlExecutor {
         }
     }
 
-    /// Check if predicate matches an edge label.
     fn predicate_matches(
         &self,
         predicate: &SparqlTerm,
@@ -357,7 +294,7 @@ impl SparqlExecutor {
                     let edge_str = edge_label.to_lowercase();
                     return bound_str == edge_str || edge_str.contains(&bound_str);
                 }
-                true // Unbound variable matches all
+                true
             }
             SparqlTerm::PrefixedName(_, local) => {
                 let pred_clean = local.to_lowercase();
@@ -378,14 +315,11 @@ impl SparqlExecutor {
                     || edge_str.contains(&pred_clean)
                     || self.predicate_alias_matches(&pred_clean, edge_label)
             }
-            SparqlTerm::A => false, // 'a' is for type, not edges
+            SparqlTerm::A => false,
             _ => false,
         }
     }
 
-    /// Check predicate aliases against canonical edge labels. Hardcoded to
-    /// the legacy reserved label names — extending this map is a one-line
-    /// change as new vocabularies are introduced.
     fn predicate_alias_matches(&self, predicate: &str, edge_label: &str) -> bool {
         matches!(
             (predicate, edge_label),
@@ -415,26 +349,22 @@ impl SparqlExecutor {
         )
     }
 
-    /// Check if predicate is rdf:type or 'a'
     fn is_type_predicate(&self, predicate: &SparqlTerm) -> bool {
         match predicate {
             SparqlTerm::A => true,
-            SparqlTerm::PrefixedName(_prefix, local) => {
-                local == "type" // Matches rdf:type, foo:type, etc.
-            }
+            SparqlTerm::PrefixedName(_prefix, local) => local == "type",
             SparqlTerm::Iri(iri) => iri.ends_with("type") || iri.ends_with("#type"),
             _ => false,
         }
     }
 
-    /// Check if object matches node type
     fn object_matches_type(&self, object: &SparqlTerm, node_type: &str, binding: &Binding) -> bool {
         match object {
             SparqlTerm::Variable(var) => {
                 if let Some(bound) = binding.get(var) {
                     bound.to_string_value().to_lowercase() == node_type.to_lowercase()
                 } else {
-                    true // Unbound - will match any
+                    true
                 }
             }
             SparqlTerm::PrefixedName(_, local) => {
@@ -458,7 +388,6 @@ impl SparqlExecutor {
         }
     }
 
-    /// Resolve object value
     fn resolve_object(
         &self,
         object: &SparqlTerm,
@@ -468,13 +397,11 @@ impl SparqlExecutor {
         match object {
             SparqlTerm::Variable(var) => {
                 if let Some(bound) = binding.get(var) {
-                    // Must match target
                     if bound.as_node_id() == Some(target) {
                         return Some(bound.clone());
                     }
                     return None;
                 }
-                // Unbound - return target
                 Some(BoundValue::Node(target.to_string()))
             }
             SparqlTerm::PrefixedName(_, local) => {
@@ -496,15 +423,11 @@ impl SparqlExecutor {
                     None
                 }
             }
-            SparqlTerm::Literal(_) | SparqlTerm::TypedLiteral(_, _) => {
-                // Literal can't match edge target
-                None
-            }
+            SparqlTerm::Literal(_) | SparqlTerm::TypedLiteral(_, _) => None,
             _ => None,
         }
     }
 
-    /// Apply FILTER expression
     fn apply_filter(
         &self,
         bindings: Vec<Binding>,
@@ -516,7 +439,6 @@ impl SparqlExecutor {
             .collect())
     }
 
-    /// Evaluate a filter expression
     fn evaluate_filter(&self, filter: &SparqlFilter, binding: &Binding) -> bool {
         match filter {
             SparqlFilter::Compare(var, op, term) => {
@@ -539,7 +461,7 @@ impl SparqlExecutor {
             SparqlFilter::Regex(var, pattern, _flags) => {
                 if let Some(value) = binding.get(var) {
                     let s = value.to_string_value();
-                    s.contains(pattern) // Simplified regex
+                    s.contains(pattern)
                 } else {
                     false
                 }
@@ -585,7 +507,6 @@ impl SparqlExecutor {
         }
     }
 
-    /// Convert a SparqlTerm to string
     fn term_to_string(&self, term: &SparqlTerm) -> String {
         match term {
             SparqlTerm::Variable(v) => format!("?{}", v),
@@ -605,7 +526,6 @@ impl SparqlExecutor {
         }
     }
 
-    /// Compare numeric values
     fn compare_numeric<F>(&self, a: &str, b: &str, f: F) -> bool
     where
         F: Fn(f64, f64) -> bool,
@@ -615,7 +535,6 @@ impl SparqlExecutor {
         f(a_num, b_num)
     }
 
-    /// Execute OPTIONAL block (left-join semantics)
     fn execute_optional(
         &self,
         bindings: Vec<Binding>,
@@ -625,15 +544,12 @@ impl SparqlExecutor {
         let mut results = Vec::new();
 
         for binding in bindings {
-            // Try to match optional patterns
             let optional_matches =
                 self.execute_patterns(optional_patterns, vec![binding.clone()], stats)?;
 
             if optional_matches.is_empty() {
-                // No match - keep original binding (left-join semantics)
                 results.push(binding);
             } else {
-                // Matches found - add extended bindings
                 results.extend(optional_matches);
             }
         }
@@ -641,7 +557,6 @@ impl SparqlExecutor {
         Ok(results)
     }
 
-    /// Project results to selected variables
     fn project_results(
         &self,
         select: &[String],
@@ -651,9 +566,7 @@ impl SparqlExecutor {
         let mut result = UnifiedResult::empty();
         result.stats = stats;
 
-        // Determine columns
         let columns: Vec<String> = if select.is_empty() || select.iter().any(|s| s == "*") {
-            // SELECT * - get all variables from first binding
             if let Some(first) = bindings.first() {
                 first.vars()
             } else {
@@ -667,7 +580,6 @@ impl SparqlExecutor {
         };
         result.columns = columns.clone();
 
-        // Convert bindings to records
         for binding in bindings {
             let mut record = UnifiedRecord::new();
 
@@ -675,7 +587,6 @@ impl SparqlExecutor {
                 if let Some(value) = binding.get(col) {
                     match value {
                         BoundValue::Node(id) => {
-                            // Try to get node info
                             if let Some(node) = self.graph.get_node(id) {
                                 record.set_node(col, MatchedNode::from_stored(&node));
                             }
@@ -737,7 +648,7 @@ mod tests {
         let executor = SparqlExecutor::new(graph);
 
         let result = executor.execute("SELECT ?h WHERE { ?h a :Host }").unwrap();
-        assert_eq!(result.records.len(), 2); // 2 hosts
+        assert_eq!(result.records.len(), 2);
     }
 
     #[test]
@@ -746,7 +657,7 @@ mod tests {
         binding.bind("?x", BoundValue::Node("test".to_string()));
 
         assert!(binding.contains("?x"));
-        assert!(binding.contains("x")); // Should work without ?
+        assert!(binding.contains("x"));
         assert_eq!(binding.get("x").unwrap().as_node_id(), Some("test"));
     }
 
@@ -758,7 +669,6 @@ mod tests {
         let result = executor
             .execute("SELECT ?h ?u WHERE { ?h a :Host } OPTIONAL { ?h :hasUser ?u }")
             .unwrap();
-        // Should have 2 hosts, one with user bound
         assert_eq!(result.records.len(), 2);
     }
 }

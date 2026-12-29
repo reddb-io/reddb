@@ -1,12 +1,9 @@
-//! Path query parsing (PATH FROM ... TO ...)
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{CompareOp, NodeSelector, PathQuery, PropertyFilter, QueryExpr};
 use crate::lexer::Token;
 
 impl<'a> Parser<'a> {
-    /// Parse PATH FROM ... TO ... query
     pub fn parse_path_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Path)?;
         self.expect(Token::From)?;
@@ -57,7 +54,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse node selector: host('id'), ByType, etc.
     fn parse_node_selector(&mut self) -> Result<NodeSelector, ParseError> {
         if let Token::String(id) = self.peek().clone() {
             self.advance()?;
@@ -82,7 +78,6 @@ impl<'a> Parser<'a> {
                 NodeSelector::ByRow { table, row_id }
             }
             type_name => {
-                // ByType with optional filter — label kept as canonical string.
                 let node_label = self.parse_node_label(type_name)?;
                 let filter = if !self.check(&Token::RParen) {
                     let name = self.expect_ident()?;
@@ -105,7 +100,6 @@ impl<'a> Parser<'a> {
         Ok(selector)
     }
 
-    /// Parse edge label list: `[:LABEL1, :LABEL2]`
     fn parse_edge_type_list(&mut self) -> Result<Vec<String>, ParseError> {
         self.expect(Token::LBracket)?;
 

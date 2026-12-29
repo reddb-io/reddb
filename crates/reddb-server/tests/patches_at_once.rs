@@ -1,7 +1,3 @@
-//! Clients that change one row, document, node, edge or vector by its id at
-//! the same moment. A change that was confirmed is there in the end (B-998),
-//! and the row is there once (B-1065).
-
 use reddb_server::application::entity::{DeleteEntityInput, PatchEntityInput};
 use reddb_server::application::ports::RuntimeEntityPort;
 use reddb_server::storage::{EntityData, EntityId, MetadataValue};
@@ -10,7 +6,6 @@ use reddb_types::serde_json::from_str;
 use reddb_types::Value;
 use std::sync::Barrier;
 
-/// Every client has a field of its own, so no two changes exclude each other.
 const CLIENTS: usize = 8;
 const ROUNDS: i64 = 25;
 
@@ -23,13 +18,10 @@ fn number(value: Option<&Value>) -> i64 {
     }
 }
 
-/// `f0` to `f7`, with `each` for one of them.
 fn fields(each: impl Fn(usize) -> String) -> String {
     (0..CLIENTS).map(each).collect::<Vec<_>>().join(", ")
 }
 
-/// Runs `test` on a database in memory and on one with files, and `after` on
-/// each of them and after a restart. Both answer with what is wrong there.
 fn each_database(
     test: impl Fn(&RedDBRuntime, &str) -> Vec<String>,
     after: impl Fn(&RedDBRuntime, &str) -> Vec<String>,
@@ -49,7 +41,6 @@ fn each_database(
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
 }
 
-/// How many rows the table `t` has, by `COUNT(*)` and by reading them.
 fn count(runtime: &RedDBRuntime, place: &str, condition: &str, expected: usize) -> Vec<String> {
     let sql = "SELECT COUNT(*) AS n FROM t";
     let answer = runtime.execute_query(sql).expect(sql);
@@ -75,8 +66,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
 }
 
-/// Fills the collection `t`. The answer is the id of the first entity that
-/// `wanted` takes.
 fn fill(runtime: &RedDBRuntime, setup: &[String], wanted: fn(&EntityData) -> bool) -> EntityId {
     for sql in setup {
         run(runtime, sql);
@@ -98,7 +87,6 @@ fn patch(runtime: &RedDBRuntime, id: EntityId, payload: &str) -> Result<(), Stri
         .map_err(|error| format!("PATCH: {error}"))
 }
 
-/// An `UPDATE` that must find one entity.
 fn update(runtime: &RedDBRuntime, sql: &str) -> Result<(), String> {
     match runtime.execute_query(sql) {
         Ok(answer) if answer.affected_rows == 1 => Ok(()),
@@ -110,7 +98,6 @@ fn update(runtime: &RedDBRuntime, sql: &str) -> Result<(), String> {
     }
 }
 
-/// `f0` to `f7` of the row or document 1, or of one of its copies.
 fn read_sql(runtime: &RedDBRuntime, _: EntityId) -> Vec<i64> {
     let sql = format!("SELECT {} FROM t WHERE id = 1", fields(|i| format!("f{i}")));
     let answer = runtime.execute_query(&sql).expect(&sql);
@@ -119,7 +106,6 @@ fn read_sql(runtime: &RedDBRuntime, _: EntityId) -> Vec<i64> {
         .collect()
 }
 
-/// `f0` to `f7` of a node or an edge.
 fn read_properties(runtime: &RedDBRuntime, id: EntityId) -> Vec<i64> {
     let entity = runtime.get_collection_entity("t", id).expect("read");
     let entity = entity.expect("it is there");
@@ -133,7 +119,6 @@ fn read_properties(runtime: &RedDBRuntime, id: EntityId) -> Vec<i64> {
         .collect()
 }
 
-/// `f0` to `f7` in the metadata of a vector.
 fn read_metadata(runtime: &RedDBRuntime, id: EntityId) -> Vec<i64> {
     let metadata = runtime.db().store().get_metadata("t", id);
     let metadata = metadata.expect("metadata");
@@ -146,10 +131,6 @@ fn read_metadata(runtime: &RedDBRuntime, id: EntityId) -> Vec<i64> {
         .collect()
 }
 
-/// `change` runs for every client at the same moment, `ROUNDS` times. It gets
-/// the number of the client, a new value and the value of now for its field,
-/// and answers with the value that must be there after it. A change that was
-/// refused must not be there.
 fn check(
     runtime: &RedDBRuntime,
     place: &str,
@@ -259,8 +240,6 @@ fn alone(field: usize, value: i64) -> String {
     format!(r#"{{"f{field}": {value}}}"#)
 }
 
-/// A row or a document, changed by all clients with a `PATCH`. With `beside`
-/// every second client uses an `UPDATE`.
 fn rows(setup: Vec<String>, payload: fn(usize, i64) -> String, beside: bool) {
     let test = |runtime: &RedDBRuntime, place: &str| {
         let id = fill(runtime, &setup, is_row);
@@ -310,13 +289,10 @@ fn documents_beside_an_update() {
 #[derive(Clone, Copy)]
 enum Way {
     Patch,
-    /// `SET f1 = 100`
     Constant,
-    /// `SET f1 = f1 + 1`
     Increment,
 }
 
-/// The node `a` or the edge `E`. The clients take the two ways in turn.
 fn part_of_a_graph(edge: bool, ways: [Way; 2]) {
     let (wanted, target): (fn(&EntityData) -> bool, _) = if edge {
         (is_edge, ("EDGES", "E"))
@@ -400,8 +376,6 @@ fn vectors() {
     each_database(test, |_, _| Vec::new());
 }
 
-/// A `DELETE` by id beside three changes. A row that was removed stays away,
-/// and one that stays has every confirmed change.
 fn beside_a_delete(create: &str, insert: fn(i64) -> String, payload: fn(usize, i64) -> String) {
     let left = std::cell::Cell::new(0);
     let test = |runtime: &RedDBRuntime, place: &str| {

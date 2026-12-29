@@ -1,5 +1,3 @@
-//! Every statement here runs twice, with the reads through the index and
-//! without them. The rows, their order and the errors must be the same.
 use crate::runtime::execution_context::{clear_current_connection_id, set_current_connection_id};
 use crate::runtime::impl_core::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
@@ -10,7 +8,6 @@ use std::cell::Cell;
 
 thread_local! {
     pub(super) static OFF: Cell<bool> = const { Cell::new(false) };
-    /// Joins that read their large side through the index.
     pub(super) static READS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -36,13 +33,10 @@ fn answer(runtime: &RedDBRuntime, sql: &str, off: bool) -> (Answer, u64) {
     (answer, READS.get())
 }
 
-/// Returns the number of rows.
 fn check(runtime: &RedDBRuntime, sql: &str, uses_index: Option<bool>) -> usize {
     compare(runtime, sql, uses_index, false)
 }
 
-/// For a table with changed rows. A scan gives these in another place than an
-/// index does, in a query of one table too.
 fn check_in_any_order(runtime: &RedDBRuntime, sql: &str) -> usize {
     compare(runtime, sql, None, true)
 }
@@ -82,8 +76,6 @@ fn insert(runtime: &RedDBRuntime, into: &str, rows: impl Iterator<Item = String>
     }
 }
 
-/// 2,500 customers and 6,000 orders. Customer 7 has half of the orders, some
-/// orders have no customer, and customers from 300 on have none.
 fn shop() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -112,7 +104,6 @@ fn shop() -> RedDBRuntime {
             )
         }),
     );
-    // A row without a value for `note`.
     run(
         &runtime,
         "INSERT INTO customers (id, name, region) VALUES (9000, 'n42', 'r3')",
@@ -160,15 +151,11 @@ fn a_join_with_a_small_side_reads_the_other_table_through_its_index() {
         ("WHERE o.id IN (17, 18, 19) AND c.region = 'r3'", true),
         ("WHERE c.id = 42 ORDER BY o.total DESC LIMIT 5", true),
         ("WHERE c.id = 42 LIMIT 5", true),
-        // Half of the orders.
         ("WHERE c.id = 7", false),
-        // More than 1,000 customers.
         ("WHERE c.id > 200", false),
         ("", false),
-        // Not a comparison of one column with a value.
         ("WHERE c.id + 0 = 42", false),
         ("WHERE c.id = 42 OR o.id = 17", false),
-        // `orders` has a `note` too.
         ("WHERE c.note = 'x3'", false),
     ] {
         check(&runtime, &format!("{ONE} {rest}"), Some(uses_index));
@@ -190,23 +177,17 @@ fn every_kind_of_join_keeps_its_rows() {
         ("SELECT * FROM orders o LEFT JOIN customers c ON o.customer = c.id WHERE c.id = 42", false),
         ("SELECT * FROM customers c RIGHT JOIN orders o ON o.customer = c.id WHERE c.id = 42", false),
         ("SELECT * FROM orders o FULL JOIN customers c ON o.customer = c.id WHERE c.id = 42", false),
-        // A small table without conditions.
         ("SELECT * FROM picks p JOIN orders o ON o.customer = p.num", true),
         ("SELECT * FROM picks p LEFT JOIN orders o ON o.customer = p.num", true),
-        // Text through HASH, and whole numbers of two sizes.
         ("SELECT * FROM orders o JOIN customers c ON o.code = c.name WHERE c.id = 42", true),
         ("SELECT * FROM orders o JOIN customers c ON o.customer = c.big WHERE c.id IN (42, 45, 447)", true),
         ("SELECT * FROM customers c LEFT JOIN orders o ON o.customer = c.big WHERE c.id IN (42, 45, 447)", true),
         ("SELECT * FROM orders o JOIN customers c ON o.big = c.id WHERE c.id < 9", true),
-        // The same key twice on both sides, and one row without a key.
         ("SELECT * FROM orders o JOIN customers c ON o.customer = c.big WHERE c.id IN (42, 442, 45)", true),
         ("SELECT * FROM customers c LEFT JOIN orders o ON o.customer = c.big WHERE c.id IN (42, 442, 45)", true),
         ("SELECT * FROM orders o RIGHT JOIN customers c ON o.code = c.name WHERE c.id IN (42, 492, 942)", true),
-        // Two types.
         ("SELECT * FROM orders o JOIN customers c ON o.code = c.id WHERE c.id = 42", false),
-        // One table twice.
         ("SELECT a.id, b.id, b.total FROM orders a JOIN orders b ON a.customer = b.id WHERE a.id < 30", true),
-        // Only a qualified key of the inner join can narrow both reads.
         ("SELECT o.id, p.label FROM orders o JOIN customers c ON o.customer = c.id JOIN picks p ON p.num = c.id WHERE c.id = 105", true),
         ("SELECT o.id, p.label FROM orders o JOIN customers c ON o.customer = c.id JOIN picks p ON p.num = c.id WHERE c.id = 99999", true),
         ("SELECT o.id, p.label FROM orders o JOIN customers c ON o.customer = c.id JOIN picks p ON p.num = c.id WHERE p.num = 105", false),
@@ -219,7 +200,6 @@ fn every_kind_of_join_keeps_its_rows() {
         "SELECT c.region, COUNT(*) AS n, SUM(o.total) AS s FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id < 6 GROUP BY c.region ORDER BY c.region",
         "SELECT COUNT(*) AS n FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = 42",
         "SELECT DISTINCT c.region FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id < 6",
-        // Fails for the joined rows, and only for them.
         "SELECT o.id FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = 42 AND CAST(o.code AS INT) > 1",
         "SELECT o.id FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = 99999 AND CAST(o.code AS INT) > 1",
     ] {
@@ -316,14 +296,12 @@ fn a_transaction_sees_its_own_changes_and_others_do_not() {
         assert_eq!(check_in_any_order(&runtime, &sql), before);
         for change in [
             "INSERT INTO orders (id, customer, total) VALUES (9001, 42, 3), (9002, 42, 4), (9003, 320, 5), (9004, NULL, 6)",
-            // Order 1 comes to this customer, order 9002 leaves.
             "UPDATE orders SET customer = 42 WHERE id = 1",
             "UPDATE orders SET customer = 43 WHERE id = 9002",
         ] {
             run(&runtime, change);
         }
         assert_eq!(check_in_any_order(&runtime, &sql), before + 2, "{end}");
-        // Customer 320 had one row without an order, now one with an order.
         assert_eq!(check_in_any_order(&runtime, left), before_left + 2, "{end}");
         run(&runtime, "DELETE FROM orders WHERE id = 9001");
         assert_eq!(check_in_any_order(&runtime, &sql), before + 1, "{end}");
@@ -345,8 +323,6 @@ fn a_transaction_sees_its_own_changes_and_others_do_not() {
     }
 }
 
-/// The index no longer has the entries that an open transaction needs after
-/// somebody else changed the table. Then it reads the table.
 #[test]
 fn a_transaction_keeps_its_rows_when_others_change_the_table() {
     let runtime = shop();
@@ -357,7 +333,6 @@ fn a_transaction_keeps_its_rows_when_others_change_the_table() {
     run(&runtime, "BEGIN");
     assert_eq!(check(&runtime, &sql, Some(true)), before);
     set_current_connection_id(902);
-    // A change of another table leaves the index as it is.
     run(&runtime, "CREATE TABLE notes (id INT)");
     run(&runtime, "INSERT INTO notes (id) VALUES (1)");
     run(&runtime, "UPDATE notes SET id = 2 WHERE id = 1");
@@ -394,7 +369,6 @@ fn row_policies_and_masks_hold() {
     ] {
         run(&runtime, sql);
     }
-    // Both have cheap orders. Customer 22 is in region r0, customer 14 in r3.
     assert!(check(&runtime, &format!("{ONE} WHERE c.id = 22"), Some(true)) > 0);
     assert_eq!(check(&runtime, &format!("{ONE} WHERE c.id = 14"), None), 0);
     for sql in [
@@ -404,7 +378,6 @@ fn row_policies_and_masks_hold() {
     ] {
         check(&runtime, sql, Some(true));
     }
-    // A transaction's own rows are hidden too.
     set_current_connection_id(901);
     run(&runtime, "BEGIN");
     let seen = check_in_any_order(&runtime, &format!("{ONE} WHERE c.id = 22"));
@@ -418,7 +391,6 @@ fn row_policies_and_masks_hold() {
     }
     run(&runtime, "ROLLBACK");
     clear_current_connection_id();
-    // A policy with a subquery stays with the normal read.
     run(
         &runtime,
         "CREATE POLICY picked ON orders FOR SELECT USING (customer IN (SELECT num FROM picks))",
@@ -463,7 +435,6 @@ fn a_tenant_sees_its_own_rows_only() {
             "buyers (id, org, name)",
             (first..first + 1_500).map(|id| format!("({id}, '{org}', '{org}{id}')")),
         );
-        // Both tenants have bills for the same buyers.
         insert(
             &runtime,
             "bills (id, buyer, org)",

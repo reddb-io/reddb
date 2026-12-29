@@ -1,14 +1,3 @@
-//! Columnar-vs-row read benchmark (#943/#962, PRD #850 Phase 2).
-//!
-//! Reproducible gate harness measuring both decode paths on the same sealed
-//! columnar chunk workload. Baseline recorded by #943; optimised by #962.
-//!
-//! Run with:
-//!   cargo bench -p reddb-io-server --bench columnar_read_bench
-//!   cargo bench -p reddb-io-server --bench columnar_read_bench -- range-aggregates-50k
-//!
-//! Results feed docs/perf/2026-06-03-columnar-read.md.
-
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use reddb_server::storage::query::batch::column_batch_from_block;
 use reddb_server::storage::timeseries::chunk::{
@@ -19,9 +8,6 @@ use reddb_server::storage::timeseries::chunk::{
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-/// Seal a synthetic chunk of `n` rows: timestamps 1 ms apart starting at a
-/// realistic epoch, values cycling over a small range to reproduce the codec
-/// pattern (DoubleDelta+LZ4 for ts, Xor+LZ4 for values after #962).
 fn sealed_chunk(n: usize) -> Vec<u8> {
     let mut chunk = TimeSeriesChunk::with_max_points("cpu.idle", Default::default(), n.max(1));
     for i in 0..n {
@@ -39,7 +25,6 @@ fn sealed_chunk(n: usize) -> Vec<u8> {
 const CHUNK_SIZES: &[usize] = &[1_000, 10_000, 50_000];
 const GUARDED_RATIO_REPS: u32 = 16;
 
-/// Row-at-a-time path: `points_from_column_block` → `Vec<TimeSeriesPoint>`.
 fn bench_row_path(c: &mut Criterion) {
     let mut group = c.benchmark_group("columnar-read/row-path");
     group.sample_size(30);
@@ -56,7 +41,6 @@ fn bench_row_path(c: &mut Criterion) {
     group.finish();
 }
 
-/// Columnar batch path: `column_batch_from_block` → `ColumnBatch` (both cols).
 fn bench_columnar_path(c: &mut Criterion) {
     let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
     let mut group = c.benchmark_group("columnar-read/batch-path");
@@ -75,8 +59,6 @@ fn bench_columnar_path(c: &mut Criterion) {
     group.finish();
 }
 
-/// Projection pushdown: single-column scan (timestamp only).
-/// Isolates the codec+copy cost for one column vs both.
 fn bench_columnar_ts_only(c: &mut Criterion) {
     let projection = [COLUMNAR_TS_COLUMN_ID];
     let mut group = c.benchmark_group("columnar-read/batch-ts-only");
@@ -95,10 +77,6 @@ fn bench_columnar_ts_only(c: &mut Criterion) {
     group.finish();
 }
 
-/// Guarded lane for the projection read-win claim.
-///
-/// The row and projection paths are measured in one Criterion run, and the
-/// explicit ratio is derived from a paired timing pass over the same blocks.
 fn bench_projection_vs_row_guard(c: &mut Criterion) {
     let projection = [COLUMNAR_TS_COLUMN_ID];
     let mut group = c.benchmark_group("columnar-read/projection-vs-row-guard");
@@ -164,8 +142,6 @@ fn sealed_chunk_with_gap() -> Vec<u8> {
         .expect("seal columnar chunk")
 }
 
-/// Compare a full decode to index pruning when a time range falls entirely
-/// between two groups of granules in the same chunk.
 fn bench_range_gap(c: &mut Criterion) {
     let block = sealed_chunk_with_gap();
     let start = 25_000;
@@ -199,8 +175,6 @@ fn sum_points(points: &[TimeSeriesPoint]) -> Option<f64> {
     (!points.is_empty()).then(|| points.iter().map(|point| point.value).sum())
 }
 
-/// Time decoding and reducing the same block through either path. Each
-/// operation has its own baseline because COUNT can skip the value column.
 fn bench_range_aggregates(c: &mut Criterion) {
     let block = sealed_chunk_with_gap();
     let windows = [

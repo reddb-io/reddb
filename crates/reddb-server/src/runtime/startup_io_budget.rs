@@ -1,5 +1,3 @@
-//! Startup I/O must follow live roots, not the database file's logical extent.
-
 #![cfg(any(target_os = "linux", windows))]
 
 use crate::storage::engine::pager::measure_pager_read_bytes;
@@ -23,7 +21,6 @@ fn allocated_bytes(path: &std::path::Path) -> u64 {
     use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut high = 0u32;
-    // INVALID_FILE_SIZE is also a possible low word; clear and check the error.
     unsafe { SetLastError(0) };
     let low = unsafe { GetCompressedFileSizeW(path.as_ptr(), &mut high) };
     assert!(
@@ -43,8 +40,6 @@ fn make_sparse(file: &std::fs::File) {
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
     use windows_sys::Win32::System::IO::DeviceIoControl;
     let mut returned = 0u32;
-    // The live file handle belongs to the private test fixture. FSCTL_SET_SPARSE
-    // without input sets the sparse flag before extending the file.
     let success = unsafe {
         DeviceIoControl(
             file.as_raw_handle(),
@@ -83,7 +78,6 @@ fn process_read_bytes() -> u64 {
         GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
     };
     let mut counters = IO_COUNTERS::default();
-    // The pseudo-handle addresses this test process and counters is writable.
     let success = unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut counters) };
     assert_ne!(
         success,
@@ -142,15 +136,11 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
     seed.flush().expect("checkpoint startup fixture");
     drop(seed);
 
-    // The first disk-resident reopen may publish missing derived roots. Keep
-    // both measured opens on the same stable checkpoint generation.
     let prepared = RedDBRuntime::with_options(options.clone()).expect("prepare cold reopen");
     assert_eq!(count_rows(&prepared), "64");
     prepared.flush().expect("publish prepared roots");
     drop(prepared);
 
-    // A writable reopen can publish a new checkpoint on drop. Compare two
-    // copies of one generation, with both child processes opening first.
     let compact_path = path.with_file_name("compact.rdb");
     std::fs::copy(path, &compact_path).expect("copy prepared generation");
     let mut compact_options = options.clone();
@@ -181,8 +171,6 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
     let sparse_metadata = std::fs::metadata(&path).expect("sparse database metadata");
     let allocated_bytes_after = allocated_bytes(&path);
     assert_eq!(sparse_metadata.len(), LOGICAL_LEN_50_GIB);
-    // NTFS sparse ranges are accounted in compression units rather than the
-    // 4 KiB blocks reported by Linux filesystems.
     let allocation_margin = if cfg!(windows) { 64 * 1024 } else { 4096 };
     assert!(
         allocated_bytes_after <= allocated_bytes_before.saturating_add(allocation_margin),
@@ -328,8 +316,6 @@ fn embedded_startup_bounds_snapshot_reads() {
             .unwrap();
         eprintln!("embedded: read_only={read_only}, snapshot_bytes={snapshot_len}, read_bytes={bytes}, ready={ready:?}, first_result={first_result:?}");
         assert_eq!(count, "32");
-        // A writable boot durably replaces system keys in one batch,
-        // whose publication validates the existing snapshot once more.
         let snapshot_passes = if read_only { 1 } else { 2 };
         assert!(
             bytes <= snapshot_len * snapshot_passes + 2 * 1024 * 1024,
@@ -356,9 +342,6 @@ fn embedded_startup_bounds_snapshot_reads() {
                 )
                 .unwrap();
         }
-        // Keep the measured cold boots focused on steady-state startup I/O.
-        // Activating the result-cache snapshot format is a one-time migration
-        // that checkpoints the embedded file and has its own regressions.
         assert!(runtime.result_cache_snapshot().0.is_some());
         runtime.flush().unwrap();
     }

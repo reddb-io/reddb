@@ -2,15 +2,6 @@ use super::*;
 use crate::runtime::request_connection::RequestConnection;
 use std::sync::{Mutex, OnceLock};
 
-/// Issue #767 / S8 — context handed to streaming handlers so they can
-/// emit `stream.opened` / `stream.closed` audit events without
-/// re-deriving the principal or peeking back into the request headers.
-///
-/// `principal` is the stable label produced by [`principal_for`] (the
-/// same value used by the QPS quota gate and the capacity registry).
-/// `token` is the raw bearer string, retained so handlers can decide
-/// whether the bearer credential's expiry is shorter than the lease's
-/// snapshot-TTL deadline.
 pub(crate) struct StreamAuditCtx<'a> {
     pub principal: &'a str,
     pub token: Option<&'a str>,
@@ -24,8 +15,6 @@ fn extract_bearer(headers: &BTreeMap<String, String>) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
-/// Whether the HTTP request opts into per-request read-only enforcement via
-/// `X-RedDB-Read-Only: true` (`B-118a`).
 pub(crate) fn request_is_read_only(headers: &BTreeMap<String, String>) -> bool {
     let value = headers.get("x-reddb-read-only").or_else(|| {
         headers
@@ -42,10 +31,6 @@ pub(crate) fn request_is_read_only(headers: &BTreeMap<String, String>) -> bool {
         || raw.eq_ignore_ascii_case("yes")
 }
 
-/// Fail-closed route allowlist for HTTP requests carrying
-/// `X-RedDB-Read-Only: true`. Query endpoints (`/query`, `/query/stream`,
-/// `/sql`) additionally enforce `check_session_read_only_sql` via
-/// `SessionReadOnlyGuard` before storage or cluster routing.
 fn http_route_allowed_in_read_only(method: &str, path: &str) -> bool {
     if matches!(method, "GET" | "HEAD" | "OPTIONS") {
         return true;
@@ -81,11 +66,7 @@ fn http_route_allowed_in_read_only(method: &str, path: &str) -> bool {
         || path.ends_with("/query")
 }
 
-/// Route families and routes that answer without waiting for the replicas that the
-/// commit policy asks for. Every other route that is not a GET waits, so a new one
-/// that writes needs no mark.
 const ANSWERS_WITHOUT_REPLICAS: &[&str] = &[
-    // They change no data that replicas receive.
     "cache.",
     "geo.",
     "ai.ask",
@@ -95,18 +76,16 @@ const ANSWERS_WITHOUT_REPLICAS: &[&str] = &[
     "collections.clear_integrity_flag",
     "collections.trees.validate",
     "collections.similar",
-    "kv.dynamic.kv", // only `watch`; writes go to `/kvs/`
+    "kv.dynamic.kv",
     "collections.ivf.search",
     "vectors.cluster",
     "indexes.action",
     "serverless.",
     "physical.",
-    // They wait in their own code.
     "collections.rest",
     "prometheus.",
     "query.",
     "streams.",
-    // They do not write to a collection, or are commands for the whole server.
     "collections.drop",
     "config.",
     "graph.",
@@ -205,13 +184,6 @@ impl RedDBServer {
     ) -> io::Result<bool> {
         let request_path = Self::route_alias_target(&request.method, &request.path)
             .unwrap_or_else(|| request.path.clone());
-        // Two streaming dispatch paths share this entry:
-        //   * SSE for `ASK ... STREAM` queries (pre-existing).
-        //   * NDJSON for clients that opt in with
-        //     `Accept: application/x-ndjson` (issue #760).
-        // Both ride the same auth + quota gate below so the streaming
-        // surface inherits the non-streaming /query authorisation
-        // model unchanged.
         let is_query_post = matches!(
             (request.method.as_str(), request_path.as_str()),
             ("POST", "/query")
@@ -220,11 +192,6 @@ impl RedDBServer {
             (request.method.as_str(), request_path.as_str()),
             ("POST", "/streams/input")
         ) && content_type_is_ndjson(&request.headers);
-        // Issue #805 / #750 — the dedicated read-only SELECT streaming
-        // route. Unlike `/query` (which only streams when the client
-        // opts in via an NDJSON Accept header or an ASK STREAM body),
-        // `/query/stream` is inherently a streaming endpoint: any POST
-        // to it streams NDJSON, so no content negotiation is needed.
         let is_select_stream_post = matches!(
             (request.method.as_str(), request_path.as_str()),
             ("POST", "/query/stream")
@@ -257,8 +224,6 @@ impl RedDBServer {
             }
         };
 
-        // See `dispatch_route`: streaming statements need the caller's
-        // identity installed for the privilege / RLS gates too.
         let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
             resolved_caller.map(|caller| (caller.id, caller.role)),
             self.auth_store
@@ -318,28 +283,12 @@ impl RedDBServer {
             }
             crate::runtime::quota_bucket::QuotaOutcome::Granted
             | crate::runtime::quota_bucket::QuotaOutcome::NotConfigured => {
-                // SSE wins precedence when both an ASK STREAM body and
-                // an NDJSON Accept header are present — ASK STREAM is
-                // the long-standing surface; NDJSON is opt-in for
-                // ordinary SELECTs.
                 let bearer = extract_bearer(&request.headers);
                 let audit_ctx = StreamAuditCtx {
                     principal: &principal,
                     token: bearer,
                 };
                 if is_select_stream_post {
-                    // Issue #805 / #750 — read-only SELECT streaming.
-                    // Rides the same auth + quota gate above; the
-                    // handler owns the read-only gate, descriptor-first
-                    // framing, and chunked NDJSON body. Lease/audit/
-                    // capacity plumbing is deferred to #750 siblings, so
-                    // this branch does not acquire a capacity guard.
-                    //
-                    // Issue #807 / 750c — the cursor registry scopes each
-                    // entry to the requesting `(tenant, principal)`, so the
-                    // handler needs both here. `principal` is the same label
-                    // the quota gate used above; `tenant` is resolved from
-                    // the request headers.
                     let tenant = self.stream_tenant_for(&request.headers);
                     self.handle_query_select_stream(
                         request.body.clone(),
@@ -387,13 +336,6 @@ impl RedDBServer {
                         }
                     }
                 } else {
-                    // Issue #761 / S2 — capacity guard. Caps are read
-                    // from `red.config` at OpenStream so subsequent
-                    // KV mutations apply to future acquisitions only.
-                    // The RAII guard is held for the duration of the
-                    // handler call so success / mid-stream error /
-                    // snapshot expiry / panic unwind all release the
-                    // slot through Drop.
                     let cfg = match crate::server::output_stream::StreamConfig::load(&self.runtime)
                     {
                         Ok(config) => config,
@@ -431,12 +373,6 @@ impl RedDBServer {
         }
     }
 
-    /// Whether a parsed request would be handled by the streaming
-    /// dispatch path ([`Self::try_route_streaming`]). The async axum edge
-    /// (issue #931) calls this *before* dispatch to decide whether to
-    /// bridge the response as a chunked/SSE stream or as a single
-    /// buffered body — the detection here must stay in lock-step with the
-    /// guards at the top of `try_route_streaming`.
     pub(crate) fn is_streaming_request(&self, request: &HttpRequest) -> bool {
         let request_path = Self::route_alias_target(&request.method, &request.path)
             .unwrap_or_else(|| request.path.clone());
@@ -460,9 +396,6 @@ impl RedDBServer {
         is_sse || is_ndjson || is_input_stream_post || is_select_stream_post
     }
 
-    /// ASK STREAM performs remote/model I/O while emitting SSE callbacks.
-    /// It remains bounded by HTTP request/principal admission rather than
-    /// holding a scarce synchronous-engine slot for a slow network consumer.
     pub(crate) fn streaming_request_uses_execution_admission(&self, request: &HttpRequest) -> bool {
         self.is_streaming_request(request) && !is_stream_ask_query_body(&request.body)
     }
@@ -475,10 +408,6 @@ impl RedDBServer {
             && super::request_body::is_trivial_scalar_query(&request.body)
     }
 
-    /// Issue #807 / 750c — resolve the tenant a `/query/stream` request runs
-    /// under so a minted cursor can be scoped to it. A tenant-qualified
-    /// credential is authoritative; only platform or anonymous callers may
-    /// select an explicit header tenant.
     pub(crate) fn stream_tenant_for(&self, headers: &BTreeMap<String, String>) -> String {
         if let Some(tenant) = super::handlers_auth::resolve_auth_caller(self, headers)
             .and_then(|caller| caller.id.tenant)
@@ -493,13 +422,6 @@ impl RedDBServer {
             .unwrap_or_else(|| "default".to_string())
     }
 
-    /// Dispatch one HTTP request and record its method/route/status into
-    /// the operational telemetry counter (`reddb_http_requests_total`,
-    /// issue #1239). The label normalization folds the raw path to its
-    /// matched route *template* (or `__unmatched__`) so high-cardinality
-    /// paths/ids/query strings never become labels; the status is folded to
-    /// its class. Recording wraps the full dispatch so gate rejections
-    /// (401/404/405/429) are counted too — every handled request increments.
     pub(crate) fn route(&self, request: HttpRequest) -> HttpResponse {
         let method_label = http_request_metrics::method_label(&request.method);
         let route_label = self.http_metric_route_label(&request.method, &request.path);
@@ -522,12 +444,6 @@ impl RedDBServer {
         response
     }
 
-    /// Normalize `(method, path)` to a bounded static route label: the
-    /// matched catalog route *template* (e.g. `/catalog/collections/:name`),
-    /// or the reserved `__unmatched__` bucket. Alias paths are resolved to
-    /// their canonical template first so an alias and its canonical share
-    /// one label. This is the only place raw paths are inspected, and the
-    /// output is always one of the static route patterns — never the path.
     fn http_metric_route_label(&self, method: &str, path: &str) -> &'static str {
         let Some(method) = route_catalog::RouteMethod::from_http_method(method) else {
             return http_request_metrics::UNMATCHED_ROUTE;
@@ -551,11 +467,6 @@ impl RedDBServer {
             body,
         } = request;
 
-        // CORS preflight. Browsers send `OPTIONS` with no credentials
-        // before a cross-origin request; it must be answered *before*
-        // auth/surface checks (a 401/404 on preflight would block the
-        // real request). 204 + the permissive `Access-Control-*` headers
-        // that ride on every response (see `HttpResponse::write_to`).
         if method == "OPTIONS" {
             return HttpResponse {
                 status: 204,
@@ -565,10 +476,6 @@ impl RedDBServer {
             };
         }
 
-        // PLAN.md Phase 6.2 — endpoint segregation. Listeners bound
-        // to the dedicated admin / metrics ports refuse paths
-        // outside their surface so accidentally exposing them does
-        // not leak the rest of the API.
         if !self.surface_allows(&method, &path) {
             return json_error(404, "not found on this listener");
         }
@@ -578,10 +485,6 @@ impl RedDBServer {
             Err(response) => return response,
         };
 
-        // Scope the runtime's thread-local identity (principal, role,
-        // tenant) to this request so the privilege / column-policy / RLS
-        // gates see who is calling. Reuses the caller resolved during
-        // authorization instead of validating the bearer/JWT a second time.
         let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
             resolved_caller.map(|caller| (caller.id, caller.role)),
             self.auth_store
@@ -599,8 +502,6 @@ impl RedDBServer {
             );
         }
 
-        // PLAN.md Phase 4.4 — per-caller QPS quota. Health probes
-        // skip the gate so probes never trip 429 on a hot instance.
         if !self.discovered_route_uses_middleware(
             &method,
             &path,
@@ -635,8 +536,6 @@ impl RedDBServer {
             return deny;
         }
 
-        // One catalog lookup serves both the handler dispatch and the
-        // canonical-404 decision below.
         let matched = Self::discovered_route(&method, &path);
         if let Some(matched) = &matched {
             let request = route_catalog::RouteRequest {
@@ -654,16 +553,10 @@ impl RedDBServer {
         if Self::discovered_route_method_not_allowed(&method, &path) {
             return json_error(405, "method not allowed");
         }
-        // A cataloged path whose handler declined (returned `None`) is a
-        // canonical 404 — it must not fall through to the UI bundle surface.
         if matched.is_some() {
             return json_error(404, "not found");
         }
 
-        // `red server --ui` (#1047, ADR 0051): no catalog route matched —
-        // fall back to the static bundle surface. This runs last so a bundle
-        // asset can never shadow a real endpoint; a missing asset returns
-        // `None` and we drop to the canonical 404 below.
         if method == "GET" {
             if let Some(ui_dir) = self.ui_dir() {
                 if let Some(response) = crate::server::ui_static::serve_bundle_asset(ui_dir, &path)
@@ -687,10 +580,6 @@ impl RedDBServer {
             .map_err(|err| json_error(400, err.to_string()))
     }
 
-    /// Buffered dispatch: invoke the handler the matched command declared.
-    /// The catalog is the only routing table — there is no id-keyed match
-    /// here, so a route can only be reached through the handler its own
-    /// declaration binds.
     fn route_discovered_buffered(
         &self,
         request: &route_catalog::RouteRequest<'_>,
@@ -715,9 +604,6 @@ impl RedDBServer {
             })
     }
 
-    /// Routing 3/3 (#1643) — `/config/{key.path}` GET/PUT/DELETE. Re-runs the
-    /// legacy `strip_prefix("/config/")` parse so multi-segment keys and the
-    /// bare-`/config` fall-through (→ canonical 404) are preserved.
     pub(crate) fn handle_config_key_route(
         &self,
         method: &str,
@@ -736,11 +622,6 @@ impl RedDBServer {
         })
     }
 
-    /// Routing 3/3 (#1643) — the KV collection surface. Re-runs the legacy
-    /// helper parsing (percent-decode, multi-segment keys, `/kv/` vs `/kvs/`
-    /// watch alias) in the same order the legacy matcher used, returning
-    /// `None` when none of the shapes match so the caller falls through to
-    /// the canonical 404.
     pub(crate) fn handle_collection_kv_route(
         &self,
         method: &str,
@@ -801,10 +682,6 @@ impl RedDBServer {
         None
     }
 
-    /// Routing 3/3 (#1643) — index lifecycle actions
-    /// (`POST /indexes/:name/:action`). Non-POST methods and unknown actions
-    /// return `None` so the caller falls through to the canonical 404, exactly
-    /// as the legacy `if method == "POST"` guard did.
     pub(crate) fn handle_index_action_route(
         &self,
         method: &str,
@@ -875,8 +752,6 @@ impl RedDBServer {
         let matched = Self::discovered_route(method, path)?;
         for middleware in matched.spec.middlewares {
             if let route_catalog::RouteMiddleware::OpsPolicy(action) = *middleware {
-                // The administrator token belongs to no user, so no policy can
-                // allow it. Where it is asked for, it is enough.
                 if takes_admin_token(path)
                     && read_admin_token().is_some_and(|expected| presents_token(headers, &expected))
                 {
@@ -915,11 +790,6 @@ impl RedDBServer {
         }
     }
 
-    /// PLAN.md Phase 6.2 — return whether `path` is reachable on
-    /// this listener given its `ServerSurface` (Public / AdminOnly /
-    /// MetricsOnly). Cataloged routes use their declared listener
-    /// surfaces; legacy routes keep the old path-prefix fallback until
-    /// their families migrate.
     fn surface_allows(&self, method: &str, path: &str) -> bool {
         if let Some(matched) = Self::discovered_route(method, path) {
             return matched.spec.surfaces.contains(&self.listener_surface());
@@ -940,21 +810,11 @@ impl RedDBServer {
         }
     }
 
-    /// Pre-IAM HTTP authorization: the catalog supplies the route's auth
-    /// class and the decision is made from the presented HTTP credentials
-    /// alone. `CommandAuthorizer` / `IamCommandPolicyEngine` are deliberately
-    /// *not* engaged here — routing HTTP through the policy engine is a
-    /// behavior change owned by a later slice of Spec #2109, and wiring it in
-    /// nominally would only cost a per-request principal hash and context
-    /// build whose result is discarded.
     fn is_authorized(&self, method: &str, path: &str, headers: &BTreeMap<String, String>) -> bool {
         self.authorize_and_resolve_caller(method, path, headers)
             .is_ok()
     }
 
-    /// Authorize an HTTP request and return the resolved `AuthCaller` in a
-    /// single pass, avoiding duplicate JWT signature verification or
-    /// `AuthStore` lookups on every authenticated request.
     fn authorize_and_resolve_caller(
         &self,
         method: &str,
@@ -1144,7 +1004,6 @@ impl RedDBServer {
         }
     }
 
-    /// The same question that gRPC asks before a command that writes.
     fn may_run_command(
         &self,
         caller: &crate::server::handlers_auth::AuthCaller,
@@ -1179,10 +1038,6 @@ impl RedDBServer {
     }
 }
 
-/// POST requests that a user with the role `read` may send, as over gRPC. A
-/// search only reads. For a statement the engine checks the role and the rights
-/// of the caller, whichever way it came in. A password change asks for the old
-/// password, and for more than this role when it is about another user.
 const OPEN_TO_READERS: &[&str] = &[
     "query.execute",
     "query.explain",
@@ -1256,23 +1111,12 @@ fn resolve_bearer_caller(
     }
 }
 
-/// Outcome of resolving a bearer token. Distinguishes a hard reject
-/// (signature/issuer/expiry failure) from "no match in any store"
-/// because the audit log treats them differently.
 pub(crate) enum BearerOutcome {
     Valid(crate::auth::Role),
-    /// JWT-shaped + OAuth validator rejected (issuer mismatch, expired,
-    /// bad signature, audience mismatch). Keep distinct so callers can
-    /// surface `WWW-Authenticate: Bearer error="invalid_token"`.
     Invalid,
-    /// Neither the OAuth validator nor the AuthStore recognized the
-    /// token. 401 with a generic error.
     NoMatch,
 }
 
-/// Returns true when `token` is shaped like a compact JWT
-/// (`header.payload.signature` with three base64url segments).
-/// Cheap structural check — does NOT validate the signature.
 pub(crate) fn looks_like_jwt(token: &str) -> bool {
     let mut parts = token.split('.');
     let (Some(h), Some(p), Some(s)) = (parts.next(), parts.next(), parts.next()) else {
@@ -1292,12 +1136,6 @@ pub(crate) fn looks_like_jwt(token: &str) -> bool {
     valid_b64url(h) && valid_b64url(p) && valid_b64url(s)
 }
 
-/// Bearer-token resolution shared by `is_authorized` and the
-/// `/auth/whoami` handler. Tries OAuth JWT validation first when the
-/// token has JWT shape AND the runtime has an `OAuthValidator`
-/// configured; falls back to `AuthStore::validate_token` for opaque
-/// tokens (API keys, session tokens) and JWT-shaped tokens when no
-/// validator is wired.
 pub(crate) fn resolve_bearer_role(
     token: &str,
     runtime: &crate::runtime::RedDBRuntime,
@@ -1308,9 +1146,6 @@ pub(crate) fn resolve_bearer_role(
         if let Some(validator) = runtime.oauth_validator() {
             match crate::wire::redwire::auth::validate_oauth_jwt(&validator, token) {
                 Ok((username, role)) => {
-                    // F-04: `username` is a JWT-claim string in the
-                    // federated case, attacker-influenceable. Strip
-                    // CR/LF/control bytes through the LogField escaper.
                     tracing::info!(
                         target: "reddb::http_auth",
                         method = "oauth_jwt",
@@ -1321,7 +1156,6 @@ pub(crate) fn resolve_bearer_role(
                     return BearerOutcome::Valid(role);
                 }
                 Err(reason) => {
-                    // F-04: `reason` quotes parts of the token; sanitize.
                     tracing::warn!(
                         target: "reddb::http_auth",
                         method = "oauth_jwt",
@@ -1333,9 +1167,6 @@ pub(crate) fn resolve_bearer_role(
                 }
             }
         }
-        // JWT-shaped but no validator: fall through to AuthStore. This
-        // matches the behaviour where an operator hands out long-lived
-        // base64-segmented API keys that happen to look like JWTs.
     }
     let Some(auth_store) = auth_store else {
         return BearerOutcome::NoMatch;
@@ -1359,13 +1190,6 @@ fn token_fingerprint(token: &str) -> String {
     crate::utils::to_hex_prefix(&digest, 8)
 }
 
-// Chain-integrity + capacity-audit handlers (relocated in routing 3/3,
-// #1643) so they sit with their handler siblings above the test module
-// rather than below it.
-/// Issue #524 — `GET /collections/:name/chain-tip`. Returns the cached chain
-/// tip JSON. 404 when the collection is not a `KIND blockchain` or has no
-/// rows yet (the engine guarantees a genesis row on creation, so the 404
-/// branch effectively means "wrong kind / collection absent").
 pub(crate) fn handle_chain_tip(
     runtime: &crate::runtime::RedDBRuntime,
     collection: &str,
@@ -1405,14 +1229,10 @@ pub(crate) fn handle_chain_tip(
     json_response(200, crate::json::Value::Object(obj))
 }
 
-/// Issue #525 — admin-token gate for verify-chain + clear-integrity endpoints.
-/// When `RED_ADMIN_TOKEN` is unset the endpoints stay open (dev installs).
-/// When set, callers must present a matching `Authorization: Bearer <token>`.
 pub(crate) fn admin_token_ok(headers: &BTreeMap<String, String>) -> bool {
     read_admin_token().is_none_or(|expected| presents_token(headers, &expected))
 }
 
-/// Whether the request has this bearer token.
 fn presents_token(headers: &BTreeMap<String, String>, expected: &str) -> bool {
     let presented = headers
         .get("authorization")
@@ -1421,12 +1241,10 @@ fn presents_token(headers: &BTreeMap<String, String>, expected: &str) -> bool {
     crate::crypto::constant_time_eq(presented.as_bytes(), expected.as_bytes())
 }
 
-/// Paths that only the administrator token opens once `RED_ADMIN_TOKEN` is set.
 fn takes_admin_token(path: &str) -> bool {
     path.starts_with("/admin/") || path == "/metrics"
 }
 
-/// Issue #525 — `POST /collections/:name/verify-chain`.
 pub(crate) fn handle_verify_chain(
     runtime: &crate::runtime::RedDBRuntime,
     collection: &str,
@@ -1462,7 +1280,6 @@ pub(crate) fn handle_verify_chain(
     json_response(200, crate::json::Value::Object(obj))
 }
 
-/// Issue #525 — `POST /collections/:name/clear-integrity-flag`.
 pub(crate) fn handle_clear_integrity_flag(
     runtime: &crate::runtime::RedDBRuntime,
     collection: &str,
@@ -1491,10 +1308,6 @@ pub(crate) fn handle_clear_integrity_flag(
     json_response(200, crate::json::Value::Object(obj))
 }
 
-/// Issue #767 / S8 — record a `stream.closed { reason: capacity_refused }`
-/// audit event whenever the capacity guard refuses an open. The brief
-/// requires audit coverage of every state transition; capacity_refused
-/// is the only one that never produces a lease handle.
 fn emit_capacity_refused_audit(
     runtime: &crate::runtime::RedDBRuntime,
     principal: &str,
@@ -1555,8 +1368,6 @@ mod tests {
         }
     }
 
-    /// An empty `token` sends no credentials: the anonymous caller of a
-    /// server with auth enabled but not required.
     fn request_with_bearer(method: &str, path: &str, body: Vec<u8>, token: &str) -> HttpRequest {
         let mut request = request_with(method, path, body);
         if !token.is_empty() {
@@ -1830,8 +1641,6 @@ mod tests {
         let allowed = b108_http(&server, Some(&reader), "GET", &status_path, "");
         assert_eq!(allowed.0, 200);
         assert!(allowed.1.contains("87654"), "{allowed:?}");
-        // Counters change rows of the embedded API. They refuse the row created
-        // over HTTP, because its amounts would be lost (B-359).
         let counter_row = |runtime: &RedDBRuntime, collection: &str| {
             let fields = vec![("balance", reddb_types::Value::Integer(1))];
             let row = runtime.db().row(collection, fields).save();
@@ -2407,9 +2216,6 @@ mod tests {
     #[test]
     fn operator_read_surfaces_never_answer_anonymous_callers() {
         let (server, store) = server_with_open_store();
-        // `require_auth = false` opens the data plane; the operator plane
-        // (cluster status, replication status, topology) still needs a
-        // credential.
         for path in [
             "/cluster/status",
             "/replication/status",
@@ -2435,7 +2241,6 @@ mod tests {
         assert_ne!(response.status, 403);
     }
 
-    /// Counts every auth event the store hands to the ledger.
     #[derive(Default)]
     struct CountingLedger(std::sync::atomic::AtomicU64);
 
@@ -2513,7 +2318,6 @@ mod tests {
         let clock = ManualClock::new();
         store.set_login_rate_limiter(login_limiter((2, 0.5), (0, 0.0), clock.clone()));
 
-        // Successful and failed attempts both spend a token.
         assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
         assert_eq!(server.route(login_request("svc", "bad", None)).status, 401);
         let hashes = store.password_verification_count();
@@ -2538,11 +2342,9 @@ mod tests {
             Some(2.0)
         );
         assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(false));
-        // Neither an Argon2 verification nor a ledger append ran.
         assert_eq!(store.password_verification_count(), hashes);
         assert_eq!(ledger.0.load(std::sync::atomic::Ordering::SeqCst), events);
 
-        // The bucket refills: one token after 2 s at 0.5/s, never a ban.
         clock.advance(std::time::Duration::from_secs(2));
         assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
         assert_eq!(server.route(login_request("svc", "pw", None)).status, 429);
@@ -2557,8 +2359,6 @@ mod tests {
         assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"source\"} 0"));
     }
 
-    /// A physical `red_config` collection is no longer migrated; `/metrics`
-    /// names it so an operator can alert and upgrade through 1.51.5.
     #[test]
     fn metrics_report_retired_red_config_collection() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -2574,7 +2374,6 @@ mod tests {
             .contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 1"));
     }
 
-    /// The answer was 200, but the mode of the durability did not change.
     #[test]
     fn a_durability_set_over_http_counts() {
         use crate::api::DurabilityMode::{Async, Strict, WalDurableGrouped};
@@ -2633,9 +2432,6 @@ mod tests {
         assert_eq!(mode, Async, "after a restart");
     }
 
-    /// Security review: the HTTP config API, the keyed `PUT CONFIG
-    /// red.config` surface and SQL must all refuse a non-admin on the
-    /// admin-only namespaces, key by key, and accept an admin.
     #[test]
     fn review_config_write_matrix() {
         let (server, store) = server_with_open_store();
@@ -2707,8 +2503,6 @@ mod tests {
                 ),
                 &format!("PUT /v1/config/red.config as {who}"),
             );
-            // (The keyed CONFIG surface cannot name a dotted red.config key;
-            // its gate is covered in the `impl_login_protection` tests.)
             for sql in [
                 "SET CONFIG backup.destination = 'x'",
                 "SET CONFIG auth.login.principal.burst = 0",
@@ -2729,25 +2523,19 @@ mod tests {
             .get_config("backup.destination")
             .is_none());
 
-        // An anonymous caller writes no config at all, not even an ordinary
-        // key a write role may set.
         assert_eq!(
             call("PUT", "/config/durability.mode", r#"{"value":"sync"}"#, "").0,
             403
         );
-        // Ordinary keys stay writable by a write role. How safe the saved rows
-        // of everyone are is up to an administrator.
         for (key, status) in [("app.flag", 200), ("durability.mode", 403)] {
             let path = format!("/config/{key}");
             let response = call("PUT", &path, r#"{"value":"sync"}"#, &writer);
             assert_eq!(response.0, status, "PUT {path} as writer: {response:?}");
         }
 
-        // An admin passes every gate, on every path.
         for key in &sensitive[..7] {
             let path = format!("/config/{key}");
             let response = call("PUT", &path, r#"{"value":"x"}"#, &boss);
-            // Only an option of the server can require a login.
             let status = match *key {
                 "auth.require_auth" => 400,
                 _ => 200,
@@ -2756,7 +2544,6 @@ mod tests {
         }
         let import = r#"{"config":{"backup":{"destination":"s3://ok"}}}"#;
         assert_eq!(call("POST", "/config", import, &boss).0, 200);
-        // Login keys keep their bounds, whatever the case of the key.
         assert_eq!(
             call(
                 "PUT",
@@ -2772,8 +2559,6 @@ mod tests {
         assert_eq!(response.0, 200, "{response:?}");
         assert_eq!(store.login_rate_limiter().config().principal.burst, 7);
 
-        // Reads keep the SHOW CONFIG gate (any authenticated role under
-        // legacy RBAC).
         assert_eq!(call("GET", "/config", "", &reader).0, 200);
         assert_eq!(
             call("GET", "/config/backup.destination", "", &reader).0,
@@ -2781,12 +2566,6 @@ mod tests {
         );
     }
 
-    /// Second review of #3284 (residual paths), inverted: generic rows,
-    /// scan, KV listings and SQL never expose or change red.config for a
-    /// non-admin, and the retired `red_config` name never reaches it. The
-    /// store is read directly.
-    /// A response body with the request's own echo (`query`, `explanation`)
-    /// removed, so a leak check only sees data the server returned.
     fn without_query_echo(body: &[u8]) -> String {
         fn strip(value: &mut JsonValue) {
             match value {
@@ -2809,17 +2588,8 @@ mod tests {
         }
     }
 
-    /// Final review of #3284, ported inverted: no SQL form (joins, CTEs,
-    /// unions, scalar subqueries, inline `CONFIG()` / `$config` / `KV()`,
-    /// views, EXPLAIN, `FROM any`), no REST/CDC/export/search surface leaks a
-    /// sensitive `red.config` value to a non-admin, nothing writes it, the
-    /// retired `red_config` name is reserved even for an admin, and a physical
-    /// `red_config` left by an old store is unreachable and untouched.
     #[test]
     fn review_3284c_final_probe() {
-        // The server runs requests on 8 MiB threads. Debug builds give the
-        // SQL parser ~0.8 MiB frames, so `CREATE VIEW ... AS SELECT` (two
-        // bounded parser levels) does not fit the 2 MiB test thread.
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(review_3284c_final_probe_body)
@@ -2889,7 +2659,6 @@ mod tests {
             &boss,
         );
         assert_eq!(inserted.0, 200, "{inserted:?}");
-        // The admin still reads its own config inline.
         let admin_inline = sql("SELECT CONFIG('secret.api_key') AS v", &boss);
         assert!(admin_inline.1, "admin inline CONFIG(): {admin_inline:?}");
         let before = server.runtime.db().store().get_config("backup.destination");
@@ -3021,8 +2790,6 @@ mod tests {
             "no surface may write red.config"
         );
 
-        // A physical retired `red_config` (an upgrade that skipped 1.51.5):
-        // unreachable under that name and left untouched, even by an admin.
         st.create_collection("red_config").unwrap();
         for (who, tok) in [
             ("admin", &boss),
@@ -3059,8 +2826,6 @@ mod tests {
         assert_eq!(st.get_collection("red_config").unwrap().count(), 0);
     }
 
-    /// A unique secret planted in `red.config` is never returned or scored
-    /// for a non-admin by any search surface, while an admin still finds it.
     #[test]
     fn search_surfaces_never_return_red_config_to_non_admins() {
         let (server, store) = server_with_open_store();
@@ -3119,8 +2884,6 @@ mod tests {
                 );
             }
         }
-        // An explicit system scope is empty for a non-admin: no fallback to a
-        // whole-database scan.
         let (_, scoped) = call(
             "POST",
             "/text/search",
@@ -3128,7 +2891,6 @@ mod tests {
             &writer,
         );
         assert!(scoped.contains("\"scanned\":0"), "{scoped}");
-        // Runtime entry points for an anonymous request on this server.
         {
             let _anonymous =
                 super::super::request_identity::RequestIdentityGuard::install_request(None, true);
@@ -3152,9 +2914,7 @@ mod tests {
                 "anonymous FROM any surfaced red.config"
             );
         }
-        // Internal/embedded work (no identity, no anonymous mark) is trusted.
         assert!(crate::runtime::execution_context::current_caller_is_privileged());
-        // Runtime entry points, with the writer identity installed.
         {
             let _identity = super::super::request_identity::RequestIdentityGuard::install(Some((
                 crate::auth::UserId::platform("writer"),
@@ -3220,7 +2980,6 @@ mod tests {
                 .unwrap_or_default();
             assert!(!any.contains(SECRET), "FROM any surfaced red.config");
         }
-        // The admin still searches its system collections.
         let (_, admin_text) = call(
             "POST",
             "/text/search",
@@ -3233,12 +2992,6 @@ mod tests {
         );
     }
 
-    /// Review of #3284 round 4, ported inverted: on a server with auth
-    /// enabled but not required, neither an authenticated writer nor an
-    /// anonymous caller reads a secret through any inline resolver form
-    /// (case, whitespace, prefix, expression, view, CTE, bound parameter),
-    /// red.config counts, `FROM any`, config listings or any search surface,
-    /// and the anonymous caller writes no config through any path.
     #[test]
     fn review_3284d_inline_and_search_probe() {
         std::thread::Builder::new()
@@ -3395,7 +3148,6 @@ mod tests {
                 assert!(!leak, "{who} SQL {q} leaked ({status}): {text}");
             }
         }
-        // The anonymous caller writes no config through any path.
         let before = server.runtime.db().store().get_config("backup.destination");
         for (m, p, b) in [
             ("PUT", "/config/backup.destination", r#"{"value":"evil"}"#),
@@ -3479,8 +3231,6 @@ mod tests {
             .0,
             200
         );
-        // The admin passes the config gate (the vault may still refuse in
-        // this harness); the writer does not.
         let credentials = r#"{"provider":"openai","api_key":"sk-test-123"}"#;
         assert_ne!(call("POST", "/ai/credentials", credentials, &boss).0, 403);
         assert_eq!(call("POST", "/ai/credentials", credentials, &writer).0, 403);
@@ -3592,22 +3342,16 @@ mod tests {
             st.get_config("secret.api_key"),
             Some(reddb_types::Value::text("s3cr3t"))
         );
-        // An admin may still read the system collection generically.
         let (status, _, text) = call("GET", "/collections/red.config/scan", "", &boss);
         assert_eq!(status, 200, "{text}");
-        // ...but never through the retired name.
         assert_eq!(
             call("GET", "/collections/red_config/scan", "", &boss).0,
             403
         );
     }
 
-    /// The stored config names the collections of every tenant. An
-    /// administrator of one tenant gets it from no read, with policies or
-    /// without, and keeps the config commands.
     #[test]
     fn a_tenant_administrator_does_not_read_the_stored_config() {
-        // The parser needs the 8 MiB stack that request threads have.
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
@@ -3687,7 +3431,6 @@ mod tests {
         ];
         for query in queries {
             let (_, text) = sql(query, &boss);
-            // The control: the platform administrator sees the names.
             assert!(
                 text.to_lowercase().contains("zzhid"),
                 "{policies} boss {query}: {text}"
@@ -3718,9 +3461,6 @@ mod tests {
         }
     }
 
-    /// Every route that names a collection refuses red.config (and the
-    /// retired `red_config`) to everyone but a platform administrator, so a
-    /// route added later needs the same check.
     #[test]
     fn every_collection_route_refuses_red_config_to_non_admins() {
         let (server, store) = server_with_open_store();
@@ -3755,9 +3495,6 @@ mod tests {
                 patterns.push((alias.method, alias.pattern));
             }
         }
-        // Routes whose path carries a collection name: a `:collection`
-        // parameter, or a placeholder under a `collections/` prefix, or the
-        // KV / REST-publication wildcards.
         let names_collection = |pattern: &str| {
             let under_collections = pattern.starts_with("/collections/")
                 || pattern.starts_with("/v1/collections/")
@@ -3785,7 +3522,6 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
                     .join("/");
-                // `/v1/kv/*`-style wildcards carry the collection inside.
                 let path = path.replace(
                     &format!("{collection}/secret.api_key/secret.api_key"),
                     &format!("{collection}/secret.api_key"),
@@ -3812,7 +3548,6 @@ mod tests {
                         assert!(!text.contains("s3cr3t"), "{who} {method} {path}: {text}");
                         checked += 1;
                     }
-                    // Writes are refused to admins too; the retired name always.
                     if *method != "GET" || collection == "red_config" {
                         let mut request =
                             request_with_bearer(method, &path, body.as_bytes().to_vec(), &boss);
@@ -3833,10 +3568,6 @@ mod tests {
         );
     }
 
-    /// Security review of #3284: every surface that can reach red.config
-    /// (the config API, the KV surfaces under any spelling, keyed CONFIG,
-    /// SQL) refuses a non-admin on the sensitive namespaces, and reads
-    /// redact their values. The store is read directly at the end.
     #[test]
     fn review_3284_red_config_write_bypass_matrix() {
         let (server, store) = server_with_open_store();
@@ -3962,15 +3693,12 @@ mod tests {
                 "writer SQL {sql}: {status} {text}"
             );
         }
-        // Nothing changed in red.config (some keys hold boot defaults).
         let st = server.runtime.db().store();
         for (key, before) in oracle_keys.iter().zip(&baseline) {
             assert_eq!(&st.get_config(key), before, "red.config[{key:?}] changed");
         }
         assert_eq!(store.login_rate_limiter().config().principal.burst, 10);
 
-        // Reads: sensitive values are redacted for non-admins, on every
-        // surface.
         assert_eq!(
             call(
                 "PUT",
@@ -4024,12 +3752,9 @@ mod tests {
         );
     }
 
-    /// The HTTP config API applies login settings like `SET CONFIG`: admin
-    /// only, bounds-checked, live, and listed with their source.
     #[test]
     fn http_config_api_guards_and_applies_login_settings() {
         let (server, store) = server_with_open_store();
-        // A write-role user may change ordinary config, not login settings.
         store
             .create_user("writer", "pw", crate::auth::Role::Write)
             .unwrap();
@@ -4061,8 +3786,6 @@ mod tests {
         assert_eq!(call("POST", "/config", import, &boss).status, 200);
         assert_eq!(store.login_rate_limiter().config().principal.burst, 4);
 
-        // The mode of the policies is no setting. An import leaves it out and
-        // stores the rest.
         let mode = "/config/policy.enforcement_mode";
         let answer = call("PUT", mode, br#"{"value": "legacy_rbac"}"#, &boss);
         assert_eq!(answer.status, 400);
@@ -4090,8 +3813,6 @@ mod tests {
             .expect_err("no setting");
         assert!(refusal.to_string().contains("MIGRATE POLICY MODE"));
 
-        // A write role cannot delete one either. (An admin's DELETE hits a
-        // pre-existing refusal of kv operations on red.config.)
         assert_eq!(call("DELETE", key, b"", &writer).status, 403);
         assert_eq!(store.login_guard().config().source.max_retry, 3);
 
@@ -4106,7 +3827,6 @@ mod tests {
         assert_eq!(burst.get("source").and_then(|v| v.as_str()), Some("config"));
     }
 
-    /// Review of #3281: only an admin reads or releases the login guard.
     #[test]
     fn review_login_guard_admin_routes_require_admin() {
         let (server, store) = server_with_open_store();
@@ -4176,7 +3896,6 @@ mod tests {
             },
             clock,
         ));
-        // Successes never count, however many.
         for _ in 0..20 {
             assert_eq!(
                 server
@@ -4267,13 +3986,11 @@ mod tests {
 
         let first = server.route(login_request("a", "x", Some("10.0.0.1")));
         assert_eq!(first.status, 401);
-        // Same peer, different account: refused by the source bucket.
         let refused = server.route(login_request("b", "x", Some("10.0.0.1")));
         assert_eq!(refused.status, 429);
         assert_eq!(retry_after(&refused).as_deref(), Some("1"));
         let body: crate::json::Value = crate::json::from_slice(&refused.body).expect("json body");
         assert_eq!(body.get("scope").and_then(|v| v.as_str()), Some("source"));
-        // Another peer is unaffected.
         assert_eq!(
             server
                 .route(login_request("b", "x", Some("10.0.0.2")))
@@ -4306,11 +4023,6 @@ mod tests {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         let server = RedDBServer::new(runtime);
 
-        // Two distinct high-cardinality paths under the same dynamic route
-        // must both fold to the single `/catalog/collections/:name` label —
-        // the raw collection names never appear as labels. Status class is
-        // left unasserted (the collections may not exist); the point is the
-        // route dimension collapses regardless of outcome.
         let _ = server.route(request("/catalog/collections/users"));
         let _ = server.route(request("/catalog/collections/orders"));
 
@@ -4327,7 +4039,6 @@ mod tests {
             "both raw collection paths must collapse to one route-template series: {snapshot:?}"
         );
 
-        // The raw paths must not have leaked into the snapshot as labels.
         assert!(
             snapshot
                 .iter()
@@ -4344,8 +4055,6 @@ mod tests {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         let server = RedDBServer::new(runtime);
 
-        // Unknown high-cardinality paths must fold to the reserved bucket so
-        // a 404 scan cannot blow up the `route` dimension.
         let _ = server.route(request("/no/such/path/aaaa"));
         let _ = server.route(request("/no/such/path/bbbb"));
 
@@ -4365,8 +4074,6 @@ mod tests {
         use crate::server::http_principal_limiter::PrincipalCapExceeded;
 
         let err = PrincipalCapExceeded {
-            // Embed a quote-bearing principal so the test also proves the
-            // tainted-field path escapes hostile header-derived labels.
             principal: "replica:ev\"il".to_string(),
             limit: 64,
             current: 64,
@@ -4375,8 +4082,6 @@ mod tests {
         assert_eq!(response.status, 429);
         assert_eq!(response.content_type, "application/json");
 
-        // `Retry-After: 5` rides as a guard-validated header so clients
-        // with only header-level backoff still get a hint.
         assert!(
             response
                 .extra_headers
@@ -4400,7 +4105,6 @@ mod tests {
         );
         assert_eq!(error["limit"].as_i64(), Some(64));
         assert_eq!(error["current"].as_i64(), Some(64));
-        // The principal round-trips intact through the tainted-field escape.
         assert_eq!(
             error["principal"],
             crate::json::Value::String("replica:ev\"il".to_string())
@@ -4464,7 +4168,6 @@ mod tests {
         assert_eq!(server.route(request("/ready/write")).status, 200);
         let query_status = server.route(request("/ready/query")).status;
 
-        // WAL replay still needs writable storage after a change of role.
         let role = crate::replication::ReplicationRole::Replica {
             primary_addr: "http://127.0.0.1:55055".to_string(),
         };
@@ -4595,7 +4298,6 @@ mod tests {
             return;
         }
 
-        // Isolate env changes from other auth tests that run in parallel.
         let directory = tempfile::tempdir().expect("temporary token directory");
         let empty = directory.path().join("empty");
         let whitespace = directory.path().join("whitespace");
@@ -4669,9 +4371,6 @@ mod tests {
         );
     }
 
-    /// The two commands the catalog declares without a buffered handler
-    /// (`streams.input`, `streams.query.output`) are served here instead —
-    /// `try_route_streaming` answers them before buffered dispatch runs.
     #[test]
     fn streaming_served_commands_are_recognized_by_the_streaming_entry() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -4778,7 +4477,6 @@ mod tests {
             return;
         }
 
-        // Each case in its own process: the environment belongs to all tests.
         let directory = tempfile::tempdir().expect("directory");
         let (_, module) = module_path!().split_once("::").expect("test module path");
         let test = format!("{module}::an_admin_token_file_keeps_its_routes_closed");
@@ -4835,7 +4533,6 @@ mod tests {
 
     #[test]
     fn metrics_route_dispatches_from_catalog() {
-        // Exercise the route without the operator token set by other tests.
         let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -5106,23 +4803,6 @@ mod tests {
         assert_eq!(vault_counter.status, 405);
     }
 
-    // ---------- Issue #736 — Red UI collection metadata contract ----------
-    //
-    // Contract tests for `GET /catalog/collections/{name}`. Each test
-    // creates a collection of a given model kind, fetches the
-    // metadata, and pins the shape the Red UI relies on:
-    //   - `model` + `primary_capability` mirror the model kind
-    //   - `capabilities[]` lists the action surfaces for that model
-    //   - `schema`, `indexes`, `retention`, `tenant_scope`,
-    //     `entity_count`, `model_specific`, `actions` all present
-    //   - empty collections still classify by model without probing
-    //   - not-found returns 404 with the authorization-safe body
-    //
-    // The runtime is in-memory and has no auth store wired, so the
-    // server's principal resolver returns `(None, false)` and the
-    // coarse action gates default to "allowed". That is the right
-    // contract for "auth not configured" mode.
-
     fn ui_metadata(server: &RedDBServer, name: &str) -> crate::json::Value {
         let response = server.route(request(&format!("/catalog/collections/{name}")));
         assert_eq!(
@@ -5210,18 +4890,14 @@ mod tests {
         RedDBServer::new(runtime)
     }
 
-    /// A new route that writes makes this test fail until it has a request here or
-    /// a place in `ANSWERS_WITHOUT_REPLICAS`.
     #[test]
     fn every_writing_route_waits_for_the_commit_policy() {
-        // No replica is connected, so every write that waits ends with 504.
         if crate::ran_with_test_env(&[
             ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
             ("RED_REPLICATION_ACK_TIMEOUT_MS", "1"),
         ]) {
             return;
         }
-        // They call an AI provider before they write.
         const NOT_RUN: &[&str] = &["ai.embeddings", "ai.prompt"];
         let dir = tempfile::tempdir().expect("folder");
         let runtime = RedDBRuntime::with_options(
@@ -5249,7 +4925,6 @@ mod tests {
         ] {
             runtime.execute_query(statement).expect(statement);
         }
-        // Counters change only rows that keep their fields by name.
         let counter = vec![("total", reddb_types::Value::Float(0.0))];
         let counter = runtime.db().row("wallets", counter).save();
         let counter = counter.expect("counter").raw();
@@ -5454,8 +5129,6 @@ mod tests {
                 "{id}: {body}"
             );
         }
-        // Two more need the node that was made above, and the vault needs a key.
-        // They go through the same place as the others.
         for id in [
             "collections.trees.move",
             "collections.trees.nodes.delete",
@@ -5468,10 +5141,8 @@ mod tests {
             "write a request for these routes: {waiting:?}"
         );
 
-        // Everything above is stored.
         let page = runtime.scan_collection("t", None, 100).expect("scan");
         assert_eq!(page.items.len(), 4);
-        // A write that failed answers with its own error, and a read does not wait.
         let (status, body) = send("POST", "/collections/t/rows", text("[]"));
         assert!((400..500).contains(&status), "{status} {body}");
         let (status, body) = send("GET", "/collections/t/scan", String::new());
@@ -5485,7 +5156,6 @@ mod tests {
             );
         }
 
-        // The rows of an input stream and the statements of an output stream too.
         let input = concat!(
             "{\"open\":{\"target\":\"t\",\"columns\":[\"id\",\"name\"]}}\n",
             "{\"row\":{\"id\":9,\"name\":\"i\"}}\n"
@@ -5506,14 +5176,12 @@ mod tests {
         assert_metadata_envelope(&payload, "accounts", "table");
 
         let collection = payload.get("collection").unwrap();
-        // Empty table classifies as `model=table` without probing rows.
         assert_eq!(
             collection
                 .get("entity_count")
                 .and_then(crate::json::Value::as_i64),
             Some(0)
         );
-        // Strict schema produces a typed column list from the contract.
         let schema = collection.get("schema").unwrap();
         let mode = schema
             .get("mode")
@@ -5528,7 +5196,6 @@ mod tests {
             .and_then(crate::json::Value::as_array)
             .expect("schema.columns must be populated for tables");
         assert!(!columns.is_empty(), "table columns must be exposed");
-        // Capability tags include table-specific actions.
         let caps: Vec<&str> = collection
             .get("capabilities")
             .and_then(crate::json::Value::as_array)
@@ -5671,8 +5338,6 @@ mod tests {
 
     #[test]
     fn ui_metadata_empty_collection_classifies_without_rows() {
-        // Acceptance criterion: empty collections classify by model
-        // without probing data rows. We never insert any rows.
         let server = fresh_server();
         ddl(&server, "CREATE TABLE empty_t (id INTEGER PRIMARY KEY)");
         ddl(&server, "CREATE QUEUE empty_q");
@@ -5703,20 +5368,12 @@ mod tests {
         assert_eq!(response.status, 404);
         let body: crate::json::Value =
             crate::json::from_slice(&response.body).expect("not-found JSON");
-        // Authorization-safe envelope: identical for "absent" and
-        // "not-visible-to-this-principal" so the endpoint cannot be
-        // used to enumerate collections by probing names.
         assert_eq!(body.get("ok"), Some(&crate::json!(false)));
         assert_eq!(
             body.get("error"),
             Some(&crate::json!("not_found_or_not_visible"))
         );
     }
-
-    // -----------------------------------------------------------------
-    // #740 — Red UI security read contracts: /auth/tenants,
-    // /auth/policies, /auth/can.
-    // -----------------------------------------------------------------
 
     fn auth_server(require_auth: bool) -> (RedDBServer, std::sync::Arc<crate::auth::AuthStore>) {
         server_with_auth(crate::auth::AuthConfig {
@@ -5798,7 +5455,6 @@ mod tests {
 
     #[test]
     fn iam_policy_delete_honors_policy_deny() {
-        // Exercise the route without the operator token set by other tests.
         let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -5833,8 +5489,6 @@ mod tests {
         assert!(auth.get_policy("protect-cloud-admin").is_some());
     }
 
-    /// `rich` and the group `bosses` have a policy for everything, the
-    /// administrator `limited` has one for a single table.
     fn server_with_a_limited_admin() -> (RedDBServer, std::sync::Arc<crate::auth::AuthStore>, String)
     {
         let (server, auth) = auth_server(true);
@@ -5862,7 +5516,6 @@ mod tests {
 
     #[test]
     fn a_limited_admin_gives_no_rights_it_does_not_have() {
-        // Exercise the route without the operator token set by other tests.
         let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -5916,7 +5569,6 @@ mod tests {
         let id = crate::auth::UserId::platform("limited");
         assert!(auth.user_attributes(&id).groups.is_empty());
 
-        // The work that gives nobody more rights goes on.
         for (path, body) in [
             (
                 "/auth/api-keys",
@@ -5985,7 +5637,6 @@ mod tests {
             server.route(request).status
         };
 
-        // Without a configured token, no text stands for it.
         for value in [None, Some(""), Some("   ")] {
             match value {
                 Some(value) => std::env::set_var("RED_ADMIN_TOKEN", value),
@@ -6032,7 +5683,6 @@ mod tests {
     fn auth_tenants_platform_admin_sees_every_tenant() {
         let (server, auth) = auth_server(true);
         let admin_token = issue_token(&auth, None, "admin", crate::auth::Role::Admin);
-        // Seed users in two tenants + one platform user.
         auth.create_user_in_tenant(Some("acme"), "alice", "pw", crate::auth::Role::Read)
             .unwrap();
         auth.create_user_in_tenant(Some("widgets"), "bob", "pw", crate::auth::Role::Read)
@@ -6060,7 +5710,6 @@ mod tests {
             .iter()
             .map(|t| t.get("id").and_then(crate::json::Value::as_str))
             .collect();
-        // Platform admin sees the implicit platform entry + every tenant.
         assert!(ids.contains(&None), "platform entry missing: {ids:?}");
         assert!(ids.contains(&Some("acme")), "acme missing: {ids:?}");
         assert!(ids.contains(&Some("widgets")), "widgets missing: {ids:?}");
@@ -6069,7 +5718,6 @@ mod tests {
     #[test]
     fn auth_tenants_tenant_admin_sees_only_own_tenant() {
         let (server, auth) = auth_server(true);
-        // Platform tenant has 'platform_user'; acme has 'alice_admin' as admin.
         auth.create_user_in_tenant(None, "platform_user", "pw", crate::auth::Role::Read)
             .unwrap();
         auth.create_user_in_tenant(Some("widgets"), "bob", "pw", crate::auth::Role::Read)
@@ -6133,7 +5781,6 @@ mod tests {
     fn auth_tenants_unauthenticated_requires_auth() {
         let (server, _auth) = auth_server(true);
         let response = server.route(request("/auth/tenants"));
-        // Routing middleware gates this — no bearer with require_auth on.
         assert_eq!(response.status, 401);
     }
 
@@ -6167,7 +5814,6 @@ mod tests {
 
     #[test]
     fn auth_tenants_auth_disabled_returns_full_set() {
-        // Authentication is off → platform-admin visibility.
         let (server, auth) = server_with_auth(crate::auth::AuthConfig {
             enabled: false,
             require_auth: false,
@@ -6198,7 +5844,6 @@ mod tests {
     fn auth_policies_platform_admin_sees_every_policy() {
         let (server, auth) = auth_server(true);
         let admin_token = issue_token(&auth, None, "admin", crate::auth::Role::Admin);
-        // Two policies in different tenants.
         let policy_json = |id: &str, tenant: Option<&str>| {
             let tenant_field = match tenant {
                 Some(t) => format!(",\"tenant\":\"{t}\""),
@@ -6317,7 +5962,6 @@ mod tests {
     fn auth_can_batch_returns_results_per_check() {
         let (server, auth) = auth_server(true);
         let admin_token = issue_token(&auth, None, "admin", crate::auth::Role::Admin);
-        // Attach allow-all so admin user has a matching Allow.
         auth.put_policy(
             crate::auth::policies::Policy::from_json_str(
                 r#"{"id":"allow_all","version":1,"statements":[{"effect":"Allow","actions":["*"],"resources":["*"]}]}"#,
@@ -6415,7 +6059,6 @@ mod tests {
         let body = br#"{"checks":[{"action":"read","resource":{"kind":"collection","name":"x"}}]}"#
             .to_vec();
         let response = server.route(request_with("POST", "/auth/can", body));
-        // Gated by the routing middleware before reaching the handler.
         assert_eq!(response.status, 401);
     }
 
@@ -6441,10 +6084,6 @@ mod tests {
 
     #[test]
     fn ui_metadata_readiness_exact_arm_still_wins() {
-        // The exact-match arm for `/catalog/collections/readiness`
-        // must not be shadowed by the new dynamic strip_prefix
-        // handler (#736). Hitting it must keep returning the
-        // readiness payload, not a 404 from the metadata handler.
         let server = fresh_server();
         let response = server.route(request("/catalog/collections/readiness"));
         assert_eq!(
@@ -6454,8 +6093,6 @@ mod tests {
             String::from_utf8_lossy(&response.body)
         );
     }
-
-    // ───────────────── Issue #760 — output streaming (NDJSON) ─────────────────
 
     fn ndjson_query(server: &RedDBServer, query: &str) -> Vec<u8> {
         let mut request = request_with(
@@ -6486,9 +6123,6 @@ mod tests {
     }
 
     fn decode_chunked_body(body: &[u8]) -> Vec<u8> {
-        // Tiny ad-hoc chunked decoder for the HTTP/1.1 framing we
-        // emit in `output_stream::write_chunk`. Sufficient for tests
-        // — does not handle trailers or chunk extensions.
         let mut out = Vec::new();
         let mut i = 0;
         while i < body.len() {
@@ -6503,7 +6137,7 @@ mod tests {
                 break;
             }
             out.extend_from_slice(&body[i..i + size]);
-            i += size + 2; // skip trailing \r\n
+            i += size + 2;
         }
         out
     }
@@ -6531,7 +6165,6 @@ mod tests {
 
     #[test]
     fn ndjson_round_trip_emits_row_lines_and_end_envelope() {
-        // End-to-end acceptance criterion #1 — NDJSON wire shape.
         let server = fresh_server();
         let raw = ndjson_query(&server, "SELECT 1 as n");
         let (head, body) = split_response(&raw);
@@ -6551,7 +6184,6 @@ mod tests {
             end_line.starts_with("{\"end\":"),
             "last line must be end envelope: {end_line}"
         );
-        // Issue #766 — first line is the open_ack envelope.
         let open_ack = lines.remove(0);
         assert!(
             open_ack.starts_with("{\"open_ack\":"),
@@ -6575,8 +6207,6 @@ mod tests {
 
     #[test]
     fn ndjson_path_does_not_regress_non_streaming_query() {
-        // Acceptance criterion #3 — without the streaming Accept the
-        // legacy materialising path keeps the prior wire shape.
         let server = fresh_server();
         let request = request_with("POST", "/query", br#"{"query":"SELECT 1 as n"}"#.to_vec());
         let mut buf: Vec<u8> = Vec::new();
@@ -6600,8 +6230,6 @@ mod tests {
 
     #[test]
     fn streams_run_outside_the_transaction_of_another_connection() {
-        // A stream has its own connection, so a `BEGIN` elsewhere neither
-        // blocks it nor shows it unsaved rows, and cannot undo what it writes.
         let server = fresh_server();
         let run = |sql: &str| server.runtime.execute_query(sql).expect(sql);
         run("CREATE TABLE streamed (id INTEGER)");
@@ -6664,8 +6292,6 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
     }
 
-    // ───────────────── Issue #761 / S2 — capacity guard ─────────────────
-
     fn ndjson_request_with_bearer(server_query: &str, token: Option<&str>) -> HttpRequest {
         let mut request = request_with(
             "POST",
@@ -6694,9 +6320,6 @@ mod tests {
 
     #[test]
     fn ndjson_global_capacity_exhausted_returns_429_with_structured_body() {
-        // Acceptance criterion #1 + #6 — global cap fires with
-        // `server_stream_capacity_exhausted`, HTTP 429, Retry-After,
-        // and a structured body carrying `limit` and `current`.
         let server = fresh_server();
         server
             .runtime
@@ -6707,7 +6330,6 @@ mod tests {
             .execute_query("SET CONFIG stream.max_per_principal = 1")
             .expect("set per-principal cap");
 
-        // Manually hold one slot to simulate an in-flight stream.
         let cap_registry = Arc::clone(server.stream_capacity());
         let _hold = cap_registry.try_acquire("anon", 1, 1).expect("first slot");
 
@@ -6751,10 +6373,6 @@ mod tests {
 
     #[test]
     fn ndjson_per_principal_capacity_isolated_across_principals() {
-        // Acceptance criteria #2 + #3 — Alice's quota does not affect
-        // Bob, and Alice's overflow is refused with
-        // `principal_stream_quota_exhausted` even though global has
-        // room.
         let server = fresh_server();
         server
             .runtime
@@ -6766,7 +6384,6 @@ mod tests {
             .expect("set per-principal cap");
 
         let cap_registry = Arc::clone(server.stream_capacity());
-        // Pre-load: Alice's single slot already held.
         let alice_principal = super::super::routing::principal_for(&{
             let mut h = BTreeMap::new();
             h.insert(
@@ -6779,7 +6396,6 @@ mod tests {
             .try_acquire(&alice_principal, 100, 1)
             .expect("Alice's first slot");
 
-        // Alice's second open is refused with the principal-scoped code.
         let alice_request = ndjson_request_with_bearer("SELECT 1", Some("alice-token"));
         let raw = dispatch_streaming(&server, &alice_request);
         let text = String::from_utf8_lossy(&raw);
@@ -6793,7 +6409,6 @@ mod tests {
         );
         assert!(text.contains("\"principal\":"), "principal missing: {text}");
 
-        // Bob is unaffected — his stream completes with 200.
         let bob_request = ndjson_request_with_bearer("SELECT 1 as n", Some("bob-token"));
         let raw = dispatch_streaming(&server, &bob_request);
         let text = String::from_utf8_lossy(&raw);
@@ -6805,10 +6420,6 @@ mod tests {
 
     #[test]
     fn ndjson_capacity_slot_released_on_stream_end() {
-        // Acceptance criterion #4 — releasing a slot on stream end
-        // (normal completion) frees it for both counters. After a
-        // successful round-trip the same principal can open a new
-        // stream against a cap-of-1 configuration.
         let server = fresh_server();
         server
             .runtime
@@ -6836,8 +6447,6 @@ mod tests {
         );
     }
 
-    // ───────────────── Issue #763 / S4 — input streaming (NDJSON) ─────────────────
-
     fn input_stream_request(body: &str) -> HttpRequest {
         let mut request = request_with("POST", "/streams/input", body.as_bytes().to_vec());
         request.headers.insert(
@@ -6862,9 +6471,6 @@ mod tests {
 
     #[test]
     fn ndjson_input_round_trip_commits_rows_and_returns_end_envelope() {
-        // Acceptance criterion #1 — round-trip NDJSON insert. After the
-        // stream ends every row is visible to non-streaming readers
-        // (criterion #2 — chunked auto-commit is durable).
         let server = fresh_server();
         ddl(
             &server,
@@ -6885,8 +6491,6 @@ mod tests {
         );
         let decoded = decode_chunked_body(&body_bytes);
         let text = String::from_utf8(decoded).expect("ndjson body is utf8");
-        // Acceptance criterion #4 — server is silent on success: the
-        // only frame in the body is the terminal `{"end": …}` line.
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines.len(),
@@ -6900,7 +6504,6 @@ mod tests {
         );
         assert!(end_line.contains("\"row_count\":3"));
 
-        // Acceptance criterion #1 + #2 — rows are durable / visible.
         let response = server.route(request_with(
             "POST",
             "/query",
@@ -6915,17 +6518,11 @@ mod tests {
 
     #[test]
     fn ndjson_input_malformed_row_terminates_with_error_envelope() {
-        // Acceptance criterion #3 — malformed row terminates the stream
-        // with a structured error envelope carrying chunk seq + reason
-        // + recoverable_rid. Earlier rows up to the failure remain
-        // visible.
         let server = fresh_server();
         ddl(
             &server,
             "CREATE TABLE rows763_err (id INTEGER PRIMARY KEY, name TEXT)",
         );
-        // Force per-chunk-of-1 commits so the row before the malformed
-        // one is durably committed before the failure point.
         server
             .runtime
             .execute_query("SET CONFIG stream.chunk.max_rows = 1")
@@ -6950,7 +6547,6 @@ mod tests {
         assert!(last.contains("\"chunk_seq\":"));
         assert!(last.contains("\"recoverable_rid\":"));
 
-        // Acceptance criterion #3 — alice survives the mid-stream failure.
         let response = server.route(request_with(
             "POST",
             "/query",
@@ -6969,9 +6565,6 @@ mod tests {
 
     #[test]
     fn ndjson_input_rejects_unsafe_identifier_before_streaming_headers() {
-        // SQL-injection guard: identifiers must match the safe
-        // character class. A crafted target/column name returns a
-        // non-streaming 400 so the failure is unmistakable.
         let server = fresh_server();
         let body = "{\"open\":{\"target\":\"rows; DROP TABLE x\",\"columns\":[\"id\"]}}\n";
         let request = input_stream_request(body);
@@ -6990,8 +6583,6 @@ mod tests {
 
     #[test]
     fn ndjson_invalid_query_surfaces_structured_error_line() {
-        // Acceptance criterion #2 — mid-stream failures surface as
-        // structured NDJSON error envelopes, not silent disconnects.
         let server = fresh_server();
         let raw = ndjson_query(&server, "SELECT NOT_A_REAL_COLUMN FROM nowhere");
         let (_head, body) = split_response(&raw);
@@ -7006,8 +6597,6 @@ mod tests {
             "stream must still close with an end envelope: {text}"
         );
     }
-
-    // ───────────── Issue #766 / S7 — resume coordinator ─────────────
 
     fn ndjson_query_body(server: &RedDBServer, body: Vec<u8>) -> Vec<u8> {
         let mut request = request_with("POST", "/query", body);
@@ -7033,8 +6622,6 @@ mod tests {
     }
 
     fn extract_json_field(line: &str, key: &str) -> Option<String> {
-        // Crude extractor sufficient for tests; finds `"key":`<value> up
-        // to the next `,` or `}` boundary at the same depth (no nesting).
         let needle = format!("\"{key}\":");
         let start = line.find(&needle)? + needle.len();
         let tail = &line[start..];
@@ -7073,8 +6660,6 @@ mod tests {
 
     #[test]
     fn ndjson_open_ack_marks_resumable_for_plain_select() {
-        // Acceptance criterion #1 — OpenAck signals resumable: true
-        // for an RID-ordered SELECT.
         let server = fresh_server();
         ddl(
             &server,
@@ -7121,7 +6706,6 @@ mod tests {
 
     #[test]
     fn ndjson_open_ack_marks_non_resumable_for_aggregation() {
-        // Acceptance criterion #1 — aggregations are not resumable.
         let server = fresh_server();
         ddl(
             &server,
@@ -7143,10 +6727,6 @@ mod tests {
 
     #[test]
     fn ndjson_resume_continues_from_resume_after_rid_when_hash_matches() {
-        // Acceptance criterion #2 — happy-path resume. Open a stream,
-        // record the row hash for the prefix, then re-open with
-        // `resume_after_rid` + matching `prefix_hash` and observe only
-        // the suffix rows being delivered.
         let server = fresh_server();
         ddl(
             &server,
@@ -7157,7 +6737,6 @@ mod tests {
             "INSERT INTO rows766_res (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
         );
 
-        // Open #1 — full stream, capture snapshot_lsn and per-row rids.
         let raw = ndjson_query(&server, "SELECT id, name FROM rows766_res");
         let lines = decode_ndjson(&raw);
         let open_ack = lines.first().expect("open_ack");
@@ -7166,7 +6745,6 @@ mod tests {
             .parse()
             .expect("snapshot_lsn integer");
 
-        // Extract row lines (excluding open_ack and end).
         let row_lines: Vec<&str> = lines
             .iter()
             .filter(|l| l.starts_with("{\"row\":"))
@@ -7174,19 +6752,15 @@ mod tests {
             .collect();
         assert!(row_lines.len() >= 2, "need ≥2 rows: {lines:?}");
 
-        // Pick the rid of the first row as the resume boundary —
-        // resume should deliver rows with rid > that value.
         let first_row = row_lines[0];
         let rid_str = extract_json_field(first_row, "rid").expect("rid present in row metadata");
         let resume_after_rid: u64 = rid_str.parse().expect("rid integer");
 
-        // Compute prefix_hash by hashing the first row's exact bytes.
         use crate::server::output_stream::PrefixHasher;
         let mut hasher = PrefixHasher::new();
         hasher.update(first_row.as_bytes());
         let prefix_hash = hasher.finalize_hex();
 
-        // Resume.
         let body = format!(
             "{{\"query\":\"SELECT id, name FROM rows766_res\",\"resume\":{{\"snapshot_lsn\":{snapshot_lsn},\"resume_after_rid\":{resume_after_rid},\"prefix_hash\":\"{prefix_hash}\"}}}}"
         );
@@ -7209,8 +6783,6 @@ mod tests {
         );
     }
 
-    // ───────────── Issue #767 / S8 — lease decoupling + audit ─────────────
-
     fn read_audit_log(server: &RedDBServer) -> String {
         let logger = server.runtime.audit_log();
         assert!(
@@ -7222,9 +6794,6 @@ mod tests {
 
     #[test]
     fn ndjson_end_envelope_carries_opaque_lease_handle_not_internal_id() {
-        // Acceptance criterion #3 — wire-visible handle is opaque,
-        // hex-encoded, ≥128 bits. The deprecated `lease_id` field is
-        // gone from the envelope so clients cannot regress to it.
         let server = fresh_server();
         let raw = ndjson_query(&server, "SELECT 1 as n");
         let (_head, body) = split_response(&raw);
@@ -7240,7 +6809,6 @@ mod tests {
             !end_line.contains("\"lease_id\":"),
             "end envelope must not leak internal lease_id: {end_line}"
         );
-        // Extract handle value and check shape.
         let needle = "\"lease_handle\":\"";
         let start = end_line.find(needle).expect("lease_handle field") + needle.len();
         let rest = &end_line[start..];
@@ -7254,13 +6822,6 @@ mod tests {
         assert!(handle.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
-    /// Extract the `lease_handle` value (32-char hex) from an NDJSON
-    /// `{"end": …}` envelope. Returns `None` when the envelope does not
-    /// carry one (e.g. a non-streaming HTTP error response). Tests use
-    /// the handle as a unique key when grepping the shared audit log —
-    /// `RedDBOptions::in_memory()` writes `.audit.log` next to the
-    /// (unique-per-test) data path's *parent* `/tmp`, so multiple
-    /// tests running in the same process share the file.
     fn extract_lease_handle(raw: &[u8]) -> Option<String> {
         let (_head, body) = split_response(raw);
         let decoded = decode_chunked_body(&body);
@@ -7274,12 +6835,6 @@ mod tests {
 
     #[test]
     fn ndjson_stream_emits_open_and_close_audit_events() {
-        // Acceptance criterion #5 — every state transition produces
-        // an audit event. After a successful stream we expect both a
-        // `stream.opened` and a `stream.closed` line carrying our
-        // stream's unique lease_handle, with `reason=ok`. We filter
-        // by handle (not by action count) because the audit file is
-        // shared across in-process tests.
         let server = fresh_server();
         let raw = ndjson_query(&server, "SELECT 1 as n");
         let handle = extract_lease_handle(&raw).expect("end envelope carries handle");
@@ -7322,8 +6877,6 @@ mod tests {
 
     #[test]
     fn ndjson_resume_refuses_on_prefix_hash_mismatch() {
-        // Acceptance criterion #4 — wrong prefix_hash returns
-        // `prefix_hash_mismatch` and delivers zero rows.
         let server = fresh_server();
         ddl(
             &server,
@@ -7376,10 +6929,6 @@ mod tests {
 
     #[test]
     fn ndjson_capacity_refusal_emits_capacity_refused_audit_event() {
-        // Acceptance criterion #5 — capacity-refused is a state
-        // transition; the audit log must carry a `stream.closed` row
-        // with `reason: capacity_refused` even though no lease was
-        // ever issued.
         let server = fresh_server();
         server
             .runtime
@@ -7389,7 +6938,6 @@ mod tests {
             .runtime
             .execute_query("SET CONFIG stream.max_per_principal = 1")
             .expect("set cap");
-        // Hold the only slot so the next open is refused.
         let cap_registry = Arc::clone(server.stream_capacity());
         let _hold = cap_registry.try_acquire("anon", 1, 1).unwrap();
 
@@ -7409,10 +6957,6 @@ mod tests {
 
     #[test]
     fn ndjson_resume_refuses_on_expired_snapshot() {
-        // Acceptance criterion #3 — an expired snapshot lease (no
-        // entry / past TTL) refuses with `snapshot_expired`. We seed
-        // the registry with a stale opened_at_ms so the TTL has
-        // already elapsed.
         let server = fresh_server();
         ddl(
             &server,
@@ -7423,9 +6967,6 @@ mod tests {
             "INSERT INTO rows766_exp (id, name) VALUES (1, 'a'), (2, 'b')",
         );
 
-        // Seed a snapshot LSN we'll claim to resume from, with
-        // opened_at_ms = 0 (way in the past) and ttl = 1ms so any
-        // wall-clock check expires it.
         let bogus_snapshot_lsn: u64 = 1;
         server.lease_registry().record(bogus_snapshot_lsn, 0, 1);
 
@@ -7450,18 +6991,7 @@ mod tests {
 
     #[test]
     fn ndjson_token_expired_during_lease_audit_emitted_when_jwt_exp_is_short() {
-        // Acceptance criterion #4 — a JWT bearer whose `exp` lands
-        // inside the lease's snapshot-TTL window triggers the dedicated
-        // audit event exactly once per stream, with `lease_continued`
-        // = true. The stream itself still completes successfully —
-        // the lease, not the token, governs subsequent chunks (PRD
-        // #759 lease-decoupling property).
         let server = fresh_server();
-        // Synthetic JWT — header.payload.signature where payload
-        // sets `exp: 1` (Unix epoch, well in the past). Auth is not
-        // configured on this server, so the bearer is unverified;
-        // but the audit emit consults the `exp` claim purely for
-        // bookkeeping.
         let token = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig";
         let request = ndjson_request_with_bearer("SELECT 1 as n", Some(token));
         let raw = dispatch_streaming(&server, &request);
@@ -7490,7 +7020,6 @@ mod tests {
             "token-expired event must mark lease_continued=true: {}",
             token_events[0]
         );
-        // And we still get the open/close pair for this handle.
         assert!(body
             .lines()
             .any(|l| l.contains("\"action\":\"stream.opened\"")
@@ -7503,18 +7032,12 @@ mod tests {
 
     #[test]
     fn ndjson_opaque_token_does_not_emit_token_expired_event() {
-        // Counterpoint — an opaque (non-JWT) bearer carries no `exp`
-        // claim so the audit emitter has nothing to record. The
-        // detector must not false-positive on api-key shapes.
         let server = fresh_server();
         let request = ndjson_request_with_bearer("SELECT 1 as n", Some("opaque-api-key"));
         let raw = dispatch_streaming(&server, &request);
         assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
         let handle = extract_lease_handle(&raw).expect("end envelope carries handle");
         let body = read_audit_log(&server);
-        // Filter strictly by our stream's handle — the shared audit
-        // log may carry token-expired rows from other tests, but
-        // none should match this lease handle.
         assert!(
             !body.lines().any(|l| {
                 l.contains("\"action\":\"stream.token_expired_during_lease\"")
@@ -7526,10 +7049,6 @@ mod tests {
 
     #[test]
     fn ndjson_resume_refuses_on_non_resumable_query() {
-        // Acceptance criterion #5 — attempting resume on a
-        // non-resumable plan returns `not_resumable`. The check fires
-        // before the lease lookup, so a bogus snapshot_lsn does not
-        // shadow the not_resumable code.
         let server = fresh_server();
         ddl(
             &server,
@@ -7556,12 +7075,6 @@ mod tests {
 
     #[test]
     fn ndjson_lease_outlives_short_jwt_exp_acceptance_criterion_one() {
-        // Acceptance criterion #1 — a token expiring mid-flight does
-        // not terminate the stream. In the shim slice, materialisation
-        // already de facto decouples the bearer from chunk delivery;
-        // this test pins that property at the wire layer. The stream
-        // must complete with `reason=ok` even though the JWT `exp` is
-        // already in the past at the moment the open call returns.
         let server = fresh_server();
         let token = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig";
         let request = ndjson_request_with_bearer("SELECT 1 as n", Some(token));
@@ -7579,8 +7092,6 @@ mod tests {
             text.lines().any(|l| l.starts_with("{\"row\":")),
             "row data must still flow when bearer credential is expired: {text}"
         );
-        // Close audit reason is `ok` — filter by handle so the shared
-        // audit file's other rows don't break the assertion.
         let audit = read_audit_log(&server);
         let close = audit
             .lines()
@@ -7597,10 +7108,6 @@ mod tests {
 
     #[test]
     fn ndjson_input_stream_emits_open_and_close_audit_events() {
-        // Symmetric coverage for the input-stream surface. A
-        // successful insert path produces the same opened/closed
-        // pair, distinguishable from output streams only by the
-        // executed query (recorded via query_hash).
         let server = fresh_server();
         ddl(
             &server,
@@ -7625,11 +7132,6 @@ mod tests {
         );
     }
 
-    // ---------------------------------------------------------------
-    // Security-review regressions (pre-launch hardening)
-    // ---------------------------------------------------------------
-
-    /// Restores an environment variable when dropped.
     struct SecurityEnvGuard {
         name: &'static str,
         previous: Option<String>,
@@ -7664,8 +7166,6 @@ mod tests {
         }
     }
 
-    /// Server with auth enabled plus an admin and a write-role user.
-    /// Returns `(server, store, admin_key, writer_key)`.
     fn server_with_users() -> (
         RedDBServer,
         std::sync::Arc<crate::auth::store::AuthStore>,
@@ -7708,10 +7208,6 @@ mod tests {
         let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
         let (server, _store, admin_key, writer_key) = server_with_users();
 
-        // `RouteAuth::AdminToken` used to return `true` outright when no
-        // operator token was configured, so `/admin/*` (shutdown, restore,
-        // failover, IAM policies) was reachable anonymously even under
-        // `require_auth`. It must now fall through to the bearer chain.
         assert_eq!(
             server
                 .route(authed_request("POST", "/admin/readonly", "{}", None))
@@ -7731,7 +7227,6 @@ mod tests {
             401,
             "a write-role bearer must not reach /admin/*"
         );
-        // Operators are not locked out: an admin bearer still passes.
         assert_ne!(
             server
                 .route(authed_request(
@@ -7829,7 +7324,6 @@ mod tests {
         );
         assert!(server.runtime().write_gate().is_read_only());
 
-        // Tenant admins retain their existing tenant-scoped management APIs.
         assert_eq!(
             b108_http(&server, Some(&tenant_admin), "GET", "/auth/tenants", "").0,
             200
@@ -7923,7 +7417,6 @@ mod tests {
         );
     }
 
-    /// Monitoring opens this address to more machines than the main one (B-705).
     #[test]
     fn the_metrics_address_serves_only_metrics_and_health() {
         let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
@@ -7962,7 +7455,6 @@ mod tests {
         for path in ["/metrics", "/v1/ops/metrics", "/health/live"] {
             assert_eq!(status(&metrics, "GET", path), 200, "{path}");
         }
-        // Every other route of the catalog is closed there.
         let catalog = crate::server::routes::discovered_route_catalog();
         let mut open: Vec<&str> = catalog
             .routes()
@@ -7979,8 +7471,6 @@ mod tests {
         assert!(open.is_empty(), "{open:?}");
     }
 
-    /// With policies in use the second check took the administrator token for
-    /// the token of a user, so nobody passed both (B-707).
     #[test]
     fn the_admin_token_opens_metrics_status_and_audit_beside_policies() {
         let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
@@ -8009,7 +7499,6 @@ mod tests {
             "/admin/blob_cache/stats",
         ];
 
-        // Without the token, an administrator that a policy allows, and nobody else.
         for path in admin_paths {
             assert_eq!(status(Some(&platform_admin), path), 200, "{path}");
             assert!(matches!(status(Some(&writer), path), 401 | 403), "{path}");
@@ -8028,7 +7517,6 @@ mod tests {
                 assert_eq!(status(other, path), 401, "{path} {other:?}");
             }
         }
-        // It opens nothing where the token of a user is asked for.
         for path in ["/cluster/status", "/replication/status", "/collections"] {
             assert_eq!(status(Some("b707-operator-secret"), path), 401, "{path}");
             assert_eq!(status(Some(&platform_admin), path), 200, "{path}");
@@ -8167,8 +7655,6 @@ mod tests {
     fn write_role_user_cannot_mint_an_api_key_for_another_principal() {
         let (server, store, _admin_key, writer_key) = server_with_users();
 
-        // The handler took no headers at all: any write-role bearer could
-        // name `root` in the body and receive an admin key.
         assert_eq!(
             server
                 .route(authed_request(
@@ -8193,7 +7679,6 @@ mod tests {
             403,
             "an API key must not exceed the caller's own role"
         );
-        // Self-service at or below the caller's own role keeps working.
         assert_eq!(
             server
                 .route(authed_request(
@@ -8216,8 +7701,6 @@ mod tests {
         assert_eq!(root_keys, 1, "root must still own exactly its own key");
     }
 
-    /// The role `read` runs queries over HTTP, as it does over gRPC, and still
-    /// changes nothing.
     #[test]
     fn b258_a_reader_can_query_over_http_and_changes_nothing() {
         use crate::auth::enforcement_mode::PolicyEnforcementMode;
@@ -8299,7 +7782,6 @@ mod tests {
                 let (status, text) = query(&reader_key, sql);
                 assert!(status >= 400, "{sql}: {status} {text}");
             }
-            // Requests that change data without a statement stay closed.
             let row = crate::json!({ "fields": crate::json!({ "id": 3, "note": "x" }) });
             let (status, _) = send(&reader_key, "/collections/notes/rows", row);
             assert_eq!(status, 401);
@@ -8340,7 +7822,6 @@ mod tests {
         assert_eq!(change(&eve, own("eve", "old")), 200);
         assert!(login(None, "eve", "new").is_ok() && login(None, "eve", "old").is_err());
 
-        // A name means a user of the caller's own tenant.
         let ann = login(Some("acme"), "ann", "old").expect("login").token;
         let mut elsewhere = own("ann", "platform");
         if let crate::json::Value::Object(fields) = &mut elsewhere {
@@ -8351,7 +7832,6 @@ mod tests {
         assert!(login(Some("acme"), "ann", "new").is_ok());
         assert!(login(None, "ann", "platform").is_ok());
 
-        // As before, others need a policy or the role `admin`.
         assert_eq!(change(&writer_key, own("ann", "platform")), 403);
         assert_eq!(change(&admin_key, own("ann", "platform")), 200);
         assert!(login(None, "ann", "new").is_ok());
@@ -8459,7 +7939,6 @@ mod tests {
             }
         };
 
-        // 1. Read-only HTTP requests succeed on GET and read-only POST /query.
         let health = server.route(make_req("GET", "/health", "", true));
         assert_eq!(health.status, 200);
 
@@ -8476,7 +7955,6 @@ mod tests {
             String::from_utf8_lossy(&select_resp.body)
         );
 
-        // 2. SQL writes, DDL, and BEGIN READ WRITE via POST /query fail closed with 403.
         for blocked_sql in [
             "INSERT INTO http_b118a (id, val) VALUES (2, 'blocked')",
             "UPDATE http_b118a SET val = 'mut' WHERE id = 1",
@@ -8495,8 +7973,6 @@ mod tests {
             );
         }
 
-        // 3. Mutating REST endpoints (POST rows, PUT/DELETE) and NDJSON input
-        //    streams fail closed with 403 before touching storage.
         for (method, path, body) in [
             (
                 "POST",
@@ -8541,7 +8017,6 @@ mod tests {
             "POST /streams/input with X-RedDB-Read-Only: true must return 403, got: {raw_text}"
         );
 
-        // 4. Sibling HTTP request WITHOUT X-RedDB-Read-Only writes cleanly.
         let rw_resp = server.route(make_req(
             "POST",
             "/query",
@@ -8565,7 +8040,6 @@ mod tests {
     }
 }
 
-/// Match `/collections/:name/kvs/invalidate_tags`.
 fn collection_kv_invalidate_tags_path(path: &str) -> Option<&str> {
     let prefix = "/collections/";
     let trimmed = path.strip_prefix(prefix)?;
@@ -8578,7 +8052,6 @@ fn collection_kv_invalidate_tags_path(path: &str) -> Option<&str> {
     }
 }
 
-/// Match `/collections/:name/kvs/:key` to extract collection and key.
 fn collection_kv_path(path: &str) -> Option<(String, String)> {
     let prefix = "/collections/";
     let trimmed = path.strip_prefix(prefix)?;
@@ -8594,7 +8067,6 @@ fn collection_kv_path(path: &str) -> Option<(String, String)> {
     }
 }
 
-/// Match `/collections/:name/kv/:key/watch` or `/collections/:name/kvs/:key/watch`.
 fn collection_kv_watch_path(path: &str) -> Option<(String, String)> {
     let prefix = "/collections/";
     let trimmed = path.strip_prefix(prefix)?;
@@ -8612,15 +8084,6 @@ fn collection_kv_watch_path(path: &str) -> Option<(String, String)> {
     }
 }
 
-/// Issue #760 — does the request's `Accept` header opt in to NDJSON
-/// output streaming? Matches the canonical `application/x-ndjson` and
-/// the two common alternates (`application/ndjson`, `text/ndjson`),
-/// case-insensitively, ignoring `q=` weight suffixes. A plain
-/// `application/json` Accept is *not* a streaming opt-in — that
-/// continues to ride the materialising one-shot path.
-/// Issue #763 — does the request carry an NDJSON body? Used to gate
-/// the input-stream entry point. Matches `application/x-ndjson` and
-/// the same alternates accepted by [`wants_ndjson_response`].
 pub(crate) fn content_type_is_ndjson(headers: &BTreeMap<String, String>) -> bool {
     let Some(raw) = headers.get("content-type") else {
         return false;
@@ -8655,11 +8118,6 @@ pub(crate) fn wants_ndjson_response(headers: &BTreeMap<String, String>) -> bool 
     })
 }
 
-/// PLAN.md Phase 4.4 — derive a stable principal label from a
-/// request's headers. Bearer tokens are hashed (sha256 prefix) so
-/// the metrics label never leaks the raw token. Unauthenticated
-/// requests share the `anon` bucket. No other header counts, because the caller
-/// can choose it.
 pub(crate) fn principal_for(headers: &BTreeMap<String, String>) -> String {
     if let Some(auth) = headers.get("authorization") {
         if let Some(token) = auth.strip_prefix("Bearer ") {
@@ -8672,15 +8130,6 @@ pub(crate) fn principal_for(headers: &BTreeMap<String, String>) -> String {
     crate::runtime::quota_bucket::ANONYMOUS_CALLER.to_string()
 }
 
-/// Issue #761 / S2 — build the structured 429 refusal handed back when
-/// `try_route_streaming` cannot acquire a stream slot. Both cap-fired
-/// codes share the same response shape so clients can branch on the
-/// `code` field without re-parsing.
-///
-/// Wire shape:
-///   `Retry-After: <seconds>`  header
-///   `{"ok": false, "error": {"code": <code>, "limit": N, "current": M,
-///                            "principal": "..."?}}`
 pub(crate) fn stream_capacity_refusal_response(
     err: &crate::server::output_stream::AcquireError,
 ) -> HttpResponse {
@@ -8719,10 +8168,6 @@ pub(crate) fn stream_capacity_refusal_response(
     root.insert("error".to_string(), JsonValue::Object(error_obj));
 
     let mut response = json_response(429, JsonValue::Object(root));
-    // `Retry-After: 1` (seconds) — a stream slot frees the moment any
-    // other stream ends, so a one-second hint matches the actual
-    // recovery cadence; the structured `current`/`limit` fields are
-    // the load-bearing signal for clients with smarter backoff.
     if let Ok(retry_after) =
         crate::server::header_escape_guard::HeaderEscapeGuard::header_value("1")
     {
@@ -8731,14 +8176,6 @@ pub(crate) fn stream_capacity_refusal_response(
     response
 }
 
-/// Issue #934 / PRD #930 — structured refusal for a request rejected by the
-/// per-principal concurrent in-flight cap at the async edge. Shares the
-/// `{"ok":false,"error":{code,limit,current,principal}}` shape with the
-/// stream-capacity refusal so a client can branch on `error.code` without
-/// re-parsing prose, and carries a `Retry-After` header for clients with
-/// only header-level backoff. The principal label is emitted through the
-/// tainted-field path so a hostile `x-reddb-replica-id` header can't break
-/// out of the JSON string.
 pub(crate) fn principal_inflight_refusal_response(
     err: &crate::server::http_principal_limiter::PrincipalCapExceeded,
     retry_after_secs: u64,
@@ -8780,9 +8217,6 @@ pub(crate) fn principal_inflight_refusal_response(
     response
 }
 
-/// The collection a request addresses on the generic collection surfaces:
-/// the route's `:collection` parameter, or the segment after
-/// `collections/`, `kv/` or `rest/v1/` (wildcard routes).
 fn generic_collection_names(method: &str, path: &str) -> Vec<String> {
     let mut names = Vec::new();
     if let Some(matched) = RedDBServer::discovered_route(method, path) {
@@ -8805,13 +8239,6 @@ fn generic_collection_names(method: &str, path: &str) -> Vec<String> {
     names
 }
 
-/// red.config is a system collection: the generic collection surfaces
-/// (rows, entities, scan, KV, bulk, watch, REST publication, …) never
-/// write it, and serve it only to a platform administrator (`reader`), because
-/// it names the collections of every tenant. The retired `red_config` name is
-/// refused outright. One check here covers every route, present and
-/// future, that names a collection; the runtime applies the same policy
-/// behind SQL, gRPC and MCP.
 fn red_config_collection_guard(method: &str, path: &str, reader: bool) -> Option<HttpResponse> {
     let names = generic_collection_names(method, path);
     if names
@@ -8839,8 +8266,6 @@ fn red_config_collection_guard(method: &str, path: &str, reader: bool) -> Option
     ))
 }
 
-/// The operator's token: `RED_ADMIN_TOKEN`, or the contents of
-/// `RED_ADMIN_TOKEN_FILE`. `None` only when neither is set.
 pub(crate) fn read_admin_token() -> Option<String> {
     crate::utils::guarding_secret("RED_ADMIN_TOKEN")
 }

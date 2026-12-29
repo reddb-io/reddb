@@ -19,14 +19,11 @@ pub enum ChangeOperation {
     Update,
     Delete,
     Refresh,
-    /// One committed transaction; payload contains encoded member records.
     Transaction,
     CreateKv,
     CreateTenantTable,
     CreateTable,
     CreateIndex,
-    /// The complete current users and rights, or one table's complete masks
-    /// and row policies. A replica replaces what it has.
     AccessRules,
 }
 
@@ -71,7 +68,6 @@ impl ChangeOperation {
         self.as_wire_str()
     }
 
-    /// Catalog changes, which travel alone inside a transaction envelope.
     pub fn is_catalog_create(self) -> bool {
         matches!(
             self,
@@ -118,7 +114,6 @@ impl ChangeOperation {
 #[derive(Debug, Clone)]
 pub struct PublishedRelation {
     pub names: Vec<String>,
-    /// Name, PostgreSQL type OID and replica identity membership.
     pub columns: Vec<(String, u32, bool)>,
 }
 
@@ -133,34 +128,18 @@ pub struct ChangeRecord {
     pub entity_kind: String,
     pub entity_bytes: Option<Vec<u8>>,
     pub metadata: Option<JsonValue>,
-    /// Previous SQL primary key in declared order, in PostgreSQL text format.
-    /// Only written for updates and deletes on a published table.
     pub old_key: Option<Vec<(String, String)>>,
-    /// Publication membership and column layout at the time of the change.
     pub publication: Option<PublishedRelation>,
     pub refresh_records: Option<Vec<Vec<u8>>>,
-    /// Issue #991 — stable identity of the range this user-data change
-    /// belongs to (`RangeId`, from the #989 ownership catalog), or `None`
-    /// for records that predate range replication. Carried so replicas and
-    /// recovery can route a change to its range and gate it against that
-    /// range's authority watermark.
     pub range_id: Option<u64>,
-    /// Issue #991 — the owning range's `OwnershipEpoch` at the moment this
-    /// change was produced. The epoch bumps only when write authority moves
-    /// to a new owner, so a record whose epoch is behind the target range's
-    /// accepted epoch is a write from a deposed owner and is fenced. `None`
-    /// for legacy records and non-range-replicated changes.
     pub ownership_epoch: Option<u64>,
 }
 
-/// Internal range payload with a fixed native time series codec.
 pub const RANGE_METRICS_KIND: &str = "timeseries:v14";
 
 impl ChangeRecord {
-    /// The kind as the receiver gets it. A new operation has to choose here.
     fn wire_kind(&self) -> &str {
         match self.operation {
-            // The receiver decides by the exact name what to do.
             ChangeOperation::AccessRules => &self.entity_kind,
             ChangeOperation::Insert
             | ChangeOperation::Update
@@ -180,9 +159,7 @@ impl ChangeRecord {
         }
     }
 
-    /// Older peers reject the new operation before applying any member.
     pub fn for_transaction(lsn: u64, timestamp: u64, records: Vec<ChangeRecord>) -> Self {
-        // JSON doubles the size of an entity, so large ones use the compact form.
         let encode = |record: &Self| match &record.entity_bytes {
             Some(bytes) if bytes.len() > 1024 * 1024 => record.encode_compact(),
             _ => record.encode(),
@@ -218,9 +195,6 @@ impl ChangeRecord {
         }
     }
 
-    /// Stamp this record with the authority metadata of the range that owns
-    /// it (issue #991): the stable range identity and the owner's current
-    /// ownership epoch. The term is set independently via [`Self::with_term`].
     pub fn with_range_authority(mut self, range_id: u64, ownership_epoch: u64) -> Self {
         self.range_id = Some(range_id);
         self.ownership_epoch = Some(ownership_epoch);
@@ -273,8 +247,6 @@ impl ChangeRecord {
                 .collect();
             object.insert("refresh_records_hex".to_string(), JsonValue::Array(arr));
         }
-        // Issue #991 — range authority is omitted entirely when absent so a
-        // non-range-replicated record stays byte-for-byte the legacy shape.
         if let Some(range_id) = self.range_id {
             object.insert("range_id".to_string(), JsonValue::Number(range_id.into()));
         }
@@ -293,9 +265,6 @@ impl ChangeRecord {
             .into_bytes()
     }
 
-    /// Compact binary encoding prefixed with [`CHANGE_RECORD_BINARY_MAGIC`]
-    /// (`b"RCB1"`), avoiding UTF-8 JSON formatting and 2x hex expansion of
-    /// `entity_bytes`. Transparently decoded by [`Self::decode`].
     pub fn encode_compact(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(
             CHANGE_RECORD_BINARY_MAGIC.len()
@@ -308,8 +277,6 @@ impl ChangeRecord {
         buf
     }
 
-    /// Whether these bytes are an insert or update that was logged without its
-    /// row. Doesn't decode the record.
     pub fn lacks_row(bytes: &[u8]) -> bool {
         const KEY: &[u8] = b"\"entity_bytes_hex\"";
         if let Some(rest) = bytes.strip_prefix(&CHANGE_RECORD_BINARY_MAGIC) {
@@ -325,8 +292,6 @@ impl ChangeRecord {
             && Self::decode(bytes).is_ok_and(|record| record.is_without_row())
     }
 
-    /// An insert or update without its row. The owner of a cluster's range never
-    /// logs one.
     pub fn is_without_row(&self) -> bool {
         Self::writes_row(self.operation) && self.entity_bytes.is_none() && self.range_id.is_none()
     }
@@ -418,15 +383,11 @@ impl ChangeRecord {
                 None | Some(JsonValue::Null) => None,
                 _ => return Err("refresh_records_hex is not an array".to_string()),
             },
-            // Issue #991 — absent on legacy records (decodes to `None`), so
-            // old payloads keep round-tripping unchanged.
             range_id: value.get("range_id").and_then(JsonValue::as_u64),
             ownership_epoch: value.get("ownership_epoch").and_then(JsonValue::as_u64),
         })
     }
 
-    /// Encode this record into a compact little-endian binary frame (no JSON
-    /// formatting, no hex expansion of `entity_bytes`).
     pub fn encode_binary_into(&self, out: &mut Vec<u8>) {
         let mut flags: u16 = 0;
         if self.entity_bytes.is_some() {
@@ -642,16 +603,11 @@ impl ChangeRecord {
     }
 }
 
-/// 4-byte magic prefix for single-record compact binary `ChangeRecord`
-/// payloads emitted by [`ChangeRecord::encode_compact`]. Never collides with
-/// JSON objects (`'{'`).
 pub const CHANGE_RECORD_BINARY_MAGIC: [u8; 4] = *b"RCB1";
 pub const CHANGE_BATCH_MAGIC: [u8; 4] = *b"RDCB";
 pub const CHANGE_BATCH_VERSION: u8 = 1;
 pub const CHANGE_BATCH_CODEC_RAW: u8 = 0;
 pub const CHANGE_BATCH_CODEC_ZSTD: u8 = 1;
-/// Default raw byte threshold above which binary replication batches try fast
-/// zstd level-1 compression. Small OLTP writes stay uncompressed (zero CPU).
 pub const DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD: usize = 4_096;
 
 const MAX_BINARY_BATCH_RECORDS: usize = 1_000_000;
@@ -731,10 +687,6 @@ fn take_string(cursor: &mut &[u8]) -> Result<String, String> {
         .map_err(|err| format!("invalid UTF-8 in binary ChangeRecord: {err}"))
 }
 
-/// Encode a slice of `ChangeRecord`s into raw concatenated binary fragments
-/// (without the outer `RDCB` batch header) so coalescing mirror shippers can
-/// encode ONCE for all `RF - 1` replicas and concatenate queued fragments in
-/// O(memcpy) without re-encoding.
 pub fn encode_change_record_fragments(records: &[ChangeRecord]) -> Vec<u8> {
     let est_bytes: usize = records
         .iter()
@@ -747,9 +699,6 @@ pub fn encode_change_record_fragments(records: &[ChangeRecord]) -> Vec<u8> {
     out
 }
 
-/// Frame one or more raw binary record fragments into a single `RDCB` binary
-/// wire batch, opportunistically applying fast zstd level-1 compression when
-/// total payload >= `compress_threshold` and compression saves >= 15%.
 pub fn frame_change_record_fragments(
     record_count: u32,
     raw_fragments: &[&[u8]],
@@ -793,7 +742,6 @@ pub fn frame_change_record_fragments(
     out
 }
 
-/// Encode a slice of `ChangeRecord`s into a framed `RDCB` binary batch.
 pub fn encode_change_batch_binary(records: &[ChangeRecord]) -> Vec<u8> {
     let fragments = encode_change_record_fragments(records);
     frame_change_record_fragments(
@@ -803,7 +751,6 @@ pub fn encode_change_batch_binary(records: &[ChangeRecord]) -> Vec<u8> {
     )
 }
 
-/// Decode a framed `RDCB` binary batch back into `ChangeRecord`s.
 pub fn decode_change_batch_binary(bytes: &[u8]) -> Result<Vec<ChangeRecord>, String> {
     if bytes.len() < 10 {
         return Err("binary ChangeRecord batch shorter than 10-byte header".to_string());
@@ -859,17 +806,6 @@ pub fn decode_change_batch_binary(bytes: &[u8]) -> Result<Vec<ChangeRecord>, Str
     Ok(out)
 }
 
-/// Issue #991 — the range-authority watermark a replica or recovery target
-/// holds for a single range: the minimum term and ownership epoch it will
-/// accept for that range's user-data changes.
-///
-/// The physical WAL stays the source of truth; this fence operates purely on
-/// the derived metadata each [`ChangeRecord`] carries. A record stamped for
-/// this range whose term or ownership epoch is behind the watermark is a write
-/// from a stale (deposed) owner or a superseded timeline and must be rejected
-/// before it is applied. Records for a *different* range, or records with no
-/// range identity at all (legacy / non-range-replicated), are not this fence's
-/// concern and pass through untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangeAuthority {
     pub range_id: u64,
@@ -877,17 +813,12 @@ pub struct RangeAuthority {
     pub min_ownership_epoch: u64,
 }
 
-/// Why a [`RangeAuthority`] rejected a record (issue #991).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeAdmitError {
-    /// The record's term is behind the term this range has accepted — a
-    /// returning ex-owner streaming on a superseded timeline.
     StaleTerm {
         record_term: u64,
         accepted_term: u64,
     },
-    /// The record's ownership epoch is behind the range's accepted epoch — a
-    /// write produced by an owner that has since lost write authority.
     StaleOwnershipEpoch {
         record_epoch: u64,
         accepted_epoch: u64,
@@ -895,10 +826,6 @@ pub enum RangeAdmitError {
 }
 
 impl RangeAuthority {
-    /// Decide whether `record` may be applied to this range. Only records
-    /// explicitly stamped for `self.range_id` are gated; everything else is
-    /// admitted. Term is checked before epoch so a stale timeline is reported
-    /// as such even when its epoch also lags.
     pub fn admit(&self, record: &ChangeRecord) -> Result<(), RangeAdmitError> {
         if record.range_id != Some(self.range_id) {
             return Ok(());
@@ -909,8 +836,6 @@ impl RangeAuthority {
                 accepted_term: self.min_term,
             });
         }
-        // A record stamped for this range but missing an epoch predates epoch
-        // fencing; admit it on term alone rather than fail closed on absence.
         if let Some(epoch) = record.ownership_epoch {
             if epoch < self.min_ownership_epoch {
                 return Err(RangeAdmitError::StaleOwnershipEpoch {
@@ -1057,7 +982,6 @@ mod tests {
 
     #[test]
     fn an_unknown_operation_is_an_error() {
-        // What a replica of an older version sees.
         let record = ChangeRecord::for_refresh(7, 1234, "notes", Vec::new());
         let json = String::from_utf8(record.encode()).expect("JSON");
         let json = json.replace(r#""operation":"refresh""#, r#""operation":"a_later_one""#);
@@ -1072,9 +996,6 @@ mod tests {
 
     #[test]
     fn legacy_record_without_range_authority_decodes_to_none() {
-        // A payload from before #991 carries neither field; decoding must
-        // leave both absent rather than fabricate a default that would later
-        // collide with a real range fence.
         let legacy =
             br#"{"term":2,"lsn":4,"timestamp":1,"operation":"insert","collection":"users","rid":1,"kind":"row"}"#;
 
@@ -1158,7 +1079,6 @@ mod tests {
                 accepted_epoch: 4,
             })
         );
-        // Term is checked first, so a doubly-stale record reports the term.
         assert_eq!(
             fence.admit(&stamped(1, 7, 1)),
             Err(RangeAdmitError::StaleTerm {
@@ -1175,9 +1095,7 @@ mod tests {
             min_term: 5,
             min_ownership_epoch: 5,
         };
-        // Stale, but for a different range — not this fence's business.
         assert_eq!(fence.admit(&stamped(1, 99, 1)), Ok(()));
-        // No range identity at all — legacy record passes through.
         let mut legacy = stamped(1, 7, 1);
         legacy.range_id = None;
         legacy.ownership_epoch = None;
@@ -1252,8 +1170,6 @@ mod tests {
         assert_eq!(pub_dec.names, vec!["pub_a".to_string()]);
         assert_eq!(pub_dec.columns.len(), 2);
 
-        // Coalesced multi-fragment batch > 4 KiB triggers zstd compression and
-        // shrinks dramatically compared to JSON hex encoding.
         let mut batch_a = Vec::new();
         let mut batch_b = Vec::new();
         for i in 0..100u64 {
@@ -1315,9 +1231,7 @@ mod tests {
         assert!(decode_change_batch_binary(b"BADM\x01\x00\x00\x00\x00\x00").is_err());
         assert!(decode_change_batch_binary(b"RDCB\x99\x00\x00\x00\x00\x00").is_err());
         assert!(decode_change_batch_binary(b"RDCB\x01\x09\x00\x00\x00\x00").is_err());
-        // Claims 1 record with 0 payload bytes.
         assert!(decode_change_batch_binary(b"RDCB\x01\x00\x01\x00\x00\x00").is_err());
-        // Valid 0-record batch with trailing garbage rejected.
         assert!(decode_change_batch_binary(b"RDCB\x01\x00\x00\x00\x00\x00\xff").is_err());
     }
 
@@ -1390,7 +1304,6 @@ mod tests {
             compact.len(),
             json.len()
         );
-        // Plain OLTP row (without metadata/publication) beats JSON+hex by >2x.
         let plain = ChangeRecord {
             metadata: None,
             old_key: None,

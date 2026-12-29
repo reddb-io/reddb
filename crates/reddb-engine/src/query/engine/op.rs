@@ -1,47 +1,14 @@
-//! Algebraic Query Operators
-//!
-//! Jena-inspired operator tree representing query algebra.
-//!
-//! # Operator Hierarchy
-//!
-//! ```text
-//! Op
-//! ├── OpBGP           - Basic Graph Pattern (triple patterns)
-//! ├── OpTriple        - Single triple pattern
-//! ├── OpJoin          - Join two operators
-//! ├── OpLeftJoin      - Left outer join (OPTIONAL)
-//! ├── OpFilter        - Filter with expression
-//! ├── OpUnion         - Union of two operators
-//! ├── OpProject       - Select variables
-//! ├── OpDistinct      - Remove duplicates
-//! ├── OpReduced       - Remove adjacent duplicates
-//! ├── OpSlice         - Offset and limit
-//! ├── OpOrder         - Sort results
-//! ├── OpGroup         - Group by with aggregation
-//! ├── OpExtend        - Assign expression to variable
-//! ├── OpMinus         - Set difference
-//! ├── OpTable         - Inline data
-//! ├── OpSequence      - Sequential execution
-//! ├── OpDisjunction   - OR pattern
-//! └── OpNull          - Empty pattern
-//! ```
-
 use super::binding::{Binding, Value, Var};
 use std::fmt;
 
-/// Triple pattern for graph matching
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Triple {
-    /// Subject
     pub subject: Pattern,
-    /// Predicate
     pub predicate: Pattern,
-    /// Object
     pub object: Pattern,
 }
 
 impl Triple {
-    /// Create new triple pattern
     pub fn new(subject: Pattern, predicate: Pattern, object: Pattern) -> Self {
         Self {
             subject,
@@ -50,7 +17,6 @@ impl Triple {
         }
     }
 
-    /// Get all variables in this triple
     pub fn vars(&self) -> Vec<Var> {
         let mut vars = Vec::new();
         if let Pattern::Var(v) = &self.subject {
@@ -65,7 +31,6 @@ impl Triple {
         vars
     }
 
-    /// Check if this triple is concrete (no variables)
     pub fn is_concrete(&self) -> bool {
         !matches!(self.subject, Pattern::Var(_))
             && !matches!(self.predicate, Pattern::Var(_))
@@ -79,28 +44,20 @@ impl fmt::Display for Triple {
     }
 }
 
-/// Pattern element (variable or concrete value)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pattern {
-    /// Variable
     Var(Var),
-    /// URI/Node ID
     Uri(String),
-    /// Literal string
     Literal(String),
-    /// Literal with datatype
     TypedLiteral(String, String),
-    /// Any (wildcard)
     Any,
 }
 
 impl Pattern {
-    /// Check if this is a variable
     pub fn is_var(&self) -> bool {
         matches!(self, Pattern::Var(_))
     }
 
-    /// Get variable if present
     pub fn as_var(&self) -> Option<&Var> {
         match self {
             Pattern::Var(v) => Some(v),
@@ -108,7 +65,6 @@ impl Pattern {
         }
     }
 
-    /// Convert to Value
     pub fn to_value(&self) -> Option<Value> {
         match self {
             Pattern::Var(_) => None,
@@ -132,55 +88,32 @@ impl fmt::Display for Pattern {
     }
 }
 
-/// Core algebraic operator type
 #[derive(Debug, Clone)]
 pub enum Op {
-    /// Basic graph pattern (set of triples)
     BGP(OpBGP),
-    /// Single triple pattern
     Triple(OpTriple),
-    /// Inner join
     Join(OpJoin),
-    /// Left outer join (OPTIONAL)
     LeftJoin(OpLeftJoin),
-    /// Right outer join
     RightJoin(OpRightJoin),
-    /// Cross join (Cartesian product)
     CrossJoin(OpCrossJoin),
-    /// Filter
     Filter(OpFilter),
-    /// Union
     Union(OpUnion),
-    /// Project to variables
     Project(OpProject),
-    /// Distinct
     Distinct(OpDistinct),
-    /// Reduced (remove adjacent duplicates)
     Reduced(OpReduced),
-    /// Offset/Limit
     Slice(OpSlice),
-    /// Order by
     Order(OpOrder),
-    /// Group by
     Group(OpGroup),
-    /// Extend (bind expression to variable)
     Extend(OpExtend),
-    /// Set difference
     Minus(OpMinus),
-    /// Set intersection
     Intersect(OpIntersect),
-    /// Inline data
     Table(OpTable),
-    /// Sequential execution
     Sequence(OpSequence),
-    /// Disjunction (OR patterns)
     Disjunction(OpDisjunction),
-    /// Empty pattern
     Null(OpNull),
 }
 
 impl Op {
-    /// Get all variables in this operator
     pub fn vars(&self) -> Vec<Var> {
         match self {
             Op::BGP(op) => op.vars(),
@@ -252,7 +185,6 @@ impl Op {
             }
             Op::Minus(op) => op.left.vars(),
             Op::Intersect(op) => {
-                // Intersection preserves common variables
                 let left_vars = op.left.vars();
                 let right_vars = op.right.vars();
                 left_vars
@@ -287,38 +219,31 @@ impl Op {
         }
     }
 
-    /// Check if this operator is a null/empty pattern
     pub fn is_null(&self) -> bool {
         matches!(self, Op::Null(_))
     }
 }
 
-/// Basic Graph Pattern - set of triple patterns
 #[derive(Debug, Clone)]
 pub struct OpBGP {
-    /// Triple patterns
     pub triples: Vec<Triple>,
 }
 
 impl OpBGP {
-    /// Create empty BGP
     pub fn new() -> Self {
         Self {
             triples: Vec::new(),
         }
     }
 
-    /// Create from triples
     pub fn from_triples(triples: Vec<Triple>) -> Self {
         Self { triples }
     }
 
-    /// Add triple
     pub fn add(&mut self, triple: Triple) {
         self.triples.push(triple);
     }
 
-    /// Get all variables
     pub fn vars(&self) -> Vec<Var> {
         let mut vars = Vec::new();
         for triple in &self.triples {
@@ -331,7 +256,6 @@ impl OpBGP {
         vars
     }
 
-    /// Check if empty
     pub fn is_empty(&self) -> bool {
         self.triples.is_empty()
     }
@@ -343,20 +267,17 @@ impl Default for OpBGP {
     }
 }
 
-/// Single triple pattern
 #[derive(Debug, Clone)]
 pub struct OpTriple {
     pub triple: Triple,
 }
 
 impl OpTriple {
-    /// Create new triple op
     pub fn new(triple: Triple) -> Self {
         Self { triple }
     }
 }
 
-/// Join two operators
 #[derive(Debug, Clone)]
 pub struct OpJoin {
     pub left: Box<Op>,
@@ -364,7 +285,6 @@ pub struct OpJoin {
 }
 
 impl OpJoin {
-    /// Create join
     pub fn new(left: Op, right: Op) -> Self {
         Self {
             left: Box::new(left),
@@ -372,7 +292,6 @@ impl OpJoin {
         }
     }
 
-    /// Create from multiple ops (left-associative join chain)
     pub fn join_all(ops: Vec<Op>) -> Op {
         if ops.is_empty() {
             return Op::Null(OpNull);
@@ -389,17 +308,14 @@ impl OpJoin {
     }
 }
 
-/// Left outer join (OPTIONAL)
 #[derive(Debug, Clone)]
 pub struct OpLeftJoin {
     pub left: Box<Op>,
     pub right: Box<Op>,
-    /// Filter expression for the join
     pub filter: Option<FilterExpr>,
 }
 
 impl OpLeftJoin {
-    /// Create left join
     pub fn new(left: Op, right: Op) -> Self {
         Self {
             left: Box::new(left),
@@ -408,7 +324,6 @@ impl OpLeftJoin {
         }
     }
 
-    /// Create with filter
     pub fn with_filter(left: Op, right: Op, filter: FilterExpr) -> Self {
         Self {
             left: Box::new(left),
@@ -418,17 +333,14 @@ impl OpLeftJoin {
     }
 }
 
-/// Right outer join
 #[derive(Debug, Clone)]
 pub struct OpRightJoin {
     pub left: Box<Op>,
     pub right: Box<Op>,
-    /// Filter expression for the join
     pub filter: Option<FilterExpr>,
 }
 
 impl OpRightJoin {
-    /// Create right join
     pub fn new(left: Op, right: Op) -> Self {
         Self {
             left: Box::new(left),
@@ -437,7 +349,6 @@ impl OpRightJoin {
         }
     }
 
-    /// Create with filter
     pub fn with_filter(left: Op, right: Op, filter: FilterExpr) -> Self {
         Self {
             left: Box::new(left),
@@ -447,7 +358,6 @@ impl OpRightJoin {
     }
 }
 
-/// Cross join (Cartesian product)
 #[derive(Debug, Clone)]
 pub struct OpCrossJoin {
     pub left: Box<Op>,
@@ -455,7 +365,6 @@ pub struct OpCrossJoin {
 }
 
 impl OpCrossJoin {
-    /// Create cross join
     pub fn new(left: Op, right: Op) -> Self {
         Self {
             left: Box::new(left),
@@ -464,70 +373,44 @@ impl OpCrossJoin {
     }
 }
 
-/// Filter expression for filtering bindings
 #[derive(Debug, Clone)]
 pub enum FilterExpr {
-    /// Equality
     Eq(ExprTerm, ExprTerm),
-    /// Not equal
     NotEq(ExprTerm, ExprTerm),
-    /// Less than
     Lt(ExprTerm, ExprTerm),
-    /// Less than or equal
     LtEq(ExprTerm, ExprTerm),
-    /// Greater than
     Gt(ExprTerm, ExprTerm),
-    /// Greater than or equal
     GtEq(ExprTerm, ExprTerm),
-    /// Logical AND
     And(Box<FilterExpr>, Box<FilterExpr>),
-    /// Logical OR
     Or(Box<FilterExpr>, Box<FilterExpr>),
-    /// Logical NOT
     Not(Box<FilterExpr>),
-    /// Bound check
     Bound(Var),
-    /// Regex match
     Regex(ExprTerm, String, Option<String>),
-    /// String starts with
     StartsWith(ExprTerm, String),
-    /// String ends with
     EndsWith(ExprTerm, String),
-    /// String contains
     Contains(ExprTerm, String),
-    /// Is IRI
     IsUri(ExprTerm),
-    /// Is literal
     IsLiteral(ExprTerm),
-    /// Is blank node
     IsBlank(ExprTerm),
-    /// In list
     In(ExprTerm, Vec<ExprTerm>),
-    /// Not in list
     NotIn(ExprTerm, Vec<ExprTerm>),
-    /// True constant
     True,
-    /// False constant
     False,
 }
 
 impl FilterExpr {
-    /// Create AND expression
     pub fn and(left: FilterExpr, right: FilterExpr) -> FilterExpr {
         FilterExpr::And(Box::new(left), Box::new(right))
     }
 
-    /// Create OR expression
     pub fn or(left: FilterExpr, right: FilterExpr) -> FilterExpr {
         FilterExpr::Or(Box::new(left), Box::new(right))
     }
 
-    /// Create NOT expression
     pub fn not(expr: FilterExpr) -> FilterExpr {
         FilterExpr::Not(Box::new(expr))
     }
 
-    /// Evaluate against a binding
     pub fn evaluate(&self, binding: &Binding) -> bool {
         match self {
             FilterExpr::Eq(left, right) => {
@@ -550,7 +433,6 @@ impl FilterExpr {
             FilterExpr::Bound(var) => binding.contains(var),
             FilterExpr::Regex(term, pattern, flags) => {
                 if let Some(Value::String(s)) = term.evaluate(binding) {
-                    // Simple regex matching (production would use regex crate)
                     let case_insensitive = flags.as_ref().map(|f| f.contains('i')).unwrap_or(false);
                     if case_insensitive {
                         s.to_lowercase().contains(&pattern.to_lowercase())
@@ -623,7 +505,6 @@ impl FilterExpr {
     }
 }
 
-/// Compare two terms with a comparison function
 fn compare_terms<F>(left: &ExprTerm, right: &ExprTerm, binding: &Binding, cmp: F) -> bool
 where
     F: Fn(i64, i64) -> bool,
@@ -637,27 +518,18 @@ where
     }
 }
 
-/// Expression term
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprTerm {
-    /// Variable reference
     Var(Var),
-    /// Constant value
     Const(Value),
-    /// String function result
     Str(Box<ExprTerm>),
-    /// Lowercase
     LCase(Box<ExprTerm>),
-    /// Uppercase
     UCase(Box<ExprTerm>),
-    /// String length
     StrLen(Box<ExprTerm>),
-    /// Concatenation
     Concat(Vec<ExprTerm>),
 }
 
 impl ExprTerm {
-    /// Evaluate term against binding
     pub fn evaluate(&self, binding: &Binding) -> Option<Value> {
         match self {
             ExprTerm::Var(var) => binding.get(var).cloned(),
@@ -701,7 +573,6 @@ impl ExprTerm {
     }
 }
 
-/// Filter operator
 #[derive(Debug, Clone)]
 pub struct OpFilter {
     pub filter: FilterExpr,
@@ -709,7 +580,6 @@ pub struct OpFilter {
 }
 
 impl OpFilter {
-    /// Create filter
     pub fn new(filter: FilterExpr, sub_op: Op) -> Self {
         Self {
             filter,
@@ -718,7 +588,6 @@ impl OpFilter {
     }
 }
 
-/// Union operator
 #[derive(Debug, Clone)]
 pub struct OpUnion {
     pub left: Box<Op>,
@@ -726,7 +595,6 @@ pub struct OpUnion {
 }
 
 impl OpUnion {
-    /// Create union
     pub fn new(left: Op, right: Op) -> Self {
         Self {
             left: Box::new(left),
@@ -735,7 +603,6 @@ impl OpUnion {
     }
 }
 
-/// Project operator
 #[derive(Debug, Clone)]
 pub struct OpProject {
     pub vars: Vec<Var>,
@@ -743,7 +610,6 @@ pub struct OpProject {
 }
 
 impl OpProject {
-    /// Create project
     pub fn new(vars: Vec<Var>, sub_op: Op) -> Self {
         Self {
             vars,
@@ -752,14 +618,12 @@ impl OpProject {
     }
 }
 
-/// Distinct operator
 #[derive(Debug, Clone)]
 pub struct OpDistinct {
     pub sub_op: Box<Op>,
 }
 
 impl OpDistinct {
-    /// Create distinct
     pub fn new(sub_op: Op) -> Self {
         Self {
             sub_op: Box::new(sub_op),
@@ -767,14 +631,12 @@ impl OpDistinct {
     }
 }
 
-/// Reduced operator (adjacent duplicate removal)
 #[derive(Debug, Clone)]
 pub struct OpReduced {
     pub sub_op: Box<Op>,
 }
 
 impl OpReduced {
-    /// Create reduced
     pub fn new(sub_op: Op) -> Self {
         Self {
             sub_op: Box::new(sub_op),
@@ -782,7 +644,6 @@ impl OpReduced {
     }
 }
 
-/// Slice operator (offset/limit)
 #[derive(Debug, Clone)]
 pub struct OpSlice {
     pub sub_op: Box<Op>,
@@ -791,7 +652,6 @@ pub struct OpSlice {
 }
 
 impl OpSlice {
-    /// Create slice
     pub fn new(sub_op: Op, offset: u64, limit: Option<u64>) -> Self {
         Self {
             sub_op: Box::new(sub_op),
@@ -800,18 +660,15 @@ impl OpSlice {
         }
     }
 
-    /// Create limit only
     pub fn limit(sub_op: Op, limit: u64) -> Self {
         Self::new(sub_op, 0, Some(limit))
     }
 
-    /// Create offset only
     pub fn offset(sub_op: Op, offset: u64) -> Self {
         Self::new(sub_op, offset, None)
     }
 }
 
-/// Order key
 #[derive(Debug, Clone)]
 pub struct OrderKey {
     pub expr: ExprTerm,
@@ -819,7 +676,6 @@ pub struct OrderKey {
 }
 
 impl OrderKey {
-    /// Create ascending key
     pub fn asc(expr: ExprTerm) -> Self {
         Self {
             expr,
@@ -827,7 +683,6 @@ impl OrderKey {
         }
     }
 
-    /// Create descending key
     pub fn desc(expr: ExprTerm) -> Self {
         Self {
             expr,
@@ -836,7 +691,6 @@ impl OrderKey {
     }
 }
 
-/// Order operator
 #[derive(Debug, Clone)]
 pub struct OpOrder {
     pub sub_op: Box<Op>,
@@ -844,7 +698,6 @@ pub struct OpOrder {
 }
 
 impl OpOrder {
-    /// Create order
     pub fn new(sub_op: Op, keys: Vec<OrderKey>) -> Self {
         Self {
             sub_op: Box::new(sub_op),
@@ -853,7 +706,6 @@ impl OpOrder {
     }
 }
 
-/// Aggregate function
 #[derive(Debug, Clone)]
 pub enum Aggregate {
     Count(Option<ExprTerm>),
@@ -866,7 +718,6 @@ pub enum Aggregate {
     GroupConcat(ExprTerm, Option<String>),
 }
 
-/// Group operator
 #[derive(Debug, Clone)]
 pub struct OpGroup {
     pub sub_op: Box<Op>,
@@ -875,7 +726,6 @@ pub struct OpGroup {
 }
 
 impl OpGroup {
-    /// Create group
     pub fn new(sub_op: Op, group_vars: Vec<Var>) -> Self {
         Self {
             sub_op: Box::new(sub_op),
@@ -884,14 +734,12 @@ impl OpGroup {
         }
     }
 
-    /// Add aggregate
     pub fn with_aggregate(mut self, var: Var, agg: Aggregate) -> Self {
         self.aggregates.push((var, agg));
         self
     }
 }
 
-/// Extend operator (bind expression to variable)
 #[derive(Debug, Clone)]
 pub struct OpExtend {
     pub sub_op: Box<Op>,
@@ -900,7 +748,6 @@ pub struct OpExtend {
 }
 
 impl OpExtend {
-    /// Create extend
     pub fn new(sub_op: Op, var: Var, expr: ExprTerm) -> Self {
         Self {
             sub_op: Box::new(sub_op),
@@ -910,7 +757,6 @@ impl OpExtend {
     }
 }
 
-/// Minus operator (set difference)
 #[derive(Debug, Clone)]
 pub struct OpMinus {
     pub left: Box<Op>,
@@ -918,7 +764,6 @@ pub struct OpMinus {
 }
 
 impl OpMinus {
-    /// Create minus
     pub fn new(left: Op, right: Op) -> Self {
         Self {
             left: Box::new(left),
@@ -927,7 +772,6 @@ impl OpMinus {
     }
 }
 
-/// Intersect operator (set intersection)
 #[derive(Debug, Clone)]
 pub struct OpIntersect {
     pub left: Box<Op>,
@@ -935,7 +779,6 @@ pub struct OpIntersect {
 }
 
 impl OpIntersect {
-    /// Create intersect
     pub fn new(left: Op, right: Op) -> Self {
         Self {
             left: Box::new(left),
@@ -944,7 +787,6 @@ impl OpIntersect {
     }
 }
 
-/// Table operator (inline data VALUES)
 #[derive(Debug, Clone)]
 pub struct OpTable {
     pub vars: Vec<Var>,
@@ -952,12 +794,10 @@ pub struct OpTable {
 }
 
 impl OpTable {
-    /// Create table
     pub fn new(vars: Vec<Var>, rows: Vec<Vec<Option<Value>>>) -> Self {
         Self { vars, rows }
     }
 
-    /// Create empty table
     pub fn empty() -> Self {
         Self {
             vars: Vec::new(),
@@ -965,7 +805,6 @@ impl OpTable {
         }
     }
 
-    /// Create single-row table
     pub fn unit() -> Self {
         Self {
             vars: Vec::new(),
@@ -974,38 +813,32 @@ impl OpTable {
     }
 }
 
-/// Sequence operator
 #[derive(Debug, Clone)]
 pub struct OpSequence {
     pub ops: Vec<Op>,
 }
 
 impl OpSequence {
-    /// Create sequence
     pub fn new(ops: Vec<Op>) -> Self {
         Self { ops }
     }
 }
 
-/// Disjunction operator (OR patterns)
 #[derive(Debug, Clone)]
 pub struct OpDisjunction {
     pub ops: Vec<Op>,
 }
 
 impl OpDisjunction {
-    /// Create disjunction
     pub fn new(ops: Vec<Op>) -> Self {
         Self { ops }
     }
 }
 
-/// Null operator (empty pattern)
 #[derive(Debug, Clone, Copy)]
 pub struct OpNull;
 
 impl OpNull {
-    /// Create null op
     pub fn new() -> Self {
         Self
     }
@@ -1048,7 +881,7 @@ mod tests {
         ));
 
         assert_eq!(bgp.triples.len(), 2);
-        assert_eq!(bgp.vars().len(), 3); // s, name, age
+        assert_eq!(bgp.vars().len(), 3);
     }
 
     #[test]

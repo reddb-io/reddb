@@ -1,21 +1,3 @@
-//! Issue #807 / PRD #750 (750c) — `/query/stream` cursor registry.
-//!
-//! Third tracer-bullet of the #750 split: a server-side cursor that lets a
-//! client resume or reference a streamed read. These tests pin the wire
-//! contract end-to-end through `RedDBServer` over real HTTP:
-//!
-//!   1. The stream prelude carries an opaque `cursor` control frame
-//!      (token + snapshot pin + TTL) right after the descriptor.
-//!   2. Resuming with `{"cursor":"<token>"}` (same tenant + principal)
-//!      re-streams the pinned view — happy-path resume.
-//!   3. A token presented by a different tenant is refused with a uniform
-//!      `404 cursor_not_found` that does not confirm the token exists —
-//!      tenant isolation with no existence leak.
-//!   4. A token presented by a different principal is likewise masked as
-//!      `404 cursor_not_found` — principal isolation.
-//!   5. After the cursor's TTL elapses, the rightful owner's resume is
-//!      refused with `410 cursor_expired` — TTL expiry.
-
 use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -57,19 +39,16 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// Buffered POST /query — returns `(status, body)`.
 fn post_query(addr: std::net::SocketAddr, sql: &str) -> (u16, String) {
     let body = format!("{{\"query\": {}}}", json_string(sql));
     request_collect(addr, "POST", "/query", &[], &body)
 }
 
-/// PUT /config/{key} with a scalar `{"value": ...}` body.
 fn put_config(addr: std::net::SocketAddr, key: &str, value_json: &str) -> (u16, String) {
     let body = format!("{{\"value\": {value_json}}}");
     request_collect(addr, "PUT", &format!("/config/{key}"), &[], &body)
 }
 
-/// Generic request that reads the whole response to a string.
 fn request_collect(
     addr: std::net::SocketAddr,
     method: &str,
@@ -89,8 +68,6 @@ fn request_collect(
     (status, body.to_string())
 }
 
-/// Raw request. `extra_headers` are appended verbatim (used for
-/// `x-reddb-tenant` and `Authorization`). Returns the full raw response.
 #[allow(clippy::too_many_arguments)]
 fn request_raw(
     addr: std::net::SocketAddr,
@@ -141,8 +118,6 @@ fn request_raw(
     out
 }
 
-/// POST /query/stream with optional tenant/principal headers and a raw
-/// JSON body (used both for fresh opens and `{"cursor":...}` resumes).
 fn post_stream(addr: std::net::SocketAddr, body: &str, extra_headers: &[(&str, &str)]) -> Vec<u8> {
     request_raw(
         addr,
@@ -187,7 +162,6 @@ fn dechunk(body: &[u8]) -> Vec<u8> {
     payload
 }
 
-/// Decode the chunked NDJSON body into `(head, trimmed frame lines)`.
 fn stream_lines(raw: &[u8]) -> (String, Vec<String>) {
     let (head, body) = split_head_body(raw);
     let payload = dechunk(&body);
@@ -201,9 +175,6 @@ fn stream_lines(raw: &[u8]) -> (String, Vec<String>) {
     (head, lines)
 }
 
-/// Pull the opaque cursor token out of the `{"cursor":{...}}` control
-/// frame. Treats the value as opaque — just lifts the quoted string after
-/// `"token":`.
 fn cursor_token(lines: &[String]) -> String {
     let frame = lines
         .iter()
@@ -247,8 +218,6 @@ fn stream_prelude_carries_an_opaque_cursor_after_the_descriptor() {
     let (head, lines) = stream_lines(&raw);
     assert!(head.starts_with("HTTP/1.1 200"), "head=\n{head}");
 
-    // Descriptor stays first (frozen #750 wire shape), cursor is the next
-    // early control frame.
     assert!(
         lines[0].starts_with("{\"descriptor\":"),
         "descriptor must remain the first frame: {}",
@@ -267,12 +236,10 @@ fn stream_prelude_carries_an_opaque_cursor_after_the_descriptor() {
             && cursor_frame.contains("\"expires_at_ms\":"),
         "cursor frame must carry token + snapshot pin + TTL: {cursor_frame}"
     );
-    // Token is opaque (hex), not a snapshot LSN echo.
     let token = cursor_token(&lines);
     assert_eq!(token.len(), 48, "opaque 192-bit hex token: {token}");
     assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "hex: {token}");
 
-    // Rows + terminal still arrive after the cursor frame.
     let rows = lines.iter().filter(|l| l.starts_with("{\"row\":")).count();
     assert_eq!(
         rows, 2,
@@ -290,7 +257,6 @@ fn resume_against_unexpired_cursor_restreams_the_pinned_view() {
     let h = start_server();
     seed_users(h.addr);
 
-    // Open and grab the cursor.
     let raw = post_stream(
         h.addr,
         &format!(
@@ -302,7 +268,6 @@ fn resume_against_unexpired_cursor_restreams_the_pinned_view() {
     let (_head, lines) = stream_lines(&raw);
     let token = cursor_token(&lines);
 
-    // Resume with ONLY the cursor — no query — same tenant + principal.
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -348,7 +313,6 @@ fn resume_from_a_different_tenant_is_masked_as_not_found() {
     let (_head, lines) = stream_lines(&raw);
     let token = cursor_token(&lines);
 
-    // A different tenant presents the very same token.
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -370,14 +334,11 @@ fn resume_from_a_different_tenant_is_masked_as_not_found() {
         body.contains("\"code\":\"cursor_not_found\""),
         "must carry the uniform not-found code, body={body}"
     );
-    // Existence must not leak: the message must not echo the token or
-    // confirm a real cursor was hidden behind an authz wall.
     assert!(
         !body.contains(&token) && !body.to_ascii_lowercase().contains("forbidden"),
         "refusal must not confirm the cursor's existence, body={body}"
     );
 
-    // Sanity — still live for the rightful owner.
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -403,7 +364,6 @@ fn resume_from_a_different_principal_is_masked_as_not_found() {
     let (_head, lines) = stream_lines(&raw);
     let token = cursor_token(&lines);
 
-    // Same tenant, different principal.
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -426,7 +386,6 @@ fn resume_after_ttl_is_refused_with_cursor_expired() {
     let h = start_server();
     seed_users(h.addr);
 
-    // Shrink the snapshot TTL so the cursor ages out within the test.
     let (s, b) = put_config(h.addr, "stream.snapshot.ttl_ms", "1");
     assert_eq!(s, 200, "set ttl config: {b}");
 
@@ -438,7 +397,6 @@ fn resume_after_ttl_is_refused_with_cursor_expired() {
     let (_head, lines) = stream_lines(&raw);
     let token = cursor_token(&lines);
 
-    // Let the 1ms TTL elapse.
     thread::sleep(Duration::from_millis(20));
 
     let raw = post_stream(

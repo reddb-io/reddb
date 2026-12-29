@@ -174,16 +174,6 @@ mod tests {
         let db = rt.db();
         let store = db.store();
 
-        // Reproduce the exact B-56 AB-BA lock-order inversion deterministically:
-        // 1. Thread A acquires `vault_publication_lock` and invalidates the
-        //    contract cache (matching `CREATE TABLE` / `CREATE KV` across
-        //    `save_collection_contract` + `persist_metadata`).
-        // 2. Thread B misses the cache, takes `CollectionContractCache::load_lock`,
-        //    and blocks inside `load_or_bootstrap_physical_metadata` waiting on
-        //    Thread A's `vault_publication_lock`.
-        // 3. Thread A calls `collection_contract` + `has_foreign_keys` while still
-        //    holding `vault_publication_lock` — must bypass contended `load_lock`
-        //    and complete immediately instead of deadlocking forever.
         let _pub_guard = store.vault_publication_lock.lock();
         db.invalidate_collection_contract_cache();
 
@@ -200,8 +190,6 @@ mod tests {
         while !reader_started.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        // Let Thread B enter `CollectionContractCache::get_or_load` and block on
-        // `vault_publication_lock` while holding `load_lock`.
         std::thread::sleep(Duration::from_millis(25));
 
         let started = Instant::now();

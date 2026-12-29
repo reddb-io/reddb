@@ -1,12 +1,3 @@
-//! RedWire — RedDB's binary TCP/TLS wire protocol.
-//!
-//! ADR 0001 (`.red/adr/0001-redwire-tcp-protocol.md`) is the
-//! normative spec. This module owns the frame layout, message-kind
-//! discriminator, flags, encode/decode codec, and generic async
-//! frame I/O over byte streams. Server-side dispatch, auth policy,
-//! session loop, and listener accept stay in `reddb` and depend on
-//! these types.
-
 pub mod builder;
 pub mod bulk_binary;
 pub mod bulk_json;
@@ -122,28 +113,14 @@ pub use typed_insert::{
 };
 pub use ws_gate::{evaluate_ws_upgrade, WsUpgradeRefusal};
 
-/// Discriminator byte every RedWire client sends as the very first
-/// byte off the wire. The service-router detector keys off this
-/// (and so does the standalone listener path).
 pub const REDWIRE_MAGIC: u8 = 0xFE;
 
-/// Highest minor version the server supports. Wire-bumped as we
-/// add features that change the handshake; data-plane additions
-/// flow through `Hello.features` instead.
 pub const MAX_KNOWN_MINOR_VERSION: u8 = 0x01;
 
-/// Default port for the RedWire listener.
 pub const DEFAULT_REDWIRE_PORT: u16 = 5050;
 
-/// WebSocket subprotocol token advertised by the RedWire-over-WSS edge
-/// (issue #935, ADR 0036). Versioned so a future framing revision can
-/// coexist with v1 clients. reddb-wire is the single source of truth —
-/// the server's axum upgrade handler consumes this constant rather than
-/// defining its own.
 pub const REDWIRE_WS_SUBPROTOCOL: &str = "reddb.redwire.v1";
 
-/// HTTP path the browser client (`wss://host:port` / `red+wss://host:port`) upgrades on to
-/// reach the RedWire-over-WebSocket edge (ADR 0036).
 pub const REDWIRE_WS_PATH: &str = "/redwire";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,23 +177,13 @@ pub fn validate_minor_version(got: u8) -> Result<(), StartupError> {
     }
 }
 
-/// Outcome of matching an inbound peek buffer against the RedWire magic
-/// discriminator. Mirrors the service-router's three-way detect result
-/// but stays free of router types so reddb-wire owns the classifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedWireMagicMatch {
-    /// Buffer is empty — need at least one byte before we can classify.
     Pending,
-    /// First byte is the RedWire magic ([`REDWIRE_MAGIC`]).
     Match,
-    /// First byte is present and is not the RedWire magic.
     NoMatch,
 }
 
-/// Classify an inbound peek buffer against the RedWire magic byte
-/// ([`REDWIRE_MAGIC`]). Pure and allocation-free so the service-router's
-/// hot-path classifier can delegate the discriminator decision here:
-/// empty → `Pending`, leading `0xFE` → `Match`, anything else → `NoMatch`.
 pub fn redwire_magic_match(peek: &[u8]) -> RedWireMagicMatch {
     match peek.first() {
         None => RedWireMagicMatch::Pending,
@@ -250,9 +217,7 @@ mod startup_tests {
 
     #[test]
     fn magic_match_classifies_peek_buffer() {
-        // Empty → Pending: not enough bytes to decide yet.
         assert_eq!(redwire_magic_match(&[]), RedWireMagicMatch::Pending);
-        // Leading magic → Match, regardless of trailing bytes.
         assert_eq!(
             redwire_magic_match(&[REDWIRE_MAGIC]),
             RedWireMagicMatch::Match
@@ -261,7 +226,6 @@ mod startup_tests {
             redwire_magic_match(&[0xFE, 0x01, 0x10]),
             RedWireMagicMatch::Match
         );
-        // Any other leading byte (HTTP 'G', H2 'P', binary 0x10) → NoMatch.
         assert_eq!(redwire_magic_match(b"GET "), RedWireMagicMatch::NoMatch);
         assert_eq!(redwire_magic_match(&[0x10]), RedWireMagicMatch::NoMatch);
     }

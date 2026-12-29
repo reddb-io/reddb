@@ -1,10 +1,3 @@
-//! Phase 4c: AS OF enforcement in the query executor.
-//!
-//! Once the parser stores an `AS OF` clause on `TableQuery`, the
-//! runtime resolves it to an MVCC xid and installs that snapshot
-//! for the query's lifetime — so scans filter on visibility at the
-//! chosen point in time instead of the connection's current view.
-
 use std::sync::Arc;
 
 use reddb::application::{
@@ -73,10 +66,6 @@ fn as_of_commit_resolves_to_commit_root_xid() {
 fn as_of_branch_sql_parses_and_executes() {
     let rt = rt();
     let _c1 = commit(&rt, 1, "c1");
-    // Query the bootstrap `red.vcs.commits` collection — always exists
-    // and should return our one commit record. The AS OF BRANCH
-    // clause must parse, resolve, and install the snapshot; scan
-    // must succeed.
     let result = rt
         .execute_query("SELECT * FROM red.vcs.commits AS OF BRANCH 'main'")
         .expect("query executes");
@@ -111,13 +100,6 @@ fn as_of_unknown_commit_errors() {
 
 #[test]
 fn as_of_snapshot_does_not_error_on_valid_xid() {
-    // Raw xid 1 is below every real allocation and must succeed
-    // unconditionally — resolver returns it as-is and the scan
-    // runs against that snapshot. Rows stamped xmin=0 (pre-MVCC /
-    // autocommit bootstrap) stay visible; tx-stamped rows with
-    // higher xmin are filtered out. This test only asserts the
-    // query executes — deeper visibility semantics are covered by
-    // the MVCC snapshot unit tests.
     let rt = rt();
     let _c = commit(&rt, 1, "c1");
     let _ = rt
@@ -183,8 +165,6 @@ fn as_of_branch_after_checkout_divergent_history() {
         .unwrap();
     let main_head = commit(&rt, 1, "main-1");
 
-    // Each branch's head commit has its own root_xid — so AS OF
-    // BRANCH resolves to distinct xids for main vs side.
     let side_xid = vcs(&rt)
         .resolve_as_of(AsOfSpec::Branch("side".to_string()))
         .unwrap();

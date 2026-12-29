@@ -18,7 +18,6 @@ use crate::storage::unified::MetadataValue;
 use crate::RedDBResult;
 use reddb_types::Value;
 
-/// Enforces a declared collection model on a read without creating a contract.
 pub(crate) fn ensure_collection_model_read(
     db: &crate::storage::unified::devx::RedDB,
     collection: &str,
@@ -49,8 +48,6 @@ fn ensure_collection_model_contract(
         return Ok(CollectionContractEnforcer::new(&contract).ensure_model(requested_model)?);
     }
     let store = db.store();
-    // Two first rows at once: the later one uses the contract of the other. A
-    // second one would have another time than the record of the creator.
     let _publication = store.vault_publication_lock.lock();
     if let Some(contract) = db.collection_contract_arc(collection) {
         return Ok(CollectionContractEnforcer::new(&contract).ensure_model(requested_model)?);
@@ -83,8 +80,6 @@ fn ensure_collection_model_contract(
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
-        // Implicit contracts are created on first write — mutability
-        // is the default until the operator runs explicit DDL.
         append_only: false,
         subscriptions: Vec::new(),
         analytics_config: Vec::new(),
@@ -201,13 +196,6 @@ mod write_adapter {
             enforce_row_uniqueness(self.runtime, self.db, self.collection, fields, exclude_id)
         }
 
-        /// Admit the post-image of an UPDATE whose pre-image is `previous`.
-        ///
-        /// A rule whose columns the update left as they were cannot be newly
-        /// violated by it, so it is not checked. A row keeps its key; refusing
-        /// the statement because some other row already shares that key (one
-        /// admitted by an engine that did not check rows on disk) would make
-        /// the row impossible to update at all, including to repair it.
         pub(crate) fn enforce_updated_row_uniqueness(
             &self,
             fields: &[(String, Value)],
@@ -247,9 +235,6 @@ mod write_adapter {
             Ok(())
         }
 
-        /// Refuse an UPDATE that gives two of its own rows the same key. Each
-        /// item is a new row and the fields that it replaces. The rows are not
-        /// stored yet, so [`Self::enforce_updated_row_uniqueness`] can't see it.
         pub(crate) fn enforce_updated_rows_differ<'r>(
             &self,
             rows: impl Iterator<Item = (&'r crate::storage::UnifiedEntity, &'r [(String, Value)])>,
@@ -269,7 +254,6 @@ mod write_adapter {
                     continue;
                 };
                 for (rule, keys) in &mut rules {
-                    // A row that keeps its key takes no key of another row.
                     let mut kept = true;
                     let mut key = Vec::with_capacity(rule.columns.len());
                     for column in &rule.columns {
@@ -373,13 +357,6 @@ mod write_adapter {
             enforce_row_batch_uniqueness(self.db, self.collection, rows)
         }
 
-        /// Hoisted per-batch INSERT normalization, default TTL application,
-        /// existing-row uniqueness checks, and within-batch uniqueness checks.
-        ///
-        /// Resolves `CollectionContract`, schema columns, uniqueness rules,
-        /// timestamps, and MVCC snapshot state ONCE per batch instead of per row,
-        /// eliminating per-row contract clones, `BTreeMap` allocations, and
-        /// duplicate `uniqueness_rows` copies.
         pub(crate) fn normalize_and_check_insert_batch(
             &self,
             rows: &mut [crate::runtime::mutation::MutationRow],
@@ -429,7 +406,6 @@ mod write_adapter {
                 return Ok(());
             }
 
-            // VCS-versioned tables take the full snapshot-based conflict check.
             if self.runtime.vcs_is_versioned(self.collection)? {
                 for row in rows.iter() {
                     enforce_row_uniqueness(
@@ -590,11 +566,6 @@ mod write_adapter {
             Ok(())
         }
 
-        /// Normalize a single columnar row in place against the table contract
-        /// without touching storage or uniqueness indexes. Returns `Ok(true)`
-        /// when normalization succeeded in place, or `Ok(false)` when features
-        /// like default TTL, managed timestamps, generated columns, or `CHECK`
-        /// expressions require the named-row fallback.
         pub(crate) fn normalize_columnar_single_row_in_place(
             &self,
             schema: &[String],
@@ -603,10 +574,6 @@ mod write_adapter {
             self.normalize_columnar_rows_in_place(schema, std::slice::from_mut(row))
         }
 
-        /// Bring rows that name only some columns, or name them in another
-        /// order, to the order of the table, with the defaults. Returns the
-        /// columns they have then. `None` when the rows are complete or when the
-        /// named-row path has to decide; then they are unchanged.
         pub(crate) fn complete_columnar_rows(
             &self,
             names: &[String],
@@ -632,9 +599,6 @@ mod write_adapter {
             }
         }
 
-        /// Normalize a batch of columnar rows in place against the table
-        /// contract without touching storage or uniqueness indexes, enabling
-        /// lock-free parallel normalization across cores (`M-14`).
         pub(crate) fn normalize_columnar_rows_in_place(
             &self,
             schema: &[String],
@@ -656,11 +620,6 @@ mod write_adapter {
             Ok(true)
         }
 
-        /// Direct columnar normalization & uniqueness admission for uniform
-        /// table batches (e.g. PGWire `COPY ... FROM STDIN`). Returns
-        /// `Ok(true)` when handled completely in place, or `Ok(false)` when
-        /// features such as default TTL, VCS, managed timestamps, generated
-        /// columns, or `CHECK` expressions require the named-row fallback.
         pub(crate) fn normalize_and_check_columnar_batch(
             &self,
             schema: &[String],
@@ -697,9 +656,6 @@ mod write_adapter {
             let has_existing_rows = manager
                 .as_ref()
                 .is_some_and(|m| m.count() > 0 || m.has_backing());
-            // When the table already has rows, fall back only for cold-backed
-            // rules that lack a unique index; existing resident rows use the
-            // exact same `find_unique_key_conflict` check below.
             let rule_slots: Vec<Vec<Option<usize>>> = rules
                 .iter()
                 .map(|r| {
@@ -733,8 +689,6 @@ mod write_adapter {
             for (key_index, rule) in rules.iter().enumerate() {
                 let slots = &rule_slots[key_index];
                 let single_slot = if slots.len() == 1 { slots[0] } else { None };
-                // Hoist the existing-row check for single-column unique-indexed rules
-                // out of the per-row loop (1 read lock instead of N x 6 locks).
                 if let Some(slot) = single_slot {
                     if has_existing_rows
                         && has_unique_target[key_index]
@@ -751,9 +705,6 @@ mod write_adapter {
                         return Err(row_uniqueness_error(rule, self.collection).into());
                     }
                 }
-                // Monotonic i64 fast path: zero allocation & zero SipHash while
-                // integer/bigint keys strictly increase; lazily materializes
-                // HashMap<i64, usize> (or byte map) only on out-of-order / non-int rows.
                 enum SingleIntraBatch {
                     Disabled,
                     MonotonicI64(Option<(i64, usize)>),
@@ -968,7 +919,6 @@ mod write_adapter {
                         continue;
                     }
 
-                    // Composite uniqueness rule.
                     signatures.clear();
                     key_buf.clear();
                     let mut skip_rule = false;
@@ -1087,19 +1037,6 @@ fn current_unix_ms_u64() -> u64 {
         .unwrap_or(0)
 }
 
-/// Hold across validation and installation, not for the transaction lifetime.
-/// Unconstrained collections do not acquire this gate. Pending rows themselves
-/// reserve keys until their creator/deleter's outcome is known.
-///
-/// Lock hierarchy (strictly ascending, cycle-free):
-///   `serial` -> `stripe_gate` -> `stripes[i]` -> `updates`, all before the
-///   topology of the collection. `runtime::lock_order` has the whole order.
-///
-/// Exclusive collection-wide callers (`lock()`) take `serial` -> `stripe_gate.write()` -> `updates.write()`.
-/// Single-PK striped inserts (`lock_pk_stripe(h)`) take `stripe_gate.read()` -> `stripes[h & 63].lock()` -> `updates.read()`,
-/// and a batch (`lock_pk_stripes`) takes several stripes in ascending order,
-/// allowing concurrent inserts on distinct primary keys to execute in parallel while
-/// strictly serializing duplicate-PK races and fencing against batch/composite/DDL operations.
 pub(crate) struct RowConstraintLock {
     serial: std::sync::Arc<parking_lot::ReentrantMutex<()>>,
     stripe_gate: std::sync::Arc<parking_lot::RwLock<()>>,
@@ -1111,30 +1048,23 @@ pub(crate) struct RowConstraintLock {
 }
 
 pub(crate) struct RowConstraintGuard<'a> {
-    // Dropped top-to-bottom (LIFO inverse of acquisition order).
     _updates: Option<parking_lot::RwLockWriteGuard<'a, ()>>,
     _stripe_gate: Option<parking_lot::RwLockWriteGuard<'a, ()>>,
     _serial: parking_lot::ReentrantMutexGuard<'a, ()>,
 }
 
 pub(crate) struct RowConstraintStripeGuard<'a> {
-    // Dropped top-to-bottom (LIFO inverse of acquisition order).
     _updates: parking_lot::RwLockReadGuard<'a, ()>,
     _stripe: parking_lot::MutexGuard<'a, ()>,
     _stripe_gate: parking_lot::RwLockReadGuard<'a, ()>,
 }
 
-/// The locks of several keys, see [`RowConstraintLock::lock_pk_stripes`].
 pub(crate) struct RowConstraintStripesGuard<'a> {
-    // Dropped top-to-bottom (LIFO inverse of acquisition order).
     _updates: parking_lot::RwLockReadGuard<'a, ()>,
     _stripes: Vec<parking_lot::MutexGuard<'a, ()>>,
     _stripe_gate: parking_lot::RwLockReadGuard<'a, ()>,
 }
 
-/// Hash a normalized primary-key value into one of `ROW_CONSTRAINT_STRIPES`
-/// buckets using the exact canonical byte encoding of the hash index so any
-/// two colliding keys map to the same stripe.
 pub(crate) fn pk_value_stripe(value: &Value) -> usize {
     let mut stack = [0u8; 16];
     let bytes = crate::runtime::value_to_bytes_cow(value, &mut stack);
@@ -1143,7 +1073,6 @@ pub(crate) fn pk_value_stripe(value: &Value) -> usize {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    // Murmur3 avalanche finalizer so sequential integer PKs spread evenly.
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
     h ^= h >> 33;
@@ -1151,15 +1080,11 @@ pub(crate) fn pk_value_stripe(value: &Value) -> usize {
 }
 
 impl RowConstraintLock {
-    /// Whether both lock the same rows.
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.serial, &other.serial)
     }
 
     pub(crate) fn lock(&self) -> RowConstraintGuard<'_> {
-        // The outer constraint holder already fences concurrent point
-        // updates and PK-striped inserts. INSERT ... ON CONFLICT can enter
-        // this lock recursively.
         let outer = !self.serial.is_owned_by_current_thread();
         if outer {
             crate::runtime::lock_order::check_first("the row constraint lock");
@@ -1191,9 +1116,6 @@ impl RowConstraintLock {
         })
     }
 
-    /// [`Self::lock_pk_stripe`] for all keys of a batch: bit `i` of `stripes`
-    /// stands for stripe `i`. They are taken in ascending order, so two batches
-    /// never wait for each other.
     pub(crate) fn lock_pk_stripes(&self, stripes: u64) -> Option<RowConstraintStripesGuard<'_>> {
         const { assert!(reddb_engine::storage::manager::ROW_CONSTRAINT_STRIPES == 64) };
         if self.serial.is_owned_by_current_thread() {
@@ -1217,7 +1139,6 @@ impl RowConstraintLock {
         (!self.serial.is_owned_by_current_thread()).then(|| self.updates.read())
     }
 
-    /// Then no other thread writes a row of the table until it is given back.
     pub(crate) fn held_by_this_thread(&self) -> bool {
         self.serial.is_owned_by_current_thread()
     }
@@ -1251,8 +1172,6 @@ pub(crate) fn row_constraint_lock(
         })
 }
 
-/// Fast-path lock constructor when the caller already resolved the table's
-/// `SegmentManager` and knows it carries a constraint.
 pub(crate) fn row_constraint_lock_for_manager(
     manager: &reddb_engine::storage::manager::SegmentManager,
 ) -> RowConstraintLock {
@@ -1387,8 +1306,6 @@ fn find_row_uniqueness_conflict(
         ) {
             return Ok(Some(UniquenessConflict { rule, entity_id }));
         }
-        // The probe above only sees rows still in memory. A unique index over
-        // these columns admits rows on disk itself; without one, look there.
         if manager.has_backing() {
             if let Some(entity_id) = runtime.cold_constraint_conflict(
                 collection,

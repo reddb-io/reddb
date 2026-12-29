@@ -489,8 +489,6 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_marker() {
     primary_replica_file::cleanup(&source_path);
 }
 
-/// A copy could not be opened, and neither could the previous database. The
-/// process ends then. The next start uses the previous database.
 #[test]
 fn a_start_after_a_failed_switch_uses_the_previous_database() {
     let paged_with_four_logs = |path: &std::path::Path| {

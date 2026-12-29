@@ -1,7 +1,3 @@
-//! Transaction isolation level acceptance tests.
-//!
-//! reddb accepts PG isolation-level syntax and routes SERIALIZABLE to SSI.
-
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -63,15 +59,6 @@ fn start_transaction_isolation_level_is_accepted() {
     try_exec(&rt, "COMMIT").unwrap();
     clear_current_connection_id();
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// MVCC reads — issue #29.
-//
-// Verifies that the autocommit `SELECT` path consults the snapshot
-// manager so concurrent uncommitted writes from another transaction
-// stay invisible. Connections are simulated by toggling the per-thread
-// connection-id, mirroring the pattern in e2e_cross_model_tx.rs.
-// ─────────────────────────────────────────────────────────────────────
 
 fn select_count(rt: &RedDBRuntime, sql: &str) -> usize {
     rt.execute_query(sql).expect("select").result.records.len()
@@ -215,9 +202,6 @@ fn read_committed_refreshes_snapshot_per_statement_but_snapshot_does_not() {
 
 #[test]
 fn writer_sees_own_uncommitted_row() {
-    // Read-your-own-writes inside a single transaction. The writer's
-    // own xid lands in `own_xids` so its uncommitted row is visible
-    // to subsequent SELECTs on the same connection.
     let rt = rt();
     set_current_connection_id(9910);
     try_exec(&rt, "CREATE TABLE ryo (id INT, val TEXT)").unwrap();
@@ -277,15 +261,11 @@ fn read_committed_keeps_own_writes_visible_across_statement_snapshots() {
 
 #[test]
 fn other_connection_does_not_see_uncommitted_row() {
-    // Cross-connection visibility — the load-bearing #29 assertion.
-    // Conn A writes inside a tx; Conn B autocommit SELECT must not
-    // see the row; after Conn A commits, Conn B sees it.
     let rt = rt();
 
     set_current_connection_id(9920);
     try_exec(&rt, "CREATE TABLE iso_check (id INT, val TEXT)").unwrap();
 
-    // Conn A: open tx, write, do not commit.
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(
         &rt,
@@ -295,7 +275,6 @@ fn other_connection_does_not_see_uncommitted_row() {
     let writer_view = select_count(&rt, "SELECT * FROM iso_check WHERE id = 42");
     assert_eq!(writer_view, 1, "writer sees own uncommitted row");
 
-    // Conn B: switch connection, autocommit SELECT — must not see it.
     set_current_connection_id(9921);
     let outsider_view = select_count(&rt, "SELECT * FROM iso_check WHERE id = 42");
     assert_eq!(
@@ -303,7 +282,6 @@ fn other_connection_does_not_see_uncommitted_row() {
         "other connection must not see pre-commit row"
     );
 
-    // Conn A: commit. Now Conn B sees it.
     set_current_connection_id(9920);
     try_exec(&rt, "COMMIT").unwrap();
 
@@ -316,10 +294,6 @@ fn other_connection_does_not_see_uncommitted_row() {
 
 #[test]
 fn autocommit_insert_stamps_xmin_greater_than_zero() {
-    // #30: every freshly-written entity must carry xmin > 0. Pre-fix
-    // autocommit INSERTs left xmin at 0 ("pre-MVCC, always visible").
-    // Post-fix: a fresh xid is allocated from the coordinator and
-    // committed up-front so the row's xmin is meaningful.
     let rt = rt();
     rt.execute_query("CREATE TABLE xmin_check (id INT, name TEXT)")
         .unwrap();
@@ -339,10 +313,6 @@ fn autocommit_insert_stamps_xmin_greater_than_zero() {
 
 #[test]
 fn snapshot_isolation_blocks_read_skew() {
-    // #31 read-skew assertion: two reads inside the same SNAPSHOT tx
-    // must return the same value even when a concurrent autocommit
-    // write commits between them. The tx's snapshot was captured at
-    // BEGIN; later commits stay invisible to it.
     let rt = rt();
     set_current_connection_id(9940);
     try_exec(&rt, "CREATE TABLE skew_check (id INT, v INT)").unwrap();
@@ -356,7 +326,6 @@ fn snapshot_isolation_blocks_read_skew() {
         other => panic!("expected rid, got {other:?}"),
     };
 
-    // Conn A: BEGIN — captures snapshot, sees v=10.
     try_exec(&rt, "BEGIN").unwrap();
     let res1 = rt
         .execute_query("SELECT v FROM skew_check WHERE id = 1")
@@ -364,14 +333,9 @@ fn snapshot_isolation_blocks_read_skew() {
     assert_eq!(res1.result.records.len(), 1, "first read sees row");
     assert_eq!(res1.result.records[0].get("v"), Some(&Value::Integer(10)));
 
-    // Conn B: autocommit UPDATE, commits.
     set_current_connection_id(9941);
     try_exec(&rt, "UPDATE skew_check SET v = 99 WHERE id = 1").unwrap();
 
-    // Conn A: second read in same tx — snapshot pinned at BEGIN, so
-    // the new value is invisible. The row count must stay stable;
-    // the pinned-snapshot guarantee is exactly that the tx never
-    // sees writes committed after it started.
     set_current_connection_id(9940);
     let res2 = rt
         .execute_query("SELECT v FROM skew_check WHERE id = 1")
@@ -469,9 +433,6 @@ fn transaction_update_write_set_rolls_back_cleanly() {
 
 #[test]
 fn rolled_back_writer_row_stays_invisible_to_other_connection() {
-    // ROLLBACK must hide the row from every other connection — same
-    // mechanism as commit-aware visibility, but exercises the
-    // is_aborted gate in the visibility predicate.
     let rt = rt();
     set_current_connection_id(9930);
     try_exec(&rt, "CREATE TABLE rollback_check (id INT)").unwrap();

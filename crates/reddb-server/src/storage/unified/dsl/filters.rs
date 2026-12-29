@@ -1,8 +1,3 @@
-//! Filter types and where clause builder
-//!
-//! Provides fluent filter construction for queries.
-
-/// A filter condition
 #[derive(Debug, Clone)]
 pub struct Filter {
     pub field: String,
@@ -10,7 +5,6 @@ pub struct Filter {
     pub value: FilterValue,
 }
 
-/// Filter operation
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterOp {
     Equals,
@@ -28,7 +22,6 @@ pub enum FilterOp {
     IsNotNull,
 }
 
-/// Filter value
 #[derive(Debug, Clone)]
 pub enum FilterValue {
     String(String),
@@ -40,7 +33,6 @@ pub enum FilterValue {
     Range(Box<FilterValue>, Box<FilterValue>),
 }
 
-// Convenient From implementations
 impl From<&str> for FilterValue {
     fn from(s: &str) -> Self {
         FilterValue::String(s.to_string())
@@ -83,12 +75,10 @@ impl From<bool> for FilterValue {
     }
 }
 
-/// Trait for builders that can accept filters
 pub trait FilterAcceptor {
     fn add_filter(&mut self, filter: Filter);
 }
 
-/// Fluent where clause for filter conditions
 #[derive(Debug)]
 pub struct WhereClause<B> {
     builder: B,
@@ -102,7 +92,6 @@ impl<B> WhereClause<B> {
 }
 
 impl<B: FilterAcceptor> WhereClause<B> {
-    /// Equal to value
     pub fn equals<V: Into<FilterValue>>(mut self, value: V) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -112,12 +101,10 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Shorthand for equals
     pub fn eq<V: Into<FilterValue>>(self, value: V) -> B {
         self.equals(value)
     }
 
-    /// Not equal to value
     pub fn not_equals<V: Into<FilterValue>>(mut self, value: V) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -127,7 +114,6 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Greater than value
     pub fn greater_than<V: Into<FilterValue>>(mut self, value: V) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -137,12 +123,10 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Shorthand for greater_than
     pub fn gt<V: Into<FilterValue>>(self, value: V) -> B {
         self.greater_than(value)
     }
 
-    /// Greater than or equal
     pub fn gte<V: Into<FilterValue>>(mut self, value: V) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -152,7 +136,6 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Less than value
     pub fn less_than<V: Into<FilterValue>>(mut self, value: V) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -162,12 +145,10 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Shorthand for less_than
     pub fn lt<V: Into<FilterValue>>(self, value: V) -> B {
         self.less_than(value)
     }
 
-    /// Less than or equal
     pub fn lte<V: Into<FilterValue>>(mut self, value: V) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -177,7 +158,6 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Contains substring
     pub fn contains(mut self, substr: impl Into<String>) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -187,7 +167,6 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Starts with prefix
     pub fn starts_with(mut self, prefix: impl Into<String>) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -197,7 +176,6 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Ends with suffix
     pub fn ends_with(mut self, suffix: impl Into<String>) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -207,7 +185,6 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Value is in list
     pub fn in_list(mut self, values: Vec<FilterValue>) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -217,7 +194,6 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Between two values (inclusive)
     pub fn between<V: Into<FilterValue>>(mut self, low: V, high: V) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -227,7 +203,6 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Is null
     pub fn is_null(mut self) -> B {
         self.builder.add_filter(Filter {
             field: self.field,
@@ -237,7 +212,6 @@ impl<B: FilterAcceptor> WhereClause<B> {
         self.builder
     }
 
-    /// Is not null
     pub fn is_not_null(mut self) -> B {
         self.builder.add_filter(Filter {
             field: self.field,

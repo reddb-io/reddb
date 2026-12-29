@@ -1,5 +1,3 @@
-//! DML SQL Parser: INSERT, UPDATE, DELETE
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
@@ -11,21 +9,8 @@ use crate::lexer::{Spanned, Token, TokenRef};
 use crate::sql_lowering::{constant_value, filter_to_expr, fold_expr_to_value};
 use reddb_types::types::Value;
 
-/// Maximum nesting depth for JSON object literals — shared constant
-/// that now lives in the crate-level [`crate::limits`] module so every
-/// depth cap is co-located with [`crate::limits::ParserLimits`].
 pub(crate) use crate::limits::JSON_LITERAL_MAX_DEPTH;
 
-/// Walk a `JsonValue` tree and bail out if nesting exceeds
-/// `JSON_LITERAL_MAX_DEPTH`.
-///
-/// This runs *after* the document has been parsed, so despite the iterative
-/// walk it never actually prevented a stack overflow in the parser — the
-/// recursive descent had already built the whole tree by the time it ran.
-/// The parser enforces the same bound while parsing
-/// (`reddb_types::utils::json::JSON_MAX_NESTING_DEPTH`), which is what makes
-/// a hostile document safe; this walk remains as a cheap check for trees
-/// built by other means.
 pub(crate) fn json_literal_depth_check(
     value: &reddb_types::utils::json::JsonValue,
 ) -> Result<(), String> {
@@ -56,7 +41,6 @@ pub(crate) fn json_literal_depth_check(
 }
 
 impl<'a> Parser<'a> {
-    /// Parse: INSERT INTO table [NODE|EDGE|VECTOR|DOCUMENT|KV] (col1, col2) VALUES (val1, val2), (val3, val4) [RETURNING]
     pub fn parse_insert_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Insert)?;
         self.require(&Token::Into)?;
@@ -71,13 +55,6 @@ impl<'a> Parser<'a> {
             .map(std::mem::take)
             .unwrap_or_default();
         self.advance_to_name(Some(&mut table))?;
-        // Issue #789 — Analytics v0 explicitly excludes `INSERT INTO
-        // METRIC <path>` as a raw write path (PRD #782 non-goal). Raw
-        // samples land in ordinary RedDB collections; the metric
-        // descriptor catalog is reached through `CREATE METRIC` and
-        // `red.analytics.metrics`. Reject the form here before the
-        // identifier slot so the error names the actual reason, not a
-        // generic "expected identifier".
         if matches!(self.peek(), Token::Metric) {
             return Err(ParseError::new(
                 "INSERT INTO METRIC is not supported in Analytics v0 — \
@@ -90,7 +67,6 @@ impl<'a> Parser<'a> {
         }
         let table = self.parse_collection_name()?;
 
-        // Check for entity type keyword
         let entity_type = match self.peek().clone() {
             Token::Node => {
                 self.advance()?;
@@ -115,26 +91,12 @@ impl<'a> Parser<'a> {
             _ => InsertEntityType::Row,
         };
 
-        // Parse column list. ADR 0067 (#1709): the document INSERT column
-        // list is removed — the canonical form is bare
-        // `VALUES (<json-literal>)`. For documents we synthesize the
-        // implicit `body` column so the runtime document path is unchanged,
-        // and reject the legacy `(body)` / `_ttl` column lists with a
-        // didactic error. Every other entity type keeps its mandatory
-        // column list.
         let mut keyword_names = Vec::new();
         let columns = if matches!(entity_type, InsertEntityType::Document) {
             self.parse_document_insert_columns()?
         } else if matches!(entity_type, InsertEntityType::Row)
             && matches!(self.peek(), Token::Values | Token::Select)
         {
-            // ADR 0067 (#1710): the bare `INSERT INTO c VALUES (…)` form
-            // carries no column list and no model marker. The model is
-            // inferred from the catalog at analysis time — an existing
-            // document collection routes to document creation — so the
-            // parser leaves the column list empty and defers the routing
-            // decision to the runtime. INSERT ... SELECT without a target
-            // list uses positional columns from the declared table.
             Vec::new()
         } else {
             self.require(&Token::LParen)?;
@@ -173,8 +135,6 @@ impl<'a> Parser<'a> {
             }
             let row_values = &mut all_values[row];
             for expr in row_exprs.iter() {
-                // Keep the expression for binding. A bare parameter needs no
-                // attempt to fold it (and no temporary error string). #355.
                 let value = match expr {
                     Expr::Literal { value, .. } => value.clone(),
                     Expr::Parameter { .. } => Value::Null,
@@ -194,22 +154,15 @@ impl<'a> Parser<'a> {
         all_value_exprs.truncate(row);
         all_values.truncate(row);
 
-        // ADR 0067 (#1709): a document body is an inline strict-JSON
-        // literal. Reject the removed quoted-string coercion
-        // (`VALUES ('{…}')`) with a didactic error naming the inline
-        // literal and `JSON_PARSE`.
         if matches!(entity_type, InsertEntityType::Document) {
             self.reject_document_string_body(&all_value_exprs)?;
         }
 
-        // Parse optional WITH clauses
         let (ttl_ms, expires_at_ms, with_metadata, auto_embed) = self.parse_with_clauses()?;
 
         let mut later_names = Vec::new();
         let on_conflict = self.parse_on_conflict_clause(&mut later_names)?;
         let returning = self.parse_returning_clause_for(None, &mut later_names)?;
-        // `(id, "LEVEL") … RETURNING level` means the field that it has just
-        // written, so a name in quotes in the column list stays as it is.
         later_names.retain(|name| !columns.contains(name));
         keyword_names.append(&mut later_names);
         if matches!(
@@ -312,13 +265,6 @@ impl<'a> Parser<'a> {
         Ok(Some(OnConflictClause { target, action }))
     }
 
-    /// ADR 0067 (#1709): the document INSERT column list is dead. The
-    /// canonical form is bare `VALUES (<json-literal>)`, so a document
-    /// INSERT carries no column list and we synthesize the implicit
-    /// `body` column here for the runtime document path. A leftover `(…)`
-    /// column list is rejected with a didactic error: `_ttl` metadata
-    /// columns point at `WITH TTL`; anything else (including the old
-    /// ceremonial `body`) shows the bare `VALUES` form.
     fn parse_document_insert_columns(&mut self) -> Result<Vec<String>, ParseError> {
         if !self.check(&Token::LParen) {
             return Ok(vec!["body".to_string()]);
@@ -332,11 +278,6 @@ impl<'a> Parser<'a> {
         Err(ParseError::document_insert_column_list(self.position()))
     }
 
-    /// ADR 0067 (#1709): a document body must be an inline strict-JSON
-    /// literal. A bare quoted string literal in a document `VALUES` row is
-    /// the removed coercion (`VALUES ('{…}')`) and is rejected with a
-    /// didactic error. Parameters (`$N` / `?`) and `JSON_PARSE(<expr>)`
-    /// remain valid, so only `Expr::Literal { Value::Text }` is rejected.
     fn reject_document_string_body(&self, value_exprs: &[Vec<Expr>]) -> Result<(), ParseError> {
         for row in value_exprs {
             for expr in row {
@@ -352,9 +293,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parse TTL duration value using the same logic as CREATE TABLE ... WITH TTL.
     fn parse_ttl_duration(&mut self) -> Result<u64, ParseError> {
-        // Reuse the DDL TTL parser: expects a number followed by optional unit
         let ttl_value = self.parse_float()?;
         let ttl_unit = match self.peek() {
             Token::Ident(unit) => {
@@ -373,9 +312,6 @@ impl<'a> Parser<'a> {
             "d" | "day" | "days" => 86_400_000.0,
             other => {
                 return Err(ParseError::new(
-                    // F-05: render `other` via `{:?}` so caller-controlled
-                    // bytes (CR / LF / NUL / quotes) are escaped before
-                    // landing in the JSON/audit/log/gRPC error sinks.
                     format!(
                         "unsupported TTL unit {other:?}; supported units: ms, s, m, h, d (e.g. `WITH TTL 30 m`)"
                     ),
@@ -387,8 +323,6 @@ impl<'a> Parser<'a> {
         Ok((ttl_value * multiplier_ms) as u64)
     }
 
-    /// Parse WITH clauses: WITH TTL | EXPIRES AT | METADATA | AUTO EMBED
-    /// Returns (ttl_ms, expires_at_ms, metadata, auto_embed)
     pub fn parse_with_clauses(
         &mut self,
     ) -> Result<
@@ -415,7 +349,6 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::Metadata)? || self.consume_ident_ci("METADATA")? {
                 with_metadata = self.parse_with_metadata_pairs()?;
             } else if self.consume_ident_ci("AUTO")? {
-                // WITH AUTO EMBED (field1, field2) [USING provider] [MODEL 'model']
                 self.consume_ident_ci("EMBED")?;
                 self.expect(Token::LParen)?;
                 let mut fields = Vec::new();
@@ -426,13 +359,6 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect(Token::RParen)?;
-                // `USING` is a reserved keyword (`Token::Using`), so
-                // `consume_ident_ci` would never match. Use the typed
-                // consumer instead. See bug #108 (mirrors the #92 fix
-                // for migration `DEPENDS ON`).
-                // Empty means "no explicit provider" — the runtime resolves
-                // it via the embeddings task pointer (ADR-0068 §5). Only an
-                // explicit `USING` names a provider here.
                 let provider = if self.consume(&Token::Using)? {
                     match self.peek() {
                         Token::String(_) => self.parse_string()?,
@@ -463,7 +389,6 @@ impl<'a> Parser<'a> {
         Ok((ttl_ms, expires_at_ms, with_metadata, auto_embed))
     }
 
-    /// Expect a case-insensitive identifier (error if not found)
     pub(super) fn expect_ident_ci(&mut self, expected: &str) -> Result<(), ParseError> {
         if self.consume_ident_ci(expected)? {
             Ok(())
@@ -476,24 +401,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse an absolute expiration timestamp (unix ms or string date)
     fn parse_expires_at_value(&mut self) -> Result<u64, ParseError> {
-        // Try integer (unix timestamp in ms)
         if let Ok(value) = self.parse_integer() {
             return Ok(value as u64);
         }
-        // Try string like '2026-12-31' — convert to unix ms
         if let Ok(text) = self.parse_string() {
-            // Simple ISO date parsing: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS
             let trimmed = text.trim();
             if let Ok(ts) = trimmed.parse::<u64>() {
                 return Ok(ts);
             }
-            // Basic date parsing — delegate to chrono if available, or simple heuristic
             return Err(ParseError::new(
-                // F-05: `trimmed` is caller-controlled string-literal bytes.
-                // Render via `{:?}` so CR/LF/NUL/quotes are escaped before
-                // the message reaches the JSON / audit / log / gRPC sinks.
                 format!("EXPIRES AT requires a unix timestamp in milliseconds, got {trimmed:?}"),
                 self.position(),
             ));
@@ -505,7 +422,6 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    /// Parse WITH METADATA (key1 = 'value1', key2 = 42)
     fn parse_with_metadata_pairs(&mut self) -> Result<Vec<(String, Value)>, ParseError> {
         self.expect(Token::LParen)?;
         let mut pairs = Vec::new();
@@ -524,7 +440,6 @@ impl<'a> Parser<'a> {
         Ok(pairs)
     }
 
-    /// Parse: UPDATE table SET col1=val1, col2=val2 [WHERE filter] [WITH TTL|EXPIRES AT|METADATA]
     pub fn parse_update_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Update)?;
         let table = self.parse_collection_name()?;
@@ -602,17 +517,11 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
-        // Optional `LIMIT N` — used by `BATCH N ROWS` data migrations
-        // to cap a single batch. Must come after WHERE / WITH because
-        // those have their own keyword tokens that the LIMIT branch
-        // would otherwise mis-consume.
         let limit = if self.consume(&Token::Limit)? {
             Some(self.parse_integer()? as u64)
         } else {
             None
         };
-        // CLAIM LIMIT acts as the LIMIT for the purpose of ORDER BY semantics:
-        // a claim without a conventional LIMIT still has a deterministic bound.
         let effective_limit = limit.is_some() || claim_limit.is_some();
         if !order_by.is_empty() && !effective_limit {
             return Err(ParseError::new(
@@ -676,11 +585,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_update_assignment_target(&mut self) -> Result<String, ParseError> {
-        // Dotted assignment targets (`SET a.b.c = …`) parse for every target
-        // (ADR 0067, #1711). Whether a nested path is legal is a model
-        // question the parser cannot answer — the analyzer resolves the
-        // collection's model from the catalog and rejects dotted targets off a
-        // document collection.
         let mut segments = vec![self.expect_column_ident()?];
         while self.consume(&Token::Dot)? {
             segments.push(self.expect_column_ident()?);
@@ -689,12 +593,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_update_target(&mut self) -> Result<UpdateTarget, ParseError> {
-        // Model markers on UPDATE are removed (ADR 0067, #1711): the catalog
-        // already knows every existing collection's model, so `DOCUMENTS` /
-        // `ROWS` / `KV` are redundant and rejected with a didactic error that
-        // points at the unmarked form. `NODES` / `EDGES` stay — a graph
-        // collection holds both record kinds, so only the user can say which
-        // one an UPDATE targets.
         if self.check(&Token::Kv) {
             return Err(self.removed_update_marker_error("KV"));
         }
@@ -713,9 +611,6 @@ impl<'a> Parser<'a> {
         Ok(UpdateTarget::Rows)
     }
 
-    /// Build the didactic error for a removed UPDATE model marker (ADR 0067,
-    /// #1711). The catalog knows the collection's model, so the marker is
-    /// redundant; the message names the unmarked form and the graph exception.
     fn removed_update_marker_error(&self, marker: &str) -> ParseError {
         ParseError::new(
             format!(
@@ -728,7 +623,6 @@ impl<'a> Parser<'a> {
         )
     }
 
-    /// Parse: DELETE FROM table [WHERE filter]
     pub fn parse_delete_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Delete)?;
         self.expect(Token::From)?;
@@ -879,9 +773,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse optional `RETURNING (* | col [, col ...])` clause.
-    /// Returns `None` if no RETURNING token, errors if RETURNING is present
-    /// but not followed by `*` or a non-empty column list.
     fn parse_returning_clause_for(
         &mut self,
         qualifier: Option<&str>,
@@ -941,7 +832,6 @@ impl<'a> Parser<'a> {
         self.expect_name_noting_keyword(keyword_names)
     }
 
-    /// A name, noted in `keyword_names` when it is a keyword without quotes.
     fn expect_name_noting_keyword(
         &mut self,
         keyword_names: &mut Vec<String>,
@@ -954,15 +844,12 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    /// Parse: ASK 'question' [USING provider] [MODEL 'model'] [DEPTH n]
-    /// [LIMIT n] [MIN_SCORE x] [COLLECTION col] [PLAN] [STEPS n | EFFORT level]
     pub fn parse_ask_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.parse_ask_query_with_explain(false)
     }
 
-    /// Parse: EXPLAIN ASK 'question' ...
     pub fn parse_explain_ask_query(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume EXPLAIN
+        self.advance()?;
         if !matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("ASK")) {
             return Err(ParseError::expected(
                 vec!["ASK"],
@@ -974,7 +861,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_ask_query_with_explain(&mut self, explain: bool) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume ASK
+        self.advance()?;
 
         let (question, question_param) = match self.peek() {
             Token::String(_) => (self.parse_string()?, None),
@@ -1008,8 +895,6 @@ impl<'a> Parser<'a> {
         let mut budget_microusd = None;
         let mut thread = None;
 
-        // Parse optional clauses in any order. Loop bound = number of
-        // clause kinds, so each can appear at most once.
         for _ in 0..18 {
             if self.consume(&Token::Using)? {
                 provider = Some(match &self.current.token {
@@ -1065,18 +950,12 @@ impl<'a> Parser<'a> {
                 }
                 cache = AskCacheClause::NoCache;
             } else if self.consume(&Token::As)? {
-                // Clean break (ADR 0068, #1751): `ASK ... AS RQL` was removed.
-                // Point the caller at the replacement: `PLAN` returns the
-                // typed plan and candidate query without executing.
                 return Err(ParseError::new(
                     "ASK ... AS RQL was removed: use `ASK '<question>' PLAN` to return the \
                      typed plan and candidate query without executing",
                     self.position(),
                 ));
             } else if self.consume_ident_ci("EXECUTE")? {
-                // Clean break (ADR 0068, #1751): `ASK ... EXECUTE` was removed.
-                // Read-only candidates auto-execute by default; `PLAN`
-                // inspects the query without running it.
                 return Err(ParseError::new(
                     "ASK ... EXECUTE was removed: read-only candidates auto-execute by default; \
                      use `ASK '<question>' PLAN` to inspect the query without executing",
@@ -1105,7 +984,6 @@ impl<'a> Parser<'a> {
                         self.position(),
                     ));
                 }
-                // Parse the source spelling, before any floating-point rounding.
                 let token = &self.current;
                 let amount = match token.token {
                     Token::Integer(_) | Token::Float(_) => self
@@ -1189,8 +1067,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Consume a checked separator. Only change how a borrowed name becomes
-    /// owned, leaving keyword handling and identifier validation to the caller.
     fn advance_to_name(&mut self, spare: Option<&mut String>) -> Result<(), ParseError> {
         let Some(buffer) = spare.filter(|s| s.capacity() != 0) else {
             self.advance()?;
@@ -1212,7 +1088,6 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parse comma-separated identifiers (accepts keywords as column names in DML context)
     pub(super) fn parse_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
         self.parse_ident_list_into(Vec::new(), &mut Vec::new())
     }
@@ -1240,7 +1115,6 @@ impl<'a> Parser<'a> {
         Ok(idents)
     }
 
-    /// Parse comma-separated literal values for DML statements
     fn parse_dml_value_list(&mut self) -> Result<Vec<Value>, ParseError> {
         self.parse_dml_expr_list()?
             .into_iter()
@@ -1260,12 +1134,9 @@ impl<'a> Parser<'a> {
         Ok(values)
     }
 
-    /// Consume the opening parenthesis or comma and parse the next VALUES
-    /// expression. Plain string atoms can go straight from SQL to Value.
     fn parse_insert_value(&mut self, values: &mut Vec<Expr>) -> Result<(), ParseError> {
         self.count_token()?;
         let next = self.lexer.next_token_ref()?;
-        // Let the normal cursor report limit errors at the literal itself.
         let text = match next.token {
             TokenRef::String(text)
                 if self.tokens_consumed < self.max_tokens
@@ -1280,7 +1151,6 @@ impl<'a> Parser<'a> {
             }
         };
         let value = Value::text_str(text);
-        // On a lexer error, peek() must still see the literal we just read.
         if let Err(error) = self.advance() {
             self.current = next.into_owned();
             return Err(error);
@@ -1296,24 +1166,13 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parse a single literal value (string, number, true, false, null, array)
     pub(crate) fn parse_literal_value(&mut self) -> Result<Value, ParseError> {
-        // Depth guard: this function recurses for nested array `[…]`
-        // and object `{…}` literals (see the LBracket / LBrace arms
-        // below). Without entering the depth counter, an adversarial
-        // payload like `[[[[…(10k×)…]]]]` would overflow the Rust
-        // stack BEFORE `ParserLimits::max_depth` fires. The
-        // `JsonLiteral` token path uses `json_literal_depth_check`
-        // (iterative) — the bare `[`/`{` path needs the recursion
-        // counter explicitly.
         self.enter_depth()?;
         let result = self.parse_literal_value_inner();
         self.exit_depth();
         result
     }
 
-    // Double quotes remain string delimiters inside JSON arrays and objects.
-    // At a SQL expression boundary the same token denotes a column identifier.
     fn parse_nested_json_value(&mut self) -> Result<Value, ParseError> {
         if let Token::QuotedIdent(value) = self.peek() {
             let text = Value::text_str(value);
@@ -1330,19 +1189,12 @@ impl<'a> Parser<'a> {
             return Ok(value);
         }
 
-        // Consume the owned payload before any token clones. Advance first
-        // so syntax and depth errors still point at the following token.
         if matches!(self.peek(), Token::JsonLiteral(_)) {
             let Token::JsonLiteral(raw) = self.advance()? else {
                 unreachable!("peeked a JSON literal");
             };
             let json_value = reddb_types::utils::json::parse_rql_literal(&raw).map_err(|err| {
                 ParseError::new(
-                    // F-05: render the underlying parse-error string
-                    // via `{:?}` so any user fragment serde echoed
-                    // back (unexpected character, key text, …) is
-                    // Debug-escaped before reaching the downstream
-                    // JSON / audit / log / gRPC sinks.
                     format!("invalid JSON object literal: {:?}", err.to_string()),
                     self.position(),
                 )
@@ -1352,9 +1204,6 @@ impl<'a> Parser<'a> {
             let canonical = reddb_types::serde_json::Value::from(json_value);
             let bytes = reddb_types::json::to_vec(&canonical).map_err(|err| {
                 ParseError::new(
-                    // F-05: escape the encoder error via `{:?}` so any
-                    // user fragment it carries cannot smuggle control
-                    // bytes through downstream serialization sinks.
                     format!("failed to encode JSON literal: {:?}", err.to_string()),
                     self.position(),
                 )
@@ -1362,16 +1211,10 @@ impl<'a> Parser<'a> {
             return Ok(Value::Json(bytes));
         }
 
-        // Recognize PASSWORD('plaintext') and SECRET('plaintext') as
-        // typed literal constructors. The parser stores them as
-        // sentinel-prefixed values so that the INSERT executor can
-        // apply the crypto transform (argon2id hash / AES-256-GCM
-        // encrypt) without the parser depending on auth or crypto
-        // subsystems.
         if let Token::Ident(name) = self.peek().clone() {
             let upper = name.to_uppercase();
             if upper == "PASSWORD" || upper == "SECRET" {
-                self.advance()?; // consume ident
+                self.advance()?;
                 self.expect(Token::LParen)?;
                 let plaintext = self.parse_string()?;
                 self.expect(Token::RParen)?;
@@ -1382,7 +1225,7 @@ impl<'a> Parser<'a> {
                 });
             }
             if upper == "SECRET_REF" {
-                self.advance()?; // consume ident
+                self.advance()?;
                 self.expect(Token::LParen)?;
                 let store = self.expect_ident_or_keyword()?.to_ascii_lowercase();
                 if store != "vault" {
@@ -1448,17 +1291,7 @@ impl<'a> Parser<'a> {
                 Ok(Value::Null)
             }
             Token::LBracket => {
-                // Parse array literal `[val1, val2, ...]` **losslessly** into a
-                // `Value::Array`, preserving each element's integer/float/other
-                // identity (issue #1708, ADR 0067). The parser deliberately does
-                // NOT decide here whether the array is a vector or a JSON array:
-                // committing to an f32 `Value::Vector` at parse time silently
-                // corrupts large integers destined for a JSON position (e.g.
-                // `[9007199254740993]`). Instead the analyzer/runtime resolves
-                // the concrete shape from the target's type — a vector-typed
-                // position coerces `Value::Array` → `Value::Vector`, a JSON
-                // position coerces it to an exact JSON array.
-                self.advance()?; // consume '['
+                self.advance()?;
                 let mut items = Vec::new();
                 if !self.check(&Token::RBracket) {
                     loop {
@@ -1472,17 +1305,10 @@ impl<'a> Parser<'a> {
                 Ok(Value::Array(items))
             }
             Token::LBrace => {
-                // Parse JSON object literal {key: value, ...}
-                self.advance()?; // consume '{'
+                self.advance()?;
                 let mut map = reddb_types::json::Map::new();
                 if !self.check(&Token::RBrace) {
                     loop {
-                        // Key: string or identifier. Reserved-word
-                        // keys (`level`, `msg`, `type`, …) fall through
-                        // to `expect_ident_or_keyword`, which returns
-                        // the canonical UPPERCASE spelling; lowercase
-                        // that path so the JSON object preserves the
-                        // source casing.
                         let key = match self.peek().clone() {
                             Token::String(s) => {
                                 self.advance()?;
@@ -1494,11 +1320,9 @@ impl<'a> Parser<'a> {
                             }
                             _ => self.expect_ident_or_keyword()?.to_ascii_lowercase(),
                         };
-                        // Separator: ':' or '='
                         if !self.consume(&Token::Colon)? {
                             self.expect(Token::Eq)?;
                         }
-                        // Value: recursive
                         let val = self.parse_nested_json_value()?;
                         map.insert(key, literal_value_to_json(&val));
                         if !self.consume(&Token::Comma)? {
@@ -1520,23 +1344,12 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// ADR 0067 (#1709): the legacy metadata columns whose presence in a
-/// document INSERT column list should steer the didactic error toward
-/// `WITH TTL`. Mirrors `resolve_sql_ttl_metadata_key` in the server
-/// runtime; kept local so the parser has no server dependency.
 fn is_legacy_ttl_column(column: &str) -> bool {
     column.eq_ignore_ascii_case("_ttl")
         || column.eq_ignore_ascii_case("_ttl_ms")
         || column.eq_ignore_ascii_case("_expires_at")
 }
 
-/// Convert a parsed literal `Value` into a `reddb_types::json::Value`.
-///
-/// Array literals now parse into `Value::Array` (issue #1708). When an array
-/// appears inside a JSON object-literal position (e.g.
-/// `{roles: ['edge', 'cache']}`) it must serialise as a JSON array rather than
-/// collapsing to `null` the way the old catch-all arm did. Recurses so nested
-/// arrays and objects round-trip.
 fn literal_value_to_json(val: &Value) -> reddb_types::json::Value {
     match val {
         Value::Null => reddb_types::json::Value::Null,
@@ -1945,7 +1758,6 @@ mod tests {
 
     #[test]
     fn document_insert_canonical_bare_values_form() {
-        // Bare inline JSON literal, no column list — the ADR 0067 form.
         let query = insert("INSERT INTO events DOCUMENT VALUES ({\"level\": \"info\"})");
         assert_eq!(query.table, "events");
         assert_eq!(query.entity_type, InsertEntityType::Document);
@@ -1953,7 +1765,6 @@ mod tests {
         assert_eq!(query.values.len(), 1);
         assert!(matches!(query.values[0][0], Value::Json(_)));
 
-        // Multi-row plus WITH clauses keep working.
         let query = insert(
             "INSERT INTO events DOCUMENT VALUES ({\"a\": 1}), ({\"b\": 2}) \
              WITH TTL 30 s WITH METADATA (source = 'test') RETURNING *",
@@ -1970,9 +1781,6 @@ mod tests {
 
     #[test]
     fn unmarked_bare_values_insert_parses_with_empty_columns() {
-        // ADR 0067 (#1710): `INSERT INTO c VALUES ({…})` with no column
-        // list and no marker parses to a Row insert with an empty column
-        // list; the runtime infers the model from the catalog.
         let query = insert("INSERT INTO events VALUES ({\"level\": \"info\"})");
         assert_eq!(query.table, "events");
         assert_eq!(query.entity_type, InsertEntityType::Row);
@@ -1980,20 +1788,17 @@ mod tests {
         assert_eq!(query.values.len(), 1);
         assert!(matches!(query.values[0][0], Value::Json(_)));
 
-        // Multi-row bare VALUES keeps working.
         let query = insert("INSERT INTO events VALUES ({\"a\": 1}), ({\"b\": 2})");
         assert!(query.columns.is_empty());
         assert_eq!(query.entity_type, InsertEntityType::Row);
         assert_eq!(query.values.len(), 2);
 
-        // An explicit column list is still parsed positionally.
         let query = insert("INSERT INTO t (id) VALUES (1)");
         assert_eq!(query.columns, vec!["id"]);
     }
 
     #[test]
     fn document_insert_rejects_removed_forms() {
-        // `(body)` column list -> didactic bare-VALUES rewrite.
         let mut parser =
             make_parser("INSERT INTO events DOCUMENT (body) VALUES ({\"level\": \"info\"})");
         let err = parser
@@ -2001,7 +1806,6 @@ mod tests {
             .expect_err("document column list should fail");
         assert!(err.to_string().contains("column list is removed"), "{err}");
 
-        // Legacy `_ttl` column -> point at WITH TTL.
         let mut parser =
             make_parser("INSERT INTO events DOCUMENT (body, _ttl) VALUES ({\"a\": 1}, 30)");
         let err = parser
@@ -2009,7 +1813,6 @@ mod tests {
             .expect_err("legacy _ttl column should fail");
         assert!(err.to_string().contains("WITH TTL"), "{err}");
 
-        // Quoted-string body coercion -> inline literal + JSON_PARSE.
         let mut parser =
             make_parser("INSERT INTO events DOCUMENT VALUES ('{\"level\": \"info\"}')");
         let err = parser
@@ -2022,9 +1825,6 @@ mod tests {
 
     #[test]
     fn update_targets_compound_assignments_order_limit_returning() {
-        // Only NODES/EDGES survive as parse-time markers (ADR 0067, #1711);
-        // an unmarked UPDATE parses to the default Rows target and the runtime
-        // resolves document/KV semantics from the catalog.
         let cases = [
             ("UPDATE docs SET count = 1", UpdateTarget::Rows),
             ("UPDATE docs NODES SET count = 1", UpdateTarget::Nodes),
@@ -2034,7 +1834,6 @@ mod tests {
             assert_eq!(update(input).target, expected, "{input}");
         }
 
-        // The removed markers are rejected with a didactic error.
         for marker in ["DOCUMENTS", "ROWS", "KV"] {
             let input = format!("UPDATE docs {marker} SET count = 1");
             let mut parser = make_parser(&input);
@@ -2084,9 +1883,6 @@ mod tests {
 
     #[test]
     fn update_dotted_targets_parse_unmarked_for_every_target() {
-        // Dotted assignment targets parse for the unmarked (Rows) target and
-        // for graph targets alike (ADR 0067, #1711); legality is an analyzer
-        // concern, not a parser one.
         let unmarked = update("UPDATE docs SET profile.address.city = 'Lisbon' WHERE name = 'ada'");
         assert_eq!(unmarked.target, UpdateTarget::Rows);
         assert_eq!(unmarked.assignment_exprs[0].0, "profile.address.city");
@@ -2241,15 +2037,11 @@ mod tests {
 
     #[test]
     fn ask_parses_steps_budget_clause() {
-        // Absent by default — the runtime falls back to the config cap.
         assert_eq!(ask("ASK 'q'").steps, None);
 
-        // A positive STEPS N is captured verbatim (clamping to the config
-        // cap happens later, in the planner).
         let query = ask("ASK 'q' STEPS 2 STRICT OFF");
         assert_eq!(query.steps, Some(2));
 
-        // STEPS composes with the other clauses in any order.
         let query = ask("ASK 'q' DEPTH 3 STEPS 5 LIMIT 4");
         assert_eq!(query.steps, Some(5));
         assert_eq!(query.depth, Some(3));
@@ -2397,9 +2189,6 @@ mod tests {
         let value = parser.parse_literal_value().expect("secret ref");
         assert!(matches!(value, Value::Json(_)));
 
-        // Array literals parse losslessly into `Value::Array`, preserving each
-        // element's integer/float identity (issue #1708). Vector-vs-JSON typing
-        // is resolved downstream from the target, not guessed at parse time.
         let mut parser = make_parser("[1, 2.5]");
         assert!(matches!(
             parser.parse_literal_value().expect("array"),
@@ -2414,8 +2203,6 @@ mod tests {
                 if items == vec![Value::Text("a".into()), Value::Integer(2)]
         ));
 
-        // A large integer that cannot survive an f32 (or even f64) round-trip
-        // keeps its exact `Value::Integer` identity through the parser.
         let mut parser = make_parser("[1, 2, 9007199254740993]");
         assert!(matches!(
             parser.parse_literal_value().expect("lossless big-int array"),
@@ -2529,8 +2316,6 @@ mod tests {
         );
         assert_eq!(parser.peek(), &Token::Comma);
 
-        // A lexer error in the following token wins even if the current
-        // object would also fail JSON validation.
         let sql = r#"{"id":?} 'unfinished"#;
         let mut parser = make_parser(sql);
         let expected = make_parser(sql).advance().unwrap_err();

@@ -1,21 +1,3 @@
-//! Issue #522 — runtime wiring for `CREATE COLLECTION ... SIGNED_BY (...)`
-//! collections.
-//!
-//! The pure logic — registry + verify_insert + error taxonomy — lives in
-//! [`crate::storage::signed_writes`]. This module is the thin adapter
-//! that:
-//!
-//! 1. Persists the per-collection signer registry on the existing
-//!    `red.config` config tree under
-//!    `collection.{name}.signed_writes.*` so it survives restarts.
-//! 2. Loads the registry on demand for the INSERT-time verification
-//!    path and the `ALTER COLLECTION ... ADD|REVOKE SIGNER` executor.
-//! 3. Builds the canonical bytes the client must have signed by
-//!    reusing the engine's existing canonical-payload encoding
-//!    ([`super::blockchain_kind::canonical_payload`]) with the two
-//!    signed-writes reserved columns stripped — same encoding the
-//!    blockchain hash binds, so no new on-the-wire spec is introduced.
-
 use crate::storage::signed_writes::{
     verify_insert, InsertSignatureFields, SignedWriteError, SignerHistoryAction,
     SignerHistoryEntry, SignerRegistry, RESERVED_SIGNATURE_COL, RESERVED_SIGNER_PUBKEY_COL,
@@ -27,19 +9,10 @@ use reddb_types::Value;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Marker stored at `collection.{name}.signed_writes.enabled = true`
-/// when the collection was created with a non-empty `SIGNED_BY` list.
 const ENABLED_SUFFIX: &str = "signed_writes.enabled";
 
-/// Single JSON-encoded array of currently-allowed Ed25519 pubkeys
-/// (lowercase hex). Stored as one text value to keep the read path one
-/// `get_config` hop instead of a tree scan.
 const ALLOWED_SUFFIX: &str = "signed_writes.allowed_json";
 
-/// Single JSON-encoded array of [`SignerHistoryEntry`] records.
-/// Append-only; revoke pushes a `Revoke` entry rather than rewriting the
-/// `Add` row, so the audit trail is preserved across registry
-/// mutations.
 const HISTORY_SUFFIX: &str = "signed_writes.history_json";
 
 fn key(name: &str, suffix: &str) -> String {
@@ -122,12 +95,7 @@ fn entry_from_json(v: &crate::serde_json::Value) -> Option<SignerHistoryEntry> {
     })
 }
 
-/// Returns true if `CREATE COLLECTION ... SIGNED_BY (...)` was issued
-/// (or `ALTER COLLECTION ... ADD SIGNER` has been used to enable the
-/// registry) and there is at least a marker in `red.config`.
 pub fn is_signed(store: &UnifiedStore, collection: &str) -> bool {
-    // Compatibility probe: failed policy reads require verification. Runtime
-    // decisions use the fallible API and report the actual storage failure.
     try_is_signed(store, collection).unwrap_or(true)
 }
 
@@ -138,8 +106,6 @@ pub fn try_is_signed(store: &UnifiedStore, collection: &str) -> RedDBResult<bool
     ))
 }
 
-/// Compatibility wrapper. Authoritative DDL uses `try_install` so failed
-/// persistence is returned to the caller.
 pub fn install(
     store: &UnifiedStore,
     collection: &str,
@@ -151,7 +117,6 @@ pub fn install(
     }
 }
 
-/// Persist allowed signers and history before publishing their enable marker.
 pub fn try_install(
     store: &UnifiedStore,
     collection: &str,
@@ -171,9 +136,6 @@ pub fn try_install(
     Ok(())
 }
 
-/// Serialise registry state into the config tree. Overwrites any prior
-/// value at the same key — the store treats `red.config` as
-/// insert-only, but the read path returns the most recent matching row.
 fn write_registry(store: &UnifiedStore, collection: &str, reg: &SignerRegistry) -> RedDBResult<()> {
     let allowed: Vec<crate::serde_json::Value> = reg
         .allowed()
@@ -228,12 +190,7 @@ fn read_registry(store: &UnifiedStore, collection: &str) -> RedDBResult<SignerRe
     ))
 }
 
-/// Load the current registry. Cheap enough for the INSERT hot path:
-/// two `red.config` reads + two JSON parses, no scan of the parent
-/// collection.
 pub fn registry(store: &UnifiedStore, collection: &str) -> SignerRegistry {
-    // An empty compatibility result denies every signer; it never authorizes
-    // an unsigned write. Runtime verification propagates failures via try_registry.
     try_registry(store, collection)
         .unwrap_or_else(|_| SignerRegistry::from_persisted_parts(Vec::new(), Vec::new()))
 }
@@ -296,27 +253,13 @@ pub fn try_revoke_signer(
     Ok(changed)
 }
 
-/// Reserved column set automatically present on every signed-writes
-/// collection. Filtered out of the canonical-payload bytes the client
-/// signs.
 pub const RESERVED_COLUMNS: &[&str] = &[RESERVED_SIGNER_PUBKEY_COL, RESERVED_SIGNATURE_COL];
 
-/// Pulled-apart signer / signature reserved columns. Carries:
-///
-/// * The user's original `Value` (for round-trip storage so SELECT and
-///   `WHERE signer_pubkey = '<hex>'` predicates compare against the
-///   same encoding the caller supplied — Text-typed hex on the JSON /
-///   SQL path, Blob on the binary protobuf path).
-/// * The decoded raw bytes used to verify the Ed25519 signature.
 pub struct SignerColumn {
     pub raw_value: Value,
     pub bytes: Vec<u8>,
 }
 
-/// Pull the `signer_pubkey` and `signature` values out of the row's
-/// fields. Returns the parsed reserved columns + the residual field
-/// list (fields stripped of the two reserved columns) — the residual
-/// goes into the canonical payload.
 pub fn split_signature_fields(
     fields: Vec<(String, Value)>,
 ) -> (
@@ -331,8 +274,6 @@ pub fn split_signature_fields(
         if k == RESERVED_SIGNER_PUBKEY_COL {
             let bytes = match &v {
                 Value::Blob(b) => Some(b.clone()),
-                // Accept hex-encoded pubkey from JSON / SQL callers
-                // that can't easily express literal blobs.
                 Value::Text(s) => decode_hex(s.as_ref()),
                 _ => None,
             };
@@ -374,9 +315,6 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Top-level INSERT-time check used by the engine. Computes the
-/// canonical payload from the (already reserved-column-stripped)
-/// residual fields and dispatches to [`verify_insert`].
 pub fn verify_row(
     registry: &SignerRegistry,
     signer_pubkey: Option<&[u8]>,
@@ -393,17 +331,6 @@ pub fn verify_row(
     )
 }
 
-/// Map a [`SignedWriteError`] onto a [`RedDBError`] whose marker prefix
-/// is picked up by the transport-layer status mapper.
-///
-/// | Variant                  | Prefix                                     | HTTP |
-/// |--------------------------|--------------------------------------------|------|
-/// | `MissingSignatureFields` | `SignedWriteError:MissingSignatureFields:` | 400  |
-/// | `MalformedSignerPubkey`  | `SignedWriteError:MalformedSignerPubkey`   | 400  |
-/// | `MalformedSignature`     | `SignedWriteError:MalformedSignature`      | 400  |
-/// | `UnknownSigner`          | `SignedWriteError:UnknownSigner`           | 401  |
-/// | `RevokedSigner`          | `SignedWriteError:RevokedSigner`           | 401  |
-/// | `InvalidSignature`       | `SignedWriteError:InvalidSignature`        | 401  |
 pub fn map_error(err: SignedWriteError) -> crate::api::RedDBError {
     let body = match &err {
         SignedWriteError::MissingSignatureFields { fields } => {
@@ -427,9 +354,6 @@ pub fn map_error(err: SignedWriteError) -> crate::api::RedDBError {
     crate::api::RedDBError::InvalidOperation(body)
 }
 
-/// Length sanity: a signature blob must be exactly 64 bytes. Surfaced
-/// to the caller so it can return `MalformedSignature` before computing
-/// the canonical payload.
 pub const SIGNATURE_BYTES: usize = SIGNATURE_LEN;
 
 #[cfg(test)]
@@ -470,7 +394,6 @@ mod tests {
         install(&store, "sc", &[pk1], "@system/create");
         let pk2 = pubkey_of(&signing_key(2));
         assert!(add_signer(&store, "sc", pk2, "admin:alice"));
-        // Idempotent re-add returns false.
         assert!(!add_signer(&store, "sc", pk2, "admin:alice"));
         let reg = registry(&store, "sc");
         assert!(reg.is_allowed(&pk2));

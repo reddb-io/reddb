@@ -1,6 +1,3 @@
-//! `WITHIN TENANT '<id>' [USER '<u>'] [AS ROLE '<r>'] <stmt>` —
-//! per-statement scope override for tenant + auth identity.
-
 use reddb::{RedDBOptions, RedDBRuntime};
 
 fn open_runtime() -> RedDBRuntime {
@@ -83,7 +80,6 @@ fn within_does_not_leak_to_next_query() {
         "WITHIN TENANT 'globex' INSERT INTO events (id, event_kind) VALUES (2, 'login')",
     );
 
-    // No ambient SET TENANT and no WITHIN — RLS deny-default hides everything.
     assert_eq!(rows(&rt, "SELECT * FROM events"), 0);
 }
 
@@ -102,7 +98,6 @@ fn within_overrides_set_tenant_for_one_call() {
     exec(&rt, "SET TENANT 'acme'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
 
-    // WITHIN overrides for this one call only…
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM t"), 1);
     let r = rt
         .execute_query("WITHIN TENANT 'globex' SELECT id FROM t")
@@ -110,7 +105,6 @@ fn within_overrides_set_tenant_for_one_call() {
     let only = &r.result.records[0];
     assert!(format!("{only:?}").contains("2"));
 
-    // …and the session tenant is restored after.
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
 }
 
@@ -129,10 +123,8 @@ fn within_tenant_null_clears_for_call() {
     exec(&rt, "SET TENANT 'acme'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
 
-    // NULL clears tenant for this one call → RLS denies all.
     assert_eq!(rows(&rt, "WITHIN TENANT NULL SELECT * FROM t"), 0);
 
-    // Session tenant restored.
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
 }
 
@@ -149,7 +141,6 @@ fn within_filters_update_and_delete() {
          (1, 10, 'acme'), (2, 20, 'acme'), (3, 30, 'globex')",
     );
 
-    // UPDATE under WITHIN — acme tenant rows mutate.
     exec(
         &rt,
         "WITHIN TENANT 'acme' UPDATE t SET val = 99 WHERE id = 1",
@@ -160,7 +151,6 @@ fn within_filters_update_and_delete() {
     let dbg = format!("{:?}", r.result.records);
     assert!(dbg.contains("99"), "expected updated val=99 in {dbg}");
 
-    // DELETE under WITHIN scopes to the named tenant — globex row stays.
     exec(&rt, "WITHIN TENANT 'acme' DELETE FROM t WHERE id = 2");
     assert_eq!(rows(&rt, "WITHIN TENANT 'acme' SELECT * FROM t"), 1);
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM t"), 1);
@@ -168,11 +158,6 @@ fn within_filters_update_and_delete() {
 
 #[test]
 fn within_filters_join_between_two_tenant_tables() {
-    // Under `WITHIN TENANT 'x'` a JOIN between two tenant-scoped tables
-    // returns only rows where both sides belong to 'x'. The dispatch
-    // path folds each leaf table's RLS predicate (including the auto
-    // `__tenant_iso` policy) into the corresponding TableQuery before
-    // handing the join tree to the executor.
     let rt = open_runtime();
     exec(
         &rt,
@@ -226,8 +211,6 @@ fn within_works_through_view_impl() {
         "CREATE VIEW hot_leads AS SELECT * FROM leads WHERE score > 20",
     );
 
-    // View body is tenant-aware via RLS — WITHIN scopes both the view's
-    // underlying scan and any outer predicates.
     assert_eq!(rows(&rt, "WITHIN TENANT 'acme' SELECT * FROM hot_leads"), 1);
     assert_eq!(
         rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM hot_leads"),
@@ -237,17 +220,7 @@ fn within_works_through_view_impl() {
 
 #[test]
 fn within_does_not_elevate_actual_role() {
-    // WITHIN ... AS ROLE 'admin' projects the *string* the SQL sees via
-    // CURRENT_ROLE(), but does not change the connection's real auth
-    // identity. RBAC checks (admin-only DDL, vault access, etc.) read
-    // from the underlying identity, not the override. Verify the
-    // override is contained: an explicit policy gated on CURRENT_ROLE()
-    // accepts the projected string for filtering, exactly as designed.
     let rt = open_runtime();
-    // No TENANT BY here — multiple policies on the same table are OR'd
-    // by the RLS evaluator, so a tenant auto-policy would short-circuit
-    // any role check. Single explicit policy keeps the test focused on
-    // the projection behaviour.
     exec(&rt, "CREATE TABLE secrets (id INT, body TEXT)");
     exec(
         &rt,
@@ -257,13 +230,8 @@ fn within_does_not_elevate_actual_role() {
     exec(&rt, "ALTER TABLE secrets ENABLE ROW LEVEL SECURITY");
     exec(&rt, "INSERT INTO secrets (id, body) VALUES (1, 'top')");
 
-    // No role override → policy denies (CURRENT_ROLE() is NULL outside
-    // an authenticated session).
     assert_eq!(rows(&rt, "SELECT * FROM secrets"), 0);
 
-    // With role projection the policy lets the row through. The
-    // projection only affects RLS predicate eval — it cannot grant
-    // DDL or vault privileges, which check the real identity instead.
     assert_eq!(
         rows(
             &rt,
@@ -290,7 +258,6 @@ fn within_inside_transaction() {
     exec(&rt, "WITHIN TENANT 'acme' INSERT INTO t (id) VALUES (2)");
     exec(&rt, "COMMIT");
 
-    // Both rows visible under acme; none leaked to globex.
     assert_eq!(rows(&rt, "WITHIN TENANT 'acme' SELECT * FROM t"), 2);
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM t"), 0);
 
@@ -313,12 +280,9 @@ fn set_local_tenant_scopes_to_transaction() {
 
     set_current_connection_id(910);
 
-    // Pin a session-level tenant first.
     exec(&rt, "SET TENANT 'acme'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
 
-    // Inside a transaction SET LOCAL TENANT swaps the tenant for the
-    // duration of the txn; queries see the new tenant's rows only.
     exec(&rt, "BEGIN");
     exec(&rt, "SET LOCAL TENANT 'globex'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
@@ -326,8 +290,6 @@ fn set_local_tenant_scopes_to_transaction() {
     assert!(format!("{:?}", r.result.records).contains("Integer(2)"));
     exec(&rt, "COMMIT");
 
-    // After COMMIT the session-level tenant is restored — `SET LOCAL`
-    // never touched it.
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
     let r = rt.execute_query("SELECT id FROM t").unwrap();
     assert!(format!("{:?}", r.result.records).contains("Integer(1)"));
@@ -365,7 +327,6 @@ fn set_local_tenant_rollback_clears_override() {
     exec(&rt, "BEGIN");
     exec(&rt, "SET LOCAL TENANT 'globex'");
     exec(&rt, "ROLLBACK");
-    // Rollback evicted the local override — back to the session tenant.
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
     let r = rt.execute_query("SELECT id FROM t").unwrap();
     assert!(format!("{:?}", r.result.records).contains("Integer(1)"));
@@ -388,12 +349,10 @@ fn within_overrides_set_local_tenant() {
     set_current_connection_id(912);
     exec(&rt, "BEGIN");
     exec(&rt, "SET LOCAL TENANT 'globex'");
-    // tx-local says globex, but per-statement WITHIN says wonka — WITHIN wins.
     let r = rt
         .execute_query("WITHIN TENANT 'wonka' SELECT id FROM t")
         .unwrap();
     assert!(format!("{:?}", r.result.records).contains("Integer(3)"));
-    // Next query without WITHIN falls back to tx-local globex.
     let r = rt.execute_query("SELECT id FROM t").unwrap();
     assert!(format!("{:?}", r.result.records).contains("Integer(2)"));
     exec(&rt, "ROLLBACK");
@@ -402,9 +361,6 @@ fn within_overrides_set_local_tenant() {
 
 #[test]
 fn scalar_select_returns_session_context() {
-    // `SELECT CURRENT_TENANT()` (no FROM) should reflect the active
-    // tenant — previously the scalar projection path lacked the arm
-    // and always returned NULL even with `SET TENANT '…'` bound.
     let rt = open_runtime();
 
     exec(&rt, "SET TENANT 'acme'");
@@ -457,20 +413,14 @@ fn execute_query_with_scope_typed_api() {
         .unwrap();
     assert_eq!(r.result.records.len(), 1);
 
-    // Empty scope = bypass; behaves identically to plain execute_query.
     let r = rt
         .execute_query_with_scope("SELECT * FROM jobs", ScopeOverride::default())
         .unwrap();
-    assert_eq!(r.result.records.len(), 0); // RLS deny-default
+    assert_eq!(r.result.records.len(), 0);
 }
 
 #[test]
 fn user_id_column_filter_works() {
-    // Regression for a bloom-prune bug: `WHERE id = N` on a table whose
-    // `id` is a regular user column (not the engine PK) used to short-
-    // circuit to zero rows because the bloom hint code treated `id` as
-    // the synthetic `red_entity_id`. Fixed by restricting the bloom
-    // hint to `red_entity_id` only.
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE t (id INT, val INT)");
     exec(&rt, "INSERT INTO t (id, val) VALUES (1, 10), (2, 20)");
@@ -489,13 +439,10 @@ fn within_malformed_returns_error() {
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE t (id INT, tenant_id TEXT)");
 
-    // Missing TENANT clause.
     assert!(rt.execute_query("WITHIN USER 'x' SELECT * FROM t").is_err());
 
-    // No inner statement.
     assert!(rt.execute_query("WITHIN TENANT 'acme'").is_err());
 
-    // Duplicate TENANT.
     assert!(rt
         .execute_query("WITHIN TENANT 'a' TENANT 'b' SELECT * FROM t")
         .is_err());

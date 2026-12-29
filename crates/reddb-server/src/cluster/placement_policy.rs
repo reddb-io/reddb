@@ -1,13 +1,3 @@
-//! Hierarchical placement policy resolution and topology admission (ADR 0089).
-//!
-//! Placement policy follows an explicit `database -> collection -> partition`
-//! hierarchy. Descendants may only narrow permitted residency regions and may
-//! only strengthen durability and minimum replica count. Impossible policies
-//! are rejected before any bytes move.
-//!
-//! This module is pure (no filesystem, clock, or network I/O) and builds
-//! directly on [`super::failure_domain`].
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -24,7 +14,6 @@ const MIN_GLOBAL_STRICT_REPLICAS: usize = 2;
 const _: () = assert!(MIN_GLOBAL_STRICT_REGIONS == 2);
 const _: () = assert!(MIN_GLOBAL_STRICT_REPLICAS == 2);
 
-/// Ordered durability floor from weakest (`Local`) to strongest (`GlobalStrict`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DurabilityFloor {
@@ -47,7 +36,6 @@ impl fmt::Display for DurabilityFloor {
     }
 }
 
-/// Scope level in the placement policy inheritance hierarchy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyLevel {
@@ -66,7 +54,6 @@ impl fmt::Display for PolicyLevel {
     }
 }
 
-/// Placement role constrained by a region residency allow-list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementRole {
@@ -87,7 +74,6 @@ impl fmt::Display for PlacementRole {
     }
 }
 
-/// Partial placement policy declared at database, collection, or partition level.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementPolicyLayer {
     pub owner_regions: Option<BTreeSet<String>>,
@@ -101,7 +87,6 @@ pub struct PlacementPolicyLayer {
     pub spread_key: Option<String>,
 }
 
-/// Fully resolved and validated placement policy after inheritance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectivePlacementPolicy {
     pub owner_regions: Option<BTreeSet<String>>,
@@ -131,7 +116,6 @@ impl EffectivePlacementPolicy {
     }
 }
 
-/// Deterministic, policy-compliant owner and mirror selection against live topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegalPlacementPlan {
     pub owner_node_id: String,
@@ -144,7 +128,6 @@ pub struct LegalPlacementPlan {
     pub replication_factor: usize,
 }
 
-/// Exhaustive typed rejection for invalid inheritance or impossible placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyViolation {
     EmptyPermittedRegions {
@@ -248,12 +231,6 @@ impl fmt::Display for PolicyViolation {
 
 impl std::error::Error for PolicyViolation {}
 
-/// Resolve `database -> collection -> partition` layers into an
-/// [`EffectivePlacementPolicy`].
-///
-/// Descendants may only narrow region residency (`child <= parent`) and may
-/// only strengthen durability (`child >= parent`) and `min_replicas`
-/// (`child >= parent`). Constraints are never silently dropped or weakened.
 pub fn resolve_effective_policy(
     database: &PlacementPolicyLayer,
     collection: Option<&PlacementPolicyLayer>,
@@ -270,12 +247,6 @@ pub fn resolve_effective_policy(
     state.finalize()
 }
 
-/// Validate an [`EffectivePlacementPolicy`] against live cluster member views
-/// and return a deterministic [`LegalPlacementPlan`].
-///
-/// Fails closed before any bytes move when witnesses, draining/inactive nodes,
-/// missing spread domains, or insufficient regions for `GlobalStrict` make the
-/// policy impossible.
 pub fn validate_policy_against_topology(
     policy: &EffectivePlacementPolicy,
     members: &[MemberLayoutView],
@@ -1101,7 +1072,6 @@ mod tests {
         let mut draining = member("zz-drain", 5005, "region=eu-west,zone=eu-b,host=h5", false);
         draining.is_draining = true;
 
-        // aa-* sort before zz-1 so the GlobalStrict remote-mirror path is exercised.
         let members = [
             member(
                 "aa-1",
@@ -1158,7 +1128,6 @@ mod tests {
             regions(&["us-east", "eu-west"])
         );
 
-        // Witness-only region cannot satisfy owner_regions or GlobalStrict second region.
         let witness_owner =
             resolve_effective_policy(&layer(Some(&["ap-south"]), None, None, Some(1)), None, None)
                 .expect("invariant: policy resolves");
@@ -1184,7 +1153,6 @@ mod tests {
             })
         );
 
-        // Preferred home falls back to legal active owner; fixed_home fails closed.
         let mut pref = layer(
             Some(&["ap-south", "eu-west"]),
             Some(&["ap-south", "eu-west"]),
@@ -1291,7 +1259,6 @@ mod tests {
             Some("eu-west")
         );
 
-        // Kill all replicas in eu-west; witness in ap-south + 3 us-east nodes fail closed.
         for node in &mut members {
             if node.failure_domains.region() == Some("eu-west") {
                 node.is_active = false;

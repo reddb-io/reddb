@@ -1,8 +1,3 @@
-//! Issue #590 — Analytics slice 7b: end-to-end coverage for the
-//! five window-only functions (ROW_NUMBER, RANK, DENSE_RANK, LAG,
-//! LEAD) wired through the planner+runtime against in-memory
-//! fixtures.
-
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -76,11 +71,9 @@ fn row_number_partitioned_per_user() {
     assert_eq!(rows.len(), 5);
     let by_id: std::collections::HashMap<i64, i64> =
         rows.iter().map(|r| (id_int(r), col_int(r, "rn"))).collect();
-    // u1 sorted by ts: 1 (100), 4 (150), 2 (200)
     assert_eq!(by_id[&1], 1);
     assert_eq!(by_id[&4], 2);
     assert_eq!(by_id[&2], 3);
-    // u2 sorted by ts: 3 (50), 5 (75)
     assert_eq!(by_id[&3], 1);
     assert_eq!(by_id[&5], 2);
 }
@@ -89,7 +82,7 @@ fn row_number_partitioned_per_user() {
 fn rank_and_dense_rank_show_tie_gap_difference() {
     let rt = setup_events();
     insert(&rt, 1, "u1", 100);
-    insert(&rt, 2, "u1", 100); // tied with id 1
+    insert(&rt, 2, "u1", 100);
     insert(&rt, 3, "u1", 300);
 
     let res = &rt
@@ -109,7 +102,6 @@ fn rank_and_dense_rank_show_tie_gap_difference() {
         .collect();
     assert_eq!(by_id[&1], (1, 1));
     assert_eq!(by_id[&2], (1, 1));
-    // RANK leaves a gap; DENSE_RANK does not.
     assert_eq!(by_id[&3], (3, 2));
 }
 
@@ -188,8 +180,6 @@ fn lag_with_offset_and_default_value() {
         .iter()
         .map(|r| (id_int(r), col_int(r, "lag2")))
         .collect();
-    // ordered ts: 100, 200, 300, 400 (positions 0,1,2,3); offset=2:
-    // 0 → default (-1), 1 → default (-1), 2 → 100, 3 → 200
     assert_eq!(by_id[&1], -1);
     assert_eq!(by_id[&2], -1);
     assert_eq!(by_id[&3], 100);
@@ -198,11 +188,6 @@ fn lag_with_offset_and_default_value() {
 
 #[test]
 fn mixed_select_window_alongside_columns_does_not_promote_to_aggregate() {
-    // Acceptance: a SELECT with a window function plus plain columns
-    // (no GROUP BY, no bare aggregate) must execute as a non-aggregate
-    // query — every input row produces one output row, the window
-    // column has the per-row value, and the plain columns are
-    // untouched.
     let rt = setup_events();
     insert(&rt, 1, "u1", 100);
     insert(&rt, 2, "u1", 200);
@@ -223,7 +208,6 @@ fn mixed_select_window_alongside_columns_does_not_promote_to_aggregate() {
     ids.sort();
     assert_eq!(ids, vec![1, 2, 3]);
 
-    // Every row has a non-null rn integer.
     for row in rows {
         match row.get("rn") {
             Some(Value::Integer(_)) | Some(Value::BigInt(_)) => {}

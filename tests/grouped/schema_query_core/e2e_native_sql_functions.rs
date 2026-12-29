@@ -1,10 +1,3 @@
-//! Public-SQL contracts for every function in the native typed catalog.
-//!
-//! Pure functions use compact table-driven cases. Stateful and contextual
-//! functions keep scenario assertions so the test checks behaviour, not just
-//! that a function name parses. The catalog gate at the bottom makes adding a
-//! function without adding a public SQL journey a test failure.
-
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -618,8 +611,6 @@ impl Drop for ContextGuard {
     }
 }
 
-/// Without parentheses these names read every collection, and the answer had one
-/// row for each stored record.
 #[test]
 fn session_names_without_parentheses_return_one_value() {
     let _guard = ContextGuard;
@@ -659,7 +650,6 @@ fn session_names_without_parentheses_return_one_value() {
     assert_eq!(user.result.columns, ["user"]);
     assert_eq!(user.result.records.len(), 1);
 
-    // With a source it is the column.
     assert_eq!(
         scalar(&rt, "SELECT user AS value FROM people WHERE id = 2"),
         Value::text("eve")
@@ -848,7 +838,6 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
         assert_eq!(scalar(&rt, sql), expected, "{sql}");
     }
 
-    // Both rows round to 2.3, so the second key decides.
     let sql = "SELECT id FROM rounded WHERE id < 3 ORDER BY ROUND(f, 1), id DESC";
     let ids: Vec<_> = exec(&rt, sql)
         .result
@@ -876,7 +865,6 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
         );
     }
 
-    // Text is refused when the view is read, not when it is stored.
     exec(&rt, "CREATE TABLE labels (id INTEGER, label TEXT)");
     exec(&rt, "INSERT INTO labels (id, label) VALUES (1, 'low')");
     exec(

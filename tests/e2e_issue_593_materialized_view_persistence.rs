@@ -1,10 +1,3 @@
-//! Issue #593 — slice 9a of #575.
-//!
-//! `CREATE MATERIALIZED VIEW v AS …` must survive a server restart:
-//! after the second open, `red.materialized_views` still lists `v`,
-//! the view name resolves on `SELECT`, and `DROP MATERIALIZED VIEW`
-//! clears the persisted catalog row.
-
 #[allow(dead_code)]
 mod support;
 
@@ -33,7 +26,6 @@ fn materialized_view_survives_restart() {
 fn materialized_view_survives_restart_impl() {
     let path = persistent_path("mv_persist_survives");
 
-    // ── First boot: create table, insert rows, define materialized view.
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("first open");
@@ -51,8 +43,6 @@ fn materialized_view_survives_restart_impl() {
              SELECT * FROM orders WHERE status = 'paid'",
         );
 
-        // Sanity: the view is present in the metadata snapshot
-        // before restart, and the body resolves through the rewriter.
         let names: Vec<String> = rt
             .materialized_view_metadata()
             .into_iter()
@@ -65,9 +55,6 @@ fn materialized_view_survives_restart_impl() {
         rt.checkpoint().expect("flush before restart");
     }
 
-    // ── Second boot: rehydrate must repopulate the registry before
-    //    the API opens. The view name should resolve on SELECT and
-    //    appear in `red.materialized_views`.
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("reopen");
         let names: Vec<String> = rt
@@ -80,13 +67,6 @@ fn materialized_view_survives_restart_impl() {
             "after restart: paid_orders must still be listed, got {names:?}",
         );
 
-        // Issue #594 slice 9b — `SELECT FROM mv` resolves to the
-        // backing collection rather than re-executing the body.
-        // REFRESH hasn't been wired through the backing yet (lands
-        // in 9c), so post-rehydrate the backing is empty. The point
-        // of this slice's restart assertion is that the materialized
-        // view itself still resolves as a known relation, not that
-        // it returns rows.
         let result = exec(&rt, "SELECT * FROM paid_orders");
         assert_eq!(
             result.result.records.len(),
@@ -94,8 +74,6 @@ fn materialized_view_survives_restart_impl() {
             "post-rehydrate, materialized view reads from empty backing collection",
         );
 
-        // REFRESH against the rehydrated view also works — the
-        // descriptor came back with its definition intact.
         let refreshed = exec(&rt, "REFRESH MATERIALIZED VIEW paid_orders");
         assert_eq!(refreshed.statement_type, "refresh_materialized_view");
     }

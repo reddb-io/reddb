@@ -1,13 +1,3 @@
-//! Query Engine Registry
-//!
-//! Central registry for query execution engines.
-//!
-//! # Design
-//!
-//! - Factory pattern for creating engines
-//! - Registry for engine lookup by name
-//! - Engine abstraction over different backends
-
 use super::binding::{Binding, Value, Var};
 use super::iterator::{
     BindingIterator, IterError, QueryIter, QueryIterBase, QueryIterDistinct, QueryIterFilter,
@@ -23,23 +13,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Query execution context
 #[derive(Debug, Clone)]
 pub struct QueryContext {
-    /// Query timeout
     pub timeout: Option<Duration>,
-    /// Maximum results
     pub limit: Option<u64>,
-    /// Optimization level (0 = none, 1 = basic, 2 = aggressive)
     pub optimization_level: u8,
-    /// Collect statistics
     pub collect_stats: bool,
-    /// Custom parameters
     pub params: HashMap<String, Value>,
 }
 
 impl QueryContext {
-    /// Create default context
     pub fn new() -> Self {
         Self {
             timeout: Some(Duration::from_secs(60)),
@@ -50,31 +33,26 @@ impl QueryContext {
         }
     }
 
-    /// Set timeout
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
     }
 
-    /// Set limit
     pub fn with_limit(mut self, limit: u64) -> Self {
         self.limit = Some(limit);
         self
     }
 
-    /// Set optimization level
     pub fn with_optimization(mut self, level: u8) -> Self {
         self.optimization_level = level;
         self
     }
 
-    /// Enable statistics collection
     pub fn with_stats(mut self) -> Self {
         self.collect_stats = true;
         self
     }
 
-    /// Add parameter
     pub fn with_param(mut self, name: &str, value: Value) -> Self {
         self.params.insert(name.to_string(), value);
         self
@@ -87,34 +65,23 @@ impl Default for QueryContext {
     }
 }
 
-/// Query execution statistics
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionStats {
-    /// Planning time
     pub planning_time: Duration,
-    /// Execution time
     pub execution_time: Duration,
-    /// Result count
     pub result_count: u64,
-    /// Bindings processed
     pub bindings_processed: u64,
-    /// Join operations
     pub join_count: u64,
-    /// Filter operations
     pub filter_count: u64,
-    /// Cache hits
     pub cache_hits: u64,
-    /// Index lookups
     pub index_lookups: u64,
 }
 
 impl ExecutionStats {
-    /// Create new stats
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Merge with another stats
     pub fn merge(&mut self, other: &ExecutionStats) {
         self.planning_time += other.planning_time;
         self.execution_time += other.execution_time;
@@ -127,21 +94,16 @@ impl ExecutionStats {
     }
 }
 
-/// Query execution result
 pub struct QueryResult {
-    /// Result iterator
     pub iter: QueryIter,
-    /// Execution statistics
     pub stats: Option<ExecutionStats>,
 }
 
 impl QueryResult {
-    /// Create result
     pub fn new(iter: QueryIter) -> Self {
         Self { iter, stats: None }
     }
 
-    /// Create result with stats
     pub fn with_stats(iter: QueryIter, stats: ExecutionStats) -> Self {
         Self {
             iter,
@@ -149,76 +111,54 @@ impl QueryResult {
         }
     }
 
-    /// Collect all results
     pub fn collect(self) -> Result<Vec<Binding>, IterError> {
         self.iter.collect()
     }
 
-    /// Get first result
     pub fn first(mut self) -> Result<Option<Binding>, IterError> {
         self.iter.next().transpose()
     }
 
-    /// Get statistics
     pub fn statistics(&self) -> Option<&ExecutionStats> {
         self.stats.as_ref()
     }
 }
 
-/// Query engine trait
 pub trait QueryEngine: Send + Sync {
-    /// Engine name
     fn name(&self) -> &str;
 
-    /// Execute an Op tree
     fn execute(&self, op: Op, ctx: &QueryContext) -> Result<QueryResult, EngineError>;
 
-    /// Optimize an Op tree
     fn optimize(&self, op: Op, level: u8) -> Op {
         if level == 0 {
             return op;
         }
 
-        // Apply standard optimizations
         let mut push_filter = TransformPushFilter::new();
         transform_op(&mut push_filter, op)
     }
 
-    /// Get engine capabilities
     fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities::default()
     }
 }
 
-/// Engine capabilities
 #[derive(Debug, Clone, Default)]
 pub struct EngineCapabilities {
-    /// Supports graph patterns
     pub graph_patterns: bool,
-    /// Supports aggregation
     pub aggregation: bool,
-    /// Supports subqueries
     pub subqueries: bool,
-    /// Supports property paths
     pub property_paths: bool,
-    /// Supports updates
     pub updates: bool,
-    /// Supports transactions
     pub transactions: bool,
 }
 
-/// Engine errors
 #[derive(Debug, Clone)]
 pub enum EngineError {
-    /// Unsupported operation
     Unsupported(String),
-    /// Execution error
     Execution(String),
-    /// Timeout
     Timeout,
-    /// Invalid query
     InvalidQuery(String),
-    /// Resource limit exceeded
     ResourceLimit(String),
 }
 
@@ -236,25 +176,18 @@ impl std::fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-/// Factory for creating query engines
 pub trait QueryEngineFactory: Send + Sync {
-    /// Factory name
     fn name(&self) -> &str;
 
-    /// Create engine instance
     fn create(&self) -> Box<dyn QueryEngine>;
 
-    /// Check if factory can create engine for this context
     fn accepts(&self, _ctx: &QueryContext) -> bool {
         true
     }
 }
 
-/// Engine registry
 pub struct QueryEngineRegistry {
-    /// Registered factories
     factories: HashMap<String, Box<dyn QueryEngineFactory>>,
-    /// Default engine name
     default_engine: Option<String>,
 }
 
@@ -266,9 +199,7 @@ impl Default for QueryEngineRegistry {
     }
 }
 
-/// In-memory query engine
 pub struct InMemoryEngine {
-    /// Data store (BGP patterns map to bindings)
     data: Arc<HashMap<String, Vec<Binding>>>,
 }
 
@@ -309,7 +240,6 @@ impl QueryEngine for InMemoryEngine {
     fn execute(&self, op: Op, ctx: &QueryContext) -> Result<QueryResult, EngineError> {
         let start = Instant::now();
 
-        // Optimize if requested
         let optimized = if ctx.optimization_level > 0 {
             self.optimize(op, ctx.optimization_level)
         } else {
@@ -318,11 +248,9 @@ impl QueryEngine for InMemoryEngine {
 
         let planning_time = start.elapsed();
 
-        // Execute
         let exec_start = Instant::now();
         let iter = self.execute_op(&optimized);
 
-        // Apply context limit if set
         let iter: Box<dyn BindingIterator> = if let Some(limit) = ctx.limit {
             Box::new(QueryIterSlice::limit(iter, limit))
         } else {
@@ -335,7 +263,6 @@ impl QueryEngine for InMemoryEngine {
         stats.planning_time = planning_time;
         stats.execution_time = exec_start.elapsed();
 
-        // Collect op statistics
         let op_stats = OpStats::collect(&optimized);
         stats.join_count = op_stats.join_count as u64;
         stats.filter_count = op_stats.filter_count as u64;
@@ -350,7 +277,7 @@ impl QueryEngine for InMemoryEngine {
     fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities {
             graph_patterns: true,
-            aggregation: false, // Not fully implemented
+            aggregation: false,
             subqueries: true,
             property_paths: false,
             updates: false,
@@ -359,7 +286,6 @@ impl QueryEngine for InMemoryEngine {
     }
 }
 
-/// Factory for in-memory engine
 pub struct InMemoryEngineFactory;
 
 impl QueryEngineFactory for InMemoryEngineFactory {
@@ -372,20 +298,17 @@ impl QueryEngineFactory for InMemoryEngineFactory {
     }
 }
 
-/// Compute a hash for a binding (for set operations)
 fn binding_hash(binding: &Binding) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
     let mut hasher = DefaultHasher::new();
 
-    // Get sorted keys for deterministic ordering
     let mut vars: Vec<_> = binding.all_vars();
     vars.sort_by_key(|v| v.name());
 
     for var in vars {
         var.name().hash(&mut hasher);
-        // Hash value based on type
         if let Some(value) = binding.get(var) {
             match value {
                 Value::Node(id) => {
@@ -508,7 +431,7 @@ mod tests {
         let result = engine.execute(op, &ctx).unwrap();
         let bindings: Vec<_> = result.collect().unwrap();
 
-        assert_eq!(bindings.len(), 2); // 5 and 10
+        assert_eq!(bindings.len(), 2);
     }
 
     #[test]

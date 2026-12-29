@@ -1,44 +1,18 @@
-//! PostgreSQL v3 wire protocol message framing (Phase 3.1 PG parity).
-//!
-//! Implements the bits of the PG v3 protocol RedDB needs for simple
-//! query support: startup negotiation, authentication (trust), the
-//! simple query flow (`Q` → `T`/`D`*/`C`/`Z`), and error reporting.
-//!
-//! The full PG reference lives at:
-//! <https://www.postgresql.org/docs/current/protocol-message-formats.html>
-//!
-//! # Frame format (v3)
-//!
-//! After the startup message, every frame is:
-//! ```text
-//! [u8 type] [i32 length (includes itself)] [payload]
-//! ```
-//! Frames are big-endian. We use `tokio::io::AsyncRead/Write` so the
-//! listener can plug into the same task model as the existing wire
-//! binary protocol.
-
 use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Protocol version constant: 3.0 → 196608 (major<<16 | minor).
 pub const PG_PROTOCOL_V3: u32 = 3 << 16;
 pub const PG_PROTOCOL_V3_2: u32 = PG_PROTOCOL_V3 | 2;
 
-/// Special startup-phase requests that share the StartupMessage length
-/// header. The PG reference calls out three: SSLRequest (80877103),
-/// GSSENCRequest (80877104), CancelRequest (80877102).
 pub const PG_SSL_REQUEST: u32 = 80877103;
 pub const PG_GSSENC_REQUEST: u32 = 80877104;
 pub const PG_CANCEL_REQUEST: u32 = 80877102;
 
-/// Error type surfaced by the framing layer. Wraps IO errors plus
-/// structural validation failures (bad message tag, truncated frame).
 #[derive(Debug)]
 pub enum PgWireError {
     Io(io::Error),
     Protocol(String),
-    /// Client closed the connection cleanly (EOF before a frame).
     Eof,
 }
 
@@ -64,53 +38,27 @@ impl std::fmt::Display for PgWireError {
 
 impl std::error::Error for PgWireError {}
 
-/// Frontend (client → server) messages we parse.
 #[derive(Debug, Clone)]
 pub enum FrontendMessage {
-    /// Pre-handshake StartupMessage payload (parameters map).
     Startup(StartupParams),
-    /// SSL handshake request — we reject with 'N' (not supported).
     SslRequest,
-    /// GSSAPI encryption request — we reject with 'N'.
     GssEncRequest,
-    CancelRequest {
-        pid: u32,
-        key: Vec<u8>,
-    },
+    CancelRequest { pid: u32, key: Vec<u8> },
     UnsupportedVersion(u32),
-    /// `Q` — simple query.
     Query(String),
-    /// `P` — Parse: name a prepared statement and its SQL text.
     Parse(ParseMessage),
-    /// `B` — Bind: attach concrete parameter bytes to a named statement.
     Bind(BindMessage),
-    /// `D` — Describe a prepared statement or portal.
     Describe(DescribeMessage),
-    /// `E` — Execute a bound portal.
     Execute(ExecuteMessage),
-    /// `d` — CopyData chunk during `COPY ... FROM STDIN` or streaming replication.
     CopyData(Vec<u8>),
-    /// `c` — CopyDone terminating a `COPY` stream.
     CopyDone,
-    /// `f` — CopyFail aborting `COPY ... FROM STDIN` with a client reason.
     CopyFail(String),
-    /// `C` — Close a prepared statement or portal.
     Close(CloseMessage),
-    /// `p` — password / SASL response. Payload is the cleartext password
-    /// (NUL-terminated) when answering AuthenticationCleartextPassword.
     PasswordMessage(Vec<u8>),
-    /// `X` — Terminate.
     Terminate,
-    /// `H` — Flush. Send buffered results.
     Flush,
-    /// `S` — Sync. End of extended query batch.
     Sync,
-    /// Any other frame we don't implement yet; carries the raw tag for
-    /// logging / ErrorResponse reply.
-    Unknown {
-        tag: u8,
-        payload: Vec<u8>,
-    },
+    Unknown { tag: u8, payload: Vec<u8> },
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +104,6 @@ pub struct CloseMessage {
 #[derive(Debug, Clone)]
 pub struct StartupParams {
     pub version: u32,
-    /// Key/value pairs from the startup message (user, database, etc.).
     pub params: Vec<(String, String)>,
 }
 
@@ -169,7 +116,6 @@ impl StartupParams {
     }
 }
 
-/// Backend (server → client) messages we emit.
 #[derive(Debug, Clone)]
 pub enum BackendMessage {
     NotificationResponse {
@@ -182,23 +128,17 @@ pub enum BackendMessage {
     CopyBoth,
     CopyData(Vec<u8>),
     CopyDone,
-    /// `R` — AuthenticationOk (subtype 0).
     AuthenticationOk,
-    /// `R` — AuthenticationCleartextPassword (subtype 3). Prompts the
-    /// client to reply with a `PasswordMessage` carrying the cleartext
-    /// password to verify against the auth store.
     AuthenticationCleartextPassword,
     AuthenticationSasl {
         channel_binding: bool,
     },
     AuthenticationSaslContinue(String),
     AuthenticationSaslFinal(String),
-    /// `S` — ParameterStatus (server_version, client_encoding, ...).
     ParameterStatus {
         name: String,
         value: String,
     },
-    /// `K` — BackendKeyData (cancel key).
     BackendKeyData {
         pid: u32,
         key: Vec<u8>,
@@ -207,47 +147,31 @@ pub enum BackendMessage {
         version: u32,
         options: Vec<String>,
     },
-    /// `Z` — ReadyForQuery. Status: 'I' idle, 'T' in-txn, 'E' failed-txn.
     ReadyForQuery(TransactionStatus),
-    /// `T` — RowDescription.
     RowDescription(Vec<ColumnDescriptor>),
-    /// `D` — DataRow. Each field is `Some(bytes)` or `None` (NULL).
     DataRow(Vec<Option<Vec<u8>>>),
-    /// `C` — CommandComplete (e.g. "SELECT 3", "INSERT 0 1").
     CommandComplete(String),
-    /// `1` — ParseComplete.
     ParseComplete,
-    /// `2` — BindComplete.
     BindComplete,
-    /// `3` — CloseComplete.
     CloseComplete,
-    /// `t` — ParameterDescription.
     ParameterDescription(Vec<u32>),
-    /// `s` — PortalSuspended.
     PortalSuspended,
-    /// `n` — NoData.
     NoData,
-    /// `E` — ErrorResponse with severity + code + message.
     ErrorResponse {
         severity: String,
         code: String,
         message: String,
     },
-    /// `N` — NoticeResponse (non-fatal).
     NoticeResponse {
         message: String,
     },
-    /// `I` — EmptyQueryResponse.
     EmptyQueryResponse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionStatus {
-    /// Not inside a transaction.
     Idle,
-    /// Inside a transaction block.
     InTransaction,
-    /// Failed transaction, awaiting ROLLBACK.
     Failed,
 }
 
@@ -264,27 +188,14 @@ impl TransactionStatus {
 #[derive(Debug, Clone)]
 pub struct ColumnDescriptor {
     pub name: String,
-    /// Table OID (0 when not from a real table — common for computed columns).
     pub table_oid: u32,
-    /// Column attribute number within the table (0 when synthetic).
     pub column_attr: i16,
-    /// PG type OID (`pg_type.oid`).
     pub type_oid: u32,
-    /// Fixed size of the data type, or -1 for variable length.
     pub type_size: i16,
-    /// Type modifier (e.g. VARCHAR(n) → n+4). -1 when unused.
     pub type_mod: i32,
-    /// Format code: 0 = text, 1 = binary. We always emit text in 3.1.
     pub format: i16,
 }
 
-// ────────────────────────────────────────────────────────────────────
-// Frontend parsing
-// ────────────────────────────────────────────────────────────────────
-
-/// Read the initial StartupMessage (or SSL/GSS request). The startup
-/// frame has no type byte — just a length prefix followed by the
-/// payload. Returns either a decoded Startup/SSL/GSS message or an error.
 pub async fn read_startup<R: AsyncRead + Unpin>(
     stream: &mut R,
 ) -> Result<FrontendMessage, PgWireError> {
@@ -308,8 +219,6 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
         PG_SSL_REQUEST => Ok(FrontendMessage::SslRequest),
         PG_GSSENC_REQUEST => Ok(FrontendMessage::GssEncRequest),
         version if version >> 16 == 3 => {
-            // Parameter map is a run of null-terminated strings terminated
-            // by an empty string.
             let mut params: Vec<(String, String)> = Vec::new();
             let mut pos = 4usize;
             while pos < body_len {
@@ -339,7 +248,6 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
     }
 }
 
-/// Read a regular tagged frame after the startup handshake.
 pub async fn read_frame<R: AsyncRead + Unpin>(
     stream: &mut R,
 ) -> Result<FrontendMessage, PgWireError> {
@@ -352,7 +260,6 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     read_frame_after_tag(stream, tag_buf[0]).await
 }
 
-/// Continue a frame after the caller read its tag with a cancel-safe read.
 pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
     stream: &mut R,
     tag: u8,
@@ -391,7 +298,6 @@ pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
 
     Ok(match tag {
         b'Q' => {
-            // Null-terminated SQL string.
             let mut pos = 0;
             let query = read_cstring(payload, &mut pos)?;
             FrontendMessage::Query(query)
@@ -428,8 +334,6 @@ pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
     })
 }
 
-/// Classification of the next PGWire frontend frame read directly into a
-/// caller-owned buffer during `COPY ... FROM STDIN`.
 pub(super) enum CopyFrameKind {
     CopyData,
     CopyDone,
@@ -439,8 +343,6 @@ pub(super) enum CopyFrameKind {
     Other(u8),
 }
 
-/// Read the next `COPY` frontend frame directly into `dst`, avoiding a fresh
-/// `64 KiB` heap allocation and extra `memcpy` on every `CopyData` message.
 pub(super) async fn read_copy_frame_into<R: AsyncRead + Unpin>(
     stream: &mut R,
     dst: &mut Vec<u8>,
@@ -501,12 +403,6 @@ pub(super) async fn read_copy_frame_into<R: AsyncRead + Unpin>(
     })
 }
 
-// ────────────────────────────────────────────────────────────────────
-// Backend emission
-// ────────────────────────────────────────────────────────────────────
-
-/// Emit a raw byte (used for the SSL/GSS negotiation response: 'N'
-/// meaning "not supported, continue in plaintext").
 pub async fn write_raw_byte<W: AsyncWrite + Unpin>(
     stream: &mut W,
     byte: u8,
@@ -515,14 +411,10 @@ pub async fn write_raw_byte<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Serialize + send a backend message.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     stream: &mut W,
     msg: &BackendMessage,
 ) -> Result<(), PgWireError> {
-    // Zero-allocation single-write fast path for fixed/small control frames
-    // on the hot OLTP loop (ReadyForQuery, ParseComplete, BindComplete,
-    // CommandComplete, NoData, etc.).
     match msg {
         BackendMessage::ReadyForQuery(status) => {
             let frame = [b'Z', 0, 0, 0, 5, status.as_byte()];
@@ -569,7 +461,6 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
         _ => {}
     }
     let (tag, payload) = encode_backend(msg);
-    // Length includes the length field itself (4 bytes) + payload.
     let len_bytes = ((payload.len() + 4) as u32).to_be_bytes();
     let header = [tag, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]];
     stream.write_all(&header).await?;
@@ -579,21 +470,6 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// F-02 (audit doc, 2026-05-06):
-/// PG3 wire encodes user-controlled bytes as `tag|value|NUL` C-strings
-/// in `ErrorResponse`, `NoticeResponse`, `CommandComplete`,
-/// `RowDescription` column names, and `ParameterStatus`. An embedded
-/// NUL in a user-supplied message field truncates the C-string and
-/// lets an attacker smuggle additional protocol fields into the frame.
-///
-/// Mitigation: every byte slice that gets followed by a `\0` terminator
-/// passes through `sanitize_cstring_bytes` first, which substitutes the
-/// Unicode replacement codepoint `U+FFFD` (3 UTF-8 bytes: `EF BF BD`)
-/// for any embedded NUL byte. The substitution preserves the visible
-/// shape of the message for debugging without giving an attacker a
-/// path to inject a synthetic protocol field. Emitting `U+FFFD` is
-/// safe for the PG client side: every PG client we know of reports
-/// errors as opaque strings rather than parsing them.
 fn sanitize_cstring_bytes(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if !input.contains(&0) {
         return std::borrow::Cow::Borrowed(input);
@@ -601,7 +477,6 @@ fn sanitize_cstring_bytes(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let mut out = Vec::with_capacity(input.len() + 8);
     for &b in input {
         if b == 0 {
-            // U+FFFD REPLACEMENT CHARACTER (UTF-8 EF BF BD)
             out.extend_from_slice(&[0xEF, 0xBF, 0xBD]);
         } else {
             out.push(b);
@@ -618,14 +493,8 @@ fn push_cstring(buf: &mut Vec<u8>, value: &str) {
 
 fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
     match msg {
-        BackendMessage::AuthenticationOk => {
-            // Subtype 0 = AuthenticationOk.
-            (b'R', vec![0, 0, 0, 0])
-        }
-        BackendMessage::AuthenticationCleartextPassword => {
-            // Subtype 3 = AuthenticationCleartextPassword.
-            (b'R', vec![0, 0, 0, 3])
-        }
+        BackendMessage::AuthenticationOk => (b'R', vec![0, 0, 0, 0]),
+        BackendMessage::AuthenticationCleartextPassword => (b'R', vec![0, 0, 0, 3]),
         BackendMessage::AuthenticationSasl { channel_binding } => {
             let mut buf = 10u32.to_be_bytes().to_vec();
             if *channel_binding {
@@ -648,7 +517,6 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
         }
         BackendMessage::ParameterStatus { name, value } => {
             let mut buf = Vec::with_capacity(name.len() + value.len() + 2);
-            // F-02: name + value are user-controlled in some pathways.
             push_cstring(&mut buf, name);
             push_cstring(&mut buf, value);
             (b'S', buf)
@@ -669,12 +537,10 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
         }
         BackendMessage::ReadyForQuery(status) => (b'Z', vec![status.as_byte()]),
         BackendMessage::RowDescription(cols) => {
-            // Each column has a terminated label and 18 bytes of metadata.
             let capacity = 2 + cols.iter().map(|col| col.name.len() + 19).sum::<usize>();
             let mut buf = Vec::with_capacity(capacity);
             buf.extend_from_slice(&(cols.len() as i16).to_be_bytes());
             for col in cols {
-                // F-02: column name is user-derived (SELECT ... AS "x\0y").
                 push_cstring(&mut buf, &col.name);
                 buf.extend_from_slice(&col.table_oid.to_be_bytes());
                 buf.extend_from_slice(&col.column_attr.to_be_bytes());
@@ -695,13 +561,9 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             for field in fields {
                 match field {
                     None => {
-                        // -1 length signals NULL.
                         buf.extend_from_slice(&(-1i32).to_be_bytes());
                     }
                     Some(bytes) => {
-                        // DataRow uses length-prefixed bytes, NOT
-                        // C-strings — embedded NULs are legal here
-                        // and must NOT be sanitized.
                         buf.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
                         buf.extend_from_slice(bytes);
                     }
@@ -711,8 +573,6 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
         }
         BackendMessage::CommandComplete(tag) => {
             let mut buf = Vec::with_capacity(tag.len() + 1);
-            // F-02: command tag includes user-influenced row counts /
-            // statement classes; sanitize before NUL-terminating.
             push_cstring(&mut buf, tag);
             (b'C', buf)
         }
@@ -735,19 +595,14 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             message,
         } => {
             let mut buf = Vec::new();
-            // Field 'S' = severity (ERROR, FATAL, PANIC, ...)
             buf.push(b'S');
             push_cstring(&mut buf, severity);
-            // Field 'V' = non-localized severity (PG 9.6+).
             buf.push(b'V');
             push_cstring(&mut buf, severity);
-            // Field 'C' = SQLSTATE.
             buf.push(b'C');
             push_cstring(&mut buf, code);
-            // Field 'M' = human message — F-02 primary attack surface.
             buf.push(b'M');
             push_cstring(&mut buf, message);
-            // Trailing null terminator ends the field list.
             buf.push(0);
             (b'E', buf)
         }
@@ -757,7 +612,6 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
             buf.extend_from_slice(b"NOTICE");
             buf.push(0);
             buf.push(b'M');
-            // F-02: message is user-influenced.
             push_cstring(&mut buf, message);
             buf.push(0);
             (b'N', buf)
@@ -790,12 +644,6 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────
-// Helpers
-// ────────────────────────────────────────────────────────────────────
-
-/// Read a C-string (null-terminated UTF-8) starting at `pos`. Advances
-/// `pos` past the terminator. Returns `Protocol` error when malformed.
 fn read_cstring(buf: &[u8], pos: &mut usize) -> Result<String, PgWireError> {
     let start = *pos;
     while *pos < buf.len() && buf[*pos] != 0 {
@@ -807,7 +655,7 @@ fn read_cstring(buf: &[u8], pos: &mut usize) -> Result<String, PgWireError> {
     let s = std::str::from_utf8(&buf[start..*pos])
         .map_err(|e| PgWireError::Protocol(format!("invalid utf8: {e}")))?
         .to_string();
-    *pos += 1; // skip null
+    *pos += 1;
     Ok(s)
 }
 
@@ -980,7 +828,6 @@ mod tests {
 
     #[tokio::test]
     async fn parse_startup_v3() {
-        // length (4) + version (4) + user\0val\0 + terminator\0
         let mut payload: Vec<u8> = Vec::new();
         payload.extend_from_slice(&PG_PROTOCOL_V3.to_be_bytes());
         payload.extend_from_slice(b"user\0alice\0");
@@ -1144,13 +991,6 @@ mod tests {
         assert_eq!(collect_tags(&out), vec![b'1', b'2', b't', b'n', b'3']);
     }
 
-    // ---------------------------------------------------------------
-    // F-02 (audit doc 2026-05-06): NUL-injection rejection in PG3
-    // C-string fields. Replacement codepoint U+FFFD is emitted
-    // instead of the raw NUL so the field cannot be terminated
-    // prematurely on the wire.
-    // ---------------------------------------------------------------
-
     fn count_nul(buf: &[u8]) -> usize {
         buf.iter().filter(|&&b| b == 0).count()
     }
@@ -1169,9 +1009,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out[0], b'E');
-        // ErrorResponse body: 4 inner C-string terminators (S/V/C/M)
-        // + 1 list-end terminator = 5 total NULs. The message field
-        // had 2 raw NULs in it; if not sanitized we'd see 7 NULs.
         let body = &out[5..];
         assert_eq!(
             count_nul(body),
@@ -1180,7 +1017,6 @@ mod tests {
             count_nul(body),
             body
         );
-        // U+FFFD must be present (EF BF BD).
         assert!(
             body.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]),
             "expected U+FFFD substitution in body"
@@ -1200,7 +1036,6 @@ mod tests {
         .unwrap();
         assert_eq!(out[0], b'N');
         let body = &out[5..];
-        // 2 inner C-string terminators (S, M) + 1 list-end = 3 NULs.
         assert_eq!(count_nul(body), 3);
         assert!(body.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]));
     }
@@ -1216,7 +1051,6 @@ mod tests {
         .unwrap();
         assert_eq!(out[0], b'C');
         let body = &out[5..];
-        // CommandComplete = single C-string + terminator -> 1 NUL.
         assert_eq!(count_nul(body), 1);
     }
 
@@ -1238,11 +1072,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out[0], b'T');
-        // The column-name region (after the i16 field count, before
-        // the OIDs) must contain exactly one terminator, not two.
         let body = &out[5..];
-        // Skip 2 bytes (column count i16); next bytes up to the
-        // first NUL are the column name.
         let name_region = &body[2..];
         let first_nul = name_region.iter().position(|&b| b == 0).unwrap();
         assert!(
@@ -1265,7 +1095,6 @@ mod tests {
     fn sanitize_cstring_substitutes_nul_with_replacement_codepoint() {
         let s = b"a\0b\0c";
         let out = sanitize_cstring_bytes(s);
-        // Each NUL becomes 3 bytes; total = 1 + 3 + 1 + 3 + 1 = 9.
         assert_eq!(out.len(), 9);
         assert!(!out.contains(&0));
         assert_eq!(&out[1..4], &[0xEF, 0xBF, 0xBD]);

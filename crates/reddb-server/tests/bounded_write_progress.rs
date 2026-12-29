@@ -1,4 +1,3 @@
-//! Committed payloads must grow past RAM; checkpoints must retain live writers.
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use std::path::Path;
@@ -52,7 +51,6 @@ fn automatic_residency_follows_the_file_and_preserves_legacy_snapshots() {
 }
 
 fn payload(id: usize) -> String {
-    // Deterministic noise keeps compression from concealing physical growth.
     let mut state = id as u64 + 1;
     (0..PAYLOAD_BYTES)
         .map(|_| {
@@ -111,11 +109,6 @@ fn verify(runtime: &RedDBRuntime, ids: impl IntoIterator<Item = usize>) {
 }
 
 fn verify_all(runtime: &RedDBRuntime) {
-    // Validate every acknowledged payload with one ordered bounded scan. The
-    // storage contract is about recovering all rows; issuing ROWS distinct SQL
-    // strings also benchmarks planning, index restoration and durable result
-    // caching, and can exhaust the CI timeout without strengthening recovery
-    // coverage.
     let result = runtime
         .execute_query("SELECT id, payload FROM sustained_rows ORDER BY id")
         .expect("all acknowledged rows are readable");
@@ -145,7 +138,6 @@ fn bounded_write_crash_child() {
         .unwrap();
     write_rows(&runtime, 0, ROWS);
     verify(&runtime, [0, ROWS / 2, ROWS - 1]);
-    // Bypass Drop and its final flush: only automatic drains and the WAL survive.
     std::process::exit(73);
 }
 
@@ -216,7 +208,6 @@ fn checkpoint_keeps_uncommitted_resident_rows_until_transaction_finishes() {
         runtime
             .execute_query("DELETE FROM pending_rows WHERE id = 3")
             .unwrap();
-        // Repeated checkpoints exercise both replacement and sparse reuse.
         for _ in 0..2 {
             runtime.checkpoint().expect("checkpoint during transaction");
             let result = runtime

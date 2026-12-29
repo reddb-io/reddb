@@ -30,7 +30,6 @@ impl Drop for Scope {
     }
 }
 
-/// A login of `tenant`, which works for that tenant.
 fn scope(tenant: Option<&str>, username: Option<&str>, role: Role) -> Scope {
     clear_current_auth_identity();
     clear_current_tenant();
@@ -343,7 +342,6 @@ fn secret_columns_filter_on_plaintext_and_reference_updates_stay_encrypted_after
         }
         runtime.checkpoint().expect("checkpoint");
     }
-    // Inspect every file after the runtime releases its writer lock.
     assert!(!contains_plaintext(directory.path(), probe.as_bytes()));
     let (runtime, _) = open(&path);
     assert_eq!(

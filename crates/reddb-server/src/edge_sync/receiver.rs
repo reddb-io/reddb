@@ -1,19 +1,3 @@
-//! Pure atomic edge-sync receiver state machine (ADR 0089).
-//!
-//! Each batch commit atomically records:
-//! 1. New sample payloads (never overwriting an existing `(stream, sequence)`).
-//! 2. Per-`(stream, sequence)` BLAKE3 digest deduplication: identical digest
-//!    is skipped idempotently with zero double counting; differing digest aborts
-//!    the entire batch atomically with [`EdgeReceiverError::ConflictingPayload`].
-//! 3. Contiguous checkpoint advancement and bounded out-of-order gap tracking.
-//! 4. Updated `last_contact_ms`.
-//!
-//! # Back-of-the-envelope performance sketch (`STYLE.md` §6)
-//! - Steady-state commit of `N` records (`N <= 4096`): `O(N log M)` dedup lookups
-//!   plus 1 Ed25519 signature (~40 us CPU) per batch; zero per-record network
-//!   round trips; out-of-order tracking bounded to at most 4096 pending
-//!   sequences and 1024 gap intervals per stream.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -25,11 +9,8 @@ use reddb_wire::edge_sync::{
 
 use crate::edge_sync::custody::{CustodyAuthority, EdgeCustodyError};
 
-/// Bounded maximum number of non-contiguous gap intervals tracked per stream.
 pub const EDGE_PENDING_GAPS_MAX: usize = 1024;
 
-/// Bounded maximum distance above `contiguous_seq` permitted for out-of-order
-/// sample delivery before the receiver rejects the batch (DoS protection).
 pub const EDGE_OUT_OF_ORDER_WINDOW_MAX: u64 = 4096;
 
 const _: () = {
@@ -38,7 +19,6 @@ const _: () = {
     assert!(EDGE_OUT_OF_ORDER_WINDOW_MAX >= 1);
 };
 
-/// Errors produced by [`EdgeStreamStore`] and [`EdgeReceiver`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EdgeReceiverError {
     Wire(EdgeSyncError),
@@ -126,7 +106,6 @@ impl From<EdgeCustodyError> for EdgeReceiverError {
     }
 }
 
-/// Point-in-time snapshot of one stream's committed receiver state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamStoreSnapshot {
     pub stream: StreamIdentity,
@@ -137,7 +116,6 @@ pub struct StreamStoreSnapshot {
 }
 
 impl StreamStoreSnapshot {
-    /// Convert this snapshot into the public read-only [`StreamStatus`].
     pub fn into_stream_status(self) -> StreamStatus {
         StreamStatus {
             stream: self.stream,
@@ -149,7 +127,6 @@ impl StreamStoreSnapshot {
     }
 }
 
-/// Result of one atomic [`EdgeStreamStore::commit_batch`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitBatchOutcome {
     pub accepted_records: usize,
@@ -159,17 +136,13 @@ pub struct CommitBatchOutcome {
     pub known_gaps: Vec<GapRange>,
 }
 
-/// Result of one [`EdgeReceiver::ingest_batch`] or [`EdgeReceiver::ingest_relayed`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestOutcome {
     pub commit: CommitBatchOutcome,
     pub receipt: CustodyReceipt,
 }
 
-/// Persistence contract implemented by both [`InMemoryEdgeStore`] and durable
-/// runtime-backed receivers.
 pub trait EdgeStreamStore {
-    /// Atomically commit `records` for `stream` at timestamp `now_ms`.
     fn commit_batch(
         &self,
         stream: &StreamIdentity,
@@ -177,24 +150,19 @@ pub trait EdgeStreamStore {
         now_ms: u64,
     ) -> Result<CommitBatchOutcome, EdgeReceiverError>;
 
-    /// Return the read-only synchronization status for `stream`.
     fn stream_status(&self, stream: &StreamIdentity) -> Result<StreamStatus, EdgeReceiverError>;
 
-    /// Return a detailed store snapshot for `stream`.
     fn stream_snapshot(
         &self,
         stream: &StreamIdentity,
     ) -> Result<StreamStoreSnapshot, EdgeReceiverError>;
 
-    /// Explicit immutable-from-cloud contract error for device-owned streams.
     fn reject_cloud_write_to_device_stream(&self, stream: &StreamIdentity) -> EdgeReceiverError {
         EdgeReceiverError::DeviceStreamReadOnly {
             stream: stream.clone(),
         }
     }
 
-    /// Return all currently retained committed samples for `stream` in
-    /// ascending sequence order.
     fn committed_samples(&self, stream: &StreamIdentity) -> Vec<SampleRecord>;
 }
 
@@ -214,22 +182,16 @@ struct InMemoryStoreInner {
     offline: bool,
 }
 
-/// Crash-injectable in-memory implementation of [`EdgeStreamStore`] using an
-/// atomic clone-validate-swap commit protocol.
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryEdgeStore {
     inner: Arc<Mutex<InMemoryStoreInner>>,
 }
 
 impl InMemoryEdgeStore {
-    /// Construct an empty, online [`InMemoryEdgeStore`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Arm a one-shot failpoint so the next `commit_batch` commits atomically
-    /// to storage and then returns [`EdgeReceiverError::StoreUnavailable`]
-    /// before a custody receipt reply can be returned to the caller.
     pub fn arm_fail_after_commit_before_reply(&self) {
         let mut guard = self
             .inner
@@ -238,7 +200,6 @@ impl InMemoryEdgeStore {
         guard.fail_after_commit_before_reply = true;
     }
 
-    /// Toggle simulated unavailability for replica-kill and outage tests.
     pub fn set_offline(&self, offline: bool) {
         let mut guard = self
             .inner
@@ -247,7 +208,6 @@ impl InMemoryEdgeStore {
         guard.offline = offline;
     }
 
-    /// Return whether this store is currently marked offline.
     pub fn is_offline(&self) -> bool {
         let guard = self
             .inner
@@ -256,11 +216,6 @@ impl InMemoryEdgeStore {
         guard.offline
     }
 
-    /// Reclaim stored sample payloads with `sequence <= through_seq` after an
-    /// upstream cloud receipt has been verified (used by redundant gateways).
-    ///
-    /// Retains `payload_digests` and `contiguous_seq` so late device replays
-    /// are still deduplicated and conflicting payloads are still rejected.
     pub(crate) fn reclaim_payloads_through(
         &self,
         stream: &StreamIdentity,
@@ -312,7 +267,6 @@ impl EdgeStreamStore for InMemoryEdgeStore {
         let mut candidate = guard.streams.get(stream).cloned().unwrap_or_default();
         let outcome = apply_records_to_state(&mut candidate, records, now_ms)?;
 
-        // Atomic swap: commit succeeds completely or leaves prior state untouched.
         guard.streams.insert(stream.clone(), candidate);
 
         if guard.fail_after_commit_before_reply {
@@ -377,8 +331,6 @@ impl EdgeStreamStore for InMemoryEdgeStore {
     }
 }
 
-/// Authoritative receiver pairing an [`EdgeStreamStore`] with an Ed25519
-/// [`CustodyAuthority`].
 #[derive(Debug)]
 pub struct EdgeReceiver<S: EdgeStreamStore> {
     store: S,
@@ -387,8 +339,6 @@ pub struct EdgeReceiver<S: EdgeStreamStore> {
 }
 
 impl<S: EdgeStreamStore> EdgeReceiver<S> {
-    /// Construct a validated [`EdgeReceiver`], verifying that
-    /// `durable_replica_count` satisfies `authority.custody_tier()` minimums.
     pub fn new(
         store: S,
         authority: CustodyAuthority,
@@ -411,18 +361,14 @@ impl<S: EdgeStreamStore> EdgeReceiver<S> {
         })
     }
 
-    /// Borrow the backing [`EdgeStreamStore`].
     pub const fn store(&self) -> &S {
         &self.store
     }
 
-    /// Borrow the receiver's [`CustodyAuthority`].
     pub const fn authority(&self) -> &CustodyAuthority {
         &self.authority
     }
 
-    /// Return the read-only synchronization status for `stream`, enforcing
-    /// tenant isolation against `caller_tenant`.
     pub fn stream_status(
         &self,
         caller_tenant: &str,
@@ -433,7 +379,6 @@ impl<S: EdgeStreamStore> EdgeReceiver<S> {
         self.store.stream_status(stream)
     }
 
-    /// Reject any attempt by cloud writers to mutate a device-owned stream.
     pub fn reject_cloud_write_to_device_stream(
         &self,
         stream: &StreamIdentity,
@@ -441,8 +386,6 @@ impl<S: EdgeStreamStore> EdgeReceiver<S> {
         self.store.reject_cloud_write_to_device_stream(stream)
     }
 
-    /// Validate, isolate by tenant, atomically commit, and issue a signed
-    /// [`CustodyReceipt`] for `batch`.
     pub fn ingest_batch(
         &self,
         caller_tenant: &str,
@@ -464,9 +407,6 @@ impl<S: EdgeStreamStore> EdgeReceiver<S> {
         Ok(IngestOutcome { commit, receipt })
     }
 
-    /// Validate a peer-forwarded [`RelayEnvelope`] and ingest its inner
-    /// [`SyncBatch`], minting an authoritative receipt from THIS receiver while
-    /// keeping the relay peer structurally non-authorizing.
     pub fn ingest_relayed(
         &self,
         caller_tenant: &str,

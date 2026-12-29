@@ -1,6 +1,3 @@
-//! B-844: with port 0 the system picks the port. The log names the port that
-//! each listener got, or nobody could find it.
-
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::net::{SocketAddr, TcpStream};
@@ -16,7 +13,6 @@ impl Drop for Server {
     }
 }
 
-/// The address of each listener in the log so far.
 fn listeners(log: &str) -> BTreeMap<String, String> {
     log.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

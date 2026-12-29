@@ -1,10 +1,6 @@
 use super::*;
 
 impl AStar {
-    /// Find shortest path using A* with a custom heuristic
-    ///
-    /// The heuristic function estimates distance from a node to the target.
-    /// Must be admissible (never overestimate) for optimal paths.
     pub fn shortest_path<H>(
         graph: &GraphStore,
         source: &str,
@@ -47,7 +43,6 @@ impl AStar {
                 };
             }
 
-            // Skip if we've found a better path
             if let Some(&g) = g_costs.get(&node) {
                 if g_cost > g {
                     continue;
@@ -78,7 +73,6 @@ impl AStar {
         }
     }
 
-    /// A* with zero heuristic (equivalent to Dijkstra)
     pub fn shortest_path_no_heuristic(
         graph: &GraphStore,
         source: &str,

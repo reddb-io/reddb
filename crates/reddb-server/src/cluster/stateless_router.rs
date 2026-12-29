@@ -1,18 +1,3 @@
-//! Stateless cluster router (`--role router` / `REDDB_NODE_ROLE=router`, `B-118e`).
-//!
-//! Structurally never constructs [`crate::runtime::RedDBRuntime`], never opens a
-//! `.rdb` file, never writes WAL or Raft state, and requires zero local PVC.
-//!
-//! Instead, it:
-//! 1. Watches cluster topology from seed data nodes over private gRPC (`55055`)
-//!    authenticated with mandatory `REDDB_SUPERVISOR_SHARED_SECRET` (fail-closed).
-//! 2. Exposes client-facing RedWire (`5050`) and HTTP (`5000`: `/health/live`,
-//!    `/health/startup`, `/health/ready`, `/health`, `/cluster/topology`,
-//!    `POST /query`, and `/kv/{collection}/{key}`).
-//! 3. Routes single-key and general queries directly to the target range owner
-//!    (or a healthy `hot_mirror_states` replica when `read_only` is set) over
-//!    private gRPC `55055` (`ForwardQuery`), keeping data pods strictly private.
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -56,7 +41,6 @@ const DEFAULT_TOPOLOGY_POLL_MS: u64 = 2_000;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 10_000;
 const ROUTER_REDWIRE_FEATURES: u32 = FEATURE_PARAMS | FEATURE_READ_ONLY;
 
-/// Configuration for a zero-storage stateless router process (`--role router`).
 #[derive(Debug, Clone)]
 pub struct StatelessRouterConfig {
     pub node_id: String,
@@ -70,7 +54,6 @@ pub struct StatelessRouterConfig {
 }
 
 impl StatelessRouterConfig {
-    /// Validate fail-closed startup requirements.
     pub fn validate(&self) -> Result<(), String> {
         if self.node_id.trim().is_empty() {
             return Err("stateless router requires non-empty node_id".to_string());
@@ -96,7 +79,6 @@ impl StatelessRouterConfig {
         Ok(())
     }
 
-    /// Build configuration from environment variables and explicit CLI bind overrides.
     pub fn from_env(
         default_node_id: &str,
         http_bind_addr: String,
@@ -164,7 +146,6 @@ impl StatelessRouterConfig {
     }
 }
 
-/// Typed errors surfaced by [`StatelessRouterNode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatelessRouterError {
     Unauthorized,
@@ -190,7 +171,6 @@ impl std::fmt::Display for StatelessRouterError {
 
 impl std::error::Error for StatelessRouterError {}
 
-/// Resolved private gRPC target for one forwarded query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutedPeerTarget {
     pub node_id: String,
@@ -202,15 +182,11 @@ pub struct RoutedPeerTarget {
     pub read_preference: String,
 }
 
-// Only AuthWhoAmI on a configured data seed can supply this identity. Never
-// trust a client-supplied username, role or tenant, or use the supervisor
-// credential as a client credential.
 #[derive(Clone, Default)]
 struct Caller {
     username: String,
     tenant: String,
     role: Option<crate::auth::Role>,
-    /// Address of the client socket, never taken from a header.
     client_ip: Option<std::net::IpAddr>,
 }
 
@@ -248,7 +224,6 @@ impl Caller {
     }
 }
 
-/// Zero-storage stateless router runtime.
 pub struct StatelessRouterNode {
     config: StatelessRouterConfig,
     topology: RwLock<Option<ClusterTopologyReply>>,
@@ -258,7 +233,6 @@ pub struct StatelessRouterNode {
 }
 
 impl StatelessRouterNode {
-    /// Construct a validated stateless router node without opening any files.
     pub fn new(config: StatelessRouterConfig) -> Result<Arc<Self>, String> {
         config.validate()?;
         Ok(Arc::new(Self {
@@ -414,8 +388,6 @@ impl StatelessRouterNode {
         self.channels.lock().remove(&addr);
     }
 
-    /// Poll `GetClusterTopology` from the first reachable seed/known data node
-    /// over private gRPC `55055` and publish the refreshed snapshot.
     pub async fn refresh_topology(&self) -> Result<ClusterTopologyReply, String> {
         let mut candidates: Vec<String> = Vec::new();
         if let Some(current) = self.topology.read().as_ref() {
@@ -474,7 +446,6 @@ impl StatelessRouterNode {
         Err(format!("cluster topology refresh failed: {last_err}"))
     }
 
-    /// Spawn the background topology watcher loop.
     pub fn spawn_topology_watcher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let router = Arc::clone(self);
         tokio::spawn(async move {
@@ -494,7 +465,6 @@ impl StatelessRouterNode {
         })
     }
 
-    /// Resolve the private gRPC `55055` target data node for a query.
     pub fn select_target(
         &self,
         collection: Option<&str>,
@@ -529,8 +499,6 @@ impl StatelessRouterNode {
             }
         }
 
-        // General / unkeyed SQL: pick a healthy mirror peer on read-only (when
-        // present) or a data peer (preferring leader for writes).
         if read_only {
             let healthy_mirrors: Vec<(String, String)> = snapshot
                 .ranges
@@ -684,7 +652,6 @@ impl StatelessRouterNode {
         })
     }
 
-    /// Forward a SQL query over private authenticated gRPC `55055`.
     #[allow(clippy::too_many_arguments)]
     async fn forward_sql(
         &self,
@@ -721,8 +688,6 @@ impl StatelessRouterNode {
                 .map_err(StatelessRouterError::Unavailable)?;
         }
 
-        // Keep the parsed expression across a MOVED but resolve the key against
-        // the current catalog on each attempt. Never infer a key from raw SQL text.
         let statement = parse_routing_statement(sql, &params_json);
         if matches!(statement, Some(QueryExpr::TransactionControl(_))) {
             return Err(StatelessRouterError::InvalidRequest(
@@ -773,7 +738,6 @@ impl StatelessRouterNode {
                 anonymous_request: caller.role.is_none(),
                 read_preference: target.read_preference.clone(),
                 max_lag_ms: max_lag_ms.unwrap_or(0),
-                // Only an authenticated caller has policies to evaluate.
                 client_ip: caller
                     .client_ip
                     .filter(|_| caller.role.is_some())
@@ -787,7 +751,6 @@ impl StatelessRouterNode {
             .await
             {
                 Ok(Ok(resp)) => resp.into_inner(),
-                // The peer is healthy and would answer the same again.
                 Ok(Err(status)) if is_message_too_large(&status) => {
                     return Err(StatelessRouterError::Upstream(answer_too_large(&status)));
                 }
@@ -813,7 +776,6 @@ impl StatelessRouterNode {
 
             if !reply.moved_json.is_empty() {
                 if let Ok(moved) = decode_moved_redirect(&reply.moved_json) {
-                    // NEVER auto-retry a MOVED redirect whose reason is "transaction".
                     if moved.reason.trim().eq_ignore_ascii_case("transaction")
                         || attempt >= 1
                         || !is_read_only_allowed_sql(sql)
@@ -848,7 +810,6 @@ impl StatelessRouterNode {
         ))
     }
 
-    /// Build the axum HTTP router for client traffic + Kubernetes health probes.
     pub fn build_http_router(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/health/live", get(http_health_live))
@@ -864,7 +825,6 @@ impl StatelessRouterNode {
             .with_state(Arc::clone(self))
     }
 
-    /// Serve the stateless HTTP surface on a pre-bound `TcpListener`.
     pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> Result<(), String> {
         let app = self.build_http_router();
         axum::serve(
@@ -875,7 +835,6 @@ impl StatelessRouterNode {
         .map_err(|err| format!("stateless router HTTP server: {err}"))
     }
 
-    /// Serve the stateless RedWire v1 surface on a pre-bound `TcpListener`.
     pub async fn serve_redwire(self: Arc<Self>, listener: TcpListener) -> Result<(), String> {
         loop {
             let (socket, peer) = listener
@@ -912,8 +871,6 @@ fn is_read_only_allowed_sql(sql: &str) -> bool {
     crate::runtime::query_request::check_session_read_only_sql(sql, None).is_ok()
 }
 
-// A router has no local schema or execution runtime. Only route shapes whose
-// single hash key is unambiguous. The data coordinator handles all other SQL.
 fn parse_routing_statement(sql: &str, params_json: &[u8]) -> Option<QueryExpr> {
     let parsed = reddb_rql::modes::parse_multi(sql).ok()?;
     if params_json.is_empty() || matches!(parsed, QueryExpr::TransactionControl(_)) {
@@ -1100,8 +1057,6 @@ fn topology_reply_to_json(reply: &ClusterTopologyReply) -> JsonValue {
     })
 }
 
-// Match the coordinator's ForwardRows envelope. Use its column list even
-// when there are no rows, and never turn malformed replies into empty results.
 fn forward_reply_to_json(reply: &ClusterForwardReply) -> Result<JsonValue, StatelessRouterError> {
     #[derive(Deserialize)]
     struct ForwardRows {
@@ -1238,7 +1193,6 @@ async fn http_cluster_topology(
     headers: HeaderMap,
     extensions: axum::http::Extensions,
 ) -> Response {
-    // It names every sharded collection, so it needs the same login as a data node.
     if let Err(err) = router.http_caller(&headers, &extensions).await {
         return router_error_response(err);
     }
@@ -1445,10 +1399,6 @@ async fn http_kv_delete(
         Err(err) => router_error_response(err),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Stateless RedWire v1 session handler
-// ---------------------------------------------------------------------------
 
 async fn read_redwire_frame(socket: &mut TcpStream) -> Result<Option<Frame>, String> {
     match read_frame_async(socket).await {
@@ -2014,7 +1964,6 @@ mod tests {
             .expect("missing REDDB_SUPERVISOR_SHARED_SECRET must fail closed");
         assert!(err.contains("REDDB_SUPERVISOR_SHARED_SECRET"), "err={err}");
 
-        // Missing seeds also fails closed.
         let no_seeds = StatelessRouterConfig {
             node_id: "router-0".to_string(),
             seed_peers: Vec::new(),
@@ -2090,7 +2039,6 @@ mod tests {
             }],
         };
 
-        // 1. Wrong secret is rejected by data node!
         let bad_router = StatelessRouterNode::new(StatelessRouterConfig {
             node_id: "router-bad".to_string(),
             seed_peers: vec![ClusterPeerInfo::data("node-owner", &owner_addr, "", "")],
@@ -2105,8 +2053,6 @@ mod tests {
         assert!(bad_router.refresh_topology().await.is_err());
         assert!(!bad_router.is_ready());
 
-        // A real in-memory data service verifies clients. Only the two
-        // supervisor endpoints below own ranges in the mock topology.
         let auth_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let auth_addr = format!("http://{}", auth_listener.local_addr().unwrap());
         let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
@@ -2129,7 +2075,6 @@ mod tests {
             data.serve_on(auth_listener).await.unwrap();
         });
 
-        // 2. Valid secret boots zero-storage router, loads topology, flips ready.
         let router = StatelessRouterNode::new(StatelessRouterConfig {
             node_id: "router-0".to_string(),
             seed_peers: vec![
@@ -2156,7 +2101,6 @@ mod tests {
             Err(StatelessRouterError::Unauthorized)
         ));
 
-        // 3. Read-write query routes to range owner; read-only query routes to healthy hot mirror!
         let rw_reply = router
             .forward_sql(
                 &Caller::default(),
@@ -2199,7 +2143,6 @@ mod tests {
         assert_eq!(owner_forwards.lock().len(), 1, "RO read must not hit owner");
         assert_eq!(mirror_forwards.lock().len(), 1);
 
-        // 4. Write on read-only fails closed locally without touching owner!
         let ro_write_err = router
             .forward_sql(
                 &Caller::default(),
@@ -2217,7 +2160,6 @@ mod tests {
         assert!(matches!(ro_write_err, StatelessRouterError::ReadOnly(_)));
         assert_eq!(owner_forwards.lock().len(), 1);
 
-        // 5. RedWire client listener forwards Hello.read_only=true to hot mirror and rejects writes!
         let wire_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind wire");
         let wire_addr = wire_listener.local_addr().expect("wire addr");
         let wire_router = Arc::clone(&router);
@@ -2254,7 +2196,6 @@ mod tests {
         let auth_ok = read_redwire_frame(&mut sock).await.unwrap().unwrap();
         assert_eq!(auth_ok.kind, MessageKind::AuthOk);
 
-        // SELECT routes to hot mirror over private gRPC!
         write_redwire_frame(
             &mut sock,
             &build_request_frame(
@@ -2273,7 +2214,6 @@ mod tests {
         assert_eq!(qjson["rows"][0]["read_only"], true);
         assert_eq!(mirror_forwards.lock().last().unwrap().expected_range_id, 1);
 
-        // INSERT on read-only RedWire session returns READ_ONLY Error without touching owner!
         write_redwire_frame(
             &mut sock,
             &build_request_frame(
@@ -2293,7 +2233,6 @@ mod tests {
 
         wire_task.abort();
 
-        // The HTTP caller is resolved through the real data-node auth service.
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
         headers.insert("x-reddb-read-only", "true".parse().unwrap());
@@ -2317,8 +2256,6 @@ mod tests {
         assert!(last.read_only);
         assert_eq!(last.client_ip, "", "no socket address is known here");
 
-        // B-172: over a real socket the data node receives the socket address,
-        // not the one a client claims in a header.
         let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
         let http_addr = http_listener.local_addr().expect("http addr");
         let http_task = tokio::spawn(Arc::clone(&router).serve_http(http_listener));
@@ -2364,7 +2301,6 @@ mod tests {
         for (value, wanted) in [
             (Some("Bearer invalid".to_string()), StatusCode::UNAUTHORIZED),
             (Some(format!("Bearer {token}")), StatusCode::OK),
-            // This data node doesn't require a login.
             (None, StatusCode::OK),
         ] {
             let mut headers = HeaderMap::new();
@@ -2375,14 +2311,11 @@ mod tests {
                 http_cluster_topology(State(router.clone()), headers, Default::default()).await;
             assert_eq!(answer.status(), wanted);
         }
-        // What a data node answers without a token when it requires a login.
         assert!(matches!(
             Caller::from_whoami(&json!({"authenticated": false, "denied": true}), false),
             Err(StatelessRouterError::Unauthorized)
         ));
 
-        // A topology update removes the only healthy mirror. The next
-        // read-only request must fail without dialing the primary.
         shared_topo.write().ranges[0].hot_mirror_states[0].healthy = false;
         let watcher = router.spawn_topology_watcher();
         tokio::time::timeout(Duration::from_secs(5), async {

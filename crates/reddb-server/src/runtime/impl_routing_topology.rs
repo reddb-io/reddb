@@ -1,5 +1,3 @@
-//! Client discovery is a projection of replication state, never write authority.
-
 use reddb_wire::routing::{routing_endpoint, RoutingEndpoints, ROUTING_PROTOCOLS};
 use reddb_wire::topology::{Endpoint, Topology};
 
@@ -8,8 +6,6 @@ use crate::auth::middleware::AuthResult;
 use crate::replication::{LagConfig, ReplicationRole, TopologyAdvertiser};
 
 impl RedDBRuntime {
-    /// Operators advertise reachable addresses explicitly: listener bind
-    /// addresses can be wildcard, private, or behind protocol-specific proxies.
     pub(crate) fn routing_endpoints(&self) -> RoutingEndpoints {
         ROUTING_PROTOCOLS
             .iter()

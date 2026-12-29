@@ -1,5 +1,3 @@
-//! Negotiated ACP v1/v2 session adapter over the RedDB ASK harness.
-
 use std::collections::HashMap;
 use std::io::{self, BufRead};
 use std::path::Path;
@@ -105,9 +103,6 @@ impl AcpServer {
         }
     }
 
-    /// Serve negotiated ACP v1/v2 over newline-delimited JSON-RPC on stdio.
-    /// Prompt turns run on dedicated workers so the reader can process
-    /// `session/cancel` while ASK is executing.
     pub fn run_stdio(&self) {
         let (output_tx, output_rx) = mpsc::sync_channel::<String>(OUTPUT_QUEUE_CAPACITY);
         thread::spawn(move || {
@@ -353,9 +348,6 @@ impl AcpServer {
         let sequence = self.next_session.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("reddb-{}-{sequence}", std::process::id());
         let mut identity = execution_context::snapshot_bundle();
-        // Authorization belongs to the ACP session, but MVCC visibility does
-        // not. Every prompt must capture a fresh statement snapshot so writes
-        // committed after session/new remain visible.
         identity.snapshot = None;
         state.sessions.insert(
             session_id.clone(),
@@ -861,8 +853,6 @@ fn run_prompt(runtime: RedDBRuntime, job: PromptJob, output: mpsc::SyncSender<St
     } else {
         match result {
             Ok(result) => {
-                // Only a successful, uncancelled turn advances the opaque ASK
-                // continuation. The ACP session ID cannot serve as an ASK token.
                 if let Some(reddb_types::Value::Text(next)) = result
                     .result
                     .records

@@ -223,7 +223,6 @@ fn standalone_unique_admission_uses_physical_key_encoding() {
         0
     );
     assert_original_row(&runtime);
-    // A NULL key never equals another NULL (SQL), so it is never reserved.
     runtime
         .execute_query("INSERT INTO unique_probe (id,body) VALUES (NULL,'null')")
         .expect("first null key");
@@ -333,15 +332,12 @@ fn composite_runtime() -> RedDBRuntime {
 #[test]
 fn composite_unique_hash_keys_on_every_column() {
     let runtime = composite_runtime();
-    // Same first column, different second column: not a duplicate. The index
-    // used to key on the first column only and rejected (x,'2').
     runtime
         .execute_query("INSERT INTO pairs (a,b) VALUES ('x','2')")
         .expect("(x,2) differs from (x,1)");
     runtime
         .execute_query("INSERT INTO pairs (a,b) VALUES ('y','1')")
         .expect("(y,1) differs from (x,1)");
-    // The same tuple is still a duplicate, across statements and within one.
     assert!(runtime
         .execute_query("INSERT INTO pairs (a,b) VALUES ('x','1')")
         .is_err());
@@ -405,7 +401,6 @@ fn creating_a_composite_unique_hash_index_checks_existing_tuples() {
         "(x,1) exists twice"
     );
 
-    // Distinct tuples that share a first column are accepted.
     let ok = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for row in ["('x','1')", "('x','2')"] {
         ok.execute_query(&format!("INSERT INTO pairs (a,b) VALUES {row}"))
@@ -414,8 +409,6 @@ fn creating_a_composite_unique_hash_index_checks_existing_tuples() {
     ok.execute_query("CREATE UNIQUE INDEX pairs_ab ON pairs (a, b) USING HASH")
         .expect("(x,1) and (x,2) are distinct tuples");
 }
-
-// ---- every index method, BTREE (the default) included -----------------------
 
 const METHODS: [&str; 3] = ["", " USING BTREE", " USING HASH"];
 
@@ -512,7 +505,6 @@ fn unique_index_rejects_an_update_onto_an_existing_key() {
         );
         assert_eq!(count(&runtime, "SELECT * FROM uq"), 2, "[{using}]");
 
-        // Updates that keep the key stay legal, whether or not they name it.
         runtime
             .execute_query("UPDATE uq SET body = 'changed' WHERE id = 2")
             .expect("update a non-key column");
@@ -520,7 +512,6 @@ fn unique_index_rejects_an_update_onto_an_existing_key() {
             .execute_query("UPDATE uq SET id = 2 WHERE id = 2")
             .expect("rewriting the own key is not a conflict");
 
-        // Moving to a free key releases the old one.
         runtime
             .execute_query("UPDATE uq SET id = 5 WHERE id = 2")
             .expect("move to a free key");
@@ -671,7 +662,6 @@ fn creating_a_unique_index_checks_existing_rows_for_every_method() {
                 .is_err(),
             "[{using}] ({columns}) 1 exists twice"
         );
-        // A refused CREATE leaves nothing behind: the duplicate is still accepted.
         runtime
             .execute_query("INSERT INTO dups (id,grp,body) VALUES (1,'g','d')")
             .unwrap_or_else(|error| panic!("[{using}] ({columns}) no index was left: {error}"));
@@ -803,8 +793,6 @@ fn unique_btree_serializes_concurrent_inserts() {
 
 #[test]
 fn unique_index_rejects_self_referencing_updates_onto_an_existing_key() {
-    // `SET id = id + 1` reads the column it writes, which takes the
-    // row-by-row read-modify-write UPDATE path.
     for using in METHODS {
         let runtime = unique_runtime(using);
         runtime

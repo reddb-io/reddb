@@ -1,51 +1,28 @@
-/// Pure lexer that tokenizes raw CLI arguments into typed tokens.
-///
-/// No schema knowledge -- just lexical classification. The tokenizer
-/// distinguishes positionals, long flags, short flags, short clusters,
-/// and the end-of-options separator (`--`).
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
-    /// Bare positional value (no leading dash)
     Positional(String),
-    /// Long flag: --flag (no value) or --flag=value
     LongFlag { name: String, value: Option<String> },
-    /// Short flag: -f (no value) or -f=value
     ShortFlag { name: char, value: Option<String> },
-    /// Short cluster: -abc (multiple short flags combined)
     ShortCluster(Vec<char>),
-    /// End-of-options separator: --
     EndOfOptions,
 }
 
-/// Tokenize a slice of CLI arguments into a vector of typed tokens.
-///
-/// Rules:
-/// 1. `--` alone emits `EndOfOptions`; everything after becomes `Positional`.
-/// 2. `--name` or `--name=val` emits `LongFlag`.
-/// 3. `-x` emits `ShortFlag`; `-x=val` emits `ShortFlag` with value;
-///    `-abc` (len > 2, no `=`) emits `ShortCluster`.
-/// 4. `-` alone or `-42` (dash + digit) emits `Positional`.
-/// 5. Everything else emits `Positional`.
 pub fn tokenize(args: &[String]) -> Vec<Token> {
     let mut tokens = Vec::with_capacity(args.len());
     let mut past_eoo = false;
 
     for arg in args {
-        // After `--`, everything is positional regardless of prefix.
         if past_eoo {
             tokens.push(Token::Positional(arg.clone()));
             continue;
         }
 
-        // Exact `--` is the end-of-options sentinel.
         if arg == "--" {
             tokens.push(Token::EndOfOptions);
             past_eoo = true;
             continue;
         }
 
-        // Long flags: starts with `--` (already ruled out bare `--` above).
         if let Some(rest) = arg.strip_prefix("--") {
             if let Some(eq_pos) = rest.find('=') {
                 tokens.push(Token::LongFlag {
@@ -61,11 +38,9 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
             continue;
         }
 
-        // Short flags / clusters: starts with `-`, length > 1.
         if arg.starts_with('-') && arg.len() > 1 {
             let chars: Vec<char> = arg.chars().collect();
 
-            // `-42` -- dash followed by a digit is a negative number, treat as positional.
             if chars[1].is_ascii_digit() {
                 tokens.push(Token::Positional(arg.clone()));
                 continue;
@@ -73,7 +48,6 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
 
             let flag_char = chars[1];
 
-            // Exactly `-x` (length 2): single short flag, no value.
             if arg.len() == 2 {
                 tokens.push(Token::ShortFlag {
                     name: flag_char,
@@ -82,7 +56,6 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
                 continue;
             }
 
-            // `-x=` (length 3, third char is `=`): short flag with empty value.
             if arg.len() == 3 && chars[2] == '=' {
                 tokens.push(Token::ShortFlag {
                     name: flag_char,
@@ -91,7 +64,6 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
                 continue;
             }
 
-            // `-x=val`: short flag with value (split at first `=`).
             if let Some(eq_pos) = arg.find('=') {
                 tokens.push(Token::ShortFlag {
                     name: flag_char,
@@ -100,12 +72,10 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
                 continue;
             }
 
-            // `-abc` (length > 2, no `=`): short cluster.
             tokens.push(Token::ShortCluster(chars[1..].to_vec()));
             continue;
         }
 
-        // Everything else is positional (bare words, `-` alone, empty strings).
         tokens.push(Token::Positional(arg.clone()));
     }
 
@@ -162,7 +132,6 @@ mod tests {
 
     #[test]
     fn test_long_flag_value_with_equals() {
-        // --config=key=value should split only at the first `=`
         let tokens = tokenize(&args(&["--config=key=value"]));
         assert_eq!(
             tokens,
@@ -175,7 +144,6 @@ mod tests {
 
     #[test]
     fn test_long_flag_empty_name_with_value() {
-        // --=value is weird but handled gracefully
         let tokens = tokenize(&args(&["--=value"]));
         assert_eq!(
             tokens,
@@ -212,7 +180,6 @@ mod tests {
 
     #[test]
     fn test_short_flag_empty_value() {
-        // `-o=` (length 3, third char is `=`) -> empty value
         let tokens = tokenize(&args(&["-o="]));
         assert_eq!(
             tokens,
@@ -361,7 +328,6 @@ mod tests {
 
     #[test]
     fn test_realistic_command() {
-        // red serve --path /data --bind 0.0.0.0:6380 --role primary -v
         let tokens = tokenize(&args(&[
             "server",
             "--path",

@@ -1,16 +1,3 @@
-//! RedWire client.
-//!
-//! Uses the canonical RedWire contracts from `reddb-wire` so the
-//! client does not duplicate the engine-facing frame and payload
-//! definitions. The framing is a stable wire contract defined by
-//! ADR 0001 (`.red/adr/0001-redwire-tcp-protocol.md`).
-//!
-//! Public surface:
-//!   - [`RedWireClient::connect`][]: TCP + handshake + auth
-//!   - [`RedWireClient::query`][]: SQL → server result
-//!   - [`RedWireClient::ping`][]: keepalive
-//!   - [`RedWireClient::close`][]: clean shutdown via Bye
-
 mod handshake;
 mod io;
 #[cfg(feature = "redwire")]
@@ -35,9 +22,6 @@ use reddb_wire::query_with_params::{
     QueryWithParamsOptions, FEATURE_BINARY_RESULTS, FEATURE_PARAMS,
 };
 
-/// Boxed read+write trait object. Lets `RedWireClient` carry
-/// either a plain `TcpStream` or a `tokio_rustls::TlsStream`
-/// without leaking the type up.
 pub(crate) type Stream = Pin<Box<dyn AsyncReadWrite + Send + Unpin>>;
 
 pub(crate) trait AsyncReadWrite: AsyncRead + AsyncWrite {}
@@ -59,16 +43,11 @@ use reddb_wire::redwire::{
     TypedInsertField, TypedInsertRequest, FEATURE_TYPED_MUTATIONS,
 };
 
-/// Authentication credentials for the RedWire handshake.
 #[derive(Clone)]
 pub enum Auth {
-    /// Server is configured with `auth.enabled = false`.
     Anonymous,
-    /// Bearer token (login-derived session token or API key).
     Bearer(String),
-    /// Username/password credentials negotiated through SCRAM-SHA-256.
     Basic { user: String, pass: String },
-    /// API key credentials. AuthResponse codec is follow-up work.
     ApiKey(String),
 }
 
@@ -87,8 +66,6 @@ impl std::fmt::Debug for Auth {
     }
 }
 
-/// Typed value for the binary bulk-insert fast path. Encoding delegates
-/// to `reddb-wire::legacy`, which owns the byte-level value tags.
 #[derive(Debug, Clone)]
 pub enum BinaryValue {
     I64(i64),
@@ -110,14 +87,11 @@ impl From<&BinaryValue> for WireValue {
     }
 }
 
-/// Configuration for `RedWireClient::connect`.
 pub struct ConnectOptions {
     pub host: String,
     pub port: u16,
     pub auth: Auth,
     pub client_name: Option<String>,
-    /// Negotiate a per-connection read-only session (`Hello.read_only = true`,
-    /// `FEATURE_READ_ONLY`, `B-118a`/`B-118c`).
     pub read_only: bool,
     #[cfg(feature = "redwire-tls")]
     pub tls: Option<TlsConfig>,
@@ -179,7 +153,6 @@ impl ConnectOptions {
         self
     }
 
-    /// Wrap the TCP socket in TLS using the supplied config.
     #[cfg(feature = "redwire-tls")]
     pub fn with_tls(mut self, tls: TlsConfig) -> Self {
         self.tls = Some(tls);
@@ -271,7 +244,6 @@ impl RedWireClient {
             _ => Box::pin(tcp),
         };
 
-        // Discriminator + minor-version byte.
         stream
             .write_all(&supported_client_preface())
             .await
@@ -297,16 +269,6 @@ impl RedWireClient {
     }
 
     pub async fn query(&mut self, sql: &str) -> Result<QueryResult> {
-        // The server answers a bare `Query` (0x01) frame with the pinned
-        // *summary* payload — statement type and affected rows, no records;
-        // `QueryWithParams` (0x28) is the frame that carries records back.
-        // This method used to send `Query` and then decode the reply as a
-        // full envelope, so every parameterless `SELECT` over red:// came
-        // back with zero rows, and so did every helper built on it
-        // (`documents.list`, transactions, ...). Send the envelope-bearing
-        // frame — with an empty parameter list — whenever the server can
-        // speak it, and keep the summary frame only for servers that cannot,
-        // where records are genuinely unavailable on this path.
         if self.server_features & FEATURE_PARAMS != 0 {
             return self.query_envelope(sql, &[]).await;
         }
@@ -316,8 +278,6 @@ impl RedWireClient {
         Ok(QueryResult::from_envelope(value))
     }
 
-    /// Send the legacy `Query` frame and return its raw summary payload.
-    /// Call [`Self::query`] when result records are needed.
     pub async fn query_raw(&mut self, sql: &str) -> Result<String> {
         let corr = self.next_corr();
         let req = build_query_frame(corr, sql).map_err(frame_build_err)?;
@@ -341,11 +301,6 @@ impl RedWireClient {
         self.query_envelope(sql, params).await
     }
 
-    /// Execute a query and preserve the server's canonical JSON envelope.
-    ///
-    /// This is useful for result types such as `ASK`, whose nested evidence
-    /// and validation objects cannot be represented losslessly by the generic
-    /// row-oriented [`QueryResult`].
     pub async fn query_envelope_json(
         &mut self,
         sql: &str,
@@ -366,9 +321,6 @@ impl RedWireClient {
         self.query_envelope_value(sql, params).await
     }
 
-    /// Send `sql` on the `QueryWithParams` frame — the one whose reply is
-    /// the full result envelope with records — and decode it. Shared by
-    /// [`Self::query`] (empty `params`) and [`Self::query_with`].
     async fn query_envelope(
         &mut self,
         sql: &str,
@@ -395,9 +347,6 @@ impl RedWireClient {
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("decode result: {e}")))
     }
 
-    /// Execute a parameterized query with an optional per-request commit policy
-    /// (e.g. `"quorum"`, `"local"`) and surface canonical `MessageKind::MovedRedirect`
-    /// (`0x31`) frames directly to smart cluster clients without losing the redirect payload.
     pub async fn query_with_options_or_moved(
         &mut self,
         sql: &str,
@@ -426,8 +375,6 @@ impl RedWireClient {
         Ok(Ok(value))
     }
 
-    /// Execute a parameterized query requesting a zero-JSON binary result
-    /// payload (`RQP2`) when the server advertises [`FEATURE_BINARY_RESULTS`].
     pub async fn query_binary_with(
         &mut self,
         sql: &str,
@@ -450,15 +397,12 @@ impl RedWireClient {
         Ok(payload.to_vec())
     }
 
-    /// Insert a single row. `payload` is a JSON object with column
-    /// → value pairs. Returns the engine's affected-rows count.
     pub async fn insert(&mut self, collection: &str, payload: serde_json::Value) -> Result<u64> {
         self.send_insert_frame(encode_insert_payload(collection, payload))
             .await
             .map(|result| result.affected)
     }
 
-    /// Insert one row without SQL or a JSON request body.
     pub async fn typed_insert(
         &mut self,
         collection: &str,
@@ -511,7 +455,6 @@ impl RedWireClient {
         })
     }
 
-    /// Bulk insert. Each entry in `payloads` is a JSON object.
     pub async fn bulk_insert(
         &mut self,
         collection: &str,
@@ -535,8 +478,6 @@ impl RedWireClient {
         })
     }
 
-    /// Fetch one row by primary id. Returns the JSON envelope the
-    /// server emits on a `Get` frame: `{ ok, found, ... }`.
     pub async fn get(&mut self, collection: &str, id: &str) -> Result<serde_json::Value> {
         let corr = self.next_corr();
         let req =
@@ -547,7 +488,6 @@ impl RedWireClient {
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("decode get: {e}")))
     }
 
-    /// Delete by primary id. Returns the affected count.
     pub async fn delete(&mut self, collection: &str, id: &str) -> Result<u64> {
         let corr = self.next_corr();
         let req = build_delete_frame(corr, encode_key_payload(collection, id))
@@ -558,14 +498,6 @@ impl RedWireClient {
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("decode delete_ok: {e}")))
     }
 
-    /// Bulk-insert via the binary fast path. Same wire shape as
-    /// `MSG_BULK_INSERT_BINARY` (0x06): typed values, no JSON
-    /// encode/decode. Use this for hot inserts where the column
-    /// types are known up front.
-    ///
-    /// `columns`: column names in fixed order.
-    /// `rows`: each inner Vec must have one entry per column, in
-    /// column order. Mixed types are encoded by the value writer.
     pub async fn bulk_insert_binary(
         &mut self,
         collection: &str,
@@ -614,8 +546,6 @@ impl RedWireClient {
         if !self.usable {
             return Err(ClientError::new(ErrorCode::Network, "RedWire connection has an interrupted request; open a new connection without replaying the write"));
         }
-        // Cancellation or an I/O error leaves this false, including cancellation
-        // halfway through writing/reading a frame. Never reuse that byte stream.
         self.usable = false;
         io::write_frame(&mut self.stream, request).await?;
         let response = io::read_frame(&mut self.stream).await?;
@@ -851,7 +781,6 @@ mod tests {
     #[tokio::test]
     async fn cancellation_during_frame_write_poisoning_prevents_stream_reuse() {
         use super::*;
-        // One byte fits; no reader drains it, so the first frame cannot finish.
         let (client, _peer) = tokio::io::duplex(1);
         let mut client = RedWireClient {
             stream: Box::pin(client),

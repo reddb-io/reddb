@@ -140,7 +140,6 @@ pub(super) fn catalog_from_json(value: &JsonValue) -> io::Result<CatalogSnapshot
     catalog_from_persisted(persisted)
 }
 
-/// The time that a catalog has after it was stored and read again.
 pub(super) fn stored_time(time: SystemTime) -> SystemTime {
     let ms = time
         .duration_since(UNIX_EPOCH)
@@ -545,7 +544,6 @@ mod tests {
 
     #[test]
     fn columnar_page_round_trips_through_chunk_json() {
-        // The migration discriminant MUST survive the sidecar (PRD #850).
         let chunk = PhysicalHypertableChunk {
             start_ns: 10,
             end_ns_exclusive: 20,
@@ -570,8 +568,6 @@ mod tests {
 
     #[test]
     fn legacy_chunk_without_columnar_page_decodes_none() {
-        // A sidecar written before the feature lacks the key — a
-        // row-stored chunk must never be mis-read as columnar.
         let mut obj = Map::new();
         obj.insert("start_ns".to_string(), JsonValue::Number(0.0));
         obj.insert("end_ns_exclusive".to_string(), JsonValue::Number(1.0));
@@ -585,11 +581,9 @@ mod tests {
 
     #[test]
     fn analytical_storage_round_trips_and_defaults_none() {
-        // Absent key (legacy sidecar) → row engine (None).
         let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
         assert!(contract.analytical_storage.is_none());
 
-        // Present + columnar → preserved verbatim.
         let JsonValue::Object(mut obj) = minimal_contract_object(None) else {
             unreachable!()
         };
@@ -610,11 +604,9 @@ mod tests {
 
     #[test]
     fn ai_policy_round_trips_and_defaults_none() {
-        // Legacy sidecar lacking the key (issue #1271) → None, migration-safe.
         let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
         assert!(contract.ai_policy.is_none());
 
-        // A full policy survives encode → decode identical.
         let mut contract =
             collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
         contract.ai_policy = Some(crate::catalog::AiPolicy {

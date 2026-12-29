@@ -1,11 +1,3 @@
-//! DML insert-support and value-conversion helpers extracted from `impl_dml`.
-//!
-//! Behaviour-preserving move (issue #1632): INSERT metadata / WITH clauses /
-//! column-value extraction, timeseries insert helpers, and metadata/value
-//! conversion. Names and behaviour are unchanged from `impl_dml`; the only
-//! adjustment is `pub(super)` visibility so the sibling `impl_dml` module can
-//! keep calling these helpers by their bare names.
-
 use super::*;
 
 use crate::application::entity::metadata_from_json;
@@ -13,8 +5,6 @@ use crate::application::ttl_payload::has_internal_ttl_metadata;
 use crate::storage::unified::MetadataValue;
 use std::collections::HashMap;
 
-// Symbols that remain in `impl_dml` but are still referenced by these helpers
-// (not part of this extraction slice, issue #1632).
 use super::impl_dml::{
     canonicalize_sql_ttl_metadata, resolve_sql_ttl_metadata_key, TREE_CHILD_EDGE_LABEL,
     TREE_METADATA_PREFIX,
@@ -32,7 +22,6 @@ pub(super) fn split_insert_metadata(
     assert_eq!(columns.len(), secret_columns.len());
 
     for ((column, value), secret_column) in columns.iter().zip(values.iter()).zip(secret_columns) {
-        // `_ttl` sets the lifetime, unless the table declares a column with this name.
         if let Some(metadata_key) =
             resolve_sql_ttl_metadata_key(column).filter(|_| !runtime.declares_column(table, column))
         {
@@ -59,11 +48,6 @@ fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Merge structured WITH TTL, WITH EXPIRES AT, and WITH METADATA clauses into metadata entries.
-///
-/// Anchors a single authoritative millisecond `_expires_at` deadline at write
-/// time so relative `WITH TTL` clauses never suffer whole-second `created_at`
-/// truncation while preserving `_ttl_ms` for renewal and introspection (`B-67`).
 pub(super) fn merge_with_clauses(
     metadata: &mut Vec<(String, MetadataValue)>,
     ttl_ms: Option<u64>,
@@ -206,7 +190,6 @@ pub(crate) fn pairwise_columns_values(pairs: &[(String, Value)]) -> (Vec<String>
     (columns, values)
 }
 
-/// Find a required column value and return it as-is.
 pub(super) fn find_column_value(
     columns: &[String],
     values: &[Value],
@@ -222,7 +205,6 @@ pub(super) fn find_column_value(
     )))
 }
 
-/// Find a required column value and coerce to String.
 pub(super) fn find_column_value_string(
     columns: &[String],
     values: &[Value],
@@ -253,12 +235,7 @@ pub(crate) fn find_document_body_json(
                     .map_err(|err| RedDBError::Query(format!("invalid JSON body: {err}")))
             }
         }
-        // A JSON-position array literal parses losslessly into `Value::Array`
-        // (issue #1708); resolve it to a JSON array here.
         Value::Array(_) => Ok(val.to_stored_json()),
-        // ADR 0067 (#1721): a document body is an inline strict-JSON literal.
-        // A runtime string bound through a parameter (`DOCUMENT VALUES ($1)`)
-        // is no longer silently coerced — wrap it with `JSON_PARSE(<expr>)`.
         Value::Text(_) => Err(RedDBError::Query(
             "document body must be an inline strict-JSON literal \
              (e.g. `DOCUMENT VALUES ({\"level\": \"info\"})`); wrap a runtime \
@@ -291,7 +268,6 @@ pub(super) fn find_column_value_f64(
     }
 }
 
-/// Find an optional column value as String.
 pub(super) fn find_column_value_opt_string(
     columns: &[String],
     values: &[Value],
@@ -311,12 +287,6 @@ pub(super) fn find_column_value_opt_string(
     None
 }
 
-/// Resolve an EDGE endpoint (`from`/`to`) to a numeric entity id.
-///
-/// Accepts integer literals, decimal strings, and node labels resolved via
-/// the per-collection graph label index (same source of truth that
-/// `GRAPH NEIGHBORHOOD` / `GRAPH TRAVERSE` use at query time). Ambiguous
-/// labels error so callers can fall back to the numeric id form.
 pub(super) fn resolve_edge_endpoint(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -338,21 +308,14 @@ pub(super) fn resolve_edge_endpoint(
             if let Some(manager) = store.get_collection(collection) {
                 complete_graph_labels(&store, &manager, collection)?;
                 let physical_ids = store.lookup_graph_nodes_by_label_in(collection, &s);
-                // Recovery may index several physical versions of one node.
-                // Only distinct logical nodes make a label ambiguous.
                 for physical in physical_ids {
                     super::function_budget::charge(1)?;
                     let logical = manager.graph_node_logical_id(physical, || {
                         super::function_budget::charge(1).is_ok()
                     })?;
                     super::function_budget::charge(0)?;
-                    // A label never changes, so any version tells whether this
-                    // statement may see the node: not if another transaction
-                    // still has it open or rolled it back.
                     if let Some((logical, writer, ended)) = logical {
                         let visible = super::execution_context::xids_visible_under_current_snapshot;
-                        // An ended version is an old one where an UPDATE keeps
-                        // it. Elsewhere a transaction deleted the node.
                         if visible(writer, ended)
                             || (visible(writer, 0)
                                 && runtime.update_keeps_old_version(collection)?)
@@ -380,11 +343,6 @@ pub(super) fn resolve_edge_endpoint(
     }
 }
 
-/// After a start, the label index misses the nodes that were in the file.
-/// The first edge that names a node by label reads them, once per graph: a
-/// label in memory doesn't tell that the file has no second node with it.
-/// A server that keeps every row in memory, as a primary does, has read them
-/// from the file without their labels.
 pub(super) fn complete_graph_labels(
     store: &crate::storage::unified::UnifiedStore,
     manager: &crate::storage::unified::manager::SegmentManager,
@@ -425,7 +383,6 @@ pub(super) fn complete_graph_labels(
             charged.is_ok()
         });
         charged?;
-        // A checkpoint may have moved rows from memory to the file meanwhile.
         if !manager.has_backing() {
             break;
         }
@@ -456,7 +413,6 @@ pub(super) fn resolve_edge_endpoint_any(
     )))
 }
 
-/// Find a required column value and coerce to u64.
 pub(super) fn find_column_value_u64(
     columns: &[String],
     values: &[Value],
@@ -476,7 +432,6 @@ pub(super) fn find_column_value_u64(
     }
 }
 
-/// Find an optional column value as f32.
 pub(super) fn find_column_value_f32_opt(
     columns: &[String],
     values: &[Value],
@@ -495,11 +450,6 @@ pub(super) fn find_column_value_f32_opt(
     None
 }
 
-/// Find a required column value and coerce to Vec<f32> (from Value::Vector).
-///
-/// Array literals now parse losslessly into `Value::Array` (issue #1708), so a
-/// vector-typed column position resolves that array to `Vec<f32>` here rather
-/// than the parser committing to an f32 vector before the target is known.
 pub(super) fn find_column_value_vec_f32(
     columns: &[String],
     values: &[Value],
@@ -520,7 +470,6 @@ pub(super) fn find_column_value_vec_f32(
             })
             .collect(),
         Value::Json(bytes) => {
-            // Try to parse as JSON array of numbers
             let s = std::str::from_utf8(&bytes).map_err(|_| {
                 RedDBError::Query(format!("column '{name}' contains invalid UTF-8"))
             })?;
@@ -554,7 +503,6 @@ pub(super) fn find_column_value_vec_f32_any(
     )))
 }
 
-/// Extract remaining properties (all columns not in the exclusion list).
 pub(super) fn extract_remaining_properties(
     columns: &[String],
     values: &[Value],
@@ -595,10 +543,6 @@ pub(super) fn is_timeseries_insert_column(column: &str) -> bool {
             | "timestamp"
             | "timestamp_ns"
             | "time"
-            // Analytics-event extension (#577): an analytics row carries
-            // an `event_name` + JSON `payload`. The payload is validated
-            // against the AnalyticsSchemaRegistry inside
-            // `insert_timeseries_point` before the row lands.
             | "event_name"
             | "payload"
     )
@@ -629,8 +573,6 @@ pub(super) fn find_timeseries_timestamp_ns(
     Ok(found)
 }
 
-/// The `value` of a point, `None` if the statement leaves it out. Text is taken
-/// as a `FLOAT` column takes it, because some clients send numbers as text.
 pub(super) fn find_timeseries_value(
     columns: &[String],
     values: &[Value],
@@ -704,21 +646,6 @@ pub(super) fn parse_timeseries_tags_json(
     Ok(tags)
 }
 
-/// Encode a tag value for storage so the original JSON type can be
-/// recovered on read (issue #543).
-///
-/// Time-series tags are stored as `HashMap<String, String>` on the
-/// physical record (see [`crate::storage::TimeSeriesData`]) so that
-/// the segment codec, WAL and gRPC mirrors don't need a new value
-/// variant. To preserve the original JSON type across that
-/// string-only channel we prepend the
-/// [`crate::runtime::query_exec::TIMESERIES_TAG_JSON_PREFIX`] marker
-/// and serialize the value as compact JSON text. The read paths
-/// (`timeseries_tags_json_value` / `timeseries_tags_value`) detect
-/// the marker, parse the suffix, and recover a real JSON value.
-/// Tags written through other channels (Prometheus remote write,
-/// metrics handlers, legacy on-disk data) lack the marker and are
-/// returned as `JsonValue::String(raw)` exactly as before.
 pub(super) fn json_tag_value_to_string(value: &crate::json::Value) -> String {
     let mut buf = String::with_capacity(value.to_string_compact().len() + 1);
     buf.push(crate::runtime::query_exec::TIMESERIES_TAG_JSON_PREFIX);
@@ -952,11 +879,6 @@ pub(super) fn metadata_u64_to_value(value: u64) -> MetadataValue {
     }
 }
 
-/// Phase 2 PG parity: inspect a column value and return `true` when
-/// the dotted `tail` path is already present under it. Used by the
-/// tenant auto-fill so rows that already carry an explicit value
-/// (bulk import, admin insert on behalf of a tenant) are not
-/// double-stamped with the session's current_tenant().
 pub(super) fn dotted_tail_already_set(value: &Value, tail: &str) -> bool {
     let json = match value {
         Value::Null => return false,
@@ -1031,16 +953,6 @@ pub(crate) fn dotted_tenant_text(value: &Value, tail: &str) -> RedDBResult<Optio
     }
 }
 
-/// Phase 2 PG parity: take a column value (possibly Null / Text /
-/// Json) and return a `Value::Json` with the dotted `tail` path set
-/// to `tenant_id`. Preserves every pre-existing key.
-///
-/// Accepts:
-/// * `Value::Null`  → fresh `{tail: tenant_id}` object
-/// * `Value::Json(bytes)` → parse, navigate / create path, re-serialize
-/// * `Value::text(s)` if `s` is valid JSON → same as Json
-/// * anything else → error (user supplied a scalar where we need
-///   a JSON container)
 pub(crate) fn merge_dotted_tenant(
     current: Value,
     tail: &str,
@@ -1073,7 +985,6 @@ pub(crate) fn merge_dotted_tenant(
         }
     };
 
-    // Navigate path segments, creating intermediate objects on demand.
     let segments: Vec<&str> = tail.split('.').collect();
     let mut cursor: &mut crate::json::Value = &mut root;
     for (i, seg) in segments.iter().enumerate() {

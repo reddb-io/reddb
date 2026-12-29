@@ -1,6 +1,3 @@
-//! Row policies that ask who the caller is, on tables with and without
-//! indexes: both must give and change the same rows.
-
 use super::execution_context::{clear_current_tenant, set_current_tenant};
 use super::masking::tests::{as_user, setup_auth_runtime};
 use super::query_exec::{EXPRESSION_RESIDUAL_READS, INDEXED_AGGREGATES};
@@ -9,7 +6,6 @@ use crate::auth::Role;
 
 const ROWS: i64 = 600;
 
-/// The same rows twice; only the first table of a pair has indexes.
 const POLICIES: [(&str, bool, Option<&str>); 4] = [
     ("tenancy", true, None),
     ("owner", false, Some("owner = CURRENT_USER()")),
@@ -125,7 +121,6 @@ fn setup() -> (RedDBRuntime, impl Sized) {
     (runtime, auth)
 }
 
-/// Runs `check` as every caller, one after the other on the same connection.
 fn as_each_caller(mut check: impl FnMut(&str, Option<&str>)) {
     for tenant in TENANTS {
         for (user, role) in CALLERS {
@@ -139,7 +134,6 @@ fn as_each_caller(mut check: impl FnMut(&str, Option<&str>)) {
     }
 }
 
-// One test for each policy: together they take minutes in a debug build.
 #[test]
 fn reads_with_tenancy_give_the_same_rows_with_and_without_an_index() {
     reads_give_the_same_rows(POLICIES[0]);
@@ -164,8 +158,6 @@ fn reads_give_the_same_rows((name, tenancy, _): (&str, bool, Option<&str>)) {
     let (runtime, _auth) = setup();
     let mut wrong = Vec::new();
     let mut found = 0;
-    // The same text for every caller, twice: plans and answers that are kept
-    // from one caller must not reach the next.
     for _ in 0..2 {
         for read in READS {
             for condition in CONDITIONS {
@@ -174,7 +166,6 @@ fn reads_give_the_same_rows((name, tenancy, _): (&str, bool, Option<&str>)) {
                     let scanned = answer(&runtime, &sql(&format!("{name}_scan")));
                     let indexed = answer(&runtime, &sql(name));
                     found += scanned.as_ref().map_or(0, |rows| rows.len() - 1);
-                    // Without a tenant only the rows without one.
                     let foreign = tenancy
                         && tenant.is_none()
                         && !read.starts_with("WITHIN")

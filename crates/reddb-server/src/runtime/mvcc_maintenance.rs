@@ -1,4 +1,3 @@
-//! Paced table-history maintenance for standalone embedded runtimes.
 use std::time::{Duration, Instant};
 
 use super::RedDBRuntime;
@@ -12,19 +11,13 @@ pub(super) struct MvccMaintenance {
     after_collection: Option<String>,
     retry_after: Option<Instant>,
     last_warning: Option<Instant>,
-    /// A collection whose reclaim used up its share of the next checkpoint.
     waiting: Option<String>,
     next_checkpoint: Option<Instant>,
 }
 
-/// The shortest time between two checkpoints taken for reclaim alone. After a
-/// long one it is ten times what that took, so they hold back statements for
-/// a small part of the time at most.
 const RECLAIM_CHECKPOINT_EVERY: Duration = Duration::from_secs(5);
 
 impl RedDBRuntime {
-    /// Foreground pressure and the periodic worker share one paced cursor.
-    /// Never wait behind another collector while a mutation holds row locks.
     pub(super) fn try_reclaim_history_tick(&self) -> bool {
         let Some(mut state) = self.inner.mvcc_maintenance.try_lock() else {
             return false;
@@ -33,24 +26,11 @@ impl RedDBRuntime {
             .is_some()
     }
 
-    /// Background maintenance burst: advances past clean collections and drains
-    /// active dead-version backlogs (e.g. high-churn `ON CONFLICT DO UPDATE`
-    /// tables in Cluster/Serverless/Embedded deployments) within a strict
-    /// wall-clock and tick cap while honoring `maintenance_allowance` so
-    /// checkpoints remain sparse deltas (B-33).
-    ///
-    /// Each tick holds the publication fence once, for about two
-    /// milliseconds. Several in a row held a statement for all of them; the
-    /// pause lets it through after one (B-516).
-    ///
-    /// On a busy machine it does little, but goes on: a server busy with its
-    /// own updates stayed busy, reclaimed nothing and only got slower.
     pub(super) fn try_reclaim_history_burst(&self) -> usize {
         const MAX_PRODUCTIVE_TICKS: usize = 16;
         const MAX_EMPTY_SCANS: usize = 16;
         const MAX_BURST_WALL: Duration = Duration::from_millis(150);
         const PAUSE: Duration = Duration::from_millis(10);
-        // A tick shorter than this found next to nothing to read or remove.
         const PAUSE_AFTER: Duration = Duration::from_millis(1);
         const BUSY_TICKS: usize = 4;
         const BUSY_PAUSE: Duration = Duration::from_millis(50);
@@ -67,8 +47,6 @@ impl RedDBRuntime {
         let mut empty_scans = 0usize;
         loop {
             let tick_started = Instant::now();
-            // Not held during the pause: statements under memory pressure
-            // share the cursor.
             let Some(reclaimed) = self
                 .inner
                 .mvcc_maintenance
@@ -102,11 +80,6 @@ impl RedDBRuntime {
         total_reclaimed
     }
 
-    /// Takes the checkpoint that reclaim of a large table waits for.
-    ///
-    /// Statements ask for one once they changed enough rows. A table that got
-    /// few or no statements after a burst of updates never did, and kept the
-    /// old versions of the burst (B-516).
     pub(super) fn checkpoint_for_waiting_reclaim(&self) {
         let Some(mut state) = self.inner.mvcc_maintenance.try_lock() else {
             return;
@@ -122,18 +95,14 @@ impl RedDBRuntime {
         {
             return;
         }
-        // The members of a cluster take turns: see `checkpoint_cluster_delta`.
         #[cfg(not(target_family = "wasm"))]
         if self.cluster_coordinator().is_some() {
             return;
         }
-        // A checkpoint came meanwhile, and reclaim goes on without this one.
         if db.store().maintenance_allowance_up_to(collection, 1) > 0 {
             state.waiting = None;
             return;
         }
-        // A reader of the table, or a checkpoint for its statements, is in the
-        // way: ask again at the next tick.
         let Some(mut handoff) = db.store().claim_delta_for_maintenance(collection) else {
             return;
         };
@@ -155,11 +124,6 @@ impl RedDBRuntime {
     fn may_reclaim_history(&self) -> bool {
         let db = self.db();
         let options = db.options();
-        // PrimaryReplica needs a distributed replica low-water mark before
-        // physical history can be reclaimed automatically. Embedded, Serverless,
-        // and Cluster nodes replicate materialized logical changes and pin
-        // live backfill/query snapshots in `SnapshotManager`, so local
-        // `oldest_live_required_xid()` + VCS pins safely bound reclamation.
         !options.read_only
             && options.background_work
             && matches!(
@@ -171,8 +135,6 @@ impl RedDBRuntime {
             && self.config_bool("runtime.mvcc.autovacuum.enabled", true)
     }
 
-    /// Removes dead versions from the rows the next checkpoint writes. Called
-    /// before it by the background worker, with no lock held.
     pub(super) fn remove_dead_versions_before_checkpoint(&self, collection: &str) {
         if !self.may_reclaim_history() {
             return;
@@ -197,7 +159,6 @@ impl RedDBRuntime {
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "dead versions removed before the checkpoint"
             ),
-            // The checkpoint writes them with the mark of their end instead.
             Err(error) => {
                 tracing::warn!(%error, collection, "dead versions stay for a later checkpoint");
             }
@@ -213,8 +174,6 @@ impl RedDBRuntime {
             state.current = None;
             return None;
         }
-        // A collector must not append physical GC to an unrelated, possibly
-        // aborted DML event capture. The periodic worker can resume this cursor.
         if crate::storage::UnifiedStore::deferred_store_wal_capture_active() {
             return None;
         }
@@ -241,8 +200,6 @@ impl RedDBRuntime {
             state.current = store.mvcc_reclaim_cursor(collections[index].clone());
         }
         let cursor = state.current.as_mut()?;
-        // Native GC retains one leaf and decodes one current row at a time.
-        // Charge encoded/decoded workspace before taking the publication fence.
         let _workspace = if store.config().resident_memory_bytes_max.is_some() {
             Some(self.try_reserve_query_buffer(store.mvcc_reclaim_read_limit().saturating_mul(2))?)
         } else {
@@ -294,7 +251,6 @@ impl RedDBRuntime {
                     tracing::warn!(%error, "MVCC history reclamation deferred");
                     state.last_warning = Some(Instant::now());
                 }
-                // An unsuccessful WAL-backed batch is not recorded as progress.
                 state.current = None;
                 None
             }
@@ -306,9 +262,6 @@ impl RedDBRuntime {
 mod tests {
     use crate::{RedDBOptions, RedDBRuntime};
 
-    /// Reclaim took 512 rows a second. Over a large backlog it changed more
-    /// rows between two checkpoints than a delta takes, and every checkpoint
-    /// copied the collection again with the writers waiting.
     #[test]
     fn reclaim_takes_a_share_of_each_checkpoint_and_the_checkpoint_stays_a_delta() {
         use crate::storage::unified::store::{
@@ -326,8 +279,6 @@ mod tests {
         runtime
             .execute_query("CREATE TABLE paced_rows (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();
-        // A large table whose every row is dead: two shares above the size
-        // from which a table is paced.
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 2 * MAINTENANCE_ROWS_PER_CHECKPOINT + 500;
         for start in (0..rows).step_by(512) {
             let values = (start..(start + 512).min(rows))
@@ -344,7 +295,6 @@ mod tests {
         runtime
             .execute_query("DELETE FROM paced_rows WHERE id >= 0")
             .unwrap();
-        // The statement changed every row; this checkpoint is the baseline.
         runtime.checkpoint().unwrap();
 
         let store = runtime.db().store();
@@ -353,8 +303,6 @@ mod tests {
         let mut paced_periods = 0;
         for period in 1.. {
             assert!(period <= 12, "reclaim stopped at {total} of {rows} rows");
-            // Large for the whole period: a table that shrinks below the
-            // size from which it is paced is reclaimed at once from there.
             let large = manager.count() as u64
                 > MAINTENANCE_PACED_FROM_ROWS + MAINTENANCE_ROWS_PER_CHECKPOINT as u64;
             let mut cursor = store.mvcc_reclaim_cursor("paced_rows".into()).unwrap();
@@ -407,12 +355,9 @@ mod tests {
         );
     }
 
-    /// A checkpoint wrote the version an `UPDATE` replaced with the mark of its
-    /// end, and a later one rewrote the same pages to remove it.
     #[test]
     fn a_checkpoint_writes_no_version_that_no_read_can_reach() {
         use std::sync::atomic::AtomicBool;
-        // More than the size from which a table is saved row by row.
         const ROWS: usize = 40_000;
         const UPDATED: usize = 1_000;
         let directory = tempfile::tempdir().unwrap();
@@ -420,7 +365,6 @@ mod tests {
             .with_memory_budget(256 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         let mut runtime = RedDBRuntime::with_options(options.clone()).unwrap();
-        // Only this test removes versions and saves.
         drop(runtime.background_tasks.take());
         runtime
             .execute_query("CREATE TABLE versions (id INTEGER PRIMARY KEY, n INTEGER)")
@@ -451,17 +395,12 @@ mod tests {
             runtime.execute_off_lock_volume_delta(vec![handoff], &AtomicBool::new(false));
         };
 
-        // A transaction that began before the updates still reads what they
-        // replaced, so nothing may go.
         let reader = runtime.snapshot_manager().begin();
         update();
         save();
         assert_eq!(manager.count(), ROWS + UPDATED);
         runtime.snapshot_manager().commit(reader);
 
-        // The next updates replace the versions of the first ones. All of
-        // those go with this checkpoint; what it saved before stays for the
-        // ordinary reclaim.
         update();
         assert_eq!(manager.count(), ROWS + 2 * UPDATED);
         save();
@@ -478,8 +417,6 @@ mod tests {
         assert_eq!(shown("s").parse::<f64>().unwrap(), 2.0 * UPDATED as f64);
     }
 
-    /// Reclaim stopped for as long as the machine was busy. A server busy with
-    /// its own updates kept every old version (B-516).
     #[test]
     fn reclaim_goes_on_while_the_machine_stays_busy() {
         use std::time::{Duration, Instant};
@@ -487,7 +424,6 @@ mod tests {
         const PER_STATEMENT: usize = 500;
         const STATEMENTS: usize = 8;
         let directory = tempfile::tempdir().unwrap();
-        // With its background worker, which is what stopped.
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("busy.rdb"))
                 .with_memory_budget(256 * 1024 * 1024)
@@ -540,9 +476,6 @@ mod tests {
         );
     }
 
-    /// Reclaim took a fixed share of each checkpoint. Statements that changed
-    /// more rows than that between two checkpoints left old versions behind
-    /// for good, and every scan of the table read them (B-516).
     #[test]
     fn reclaim_keeps_pace_with_steady_updates_of_a_large_table() {
         use crate::storage::unified::store::{
@@ -585,7 +518,6 @@ mod tests {
                     from + PER_STATEMENT
                 ))
                 .unwrap();
-            // What the periodic worker does between two statements.
             let mut cursor = store.mvcc_reclaim_cursor("steady".into()).unwrap();
             for _ in 0..10_000 {
                 store
@@ -625,9 +557,6 @@ mod tests {
         );
     }
 
-    /// Reclaim of a large table waits for a checkpoint once it used up its
-    /// share. Without statements none came, and the old versions of a burst of
-    /// updates stayed (B-516).
     #[test]
     fn reclaim_after_a_burst_of_updates_takes_the_checkpoints_it_waits_for() {
         use crate::storage::unified::store::{
@@ -671,7 +600,6 @@ mod tests {
         let store = runtime.db().store();
         let manager = store.get_collection("burst").unwrap();
         assert_eq!(manager.count(), rows + UPDATED);
-        // The periodic worker from here on, and no statement.
         let mut checkpoints = 0;
         while manager.count() > rows {
             assert!(
@@ -693,7 +621,6 @@ mod tests {
             checkpoints += 1;
             let mut state = runtime.inner.mvcc_maintenance.lock();
             if state.next_checkpoint.is_some() {
-                // One was taken. The next has to wait, whoever asks for it.
                 state.waiting = Some("burst".into());
                 drop(state);
                 runtime.checkpoint_for_waiting_reclaim();
@@ -717,9 +644,6 @@ mod tests {
         );
     }
 
-    /// A load passes the rows a delta takes long before a checkpoint is due
-    /// by time or memory, and that checkpoint then copied the whole table with
-    /// every writer waiting.
     #[test]
     fn a_load_into_a_large_table_checkpoints_by_volume_and_never_copies_it() {
         use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
@@ -738,7 +662,6 @@ mod tests {
             .execute_query("CREATE TABLE loaded (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();
         let load = |from: usize, to: usize| {
-            // Statements smaller than the trigger's margin, as a client sends them.
             for start in (from..to).step_by(DELTA_CHECKPOINT_ROWS / 8) {
                 let values = (start..(start + DELTA_CHECKPOINT_ROWS / 8).min(to))
                     .map(|id| format!("({id}, 'payload-{id}')"))
@@ -754,7 +677,6 @@ mod tests {
         runtime.checkpoint().unwrap();
         take_republished_collections();
 
-        // Three deltas' worth of new rows.
         let total = large + 3 * CHECKPOINT_MUTATIONS_MAX;
         load(large, total);
         runtime.checkpoint().unwrap();
@@ -772,14 +694,9 @@ mod tests {
         );
     }
 
-    /// Only table rows had a proof in the log, so every checkpoint copied a
-    /// collection of vectors, nodes or edges again, whatever its size (B-772).
-    /// Committed point appends can also pack new blocks without copying the
-    /// published samples, including the first append after a restart.
     #[test]
     fn a_checkpoint_writes_only_changed_vectors_nodes_edges_and_appended_points() {
         use crate::storage::unified::store::take_republished_collections;
-        // More than the rows below which a checkpoint always copies.
         const BATCH: usize = 700;
         const FIRST: usize = 3 * BATCH;
         let directory = tempfile::tempdir().unwrap();
@@ -809,8 +726,6 @@ mod tests {
         ] {
             run(&runtime, sql);
         }
-        // Reuse the same endpoints across checkpoints and restarts without
-        // depending on the in-memory graph label index.
         let town = |name: &str| {
             let inserted = run(
                 &runtime,
@@ -868,7 +783,6 @@ mod tests {
                 .collect()
         };
         let check = |runtime: &RedDBRuntime, total: usize, when: &str| {
-            // One vector, one node and one edge of the first load are deleted.
             for (name, extra) in [("points", 0), ("quick", 0), ("people", 0), ("roads", 2)] {
                 assert_eq!(
                     count(runtime, &format!("SELECT COUNT(*) AS n FROM {name}")),
@@ -922,7 +836,6 @@ mod tests {
                 assert!(missing.is_empty(), "{name} {when}: {missing:?}");
             }
         };
-        // A statement holds a limited number of words.
         let load = |runtime: &RedDBRuntime, from: usize, to: usize| {
             for start in (from..to).step_by(BATCH / 7) {
                 load(runtime, start, start + BATCH / 7);
@@ -954,7 +867,6 @@ mod tests {
         drop(runtime);
         runtime = open();
         check(&runtime, total, "after a restart");
-        // A rollback leaves nothing behind in the next checkpoint.
         run(&runtime, "BEGIN");
         run(
             &runtime,
@@ -971,16 +883,6 @@ mod tests {
         check(&open(), total, "after the second restart");
     }
 
-    /// A checkpoint is due by volume at half a delta so that a statement of a
-    /// few thousand rows still fits behind it. On a small page cache the WAL
-    /// references such a delta is proven from did not: they were kept within
-    /// a byte budget of about 4,300 rows, the collection's were dropped past
-    /// it, and the next checkpoint copied the whole table.
-    /// ALTER TABLE ADD COLUMN moves the identity of every index of the
-    /// table, and after a restart the published trees still carry the old
-    /// one. Every row keeps its key under the new identity: the next
-    /// checkpoint applies its delta to those trees and publishes them under
-    /// it, instead of copying the table inside the writers' wait.
     #[test]
     fn a_checkpoint_after_add_column_and_a_restart_leaves_a_delta() {
         use crate::storage::unified::store::{
@@ -1060,8 +962,6 @@ mod tests {
             count(&runtime, "org = 'org-7'"),
             ((0..rows).filter(|id| id % 50 == 7 && *id >= 20).count()).to_string()
         );
-        // The trees are published under the current identity: another
-        // checkpoint and another restart keep them, still as deltas.
         runtime
             .execute_query("UPDATE altered SET org = 'again' WHERE id < 5")
             .unwrap();
@@ -1117,8 +1017,6 @@ mod tests {
         runtime.checkpoint().unwrap();
         take_republished_collections();
 
-        // One statement, so no checkpoint by volume comes before its rows.
-        // An update journals the version it replaces and the one it writes.
         let statement = CHECKPOINT_MUTATIONS_MAX * 3 / 8;
         runtime
             .execute_query(&format!(
@@ -1143,11 +1041,6 @@ mod tests {
         );
     }
 
-    /// A copy is staged in durable batches so that other statements commit
-    /// between them. A checkpoint taken by a caller that holds the publication
-    /// lock, as one taken at the start of a statement does, leaves them no
-    /// gap: it copies the collection itself, which is the same wait and many
-    /// times shorter.
     #[test]
     fn a_checkpoint_under_the_publication_lock_does_not_stage_a_copy() {
         use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
@@ -1176,8 +1069,6 @@ mod tests {
                 .unwrap();
         }
         runtime.checkpoint().unwrap();
-        // More rows in one statement than a delta takes (an update journals
-        // two versions a row): a copy either way.
         let rows = CHECKPOINT_MUTATIONS_MAX / 2 + 256;
         let outgrow = |payload: &str| {
             take_republished_collections();
@@ -1217,8 +1108,6 @@ mod tests {
         );
     }
 
-    /// A table no checkpoint has seen is written whole by its first one, with
-    /// every writer waiting, however much was loaded into it meanwhile.
     #[test]
     fn a_new_table_is_first_published_by_volume_once_it_is_large() {
         use crate::storage::unified::store::{
@@ -1265,8 +1154,6 @@ mod tests {
             "no checkpoint published the table once it was large"
         );
 
-        // From here on it is a table with a base: the rest of the load goes
-        // out in deltas.
         take_republished_collections();
         load(large + 2_000, 2 * large);
         runtime.checkpoint().unwrap();
@@ -1284,9 +1171,6 @@ mod tests {
         );
     }
 
-    /// A checkpoint is due by volume before a statement, not between the
-    /// chunks of one: an UPDATE of 24,000 rows took 24 s instead of 10.6,
-    /// with every other writer waiting through six checkpoints inside it.
     #[test]
     fn a_statement_does_not_checkpoint_by_volume_between_its_own_chunks() {
         use crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS;
@@ -1339,9 +1223,6 @@ mod tests {
         );
     }
 
-    /// A checkpoint by volume is one the store can take at a later statement.
-    /// Taken while a scan held the table it could not write a delta, and
-    /// copied the table with every writer waiting.
     #[test]
     fn a_checkpoint_by_volume_is_not_taken_while_a_reader_holds_the_table() {
         use crate::storage::unified::store::{
@@ -1389,7 +1270,6 @@ mod tests {
                 .collect()
         };
 
-        // What a scan holds for as long as it runs.
         let reader = runtime
             .inner
             .db
@@ -1425,9 +1305,6 @@ mod tests {
         );
     }
 
-    /// On a table too large to copy in a delta's time the same statement does
-    /// take its deltas between chunks: leaving it to the next checkpoint held
-    /// every writer for 8.3 seconds while 172,800 rows were copied.
     #[test]
     fn a_statement_on_a_table_too_large_to_copy_checkpoints_between_its_chunks() {
         use crate::storage::unified::store::{
@@ -1464,7 +1341,6 @@ mod tests {
                 .checkpoints_completed
         };
         let before = checkpoints();
-        // More rows than one delta takes: an update journals two versions a row.
         let changed = runtime
             .execute_query("UPDATE wide SET grp = 1 WHERE id < 7000")
             .unwrap()
@@ -1517,11 +1393,6 @@ mod tests {
             result.result.records[0].get("n").unwrap().display_string()
         };
 
-        // Four hundred rows of one table and a hundred of another, updated
-        // and deleted. Meanwhile somebody else changes other rows of one of
-        // them, and an index is built on the other, which counts as a change
-        // that nobody listed: the commit asks the versions it replaced who
-        // came after them, and reads neither table for others.
         set_current_connection_id(41);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -1558,8 +1429,6 @@ mod tests {
             "100"
         );
 
-        // A row another transaction changed and committed after this one
-        // began still fails the commit, whichever of the two wrote it first.
         set_current_connection_id(43);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -1589,10 +1458,6 @@ mod tests {
         assert_eq!(count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 8"), "0");
     }
 
-    /// Two transactions change the same row, each finding it in another way.
-    /// The second one is refused, whether or not the list of closed versions
-    /// can tell its commit about the first and whether or not the versions are
-    /// still in memory.
     #[test]
     fn the_second_writer_of_a_row_is_refused_whatever_way_it_found_it() {
         use crate::runtime::mvcc::set_current_connection_id;
@@ -1630,15 +1495,11 @@ mod tests {
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Between {
             Nothing,
-            /// Counts as a change that nobody listed.
             IndexBuilt,
             Checkpoint,
-            /// The list is full and knows nothing any more.
             ManyRows,
-            /// What a server that was a replica does: it never uses the list.
             Replayed,
         }
-        // The primary key, another index, and a read of the whole table.
         let ways = |row: usize| {
             [
                 format!("id = {row}"),
@@ -1664,9 +1525,6 @@ mod tests {
             }
             for first_way in 0..3 {
                 for second_way in 0..3 {
-                    // The first writer is a statement without a transaction, a
-                    // transaction that ends before the second one writes, or
-                    // one that ends after it.
                     for first in ["statement", "delete", "ended", "open"] {
                         row += 1;
                         let case = format!(
@@ -1741,10 +1599,6 @@ mod tests {
         assert!(commits > 0, "no second writer came as far as its COMMIT");
     }
 
-    /// On a server with a memory limit, a checkpoint writes the old versions of
-    /// changed rows to the disk and gives their memory back. A COMMIT that has
-    /// to find out whether one of them was a version of its own rows used to
-    /// walk the table for that, once for each COMMIT.
     #[test]
     fn a_commit_needs_no_walk_when_old_versions_left_the_memory() {
         use crate::runtime::mvcc::set_current_connection_id;
@@ -1771,9 +1625,6 @@ mod tests {
 
         let before = runtime.snapshot_manager().fresh_read_snapshot();
         on(61, "BEGIN");
-        // Every way in which somebody else closes versions. The transaction has
-        // not written yet: a checkpoint keeps the changed rows of a table in
-        // memory while one of its writers is open.
         for change in [
             "UPDATE pairs SET n = 2 WHERE id = 100",
             "UPDATE pairs SET n = 2 WHERE id > 100 AND id < 120",
@@ -1855,7 +1706,6 @@ mod tests {
                 .filter(|collection| collection.starts_with("wide:"))
                 .collect::<Vec<_>>()
         };
-        // Every row by a walk of the table, and every group by its index.
         let check = |runtime: &RedDBRuntime, model: &BTreeMap<i64, i64>, phase: &str| {
             let integer = |value: Option<&reddb_types::Value>| match value {
                 Some(reddb_types::Value::Integer(n)) => *n,
@@ -1903,8 +1753,6 @@ mod tests {
             }
         };
 
-        // A transaction updates and deletes rows and stays open across two
-        // checkpoints, while another connection changes other rows.
         set_current_connection_id(51);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -1957,7 +1805,6 @@ mod tests {
         );
         check(&runtime, &model, "committed");
 
-        // The same with a transaction that rolls back.
         set_current_connection_id(53);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -2015,8 +1862,6 @@ mod tests {
         runtime
     }
 
-    /// The rows of group `grp` by a walk of the table, by its index, and the
-    /// group of row `id` by its key.
     fn groups_by_walk_index_and_key(
         runtime: &RedDBRuntime,
         grp: i64,
@@ -2053,9 +1898,6 @@ mod tests {
         use crate::runtime::mvcc::set_current_connection_id;
         let directory = tempfile::tempdir().unwrap();
         let runtime = deferral_runtime(&directory);
-        // The table's first checkpoints run while a transaction has rows of
-        // it open: it gets no base until they are published. Its 800
-        // deferred versions are few enough for the checkpoint to list them.
         set_current_connection_id(81);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -2084,17 +1926,11 @@ mod tests {
         runtime.checkpoint().unwrap();
         assert_eq!(
             groups_by_walk_index_and_key(&runtime, 3, 5000),
-            // 1,200 rows of group 3, less the 80 the transaction moved to 7,
-            // and row 5000.
             (1121, 1121, Some("3".to_string())),
             "the other connection's rows"
         );
     }
 
-    /// A process killed while it writes the WAL during a checkpoint leaves the
-    /// file ending inside a frame: an ownership record, a page image the
-    /// checkpoint captured before overwriting a page, or a commit batch. The
-    /// store must open with every committed row, the checkpoint undone.
     #[test]
     fn a_checkpoint_whose_wal_write_is_torn_leaves_a_store_that_opens() {
         const CHILD_PATH: &str = "REDDB_TEST_TORN_CHECKPOINT_WAL_PATH";
@@ -2142,8 +1978,6 @@ mod tests {
                     .unwrap();
             }
             runtime.checkpoint().unwrap();
-            // Changes spread over the published pages, so the next checkpoint
-            // captures their images before it overwrites them.
             runtime
                 .execute_query("UPDATE torn SET v = 'changed' WHERE id % 7 = 0")
                 .unwrap();
@@ -2154,8 +1988,6 @@ mod tests {
                 ))
                 .unwrap();
             let bytes = std::env::var(CHILD_BYTES).unwrap().parse().unwrap();
-            // The checkpoint's WAL writes stop `bytes` into it, as a process
-            // killed in the middle of a write would leave the file.
             runtime.db().store().test_fail_wal_flush_after(bytes);
             let outcome = runtime.checkpoint();
             eprintln!("TORN checkpoint after {bytes} bytes: {outcome:?}");
@@ -2183,7 +2015,6 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&child.stderr)
             );
-            // The kind of frame the file ends inside.
             let wal = reddb_file::layout::unified_wal_path(&path);
             let mut records = crate::storage::wal::WalReader::open(&wal).unwrap().iter();
             for record in records.by_ref() {
@@ -2227,7 +2058,6 @@ mod tests {
             let reopened = open(&path);
             assert_eq!(count(&reopened), "2050", "reopened after {bytes} bytes");
         }
-        // The offsets reach into the page images of the checkpoint.
         assert!(
             torn_kinds.contains(&(reddb_file::MainWalRecordType::FullPageImage as u8)),
             "no tear landed in a page image: {torn_kinds:?}"
@@ -2269,7 +2099,6 @@ mod tests {
         take_republished_collections();
         load(large, large + 500);
 
-        // What a scan holds, for longer than a delta waits with writers held.
         let reader = runtime
             .inner
             .db
@@ -2312,10 +2141,6 @@ mod tests {
     const CRASH_CHILD: &str = "REDDB_CRASH_BEFORE_CHECKPOINT_PATH";
     const CRASH_TEST: &str = "runtime::mvcc_maintenance::tests::the_first_checkpoint_after_a_crash_writes_the_replayed_rows_not_the_table";
 
-    /// Recovery kept the image of at most 1,024 replayed rows of a table, and
-    /// a delta needs every changed row's WAL record: past that the first
-    /// checkpoint after a crash copied the whole table, 17 seconds for
-    /// 110,000 rows with the statement that asked for it waiting.
     #[test]
     fn the_first_checkpoint_after_a_crash_writes_the_replayed_rows_not_the_table() {
         use crate::storage::unified::store::take_republished_collections;
@@ -2353,14 +2178,10 @@ mod tests {
                 .display_string()
         };
         if let Some(path) = std::env::var_os(CRASH_CHILD) {
-            // The process dies with these rows in the WAL only.
             let runtime = open(std::path::Path::new(&path));
             insert(&runtime, 6_000, 8_000);
             std::process::exit(0);
         }
-        // The second crash also tears the last frame, as a kill in the middle
-        // of an append does: recovery cuts it off, which starts a new WAL
-        // generation, and the rows replayed before the cut are still proven.
         for torn in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("crashed.rdb");
@@ -2391,7 +2212,6 @@ mod tests {
             let rows = {
                 let runtime = open(&path);
                 let rows = count(&runtime);
-                // The torn frame is the last statement, 500 rows.
                 assert_eq!(rows, if torn { "7500" } else { "8000" });
                 take_republished_collections();
                 runtime.checkpoint().unwrap();
@@ -2423,16 +2243,12 @@ mod tests {
                 .with_bounded_disk_residency(true),
         )
         .unwrap();
-        // Scheduling is part of this fixture: no sleeps or races against the
-        // periodic worker. Every cycle drives the same bounded production GC.
         drop(runtime.background_tasks.take());
         runtime
             .execute_query("CREATE TABLE churn_rows (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();
         let payload = |generation: usize, id: usize| {
             let mut state = (generation * 32 + id) as u64 + 1;
-            // Exercise small inline, near-inline and overflow values in every
-            // fixed cycle without making CI depend on bulk-throughput speed.
             let bytes = [180, 4 * 1024, 64 * 1024][id % 3];
             (0..bytes)
                 .map(|_| {
@@ -2471,8 +2287,6 @@ mod tests {
                     ))
                     .unwrap();
             }
-            // Force the regression's hard case: obsolete versions are cold,
-            // and the cleanup must find them without a resident-only scan.
             runtime.checkpoint().unwrap();
             let store = runtime.db().store();
             let mut cursor = store.mvcc_reclaim_cursor("churn_rows".into()).unwrap();
@@ -2550,9 +2364,6 @@ mod tests {
         }
     }
 
-    /// #2895: heartbeat-style `UPDATE ... WHERE id = $1` on a TEXT primary
-    /// key must not retain every superseded version, and the primary-key
-    /// lookup and a full scan must agree on exactly one live row.
     #[test]
     fn repeated_pk_updates_reclaim_superseded_versions() {
         use reddb_types::Value;
@@ -2569,8 +2380,6 @@ mod tests {
             runtime
         };
         let mut runtime = open();
-        // Control stores create their schema through applied migrations,
-        // and every applied migration records a VCS commit.
         runtime
             .execute_query(
                 "CREATE MIGRATION heartbeats_v1 AS CREATE TABLE heartbeats \
@@ -2604,7 +2413,6 @@ mod tests {
                 .parse::<usize>()
                 .unwrap()
         };
-        // Drive the same paced collector the maintenance thread runs.
         let collect = |runtime: &RedDBRuntime| {
             for _ in 0..16 {
                 runtime.try_reclaim_history_tick();
@@ -2629,7 +2437,6 @@ mod tests {
                 collect(&runtime);
             }
             if generation == UPDATES / 2 {
-                // Restarts rehydrate persisted commit horizons.
                 drop(runtime);
                 runtime = open();
             }
@@ -2685,11 +2492,6 @@ mod tests {
         assert_eq!(scan.result.records.len(), 1, "full scan after reopen");
     }
 
-    /// #2895: a VCS commit pin protects only history that `AS OF` can read.
-    /// Open snapshots still protect every collection.
-    /// #2895: after heavy churn of one key, an indexed `WHERE id = $1` reads
-    /// O(1) entries instead of every retained version, and EXPLAIN does not
-    /// estimate the whole collection for the seek.
     #[test]
     fn indexed_pk_lookup_stays_bounded_under_update_churn() {
         use crate::storage::{EntityId, StoreError};
@@ -3306,7 +3108,6 @@ mod tests {
                         ))
                         .expect("seed register");
                 }
-                // Seed a range cursor row via deferred WAL capture + enqueue_deferred_store_wal_actions.
                 let store = runtime.db().store();
                 {
                     let _pub = store.vault_publication_lock.lock();
@@ -3337,8 +3138,6 @@ mod tests {
                 runtime.checkpoint().expect("baseline checkpoint");
                 let _ = take_republished_collections();
 
-                // Hammer 12 registers with 1,200 ON CONFLICT DO UPDATEs + interleaved
-                // in-place `stage_range_cursor` updates.
                 for round in 1..=100i64 {
                     for reg in 1..=12i64 {
                         runtime
@@ -3375,8 +3174,6 @@ mod tests {
                     }
                 }
 
-                // Reclaim burst in Cluster profile must shrink dead MVCC history
-                // down to the 12 live registers while preserving any active snapshot.
                 let (pinned_snap, pinned_guard) =
                     runtime.snapshot_manager().fresh_retained_snapshot();
                 let _ = pinned_snap;
@@ -3401,7 +3198,6 @@ mod tests {
                     "expected pre-pin dead versions reclaimed while keeping 24 pinned+live rows, got {count_while_pinned}"
                 );
 
-                // Drop the pinned snapshot: remaining 12 superseded versions reclaim cleanly.
                 drop(pinned_guard);
                 for _ in 0..8 {
                     runtime.try_reclaim_history_burst();
@@ -3429,7 +3225,6 @@ mod tests {
                 drop(store);
                 drop(runtime);
 
-                // Verify durability after cold reopen.
                 let mut reopened = RedDBRuntime::with_options(options).expect("reopen");
                 drop(reopened.background_tasks.take());
                 let res = reopened

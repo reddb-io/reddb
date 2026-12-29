@@ -1,17 +1,3 @@
-//! RedWire — RedDB's binary TCP / TLS wire protocol with auth
-//! handshake, multiplex, compression, and version negotiation.
-//!
-//! See `.red/adr/0001-redwire-tcp-protocol.md`. The protocol is
-//! gated on a `0xFE` startup magic byte so the listener can share
-//! a port with HTTP and gRPC behind the service router.
-//!
-//! Layered API:
-//!   - `frame`  — frame struct + MessageKind + flags
-//!   - `codec`  — encode/decode (16-byte header + payload)
-//!   - `auth`   — handshake state machine
-//!   - `session` — per-connection dispatch loop
-//!   - `listener` — TCP / TLS / Unix accept
-
 pub mod auth;
 pub mod input_stream;
 pub mod listener;

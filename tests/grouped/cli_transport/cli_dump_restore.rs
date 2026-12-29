@@ -1,6 +1,3 @@
-//! `red dump` and `red restore` through the real binary. Every command is its
-//! own process, so the rows are on disk when `red dump` opens the database.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -62,7 +59,6 @@ fn dump(database: &Path, output: &Path, args: &[&str]) -> Output {
     red("dump", database, &[&["-o", output][..], args].concat())
 }
 
-/// The exported rows, without the settings of the database.
 fn lines(dump: &Path) -> Vec<Value> {
     fs::read_to_string(dump)
         .expect("dump")
@@ -120,9 +116,6 @@ fn b321_dump_and_restore_keep_the_current_rows_of_every_exported_model() {
     }
 }
 
-/// An owner that got lost here would lock the tenant out of its own tables.
-/// `red restore` makes `by_row` and `by_key` with their first row, after it has
-/// read who made them.
 #[test]
 fn a_restored_collection_belongs_to_the_tenant_that_made_it() {
     use reddb::runtime::mvcc::{clear_current_tenant, set_current_tenant};
@@ -165,7 +158,6 @@ fn a_restored_collection_belongs_to_the_tenant_that_made_it() {
             value.and_then(|value| value.as_text().map(str::to_string))
         };
         let contract = db.collection_contract(name).expect(name);
-        // It counts only with the time of the restored collection.
         let record = format!("{} acme", contract.created_at_unix_ms);
         let created = format!("collection_tenants.red.created.{name}");
         assert_eq!(stored(created), Some(record), "{name}");
@@ -196,7 +188,6 @@ fn b321_dump_and_restore_keep_the_type_of_every_column() {
         ("MONEY", "'USD 12.50'"),
         ("TEMPERATURE", "'20 C'"),
         ("ENUM('new','done')", "'done'"),
-        // A 32-bit float can't hold 16777217.
         ("INTEGER[]", "[16777217, 2]"),
         ("TEXT[]", "['a', 'b']"),
         ("KEYREF", "'settings:color'"),
@@ -305,7 +296,6 @@ fn definitions(dump: &Path) -> Value {
         .expect("definitions")
 }
 
-/// The same dump with other definitions, or with none.
 fn with_definitions(dump: &Path, output: &Path, definitions: Option<&Value>) {
     let mut lines = String::new();
     for line in fs::read_to_string(dump).expect("dump").lines() {
@@ -338,7 +328,6 @@ fn b510_restore_makes_the_tables_that_the_dump_describes() {
             "INSERT INTO parents (name) VALUES ('one'), ('two'), ('three')",
             "UPDATE parents SET up = 3 WHERE id = 1",
             "DELETE FROM parents WHERE id = 2",
-            // Its name comes before the one of its parent.
             "CREATE TABLE children (id INT GENERATED ALWAYS AS IDENTITY, parent INT, made DATE \
              DEFAULT '2026-01-02', size INT CHECK (size > 0), code TEXT, \
              CONSTRAINT parent_key FOREIGN KEY (parent) REFERENCES parents (id) ON DELETE CASCADE)",
@@ -412,7 +401,6 @@ fn b510_restore_makes_the_tables_that_the_dump_describes() {
     }
 }
 
-/// The guide removes the settings and the vault with `grep`.
 #[test]
 fn b510_a_dump_without_its_settings_still_has_the_definitions() {
     let fixture = Fixture::new();
@@ -543,8 +531,6 @@ fn b510_rows_keep_their_expiry_time() {
         assert_eq!(of(&again, collection), of(&file, collection));
     }
 
-    // One row of `short` expired after the dump, one never expires, and one
-    // expires soon.
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("time")
@@ -622,10 +608,8 @@ fn b615_a_hypertable_keeps_its_kind_and_its_lifetime() {
     }
     let again = fixture.path("again.jsonl");
     assert!(dump(&restored, &again, &[]).status.success());
-    // The lifetime of a row doesn't start again.
     assert_eq!(expiry(&again), expiry(&file));
 
-    // Under another name, and only the row that has not expired since the dump.
     let one = fixture.path("one.jsonl");
     let output = dump(&source, &one, &["--collection", "readings"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -706,14 +690,12 @@ fn b510_restore_writes_nothing_without_a_usable_definition() {
     }
 
     with_definitions(&file, &edited, None);
-    // Earlier versions write no definitions. Such a dump is imported as before.
     for (number, flags) in [vec![], vec!["--without-definitions"]].iter().enumerate() {
         let target = fixture.path(&format!("untyped{number}.rdb"));
         let output = restore(&target, &edited, flags);
         let text = stderr(&output);
         assert!(output.status.success(), "{text}");
         assert_eq!(rows(&target, "SELECT id FROM notes").len(), 1);
-        // The last line, so that nobody misses it.
         let last = text.lines().last().unwrap_or_default();
         assert_eq!(
             last.contains("has no table definitions")
@@ -762,7 +744,6 @@ fn b510_restore_keeps_an_existing_table_and_asks_for_its_protections() {
     let output = restore(&target, &file, &["--without-definitions"]);
     assert!(output.status.success(), "{}", stderr(&output));
 
-    // The protections are there, and the rest differs.
     let target = fixture.path("protected.rdb");
     run(
         &target,
@@ -904,15 +885,12 @@ fn b510_restore_leaves_secrets_empty_and_names_them() {
             assert!(!message.contains("are `***`"), "{message}");
             assert_eq!(keys.len(), 1);
         } else {
-            // Nothing tells an old secret in these places from a text.
             assert!(message.contains("4 value(s) in this dump are `***`"));
             assert_eq!(keys.len(), 2);
         }
     }
 }
 
-/// Before v1.62.26, a `VECTOR(n)` column accepted vectors of every length. A
-/// restore must not lose those rows.
 #[test]
 fn b545_restore_keeps_rows_with_a_vector_of_another_length() {
     let fixture = Fixture::new();
@@ -955,7 +933,6 @@ fn b545_restore_keeps_rows_with_a_vector_of_another_length() {
             && text.contains("VECTOR(2)"),
         "{text}"
     );
-    // `red query` shows only the length of a vector, a dump has its values.
     let stored = |database: &Path, name: &str| -> Vec<(u64, String, Value)> {
         let file = fixture.path(name);
         assert!(dump(database, &file, &[]).status.success());
@@ -979,7 +956,6 @@ fn b545_restore_keeps_rows_with_a_vector_of_another_length() {
     for (row, vector) in restored.iter().zip(&vectors) {
         assert_eq!(&row.2, vector, "{row:?}");
     }
-    // These rows can still change, and can be dumped and restored again.
     run(&target, &["UPDATE kb SET note = 'changed' WHERE id = 2"]);
     let again = fixture.path("again.jsonl");
     assert!(dump(&target, &again, &[]).status.success());
@@ -989,8 +965,6 @@ fn b545_restore_keeps_rows_with_a_vector_of_another_length() {
     assert_eq!(changed[1], (2, "changed".to_string(), vectors[1].clone()));
 }
 
-/// Such a number is the object `{"$decimal": "..."}` in an answer. In a dump
-/// that object would take its place (B-1199).
 #[test]
 fn b1199_numbers_with_many_digits_stay_numbers() {
     let fixture = Fixture::new();

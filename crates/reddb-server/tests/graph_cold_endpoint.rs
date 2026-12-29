@@ -1,6 +1,3 @@
-//! An edge may name its nodes by label. After a checkpoint a node may be only
-//! on disk, and its label must still find it.
-
 use reddb_server::storage::profile::StorageDeployPreset;
 use reddb_server::{RedDBOptions, RedDBRuntime, ReplicationConfig};
 
@@ -15,8 +12,6 @@ fn open(path: &std::path::Path) -> RedDBRuntime {
     .expect("open")
 }
 
-/// A primary keeps every row in memory, and reads them from the file when it
-/// starts.
 fn open_primary(path: &std::path::Path) -> RedDBRuntime {
     RedDBRuntime::with_options(
         RedDBOptions::persistent(path)
@@ -46,7 +41,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
 }
 
-/// Stores the graph, closes the server and opens it again.
 fn restart(runtime: RedDBRuntime, path: &std::path::Path) -> RedDBRuntime {
     restart_with(runtime, path, open)
 }
@@ -61,7 +55,6 @@ fn restart_with(
     open(path)
 }
 
-/// The nodes a traversal reaches from `n_{from}`, itself included.
 fn reached(runtime: &RedDBRuntime, from: usize) -> usize {
     runtime
         .execute_query(&format!(
@@ -90,7 +83,6 @@ fn an_edge_finds_by_label_a_node_that_is_only_on_disk() {
             ))
             .expect("nodes");
     }
-    // Control: the nodes are in memory.
     connect(&runtime, 10);
     assert_eq!(reached(&runtime, 10), 2);
 
@@ -106,14 +98,11 @@ fn an_edge_finds_by_label_a_node_that_is_only_on_disk() {
     }
 }
 
-/// A label finds the same in memory, after a checkpoint and after a restart.
 #[test]
 fn a_label_gives_the_same_answer_from_the_file() {
     label_gives_the_same_answer(open);
 }
 
-/// It said that no node had the label, for every node written before the
-/// restart (B-976).
 #[test]
 fn a_label_gives_the_same_answer_after_a_restart_of_a_primary() {
     label_gives_the_same_answer(open_primary);
@@ -129,7 +118,6 @@ fn label_gives_the_same_answer(open: fn(&std::path::Path) -> RedDBRuntime) {
         "INSERT INTO g NODE (label, node_type) VALUES          ('hub', 'S'), ('once', 'S'), ('gone', 'S'), ('twice', 'S'), ('twice', 'S')",
     );
     run(&runtime, "DELETE FROM g WHERE label = 'gone'");
-    // A second version of the same node isn't a second node.
     run(
         &runtime,
         "UPDATE g NODES SET note = 'x' WHERE label = 'once'",
@@ -151,7 +139,6 @@ fn label_gives_the_same_answer(open: fn(&std::path::Path) -> RedDBRuntime) {
     check(&runtime, "after a checkpoint");
     runtime = restart_with(runtime, &path, open);
     check(&runtime, "after a restart");
-    // A node written since, next to those of the file.
     run(
         &runtime,
         "INSERT INTO g NODE (label, node_type) VALUES ('new', 'S')",
@@ -198,7 +185,6 @@ fn a_transaction_finds_nodes_of_the_file_and_its_own() {
     connect(&runtime, 1);
     run(&runtime, "ROLLBACK");
     assert_eq!(reached(&runtime, 1), 1);
-    // The node was never there (B-732), and its label is free.
     let error = edge(&runtime, "n_2", "hub").expect_err("rolled back");
     assert!(error.contains("no graph node"), "{error}");
 

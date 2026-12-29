@@ -1,5 +1,3 @@
-//! Ordered secondary pages for scalar and fixed-arity composite BTREE indexes.
-
 #[path = "subtree_summary.rs"]
 pub(crate) mod subtree_summary;
 
@@ -31,21 +29,12 @@ use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 
-// Every valid family tag is below 254. An unrepresentable key retains a
-// physical marker (`SCAN_REQUIRED`); the query then takes the existing
-// authoritative scan.
 const SCAN_REQUIRED: u8 = 255;
 
-/// Maximum base-table rows certified by a single per-root completeness scan.
 const COVERING_CERTIFY_MAX_BASE_ROWS: u64 = 1_000_000;
-/// Maximum dirty overlay touched rows admitted for covering streaming when
-/// elastic SQL projections are enabled (big-RAM mode).
 const COVERING_OVERLAY_MAX_TOUCHED_ELASTIC: usize = 1_024;
-/// Maximum dirty overlay touched rows admitted for covering streaming under
-/// tight memory when elastic SQL projections are unavailable.
 const COVERING_OVERLAY_MAX_TOUCHED_TIGHT: usize = 4_096;
 
-/// Atomic telemetry counters for existing covering BTREE ordered aggregation (`B-71b`).
 #[derive(Debug, Default)]
 pub(crate) struct CoveringBtreeAggCounters {
     pub(crate) hits: AtomicU64,
@@ -86,14 +75,9 @@ static COVERING_BTREE_AGG_COUNTERS: CoveringBtreeAggCounters = CoveringBtreeAggC
 
 static COVERING_BTREE_AGG_ENV_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-/// Environment variable enabling opt-in SQL execution of range numeric aggregates
-/// via the pure in-RAM covering BTREE adjunct subtree summary (`B-74b`).
-///
-/// Strictly **default-OFF** until explicitly opted in (`1` / `true` / `yes` / `on`).
 pub(crate) const ENABLE_BTREE_SUBTREE_SUMMARY_ENV: &str = "REDDB_BTREE_SUBTREE_SUMMARY";
 
 static BTREE_SUBTREE_SUMMARY_ENV_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-/// Override state: `0` = follow env (default OFF), `1` = force OFF, `2` = force ON.
 static BTREE_SUBTREE_SUMMARY_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
 #[inline]
@@ -302,8 +286,6 @@ pub(crate) fn covering_btree_agg_stats() -> CoveringBtreeAggStatsSnapshot {
     }
 }
 
-/// The key of a row: one value for each column of the index. A row without a
-/// column has `NULL` there, so every row has an entry.
 pub(super) struct BtreeProjection {
     uuid_columns: Arc<[String]>,
     columns: Vec<String>,
@@ -338,7 +320,6 @@ impl BtreeProjection {
         Ok(output[..length].to_vec())
     }
 
-    /// The length of the key, and whether the row lacks one of the columns.
     pub(super) fn project_row(
         &self,
         entity: &UnifiedEntity,
@@ -375,7 +356,6 @@ impl BtreeProjection {
                     } else if row.columns.is_empty() {
                         None
                     } else {
-                        // Nobody knows which value belongs to which column.
                         output[0] = SCAN_REQUIRED;
                         return Ok(Some((1, true)));
                     }
@@ -416,8 +396,6 @@ impl SecondaryIndexProjector for BtreeProjection {
     }
 }
 
-/// The definition a BTREE tree is published under: encoding, uniqueness, the
-/// indexed columns and the collection schema the projection read them with.
 fn ordered_identity(
     index: &RegisteredIndex,
     schema: Option<&[String]>,
@@ -433,14 +411,11 @@ fn ordered_identity(
         _ => b"runtime-btree-current-ordered-v3".as_slice(),
     });
     if is_document && index.columns.iter().any(|name| name == "id") {
-        // Older persisted Document(id) trees omitted documents without a JSON `"id"` key.
         digest.update(b"doc-logical-id-v1");
     }
     if every_row {
-        // Trees without this mark have no entry for a row that lacks a column.
         digest.update(b"every-row-v1");
     }
-    // Legacy ordered roots distinguished TEXT from UUID. Bind the indexed UUID positions.
     for (position, name) in index.columns.iter().enumerate() {
         if uuid_columns.contains(name) {
             digest.update(b"uuid-16");
@@ -465,33 +440,19 @@ pub(super) struct RuntimeBtreeIndex {
     runtime: Weak<RuntimeInner>,
     pub(super) collection: String,
     pub(super) name: String,
-    /// Of a tree with an entry for every row.
     pub(super) identity: SecondaryIndexIdentity,
-    /// Set while the tree on disk is an older one, which has no entry for a
-    /// row that lacks a column.
     pub(super) old_entries: parking_lot::RwLock<Option<Arc<OldEntries>>>,
     pub(super) projection: Arc<BtreeProjection>,
     overlay: parking_lot::RwLock<OverlayBtree>,
-    /// Bumped before a checkpoint retires the overlay for the index it
-    /// published. A range read without the publication lock checks it around
-    /// its reads of the tree and the overlay: unchanged, they belong together.
     generation: AtomicU64,
-    /// Cached Pigeonhole base-completeness certificate `(index_root, data_root, complete)`
-    /// proving that 100% of entities in the immutable published `data_root` emitted
-    /// a valid non-`SCAN_REQUIRED` posting in `index_root` (`B-71b`).
     certified_complete_root: parking_lot::RwLock<Option<(u32, u32, bool)>>,
     equality_proof: parking_lot::RwLock<Option<EqualityProof>>,
-    /// Strictly in-RAM opt-in adjunct subtree aggregation summary (`B-74a`).
-    /// `None` by default (`0 B` overhead until explicitly attached). Never persisted.
     subtree_summary: parking_lot::Mutex<Option<subtree_summary::SubtreeSummaryTree>>,
     ends_in_vain: parking_lot::Mutex<ordered_end::EndsInVain>,
 }
 
-/// Attempts of a range read without the publication lock before it takes it.
 const UNFENCED_ATTEMPTS: usize = 3;
 
-/// Private to one range attempt. Keep the memory charge until the executor
-/// has projected the validated rows. Larger ranges retain only the usual IDs.
 pub(super) struct ValidatedRangeRows {
     pub(super) rows: Vec<UnifiedEntity>,
     limit_bytes: usize,
@@ -501,61 +462,35 @@ pub(super) struct ValidatedRangeRows {
 const RANGE_REUSE_BYTES: usize = 64 * 1024;
 const DOCUMENT_RANGE_REUSE_BYTES: usize = 512 * 1024;
 
-/// A page may open several disjoint ranges. Count physical postings before
-/// suppressing old base versions and charge the entire last group of equal keys.
 struct PostingBudget {
     limit: usize,
     spent: usize,
 }
 
-/// What a range read without the publication lock found.
 enum Unfenced {
-    /// The answer the fenced read gives too: the rows, or `None` when the
-    /// index cannot answer this range.
     Done(Option<Vec<EntityId>>),
-    /// A checkpoint retired the overlay during the reads: try again.
     Retry,
-    /// Only the fenced read can answer.
     Fenced,
 }
 
 #[derive(Default)]
 struct OverlayBtree {
-    // A plan hint only. Even a fingerprint collision can only select the SQL scan.
     last_broad_range: AtomicU64,
     postings: BTreeMap<Vec<u8>, BTreeSet<EntityId>>,
     scan_required: BTreeSet<EntityId>,
     revision: u64,
     touched: std::collections::HashMap<EntityId, (u64, Option<Vec<u8>>)>,
-    /// Bounded circular delta ring (`1,024` entries, ~8 KiB lazily allocated on
-    /// first write) recording modified `EntityId`s for O(Δ) repair-on-read (`B-74a`).
     delta_ring: subtree_summary::OverlayDeltaRing,
-    /// First-touch pre-image relative to the immutable published `base_root`
-    /// for each dirty `EntityId` in the current generation (`B-74a`).
     base_prior_keys: std::collections::HashMap<EntityId, subtree_summary::BasePriorKey>,
-    /// Bytes held, kept current by every change: memory accounting asks on
-    /// every statement and must not walk the overlay to answer.
     bytes: usize,
-    /// No checkpoint has retired an entry since this overlay read every row
-    /// of a collection without rows on disk, so it has an entry for each row.
     holds_every_row: bool,
 }
 
-/// A range read through the index admits at most one row in this many of the
-/// collection, and never fewer than [`RANGE_CANDIDATES_MIN`]. It bounds the
-/// reads that hold the publication lock, and those whose statement stops a
-/// walk of the collection early, at its `LIMIT`.
 const RANGE_SELECTIVITY: usize = 32;
 const RANGE_CANDIDATES_MIN: usize = 64;
-/// The same bound for a statement that needs every matching row and holds no
-/// lock while it reads them. A candidate costs two to three times what the
-/// same row costs a walk of the collection, so the index wins up to a third
-/// of the rows; candidates on cold pages cost more.
 const WIDE_RANGE_SELECTIVITY: usize = 5;
-/// The IDs of a wide range stay in memory: 1.6 MB, however large the table.
 const WIDE_RANGE_CANDIDATES_MAX: usize = 200_000;
 
-/// The candidates one range read admits.
 fn candidates_max(rows: usize, wide: bool) -> usize {
     let narrow = (rows / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
     if wide {
@@ -565,7 +500,6 @@ fn candidates_max(rows: usize, wide: bool) -> usize {
     }
 }
 
-/// Accounting weights of the overlay's entries.
 const OVERLAY_POSTING_BYTES: usize = 96;
 const OVERLAY_ROW_BYTES: usize = 48;
 const OVERLAY_REVISION_BYTES: usize = std::mem::size_of::<u64>();
@@ -687,8 +621,6 @@ impl OverlayBtree {
         self.touched.insert(id, (self.revision, key));
     }
 
-    /// Drop what the checkpoint at `cut` published, but not the entries of
-    /// the rows it deferred: their postings were not published.
     fn retire_through(
         &mut self,
         cut: u64,
@@ -700,11 +632,9 @@ impl OverlayBtree {
             DeferredRows::Rows(rows) => Some(rows),
             DeferredRows::None => None,
         };
-        // A checkpoint of a table that never had a row retires nothing.
         self.holds_every_row &= self.touched.is_empty();
         if self.revision == cut && kept.is_none() {
             let holds_every_row = self.holds_every_row;
-            // Return the old allocations for destruction outside the publication lock.
             return Some(std::mem::replace(
                 self,
                 Self {
@@ -719,8 +649,6 @@ impl OverlayBtree {
         let mut touched = std::mem::take(&mut self.touched);
         touched.retain(|id, (revision, key)| {
             if *revision > cut {
-                // An earlier `<= cut` write to `id` may have been published into
-                // the new base root, so its base pre-image is no longer proven.
                 let old_heap = if let Some(prior) = self.base_prior_keys.get_mut(id) {
                     let heap = prior.heap_bytes();
                     *prior = subtree_summary::BasePriorKey::Unknown;
@@ -734,8 +662,6 @@ impl OverlayBtree {
                 return true;
             }
             if kept.is_some_and(|rows| rows.contains(id)) {
-                // Deferred rows were NOT published into the new base root:
-                // preserve their original `base_prior_keys` intact!
                 return true;
             }
             self.release_touch(*id, key.as_deref());
@@ -750,7 +676,6 @@ impl OverlayBtree {
         (self.bytes + self.delta_ring.memory_bytes()) as u64
     }
 
-    /// The same total, recounted from the entries.
     #[cfg(test)]
     fn recounted_bytes(&self) -> u64 {
         let postings = self
@@ -785,12 +710,10 @@ struct Range {
     matched_columns: usize,
     order_start: usize,
     range_column: bool,
-    /// Positions of the columns that a row of this range may lack.
     may_lack: Vec<usize>,
 }
 
 impl Range {
-    /// False for bounds no key lies between, such as `BETWEEN 5 AND 3`.
     fn admits_a_key(&self) -> bool {
         admits_a_key(as_slices(&self.lower), as_slices(&self.upper))
     }
@@ -809,8 +732,6 @@ struct ScopedFamily {
 }
 
 impl ScopedFamily {
-    /// The keys under `prefix` whose value is of another family, which SQL may
-    /// convert. `NULL` is not among them: no comparison is true for it.
     fn others(&self) -> [(Vec<u8>, Bound<Vec<u8>>); 2] {
         let under = |family: u8| {
             let mut key = self.prefix.clone();
@@ -824,8 +745,6 @@ impl ScopedFamily {
         ]
     }
 
-    /// `Some(false)` for a key that a comparison never matches, `None` for one
-    /// that only SQL can compare.
     fn admits(&self, key: &[u8]) -> Option<bool> {
         let Some(rest) = key.strip_prefix(self.prefix.as_slice()) else {
             return Some(false);
@@ -838,8 +757,6 @@ impl ScopedFamily {
     }
 }
 
-// The shortest byte prefix strictly following a complete ordered key (or an
-// entire tuple-prefix block). None means the byte range has no finite upper end.
 fn successor(mut key: Vec<u8>) -> Option<Vec<u8>> {
     let position = key.iter().rposition(|byte| *byte != u8::MAX)?;
     key[position] += 1;
@@ -847,8 +764,6 @@ fn successor(mut key: Vec<u8>) -> Option<Vec<u8>> {
     Some(key)
 }
 
-/// Advance past one NUL-escaped byte sequence (`0x00 0xFF` = literal NUL,
-/// `0x00 0x00` = terminator) produced by `ordered_secondary_key::encode_ordered_key`.
 fn skip_escaped_ordered_bytes(key: &[u8], at: &mut usize) -> Option<()> {
     loop {
         let byte = *key.get(*at)?;
@@ -866,9 +781,6 @@ fn skip_escaped_ordered_bytes(key: &[u8], at: &mut usize) -> Option<()> {
     }
 }
 
-/// The bytes of the first `values` values of an ordered key across all 47
-/// durable `CanonicalKeyFamily` tags (`0..=46`). Returns `None` for
-/// `SCAN_REQUIRED` (`255`), unknown tags, or a truncated key.
 fn encoded_prefix_len(key: &[u8], values: usize) -> Option<usize> {
     let mut at = 0usize;
     for _ in 0..values {
@@ -896,10 +808,6 @@ fn encoded_prefix_len(key: &[u8], values: usize) -> Option<usize> {
     (at <= key.len()).then_some(at)
 }
 
-/// Family-scoped variant of [`bounds_below`] for skip-scan inner/outer bounds:
-/// clamps an unbounded lower bound to `[prefix, family]` (so NULLs with family
-/// tag `0` are skipped in O(log N)) and an unbounded upper bound to
-/// `Excluded([prefix, family + 1])`.
 fn bounds_below_typed(
     prefix: &[u8],
     range: &Range,
@@ -949,10 +857,6 @@ fn bounds_below_typed(
     Some((lower, upper))
 }
 
-/// Returns `true` if any live posting (published tree merged with overlay) under
-/// `prefix` carries a non-NULL family tag distinct from `family`.
-/// Family tag `0` (`Null`) is deliberately ignored so nullable columns remain
-/// eligible for skip scan without false mixed-family aborts.
 fn has_mixed_non_null_family_under(
     index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
     overlay: &OverlayBtree,
@@ -1010,9 +914,6 @@ fn has_mixed_non_null_family_under(
     Ok(false)
 }
 
-/// `range`, a range over one column, below `prefix`: the keys that begin
-/// with `prefix` and whose next value `range` admits. `has_suffix` when
-/// other columns follow that one in the key.
 fn bounds_below(
     prefix: &[u8],
     range: &Range,
@@ -1049,9 +950,6 @@ pub(crate) fn as_slices(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
     bound.as_ref().map(Vec::as_slice)
 }
 
-/// Visit the postings of `[lower, upper)` in key order: the published ones
-/// the overlay does not supersede, merged with the overlay's own, until
-/// `visit` returns false.
 fn admits_a_key(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
     match (lower, upper) {
         (Included(low), Included(high)) => low <= high,
@@ -1072,8 +970,6 @@ fn for_each_merged_posting(
     }
     let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
     let mut cursor = index.ordered_range(lower, upper)?;
-    // Clean post-checkpoint / post-reopen fast path: zero overlay merge and
-    // zero per-posting `Vec` allocation — consume borrowed scratch before advancing.
     if overlay.touched.is_empty() && overlay.postings.is_empty() {
         while let Some((length, entity_id)) = cursor.next_posting(&mut posting)? {
             if !visit(&posting[..length], entity_id)? {
@@ -1103,9 +999,6 @@ fn for_each_merged_posting(
         };
         if take_physical {
             let (length, entity_id) = physical.expect("physical posting is present");
-            // Consume-before-advance (`B-71b`): borrow `&posting[..length]` directly
-            // without allocating a per-posting `Vec`, and stop immediately if `visit`
-            // returns `false` without executing one extra cursor advance.
             if (!has_touched || !overlay.touched.contains_key(&entity_id))
                 && !visit(&posting[..length], entity_id)?
             {
@@ -1121,11 +1014,6 @@ fn for_each_merged_posting(
     }
 }
 
-// A bounded, iterative AND walk. Unsupported predicates remain residual SQL
-// checks; never extract a candidate restriction from inside an OR.
-/// The column and values of `column IN (v, …)`, or of a disjunction of
-/// equalities and `IN` lists over one column, which means the same list.
-/// `None` past `values_max` values or for any other disjunct.
 fn equality_disjunction(
     filter: &Filter,
     values_max: usize,
@@ -1194,32 +1082,20 @@ fn exact_prefix_bound(column: &str, filter: &Filter) -> Option<(Vec<u8>, bool)> 
             value,
         } if candidate == column => {
             let key = encode_bound(value)?;
-            // Equality can follow SQL coercion rules. Keep the existing
-            // conservative families until the remaining coercions (notably
-            // floating signed zero) have their own qualified ordered lookup.
             matches!(key[0], 2 | 3 | 4 | 6).then_some((key, true))
         }
         Filter::IsNull(FieldRef::TableColumn {
             column: candidate, ..
-        }) if candidate == column => {
-            // IS NULL is an exact family match: values from another family
-            // cannot compare equal through SQL coercion, so a mixed column
-            // does not force the authoritative scan fallback.
-            Some((encode_bound(&Value::Null)?, false))
-        }
+        }) if candidate == column => Some((encode_bound(&Value::Null)?, false)),
         _ => None,
     }
 }
 
-/// The family of a range that admits every value but NULL (`IS NOT NULL`):
-/// no SQL comparison is involved, so the values of any family qualify.
 const ANY_NON_NULL_FAMILY: u8 = u8::MAX;
 
 impl Range {
     fn from_filter(filter: &Filter) -> Option<(&str, Self)> {
         let (field, lower, upper, family) = match filter {
-            // NULL encodes with the lowest family tag (0): every other value
-            // sorts after it.
             Filter::IsNotNull(field) => (field, Included(vec![1]), Unbounded, ANY_NON_NULL_FAMILY),
             Filter::Between { field, low, high } => {
                 let low = encode_bound(low)?;
@@ -1234,7 +1110,6 @@ impl Range {
                 let key = encode_bound(value)?;
                 let family = key[0];
                 let (lower, upper) = match op {
-                    // No comparison is true for NULL, the lowest family.
                     CompareOp::Lt => (Included(vec![1]), Excluded(key)),
                     CompareOp::Le => (Included(vec![1]), Included(key)),
                     CompareOp::Gt => (Included(successor(key)?), Unbounded),
@@ -1245,8 +1120,6 @@ impl Range {
             }
             _ => return None,
         };
-        // Start with integral and text ranges. Other families keep the SQL scan
-        // until their coercions (including floating signed zero) are qualified.
         if !matches!(family, 2 | 3 | 4 | 6 | ANY_NON_NULL_FAMILY) {
             return None;
         }
@@ -1270,12 +1143,7 @@ impl Range {
         ))
     }
 
-    /// The part of this one-column range that `other`, a range over the same
-    /// column, also admits. Bounds of another family, and bounds that admit
-    /// nothing together, leave this range as it is: the complete filter is
-    /// applied to every candidate either way.
     fn narrowed_by(mut self, other: Self) -> Self {
-        // A comparison already excludes NULL: it is the narrower range.
         if self.families[0].family == ANY_NON_NULL_FAMILY {
             return other;
         }
@@ -1285,8 +1153,6 @@ impl Range {
         if self.families[0].family != other.families[0].family {
             return self;
         }
-        // Of two lower bounds the later one admits less, and at the same key
-        // the one that excludes it; upper bounds mirror that.
         let lower_rank = |bound: &std::ops::Bound<Vec<u8>>| match bound {
             Unbounded => None,
             Included(key) => Some((key.clone(), false)),
@@ -1354,8 +1220,6 @@ impl Range {
             exact_columns += 1;
         }
 
-        // `c >= x AND c < y` are two conditions on the range column: the
-        // rows of interest lie in both.
         let trailing_range = columns.get(exact_columns).and_then(|range_column| {
             leaves
                 .iter()
@@ -1367,7 +1231,6 @@ impl Range {
         });
         if let Some(mut range) = trailing_range {
             let family = range.families[0].family;
-            // Values of any family qualify for IS NOT NULL: nothing to scope.
             if family != ANY_NON_NULL_FAMILY {
                 families.push(ScopedFamily {
                     prefix: prefix.clone(),
@@ -1385,9 +1248,6 @@ impl Range {
             return Some(range);
         }
 
-        // A leading exact prefix is enough to seek a composite tree even when
-        // the remaining columns are used only for ordering. SQL execution
-        // still reapplies the complete filter to every returned candidate.
         may_lack.extend(exact_columns..columns.len());
         (exact_columns > 0).then(|| Self {
             lower: Included(prefix.clone()),
@@ -1400,9 +1260,6 @@ impl Range {
         })
     }
 
-    /// A row whose key is too long is filed under `SCAN_REQUIRED` alone, away
-    /// from its values. The families of the first column notice that entry. A
-    /// range that begins with `NULL` has no such family.
     fn may_miss_unfiled_rows(&self) -> bool {
         (self.matched_columns > 1 || self.may_lack.len() > 1)
             && self.families.iter().all(|scope| !scope.prefix.is_empty())
@@ -1445,30 +1302,14 @@ impl Range {
     }
 }
 
-/// PG 18/19 B-Tree Skip Scan plan over a fixed-arity composite [`RuntimeBtreeIndex`].
-///
-/// Handles queries that omit one or more leading/intermediate columns of a
-/// composite index (e.g. `(a, b)` with `WHERE b = ?` or `WHERE b BETWEEN ? AND ?`,
-/// `(a, b)` with `WHERE a BETWEEN ? AND ? AND b = ?`, `(a, b)` with
-/// `WHERE a IN (...) AND b = ?`, or `(a, b, c)` with `WHERE a = ? AND c = ?`).
 struct SkipRange {
-    /// Non-NULL family checks for exact leading prefix columns and any
-    /// constrained skipped column.
     prefix_families: Vec<ScopedFamily>,
-    /// Outer key segments to hop across for distinct `columns[..seek_col]` prefixes.
     outer_segments: Vec<(Bound<Vec<u8>>, Bound<Vec<u8>>)>,
-    /// Names of skipped leading/intermediate columns (for `EXPLAIN`).
     skipped_columns: Vec<String>,
-    /// Index of the trailing/inner column being sought under each distinct prefix.
     seek_col: usize,
-    /// One or more ranges on `columns[seek_col]` (single `=`/`IS NULL`/range, or
-    /// sorted deduped equality ranges for `IN (...)`).
     seek_ranges: Vec<Range>,
-    /// Whether `columns[seek_col]` needs non-NULL mixed-family verification.
     seek_require_family: bool,
-    /// True when more columns follow `seek_col` in the composite index key.
     seek_has_suffix: bool,
-    /// Positions of the columns that a row of this plan may lack.
     may_lack: Vec<usize>,
 }
 
@@ -1545,7 +1386,6 @@ impl SkipRange {
         }
         let leaves = conjuncts(filter)?;
 
-        // Match any leading exact-equality / IS NULL prefix `0..fixed_cols`.
         let mut fixed_prefix = Vec::new();
         let mut prefix_families = Vec::new();
         let mut fixed_cols = 0usize;
@@ -1572,14 +1412,10 @@ impl SkipRange {
             fixed_cols += 1;
         }
 
-        // Need at least one skipped column at `fixed_cols` and one seekable
-        // column strictly after it (`seek_col > fixed_cols`).
         if fixed_cols + 1 >= columns.len() {
             return None;
         }
 
-        // Optional constraint on the first skipped column (`columns[fixed_cols]`):
-        // e.g. `a BETWEEN 1 AND 5 AND b = 42` or `a IN ('us', 'eu') AND b = 42`.
         let skip_col_name = &columns[fixed_cols];
         let skip_col_range = leaves
             .iter()
@@ -1595,7 +1431,6 @@ impl SkipRange {
             None
         };
 
-        // Locate the earliest column after `fixed_cols` with a selective predicate.
         let mut chosen_seek: Option<(usize, Vec<Range>, bool)> = None;
         for (col_idx, seek_col_name) in columns.iter().enumerate().skip(fixed_cols + 1) {
             if let Some((key, require_family)) = leaves
@@ -1630,7 +1465,6 @@ impl SkipRange {
                 || *position == seek_col && seek_require_family)
         }));
 
-        // Build outer prefix segments covering all candidate prefixes up to `seek_col`.
         let outer_segments = if let Some(sr) = skip_col_range {
             let fam = sr.families[0].family;
             prefix_families.push(ScopedFamily {
@@ -1743,9 +1577,6 @@ impl RuntimeBtreeIndex {
         Ok(())
     }
 
-    /// The key of a row that was just stored. `fields` holds the values of the
-    /// row; without any it can't be told whether the row lacks the columns or
-    /// the caller doesn't know them, so the row itself answers.
     fn current_key(
         &self,
         entity_id: EntityId,
@@ -1777,10 +1608,6 @@ impl RuntimeBtreeIndex {
         Ok(length.map(|length| key[..length].to_vec()))
     }
 
-    /// Zero-clone columnar batch insert into this paged B-tree overlay (`B-35a`).
-    /// Acquires `self.overlay.write()` once for all rows instead of per row.
-    /// Returns `Ok(false)` only for dot-path projections that require nested
-    /// field snapshots.
     fn overlay_insert_columnar_batch(
         &self,
         ids: &[EntityId],
@@ -1849,7 +1676,6 @@ impl RuntimeBtreeIndex {
         Ok(())
     }
 
-    /// The key that a row had, from its values. Unknown without any.
     fn prior_key(
         &self,
         entity_id: EntityId,
@@ -1885,11 +1711,6 @@ impl RuntimeBtreeIndex {
         Ok(())
     }
 
-    /// `None` when this index cannot answer. `not_selective` is then set if
-    /// the only reason is that the range covers too much of the collection:
-    /// another index may bound the same statement by a different column. Any
-    /// other refusal means the statement needs the collection itself.
-    /// Rows of the collection, for the bound of a read through the index.
     fn collection_rows(&self) -> Option<usize> {
         let inner = self.runtime.upgrade()?;
         let runtime = RedDBRuntime {
@@ -1900,10 +1721,6 @@ impl RuntimeBtreeIndex {
         Some(manager.count())
     }
 
-    /// The published postings, read without the publication lock unless this
-    /// thread holds it (`fenced`). Until the first checkpoint there are none:
-    /// every row is in the overlay, and an empty tree stands for the rows on
-    /// disk. `None` when the collection must be read instead.
     fn postings(
         &self,
         store: &crate::storage::unified::UnifiedStore,
@@ -1965,8 +1782,6 @@ impl RuntimeBtreeIndex {
         mut reuse: Option<&mut Option<ValidatedRangeRows>>,
         mut budget: Option<&mut PostingBudget>,
     ) -> crate::RedDBResult<Option<HashCandidates>> {
-        // No key lies between the bounds: no row matches, and an ordered map
-        // refuses such a range.
         if !range.admits_a_key() {
             return Ok(Some(HashCandidates::owned(Vec::new(), Box::new(()))));
         }
@@ -2003,8 +1818,6 @@ impl RuntimeBtreeIndex {
                 {
                     limit = limit.saturating_mul(2).max(required_bytes).min(ceiling);
                 }
-                // Without the memory for a wide range the statement walks the
-                // collection, which also reports a row that can't be read.
                 Err(_) if wide => {
                     not_selective.set(true);
                     return Ok(None);
@@ -2014,10 +1827,6 @@ impl RuntimeBtreeIndex {
         }
     }
 
-    /// The walk of [`DistinctWalk`] under the publication fence: for each
-    /// group of `range` the first rows that its inner window admits.
-    /// `None` when the index cannot vouch for a group it skipped or for a
-    /// posting it read, or when the walk outgrows a range read's bound.
     #[allow(clippy::too_many_arguments)]
     fn distinct_walk(
         &self,
@@ -2030,9 +1839,6 @@ impl RuntimeBtreeIndex {
         ids_max: usize,
         ids: &mut Vec<EntityId>,
     ) -> Result<Option<()>, StoreError> {
-        // Each group sought and each row read count: a walk that visits more
-        // than a range read would admit is answered by the walk of the
-        // collection. The family probes of a group are seeks that find nothing.
         let budget = candidates_max(manager.count(), false);
         let mut spent = 0usize;
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
@@ -2069,8 +1875,6 @@ impl RuntimeBtreeIndex {
                 Some(inner) => {
                     let family = inner.families[0].family;
                     if family != ANY_NON_NULL_FAMILY {
-                        // SQL may coerce a value of another family into the
-                        // window: such a value under this group needs the walk.
                         let scope = ScopedFamily {
                             prefix: group.clone(),
                             family,
@@ -2116,7 +1920,6 @@ impl RuntimeBtreeIndex {
                         return Ok(false);
                     }
                     let Some(entity) = manager.try_get(entity_id, read_bytes_max)? else {
-                        // A posting without its row cannot vouch for its group.
                         refused = true;
                         return Ok(false);
                     };
@@ -2128,9 +1931,6 @@ impl RuntimeBtreeIndex {
                             limit_bytes: read_bytes_max,
                         });
                     }
-                    // The row must still carry the key it is filed under: a retired
-                    // version or a stale posting leaves its group to the walk, as a
-                    // range read leaves its range.
                     let current = self.projection.project(&entity, &mut key)?;
                     if (matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0)
                         || current.map(|length| &key[..length]) != Some(posting)
@@ -2164,15 +1964,6 @@ impl RuntimeBtreeIndex {
         Ok(Some(()))
     }
 
-    /// The range read of the fenced lookup, without the publication lock.
-    ///
-    /// A checkpoint publishes the new index, then bumps `generation` and
-    /// retires the overlay. The published postings are read first and the tree
-    /// released before the overlay is read, with no page read under its guard;
-    /// an unchanged generation proves the two belong together (the overlay
-    /// still holds every change the tree may lack). Rows are read last, with
-    /// no lock held, and one this read cannot vouch for sends the lookup to
-    /// the fenced path, where no statement commits meanwhile.
     #[allow(clippy::too_many_arguments)]
     fn unfenced_range(
         &self,
@@ -2217,7 +2008,6 @@ impl RuntimeBtreeIndex {
             )?;
             while let Some((_, entity_id)) = cursor.next_posting(&mut posting)? {
                 if candidates.len() >= candidates_max {
-                    // Too broad: the fenced read's verdict, without its wait.
                     self.overlay
                         .read()
                         .last_broad_range
@@ -2267,19 +2057,15 @@ impl RuntimeBtreeIndex {
             .as_ref()
             .map_or(candidates.len(), |b| b.spent.saturating_add(counted));
         if cumulative > ids_max {
-            // Ask for the memory before the rows are read, not halfway.
             return Err(StoreError::ReadLimitExceeded {
                 required_bytes: cumulative.saturating_mul(std::mem::size_of::<EntityId>()),
                 limit_bytes: read_bytes_max,
             });
         }
-        // Rows on the same page one after another, not in the order of the keys.
         candidates.sort_unstable();
         let expected = candidates.len();
         let mut ids = Vec::new();
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
-        // Charge both the vector slots and variable-sized data. If the cut
-        // cannot fit, continue validating IDs with no retained partial rows.
         let mut retained = candidates
             .len()
             .saturating_mul(std::mem::size_of::<UnifiedEntity>());
@@ -2292,7 +2078,6 @@ impl RuntimeBtreeIndex {
         }
         let cancel = super::query_budget::QueryCancellationHandle::capture();
         for (position, entity_id) in candidates.into_iter().enumerate() {
-            // The walk of the collection reports the cancellation at its start.
             if wide && position % 1024 == 0 && cancel.is_active() && cancel.check().is_err() {
                 return Ok(Unfenced::Done(None));
             }
@@ -2348,14 +2133,10 @@ impl RuntimeBtreeIndex {
                 }
             }
         }
-        // Validate again after hydration, before handing any rows to the
-        // executor. An invalidated batch is discarded with this attempt.
         if staged.is_some() && self.generation.load(Ordering::Acquire) != generation {
             return Ok(Unfenced::Retry);
         }
         if let Some(budget) = budget {
-            // The next interval excludes this one. An out-of-range projection
-            // or duplicate means a posting cannot vouch for its row.
             if ids.len() != expected || ids.windows(2).any(|pair| pair[0] == pair[1]) {
                 return Ok(Unfenced::Done(None));
             }
@@ -2390,10 +2171,6 @@ impl RuntimeBtreeIndex {
                 StoreError::Serialization("BTREE candidates exceed shared memory budget".into())
             })?;
         let ids_max = read_bytes_max / std::mem::size_of::<EntityId>();
-        // A range read does not wait for a checkpoint: it reads the published
-        // postings and the overlay without the publication lock, and takes it
-        // only when that read cannot answer on its own. Ordered reads and
-        // walks of groups keep the fenced path.
         if distinct.is_none() && !preserve_index_order {
             for _ in 0..UNFENCED_ATTEMPTS {
                 let mut staged = if reuse.is_some() && manager.has_backing() {
@@ -2402,7 +2179,6 @@ impl RuntimeBtreeIndex {
                     } else {
                         RANGE_REUSE_BYTES
                     };
-                    // Reserving `output` has just sampled the memory in use.
                     runtime
                         .try_reserve_query_buffer_from_sample(limit_bytes)
                         .map(|charge| ValidatedRangeRows {
@@ -2429,8 +2205,6 @@ impl RuntimeBtreeIndex {
                             found.sort_unstable();
                             found.dedup();
                             if let (Some(out), Some(mut batch)) = (reuse, staged) {
-                                // Same physical order and dedup as the ordinary ID path.
-                                // Repeated postings use that path to avoid choosing a version.
                                 if !found.is_empty() && batch.rows.len() == found.len() {
                                     batch.rows.sort_unstable_by_key(|row| row.id);
                                     *out = Some(batch);
@@ -2439,8 +2213,6 @@ impl RuntimeBtreeIndex {
                             HashCandidates::owned(found, Box::new(output))
                         }));
                     }
-                    // Never change generations or retry a doubtful row under
-                    // another fence halfway through an ordered page.
                     Unfenced::Retry | Unfenced::Fenced if budget.is_some() => return Ok(None),
                     Unfenced::Retry => continue,
                     Unfenced::Fenced => break,
@@ -2448,22 +2220,16 @@ impl RuntimeBtreeIndex {
             }
         }
         if wide {
-            // The read below holds the publication lock: too long for a wide range.
             not_selective.set(true);
             return Ok(None);
         }
         let mut ids = Vec::new();
         ids.try_reserve_exact(ids_max)
             .map_err(|error| StoreError::Serialization(error.to_string()))?;
-        // Admission precedes publication/source locks; the returned owner keeps
-        // candidate memory charged through result assembly and error paths.
         let _publication = match store.vault_publication_lock.try_lock() {
             Some(guard) => guard,
-            // A walk of groups reads a few rows per group, never the range.
             None if distinct.is_some() => store.vault_publication_lock.lock(),
             None => {
-                // The normal plan already walks this range. Under contention skip
-                // the repeated selectivity probe, without opening any unfenced pages.
                 let broad = self.overlay.try_read().is_some_and(|overlay| {
                     let last = overlay.last_broad_range.load(Ordering::Relaxed);
                     last != 0 && last == range.bounds_fingerprint()
@@ -2480,9 +2246,6 @@ impl RuntimeBtreeIndex {
         };
         let overlay = self.overlay.read();
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
-        // Existing SQL range semantics require a homogeneous canonical family.
-        // Two seeks per bound component detect mixed families and overflow
-        // markers within the matching prefix, without hydrating posting maps.
         for scope in &range.families {
             for (lower, upper) in scope.others() {
                 if index
@@ -2523,9 +2286,6 @@ impl RuntimeBtreeIndex {
                     limit_bytes: read_bytes_max,
                 });
             }
-            // WAL recovery may retire a row referenced by the last published
-            // tree before its replacement is present in the runtime overlay.
-            // Ignoring that posting would make an incomplete range authoritative.
             if matches!(entity.kind, EntityKind::TableRow { .. })
                 && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
             {
@@ -2559,11 +2319,6 @@ impl RuntimeBtreeIndex {
         };
 
         let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
-        // Every candidate costs a separate verified read of its row, far more
-        // than that row costs a walk of the collection, and this read holds
-        // the publication fence throughout. A range that covers a sizeable
-        // part of the collection is answered by the walk instead. Counting
-        // stops at the bound, so it never costs more than the range it admits.
         let candidates_max = candidates_max(manager.count(), false);
         let mut counted = 0usize;
         let mut count = index.ordered_range(
@@ -2630,8 +2385,6 @@ impl RuntimeBtreeIndex {
             if let Some(entity) = manager.try_get(entity_id, read_bytes_max)? {
                 accept(&entity)?;
             } else {
-                // A persisted posting without its physical row cannot prove
-                // that the indexed range is empty or complete.
                 needs_scan.set(true);
             }
         }
@@ -2654,8 +2407,6 @@ impl RuntimeBtreeIndex {
         }
     }
 
-    /// Execute a PG 18/19 B-Tree Skip Scan across a durable paged composite
-    /// index with full memory admission, publication fencing, and cost guardrails.
     fn skip_scan_lookup(&self, skip: &SkipRange) -> crate::RedDBResult<Option<HashCandidates>> {
         if skip.seek_ranges.iter().all(|r| !r.admits_a_key()) {
             return Ok(Some(HashCandidates::owned(Vec::new(), Box::new(()))));
@@ -2719,7 +2470,6 @@ impl RuntimeBtreeIndex {
             return Ok(None);
         }
         let mut key = [0u8; SECONDARY_KEY_BYTES_MAX];
-        // Fail closed if any unrepresentable key marker exists in the published tree.
         if index
             .ordered_range(Included(&[SCAN_REQUIRED][..]), Unbounded)?
             .next_posting(&mut key)?
@@ -2853,8 +2603,6 @@ impl RuntimeBtreeIndex {
         Ok(Some(HashCandidates::owned(ids, Box::new(output))))
     }
 
-    /// Bounded cardinality probe used by `EXPLAIN` to confirm a durable paged
-    /// composite B-tree passes the skip-scan prefix-jump guardrail.
     fn skip_scan_is_viable(&self, skip: &SkipRange) -> bool {
         if self.misses_rows(&skip.may_lack) {
             return false;
@@ -2940,44 +2688,27 @@ impl RuntimeBtreeIndex {
     }
 }
 
-/// Values of an IN list read through an index one by one. The equality index
-/// of a column reads a longer list faster.
 const IN_LOOKUP_VALUES_MIN: usize = 64;
-/// A longer list for a statement that has no such path: one value for this
-/// many rows of the collection. A value costs what a walk of the collection
-/// takes for about 25 rows.
 const IN_LOOKUP_ROWS_PER_VALUE: usize = 64;
 
-/// Rows read from each group by a walk of groups: one vouches for the group,
-/// the second spares the walk of the collection when the first is a version
-/// this statement does not see.
 const DISTINCT_ROWS_PER_GROUP: usize = 2;
 
-/// A walk of the distinct values of a range's last column, its group: from
-/// each group the first rows that `inner`, a range over the next column,
-/// admits, until `groups_max` groups have rows.
 struct DistinctWalk<'a> {
     inner: Option<&'a Range>,
     inner_has_suffix: bool,
     groups_max: usize,
-    /// The groups with rows, and whether the range holds no group after them.
     found: std::cell::Cell<Option<(usize, bool)>>,
 }
 
-/// Rows of the first groups of a [`IndexStore::paged_btree_distinct_groups`]
-/// walk, in index order.
 pub(crate) struct DistinctGroups {
     pub(crate) ids: HashCandidates,
-    /// Groups with rows among `ids`.
     pub(crate) groups: usize,
-    /// No other group of the range follows them.
     pub(crate) exhausted: bool,
 }
 
 pub(super) struct BtreeCheckpoint(Vec<(Arc<RuntimeBtreeIndex>, u64)>);
 
 impl BtreeCheckpoint {
-    /// `deferred`: the rows the checkpoint did not publish, by collection.
     pub(super) fn publish(
         self,
         deferred: &crate::storage::unified::hash_index::DeferredRowsByCollection,
@@ -3003,9 +2734,6 @@ impl BtreeCheckpoint {
 }
 
 impl IndexStore {
-    /// The indexes of `collection` that can bound `filter`, most columns
-    /// matched first. When the range of one covers too much of the collection
-    /// the next may bound the statement by another column.
     fn paged_btree_choices(
         &self,
         collection: &str,
@@ -3064,9 +2792,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Zero-clone columnar batch insert into every paged B-tree overlay of
-    /// `collection` (`B-35a`), acquiring `paged_btrees.read()` once and each
-    /// provider's `overlay.write()` once per batch.
     pub(crate) fn paged_btree_overlay_insert_columnar_batch(
         &self,
         collection: &str,
@@ -3131,10 +2856,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Drops the entries of rows of a rolled back transaction that were just
-    /// removed. A checkpoint writes an entry for such a row while the row is
-    /// still there. Left behind, it names a row that does not exist, and until
-    /// the next checkpoint each range with it reads the whole table (B-850).
     pub(crate) fn paged_btree_forget_rows(&self, collection: &str, rows: &[EntityId]) {
         if !self.has_paged_btrees.load(Ordering::Acquire) {
             return;
@@ -3189,7 +2910,6 @@ impl IndexStore {
         if self.paged_btrees.read().is_empty() {
             return Ok(None);
         }
-        // Release descriptor guards before admission samples memory pools.
         for (provider, range) in self.paged_btree_choices(collection, filter) {
             let not_selective = std::cell::Cell::new(false);
             match provider.lookup(&range, false, false, &not_selective, None)? {
@@ -3227,8 +2947,6 @@ impl IndexStore {
             .filter_map(|provider| {
                 let skip = SkipRange::for_index(&provider.projection.columns, filter)?;
                 let seek_col_name = &provider.projection.columns[skip.seek_col];
-                // Never preempt an O(1) direct hash index on the seek column for
-                // equality/IN lookups.
                 let is_eq_seek = skip.seek_ranges.iter().all(|r| !r.range_column);
                 if is_eq_seek
                     && self
@@ -3237,8 +2955,6 @@ impl IndexStore {
                 {
                     return None;
                 }
-                // Do not duplicate an unconstrained single-column B-tree lookup
-                // that already ran ahead of skip scan.
                 if skip.prefix_families.is_empty()
                     && single_col_btrees.contains(seek_col_name.as_str())
                 {
@@ -3279,11 +2995,6 @@ impl IndexStore {
         Ok(None)
     }
 
-    /// `EXPLAIN` helper: returns `Some(Ok((index_name, skipped_columns, seek_column)))`
-    /// when a durable paged composite B-tree has a viable skip scan for `filter`,
-    /// `Some(Err(()))` when one or more composite B-trees matched the skip-scan
-    /// shape but were rejected by the prefix-cardinality guardrail, and `None`
-    /// when no paged composite B-tree applies.
     pub(crate) fn paged_btree_skip_scan_hint(
         &self,
         collection: &str,
@@ -3305,13 +3016,6 @@ impl IndexStore {
         Some(Err(()))
     }
 
-    /// `column IN (v, …)` or `column = v OR column = w …`, a conjunct of
-    /// `filter`, as the union of the rows
-    /// an index names for each value: at most [`IN_LOOKUP_VALUES_MIN`] values,
-    /// or for a `long` list one for [`IN_LOOKUP_ROWS_PER_VALUE`] rows, and no
-    /// more rows in all than one range read admits. `None` when any value is
-    /// not answered by an index. The complete filter is still applied to
-    /// every row.
     fn paged_btree_in_lookup(
         &self,
         collection: &str,
@@ -3322,8 +3026,6 @@ impl IndexStore {
         let Some(leaves) = conjuncts(filter) else {
             return Ok(None);
         };
-        // Acquire the index map lock ONCE and collect matching collection
-        // providers instead of re-locking and re-ranking on every IN element.
         let (rows, collection_providers) = {
             let guard = self.paged_btrees.read();
             let mut rows = None;
@@ -3347,8 +3049,6 @@ impl IndexStore {
         } else {
             IN_LOOKUP_VALUES_MIN
         };
-        // Inspect every IN/OR conjunct so an unindexed first conjunct does not
-        // prevent a later indexed IN conjunct in the same AND from using the index.
         for leaf in leaves {
             if !matches!(leaf, Filter::In { .. } | Filter::Or(..)) {
                 continue;
@@ -3401,8 +3101,6 @@ impl IndexStore {
                 if !all_bound {
                     continue;
                 }
-                // Sort and dedup probes in B-tree key order so adjacent leaves
-                // stay hot in L1/L2 cache and the page cache.
                 fn lower_key(r: &Range) -> &[u8] {
                     match &r.lower {
                         Bound::Included(bytes) | Bound::Excluded(bytes) => bytes.as_slice(),
@@ -3447,14 +3145,6 @@ impl IndexStore {
         Ok(None)
     }
 
-    /// The first `groups_max` distinct values of `column` among the rows
-    /// `filter` admits, in index order, with up to [`DISTINCT_ROWS_PER_GROUP`]
-    /// rows filed under each. `column` must be the column a composite index
-    /// bounds by range after an equality prefix: those values are then the
-    /// groups of `GROUP BY column` in ascending order, no NULL among them.
-    /// Each row is still to be checked against the complete filter and
-    /// resolved for visibility; a group none of whose rows passes leaves the
-    /// statement to the walk.
     pub(crate) fn paged_btree_distinct_groups(
         &self,
         collection: &str,
@@ -3477,8 +3167,6 @@ impl IndexStore {
                 })
                 .reduce(Range::narrowed_by)
         };
-        // A comparison keeps NULL and the values of other families out of
-        // the groups; IS NOT NULL alone admits every family.
         if column_range(column).is_none_or(|range| range.families[0].family == ANY_NON_NULL_FAMILY)
         {
             return Ok(None);
@@ -3495,8 +3183,6 @@ impl IndexStore {
             let inner_has_suffix = range.matched_columns + 1 < columns.len();
             walks.push((provider, range, inner, inner_has_suffix));
         }
-        // An index whose next column the filter bounds finds each group's
-        // rows where the filter wants them.
         walks.sort_by_key(|(_, _, inner, _)| inner.is_none());
         let Some((provider, range, inner, inner_has_suffix)) = walks.into_iter().next() else {
             return Ok(None);
@@ -3527,10 +3213,6 @@ impl IndexStore {
         self.paged_btree_lookup_with_rows(collection, filter, order_by, None)
     }
 
-    /// The last index lookup before a statement walks the collection: a range
-    /// or a list with more rows than the other lookups admit. Only for a
-    /// statement that needs every matching row. One that stops at its `LIMIT`
-    /// can find its rows sooner in the walk.
     pub(crate) fn paged_btree_wide_lookup(
         &self,
         collection: &str,
@@ -3587,11 +3269,8 @@ impl IndexStore {
     }
 }
 
-/// Maximum numeric aggregate slots supported by covering BTREE ordered
-/// aggregation (matches `INLINE_NUMERIC_SLOTS` in `aggregate.rs`).
 pub(crate) const COVERING_BTREE_MAX_AGG_SLOTS: usize = 4;
 
-/// Aggregated group emitted by an existing covering BTREE ordered scan (`B-71b`).
 pub(crate) struct CoveringBtreeGroupAgg {
     pub(crate) key: Value,
     pub(crate) rows: u64,
@@ -3688,8 +3367,6 @@ enum DecodedOrderedNumeric {
     Float(f64),
 }
 
-/// Decode a single-column ordered key prefix produced by `encode_ordered_key`
-/// for proven exact-equality total-order group families (`0 | 1 | 2 | 3 | 4 | 6`).
 fn decode_ordered_group_key(raw: &[u8]) -> Option<Value> {
     let tag = *raw.first()?;
     match tag {
@@ -3743,9 +3420,6 @@ fn decode_ordered_group_key(raw: &[u8]) -> Option<Value> {
     }
 }
 
-/// Decode one ordered numeric column starting at `key[at]`, advancing `at`.
-/// Returns `None` on non-numeric / non-finite / malformed values so callers
-/// fail closed cleanly.
 fn decode_ordered_numeric_at(key: &[u8], at: &mut usize) -> Option<DecodedOrderedNumeric> {
     let tag = *key.get(*at)?;
     *at += 1;
@@ -3778,8 +3452,6 @@ fn decode_ordered_numeric_at(key: &[u8], at: &mut usize) -> Option<DecodedOrdere
     }
 }
 
-/// Decode the requested `agg_col_positions` from a complete multi-column
-/// ordered posting key starting at `group_len` (right after column 0).
 fn accumulate_covering_agg_slots(
     key: &[u8],
     group_len: usize,
@@ -3857,15 +3529,6 @@ fn finish_covering_group(
 }
 
 impl RuntimeBtreeIndex {
-    /// Certify once per immutable `(index_root, data_root)` pair that 100% of
-    /// live base entities in `data_root` emitted a valid non-`SCAN_REQUIRED`
-    /// posting in `index_root` (Pigeonhole Principle completeness proof).
-    ///
-    /// Clean bases (`postings == expected_base_rows`) prove completeness with
-    /// zero primary-table reads. When `postings < expected_base_rows` (e.g.
-    /// after `DELETE`/`UPDATE` + checkpoint left retired `xmax != 0` MVCC
-    /// tombstones in `data_root`), reconciles once against `backing_source` to
-    /// distinguish retired tombstones from missing-column omissions.
     #[allow(clippy::too_many_arguments)]
     fn ensure_base_certified_complete(
         &self,
@@ -4273,10 +3936,6 @@ impl IndexStore {
 }
 
 impl IndexStore {
-    /// Stream ordered `GROUP BY <group_col>` numeric aggregates directly from
-    /// an EXISTING covering paged BTREE index (`B-71b`) with zero automatic
-    /// index creation, full Pigeonhole base/overlay completeness proofs,
-    /// consume-before-advance cursor merging, and cost + prefix-budget gating.
     pub(crate) fn try_covering_btree_ordered_agg(
         &self,
         runtime: &RedDBRuntime,
@@ -4297,9 +3956,6 @@ impl IndexStore {
             return Ok(None);
         }
 
-        // Select the narrowest EXISTING covering BTREE index whose leading
-        // column is `group_col` and that contains every requested `agg_col`.
-        // Never create indexes automatically.
         let chosen: Option<(Arc<RuntimeBtreeIndex>, Vec<usize>)> = {
             let guard = self.paged_btrees.read();
             let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, Vec<usize>)> = guard
@@ -4355,9 +4011,6 @@ impl IndexStore {
             .unwrap_or(0);
         let limit = req.limit.map(|v| usize::try_from(v).unwrap_or(usize::MAX));
 
-        // Upfront cost gate: when elastic projections are enabled (big RAM),
-        // parallel elastic beats full-table and DESC scans (`2.42-3.59x`); only
-        // admit bounded ascending prefix scans under a tight posting budget.
         if req.elastic_enabled && (!req.ascending || limit.is_none()) {
             record_covering_btree_skip(CoveringBtreeSkipReason::CostGate);
             return Ok(None);
@@ -4377,7 +4030,6 @@ impl IndexStore {
             COVERING_OVERLAY_MAX_TOUCHED_TIGHT
         };
 
-        // Snapshot mutation/checkpoint generation + overlay completeness & cost.
         if runtime.inner.transaction_state.has_active_transactions()
             || self.indexed_mutation_active_for(req.table)
         {
@@ -4443,7 +4095,6 @@ impl IndexStore {
             return Ok(None);
         }
 
-        // Pigeonhole completeness proof over the immutable base generation.
         let read_limit = usize::try_from(runtime.memory_budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
             .clamp(1, 16 * 1024 * 1024);
@@ -4462,10 +4113,6 @@ impl IndexStore {
             return Ok(None);
         }
 
-        // Reconcile dirty overlay entries against MVCC visibility so rolled-back
-        // `INSERT` postings (which stay in the secondary-index overlay until
-        // checkpoint/GC) are never counted, and any unexpected live row marked
-        // removed in `touched` fails closed cleanly. Zero work when overlay is empty.
         if !delta_overlay.touched.is_empty() {
             let mut drop_from_postings: Vec<(EntityId, Vec<u8>)> = Vec::new();
             let mut current = [0; SECONDARY_KEY_BYTES_MAX];
@@ -4486,9 +4133,6 @@ impl IndexStore {
                             drop_from_postings.push((entity_id, key.clone()));
                             continue;
                         };
-                        // The groups come from the entries alone, so each one
-                        // must be that of its row. A deleted row that came back
-                        // still has its deletion mark.
                         let filed = provider
                             .projection
                             .project(&entity, &mut current)
@@ -4537,8 +4181,6 @@ impl IndexStore {
             return Ok(Some(Vec::new()));
         }
 
-        // Prove single homogeneous non-NULL group-key family & zero SCAN_REQUIRED
-        // across merged base + overlay in 2 O(log N) seeks.
         let mut first_non_null_tag: Option<u8> = None;
         for_each_merged_posting(
             &index,
@@ -4847,9 +4489,6 @@ impl IndexStore {
                 }
             }
         } else {
-            // DESC under tight memory: stream all groups forward in exact order
-            // (bounded by `max_groups`), reverse non-NULL groups, place optional
-            // NULL group per `effective_nulls_first`, and slice OFFSET/LIMIT.
             let mut non_null_groups: Vec<CoveringBtreeGroupAgg> = Vec::new();
             if let Some(fam) = first_non_null_tag {
                 let mut cur_group_raw: Vec<u8> = Vec::with_capacity(32);
@@ -5001,8 +4640,6 @@ impl IndexStore {
         Ok(Some(results))
     }
 
-    /// Shared certification, overlay reconciliation, and summary build/repair
-    /// pipeline for opt-in covering BTREE subtree aggregation (`B-74a`/`B-74c`).
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn prepare_subtree_summary_provider(
         &self,
@@ -5235,15 +4872,6 @@ impl IndexStore {
         Ok(Ok((index, mut_gen0, gen0, index_root, rev0, repaired_rows)))
     }
 
-    /// Opt-in range numeric aggregation over an EXISTING covering paged BTREE
-    /// index using the pure in-RAM adjunct subtree summary (`B-74a` / `B-74c`).
-    ///
-    /// Supports both leading-column ranges (`prefix_col = None`) and compound
-    /// prefix-equality + range predicates (`prefix_col = Some(k)`, optional
-    /// `range_col = Some(v)`). Never creates indexes automatically, never writes
-    /// to disk, never holds `overlay.read()` across tree scans, and fails closed
-    /// cleanly on active transactions, ring overflow, high churn, generation
-    /// mismatch, incomplete coverage, missing base pre-images, or unsupported types.
     pub(crate) fn paged_btree_subtree_range_agg(
         &self,
         runtime: &RedDBRuntime,
@@ -5266,7 +4894,6 @@ impl IndexStore {
             return record_err(SubtreeFallbackReason::IncompleteCoverage);
         }
 
-        // Locate matching EXISTING covering paged BTREE index containing `req.agg_col`.
         let chosen: Option<(Arc<RuntimeBtreeIndex>, usize)> = {
             let guard = self.paged_btrees.read();
             let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, usize)> = guard
@@ -5379,10 +5006,6 @@ impl IndexStore {
         Ok(Ok(result))
     }
 
-    /// Opt-in grouped `GROUP BY k` (with optional `WHERE v BETWEEN lo AND hi`,
-    /// `ORDER BY k`, `LIMIT`/`OFFSET`) numeric aggregation over an EXISTING
-    /// covering paged BTREE index using the pure in-RAM adjunct subtree summary
-    /// (`B-74c`).
     pub(crate) fn paged_btree_subtree_grouped_agg(
         &self,
         runtime: &RedDBRuntime,
@@ -5402,8 +5025,6 @@ impl IndexStore {
             return record_err(SubtreeFallbackReason::IncompleteCoverage);
         }
 
-        // Locate matching EXISTING covering paged BTREE index with `columns[0] == group_col`,
-        // optional `columns[1] == range_col`, and `agg_col` covered.
         let chosen: Option<(Arc<RuntimeBtreeIndex>, usize)> = {
             let guard = self.paged_btrees.read();
             let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, usize)> = guard
@@ -5511,15 +5132,10 @@ impl IndexStore {
     }
 }
 
-/// Request descriptor for opt-in adjunct subtree range aggregation (`B-74a` / `B-74c`).
 pub(crate) struct SubtreeRangeAggRequest<'a> {
     pub(crate) table: &'a str,
     pub(crate) index_name: Option<&'a str>,
-    /// Optional required leading index column for compound prefix-equality
-    /// predicates (`WHERE k = ? AND v BETWEEN lo AND hi`).
     pub(crate) prefix_col: Option<&'a str>,
-    /// Optional required range column (`columns[0]` when `prefix_col` is `None`,
-    /// or `columns[1]` when `prefix_col` is `Some(_)`).
     pub(crate) range_col: Option<&'a str>,
     pub(crate) agg_col: &'a str,
     pub(crate) lower: Bound<&'a [u8]>,
@@ -5529,13 +5145,10 @@ pub(crate) struct SubtreeRangeAggRequest<'a> {
     pub(crate) config: subtree_summary::SubtreeSummaryConfig,
 }
 
-/// Request descriptor for opt-in grouped `GROUP BY k` subtree aggregation (`B-74c`).
 pub(crate) struct SubtreeGroupedAggRequest<'a> {
     pub(crate) table: &'a str,
     pub(crate) group_col: &'a str,
-    /// Optional second index column constrained by `WHERE v BETWEEN lo AND hi`.
     pub(crate) range_col: Option<&'a str>,
-    /// Optional encoded inclusive bounds `(lo_bytes, hi_bytes)` for `range_col`.
     pub(crate) v_range: Option<(&'a [u8], &'a [u8])>,
     pub(crate) agg_col: &'a str,
     pub(crate) ascending: bool,
@@ -5548,13 +5161,10 @@ pub(crate) struct SubtreeGroupedAggRequest<'a> {
     pub(crate) config: subtree_summary::SubtreeSummaryConfig,
 }
 
-/// Encode a single scalar bound value using the ordered secondary-key format.
 pub(crate) fn encode_single_bound(value: &Value) -> Option<Vec<u8>> {
     encode_bound(value)
 }
 
-/// Encode a compound `(prefix = prefix_val, range BETWEEN low AND high)` predicate
-/// into a single contiguous ordered secondary-key byte interval (`B-74c`).
 pub(crate) fn encode_compound_prefix_range_bounds(
     prefix: &Value,
     low: Option<&Value>,
@@ -5580,9 +5190,6 @@ pub(crate) fn encode_compound_prefix_range_bounds(
     Some((lower, upper))
 }
 
-/// Encode an inclusive leading-column `BETWEEN low AND high` predicate into
-/// ordered secondary-key bounds suitable for single-column OR composite
-/// covering paged BTREE indexes (`[encode(low), successor(encode(high)))`).
 pub(crate) fn encode_prefix_between_bounds(
     low: Option<&Value>,
     high: Option<&Value>,
@@ -5602,12 +5209,6 @@ pub(crate) fn encode_prefix_between_bounds(
 }
 
 impl RedDBRuntime {
-    /// Opt-in range numeric aggregation over an EXISTING covering paged BTREE
-    /// index backed by a pure in-RAM adjunct subtree summary (`B-74a`).
-    ///
-    /// Never creates indexes automatically and never persists bytes to disk.
-    /// Returns `Ok(None)` when the summary fails closed so callers fall back
-    /// cleanly to standard SQL execution.
     #[allow(clippy::too_many_arguments)]
     pub fn paged_btree_subtree_range_agg_json(
         &self,
@@ -5685,15 +5286,11 @@ impl RedDBRuntime {
         }
     }
 
-    /// Returns whether an in-RAM adjunct subtree summary is currently attached
-    /// to `(table, index_name)`. Always `false` immediately after open/reopen.
     pub fn paged_btree_has_subtree_summary(&self, table: &str, index_name: &str) -> bool {
         self.index_store_ref()
             .paged_btree_has_subtree_summary(table, index_name)
     }
 
-    /// Snapshot process-wide lock-free observability counters for opt-in
-    /// covering BTREE subtree aggregation (`B-74c`).
     pub fn paged_btree_subtree_summary_stats(&self) -> SubtreeSummaryStatsSnapshot {
         subtree_summary_stats()
     }
@@ -5731,11 +5328,7 @@ impl RedDBRuntime {
                 every_row,
             )
         };
-        // Also for columns that are `NOT NULL`: that can be set while rows lack
-        // the column, and an older tree has no entry for these.
         let identity = identity_of(schema, true);
-        // Declaring a column changes the schema and with it the identity; the
-        // tree published before still holds every row's key.
         let predecessors: Vec<_> = earlier
             .iter()
             .map(|earlier| identity_of(*earlier, true))
@@ -5777,10 +5370,6 @@ impl RedDBRuntime {
                 &equality_storage_name(&index.name),
             )?;
         }
-        // The overlay speaks for every row the published tree is wrong
-        // about, so it starts from what recovery replayed from the WAL: the
-        // rows resident now, and the ones removed since the tree was
-        // published. Later changes reach it through the hooks.
         let mut overlay = OverlayBtree::default();
         if let Some(manager) = self.db().store().get_collection(&index.collection) {
             for removed in manager.backing_removed_rows() {
@@ -5795,7 +5384,6 @@ impl RedDBRuntime {
                 }
                 true
             });
-            // Asked after the walk: rows that moved to disk during it count.
             overlay.holds_every_row = super::paged_hash_index::no_rows_on_disk(&manager);
         }
         prepared.paged_btrees.write().insert(
@@ -5816,8 +5404,6 @@ impl RedDBRuntime {
             }),
         );
         prepared.has_paged_btrees.store(true, Ordering::Release);
-        // CREATE INDEX built sorted keys in memory. Its caller keeps writers
-        // out until this index has taken over from them.
         prepared.drop_unused_sorted(&prepared.registry.read(), &index.collection, &index.columns);
         Ok(())
     }
@@ -6034,8 +5620,6 @@ mod tests {
                     .with_memory_budget(64 << 20)
                     .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
                     .expect("paged");
-                // Publish the historical paged layout: textual rows and postings beneath
-                // a UUID declaration. Changing the contract alone leaves the old root intact.
                 let seed = open(&options);
                 seed.execute_query("CREATE TABLE events (id INTEGER, uid TEXT)")
                     .unwrap();
@@ -6057,7 +5641,6 @@ mod tests {
                 seed.db().save_collection_contract(contract).unwrap();
                 seed.flush().unwrap();
             } else {
-                // Same table, index and row created with the public embedded release 1.46.0.
                 let fixture = include_bytes!("../../tests/fixtures/uuid-index-1.46.0.rdb.gz");
                 let mut source = flate2::read::GzDecoder::new(&fixture[..]);
                 std::io::copy(&mut source, &mut std::fs::File::create(&database).unwrap()).unwrap();
@@ -6194,7 +5777,6 @@ mod tests {
                 "INSERT INTO events (id,uid) VALUES (42,'00112233-4455-6677-8899-aabbccddeeff')",
             )
             .unwrap();
-        // Copy before close checkpoints the committed insert out of the WAL.
         let path = directory.path().join("copy.rdb");
         std::fs::copy(&source, &path).unwrap();
         drop(runtime);
@@ -6233,8 +5815,6 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
-    /// `column IN (…)` and the targets of UPDATE and DELETE are found
-    /// through the paged BTREE indexes: the collection itself cannot be walked.
     #[test]
     fn in_lists_and_dml_targets_are_answered_by_paged_indexes() {
         let (_directory, runtime, _options) = fixture();
@@ -6257,7 +5837,6 @@ mod tests {
             affected("UPDATE ordered_rows SET payload = 'equal' WHERE label = 'key-05'"),
             1
         );
-        // A parenthesised key predicate is the same predicate.
         let mut grouped = ids(
             &runtime,
             "SELECT id FROM ordered_rows WHERE payload <> 'none' AND (label = 'key-04' OR label = 'key-06')",
@@ -6296,7 +5875,6 @@ mod tests {
             1,
             "row 8 already holds the value"
         );
-        // Rows written after the published tree, in the overlay.
         runtime
             .execute_query(
                 "INSERT INTO ordered_rows (id, label, payload) VALUES (90, 'key-90', 'new')",
@@ -6330,8 +5908,6 @@ mod tests {
         );
     }
 
-    /// A checkpoint holds the publication lock while it writes; a range or
-    /// IN read through a paged index answers meanwhile instead of waiting.
     #[test]
     fn range_reads_do_not_wait_for_the_publication_lock() {
         let (_directory, runtime, _options) = fixture();
@@ -6340,10 +5916,6 @@ mod tests {
                 "INSERT INTO ordered_rows (id, label, payload) VALUES (40, 'key-40', 'new')",
             )
             .expect("resident row");
-        // A running store has its result-cache format fenced; the first
-        // cache-eligible statement fences it (single-PK `WHERE id = 1` uses
-        // the zero-cache literal point-lookup fast path, so warm up with a
-        // range query).
         ids(
             &runtime,
             "SELECT id FROM ordered_rows WHERE id BETWEEN 1 AND 1",
@@ -6397,8 +5969,6 @@ mod tests {
         assert_eq!(found, (Some(3), vec![3, 4, 5], vec![7, 40]));
     }
 
-    /// Range reads without the publication lock see the published tree and the
-    /// overlay as one while checkpoints publish trees and retire the overlay.
     #[test]
     fn unfenced_range_reads_find_every_committed_row_across_checkpoints() {
         use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -6465,8 +6035,6 @@ mod tests {
         assert_eq!(all, (100..140).collect::<Vec<_>>());
     }
 
-    /// A table on disk with a BTREE index and no checkpoint after the rows.
-    /// `v` is the number of the row.
     fn numbers(rows: i64) -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
         let directory = tempfile::tempdir().expect("numbers");
         let options = RedDBOptions::persistent(directory.path().join("numbers.rdb"))
@@ -6507,7 +6075,6 @@ mod tests {
         }
     }
 
-    /// The rows that the first lookup and the last one, for many rows, name.
     fn named(runtime: &RedDBRuntime, filter: &Filter) -> (Option<usize>, Option<usize>) {
         let store = runtime.index_store_ref();
         let (narrow, _) = store
@@ -6529,7 +6096,6 @@ mod tests {
     fn b610_a_range_uses_its_index_before_the_first_checkpoint() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         let (_directory, runtime, options) = numbers(0);
-        // A checkpoint of the empty table leaves it without rows on disk.
         runtime.flush().expect("checkpoint without rows");
         add_numbers(&runtime, 0..1000);
         assert_eq!(named(&runtime, &v_between(10, 19)).0, Some(10));
@@ -6566,8 +6132,6 @@ mod tests {
         runtime.flush().expect("checkpoint");
         verify(&runtime, "after the checkpoint");
 
-        // Rows on disk and in memory: the new index has no published postings
-        // for the rows on disk, so it must not answer from memory alone.
         runtime
             .execute_query("INSERT INTO numbers (id, v) VALUES (3000, 14)")
             .expect("row in memory");
@@ -6586,14 +6150,10 @@ mod tests {
         );
     }
 
-    /// The cleanup removes the row of a rolled back `INSERT`. Its index entry
-    /// stayed until the next checkpoint, and each range with it read the whole
-    /// table.
     #[test]
     fn b850_a_range_uses_its_index_after_a_rolled_back_insert_is_removed() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         let (_directory, mut runtime, options) = numbers(0);
-        // Only this test decides when the cleanup runs.
         drop(runtime.background_tasks.take());
         add_numbers(&runtime, 0..1000);
         let rolled_back = |runtime: &RedDBRuntime, id: i64, v: i64| {
@@ -6630,8 +6190,6 @@ mod tests {
         runtime.flush().expect("checkpoint with the extra row");
         clean_up(&runtime, 30, "entry on disk");
 
-        // A row with the same value is still found, and all of it survives
-        // the next checkpoint and a restart.
         runtime
             .execute_query("INSERT INTO numbers (id, v) VALUES (3000, 32)")
             .expect("same value");
@@ -6706,7 +6264,6 @@ mod tests {
         runtime
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("result cache");
-        // From here on a walk of the table fails.
         deny_scan_table(&runtime, "numbers");
         verify(&runtime, "after a restart");
         let range = "SELECT id FROM numbers WHERE v BETWEEN 100 AND 299";
@@ -6718,7 +6275,6 @@ mod tests {
             (290..300).collect::<Vec<_>>()
         );
 
-        // Without memory for the rows the statement walks the table instead.
         let accounting = runtime.memory_accounting();
         let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
         let _pressure = runtime
@@ -6732,7 +6288,6 @@ mod tests {
 
     #[test]
     fn b610_a_long_list_uses_an_index() {
-        // One value for 64 rows: at most 200 values.
         let (_directory, runtime, _options) = numbers(12_800);
         for when in ["before the first checkpoint", "after the checkpoint"] {
             assert_eq!(named(&runtime, &v_in(0..64)).0, Some(64), "{when}");
@@ -6774,8 +6329,6 @@ mod tests {
         seed.execute_query("CREATE DOCUMENT range_docs").unwrap();
         seed.execute_query("CREATE INDEX range_score ON range_docs (score) USING BTREE")
             .unwrap();
-        // Repeated text compresses inside the encoded document body. Keep the
-        // fixture above the retention limits even with compression enabled.
         let mut state = 0x3141_5926_5358_9793u64;
         let payload: String = (0..14 * 1024)
             .map(|_| {
@@ -6806,7 +6359,6 @@ mod tests {
         let (_directory, runtime) = document_range_fixture();
         let accounting = runtime.memory_accounting();
         let before = accounting.used_bytes(MemoryPool::QueryBuffers);
-        // Twelve payloads exceed the table cap. Sixty exceed even the document cap.
         for (predicate, expected, fetches) in [
             ("< 12", 0..12, 12),
             ("<= 11", 0..12, 12),
@@ -6889,7 +6441,6 @@ mod tests {
         drop(batch);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
 
-        // Leave enough for the scan workspace and IDs but not the optional rows.
         let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
         let pressure = runtime
             .try_reserve_query_buffer((available - 640 * 1024) as usize)
@@ -6901,8 +6452,6 @@ mod tests {
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
     }
 
-    /// Bounds no key lies between answer no rows; they used to panic in the
-    /// overlay's ordered map once a row was resident.
     #[test]
     fn b123_between_reuses_only_complete_bounded_paged_batches() {
         let (_directory, runtime, _options) = fixture();
@@ -6910,7 +6459,6 @@ mod tests {
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .unwrap();
         deny_scan(&runtime);
-        // Each payload is 14 KiB. Three rows fit the cap, six force the ID fallback.
         for (end, expected_fetches) in [(5, 3), (8, 12)] {
             POINT_FETCHES.set(0);
             let sql = format!("SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND {end}");
@@ -6919,7 +6467,6 @@ mod tests {
             assert_eq!(found, (3..=end).collect::<Vec<_>>());
             assert_eq!(POINT_FETCHES.get(), expected_fetches, "{sql}");
         }
-        // Every other filter that an index answers reads a row once too.
         for (filter, expected, expected_fetches) in [
             ("id >= 3 AND id < 6", vec![3, 4, 5], 3),
             ("id < 3", vec![0, 1, 2], 3),
@@ -7048,7 +6595,6 @@ mod tests {
             .execute_query("DELETE FROM sparse_items WHERE id = 62")
             .unwrap();
         assert_eq!(ids(&runtime, sql), [0, 31, 93]);
-        // The disk-resident sweeper bounds each tick, even if asked for more.
         let batch = crate::runtime::retention_sweeper::DISK_RESIDENT_SWEEPER_BATCH;
         for _ in 0..96usize.div_ceil(batch) + 1 {
             if runtime.sweep_individual_ttl_tick_at(batch, u64::MAX) == 0 {
@@ -7217,8 +6763,6 @@ mod tests {
         assert_eq!(ids(&runtime, bulk), (100..400).collect::<Vec<_>>());
         assert_eq!(ids(&runtime, one), vec![5]);
 
-        // The selective read is answered by the index; the one matching most
-        // rows is declined, so the statement walks the collection instead.
         let label = |value: &str| Filter::Compare {
             field: FieldRef::column("ordered_rows", "label"),
             op: reddb_rql::ast::CompareOp::Eq,
@@ -7234,9 +6778,6 @@ mod tests {
         assert_eq!(lookup("key-05"), Some(1));
         assert_eq!(lookup("bulk"), None);
 
-        // A previous rejection lets the same range choose the authoritative
-        // walk while another thread owns publication. The selective key still
-        // resolves through the tree after that fence is released.
         let store = runtime.db().store();
         let publication = store.vault_publication_lock.lock();
         let (done, result) = std::sync::mpsc::channel();
@@ -7259,8 +6800,6 @@ mod tests {
                 "CREATE TABLE windows (id INTEGER, owner TEXT, opened INTEGER, closed INTEGER)",
             )
             .expect("table");
-        // Both match the owner and one bound of an overlap test. Every window
-        // opened before the new one closes; hardly any closed after it opens.
         runtime
             .execute_query("CREATE INDEX windows_opened ON windows (owner, opened) USING BTREE")
             .expect("opened index");
@@ -7317,16 +6856,12 @@ mod tests {
             "SELECT 1",
             "SELECT id FROM ordered_rows WHERE payload = 'absent'",
         ];
-        // Steady state: the first statement after a change to the versioning
-        // settings reads them. These exact statements have not run, so their
-        // results are not cached yet.
         runtime.execute_query("SELECT 2").expect("warm-up");
         let store = runtime.db().store();
         let (held, holding) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            // A publication, or a long index read, is in progress elsewhere.
             let store = &store;
             scope.spawn(move || {
                 let _publication = store.vault_publication_lock.lock();
@@ -7350,8 +6885,6 @@ mod tests {
     #[test]
     fn one_walk_after_a_restart_finds_the_live_version_of_every_row() {
         let (_directory, runtime, options) = fixture();
-        // Rows 1..=4 each get a second version, which a checkpoint moves to
-        // the disk base. The hints to those versions do not survive a restart.
         for id in 1..=4 {
             runtime
                 .execute_query(&format!(
@@ -7363,11 +6896,9 @@ mod tests {
         drop(runtime);
         let runtime = open(&options);
 
-        // The first statement to resolve such a row walks the collection...
         runtime
             .execute_query("UPDATE ordered_rows SET payload = 'third' WHERE id = 1")
             .expect("update after restart");
-        // ...and that walk is the last one: the others are found directly.
         deny_scan(&runtime);
         for id in 2..=4 {
             runtime
@@ -7385,8 +6916,6 @@ mod tests {
         let (_directory, runtime, _options) = fixture();
         let store = runtime.db().store();
         let manager = store.get_collection("ordered_rows").expect("collection");
-        // A resident scan holds a segment lock instead of a paged cursor.
-        // Check the fixture before stopping the reader inside its callback.
         assert!(manager.has_backing(), "the walk must use the on-disk base");
         let mut ids = Vec::new();
         manager
@@ -7399,7 +6928,6 @@ mod tests {
         let (walking, started) = std::sync::mpsc::channel();
         let (finish, finished) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|scope| {
-            // A statement is part-way through walking the collection.
             let walk = &manager;
             scope.spawn(move || {
                 let mut reported = false;
@@ -7417,7 +6945,6 @@ mod tests {
             });
             started.recv().expect("walk in flight");
 
-            // Maintenance gives up on the row instead of waiting for the walk.
             let began = Instant::now();
             let removed = store
                 .delete_batch_between_walks("ordered_rows", &[victim])
@@ -7427,7 +6954,6 @@ mod tests {
                 began.elapsed() < Duration::from_secs(2),
                 "maintenance waited for the walk"
             );
-            // No writer is left queued: other readers of the collection go on.
             assert!(manager.try_get(victim, usize::MAX).expect("read").is_some());
 
             finish.send(()).expect("release the walk");
@@ -7446,7 +6972,6 @@ mod tests {
             op: reddb_rql::ast::CompareOp::Eq,
             value,
         };
-        // Both columns: only the new index bounds the pair.
         let pair = Filter::And(
             Box::new(compare("label", Value::text("key-05"))),
             Box::new(compare("id", Value::Integer(5))),
@@ -7458,15 +6983,10 @@ mod tests {
                 .expect("lookup")
                 .map(|candidates| candidates.len())
         };
-        // Live CREATE INDEX over an existing disk base publishes the
-        // collection's secondary tree immediately (`B-41`).
         runtime
             .execute_query("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE")
             .expect("declare");
         assert_eq!(lookup(&runtime), Some(1));
-        // Simulate a store that reopened with an unpublished optional
-        // user-declared index (e.g. crash before secondary publication or
-        // older catalog): opening must not block taking a checkpoint for it.
         runtime
             .db()
             .store()
@@ -7479,8 +6999,6 @@ mod tests {
         drop(runtime);
 
         let runtime = open(&options);
-        // Opening did not take a checkpoint to build it: the index declines
-        // and the statement reads the collection.
         assert_eq!(lookup(&runtime), None);
         assert_eq!(
             ids(
@@ -7489,7 +7007,6 @@ mod tests {
             ),
             vec![5]
         );
-        // The next checkpoint builds it.
         runtime.flush().expect("checkpoint");
         assert_eq!(lookup(&runtime), Some(1));
     }
@@ -7825,8 +7342,6 @@ mod tests {
             .paged_btrees
             .read()
             .contains_key(&("ordered_rows".into(), "ordered_id".into())));
-        // Reuse the name with a different key; an old persisted numeric root
-        // must never qualify this new definition.
         runtime
             .execute_query("CREATE INDEX ordered_id ON ordered_rows (label) USING BTREE")
             .expect("recreate");
@@ -7853,7 +7368,6 @@ mod tests {
         runtime.invalidate_result_cache();
         for (pattern, expected) in [
             ("key-3%", vec![30, 31]),
-            // The inclusive candidate range includes key-31. LIKE excludes it.
             ("key-30%", vec![30]),
             ("key-32%", vec![]),
         ] {
@@ -8141,8 +7655,6 @@ mod tests {
             op: CompareOp::Eq,
             value,
         };
-        // environment = 'stg' AND park_id = 'p1' AND completed_at IS NULL
-        // AND streamed_at IS NOT NULL
         let filter = Filter::And(
             Box::new(equality("environment", Value::text("stg"))),
             Box::new(Filter::And(
@@ -8192,7 +7704,6 @@ mod tests {
             Value::Null,
             Value::text("2026-11-29T00:05:00Z"),
         ])));
-        // Combined with a comparison on the same column, the comparison bounds it.
         let bounded = Filter::And(
             Box::new(filter.clone()),
             Box::new(Filter::Compare {
@@ -8249,7 +7760,6 @@ mod tests {
         assert!(!day.contains(&key("2026-11-19T23:59:59Z")));
         assert!(!day.contains(&key("2026-11-21")));
         assert!(!day.contains(&key("2026-11-22")));
-        // The same bounds in the other order.
         let day = Range::for_index(
             &columns,
             &within(
@@ -8262,8 +7772,6 @@ mod tests {
         assert!(!day.contains(&key("2026-11-19")));
         assert!(!day.contains(&key("2026-11-21")));
 
-        // Bounds that admit nothing together still leave a range that can be
-        // walked: the first condition's.
         let nothing = Range::for_index(
             &columns,
             &within(
@@ -8518,8 +8026,6 @@ mod tests {
     fn paged_composite_btree_prefix_families_and_candidate_scope_are_exact() {
         let (_directory, runtime, options) = composite_fixture();
         let filter = compound_filter(Value::Integer(1));
-        // Prefer the complete compound prefix over the competing id-only
-        // range, which would return twelve candidates from three accounts.
         assert_eq!(
             runtime
                 .index_store_ref()
@@ -8547,8 +8053,6 @@ mod tests {
                 "INSERT INTO compound_3 (account, bucket, id) VALUES ('alpha', NULL, 80)",
             )
             .expect("mixed target prefix");
-        // No comparison is true for NULL: the other rows of the prefix are
-        // still found through the index, and only they.
         let found = |runtime: &RedDBRuntime| {
             runtime
                 .index_store_ref()
@@ -8666,7 +8170,6 @@ mod tests {
         )
         .expect("composite index");
 
-        // 8 text regions + NULL region x 150 rows = 1,350 rows + 9 NULL created_at rows.
         let mut expected_100 = Vec::new();
         let mut expected_between = Vec::new();
         let mut expected_lt_2 = Vec::new();
@@ -8719,7 +8222,6 @@ mod tests {
         let runtime = open(&options);
         deny_scan_table(&runtime, "events_paged");
 
-        // 1. Trailing equality including NULL leading prefix, with NoScan enforced!
         let _ = super::take_last_paged_skip_scan_stats();
         assert_eq!(
             ids(
@@ -8733,7 +8235,6 @@ mod tests {
         assert_eq!(stats.matched_ids, 9);
         assert!(stats.keys_visited < 40, "got {}", stats.keys_visited);
 
-        // 2. Trailing BETWEEN with NoScan enforced.
         assert_eq!(
             ids(
                 &runtime,
@@ -8744,7 +8245,6 @@ mod tests {
         let stats = super::take_last_paged_skip_scan_stats().expect("paged between stats");
         assert_eq!(stats.prefix_jumps, 9);
 
-        // 3. Trailing `< 2` must skip NULL `created_at` without scanning source.
         assert_eq!(
             ids(
                 &runtime,
@@ -8753,7 +8253,6 @@ mod tests {
             expected_lt_2
         );
 
-        // 4. Leading range (`r2..r4` has 450 rows > candidates_max -> escalates to skip scan) + trailing eq.
         assert_eq!(
             ids(
                 &runtime,
@@ -8764,7 +8263,6 @@ mod tests {
         let stats = super::take_last_paged_skip_scan_stats().expect("paged leading range stats");
         assert_eq!(stats.prefix_jumps, 3);
 
-        // 5. Leading IN list (`r1, r6` has 300 rows > candidates_max -> escalates to skip scan) + trailing eq.
         assert_eq!(
             ids(
                 &runtime,
@@ -8775,7 +8273,6 @@ mod tests {
         let stats = super::take_last_paged_skip_scan_stats().expect("paged leading IN stats");
         assert_eq!(stats.prefix_jumps, 2);
 
-        // 6. EXPLAIN shows index_skip_scan on durable paged B-tree.
         let explain = runtime
             .explain_query("SELECT * FROM events_paged WHERE created_at = 100")
             .expect("explain paged skip");
@@ -8794,7 +8291,6 @@ mod tests {
             Some("created_at")
         );
 
-        // 7. Live uncheckpointed overlay DELETE + INSERT + UPDATE merged with published tree via skip scan!
         drop(runtime);
         let runtime = open(&options);
         runtime
@@ -8830,7 +8326,6 @@ mod tests {
         assert_eq!(stats.matched_ids, expected_100.len());
         assert!(stats.keys_visited < 50, "got {}", stats.keys_visited);
 
-        // 8. Rolled-back transaction never leaks through skip scan and survives flush + reopen under NoScan.
         runtime.execute_query("BEGIN").expect("begin");
         runtime
             .execute_query(
@@ -8877,7 +8372,6 @@ mod tests {
         )
         .expect("3col index");
 
-        // 2 tenants x 4 envs x 150 ts = 1,200 rows (tenant='t1' has 600 rows > candidates_max=64).
         let mut expected_eq = Vec::new();
         let mut expected_rng = Vec::new();
         for t in 0..2i64 {
@@ -9087,8 +8581,6 @@ mod tests {
         )
         .expect("create overflow idx");
 
-        // Seed 2,000 rows across 200 signed negative & positive tenant groups (-100..99),
-        // NULL tenant_id rows, an all-NULL-amount group (tenant_id = 1), and sparse NULL amounts.
         let mut id = 1i64;
         for g in -100..100i64 {
             for r in 0..10i64 {
@@ -9110,7 +8602,6 @@ mod tests {
                 id += 1;
             }
         }
-        // Add 7 rows with NULL tenant_id (mix of numeric and NULL amount).
         for r in 0..7i64 {
             let amount = if r % 2 == 0 {
                 Value::Integer(100 + r)
@@ -9129,7 +8620,6 @@ mod tests {
             .expect("insert null tenant");
             id += 1;
         }
-        // Unindexed control table (zero automatic index creation!).
         for i in 1..=60i64 {
             seed.execute_query_with_params(
                 "INSERT INTO unindexed_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
@@ -9141,7 +8631,6 @@ mod tests {
             )
             .expect("insert unindexed");
         }
-        // Overflow table: 4 rows of `i64::MAX / 2` in group 1 exceed `i64::MAX` -> must promote to f64.
         let huge = i64::MAX / 2;
         for i in 1..=4i64 {
             seed.execute_query_with_params(
@@ -9192,7 +8681,6 @@ mod tests {
             }
         }
 
-        // Empty table parity.
         let (empty_hits, empty_postings, _) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM empty_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
@@ -9200,14 +8688,12 @@ mod tests {
         assert_eq!(empty_hits, 1);
         assert_eq!(empty_postings, 0);
 
-        // Overflow i64 -> f64 parity.
         let (ov_hits, _, _) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS avg_v FROM overflow_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
         );
         assert_eq!(ov_hits, 1);
 
-        // Unindexed table: MUST skip with NoIndex and NEVER create an automatic index.
         let btree_count_before = runtime.index_store_ref().paged_btrees.read().len();
         let (unidx_hits, _, unidx_skip) = b71b_assert_oracle_parity(
             &runtime,
@@ -9221,8 +8707,6 @@ mod tests {
             "B-71b must never create automatic indexes"
         );
 
-        // Install `NoScan` on `orders` primary tree: covering ASC LIMIT 10 must answer
-        // with ZERO primary-table scans!
         deny_scan_table(&runtime, "orders");
         runtime.invalidate_result_cache();
         super::reset_test_covering_btree_agg_trace();
@@ -9236,9 +8720,6 @@ mod tests {
         assert_eq!(ns_hits, 1);
         assert!(ns_postings <= 120, "ns_postings={ns_postings}");
 
-        // Stale-base negative control: installing a fresh backing handle whose
-        // `Arc<BTree>` identity differs from the secondary index's published source
-        // MUST fail closed via `GenerationRace` (never reading a mismatched base)!
         {
             let store = runtime.db().store();
             let manager = store.get_collection("orders").expect("orders");
@@ -9300,22 +8781,17 @@ mod tests {
         drop(seed);
 
         let runtime = open(&options);
-        // Apply live dirty mutations WITHOUT checkpointing:
-        // 1. Delete an entire early group (tenant_id = -30).
         runtime
             .execute_query("DELETE FROM ledger WHERE tenant_id = -30")
             .expect("delete group -30");
-        // 2. Move rows from tenant_id = -29 to a brand-new lowest key -999 with new amount.
         runtime
             .execute_query(
                 "UPDATE ledger SET tenant_id = -999, amount = 777 WHERE id IN (1, 61, 121)",
             )
             .expect("update move group");
-        // 3. Set amount = NULL on one row in tenant_id = -28.
         runtime
             .execute_query("UPDATE ledger SET amount = NULL WHERE id = 2")
             .expect("update to null");
-        // 4. Insert new rows into lowest key (-1000), existing group (-29), and NULL tenant_id.
         runtime
             .execute_query(
                 "INSERT INTO ledger (id, tenant_id, amount) VALUES (9001, -1000, -50), (9002, -1000, 150), (9003, -29, 333), (9004, NULL, 42)",
@@ -9335,7 +8811,6 @@ mod tests {
             );
         }
 
-        // Checkpoint + reopen and re-verify parity.
         runtime.checkpoint().expect("checkpoint after dirty");
         drop(runtime);
         let reopened = open(&options);
@@ -9380,11 +8855,9 @@ mod tests {
 
         let runtime = open(&options);
         let sql = "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM sparse_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5";
-        // Before missing-field row: covering BTREE hits cleanly.
         let (hits_clean, _, _) = b71b_assert_oracle_parity(&runtime, sql);
         assert_eq!(hits_clean, 1);
 
-        // A row without the nullable `amount` has an entry too, with NULL.
         runtime
             .execute_query("INSERT INTO sparse_orders (id, tenant_id) VALUES (9999, 1)")
             .expect("insert missing-field row");
@@ -9462,7 +8935,6 @@ mod tests {
         drop(seed);
 
         let runtime = open(&options);
-        // 1. TTL & masked tables must bypass covering BTREE completely (no policy bypass!).
         runtime.invalidate_result_cache();
         super::reset_test_covering_btree_agg_trace();
         let ttl_res = runtime
@@ -9473,8 +8945,6 @@ mod tests {
         assert_eq!(ttl_res.result.records.len(), 5);
         assert_eq!(super::test_covering_btree_agg_trace().0, 0);
 
-        // Non-admin reader is subject to dynamic PII masking (`MASKED WITH DEFAULT`):
-        // covering BTREE MUST stay completely bypassed (`hits == 0`) with exact parity!
         {
             struct AuthResetGuard;
             impl Drop for AuthResetGuard {
@@ -9498,7 +8968,6 @@ mod tests {
 
         let plain_sql = "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM plain_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5";
 
-        // 2. SSI (`BEGIN ISOLATION LEVEL SERIALIZABLE`) must fall back via SafetyGate.
         runtime
             .execute_query("BEGIN ISOLATION LEVEL SERIALIZABLE")
             .expect("begin ssi");
@@ -9507,8 +8976,6 @@ mod tests {
         assert_eq!(ssi_skip, Some(super::CoveringBtreeSkipReason::SafetyGate));
         runtime.execute_query("ROLLBACK").expect("rollback ssi");
 
-        // 3. Active read-write transaction with uncommitted INSERT must fall back via SafetyGate
-        //    and see its uncommitted row cleanly!
         runtime.execute_query("BEGIN").expect("begin rw");
         runtime
             .execute_query(
@@ -9525,7 +8992,6 @@ mod tests {
         );
         runtime.execute_query("ROLLBACK").expect("rollback rw");
 
-        // 4. Rollback toggle skips cleanly with Disabled telemetry & restores normal hits after.
         let before_disabled = super::covering_btree_agg_stats().skip_disabled;
         runtime.invalidate_result_cache();
         super::set_test_disable_covering_btree_agg(true);
@@ -9539,7 +9005,6 @@ mod tests {
         let (restored_hits, _, _) = b71b_assert_oracle_parity(&runtime, plain_sql);
         assert_eq!(restored_hits, 1);
 
-        // 5. Stale / non-queryable index gate MUST fail closed via SafetyGate!
         runtime
             .index_store_ref()
             .mark_collection_non_queryable("plain_orders");
@@ -9551,8 +9016,6 @@ mod tests {
     #[test]
     fn b71b_covering_btree_ordered_agg_cost_gate_low_cardinality_and_high_skew_fallback() {
         let directory = tempfile::tempdir().expect("b71b cost gate fixture");
-        // Big-RAM budget (`4 GiB`) so elastic SQL projections are enabled and the
-        // cost model strictly gates covering BTREE by prefix rows + overlay size!
         let options = RedDBOptions::persistent(directory.path().join("b71b_cost.rdb"))
             .with_memory_budget(4 * 1024 * 1024 * 1024)
             .with_storage_profile(
@@ -9570,7 +9033,6 @@ mod tests {
             ))
             .expect("idx");
         }
-        // Populate 4,800 rows in each table using 100-row batches.
         let n = 4_800i64;
         for start in (0..n).step_by(100) {
             let end = (start + 100).min(n);
@@ -9612,7 +9074,6 @@ mod tests {
             "4 GiB fixture must have elastic slab pool enabled"
         );
 
-        // 1. Uniform 240 groups ASC LIMIT 5 -> ~101 postings << budget -> HITS covering BTREE!
         let (u_hits, u_postings, u_skip) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
@@ -9620,7 +9081,6 @@ mod tests {
         assert_eq!(u_hits, 1, "uniform prefix must hit (skip={u_skip:?})");
         assert!(u_postings <= 150, "u_postings={u_postings}");
 
-        // 2. Unbounded ASC and DESC LIMIT 5 under big RAM -> upfront CostGate skip (0 postings)!
         for sql in [
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id ASC",
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id DESC LIMIT 5",
@@ -9631,8 +9091,6 @@ mod tests {
             assert_eq!(skip, Some(super::CoveringBtreeSkipReason::CostGate));
         }
 
-        // 3. Low cardinality (4 groups, 1,200 rows/group) ASC LIMIT 2 -> exceeds prefix budget (600)
-        //    -> bails cleanly via CostGate to elastic/hash with exact parity!
         let (lc_hits, _, lc_skip) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM low_card_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
@@ -9640,8 +9098,6 @@ mod tests {
         assert_eq!(lc_hits, 0, "low-cardinality table must bail via CostGate");
         assert_eq!(lc_skip, Some(super::CoveringBtreeSkipReason::CostGate));
 
-        // 4. High skew (90% = 4,320 rows in FIRST key -1000) ASC LIMIT 2 -> hits runtime prefix
-        //    budget and bails via CostGate!
         let (sf_hits, _, sf_skip) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM skew_first_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
@@ -9649,7 +9105,6 @@ mod tests {
         assert_eq!(sf_hits, 0, "90%-hot first key must bail via CostGate");
         assert_eq!(sf_skip, Some(super::CoveringBtreeSkipReason::CostGate));
 
-        // 5. High skew (90% in LAST key +1000) ASC LIMIT 2 -> tiny prefix (< 20 postings!) -> HITS!
         let (sl_hits, sl_postings, sl_skip) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM skew_last_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
@@ -9660,7 +9115,6 @@ mod tests {
         );
         assert!(sl_postings <= 50, "sl_postings={sl_postings}");
 
-        // 6. Large dirty overlay (> 1,024 touched rows under big RAM) -> CostGate skip!
         for start in (0..1_100i64).step_by(100) {
             let vals: Vec<String> = (start..start + 100)
                 .map(|j| format!("({},{},{})", 10_000 + j, j % 240, j))
@@ -9815,7 +9269,6 @@ mod tests {
             )
             .expect("create index");
 
-        // 4,500 rows across 150 buckets (30 rows/bucket, mix of positive, negative, and NULL).
         let mut id = 1i64;
         for bucket_start in (0..150i64).step_by(5) {
             let mut vals = Vec::with_capacity(150);
@@ -9843,8 +9296,6 @@ mod tests {
             "adjunct subtree summary must be strictly opt-in (None by default)"
         );
 
-        // 1. Default 512-row leaf spans (~9 leaves): wide BETWEEN skips >= 5 interior leaves
-        //    and visits <= 2 boundary leaves!
         let wide_default = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_metrics",
@@ -9866,7 +9317,6 @@ mod tests {
         );
         assert!(runtime.paged_btree_has_subtree_summary("b74a_metrics", "idx_b74a_bucket_amount"));
 
-        // 2. Small-group skip (<= 2 covered spans at span_capacity = 512) falls back to direct scan.
         let small = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_metrics",
@@ -9882,7 +9332,6 @@ mod tests {
         );
         assert_eq!(small.telemetry.leaves_skipped, 0);
 
-        // 3. Finer 64-row leaf spans (~70 leaves): wide BETWEEN skips >= 40 leaves & visits <= 2!
         let wide_64 = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_metrics",
@@ -9895,7 +9344,6 @@ mod tests {
         assert!(wide_64.telemetry.leaves_skipped >= 40);
         assert!(wide_64.telemetry.leaves_visited <= 2);
 
-        // 4. Full unbounded range skips 100% of leaves (`leaves_visited == 0`)!
         let full = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_metrics",
@@ -9908,7 +9356,6 @@ mod tests {
         assert_eq!(full.telemetry.leaves_visited, 0);
         assert_eq!(full.telemetry.leaves_skipped, full.telemetry.leaves_total);
 
-        // 5. Inverted empty range returns 0 cleanly.
         let empty = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_metrics",
@@ -9920,7 +9367,6 @@ mod tests {
         assert_eq!(empty.summary.count, 0);
         assert_eq!(empty.summary.non_null_count, 0);
 
-        // 6. Public JSON helper returns exact matching fields & telemetry.
         let json = runtime
             .paged_btree_subtree_range_agg_json(
                 "b74a_metrics",
@@ -9960,8 +9406,6 @@ mod tests {
             .execute_query("CREATE INDEX idx_b74a_rw ON b74a_rw (bucket, amount) USING BTREE")
             .expect("create index");
 
-        // 1,200 base rows across buckets 1..=120 (10 rows/bucket), plus unique extreme markers
-        // in interior bucket 60 (`-99999` and `+99999`).
         let mut id = 1i64;
         for chunk in (1..=120i64).step_by(10) {
             let mut vals = Vec::with_capacity(100);
@@ -9987,7 +9431,6 @@ mod tests {
         }
         runtime.flush().expect("checkpoint");
 
-        // Prime the adjunct subtree summary (`span_capacity = 64` -> ~19 leaves).
         let base = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_rw",
@@ -10000,7 +9443,6 @@ mod tests {
         assert!(base.telemetry.leaves_skipped >= 10);
         assert_eq!(base.telemetry.repaired_rows, 0);
 
-        // 1. Live INSERTs (inside range, before first leaf, after last leaf, and NULL).
         runtime
             .execute_query(
                 "INSERT INTO b74a_rw (id, bucket, amount) VALUES \
@@ -10018,13 +9460,10 @@ mod tests {
         assert!(after_ins.telemetry.used_summary);
         assert_eq!(after_ins.telemetry.repaired_rows, 4);
 
-        // Also check full range including out-of-base-bounds rows `-5` and `500`.
         let full_after_ins =
             b74a_assert_summary_matches_oracle(&runtime, "b74a_rw", "idx_b74a_rw", None, None, 64);
         assert_eq!(full_after_ins.telemetry.repaired_rows, 0);
 
-        // 2. Live UPDATEs: same-bucket amount change + cross-span bucket move out of range
-        //    + cross-span move into range.
         runtime
             .execute_query("UPDATE b74a_rw SET amount = 12345 WHERE bucket = 50 AND amount = 500")
             .expect("update same span");
@@ -10047,8 +9486,6 @@ mod tests {
         assert!(after_upd.telemetry.used_summary);
         assert!(after_upd.telemetry.repaired_rows >= 3);
 
-        // 3. DELETE the unique MIN (`-99999`) AND unique MAX (`+99999`) inside interior bucket 60
-        //    -> triggers targeted single-leaf extreme repair (`repaired_extreme_leaves > 0`)!
         runtime
             .execute_query("DELETE FROM b74a_rw WHERE bucket = 60 AND amount = -99999")
             .expect("delete min");
@@ -10071,7 +9508,6 @@ mod tests {
             after_del_extremes.telemetry
         );
 
-        // 4. Rolled-back transaction INSERT must NEVER be counted after ROLLBACK.
         runtime.execute_query("BEGIN").expect("begin");
         runtime
             .execute_query("INSERT INTO b74a_rw (id, bucket, amount) VALUES (9001, 55, 555555)")
@@ -10091,8 +9527,6 @@ mod tests {
         );
         assert_eq!(after_rollback.summary.sum, after_del_extremes.summary.sum);
 
-        // 5. Float table: deleting a large float triggers targeted exact leaf sum recompute
-        //    with zero cancellation drift!
         runtime
             .execute_query("CREATE TABLE b74a_flt (id INTEGER, bucket INTEGER, amount FLOAT)")
             .expect("create float table");
@@ -10187,7 +9621,6 @@ mod tests {
         }
         runtime.flush().expect("checkpoint");
 
-        // Fetch the published SecondaryIndexRead and pick a real interior base posting as victim.
         let provider = runtime
             .index_store_ref()
             .paged_btrees
@@ -10215,15 +9648,12 @@ mod tests {
             .expect("scan base");
         assert_eq!(all_base.len(), 600);
 
-        // Simulate a deferred DELETE at `rev <= cut` plus a newer INSERT at `rev > cut`:
-        // `base_root` STILL contains `victim` because the checkpoint deferred it!
         let (victim_key, victim_id, victim_amount) = all_base[300].clone();
         let (second_victim_key, second_victim_id, second_victim_amount) = all_base[350].clone();
         let mut overlay = super::OverlayBtree::default();
         overlay.remove_with_prior(victim_id, BasePriorKey::Known(victim_key.clone()));
         let cut = overlay.revision;
 
-        // Also record a post-cut live insert (`rev > cut`) with key for `(bucket=30, amount=7777)`.
         let new_eid = EntityId::new(999_999);
         let new_key = provider
             .projection
@@ -10247,7 +9677,6 @@ mod tests {
             overlay.recounted_bytes(),
             "memory accounting must remain exact after deferred retire_through"
         );
-        // Verify P0 precondition: victim has `revision <= cut`, `key == None`, and preserved `Known` prior!
         let (victim_rev, victim_entry) = &overlay.touched[&victim_id];
         assert!(*victim_rev <= cut);
         assert!(victim_entry.is_none());
@@ -10256,7 +9685,6 @@ mod tests {
             Some(&BasePriorKey::Known(victim_key))
         );
 
-        // Seed fresh SubtreeSummaryTree for new generation `gen = 1` using ALL retained `overlay.touched`!
         let touched_seed: std::collections::HashMap<EntityId, Option<Vec<u8>>> = overlay
             .touched
             .iter()
@@ -10271,7 +9699,7 @@ mod tests {
                 .expect("build")
                 .expect("tree");
 
-        let expected_count = (all_base.len() as u64) - 1 + 1; // - victim + new_eid
+        let expected_count = (all_base.len() as u64) - 1 + 1;
         let expected_sum: i128 = all_base
             .iter()
             .map(|(_, _, a)| i128::from(*a))
@@ -10292,8 +9720,6 @@ mod tests {
             super::subtree_summary::NumericSum::Int(expected_sum)
         );
 
-        // Now apply a SECOND delete in the new generation via repair-on-read and verify
-        // victim STILL never resurrects!
         overlay.remove_with_prior(second_victim_id, BasePriorKey::Known(second_victim_key));
         let ids = overlay
             .delta_ring
@@ -10339,7 +9765,6 @@ mod tests {
             OVERLAY_DELTA_RING_CAPACITY,
         };
 
-        // 1. Exact ring boundary unit check: 1,024 revisions succeed, 1,025th overflows (`None`).
         let mut ring = OverlayDeltaRing::default();
         for rev in 1..=(OVERLAY_DELTA_RING_CAPACITY as u64) {
             ring.record(rev, EntityId::new(rev % 37));
@@ -10354,8 +9779,6 @@ mod tests {
             "1,025th revision must fail closed with None"
         );
 
-        // 2. End-to-end runtime check: ring overflow, generation bump, reopen invalidation,
-        //    and byte-for-byte 0 disk diff!
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("b74a_lifecycle.rdb");
         let options = RedDBOptions::persistent(&db_path)
@@ -10391,7 +9814,6 @@ mod tests {
         }
         runtime.flush().expect("checkpoint 1");
 
-        // Prime subtree summary.
         let r0 = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_life",
@@ -10403,8 +9825,6 @@ mod tests {
         assert!(r0.telemetry.used_summary);
         assert!(runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
 
-        // Overrun the 1,024-entry ring by updating the SAME row 1,025 times
-        // (keeps `overlay.touched.len() == 1` under churn gate while overflowing ring!).
         for step in 0..1_025i64 {
             runtime
                 .execute_query(&format!(
@@ -10445,7 +9865,6 @@ mod tests {
             "ring overflow must evict stale summary"
         );
 
-        // With default churn limit (512 < 1,026 MVCC versions), rebuild fails closed with ChurnGate.
         let churn_err = runtime
             .index_store_ref()
             .paged_btree_subtree_range_agg(&runtime, &req, &cancel)
@@ -10453,7 +9872,6 @@ mod tests {
             .expect_err("must fail closed on churn gate");
         assert_eq!(churn_err, SubtreeFallbackReason::ChurnGate);
 
-        // With churn budget covering the burst, rebuild succeeds and matches SQL oracle.
         let mut high_churn_req = req;
         high_churn_req.config.max_overlay_churn = 4_096;
         let rebuilt = runtime
@@ -10483,7 +9901,6 @@ mod tests {
         );
         assert!(runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
 
-        // Checkpoint bumps generation -> immediately clears in-RAM summary!
         runtime.flush().expect("checkpoint 2");
         assert!(
             !runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"),
@@ -10491,7 +9908,6 @@ mod tests {
         );
         drop(runtime);
 
-        // Capture exact `.rdb` bytes on disk before read-only reopen + subtree summary attachment.
         let bytes_before = std::fs::read(&db_path).expect("read rdb before");
 
         let runtime2 = open(&options);
@@ -10512,7 +9928,6 @@ mod tests {
         assert!(runtime2.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
         drop(runtime2);
 
-        // Verify ZERO persisted bytes written to `.rdb` by attaching/querying the subtree summary!
         let bytes_after = std::fs::read(&db_path).expect("read rdb after");
         assert_eq!(
             bytes_before, bytes_after,
@@ -10538,8 +9953,6 @@ mod tests {
             .execute_query("CREATE INDEX idx_b74a_dup ON b74a_dup (bucket, amount) USING BTREE")
             .expect("create index");
 
-        // 1,000 rows where every 25 rows share the EXACT same `(bucket, amount)` key,
-        // intentionally straddling 64-row span capacities!
         let mut id = 1i64;
         for group in (0..40i64).step_by(4) {
             let mut vals = Vec::with_capacity(100);
@@ -10573,7 +9986,6 @@ mod tests {
             );
         }
 
-        // Delete & update rows with duplicated keys and re-verify exact parity!
         runtime
             .execute_query("DELETE FROM b74a_dup WHERE id IN (51, 52, 126, 251, 501)")
             .expect("delete dups");
@@ -10618,8 +10030,6 @@ mod tests {
             .execute_query("CREATE INDEX idx_b74c_dup ON b74c_dup (bucket, amount) USING BTREE")
             .expect("create index");
 
-        // 3 large groups (`bucket` 1, 2, 3) with duplicate keys straddling span_capacity=64
-        // (100 identical `(bucket, 42)` rows per group + 160 distinct rows = 260 rows/group -> ~4 spans/group).
         let mut id = 1i64;
         for bucket in [1i64, 2, 3] {
             let mut vals = Vec::with_capacity(260);
@@ -10671,10 +10081,8 @@ mod tests {
             .expect("walk base");
         assert_eq!(all_base.len(), 780);
 
-        // Simulate deferred deletes across bucket 1 (duplicate boundary row) and bucket 2 (interior row)
-        // plus a post-cut live insert into bucket 3.
-        let (v1_key, v1_id, _, v1_amt) = all_base[50].clone(); // inside 100-dup run of bucket 1
-        let (v2_key, v2_id, _, v2_amt) = all_base[380].clone(); // inside bucket 2
+        let (v1_key, v1_id, _, v1_amt) = all_base[50].clone();
+        let (v2_key, v2_id, _, v2_amt) = all_base[380].clone();
         let mut overlay = super::OverlayBtree::default();
         overlay.remove_with_prior(v1_id, BasePriorKey::Known(v1_key));
         overlay.remove_with_prior(v2_id, BasePriorKey::Known(v2_key));

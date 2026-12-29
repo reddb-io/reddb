@@ -1,20 +1,3 @@
-//! Per-transport inventories for the command-coverage artifact.
-//!
-//! Every inventory is derived from that transport's own source of truth, so a
-//! dispatcher change moves the generated matrix instead of leaving it stale:
-//!
-//! - gRPC: the rpc-to-command binding table in
-//!   [`crate::grpc::catalog_dispatch`], itself pinned against the `service
-//!   RedDb` block of `crates/reddb-grpc-proto/proto/reddb.proto`.
-//! - MCP: the [`crate::mcp::tools::all_tools`] registry plus the `reddb.ask`
-//!   binding that lives outside it.
-//! - RedWire: the real `handle_session` dispatch arms, mapped through
-//!   `redwire_command_id` in
-//!   `crates/reddb-server/src/wire/redwire/session.rs`.
-//! - stdio: the catalog-backed method table in
-//!   [`crate::rpc_stdio::stdio_method_catalog`], including each remote
-//!   disposition.
-
 use std::collections::BTreeSet;
 
 use reddb_wire::redwire::MessageKind;
@@ -51,20 +34,14 @@ const REDWIRE_DISPATCH_KINDS: [MessageKind; 24] = [
     MessageKind::StreamCancel,
 ];
 
-/// How many of [`REDWIRE_DISPATCH_KINDS`], from the start, are queries.
 const REDWIRE_QUERY_KINDS: usize = 4;
 
-/// The stdio method name prefix whose arms are declared locally only to reject
-/// the call: embedded stdio has no auth backend, so `auth.*` is excluded from
-/// the local-versus-remote comparison.
 pub(crate) const STDIO_AUTH_PREFIX: &str = "auth.";
 
-/// Catalog commands reachable over gRPC.
 pub(crate) fn grpc_command_ids() -> BTreeSet<&'static str> {
     crate::grpc::catalog_dispatch::bound_command_ids().collect()
 }
 
-/// Catalog commands reachable over MCP, from the advertised tool registry.
 pub(crate) fn mcp_command_ids() -> BTreeSet<&'static str> {
     crate::mcp::tools::all_tools()
         .into_iter()
@@ -73,36 +50,26 @@ pub(crate) fn mcp_command_ids() -> BTreeSet<&'static str> {
         .collect()
 }
 
-/// Catalog commands reachable over RedWire, from the real frame dispatch plus
-/// the handshake-only `auth.login` command.
 pub(crate) fn redwire_command_ids() -> BTreeSet<&'static str> {
     REDWIRE_DISPATCH_KINDS
         .iter()
         .copied()
         .filter_map(redwire_command_id)
-        // `auth.login` is handled by `perform_handshake`, before the frame
-        // dispatch loop.
         .chain(std::iter::once("auth.login"))
         .collect()
 }
 
-/// Query kinds with a real dispatch arm in `handle_session`, once for each path
-/// that runs them before the main dispatcher: inline on a multi-threaded
-/// runtime, and on a blocking worker otherwise. A client can reach either, so
-/// a kind missing from one path must not be hidden by the other.
 fn redwire_query_kinds() -> [Vec<&'static str>; 2] {
     let session = after(REDWIRE_SESSION_SOURCE, "pub async fn handle_session<S>(");
     let inline = after(session, "let exec = || {");
     let blocking = after(inline, "redwire_test_blocking_gate(correlation_id);");
     let indent = "                            ";
     [inline, blocking].map(|path| {
-        // Excludes the matches nested in an arm, which are indented further.
         let arms = section(path, "match frame.kind {", &format!("\n{indent}_ => "));
         frame_kind_arms(arms, indent)
     })
 }
 
-/// The other RedWire `MessageKind`s, from the main `handle_session` dispatcher.
 fn redwire_session_kinds() -> Vec<&'static str> {
     let arms = section(
         REDWIRE_SESSION_SOURCE,
@@ -121,7 +88,6 @@ fn frame_kind_arms<'a>(arms: &'a str, indent: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Catalog commands with an explicit stdio disposition.
 pub(crate) fn stdio_command_ids() -> BTreeSet<&'static str> {
     crate::rpc_stdio::stdio_method_catalog()
         .iter()
@@ -129,9 +95,6 @@ pub(crate) fn stdio_command_ids() -> BTreeSet<&'static str> {
         .collect()
 }
 
-/// Slice `source` between the first `start` anchor and the first `end`
-/// terminator after it. Anchors are load-bearing: a miss means the transport
-/// moved and the inventory would silently go empty, so it panics instead.
 fn after<'a>(source: &'a str, marker: &str) -> &'a str {
     let from = source
         .find(marker)
@@ -147,14 +110,8 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     &rest[..to]
 }
 
-/// Collect the string-literal patterns of a `match` table. Only lines at
-/// exactly `indent` are considered, so string literals nested inside arm bodies
-/// are not mistaken for arms. Handles both `"a" => …` and or-patterns split
-/// across lines (`"a"` / `| "b" => …`).
 fn match_arm_literals(table: &'static str, indent: &str) -> Vec<&'static str> {
     let mut names = Vec::new();
-    // Source inspection precedes cfg expansion. Only include the next
-    // match arm if it is present in the compiled transport.
     let mut lines = table.lines();
     while let Some(line) = lines.next() {
         if !cfg!(target_os = "wasi") && line.trim() == r#"#[cfg(target_os = "wasi")]"# {
@@ -189,7 +146,6 @@ fn stdio_methods(dispatcher: &str) -> Vec<&'static str> {
     match_arm_literals(table, "        ")
 }
 
-/// stdio JSON-RPC methods served by the embedded (`memory://`, `file://`) backend.
 pub(crate) fn stdio_local_methods() -> Vec<&'static str> {
     let mut methods = stdio_methods("fn dispatch_method(");
     let cache = after(include_str!("../rpc_stdio/cache.rs"), "Ok(match method {");
@@ -197,7 +153,6 @@ pub(crate) fn stdio_local_methods() -> Vec<&'static str> {
     methods
 }
 
-/// stdio JSON-RPC methods with a remote (`grpc://` proxy) disposition.
 pub(crate) fn stdio_remote_methods() -> Vec<&'static str> {
     crate::rpc_stdio::stdio_method_catalog()
         .iter()
@@ -205,7 +160,6 @@ pub(crate) fn stdio_remote_methods() -> Vec<&'static str> {
         .collect()
 }
 
-/// stdio JSON-RPC methods implemented by the remote backend.
 pub(crate) fn stdio_remote_served_methods() -> Vec<&'static str> {
     crate::rpc_stdio::stdio_method_catalog()
         .iter()
@@ -219,7 +173,6 @@ pub(crate) fn stdio_remote_served_methods() -> Vec<&'static str> {
         .collect()
 }
 
-/// stdio JSON-RPC methods explicitly rejected by the remote backend.
 pub(crate) fn stdio_remote_unsupported_methods() -> Vec<(&'static str, &'static str)> {
     crate::rpc_stdio::stdio_method_catalog()
         .iter()
@@ -232,8 +185,6 @@ pub(crate) fn stdio_remote_unsupported_methods() -> Vec<(&'static str, &'static 
         .collect()
 }
 
-/// Locally served stdio methods that have no remote-mode arm. `auth.*` is
-/// excluded because those arms exist locally only to return an error.
 pub(crate) fn stdio_remote_gap() -> Vec<&'static str> {
     let remote = stdio_remote_methods();
     stdio_local_methods()
@@ -277,8 +228,6 @@ mod tests {
         );
     }
 
-    /// The full stdio local table. Pinned by name, not just by count, because
-    /// renaming an arm keeps the count intact.
     const STDIO_LOCAL_METHODS: [&str; 30] = [
         "tx.begin",
         "tx.commit",
@@ -443,9 +392,6 @@ mod tests {
         assert!(!stdio_command_ids().is_empty());
     }
 
-    /// Every id an adapter claims to serve must exist in the catalog, or the
-    /// matrix would silently drop that adapter's coverage: the join is keyed on
-    /// the catalog's rows.
     #[test]
     fn every_transport_inventory_names_catalogued_commands() {
         let catalog = crate::server::command_catalog();

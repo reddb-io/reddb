@@ -1,5 +1,3 @@
-//! Canonical window phase over admitted records, preserving native Value variants.
-//! Hosts retain expression evaluation, materialization admission and secret output policy.
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -11,9 +9,6 @@ use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
 
 use super::projection::{projection_name, projection_uses_secret};
 
-/// Inputs must already have passed parser/AST admission and row visibility checks.
-/// Storage-backed hosts override the fallible evaluator; existing optional hosts
-/// retain their typed/legacy expression policy through the default adapter.
 pub trait WindowHost {
     type Error;
     fn guard_materialization(&self, rows: usize) -> Result<(), Self::Error>;
@@ -33,10 +28,6 @@ pub trait WindowHost {
     fn query_error(&self, message: String) -> Self::Error;
 }
 
-/// Evaluate every `Projection::Window` in `projections` and write
-/// the result back onto each record under the projection's output
-/// label. After this call, the projection node can resolve window
-/// outputs via `record.get(label)` exactly like any other column.
 pub fn apply_with_host<H: WindowHost>(
     host: &H,
     records: &mut [UnifiedRecord],
@@ -50,11 +41,6 @@ pub fn apply_with_host<H: WindowHost>(
     let has_window = projections
         .iter()
         .any(|p| matches!(p, Projection::Window { .. }));
-    // Issue #769 — window functions buffer every row to partition and
-    // rank them, so the row set must be materialized in full. Cap it
-    // before doing the per-partition work. Only relevant when a window
-    // projection is actually present; plain projections route through
-    // here untouched.
     if has_window {
         host.guard_materialization(records.len())?;
     }
@@ -69,9 +55,6 @@ pub fn apply_with_host<H: WindowHost>(
             return Err(host.query_error("window projection exceeds nesting limit".into()));
         }
         let label = projection_name(projection);
-        // A window result may depend on another row (LAG/LEAD or a frame
-        // aggregate). A NULL input on the destination row does not make
-        // the value copied from a secret input public.
         let sensitive = records
             .iter()
             .any(|record| projection_uses_secret(projection, record, table_name, table_alias));
@@ -87,12 +70,6 @@ pub fn apply_with_host<H: WindowHost>(
     Ok(())
 }
 
-/// Evaluate a projection that represents a per-call constant (the
-/// offset / default arguments to LAG / LEAD). Handles the
-/// `Projection::Column("LIT:…")` shape emitted by `expr_to_projection`
-/// for literals, the `SUB(LIT:0, LIT:n)` shape emitted for unary
-/// negation, and falls back to the typed `evaluator::evaluate` for
-/// everything else.
 fn eval_projection_constant<H: WindowHost>(
     host: &H,
     depth: u32,
@@ -107,7 +84,6 @@ fn eval_projection_constant<H: WindowHost>(
             return Ok(Some(value));
         }
     }
-    // Preserve the lowered unary-minus form used by LAG/LEAD defaults.
     if let Projection::Function(name, sub_args) = proj {
         let base = name.split(':').next().unwrap_or(name);
         if base.eq_ignore_ascii_case("SUB") && sub_args.len() == 2 {
@@ -131,8 +107,6 @@ fn eval_projection_constant<H: WindowHost>(
     host.try_evaluate_expression(&expr, record)
 }
 
-// Bound projection recursion before the lowering routine walks it. Embedded Expr /
-// Filter trees and window specs retain their existing parser/AST admission limits.
 fn window_projection_depth_allowed(projection: &Projection) -> bool {
     let mut pending = vec![(projection, 0)];
     while let Some((projection, depth)) = pending.pop() {
@@ -166,8 +140,6 @@ fn compute_window_column<H: WindowHost>(
     let upper = func_name.to_uppercase();
     let row_count = records.len();
 
-    // Materialise partition + order keys for every row up front so the
-    // per-partition sort comparator is a pure integer comparison.
     let partition_keys: Vec<Vec<CanonicalKey>> = records
         .iter()
         .map(|rec| {
@@ -204,9 +176,6 @@ fn compute_window_column<H: WindowHost>(
         })
         .collect::<Result<Vec<_>, H::Error>>()?;
 
-    // Group row indices by partition key, preserving first-seen order
-    // so functions without a partition_by still see deterministic
-    // partition iteration.
     let mut groups: HashMap<Vec<CanonicalKey>, Vec<usize>> = HashMap::new();
     let mut group_order: Vec<Vec<CanonicalKey>> = Vec::new();
     for (i, key) in partition_keys.iter().enumerate() {
@@ -239,10 +208,6 @@ fn compute_window_column<H: WindowHost>(
 
     let mut results: Vec<Value> = vec![Value::Null; row_count];
 
-    // Pre-evaluate the source-column expression for the five aggregate
-    // OVER functions (slice 7c). COUNT(*) — encoded as `Projection::All`
-    // — has no source expression, so we leave the vector empty and the
-    // aggregator interprets that as "count every row in the frame".
     let agg_src_values: Vec<Value> =
         if matches!(upper.as_str(), "SUM" | "AVG" | "MIN" | "MAX" | "COUNT") {
             match args.first() {
@@ -420,21 +385,6 @@ fn compute_window_column<H: WindowHost>(
     Ok(())
 }
 
-/// Resolve the frame's `[start, end]` row positions (inclusive,
-/// indexed into the sorted partition slice) for the row at `pos`.
-///
-/// Slice 7c handles three explicit frame variants plus the SQL
-/// defaults:
-/// - No ORDER BY → frame = the whole partition (unordered aggregate).
-/// - ORDER BY present and `frame: None` → `RANGE UNBOUNDED PRECEDING
-///   AND CURRENT ROW` (the SQL default for ordered windows). "CURRENT
-///   ROW" under RANGE means *peers* — every row whose ORDER BY keys
-///   equal the current row's keys, so ties accumulate together.
-/// - `ROWS UNBOUNDED PRECEDING AND CURRENT ROW` → `[0, pos]`.
-/// - `ROWS BETWEEN N PRECEDING AND CURRENT ROW` → `[max(0, pos-N), pos]`.
-///
-/// Anything else (FOLLOWING bounds, RANGE arithmetic, etc.) is out of
-/// scope for slice 7c and returns an explicit host query error.
 fn frame_bounds<H: WindowHost>(
     host: &H,
     pos: usize,
@@ -493,10 +443,6 @@ fn frame_bounds<H: WindowHost>(
     }
 }
 
-/// Under RANGE, CURRENT ROW extends through every peer row — i.e.
-/// every subsequent row sharing the current row's ORDER BY keys. The
-/// partition is already sorted, so peers are contiguous; walk forward
-/// from `pos` while the keys still match.
 fn range_current_row_end(
     pos: usize,
     partition_indices: &[usize],
@@ -512,7 +458,6 @@ fn range_current_row_end(
     end
 }
 
-/// `ROWS N PRECEDING` — N must be a non-negative integer literal.
 fn preceding_offset_value<H: WindowHost>(
     host: &H,
     expr: &reddb_rql::ast::Expr,

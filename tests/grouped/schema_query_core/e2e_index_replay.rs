@@ -1,11 +1,3 @@
-//! Repro for T1.3: secondary indexes must survive a restart.
-//!
-//! Open a persistent DB, CREATE TABLE + INSERT + CREATE INDEX, drop the
-//! runtime, reopen the same path, and assert that:
-//!   1. table data is still there
-//!   2. equality queries on the indexed column hit the index
-//!      (correctness — they must return the right rows)
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -67,10 +59,6 @@ fn persistent_reopen_restores_indexed_query_results() {
         range.result.records.len()
     );
 
-    // Verify the index is actually re-hydrated (not just a full-scan
-    // fallback yielding correct results). EXPLAIN should mention an
-    // index_seek-style operator on `idx_city` for the equality, not a
-    // raw `table_scan`.
     let explain = rt
         .execute_query("EXPLAIN SELECT * FROM users WHERE city = 'NYC'")
         .unwrap();

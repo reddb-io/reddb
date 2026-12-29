@@ -1,26 +1,3 @@
-//! Issue #730 / slice E of PRD #718 — HTTP smoke for
-//! `QUEUE READ … WAIT <duration>`.
-//!
-//! The runtime path (#728) and the cap/txn rejection path (#727) are
-//! already pinned by their own runtime-level tests. This file exists
-//! only to verify that the four canonical WAIT outcomes survive a
-//! real HTTP round-trip through `RedDBServer`:
-//!
-//!   1. Empty queue + WAIT 200ms → HTTP 200 with empty `records`,
-//!      and the round-trip blocks for ~the budget.
-//!   2. Producer enqueues from a separate HTTP client during the
-//!      waiter's WAIT → the message is delivered over HTTP.
-//!   3. WAIT > server cap → HTTP 400 whose body names the cap key
-//!      (`queue.max_wait_ms` in `red.config`) and the active cap value.
-//!   4. Registry cancellation while a WAIT is parked → HTTP 400 with
-//!      the explicit `QUEUE READ WAIT cancelled` message — not a
-//!      200/empty timeout. Today the only cancellation primitive on
-//!      the registry is `cancel_all()` (the disconnect-driven
-//!      per-waiter cancel hinted at by the brief is not wired into
-//!      this server, which does not use axum); the smoke pins the
-//!      HTTP propagation path the same way the #728 runtime test
-//!      pins the runtime path.
-
 use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -47,9 +24,6 @@ fn start_server() -> ServerHandle {
     }
 }
 
-/// Issue a single POST /query, read the full response (Connection:
-/// close so the server flushes + drops on its own), and return
-/// `(status, body)`.
 fn post_query(addr: std::net::SocketAddr, sql: &str) -> (u16, String) {
     let body = format!("{{\"query\": {}}}", json_string(sql));
     let request = format!(
@@ -79,8 +53,6 @@ fn parse_http_response(raw: &str) -> (u16, String) {
     (status, body.to_string())
 }
 
-/// Minimal JSON string escaper for the small set of SQL bodies used
-/// in this file. The smoke tests do not pass arbitrary user input.
 fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -98,15 +70,10 @@ fn json_string(s: &str) -> String {
 }
 
 fn records_count(body: &str) -> usize {
-    // The query envelope is `{"result":{"columns":[...],"records":[...]}}`.
-    // For smoke-level checks, counting message_id occurrences in the
-    // records segment is enough to distinguish empty vs delivered
-    // without pulling a JSON parser into a transport-shape test.
     let start = match body.find("\"records\":[") {
         Some(i) => i + "\"records\":[".len(),
         None => return 0,
     };
-    // Find matching ']' at depth 0 considering nested brackets in values.
     let bytes = body.as_bytes();
     let mut depth = 1usize;
     let mut end = bytes.len();
@@ -237,13 +204,6 @@ fn http_wait_cancellation_returns_explicit_error_not_empty_timeout() {
     let (s, _) = post_query(h.addr, "QUEUE GROUP CREATE qhttp_cancel workers");
     assert_eq!(s, 200);
 
-    // Trigger cancellation mid-WAIT through the runtime registry. The
-    // brief frames cancellation as "client disconnect (axum)" — this
-    // server does not use axum and has no per-connection disconnect→
-    // cancel wiring today, so the only cancellation primitive on the
-    // registry is `cancel_all()`. The HTTP-layer assertion is the
-    // load-bearing one: the response must be an explicit cancellation
-    // error, not a 200/empty timeout.
     let registry = Arc::clone(&h.server.runtime().queue_wait_registry());
     let canceler = thread::spawn(move || {
         thread::sleep(Duration::from_millis(120));
@@ -265,7 +225,5 @@ fn http_wait_cancellation_returns_explicit_error_not_empty_timeout() {
         "cancellation error should be explicit over HTTP, body={body}"
     );
 
-    // Leave the shared registry in a known state in case future cases
-    // share a process-wide counter (none today, cheap insurance).
     h.server.runtime().queue_wait_registry().reset_cancelled();
 }

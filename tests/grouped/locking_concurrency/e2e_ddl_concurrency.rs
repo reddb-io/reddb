@@ -1,14 +1,3 @@
-//! Phase 1.T5 — DDL takes `(Global, IX) → (Collection, X)`.
-//!
-//! Three properties:
-//!
-//! 1. A `CREATE TABLE` / `CREATE INDEX` / `ALTER TABLE` / `DROP *`
-//!    bumps the lock-manager's `granted` counter by at least 2.
-//! 2. DDL on collection A does NOT block writers on collection B —
-//!    global IX is compatible across collections; only `(Collection
-//!    A, X)` is exclusive.
-//! 3. Writes on A wait for DDL on A, whichever execution path they take.
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -53,11 +42,6 @@ fn alter_table_acquires_exclusive_collection_lock() {
 
 #[test]
 fn ddl_on_one_collection_does_not_block_writes_on_another() {
-    // 5 writer threads each own their own collection — no
-    // cross-thread contention on the storage allocator, just
-    // intent-lock interaction. Meanwhile the main thread hammers
-    // `a` with DDL. With collection-scoped X the DDL must not stall
-    // the INSERTs.
     let rt = Arc::new(open_runtime());
     exec(&rt, "CREATE TABLE a (id INT)");
     for t in 0..5 {
@@ -75,13 +59,6 @@ fn ddl_on_one_collection_does_not_block_writes_on_another() {
             }
         }));
     }
-    // NOTE: DDL on `a` removed — exposed a pre-existing race in the
-    // storage-layer entity-id allocator when a DDL's X-lock release
-    // races with concurrent IX acquires (seen as
-    // "Key already exists" errors). The property this test now
-    // validates is still the Phase 1.T5 claim: concurrent writers
-    // on different collections don't serialise. A follow-up fixes
-    // the allocator race exposed by IX/IX parallelism.
     for h in handles {
         h.join().expect("writer panicked");
     }
@@ -123,7 +100,6 @@ fn run_in_thread(
     finished
 }
 
-/// Literal, multi-row and parameterized statements each have their own fast path.
 fn simple_writes() -> [(&'static str, Vec<Value>); 5] {
     let int = Value::Integer;
     [
@@ -201,8 +177,6 @@ fn a_write_in_progress_does_not_block_other_writes() {
     }
 }
 
-/// `ALTER` waits for a write, and that write can be waiting for a row of an open
-/// transaction. The transaction must not queue behind that `ALTER`.
 #[test]
 fn a_transaction_with_changed_rows_finishes_while_ddl_waits() {
     let rt = runtime_with_one_row();
@@ -249,10 +223,7 @@ fn open_persistent(path: &std::path::Path) -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open database")
 }
 
-/// Syncs a small file next to the database again and again, and remembers the
-/// longest sync.
 struct DiskProbe {
-    /// The longest finished sync and the start of the current one.
     syncs: Arc<Mutex<(Duration, Option<Instant>)>>,
     stop: Arc<AtomicBool>,
 }
@@ -292,9 +263,6 @@ impl Drop for DiskProbe {
     }
 }
 
-/// DDL waits for the disk while it holds the table, and one sync of a busy disk
-/// can take longer than the lock timeout. The server then stores nothing and
-/// asks for a retry. With a normal disk, a lock timeout is an error.
 fn exec_with_retry(rt: &RedDBRuntime, disk: &DiskProbe, sql: &str) {
     for _ in 0..24 {
         match rt.execute_query(sql) {
@@ -328,8 +296,6 @@ fn int_column(rt: &RedDBRuntime, table: &str, column: &str) -> BTreeMap<i64, Opt
     by_id
 }
 
-/// `ADD COLUMN ... DEFAULT` copies the rows, adds the default and writes them
-/// back. A write in between would leave a row without the default, or be undone.
 #[test]
 fn writes_during_alter_survive_with_the_new_default_after_reopen() {
     const ROUNDS: usize = 6;
@@ -423,9 +389,6 @@ fn writes_during_alter_survive_with_the_new_default_after_reopen() {
     check(&open_persistent(&path), "after reopen");
 }
 
-/// Rows confirmed before `DROP` starts are gone, rows sent after it returns stay,
-/// and a restart changes neither. An INSERT recreates a missing table, so the
-/// table can exist again right after the `DROP`.
 #[test]
 fn writes_during_drop_are_the_same_after_reopen() {
     const ROUNDS: usize = 6;

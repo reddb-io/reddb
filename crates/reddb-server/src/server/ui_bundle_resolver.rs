@@ -1,23 +1,3 @@
-//! `red ui` bundle resolver — pin→URL resolution, HTTPS download,
-//! SHA-256 verification, tgz extraction, and local cache management.
-//!
-//! Implements the runtime download path described in ADR 0050:
-//!
-//!   1. The pinned `red-ui` version and its bundle SHA-256 are build-time
-//!      constants set by CI (`RED_UI_PINNED_VERSION` / `RED_UI_PINNED_SHA256`).
-//!   2. [`resolve_ui_bundle`] checks `~/.cache/reddb/ui/<version>/` for a
-//!      cached bundle whose manifest matches the pin. Cache hit → returns
-//!      the directory immediately (no network call).
-//!   3. On a cache miss it downloads the GitHub release asset, verifies the
-//!      SHA-256 (refuses on mismatch), extracts the tgz into a staging
-//!      directory, writes a manifest, and atomically promotes the staging
-//!      directory to the live version directory.
-//!   4. Offline first-run with no cached bundle fails with a clear,
-//!      actionable `io::Error` message.
-//!
-//! The [`UiBundleFetcher`] trait makes the network layer injectable for
-//! tests.
-
 use reddb_types::encoding::hex;
 use std::fs;
 use std::io::{self, Read};
@@ -32,43 +12,19 @@ use reddb_file::{
     write_ui_bundle_manifest, UiBundleManifest,
 };
 
-// ---------------------------------------------------------------------------
-// Build-time pin (CI replaces these)
-// ---------------------------------------------------------------------------
-
-/// Exact `red-ui` version this `red` binary was tested against. CI that
-/// validates the `red`↔`red-ui` pair sets this before the release build.
 pub const RED_UI_PINNED_VERSION: &str = "0.0.0-dev";
 
-/// SHA-256 (lower-case hex) of the `ui-dist.tgz` for the pinned version.
-/// CI sets this alongside `RED_UI_PINNED_VERSION`.
 pub const RED_UI_PINNED_SHA256: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
-// ---------------------------------------------------------------------------
-// URL resolution
-// ---------------------------------------------------------------------------
-
-/// GitHub release asset URL for a given `red-ui` version.
-///
-/// Maps `"1.2.3"` → `https://github.com/reddb-io/red-ui/releases/download/v1.2.3/ui-dist.tgz`
 pub fn release_asset_url(version: &str) -> String {
     format!("https://github.com/reddb-io/red-ui/releases/download/v{version}/ui-dist.tgz")
 }
 
-// ---------------------------------------------------------------------------
-// Fetcher abstraction
-// ---------------------------------------------------------------------------
-
-/// Abstraction over the network layer so tests can inject a fake without
-/// making real HTTP calls.
 pub trait UiBundleFetcher: Send + Sync {
-    /// Fetch the URL and return the raw response bytes. Returns an
-    /// `io::Error` on any network or HTTP-level failure.
     fn fetch_bytes(&self, url: &str) -> io::Result<Vec<u8>>;
 }
 
-/// Production fetcher — HTTPS via `ureq` with rustls, per ADR 0050.
 pub struct HttpFetcher;
 
 impl UiBundleFetcher for HttpFetcher {
@@ -100,14 +56,6 @@ impl UiBundleFetcher for HttpFetcher {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Cache root
-// ---------------------------------------------------------------------------
-
-/// Compute `~/.cache/reddb` (XDG-aware on Linux, standard on macOS/Windows).
-///
-/// The returned path is not created; callers are responsible for
-/// `fs::create_dir_all` as needed.
 pub fn reddb_user_cache_root() -> io::Result<PathBuf> {
     let base = if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         PathBuf::from(xdg)
@@ -128,28 +76,6 @@ pub fn reddb_user_cache_root() -> io::Result<PathBuf> {
     Ok(base.join("reddb"))
 }
 
-// ---------------------------------------------------------------------------
-// Main resolver
-// ---------------------------------------------------------------------------
-
-/// Ensure the pinned `red-ui` bundle is cached and return its directory.
-///
-/// # Behaviour
-///
-/// 1. **Cache hit**: if `<reddb_cache_root>/ui/<version>/manifest.json`
-///    exists and records the pinned version and SHA-256, return the
-///    directory immediately — no network call.
-/// 2. **Cache miss**: download the release asset via `fetcher`, verify
-///    SHA-256 (reject on mismatch), extract the tgz into a staging
-///    directory, write the manifest, and atomically promote to the live
-///    version directory.
-/// 3. **Offline first-run**: if `fetcher` returns an error and no cached
-///    bundle exists, propagate a clear `io::Error` with an actionable
-///    message.
-///
-/// `reddb_cache_root` is the `~/.cache/reddb` base (use
-/// [`reddb_user_cache_root`] to derive it). In tests, pass a `TempDir`
-/// path to keep caches isolated.
 pub fn resolve_ui_bundle(
     reddb_cache_root: &Path,
     fetcher: &dyn UiBundleFetcher,
@@ -161,7 +87,6 @@ pub fn resolve_ui_bundle(
     let version_dir = ui_bundle_version_dir(&cache_root, version);
     let manifest_path = ui_bundle_manifest_path(&version_dir);
 
-    // Cache hit: manifest present, version and checksum match the pin.
     if manifest_path.exists() {
         if let Ok(bytes) = fs::read(&manifest_path) {
             if let Ok(manifest) = decode_ui_bundle_manifest_json(&bytes) {
@@ -170,15 +95,10 @@ pub fn resolve_ui_bundle(
                 }
             }
         }
-        // Manifest exists but is stale or corrupt — fall through to re-download.
     }
 
-    // Download.
     let url = release_asset_url(version);
     let tgz_bytes = fetcher.fetch_bytes(&url).map_err(|err| {
-        // Distinguish between "never cached" and "cached but stale":
-        // both produce an actionable offline message, but only "never
-        // cached" has no fallback, so we surface the download URL.
         io::Error::new(
             err.kind(),
             format!(
@@ -189,7 +109,6 @@ pub fn resolve_ui_bundle(
         )
     })?;
 
-    // Verify SHA-256 before writing anything to disk.
     let actual_sha256 = sha256_hex(&tgz_bytes);
     if actual_sha256 != expected_sha256 {
         return Err(io::Error::new(
@@ -201,8 +120,6 @@ pub fn resolve_ui_bundle(
         ));
     }
 
-    // Unique token for staging/purge directory names; avoids a collision
-    // if two processes race to download the same version.
     let unique = format!(
         "{:x}",
         SystemTime::now()
@@ -213,15 +130,12 @@ pub fn resolve_ui_bundle(
 
     let staging_dir = ui_bundle_staging_dir(&cache_root, version, &unique);
 
-    // Clean up any leftover staging directory from a prior crashed download.
     if staging_dir.exists() {
         let _ = fs::remove_dir_all(&staging_dir);
     }
 
-    // Extract into staging.
     extract_tgz(&tgz_bytes, &staging_dir)?;
 
-    // Write the manifest atomically inside staging before promotion.
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -235,31 +149,15 @@ pub fn resolve_ui_bundle(
     let manifest_bytes = encode_ui_bundle_manifest_json(&manifest)?;
     write_ui_bundle_manifest(&staging_dir, &manifest_bytes)?;
 
-    // Atomically promote staging → live version directory.
     fs::create_dir_all(&cache_root)?;
     promote_ui_bundle_staging(&cache_root, version, &unique, &staging_dir, &version_dir)?;
 
     Ok(version_dir)
 }
 
-// ---------------------------------------------------------------------------
-// tgz extraction
-// ---------------------------------------------------------------------------
-
-/// Extract `tgz_bytes` into `dest`, creating `dest` if needed.
-///
-/// Path traversal safety: any archive entry whose path contains a `..`
-/// component is rejected. Symlinks and other special entry types are
-/// skipped (only regular files and directories are extracted).
-///
-/// Top-level directory stripping: if every non-empty path in the archive
-/// shares a common first component (e.g. `dist/`), that component is
-/// stripped so files land directly inside `dest`.
 fn extract_tgz(tgz_bytes: &[u8], dest: &Path) -> io::Result<()> {
     fs::create_dir_all(dest)?;
 
-    // Two-pass: first decide whether to strip the common root directory,
-    // then extract. Re-reading from bytes is cheap (already in memory).
     let strip_prefix = detect_common_root(tgz_bytes)?;
 
     let cursor = std::io::Cursor::new(tgz_bytes);
@@ -270,19 +168,16 @@ fn extract_tgz(tgz_bytes: &[u8], dest: &Path) -> io::Result<()> {
         let mut entry = entry?;
         let raw_path = entry.path()?.into_owned();
 
-        // Compute the relative path, optionally stripping the common root.
         let rel: PathBuf = if strip_prefix {
             raw_path.components().skip(1).collect()
         } else {
             raw_path.components().collect()
         };
 
-        // Skip the (now-empty) root directory itself.
         if rel.as_os_str().is_empty() {
             continue;
         }
 
-        // Reject path traversal.
         if rel
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -309,20 +204,12 @@ fn extract_tgz(tgz_bytes: &[u8], dest: &Path) -> io::Result<()> {
                 let mut file = fs::File::create(&out_path)?;
                 std::io::copy(&mut entry, &mut file)?;
             }
-            _ => {} // skip symlinks, hard links, etc. — security boundary
+            _ => {}
         }
     }
     Ok(())
 }
 
-/// Return `true` if every non-empty path in the archive shares a single
-/// common first component (implying the archive was created with a
-/// top-level wrapper directory that should be stripped).
-///
-/// A single-component **directory** entry (e.g. `dist/`) is the root
-/// directory itself and does NOT signal "file at the archive root". A
-/// single-component **regular-file** entry (e.g. `index.html`) does —
-/// there is no prefix to strip in that case.
 fn detect_common_root(tgz_bytes: &[u8]) -> io::Result<bool> {
     let cursor = std::io::Cursor::new(tgz_bytes);
     let gz = flate2::read::GzDecoder::new(cursor);
@@ -344,8 +231,6 @@ fn detect_common_root(tgz_bytes: &[u8]) -> io::Result<bool> {
 
         let component_count = path.components().count();
 
-        // A single-component, non-directory entry is a regular file placed
-        // directly at the archive root — no common prefix to strip.
         if component_count == 1 && !is_dir {
             return Ok(false);
         }
@@ -359,33 +244,17 @@ fn detect_common_root(tgz_bytes: &[u8]) -> io::Result<bool> {
     Ok(common.is_some())
 }
 
-// ---------------------------------------------------------------------------
-// SHA-256 helper
-// ---------------------------------------------------------------------------
-
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    // ------------------------------------------------------------------
-    // Test helpers
-    // ------------------------------------------------------------------
-
-    /// Build a minimal `.tgz` archive in memory.
-    ///
-    /// Names ending in `/` are written as directory entries
-    /// (`EntryType::Directory`); all others are regular files.
     fn make_tgz(files: &[(&str, &[u8])]) -> Vec<u8> {
         let buf = Vec::new();
         let gz = flate2::write::GzEncoder::new(buf, flate2::Compression::default());
@@ -444,7 +313,6 @@ mod tests {
         }
     }
 
-    // Resolve using a known tgz + SHA-256, bypassing the build-time pin.
     fn resolve_with_pin(
         reddb_cache_root: &Path,
         fetcher: &dyn UiBundleFetcher,
@@ -501,10 +369,6 @@ mod tests {
         Ok(version_dir)
     }
 
-    // ------------------------------------------------------------------
-    // Tests
-    // ------------------------------------------------------------------
-
     #[test]
     fn pin_to_url_resolution() {
         assert_eq!(
@@ -560,11 +424,9 @@ mod tests {
         let sha256 = sha256_hex(&tgz);
         let fetcher = FakeFetcher::new(tgz);
 
-        // First call populates the cache.
         resolve_with_pin(dir.path(), &fetcher, "2.0.0", &sha256).unwrap();
         assert_eq!(fetcher.calls(), 1);
 
-        // Second call must return immediately — no fetch.
         resolve_with_pin(dir.path(), &fetcher, "2.0.0", &sha256).unwrap();
         assert_eq!(fetcher.calls(), 1, "cache hit must not call the fetcher");
     }
@@ -592,7 +454,6 @@ mod tests {
     #[test]
     fn tgz_with_top_level_dir_is_stripped() {
         let dir = tempfile::tempdir().unwrap();
-        // Simulate a GitHub release archive: dist/index.html, dist/app.js
         let tgz = make_tgz(&[
             ("dist/", b""),
             ("dist/index.html", b"<html></html>"),
@@ -603,7 +464,6 @@ mod tests {
 
         let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "3.0.0", &sha256).expect("resolve");
 
-        // After stripping "dist/", files should be at the root.
         assert!(
             bundle_dir.join("index.html").exists(),
             "index.html should be at bundle root after stripping"

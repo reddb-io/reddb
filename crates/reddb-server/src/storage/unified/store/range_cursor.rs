@@ -1,19 +1,10 @@
-//! Durable position of a cluster range on this node.
-//!
-//! A hot mirror writes the position in the WAL capture of the batch that
-//! reached it. After a restart the store holds that batch and its position,
-//! or neither of them.
-
 pub(super) const RANGE_CURSOR_COLLECTION: &str = "red.cluster.range_cursor";
 
-/// The last record applied to one range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RangeCursor {
     pub(crate) epoch: u64,
     pub(crate) term: u64,
     pub(crate) lsn: u64,
-    /// Payload hash of that record. Absent when the owner vouched for a whole
-    /// image, because then this node applied no record at `lsn`.
     pub(crate) tail: Option<[u8; 32]>,
 }
 
@@ -27,9 +18,6 @@ impl RangeCursor {
         format!("{range_id}/{collection}")
     }
 
-    /// Compact binary encoding (`27` bytes without tail, `59` bytes with 32-byte
-    /// blake3 tail) — eliminates per-batch ASCII formatting & 64-char hex bloat
-    /// in hot-mirror WAL records (`M-08` Part 3B).
     pub(super) fn encode_binary(self) -> Vec<u8> {
         let len = Self::BINARY_HEADER_LEN + if self.tail.is_some() { 32 } else { 0 };
         let mut out = Vec::with_capacity(len);
@@ -170,7 +158,6 @@ mod tests {
             None
         );
 
-        // Legacy Value::Text rows persisted by earlier releases still decode cleanly.
         let store = UnifiedStore::new();
         let legacy = cursor(77);
         store

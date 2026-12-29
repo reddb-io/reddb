@@ -1,23 +1,3 @@
-//! Serverless writer-lease state machine.
-//!
-//! Single owner of the `{acquire, refresh, refresh_failed, lost_race,
-//! release}` transitions. Centralises the side-effects that must
-//! happen together so the `WriteGate` lease state and the
-//! `AuditLogger` lease/* records can never drift out of sync.
-//!
-//! Before this module those transitions lived inline in
-//! `lease_loop::spawn_refresh_thread` and in
-//! `handlers_admin::handle_admin_failover_promote`, with each
-//! caller manually pairing `write_gate.set_lease_state(...)` and
-//! `audit_log.record("lease/...")`. Four call sites, four chances
-//! for drift.
-//!
-//! Test surface:
-//!   * Construct with stand-alone `WriteGate` + `AuditLogger`.
-//!   * Inject a `MarkDraining` callback (production wires it to
-//!     `Lifecycle::mark_draining`).
-//!   * Drive transitions; assert gate state + audit lines together.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,25 +9,13 @@ use crate::runtime::audit_log::{
 };
 use crate::runtime::write_gate::{LeaseGateState, WriteGate};
 
-/// Pauses between the tries of one refresh. Each is twice the one before.
 const FIRST_REFRESH_PAUSE: Duration = Duration::from_millis(50);
 const LONGEST_REFRESH_PAUSE: Duration = Duration::from_secs(1);
 
-/// Callback the lifecycle uses to ask the surrounding runtime to
-/// drain when the lease is lost. Production wires it to
-/// `Lifecycle::mark_draining`. Tests pass a recorder.
 pub type MarkDraining = Arc<dyn Fn() + Send + Sync>;
 pub type CurrentTerm = Arc<dyn Fn() -> u64 + Send + Sync>;
-/// Claims the publication head right after the lease is acquired. Generation
-/// mode installs one so the claim also records WAL stream ownership.
 pub type ClaimHook = Arc<dyn Fn(&WriterLease) -> Result<(), String> + Send + Sync>;
 
-/// Drives the serverless writer lease for one database key.
-///
-/// Owns the `WriterLease` snapshot, the `LeaseStore` it talks to,
-/// and the side-effect channels (`WriteGate`, `AuditLogger`,
-/// `MarkDraining`). All transitions go through methods on this
-/// struct so the gate/audit pair stays consistent.
 pub struct LeaseLifecycle {
     store: Arc<LeaseStore>,
     write_gate: Arc<WriteGate>,
@@ -77,8 +45,6 @@ impl LeaseLifecycle {
         ttl_ms: u64,
     ) -> Self {
         write_gate.set_lease_state(LeaseGateState::NotHeld);
-        // A refresh starts with two thirds of the lease left. A store that
-        // doesn't answer must leave time for another try.
         let limit = Duration::from_millis(ttl_ms / 6).max(Duration::from_secs(1));
         Self {
             store: store.with_request_limit(limit),
@@ -97,13 +63,11 @@ impl LeaseLifecycle {
         }
     }
 
-    /// Replace the single-file snapshot claim with `hook`.
     pub fn with_claim_hook(mut self, hook: ClaimHook) -> Self {
         self.claim_hook = Some(hook);
         self
     }
 
-    /// Whether the local lease is held right now (deadline included).
     pub fn is_held(&self) -> bool {
         self.write_gate.lease_state() == LeaseGateState::Held
     }
@@ -138,8 +102,6 @@ impl LeaseLifecycle {
         self.current.lock().expect("poisoned lease mutex").clone()
     }
 
-    /// Acquire the writer lease and flip the gate to `Held`. Audit
-    /// line records the outcome (ok / err) either way.
     pub fn try_acquire(&self) -> RedDBResult<()> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         self.write_gate.set_lease_state(LeaseGateState::NotHeld);
@@ -235,9 +197,6 @@ impl LeaseLifecycle {
         }
     }
 
-    /// Publish a checkpoint through the generation-fenced immutable-snapshot
-    /// protocol. Returns `Ok(false)` for lease-only lifecycles that have no
-    /// publication store attached.
     pub fn publish_snapshot(
         &self,
         prepare_snapshot: impl FnOnce() -> RedDBResult<reddb_file::ServerlessWriterLeaseTempFile>,
@@ -245,10 +204,6 @@ impl LeaseLifecycle {
         let Some(publication) = &self.snapshot_publication else {
             return Ok(false);
         };
-        // Hold the transition lock only to read a consistent lease. Capture
-        // and upload run without it so lease refresh never waits on object
-        // storage: a long upload must not cost the writer its lease. The
-        // head CAS inside `publish` is the fence against a successor.
         let lease = self.held_lease_for_publication()?;
         let local_snapshot = prepare_snapshot()?;
         if let Err(err) = publication.publish(&lease, local_snapshot.path()) {
@@ -261,8 +216,6 @@ impl LeaseLifecycle {
         Ok(true)
     }
 
-    /// Snapshot of the held lease for a publication, or `ReadOnly` when the
-    /// local deadline already passed. Never held across an upload.
     pub fn held_lease_for_publication(&self) -> RedDBResult<WriterLease> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         if self.write_gate.lease_state() != LeaseGateState::Held {
@@ -282,35 +235,20 @@ impl LeaseLifecycle {
             })
     }
 
-    /// A publication lost its fence (a successor claimed the head): give up
-    /// the lease locally, exactly as a failed refresh does.
     pub fn mark_publication_fenced(&self, reason: &str) {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         self.on_refresh_lost(reason);
     }
 
-    /// Refresh the held lease. On success, updates the in-memory
-    /// snapshot and returns `Ok(())`. A backend error doesn't say that
-    /// somebody else has the lease, so the refresh is tried again until
-    /// the local deadline of the lease. When the lease is lost or the
-    /// deadline comes, flips the gate to `NotHeld`, audits `lease/lost`,
-    /// asks the runtime to drain, and returns `Err`.
-    ///
-    /// The refresh thread should treat `Err` as terminal and exit
-    /// — re-acquiring after a loss could race a freshly promoted
-    /// writer.
     pub fn refresh(&self) -> RedDBResult<()> {
         let mut pause = FIRST_REFRESH_PAUSE;
         while !self.try_refresh(pause)? {
-            // Without the transition lock, so a stop doesn't wait for this.
             std::thread::sleep(pause);
             pause = (pause * 2).min(LONGEST_REFRESH_PAUSE);
         }
         Ok(())
     }
 
-    /// `Ok(false)`: the backend failed, and the lease is still valid after
-    /// `pause`.
     fn try_refresh(&self, pause: Duration) -> RedDBResult<bool> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         let deadline = self.request_deadline()?;
@@ -359,14 +297,11 @@ impl LeaseLifecycle {
         }
     }
 
-    /// Everything the local files hold is in the last published snapshot, and
-    /// no write can follow. A later takeover then replaces them without a copy.
     pub(crate) fn note_clean_stop(&self) {
         let Some(publication) = &self.snapshot_publication else {
             return;
         };
         if let Err(err) = publication.note_clean_stop(None) {
-            // Without the note the files count as changed and are kept.
             tracing::warn!(
                 target: "reddb::serverless::lease",
                 error = %err,
@@ -375,18 +310,12 @@ impl LeaseLifecycle {
         }
     }
 
-    /// Release the held lease and flip the gate to `NotHeld`. Best-
-    /// effort: a backend failure is logged but does not propagate
-    /// — shutdown should not block on a remote release.
     pub fn release(&self) -> RedDBResult<()> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
-        // Revoke local admission before a potentially slow backend release.
         self.write_gate.set_lease_state(LeaseGateState::NotHeld);
         let snapshot = match self.current.lock().expect("poisoned lease mutex").take() {
             Some(lease) => lease,
             None => {
-                // Idempotent: already released. Make sure the gate is
-                // closed in case a previous transition didn't run.
                 self.write_gate.set_lease_state(LeaseGateState::NotHeld);
                 return Ok(());
             }
@@ -426,10 +355,6 @@ impl LeaseLifecycle {
     }
 
     fn request_deadline(&self) -> RedDBResult<Instant> {
-        // Charge all backend latency against the lease, including a delayed
-        // response; using response time would incorrectly extend ownership.
-        // The backend expiry is truncated to whole wall-clock milliseconds.
-        // Subtract its quantization so our precise clock never grants longer.
         let ttl = self
             .ttl_ms
             .checked_sub(1)
@@ -465,13 +390,6 @@ impl LeaseLifecycle {
     }
 }
 
-/// Admin-driven failover promotion: acquire the writer lease as a
-/// stand-alone action without flipping the local gate. The instance
-/// stays a `Replica` until the operator restarts it as primary; the
-/// gate flip is deliberately left out so an unintended promotion
-/// can't accept writes mid-process.
-///
-/// Audited under `admin/failover/promote` regardless of outcome.
 pub fn admin_promote_lease(
     store: &LeaseStore,
     audit_log: &AuditLogger,
@@ -602,22 +520,15 @@ mod tests {
         )
     }
 
-    /// What happens to one lease write.
     enum Write {
-        /// It doesn't arrive.
         Lost,
-        /// It arrives, its answer doesn't.
         AnswerLost,
-        /// It arrives just before the next one.
         Late,
-        /// It doesn't arrive, and another server takes the lease.
         LostToAnother,
     }
 
-    /// A folder as a store that can be reached badly.
     #[derive(Default)]
     struct BadLine {
-        /// Reads that fail from now on.
         failing_reads: AtomicUsize,
         reads: AtomicUsize,
         writes: Mutex<VecDeque<Write>>,
@@ -720,7 +631,6 @@ mod tests {
         prefix: PathBuf,
     }
 
-    /// A server that has the lease, before anything goes wrong.
     fn on_bad_line(tag: &str, ttl_ms: u64) -> OnBadLine {
         let (mut lifecycle, gate, _audit, drained, prefix) = build_lifecycle(tag);
         let line = Arc::new(BadLine::default());
@@ -795,8 +705,6 @@ mod tests {
             server.line.reads.load(Ordering::SeqCst) >= 3,
             "several tries"
         );
-        // It gives up when the next pause would end after the deadline, and
-        // the gate is closed at the deadline however long a try takes.
         assert!(took >= left / 3, "gave up after {took:?} of {left:?}");
     }
 
@@ -824,14 +732,11 @@ mod tests {
             .push_back(Write::LostToAnother);
         server.lifecycle.refresh().expect_err("writer-2 has it");
         server.assert_lost();
-        // Two for the try whose write failed, two for the one that saw writer-2.
         assert_eq!(server.line.reads.load(Ordering::SeqCst), 4);
         let published = server.lifecycle.store.current("main").unwrap().unwrap();
         assert_eq!(published.holder_id, "writer-2");
     }
 
-    /// A small HTTP store with `If-Match`. It accepts as many connections as
-    /// `silent` says without ever answering them.
     fn http_store(silent: Arc<AtomicUsize>) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
@@ -916,7 +821,6 @@ mod tests {
             HttpBackendConfig::new(http_store(Arc::clone(&silent))).with_conditional_writes(true);
         let backend = AtomicHttpBackend::try_new(config).expect("conditional writes");
         let (parts, gate, audit, drained, prefix) = build_lifecycle("silent-store");
-        // One request may take two seconds.
         let ttl_ms = 12_000;
         let lifecycle = LeaseLifecycle::new(
             Arc::new(LeaseStore::new(Arc::new(backend))),
@@ -964,7 +868,6 @@ mod tests {
         assert_eq!(server.drained.load(Ordering::SeqCst), 0, "it was no loss");
     }
 
-    /// A publication must allow lease renewals throughout capture and upload.
     #[test]
     fn long_snapshot_upload_never_costs_the_lease() {
         let (mut lifecycle, gate, _audit, drain, prefix) = build_lifecycle("long-upload");
@@ -987,8 +890,6 @@ mod tests {
             .try_acquire()
             .expect("acquire with initial snapshot");
 
-        // Hold capture open until three actual renewals have completed.
-        // A transition lock held across capture would block the first one.
         let published = lifecycle
             .publish_snapshot(|| {
                 let (done, renewed) = std::sync::mpsc::channel();
@@ -1021,7 +922,6 @@ mod tests {
         assert_eq!(gate.lease_state(), LeaseGateState::Held);
         assert!(lifecycle.current_lease().is_some());
         assert_eq!(drain.load(Ordering::SeqCst), 0);
-        // Audit log file should contain one acquire success line.
         assert!(audit.wait_idle(std::time::Duration::from_secs(2)));
         let body = std::fs::read_to_string(audit.path()).unwrap();
         assert!(body.contains("lease/acquire"));
@@ -1098,7 +998,6 @@ mod tests {
         let delay = lifecycle.refresh_delay();
         assert!(delay < Duration::from_millis(334));
         assert!(delay < gate.lease_remaining());
-        // A slow acquire/refresh response must shorten the next sleep too.
         gate.grant_lease_until(Instant::now() + Duration::from_millis(90));
         assert!(lifecycle.refresh_delay() <= Duration::from_millis(30));
         lifecycle.release().expect("lease release succeeds");
@@ -1163,7 +1062,6 @@ mod tests {
     #[test]
     fn release_is_idempotent_when_no_lease_held() {
         let (lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("release-idem");
-        // No prior acquire; release should still close the gate.
         assert!(lifecycle.release().is_ok());
         assert_eq!(gate.lease_state(), LeaseGateState::NotHeld);
         let _ = std::fs::remove_dir_all(&prefix);
@@ -1219,11 +1117,6 @@ mod tests {
 
     #[test]
     fn admin_promote_lease_does_not_flip_a_separate_gate() {
-        // The promote helper takes no gate; verify the documentation
-        // contract by constructing a gate and confirming nothing
-        // touches it. (Trivial, but locks the contract in the test
-        // suite so a future refactor that adds a gate-flip side
-        // effect breaks this case.)
         let prefix = temp_prefix("admin-no-gate");
         let store = LeaseStore::new(Arc::new(LocalBackend))
             .with_prefix(prefix.to_string_lossy().to_string());

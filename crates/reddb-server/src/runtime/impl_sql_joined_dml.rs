@@ -1,6 +1,3 @@
-//! PostgreSQL joined writes planned under the statement snapshot and applied
-//! through the ordinary mutation paths in one transaction.
-
 use std::collections::{BTreeSet, HashSet};
 
 use reddb_engine::query::evaluator::{evaluate, Row};
@@ -20,7 +17,6 @@ struct Relation {
     table: String,
     name: String,
     columns: Vec<String>,
-    /// Documents declare no columns: any name can be one of their fields.
     documents: bool,
     read_columns: BTreeSet<String>,
 }
@@ -192,7 +188,6 @@ impl JoinedRelations {
         result
     }
 
-    /// The evaluator refuses `t.n <> 'abc'` itself, but not `NOT IN ('abc')`.
     fn refuse_unreadable(
         &self,
         runtime: &RedDBRuntime,
@@ -276,11 +271,7 @@ impl RedDBRuntime {
         mutation: Option<PolicyAction>,
     ) -> RedDBResult<Vec<UnifiedRecord>> {
         let mut query = relation.query();
-        // The policy for the change must not limit other reads of the table.
         let _masking = super::masking::ActiveMaskingGuard::enter(self);
-        // A target read used only for its internal row identity requires
-        // the mutation privilege. User-visible target columns and the
-        // source relation require the ordinary SELECT checks.
         if mutation.is_none() || !relation.read_columns.is_empty() {
             self.check_query_privilege(&QueryExpr::Table(query.clone()))
                 .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
@@ -435,8 +426,6 @@ impl RedDBRuntime {
                     }
                     response.affected_rows += applied.affected_rows;
                     response.result.records.append(&mut applied.result.records);
-                    // UPDATE FROM updates each target once. PostgreSQL does
-                    // not guarantee which source row wins on duplicate matches.
                     break;
                 }
             }

@@ -1,8 +1,3 @@
-//! A successor restores (and lists the archived WAL) before it holds the
-//! writer lease. If the previous writer then flushes more WAL and releases
-//! the lease — a graceful sleep that skips or fails its final generation —
-//! the successor must not claim the stream past those segments.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,8 +29,6 @@ fn rows(runtime: &RedDBRuntime) -> usize {
 }
 
 fn wait_archived(runtime: &RedDBRuntime, remote_key: &str) {
-    // Capture happens off the commit path. Empty queues and equal LSNs
-    // can still describe the state before any of the five inserts.
     const MARKER: &str = "after_takeover_inserts_42fb9b6e";
     runtime
         .execute_query(&format!(
@@ -71,8 +64,6 @@ fn wait_archived(runtime: &RedDBRuntime, remote_key: &str) {
     }
 }
 
-/// The marks of a log belong to that file. The archive has the records alone,
-/// so a restored log gets marks of its own.
 fn assert_archived_without_marks(folder: &Path, remote_key: &str) {
     let log = reddb_file::layout::unified_wal_path(&folder.join("data.rdb"));
     let bytes = std::fs::read(&log).expect("log");
@@ -100,10 +91,7 @@ fn assert_archived_without_marks(folder: &Path, remote_key: &str) {
 
 #[test]
 fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
-    // LocalBackend uses filesystem paths as object keys. A key is
-    // appended to the lease prefix and cannot contain a Windows drive.
     let root = tempfile::tempdir_in(".").expect("root");
-    // This binary holds only this test, so process-wide env is safe.
     unsafe {
         std::env::set_var("RED_LEASE_REQUIRED", "true");
         std::env::set_var("RED_SERVERLESS_WAL_ARCHIVE", "true");
@@ -132,12 +120,9 @@ fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
     wait_archived(&a, &remote_key);
     assert_archived_without_marks(&root.path().join("a"), &remote_key);
 
-    // The successor restores while A still holds the lease.
     let (b, plan_b) = boot(&root.path().join("b"), &remote_key);
     assert_eq!(rows(&b), 5);
 
-    // A keeps writing, then sleeps: its WAL is flushed and verified, and the
-    // lease is released.
     for id in 6..=10 {
         a.execute_query(&format!("INSERT INTO takeover_rows (id) VALUES ({id})"))
             .expect("insert");

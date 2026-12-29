@@ -1,27 +1,3 @@
-//! Issue #809 / PRD #750 (750e) — streaming-read full contract matrix.
-//!
-//! Fifth and final slice of the #750 split. The route (#805 / 750a), the
-//! bounded-memory executor channel (#806 / 750b), the resumable cursor
-//! (#807 / 750c), and cancellation + disconnect (#808 / 750d) each have a
-//! focused contract suite. This file is the consolidated end-to-end matrix
-//! that exercises the whole streaming family over real HTTP through
-//! `RedDBServer`, closing #750's original acceptance criteria 5–8:
-//!
-//!   * paging — a large scan streams every row exactly once across chunks;
-//!   * streaming chunk order — descriptor, then cursor, then rows, then end;
-//!   * descriptor-first emission — the descriptor precedes any row;
-//!   * cursor expiry / invalidation — TTL aged-out resume is 410, a
-//!     cancelled cursor's resume is 409;
-//!   * authorization scope — a foreign tenant/principal is masked 404;
-//!   * disconnect / cancellation — explicit cancel tombstones, and a client
-//!     disconnect tombstones the cursor;
-//!   * a representative long-running read — a big result drained through a
-//!     deliberately slow reader arrives complete and in order;
-//!   * the read-only gate — a mutation is refused without streaming.
-//!
-//! The normative contract these tests pin is documented in
-//! `docs/api/query-streaming.md`.
-
 use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -63,9 +39,6 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// Raw request. `extra_headers` are appended verbatim (used for
-/// `x-reddb-tenant` and `Authorization`). `read_chunk_size` throttles the
-/// reader to exercise backpressure — `None` reads as fast as the OS allows.
 fn request_raw(
     addr: std::net::SocketAddr,
     method: &str,
@@ -115,7 +88,6 @@ fn request_raw(
     out
 }
 
-/// Buffered request returning `(status, body)`.
 fn request_collect(
     addr: std::net::SocketAddr,
     method: &str,
@@ -145,8 +117,6 @@ fn put_config(addr: std::net::SocketAddr, key: &str, value_json: &str) -> (u16, 
     request_collect(addr, "PUT", &format!("/config/{key}"), &[], &body)
 }
 
-/// POST /query/stream with optional tenant/principal headers and a raw JSON
-/// body (used both for fresh opens and `{"cursor":...}` resumes).
 fn post_stream(
     addr: std::net::SocketAddr,
     body: &str,
@@ -184,9 +154,6 @@ fn split_head_body(raw: &[u8]) -> (String, Vec<u8>) {
     (head, body)
 }
 
-/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body into
-/// `(payload, chunk_count)`. The chunk count reflects how many times the
-/// server flushed.
 fn dechunk(body: &[u8]) -> (Vec<u8>, usize) {
     let mut payload = Vec::new();
     let mut chunks = 0usize;
@@ -210,7 +177,6 @@ fn dechunk(body: &[u8]) -> (Vec<u8>, usize) {
     (payload, chunks)
 }
 
-/// Decode the chunked NDJSON body into `(head, trimmed frame lines, chunks)`.
 fn stream_lines(raw: &[u8]) -> (String, Vec<String>, usize) {
     let (head, body) = split_head_body(raw);
     let (payload, chunks) = dechunk(&body);
@@ -224,7 +190,6 @@ fn stream_lines(raw: &[u8]) -> (String, Vec<String>, usize) {
     (head, lines, chunks)
 }
 
-/// Lift the opaque cursor token out of the `{"cursor":{...}}` control frame.
 fn cursor_token(lines: &[String]) -> String {
     let frame = lines
         .iter()
@@ -233,9 +198,6 @@ fn cursor_token(lines: &[String]) -> String {
     token_after_needle(frame).expect("cursor frame carries a token")
 }
 
-/// Lift the 48-hex token out of any text containing `"token":"…"`. Works on
-/// partial raw bytes too, so a disconnect test can grab the token from the
-/// prelude without fully draining the stream.
 fn token_after_needle(text: &str) -> Option<String> {
     let needle = "\"token\":\"";
     let start = text.find(needle)? + needle.len();
@@ -259,8 +221,6 @@ fn seed_users(addr: std::net::SocketAddr) {
     assert_eq!(s, 200, "insert: {b}");
 }
 
-/// Seed a single-column table with `n` rows via batched inserts, so a scan
-/// over it is large enough to span multiple wire chunks.
 fn seed_big(addr: std::net::SocketAddr, n: usize) {
     let (s, b) = post_query(addr, "CREATE TABLE big (id INT)");
     assert_eq!(s, 200, "create big: {b}");
@@ -280,7 +240,6 @@ fn seed_big(addr: std::net::SocketAddr, n: usize) {
     }
 }
 
-/// Open a fresh stream as acme/alice and return its cursor token.
 fn open_cursor(addr: std::net::SocketAddr) -> String {
     let raw = post_stream(
         addr,
@@ -325,7 +284,6 @@ fn chunk_order_is_descriptor_then_cursor_then_rows_then_end() {
         "stream must be NDJSON, head=\n{head}"
     );
 
-    // Frame 1 — descriptor, before any row, with columns + fingerprint.
     assert!(
         lines[0].starts_with("{\"descriptor\":"),
         "descriptor must be first: {}",
@@ -338,7 +296,6 @@ fn chunk_order_is_descriptor_then_cursor_then_rows_then_end() {
         "descriptor carries fingerprint + columns: {}",
         lines[0]
     );
-    // Frame 2 — cursor control frame with token + snapshot pin + TTL.
     assert!(
         lines[1].starts_with("{\"cursor\":"),
         "cursor frame follows the descriptor: {}",
@@ -352,7 +309,6 @@ fn chunk_order_is_descriptor_then_cursor_then_rows_then_end() {
         "cursor frame carries token + snapshot pin + TTL: {}",
         lines[1]
     );
-    // Rows in between, then the terminal end frame last.
     let rows = lines.iter().filter(|l| l.starts_with("{\"row\":")).count();
     assert_eq!(rows, 2, "two row frames: {lines:?}");
     let end = lines.last().unwrap();
@@ -365,8 +321,6 @@ fn chunk_order_is_descriptor_then_cursor_then_rows_then_end() {
 #[test]
 fn paging_streams_every_row_once_across_multiple_chunks() {
     let h = start_server();
-    // > chunk_max_rows (default 1000) so the producer flushes incrementally
-    // and the body spans more than one wire chunk.
     const N: usize = 1500;
     seed_big(h.addr, N);
 
@@ -402,9 +356,6 @@ fn representative_long_running_read_drains_complete_under_a_slow_reader() {
     const N: usize = 2000;
     seed_big(h.addr, N);
 
-    // Deliberately slow reader: 256-byte reads with a small inter-read
-    // delay. The descriptor must still arrive first, every row must be
-    // delivered in order with no loss, and the body must span chunks.
     let raw = post_stream(
         h.addr,
         &format!("{{\"query\": {}}}", json_string("SELECT id FROM big")),
@@ -424,7 +375,6 @@ fn representative_long_running_read_drains_complete_under_a_slow_reader() {
         "slow read still flushes incrementally: {chunks}"
     );
 
-    // Rows arrive in ascending id order (scan order) with none missing.
     let ids: Vec<usize> = lines
         .iter()
         .filter(|l| l.starts_with("{\"row\":"))
@@ -479,7 +429,6 @@ fn read_only_gate_refuses_mutation_without_streaming() {
         "structured refusal names the statement kind: {body}"
     );
 
-    // The refused mutation must not have run.
     let (_s, after) = post_query(h.addr, "SELECT id FROM users");
     assert!(
         !after.contains("carol") && !after.contains("\"id\":3"),
@@ -493,7 +442,6 @@ fn cursor_resume_restreams_the_pinned_view() {
     seed_users(h.addr);
     let token = open_cursor(h.addr);
 
-    // Resume with ONLY the cursor — no query — same tenant + principal.
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -518,7 +466,6 @@ fn authorization_scope_masks_foreign_tenant_and_principal_as_404() {
     seed_users(h.addr);
     let token = open_cursor(h.addr);
 
-    // Foreign tenant — masked 404, no existence leak.
     let (status, body) = request_collect(
         h.addr,
         "POST",
@@ -533,7 +480,6 @@ fn authorization_scope_masks_foreign_tenant_and_principal_as_404() {
         "no existence leak: {body}"
     );
 
-    // Foreign principal (same tenant) — also masked 404.
     let (status, body) = request_collect(
         h.addr,
         "POST",
@@ -544,7 +490,6 @@ fn authorization_scope_masks_foreign_tenant_and_principal_as_404() {
     assert_eq!(status, 404, "cross-principal resume masked: {body}");
     assert!(body.contains("cursor_not_found"), "uniform code: {body}");
 
-    // The rightful owner is unaffected by the foreign probes.
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -564,7 +509,6 @@ fn cursor_expiry_after_ttl_is_refused_410_to_owner() {
     let h = start_server();
     seed_users(h.addr);
 
-    // Shrink the snapshot TTL so the cursor ages out within the test.
     let (s, b) = put_config(h.addr, "stream.snapshot.ttl_ms", "1");
     assert_eq!(s, 200, "set ttl config: {b}");
 
@@ -591,7 +535,6 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
     seed_users(h.addr);
     let token = open_cursor(h.addr);
 
-    // Cancel under the owning scope — structured 200.
     let (status, body) = post_cancel(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -603,7 +546,6 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
         "cancel envelope: {body}"
     );
 
-    // Cancel is idempotent.
     let (status, body) = post_cancel(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -611,8 +553,6 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
     );
     assert_eq!(status, 200, "second cancel still 200: {body}");
 
-    // Resuming a tombstoned cursor is refused with a dedicated reason,
-    // distinct from expiry (410) and unknown/foreign (404).
     let (status, body) = request_collect(
         h.addr,
         "POST",
@@ -630,13 +570,8 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
 #[test]
 fn client_disconnect_midstream_tombstones_the_cursor() {
     let h = start_server();
-    // A large result guarantees the server is still producing rows (blocked
-    // on a full socket buffer) when the client goes away, so the disconnect
-    // is observed as a broken-pipe write failure.
     seed_big(h.addr, 20_000);
 
-    // Open a raw stream, read just enough of the prelude to lift the cursor
-    // token, then drop the connection mid-stream.
     let body = format!("{{\"query\": {}}}", json_string("SELECT id FROM big"));
     let request = format!(
         "POST /query/stream HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{}: {}\r\n{}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -654,7 +589,6 @@ fn client_disconnect_midstream_tombstones_the_cursor() {
     stream.write_all(request.as_bytes()).expect("write request");
     stream.shutdown(Shutdown::Write).expect("shutdown write");
 
-    // Read a small prefix until the cursor token appears (or a cap is hit).
     let mut prefix = Vec::new();
     let mut buf = [0u8; 512];
     let token = loop {
@@ -670,13 +604,9 @@ fn client_disconnect_midstream_tombstones_the_cursor() {
         assert!(prefix.len() < 64 * 1024, "cursor frame not seen in prelude");
     };
 
-    // Drop the connection mid-stream — the server's next write fails with a
-    // broken pipe, which raises the cancel token and tombstones the cursor.
     stream.shutdown(Shutdown::Both).ok();
     drop(stream);
 
-    // The tombstone is applied when the server next attempts a write, so
-    // poll the resume path under a bounded deadline until it is refused.
     let deadline = Instant::now() + Duration::from_secs(10);
     let (status, resume_body) = loop {
         let result = request_collect(

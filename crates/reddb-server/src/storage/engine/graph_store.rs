@@ -1,32 +1,3 @@
-//! High-Performance Disk-Backed Graph Storage Engine
-//!
-//! A concurrent, page-based graph storage optimized for:
-//! - Lock-free reads with RwLock for concurrent traversal
-//! - Cache-friendly packed layouts for nodes and edges
-//! - B+ tree index for O(log n) edge lookups
-//! - Streaming iteration for large graphs
-//!
-//! # Architecture
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │                       GraphStore                                 │
-//! ├─────────────────────────────────────────────────────────────────┤
-//! │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐        │
-//! │  │ NodeIndex│  │EdgeIndex │  │ NodePages│  │ EdgePages│        │
-//! │  │ (B+ Tree)│  │ (B+ Tree)│  │ (Packed) │  │ (Packed) │        │
-//! │  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────┬─────┘        │
-//! │       │              │             │             │              │
-//! │  ┌────▼──────────────▼─────────────▼─────────────▼────┐        │
-//! │  │                    Pager (16 KiB Pages)             │        │
-//! │  └────────────────────────────────────────────────────┘        │
-//! │                              │                                  │
-//! │  ┌───────────────────────────▼────────────────────────┐        │
-//! │  │              SIEVE PageCache (lock-free reads)      │        │
-//! │  └────────────────────────────────────────────────────┘        │
-//! └─────────────────────────────────────────────────────────────────┘
-//! ```
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -34,48 +5,32 @@ use std::sync::RwLock;
 
 use super::page::{Page, PageType, PAGE_SIZE};
 
-/// Maximum key size for node/edge IDs
 pub const MAX_ID_SIZE: usize = reddb_file::GRAPH_MAX_ID_SIZE;
 
-/// Maximum label size
 pub const MAX_LABEL_SIZE: usize = reddb_file::GRAPH_MAX_LABEL_SIZE;
 
-/// V1 node record header size: id_len(2) + label_len(2) + type(1) + flags(1) + edge_count(4).
-/// Kept for [`StoredNode::decode_v1`]; new writes use [`NODE_HEADER_SIZE`].
 pub const NODE_HEADER_SIZE_V1: usize = reddb_file::GRAPH_NODE_HEADER_SIZE_V1;
 
-/// Node record header size: id_len(2) + label_len(2) + label_id(4) + flags(1) + edge_count(4).
-/// The 1-byte legacy `node_type` discriminant has been replaced by a 4-byte
-/// dynamic [`LabelId`] resolved through [`LabelRegistry`].
 pub const NODE_HEADER_SIZE: usize = reddb_file::GRAPH_NODE_HEADER_SIZE;
 
-/// TableRef size: table_id(2) + row_id(8)
 pub const TABLE_REF_SIZE: usize = reddb_file::GRAPH_TABLE_REF_SIZE;
 
-/// Node flag: has table reference
 pub const NODE_FLAG_HAS_TABLE_REF: u8 = reddb_file::GRAPH_NODE_FLAG_HAS_TABLE_REF;
-/// Node flag: has vector embedding reference
 pub const NODE_FLAG_HAS_VECTOR_REF: u8 = reddb_file::GRAPH_NODE_FLAG_HAS_VECTOR_REF;
 
-/// VectorRef size: collection_len(2) + vector_id(8) = 10 bytes header + variable collection name
 pub const VECTOR_REF_HEADER_SIZE: usize = reddb_file::GRAPH_VECTOR_REF_HEADER_SIZE;
 
-/// Reference to a table row (for linking graph nodes to tabular data)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TableRef {
-    /// Table identifier (index into table registry)
     pub table_id: u16,
-    /// Row ID within the table
     pub row_id: u64,
 }
 
 impl TableRef {
-    /// Create a new table reference
     pub fn new(table_id: u16, row_id: u64) -> Self {
         Self { table_id, row_id }
     }
 
-    /// Encode to bytes (10 bytes total)
     pub fn encode(&self) -> [u8; TABLE_REF_SIZE] {
         reddb_file::encode_graph_table_ref(reddb_file::GraphTableRef {
             table_id: self.table_id,
@@ -83,7 +38,6 @@ impl TableRef {
         })
     }
 
-    /// Decode from bytes
     pub fn decode(data: &[u8]) -> Option<Self> {
         let decoded = reddb_file::decode_graph_table_ref(data)?;
         Some(Self {
@@ -93,45 +47,30 @@ impl TableRef {
     }
 }
 
-/// V1 edge record header size: source_len(2) + target_len(2) + type(1) + weight(4).
-/// Kept for [`StoredEdge::decode_v1`]; new writes use [`EDGE_HEADER_SIZE`].
 pub const EDGE_HEADER_SIZE_V1: usize = reddb_file::GRAPH_EDGE_HEADER_SIZE_V1;
 
-/// Edge record header size: source_len(2) + target_len(2) + label_id(4) + weight(4).
-/// The 1-byte legacy `edge_type` discriminant has been replaced by a 4-byte
-/// dynamic [`LabelId`] resolved through [`LabelRegistry`].
 pub const EDGE_HEADER_SIZE: usize = reddb_file::GRAPH_EDGE_HEADER_SIZE;
 
-/// A graph node stored on disk
 #[derive(Debug, Clone)]
 pub struct StoredNode {
     pub id: String,
     pub label: String,
-    /// Category resolved from the graph's node registry. A standalone
-    /// record has only the legacy names and numeric placeholders available.
     pub node_type: String,
-    /// Authoritative label identifier resolved through [`LabelRegistry`].
     pub label_id: LabelId,
     pub flags: u8,
     pub out_edge_count: u32,
     pub in_edge_count: u32,
-    /// Page ID where this node is stored
     pub page_id: u32,
-    /// Slot index within the page
     pub slot: u16,
-    /// Optional reference to a table row (for unified queries)
     pub table_ref: Option<TableRef>,
-    /// Optional reference to a vector embedding (collection name, vector_id)
     pub vector_ref: Option<(String, u64)>,
 }
 
 impl StoredNode {
-    /// Encode node to bytes in v2 format (label_id replaces node_type).
     pub fn encode(&self) -> Vec<u8> {
         reddb_file::encode_graph_node_record_v2(&self.as_file_record())
     }
 
-    /// Decode a standalone v2 record without its graph's label registry.
     pub fn decode(data: &[u8], page_id: u32, slot: u16) -> Option<Self> {
         Self::decode_with_registry(data, page_id, slot, None)
     }
@@ -152,12 +91,8 @@ impl StoredNode {
         ))
     }
 
-    /// Decode a v1 record using the fixed legacy category discriminants.
     pub fn decode_v1(data: &[u8], page_id: u32, slot: u16) -> Option<Self> {
         let record = reddb_file::decode_graph_node_record_v1(data)?;
-        // V1 records carry the legacy enum discriminant; reject any byte
-        // outside the 9-variant range so we do not silently misinterpret
-        // unrelated bytes as a node-type.
         if record.legacy_type > 8 {
             return None;
         }
@@ -237,60 +172,47 @@ impl StoredNode {
         }
     }
 
-    /// Calculate encoded size
     pub fn encoded_size(&self) -> usize {
         reddb_file::graph_node_record_v2_encoded_size(&self.as_file_record())
     }
 
-    /// Link this node to a table row
     pub fn link_to_row(&mut self, table_id: u16, row_id: u64) {
         self.table_ref = Some(TableRef::new(table_id, row_id));
     }
 
-    /// Unlink from table row
     pub fn unlink_from_row(&mut self) {
         self.table_ref = None;
     }
 
-    /// Link this node to a vector embedding
     pub fn link_to_vector(&mut self, collection: String, vector_id: u64) {
         self.vector_ref = Some((collection, vector_id));
     }
 
-    /// Unlink from vector embedding
     pub fn unlink_from_vector(&mut self) {
         self.vector_ref = None;
     }
 
-    /// Check if this node is linked to a table row
     pub fn is_linked(&self) -> bool {
         self.table_ref.is_some()
     }
 }
 
-/// A graph edge stored on disk
 #[derive(Debug, Clone)]
 pub struct StoredEdge {
     pub source_id: String,
     pub target_id: String,
-    /// Canonical edge label string. Derived from [`label_id`] at decode time.
     pub edge_type: String,
-    /// Authoritative label identifier resolved through [`LabelRegistry`].
     pub label_id: LabelId,
     pub weight: f32,
-    /// Page ID where this edge is stored
     pub page_id: u32,
-    /// Slot index within the page
     pub slot: u16,
 }
 
 impl StoredEdge {
-    /// Encode edge to bytes (v2 format).
     pub fn encode(&self) -> Vec<u8> {
         reddb_file::encode_graph_edge_record_v2(&self.as_file_record())
     }
 
-    /// Decode edge from bytes (v2 format). For v1 records use [`decode_v1`].
     pub fn decode(data: &[u8], page_id: u32, slot: u16) -> Option<Self> {
         let record = reddb_file::decode_graph_edge_record_v2(data)?;
         let label_id = LabelId::new(record.label_id);
@@ -300,9 +222,6 @@ impl StoredEdge {
         ))
     }
 
-    /// Decode a v1 (legacy) edge record. The 1-byte enum discriminant maps
-    /// to the legacy reserved [`LabelId`] range via
-    /// [`LabelRegistry::legacy_edge_label_id`].
     pub fn decode_v1(data: &[u8], page_id: u32, slot: u16) -> Option<Self> {
         let record = reddb_file::decode_graph_edge_record_v1(data)?;
         if record.legacy_type > 9 {
@@ -315,7 +234,6 @@ impl StoredEdge {
         ))
     }
 
-    /// Calculate encoded size (v2)
     pub fn encoded_size(&self) -> usize {
         reddb_file::graph_edge_record_v2_encoded_size(&self.as_file_record())
     }
@@ -366,11 +284,6 @@ impl StoredEdge {
     }
 }
 
-/// Resolve a [`LabelId`] in the legacy reserved range to its canonical
-/// category string. For non-legacy IDs (≥ [`FIRST_USER_LABEL_ID`]) returns
-/// `format!("label_{}", id)` — a non-crashing placeholder that flags the
-/// caller is reading a record without a registry handle. Real callers
-/// should resolve through [`LabelRegistry`] when accuracy matters.
 fn label_id_to_node_label(id: LabelId) -> String {
     match id.as_u32() {
         1 => "host".to_string(),
@@ -386,8 +299,6 @@ fn label_id_to_node_label(id: LabelId) -> String {
     }
 }
 
-/// Resolve a [`LabelId`] in the legacy reserved edge range to its canonical
-/// edge label string.
 fn label_id_to_edge_label(id: LabelId) -> String {
     match id.as_u32() {
         10 => "has_service".to_string(),
@@ -404,29 +315,22 @@ fn label_id_to_edge_label(id: LabelId) -> String {
     }
 }
 
-/// Location of a record in the graph store
 #[derive(Debug, Clone, Copy)]
 pub struct RecordLocation {
     pub page_id: u32,
     pub slot: u16,
 }
 
-/// Graph statistics
 #[derive(Debug, Clone, Default)]
 pub struct GraphStats {
     pub node_count: u64,
     pub edge_count: u64,
     pub node_pages: u32,
     pub edge_pages: u32,
-    /// Cardinality per category label (e.g. `"host" → 42`). Replaces the
-    /// closed-enum `nodes_by_type: [u64; 9]` from earlier revisions.
     pub nodes_by_label: HashMap<String, u64>,
-    /// Cardinality per edge label.
     pub edges_by_label: HashMap<String, u64>,
 }
 
-/// Concurrent in-memory index for fast lookups
-/// Uses sharded locks for reduced contention
 pub struct ShardedIndex<V> {
     shards: Vec<RwLock<HashMap<String, V>>>,
     shard_count: usize,
@@ -445,7 +349,6 @@ impl<V: Clone> ShardedIndex<V> {
 
     #[inline]
     fn shard_for(&self, key: &str) -> usize {
-        // Simple hash-based sharding
         let hash: u64 = key
             .bytes()
             .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
@@ -491,14 +394,8 @@ impl<V: Clone> ShardedIndex<V> {
     }
 }
 
-/// Edge index key: `(source_id, edge_label)` → `Vec<target_id>`.
-/// Optimized for adjacency list queries; the edge label is the canonical
-/// string form (e.g. `"connects_to"`) — use the registry to resolve back to
-/// a [`LabelId`] when needed.
 pub struct EdgeIndex {
-    /// Forward edges: source → `[(edge_label, target, weight)]`
     forward: ShardedIndex<Vec<(String, String, f32)>>,
-    /// Backward edges: target → `[(edge_label, source, weight)]`
     backward: ShardedIndex<Vec<(String, String, f32)>>,
 }
 
@@ -563,34 +460,15 @@ impl EdgeIndex {
     }
 }
 
-/// High-performance graph storage engine
-///
-/// Provides concurrent read access with minimal locking overhead.
-/// Writes are serialized through a write lock but reads can proceed in parallel.
 pub struct GraphStore {
-    /// Node index: node_id -> location
     node_index: ShardedIndex<RecordLocation>,
-    /// Edge index: adjacency lists
     edge_index: EdgeIndex,
-    /// Secondary inverted indexes on (type, label) for O(1) non-id lookups.
-    /// Avoids full node-page scans in `nodes_of_type` / `nodes_by_label`.
-    ///
-    /// Stored as `Arc` so [`GraphStore::publish_indexes`] can share the
-    /// exact live index with an [`crate::storage::index::IndexRegistry`]
-    /// instead of handing out a frozen snapshot.
     node_secondary: std::sync::Arc<secondary_index::NodeSecondaryIndex>,
-    /// Dynamic label catalog. Resolves user-supplied label strings to
-    /// stable [`LabelId`] u32 values used in the v2 page format.
     pub registry: Arc<LabelRegistry>,
-    /// Node pages (packed node records)
     node_pages: RwLock<Vec<Page>>,
-    /// Edge pages (packed edge records)
     edge_pages: RwLock<Vec<Page>>,
-    /// Current node page for inserts
     current_node_page: AtomicU32,
-    /// Current edge page for inserts
     current_edge_page: AtomicU32,
-    /// Statistics
     stats: GraphStats,
     node_count: AtomicU64,
     edge_count: AtomicU64,
@@ -611,7 +489,6 @@ impl Default for GraphStore {
     }
 }
 
-/// Iterator over all nodes in the graph
 pub struct NodeIterator<'a> {
     store: &'a GraphStore,
     page_idx: usize,
@@ -655,7 +532,6 @@ impl<'a> Iterator for NodeIterator<'a> {
     }
 }
 
-/// Graph store errors
 #[derive(Debug, Clone)]
 pub enum GraphStoreError {
     NodeExists(String),
@@ -692,7 +568,6 @@ mod tests {
     fn test_graph_store_basic() {
         let store = GraphStore::new();
 
-        // Add nodes
         store
             .add_node_with_label("host:192.168.1.1", "Web Server", "host")
             .unwrap();
@@ -705,7 +580,6 @@ mod tests {
 
         assert_eq!(store.node_count(), 3);
 
-        // Add edges
         store
             .add_edge_with_label(
                 "host:192.168.1.1",
@@ -720,7 +594,6 @@ mod tests {
 
         assert_eq!(store.edge_count(), 2);
 
-        // Query
         let node = store.get_node("host:192.168.1.1").unwrap();
         assert_eq!(node.label, "Web Server");
 
@@ -742,10 +615,8 @@ mod tests {
             .add_edge_with_label("host:10.0.0.1", "host:10.0.0.2", "connects_to", 0.5)
             .unwrap();
 
-        // Serialize
         let bytes = store.serialize();
 
-        // Deserialize
         let restored = GraphStore::deserialize(&bytes).unwrap();
 
         assert_eq!(restored.node_count(), 2);
@@ -761,14 +632,12 @@ mod tests {
 
         let store = Arc::new(GraphStore::new());
 
-        // Add some data
         for i in 0..100 {
             store
                 .add_node_with_label(&format!("host:{}", i), &format!("Host {}", i), "host")
                 .unwrap();
         }
 
-        // Spawn multiple reader threads
         let mut handles = vec![];
         for _ in 0..4 {
             let store_clone = Arc::clone(&store);
@@ -831,7 +700,6 @@ mod tests {
 
         let unknown = store.nodes_by_label("Quantum Router 9000");
         assert!(unknown.is_empty());
-        // Bloom is allowed to false-positive but must never hide real labels.
         assert!(store.may_contain_label("Edge Router"));
         assert!(store.may_contain_label("Core Switch"));
     }
@@ -852,14 +720,10 @@ mod tests {
 
         let shared = registry.get(&IndexScope::graph("infra")).unwrap();
         let stats = shared.stats();
-        // Two scopes × each insert = by_type + by_label per node
-        // 3 inserts × 2 scopes = 6 entries
         assert_eq!(stats.entries, 6);
         assert_eq!(stats.kind, IndexKind::Inverted);
         assert!(stats.has_bloom);
 
-        // Live updates are visible through the registry since both sides
-        // share the same Arc<NodeSecondaryIndex>.
         store.add_node_with_label("h:3", "Gamma", "host").unwrap();
         let updated = registry.get(&IndexScope::graph("infra")).unwrap().stats();
         assert_eq!(updated.entries, 8);
@@ -901,7 +765,6 @@ mod tests {
     fn legacy_node_type_interns_into_registry() {
         let store = GraphStore::new();
         store.add_node_with_label("h1", "web", "host").unwrap();
-        // Adding via the legacy enum must intern its as_str() name.
         let id = store
             .registry
             .lookup(label_registry::Namespace::Node, "host")
@@ -961,8 +824,6 @@ mod tests {
 
     #[test]
     fn b177_custom_categories_follow_each_graph_registry_on_all_reads() {
-        // Separate graphs can assign the same ID to different names. An
-        // unseeded v2 registry may even use IDs from the legacy range.
         for (store, category, expected_id) in [
             (GraphStore::new(), "person", FIRST_USER_LABEL_ID),
             (GraphStore::new(), "Customer_Équipe", FIRST_USER_LABEL_ID),
@@ -1000,8 +861,6 @@ mod tests {
             .expect("node");
         let mut frame =
             reddb_file::decode_graph_store_frame(&store.serialize(), PAGE_SIZE).expect("v2 frame");
-        // Simulate a record whose ID is absent from the catalog or belongs
-        // to an edge. Neither may be interpreted as a known node category.
         let registry = LabelRegistry::with_legacy_seed();
         for edge in [false, true] {
             if edge {
@@ -1063,8 +922,6 @@ mod tests {
     #[test]
     fn v2_round_trip_preserves_user_labels() {
         let store = GraphStore::new();
-        // Intern a non-legacy user label and add a node referencing it via
-        // the legacy bridge (Host) — exercises the full v2 encode path.
         let user_id = store.intern_node_label("order").unwrap();
         assert!(user_id.as_u32() >= label_registry::FIRST_USER_LABEL_ID);
 
@@ -1079,14 +936,12 @@ mod tests {
         assert_eq!(frame.version, reddb_file::GRAPH_STORE_VERSION_V2);
 
         let restored = GraphStore::deserialize(&bytes).unwrap();
-        // Registry survived.
         assert_eq!(
             restored
                 .registry
                 .lookup(label_registry::Namespace::Node, "order"),
             Some(user_id)
         );
-        // Records decoded with v2 label_id intact.
         let h1 = restored.get_node("h1").unwrap();
         assert_eq!(h1.node_type, "host");
         assert_eq!(
@@ -1096,7 +951,6 @@ mod tests {
                 .lookup(label_registry::Namespace::Node, "host")
                 .unwrap()
         );
-        // Edge index rebuilt.
         let outgoing = restored.outgoing_edges("h1");
         assert_eq!(outgoing.len(), 1);
         assert_eq!(outgoing[0].0, "connects_to");
@@ -1104,35 +958,24 @@ mod tests {
 
     #[test]
     fn v1_blob_deserializes_via_legacy_path() {
-        // Hand-craft a minimal v1 file: header (24 bytes, version=1) + 1
-        // node page + 1 edge page. The node page contains one v1 record:
-        //   header_v1 = id_len(2) "n1" label_len(2) "L" type(1=Host) flags(0) out(0) in(0)
-        //   payload   = "n1" "L"
-        // The edge page contains one v1 edge:
-        //   header_v1 = src_len(2) "n1" tgt_len(2) "n1" type(0=HasService) weight(1.0)
-        //   payload   = "n1" "n1"
-        //
-        // Page::insert_cell handles the cell layout for us, so we build
-        // pages programmatically rather than poking at raw page bytes.
         let mut node_page = Page::new(PageType::GraphNode, 0);
-        // Build a v1 node record.
         let mut v1_node = Vec::new();
-        v1_node.extend_from_slice(&2u16.to_le_bytes()); // id_len
-        v1_node.extend_from_slice(&1u16.to_le_bytes()); // label_len
-        v1_node.push(0); // "host" (disc=0)
-        v1_node.push(0); // flags
-        v1_node.extend_from_slice(&0u16.to_le_bytes()); // out_edge_count
-        v1_node.extend_from_slice(&0u16.to_le_bytes()); // in_edge_count
+        v1_node.extend_from_slice(&2u16.to_le_bytes());
+        v1_node.extend_from_slice(&1u16.to_le_bytes());
+        v1_node.push(0);
+        v1_node.push(0);
+        v1_node.extend_from_slice(&0u16.to_le_bytes());
+        v1_node.extend_from_slice(&0u16.to_le_bytes());
         v1_node.extend_from_slice(b"n1");
         v1_node.extend_from_slice(b"L");
         node_page.insert_cell(b"n1", &v1_node).unwrap();
 
         let mut edge_page = Page::new(PageType::GraphEdge, 0);
         let mut v1_edge = Vec::new();
-        v1_edge.extend_from_slice(&2u16.to_le_bytes()); // source_len
-        v1_edge.extend_from_slice(&2u16.to_le_bytes()); // target_len
-        v1_edge.push(0); // "has_service" (disc=0)
-        v1_edge.extend_from_slice(&1.0f32.to_le_bytes()); // weight
+        v1_edge.extend_from_slice(&2u16.to_le_bytes());
+        v1_edge.extend_from_slice(&2u16.to_le_bytes());
+        v1_edge.push(0);
+        v1_edge.extend_from_slice(&1.0f32.to_le_bytes());
         v1_edge.extend_from_slice(b"n1");
         v1_edge.extend_from_slice(b"n1");
         edge_page.insert_cell(b"n1|0|n1", &v1_edge).unwrap();
@@ -1148,11 +991,9 @@ mod tests {
         .unwrap();
 
         let store = GraphStore::deserialize(&bytes).expect("v1 blob deserializes");
-        // Node decoded via legacy path → label_id mapped to reserved ID 1 ("host").
         let node = store.get_node("n1").unwrap();
         assert_eq!(node.node_type, "host");
         assert_eq!(node.label_id, LabelId::new(1));
-        // Edge index rebuilt.
         let out = store.outgoing_edges("n1");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, "has_service");

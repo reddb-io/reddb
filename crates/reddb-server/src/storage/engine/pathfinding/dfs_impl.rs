@@ -1,7 +1,6 @@
 use super::*;
 
 impl DFS {
-    /// Find any path from source to target (not necessarily shortest)
     pub fn find_path(graph: &GraphStore, source: &str, target: &str) -> ShortestPathResult {
         let mut visited: HashSet<String> = HashSet::new();
         let mut nodes_visited = 0;
@@ -50,7 +49,6 @@ impl DFS {
         }
     }
 
-    /// DFS traversal returning all nodes in DFS order
     pub fn traverse(graph: &GraphStore, source: &str) -> Vec<String> {
         let mut visited: HashSet<String> = HashSet::new();
         let mut result: Vec<String> = Vec::new();
@@ -75,7 +73,6 @@ impl DFS {
         result
     }
 
-    /// Find all paths from source to target (with depth limit)
     pub fn all_paths(
         graph: &GraphStore,
         source: &str,
@@ -142,7 +139,6 @@ impl DFS {
         }
     }
 
-    /// Topological sort (returns None if graph has cycles)
     pub fn topological_sort(graph: &GraphStore) -> Option<Vec<String>> {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let mut visited: HashSet<String> = HashSet::new();
@@ -157,7 +153,7 @@ impl DFS {
             result: &mut Vec<String>,
         ) -> bool {
             if temp_marks.contains(node) {
-                return false; // Cycle detected
+                return false;
             }
             if visited.contains(node) {
                 return true;
@@ -181,7 +177,7 @@ impl DFS {
             if !visited.contains(node)
                 && !visit(graph, node, &mut visited, &mut temp_marks, &mut result)
             {
-                return None; // Cycle detected
+                return None;
             }
         }
 

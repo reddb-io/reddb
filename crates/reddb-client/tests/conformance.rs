@@ -1,27 +1,5 @@
 #![cfg(feature = "embedded")]
 
-//! SDK Helper Spec — conformance harness.
-//!
-//! Spec: `docs/spec/sdk-helpers.md` (v1.0).
-//!
-//! Each test corresponds to one case ID in §12 of the spec. The case body
-//! lives in a `case_*` function that takes a `&Reddb`, so the *same* assertions
-//! run against **both** transports the issue requires:
-//!
-//! - **Embedded** (`memory://`) — always on.
-//! - **RedWire** (`red://`) — always on when the `redwire` feature is enabled.
-//!   Each case starts a `red server` process and runs the same case body over
-//!   the wire. `RED_BIN` can override the server path; otherwise the harness
-//!   expects the `red` binary beside the current test profile.
-//! - **HTTP** and **gRPC** — the calls that send rows without SQL, when these
-//!   features are enabled too.
-//!
-//! The shared case list generates one `#[tokio::test]` per case and transport,
-//! named after the case ID (dots → underscores) so CI exposes every wire-path
-//! assertion instead of hiding them behind one aggregate smoke test.
-//!
-//! Other-language drivers MUST port the same case IDs verbatim.
-
 use reddb_client::{ErrorCode, JsonValue, ListOptions, QueuePushOptions, Reddb, ValueOut};
 
 fn field<'a>(row: &'a [(String, ValueOut)], name: &str) -> &'a ValueOut {
@@ -30,14 +8,6 @@ fn field<'a>(row: &'a [(String, ValueOut)], name: &str) -> &'a ValueOut {
         .map(|(_, value)| value)
         .unwrap_or_else(|| panic!("missing column {name}: {row:?}"))
 }
-
-// ============================================================================
-// Case bodies — transport-agnostic. Each takes a connected `Reddb` and asserts
-// the spec §12 contract. Collection / table / key names are unique per case so
-// the suite can replay every case against one shared client-transport server.
-// ============================================================================
-
-// ---------------------------------------------------------------- generic.*
 
 async fn case_generic_query_quoted_identifiers(db: &Reddb) {
     db.query(r#"CREATE TABLE "select" ("key name" INT, "text value" TEXT)"#)
@@ -109,7 +79,6 @@ async fn case_generic_insert_rid(db: &Reddb) {
 }
 
 async fn case_generic_bulk_insert_rids(db: &Reddb) {
-    // Empty is a no-op (spec §3.4 v1.0).
     let empty = db.bulk_insert("generic_bulk", &[]).await.expect("empty");
     assert_eq!(empty.affected, 0);
     assert!(empty.rids.is_empty());
@@ -118,7 +87,6 @@ async fn case_generic_bulk_insert_rids(db: &Reddb) {
 }
 
 async fn bulk_insert_three_rows(db: &Reddb) {
-    // Non-empty preserves order and length.
     let payloads = vec![
         JsonValue::object([("idx", JsonValue::number(0.0))]),
         JsonValue::object([("idx", JsonValue::number(1.0))]),
@@ -130,7 +98,6 @@ async fn bulk_insert_three_rows(db: &Reddb) {
         .expect("bulk");
     assert_eq!(r.affected, 3);
     assert_eq!(r.rids.len(), 3);
-    // Rids are unique.
     let mut s = r.rids.clone();
     s.sort();
     s.dedup();
@@ -149,8 +116,6 @@ async fn case_generic_delete(db: &Reddb) {
     let n = db.delete("generic_del", &rid).await.expect("delete");
     assert_eq!(n, 1, "delete must report 1 affected for an existing rid");
 }
-
-// -------------------------------------------------------------- documents.*
 
 async fn case_documents_crud_nested_patch(db: &Reddb) {
     let docs = db.documents();
@@ -186,7 +151,6 @@ async fn case_documents_crud_nested_patch(db: &Reddb) {
         )
         .await
         .expect("patch");
-    // Unrelated fields must survive a top-level merge patch.
     assert_eq!(
         field(&patched.fields, "event_type"),
         &ValueOut::String("login".into()),
@@ -199,7 +163,6 @@ async fn case_documents_crud_nested_patch(db: &Reddb) {
 }
 
 async fn case_documents_delete_missing_no_error(db: &Reddb) {
-    // Force the collection to exist by inserting + deleting first.
     let ins = db
         .documents()
         .insert(
@@ -212,7 +175,6 @@ async fn case_documents_delete_missing_no_error(db: &Reddb) {
         .delete("events_missing", &ins.rid)
         .await
         .expect("first delete");
-    // Now delete a definitely-absent rid: must NOT error.
     let r = db
         .documents()
         .delete("events_missing", "rid_that_does_not_exist")
@@ -243,8 +205,6 @@ async fn case_documents_patch_empty_rejects(db: &Reddb) {
     assert_eq!(err.code, ErrorCode::InvalidArgument);
 }
 
-// --------------------------------------------------------------------- kv.*
-
 async fn case_kv_exact_key_round_trip(db: &Reddb) {
     let kv = db.kv_collection("conf_kv");
     let key = "characters:hansel";
@@ -257,7 +217,6 @@ async fn case_kv_exact_key_round_trip(db: &Reddb) {
 
 async fn case_kv_missing_get_returns_none(db: &Reddb) {
     let kv = db.kv_collection("conf_kv_missing");
-    // Touch the collection so it exists.
     kv.set("seed", JsonValue::string("v")).await.expect("seed");
     let got = kv
         .get("never:set")
@@ -275,13 +234,10 @@ async fn case_kv_delete_returns_envelope(db: &Reddb) {
     let r = kv.delete("k").await.expect("delete");
     assert_eq!(r.affected, 1);
     assert!(r.deleted);
-    // Second delete of the same key is not an error.
     let r2 = kv.delete("k").await.expect("delete missing must not error");
     assert_eq!(r2.affected, 0);
     assert!(!r2.deleted);
 }
-
-// ----------------------------------------------------------------- queues.*
 
 async fn case_queues_fifo_peek_pop_len(db: &Reddb) {
     let q = db.queue();
@@ -305,7 +261,6 @@ async fn case_queues_fifo_peek_pop_len(db: &Reddb) {
 
     let peeked = q.peek("conf_q", Some(1)).await.expect("peek");
     assert_eq!(peeked.items.len(), 1, "peek 1 must return one item");
-    // peek must not decrement length.
     assert_eq!(q.len("conf_q").await.expect("len after peek"), 2);
 
     let popped = q.pop("conf_q").await.expect("pop");
@@ -429,8 +384,6 @@ async fn case_queues_push_key_rejects_delay(db: &Reddb) {
     );
 }
 
-// --------------------------------------------------------------------- tx.*
-
 async fn case_tx_commit_persists(db: &Reddb) {
     db.query("CREATE TABLE conf_tx_commit (name TEXT)")
         .await
@@ -463,12 +416,7 @@ async fn case_tx_rollback_discards(db: &Reddb) {
     assert!(r.rows.is_empty(), "rollback must discard the row");
 }
 
-// ----------------------------------------------------------------- errors.*
-
 async fn case_errors_invalid_argument_empty_sql(db: &Reddb) {
-    // Spec §3.1 — empty SQL must reject with INVALID_ARGUMENT before the
-    // request is sent. The guard lives on `Reddb::query`, so it fires for
-    // every transport identically.
     let err = db.query("").await.expect_err("empty SQL must reject");
     assert_eq!(err.code, ErrorCode::InvalidArgument);
     let err_ws = db
@@ -479,8 +427,6 @@ async fn case_errors_invalid_argument_empty_sql(db: &Reddb) {
 }
 
 async fn case_errors_not_found_document_get(db: &Reddb) {
-    // Touch the collection so the SELECT doesn't fail with QueryError on a
-    // missing table — we want to isolate the NOT_FOUND on a missing rid.
     let ins = db
         .documents()
         .insert(
@@ -501,17 +447,7 @@ async fn case_errors_not_found_document_get(db: &Reddb) {
     assert_eq!(err.code, ErrorCode::NotFound);
 }
 
-// ------------------------- wire.* (provisional: SQL-only namespaces) -------
-//
-// Spec §§8–11: vectors / graph / time-series / probabilistic have no
-// first-class helpers in v1.0. These cases pin the wire-level SQL surface
-// every driver MUST be able to reach via `db.query()`. The exact SQL nouns
-// are owned by the engine (the spec's snippets are illustrative); the case
-// asserts the round trip reaches the engine and returns a usable envelope.
-
 async fn case_wire_vectors_sql_round_trip(db: &Reddb) {
-    // Insert auto-creates the vector collection; literal-vector search needs
-    // no embedding provider, so this runs offline.
     db.query("INSERT INTO conf_vec VECTOR (dense, content) VALUES ([1.0, 0.0], 'match-a')")
         .await
         .expect("insert vector a");
@@ -542,8 +478,6 @@ async fn case_wire_graph_sql_round_trip(db: &Reddb) {
     )
     .await
     .expect("insert edge");
-    // `WITH EXPAND GRAPH` must reach the engine and return the base row plus
-    // any expanded neighbours without a parse error.
     let r = db
         .query("SELECT * FROM conf_graph WHERE label = 'alice' WITH EXPAND GRAPH DEPTH 1")
         .await
@@ -587,9 +521,6 @@ async fn case_wire_probabilistic_hll_round_trip(db: &Reddb) {
         .await
         .expect("hll count");
     assert!(!r.rows.is_empty(), "HLL COUNT must return a row");
-    // Engine column is `count` today; some drivers project to `cardinality`.
-    // Accept either so the harness pins the value contract, not the column
-    // name (which the wire SQL surface owns).
     let count_col = r.rows[0]
         .iter()
         .find(|(c, _)| c == "count" || c == "cardinality")
@@ -601,10 +532,6 @@ async fn case_wire_probabilistic_hll_round_trip(db: &Reddb) {
         other => panic!("HLL COUNT must be numeric, got {other:?}"),
     }
 }
-
-// ============================================================================
-// One canonical case list, expanded once per transport below.
-// ============================================================================
 
 macro_rules! conformance_cases {
     ($case:ident) => {
@@ -636,10 +563,6 @@ macro_rules! conformance_cases {
     };
 }
 
-// ============================================================================
-// Embedded transport — `memory://`. One test per spec §12 case ID.
-// ============================================================================
-
 macro_rules! embedded_case {
     ($name:ident) => {
         #[tokio::test]
@@ -657,10 +580,6 @@ mod embedded {
 
     conformance_cases!(embedded_case);
 }
-
-// ============================================================================
-// RedWire transport — `red://`. One live-server test per spec §12 case ID.
-// ============================================================================
 
 #[cfg(feature = "redwire")]
 #[path = "../../../tests/support/free_port.rs"]
@@ -699,7 +618,6 @@ mod redwire {
         insert_calls("grpc", "--grpc-bind").await;
     }
 
-    /// The calls that send rows in their own request format, without SQL.
     #[cfg(any(feature = "http", feature = "grpc"))]
     async fn insert_calls(scheme: &str, bind: &str) {
         let fixture = RedWireFixture::start_over(scheme, bind).await;

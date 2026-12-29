@@ -1,4 +1,3 @@
-//! A few audit-style inserts must not copy an immutable history at every checkpoint.
 use reddb_server::storage::{EntityId, RowData, UnifiedEntity, UnifiedStore, UnifiedStoreConfig};
 use reddb_types::Value;
 
@@ -259,8 +258,6 @@ fn cold_sparse_append_recovers_after_interrupted_root_split() {
         for id in 9..=264 {
             store.insert("audit_events", row(id)).unwrap();
         }
-        // Existing failpoint syncs the changed native pages and exits before
-        // catalog publication; recovery must undo that split and replay the WAL.
         std::env::set_var(
             "REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE",
             "audit_events",

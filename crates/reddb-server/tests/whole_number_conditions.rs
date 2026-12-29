@@ -1,11 +1,7 @@
-//! A condition that calculates with whole numbers compares exactly (B-764).
-//! A `FLOAT` can't tell neighbours apart above 2^53.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 const EDGE: i64 = 1 << 53;
-/// Neighbours below and above 2^53, on both sides of zero.
 const NUMBERS: &[i64] = &[
     -EDGE - 3,
     -EDGE - 2,
@@ -23,7 +19,6 @@ const NUMBERS: &[i64] = &[
     EDGE + 2,
     EDGE + 3,
 ];
-/// Neighbours at both ends of `BIGINT`.
 const ENDS: &[i64] = &[
     i64::MIN + 1,
     i64::MIN + 2,
@@ -61,7 +56,6 @@ fn change(runtime: &RedDBRuntime, sql: &str) {
     }
 }
 
-/// The column `v` of the answer.
 fn run(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
     let result = runtime
         .execute_query(sql)
@@ -79,8 +73,6 @@ fn numbers(records: &[reddb_server::storage::query::UnifiedRecord]) -> Vec<i64> 
         .collect()
 }
 
-/// The same numbers in a table, `n`, and as documents, `docs`. The row with the
-/// number `numbers[i]` has the id `i`. `same` has the number once more.
 fn runtime(numbers: &[i64]) -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     change(&runtime, "CREATE TABLE n (id INT, big BIGINT, same BIGINT)");
@@ -125,8 +117,6 @@ fn check(numbers: &[i64], calculations: &[Calculation]) {
                 found.sort_unstable();
                 assert_eq!(found, equal, "{sql} with {wanted}");
 
-                // The lexer reads the magnitude before applying a unary minus.
-                // i64::MIN is representable as a parameter but not as a literal.
                 if wanted == i64::MIN {
                     continue;
                 }
@@ -147,7 +137,6 @@ fn check(numbers: &[i64], calculations: &[Calculation]) {
             }
         }
     }
-    // Against another column.
     for from in ["n", "docs"] {
         let count = |condition: &str| {
             run(
@@ -220,7 +209,6 @@ fn join_having_and_order_by_calculate_exactly() {
     }
 }
 
-/// A result that doesn't fit is an error. It never finds a row.
 #[test]
 fn a_condition_that_overflows_is_refused_and_changes_nothing() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -261,8 +249,6 @@ fn unsigned_numbers_are_compared_exactly_too() {
     ] {
         change(&runtime, sql);
     }
-    // Bind the actual unsigned value. Calculating it in UPDATE would also
-    // test the independent assignment evaluator and its overflow handling.
     runtime
         .execute_query_with_params(
             "INSERT INTO u (id, n) VALUES (3, $1)",

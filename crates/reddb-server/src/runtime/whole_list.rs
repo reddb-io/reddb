@@ -1,16 +1,9 @@
-//! A call with a list stores every item of it or none (B-1074).
-//!
-//! Some kinds of items have no writer for many of them, so a call stores them
-//! one after the other. The items then share one transaction, or one savepoint
-//! if the caller has a transaction open.
-
 use super::execution_context::current_connection_id;
 use super::request_connection::RequestConnection;
 use super::transactional_replication::MAX_PENDING_RECORDS;
 use super::RedDBRuntime;
 use crate::{RedDBError, RedDBResult};
 
-/// Takes back the items of a list that was not committed, also after a panic.
 struct OpenList<'a> {
     runtime: &'a RedDBRuntime,
     connection: u64,
@@ -27,16 +20,12 @@ impl Drop for OpenList<'_> {
 }
 
 impl RedDBRuntime {
-    /// Runs `write`, which stores a list of `count` items with SQL statements.
-    /// If it returns an error, none of the items stays. The outer error is one
-    /// of the list as a whole: it is too large, or it could not be committed.
     pub(crate) fn store_whole_list<T, E>(
         &self,
         count: usize,
         write: impl FnOnce() -> Result<T, E>,
     ) -> RedDBResult<Result<T, E>> {
         self.check_batch_size(count)?;
-        // The owners of the rows don't know a transaction of this server.
         #[cfg(not(target_family = "wasm"))]
         let elsewhere = self.has_cluster_coordinator()
             && !crate::cluster::live_coordinator::in_cluster_local_exec();
@@ -45,7 +34,6 @@ impl RedDBRuntime {
         if count < 2 || elsewhere {
             return Ok(write());
         }
-        // The replicas get the items of a transaction together.
         if count > MAX_PENDING_RECORDS && self.primary_replication().is_some() {
             return Err(RedDBError::InvalidOperation(format!(
                 "the list has {count} items, and a server with replicas stores at most \
@@ -53,7 +41,6 @@ impl RedDBRuntime {
             )));
         }
 
-        // Callers without a connection must not share a transaction.
         let _request = (current_connection_id() == 0).then(|| RequestConnection::enter(self));
         let connection = current_connection_id();
         if self.connection_in_transaction(connection) {
@@ -77,8 +64,6 @@ impl RedDBRuntime {
         Ok(result)
     }
 
-    /// [`Self::store_whole_list`] for a `write` that calls the writers of the
-    /// entities itself. A statement collects its log records, they do not.
     pub(crate) fn store_whole_entity_list<T, E>(
         &self,
         count: usize,

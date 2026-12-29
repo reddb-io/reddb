@@ -1,11 +1,9 @@
-//! Per-zone inverted calendar postings. All five axes contain physical row IDs.
 use super::{EntityId, Value};
 use reddb_types::cron::index_window_fields;
 use roaring::RoaringTreemap;
 use std::collections::HashMap;
 
 const ALL: [u64; 5] = [(1 << 60) - 1, (1 << 24) - 1, 0x1ffe, 0xffff_fffe, 0x7f];
-// A wildcard owns one posting, even for a schedule firing every minute.
 const WILDCARD_BIT: u8 = 63;
 const WILDCARD: u64 = 1 << WILDCARD_BIT;
 
@@ -84,10 +82,7 @@ impl Partition {
 
 #[derive(Default)]
 pub(in crate::runtime) struct CronIndex {
-    // Separate partitions also preserve cron's AND/OR day semantics.
     partitions: HashMap<(String, bool), Partition>,
-    // Untyped writes and schema changes can leave values that raise a SQL error.
-    // Keep them for the residual evaluator instead of silently dropping them.
     other: RoaringTreemap,
     memberships: u64,
 }
@@ -185,7 +180,6 @@ impl CronIndex {
             let masks = index_window_fields(zone, start, end)?;
             ids |= partition.candidates(masks, *day_and_weekday);
         }
-        // Dense windows are cheaper to scan than to materialize and look up by ID.
         if ids.len() > 65_536 || (ids.len() > 128 && ids.len() > self.len() / 2) {
             return None;
         }

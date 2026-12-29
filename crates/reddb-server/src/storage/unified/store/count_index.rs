@@ -1,8 +1,3 @@
-//! Exact visibility projection for payload-free scalar counts.
-//!
-//! Preparation shares the secondary-index source pass and publication fences.
-//! Cost: 17 visibility bytes + 8 physical-ID bytes per version (plus tree slots),
-//! O(N) compact reads per count, bounded decode scratch, no resident posting map.
 use super::secondary_index::{
     SecondaryIndexIdentity, SecondaryIndexProjector, SECONDARY_KEY_BYTES_MAX,
 };
@@ -15,8 +10,6 @@ use reddb_engine::storage::visibility::entity_moderation_hidden;
 use reddb_engine::transaction::read::{visibility_check, SnapshotContext};
 use sha2::{Digest, Sha256};
 
-// Separate from SQL-visible registry names; a different definition can never
-// accidentally qualify because reads also verify the full fingerprint.
 pub(super) const NAME: &str = "\0reddb/visibility-count-v1";
 const MIXED_BATCH_ROWS: usize = 4096;
 const UNIFORM_BATCH_ROWS: usize = 8192;
@@ -37,11 +30,6 @@ pub(super) fn identity(schema: Option<&[String]>) -> SecondaryIndexIdentity {
     }
 }
 
-/// The identities of this projection under the schemas the collection had
-/// before columns were appended to it. Its key holds a row's visibility; the
-/// schema only locates the moderation marker, so a prefix that holds the
-/// marker exactly when the schema does gives every row the same key. A
-/// projection built without any schema is replaced, not continued.
 fn predecessors(schema: Option<&[String]>) -> Vec<SecondaryIndexIdentity> {
     use reddb_engine::storage::visibility::MODERATION_STATUS_FIELD;
     let Some(schema) = schema else {
@@ -85,8 +73,6 @@ impl CountProjectionSeedCollector {
         })
     }
 
-    /// False discards the entire seed; a partial visibility inventory is never
-    /// eligible for publication.
     pub(super) fn push(&mut self, entity: &UnifiedEntity) -> Result<bool, StoreError> {
         if self.postings.len() >= self.max_rows {
             return Ok(false);
@@ -178,9 +164,6 @@ fn visible(
         })
 }
 
-/// A private, retired tree is durably owned after each batch. It is never
-/// exposed as a secondary index until the complete source generation has been
-/// scanned. A crash leaves it in the ordinary retired-tree recovery ledger.
 pub(crate) struct CountBuild {
     collection: String,
     _active: Arc<()>,
@@ -214,9 +197,6 @@ impl CountBuild {
         Ok(Some(posting))
     }
 
-    /// Decode outside the publication fence. Uniform visibility keys can be
-    /// appended together with bounded leaf work; mixed keys retain the smaller
-    /// batch to limit the number of distinct leaves touched under the fence.
     pub(crate) fn step(&mut self, store: &UnifiedStore) -> Result<bool, StoreError> {
         let limit = usize::try_from(store.config.resident_memory_bytes_max.unwrap_or(0))
             .unwrap_or(usize::MAX);
@@ -231,8 +211,6 @@ impl CountBuild {
             let mut records = Vec::new();
             let mut source_bytes = 0usize;
             let mut end = false;
-            // Bound retained encoded records to half the read allowance and
-            // divide the other half between the concurrent decoders.
             let input_limit = (limit / 2).min(4 * 1024 * 1024);
             if parallel {
                 while records.len() < DECODE_GROUP_ROWS.min(UNIFORM_BATCH_ROWS - scanned) {
@@ -281,8 +259,6 @@ impl CountBuild {
                 finished = true;
                 break;
             } else {
-                // Retry without speculative input when a record exceeds the
-                // per-worker allowance or a decoder reports an error.
                 parallel = false;
                 drop(records);
                 end = false;
@@ -322,8 +298,6 @@ impl CountBuild {
                     break;
                 }
             } else {
-                // A mixed-key boundary can fall inside the speculative group.
-                // Advance the original cursor only through the published rows.
                 for _ in 0..consumed {
                     if !self.cursor.skip_record()? {
                         return Err(StoreError::Serialization(
@@ -336,8 +310,6 @@ impl CountBuild {
                 break;
             }
         }
-        // IDs are ordered, but visibility keys need not be. Sorting the
-        // bounded batch lets the B-tree coalesce writes to the same leaf.
         postings.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let _publication = store.vault_publication_lock.lock();
         let current = store.btree_indices.read().get(&self.collection).cloned();
@@ -561,8 +533,6 @@ impl UnifiedStore {
         }))
     }
 
-    /// The compact visibility inventory belongs to this exact immutable base.
-    /// GC still rechecks any reclaimable posting against the current row.
     pub(super) fn count_visibility_cursor(
         &self,
         collection: &str,
@@ -588,9 +558,6 @@ impl UnifiedStore {
         .transpose()
     }
 
-    /// Only the opt-in cold runtime prepares these indexes. Ordinary stores
-    /// retain their current formats and scans. Missing projections are safe
-    /// scan fallbacks until the next preparation checkpoint.
     pub(crate) fn register_count_index(&self, collection: &str) -> Result<(), StoreError> {
         let schema = self
             .get_collection(collection)
@@ -604,9 +571,6 @@ impl UnifiedStore {
         )
     }
 
-    /// Historical COUNT projections are built incrementally by the background
-    /// worker. A first publication has no disk history to backfill: include its
-    /// projection in the same checkpoint so GC can use it immediately.
     pub(crate) fn register_count_index_deferred(&self, collection: &str) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         self.register_count_index(collection)?;
@@ -632,7 +596,6 @@ impl UnifiedStore {
         snapshot: Option<&SnapshotContext>,
     ) -> Option<reddb_engine::storage::scan_metrics::CountScan> {
         let manager = self.get_collection(collection)?;
-        // A table with rows on disk has no such count: do not wait to learn it.
         if manager.has_backing() {
             return None;
         }
@@ -641,8 +604,6 @@ impl UnifiedStore {
             .resident_row_count(snapshot)
     }
 
-    /// None means the ordinary entity scan is required. In particular SSI
-    /// readers retain per-entity logical read tracking on that existing path.
     #[doc(hidden)]
     pub fn try_count_from_index(
         &self,
@@ -705,8 +666,6 @@ impl UnifiedStore {
             }
             Ok(())
         })?;
-        // Resident iteration contains only WAL changes. Replacements were
-        // excluded above, so no dedup set or payload clone is necessary.
         manager.for_each_entity(|entity| {
             count += u64::from(visible(
                 snapshot,

@@ -1,26 +1,3 @@
-//! Pinned vector-search parse-error snapshots and happy-path
-//! regressions (issue #100).
-//!
-//! Mirrors `parser_snapshots.rs` (#87) and
-//! `migration_parser_snapshots.rs` (#88) for the vector-search
-//! grammar surface:
-//!   - `SEARCH SIMILAR [floats…]`
-//!   - `SEARCH SIMILAR TEXT 'q'`
-//!   - `SEARCH HYBRID …`
-//!   - `VECTOR SEARCH … SIMILAR TO …`
-//!   - `HYBRID FROM … VECTOR SEARCH … FUSION …`
-//!   - `INSERT … WITH AUTO EMBED (…) [USING …] [MODEL '…']`
-//!
-//! Every snapshot test installs the shared secret-redactor (#98)
-//! before calling `insta::assert_snapshot!`, so provider names and
-//! model identifiers — which are sometimes secret-shaped — never
-//! reach a `*.snap` file unmasked.
-//!
-//! Workflow:
-//!   - First run: `cargo insta accept` records the new outputs.
-//!   - Reviewing changes: `cargo insta review`.
-//!   - CI: snapshots must match exactly.
-
 mod support {
     pub mod parser_hardening;
 }
@@ -29,9 +6,6 @@ use reddb_rql::ast::{FusionStrategy, QueryExpr, SearchCommand, VectorSource};
 use reddb_rql::parser;
 use support::parser_hardening::secret_redactor;
 
-/// Parse `input` and format the resulting error for snapshotting.
-/// Successful parses render as `UNEXPECTED OK` so a missing error
-/// path is visible in the diff.
 fn fmt_parse_error(input: &str) -> String {
     match parser::parse(input) {
         Ok(_) => format!("UNEXPECTED OK\ninput: {:?}\n", input),
@@ -39,9 +13,6 @@ fn fmt_parse_error(input: &str) -> String {
     }
 }
 
-/// Wrapper that pins both the install_redactions guard and the
-/// snapshot name. Every snapshot test below uses this macro so the
-/// redaction guard can never be accidentally omitted (#98 + #100).
 macro_rules! snap_redacted {
     ($name:ident, $input:expr) => {
         #[test]
@@ -51,10 +22,6 @@ macro_rules! snap_redacted {
         }
     };
 }
-
-// ============================================================
-// SEARCH SIMILAR [vector] error scenarios
-// ============================================================
 
 snap_redacted!(search_similar_eof_after_keyword, "SEARCH SIMILAR");
 snap_redacted!(
@@ -94,10 +61,6 @@ snap_redacted!(
     "SEARCH SIMILAR [0.1, 0.2] COLLECTION c USING"
 );
 
-// ============================================================
-// SEARCH SIMILAR TEXT 'q' error scenarios
-// ============================================================
-
 snap_redacted!(
     search_similar_text_no_string,
     "SEARCH SIMILAR TEXT COLLECTION c"
@@ -107,19 +70,11 @@ snap_redacted!(
     "SEARCH SIMILAR TEXT 'unterminated COLLECTION c"
 );
 
-// ============================================================
-// SEARCH HYBRID error scenarios
-// ============================================================
-
 snap_redacted!(
     search_hybrid_neither_set,
     "SEARCH HYBRID COLLECTION c LIMIT 10"
 );
 snap_redacted!(search_hybrid_eof, "SEARCH HYBRID");
-
-// ============================================================
-// VECTOR SEARCH … SIMILAR TO error scenarios
-// ============================================================
 
 snap_redacted!(vector_search_eof_after_keyword, "VECTOR SEARCH");
 snap_redacted!(vector_search_no_similar_to, "VECTOR SEARCH e [0.1, 0.2]");
@@ -132,10 +87,6 @@ snap_redacted!(
     "VECTOR SEARCH e SIMILAR TO [0.1] INCLUDE GLORP"
 );
 
-// ============================================================
-// HYBRID FROM … FUSION error scenarios
-// ============================================================
-
 snap_redacted!(
     hybrid_from_no_fusion,
     "HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] LIMIT 10"
@@ -144,10 +95,6 @@ snap_redacted!(
     hybrid_from_unknown_fusion,
     "HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION GLORP LIMIT 10"
 );
-
-// ============================================================
-// INSERT … WITH AUTO EMBED error scenarios
-// ============================================================
 
 snap_redacted!(
     auto_embed_using_no_provider,
@@ -161,16 +108,6 @@ snap_redacted!(
     auto_embed_dangling_field_comma,
     "INSERT INTO t (a, b) VALUES ('x', 'y') WITH AUTO EMBED (a, b,)"
 );
-
-// ============================================================
-// Happy-path regression tests
-// ============================================================
-//
-// These are not snapshots — they assert the AST shape of correct
-// inputs so a parser change that silently breaks the vector-search
-// surface trips a precise assertion message instead of a snapshot
-// diff. Mirrors the post-#92 happy-path coverage in
-// `migration_parser.rs`.
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
@@ -204,10 +141,6 @@ fn happy_search_similar_vector_minimal() {
 
 #[test]
 fn happy_search_similar_vector_full_clauses() {
-    // Kitchen-sink form: LIMIT + MIN_SCORE + USING. The USING
-    // branch is the regression guard for bug #108 — provider must
-    // round-trip via `Token::Using` rather than the keyword-vs-ident
-    // consumer that previously dropped it silently.
     let q = parse_query(
         "SEARCH SIMILAR [0.1, 0.2] COLLECTION embeddings LIMIT 25 MIN_SCORE 0.75 USING openai",
     );
@@ -272,13 +205,6 @@ fn happy_search_hybrid_vector_and_text() {
 
 #[test]
 fn happy_vector_search_full_clauses() {
-    // VECTOR SEARCH e SIMILAR TO [0.1, 0.2, 0.3] METRIC COSINE THRESHOLD 0.5
-    //   INCLUDE VECTORS INCLUDE METADATA LIMIT 100
-    //
-    // This is the canonical "kitchen sink" vector query from the
-    // parser tests. Pinning the AST shape here means a regression
-    // in any one of the optional clauses surfaces as a focused
-    // assertion failure.
     let q = parse_query(
         "VECTOR SEARCH e SIMILAR TO [0.1, 0.2, 0.3] METRIC COSINE THRESHOLD 0.5 \
          INCLUDE VECTORS INCLUDE METADATA LIMIT 100",
@@ -345,8 +271,6 @@ fn happy_hybrid_from_fusion_rrf_with_k() {
 
 #[test]
 fn happy_insert_auto_embed_default_provider() {
-    // No `USING` → empty provider; the runtime resolves it via the
-    // embeddings task pointer (ADR-0068 §5) rather than a hardcoded default.
     let q = parse_query("INSERT INTO docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body)");
     match q {
         QueryExpr::Insert(i) => {
@@ -359,10 +283,6 @@ fn happy_insert_auto_embed_default_provider() {
     }
 }
 
-// Regression guard for #108: `parse_with_clauses` now matches
-// `USING` via `Token::Using` (the typed-keyword consumer), so the
-// optional `USING <provider> MODEL '<m>'` suffix on
-// `WITH AUTO EMBED` parses end-to-end.
 #[test]
 fn happy_insert_auto_embed_with_provider_and_model() {
     let q = parse_query(

@@ -4,35 +4,20 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-// Ticket state word: the low two bits hold the phase, the remaining bits hold
-// the start of the current running span in microseconds since the ticket's
-// origin. Packing both into one atomic lets the deadline marker decide
-// "running and overdue" and publish TIMED_OUT in a single compare-exchange,
-// so a park/resume that races the decision can never be mistaken for the
-// span the marker measured.
 const PHASE_MASK: u64 = 0b11;
 const SPAN_SHIFT: u32 = 2;
 const RUNNING: u64 = 0;
 const TIMED_OUT: u64 = 1;
 const COMPLETED: u64 = 2;
-/// The worker is intentionally parked (e.g. `QUEUE READ … WAIT` on an empty
-/// queue). A parked execution is idle by design, not wedged: the deadline does
-/// not run while parked and restarts from zero when the worker resumes.
 const PARKED: u64 = 3;
 
-/// How often the deadline marker re-checks a parked ticket. Bounded below so
-/// a zero `execution_queue_timeout` cannot spin the marker while parked.
 const MIN_PARKED_POLL: Duration = Duration::from_millis(10);
-/// How often a still-running overdue execution is named again in the log.
 const OVERDUE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const OVERDUE_LABEL_BYTES_MAX: usize = 400;
-/// How many overdue executions readiness names; the count is always exact.
 const OVERDUE_LISTED_MAX: usize = 8;
 
 thread_local! {
     static CURRENT_TICKET: RefCell<Option<Arc<ExecutionTicket>>> = const { RefCell::new(None) };
-    /// Ticket that only receives the statement label. The HTTP edge owns its
-    /// own deadline timer and must not expose its ticket to parking.
     static LABEL_TICKET: RefCell<Option<Arc<ExecutionTicket>>> = const { RefCell::new(None) };
 }
 
@@ -46,12 +31,6 @@ fn monotonic_ms_now() -> u64 {
         .max(1) as u64
 }
 
-/// Zero-spawn per-session watchdog slot for fast inline RedWire executions.
-/// Arming/disarming costs two atomic stores (~2 ns) instead of spawning and
-/// aborting a Tokio timer task on every microsecond-scale query.
-///
-/// Aligned to a full 64-byte cache line so concurrent sessions never suffer
-/// MESI false sharing when arming/disarming adjacent slots.
 #[repr(align(128))]
 #[derive(Debug)]
 pub(crate) struct FastWatchdogSlot {
@@ -90,26 +69,17 @@ impl Drop for FastWatchdogGuard<'_> {
     }
 }
 
-/// Tracks handler work that exceeded its public deadline but is still running
-/// on the blocking executor. Readiness consults only the aggregate atomic, so
-/// Kubernetes probes never contend with storage or add synthetic queries.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ExecutionWatchdog {
     timed_out_inflight: Arc<AtomicUsize>,
-    /// Executions declared overdue. Touched only when one times out and when
-    /// an unready probe asks what is stuck, never on the request path.
     overdue: Arc<Mutex<Vec<Weak<ExecutionTicket>>>>,
-    /// Per-session zero-spawn watchdog slots registered once at session boot.
     fast_slots: Arc<parking_lot::Mutex<Vec<Weak<FastWatchdogSlot>>>>,
     #[cfg(test)]
     parked_checks: Arc<AtomicUsize>,
 }
 
-/// One execution that outlived its deadline and is still running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OverdueExecution {
-    /// Where it came from (e.g. `HTTP POST /query`). The statement itself is
-    /// only logged: probes are public and must not expose query text.
     pub(crate) origin: Option<String>,
     pub(crate) running_secs: u64,
 }
@@ -160,14 +130,10 @@ impl ExecutionWatchdog {
         })
     }
 
-    /// Whether no execution is late. `/health/ready` tolerates late ones as
-    /// long as places are free.
     pub(crate) fn is_ready(&self) -> bool {
         self.timed_out_inflight.load(Ordering::Acquire) == 0 && !self.has_overdue_fast_slot()
     }
 
-    /// Executions still running past their deadline, longest-running first,
-    /// with the exact total. Lists at most [`OVERDUE_LISTED_MAX`].
     pub(crate) fn overdue_executions(&self) -> (usize, Vec<OverdueExecution>) {
         let mut listed = Vec::new();
         let mut total = 0usize;
@@ -215,16 +181,11 @@ impl ExecutionWatchdog {
     }
 }
 
-/// Outcome of one deadline check by the marker task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeadlineCheck {
-    /// This check published TIMED_OUT and degraded readiness.
     TimedOut,
-    /// The ticket already completed or timed out; nothing left to watch.
     Settled,
-    /// The worker is parked; its deadline is suspended.
     Parked,
-    /// Still within the deadline; re-check after the remaining duration.
     Pending(Duration),
 }
 
@@ -235,9 +196,7 @@ pub(crate) struct ExecutionTicket {
     #[cfg(test)]
     frozen_elapsed: std::sync::OnceLock<Duration>,
     timed_out_inflight: Arc<AtomicUsize>,
-    /// What this execution is running, for the overdue diagnostics only.
     label: std::sync::Mutex<Option<String>>,
-    /// Where it came from (e.g. `HTTP POST /query`), same purpose.
     origin_label: std::sync::Mutex<Option<String>>,
     this: Weak<ExecutionTicket>,
     overdue: Arc<Mutex<Vec<Weak<ExecutionTicket>>>>,
@@ -265,15 +224,12 @@ impl ExecutionTicket {
         }
     }
 
-    /// Records where this execution came from.
     pub(crate) fn set_origin(&self, origin: String) {
         if let Ok(mut slot) = self.origin_label.lock() {
             *slot = Some(bounded_label(origin));
         }
     }
 
-    /// Lets engine code on this thread name the statement of this execution
-    /// without making it parkable. Restores the enclosing ticket on drop.
     pub(crate) fn label_scope(self: &Arc<Self>) -> ExecutionLabelScope {
         let previous = LABEL_TICKET.with(|slot| slot.borrow_mut().replace(Arc::clone(self)));
         ExecutionLabelScope {
@@ -282,16 +238,12 @@ impl ExecutionTicket {
         }
     }
 
-    /// Keeps naming an overdue execution until it settles. No-op outside a
-    /// Tokio runtime.
     pub(crate) fn report_until_settled(self: &Arc<Self>) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(report_while_overdue(Arc::clone(self)));
         }
     }
 
-    /// A server must say what it is waiting for: an idle process with occupied
-    /// places is otherwise indistinguishable from a deadlock.
     fn report_overdue(&self) {
         tracing::warn!(
             target: "reddb::watchdog",
@@ -301,7 +253,6 @@ impl ExecutionTicket {
         );
     }
 
-    /// Makes a ticket that just timed out visible to readiness.
     fn publish_overdue(&self) {
         if let Ok(mut overdue) = self.overdue.lock() {
             overdue.retain(|ticket| ticket.upgrade().is_some_and(|ticket| ticket.is_overdue()));
@@ -313,15 +264,10 @@ impl ExecutionTicket {
         phase(self.state.load(Ordering::Acquire)) == TIMED_OUT
     }
 
-    /// Returns a worker-owned guard whose drop records completion even when
-    /// routing unwinds. The async edge retains the ticket to mark its deadline.
     pub(crate) fn completion(self: &Arc<Self>) -> ExecutionCompletion {
         ExecutionCompletion(Arc::clone(self))
     }
 
-    /// Installs this ticket as the current thread's execution so engine code
-    /// that parks intentionally (see [`park_current_execution`]) can suspend
-    /// the deadline. The scope restores any enclosing ticket on drop.
     pub(crate) fn install(self: &Arc<Self>) -> ExecutionTicketScope {
         let previous = CURRENT_TICKET.with(|slot| slot.borrow_mut().replace(Arc::clone(self)));
         ExecutionTicketScope {
@@ -330,13 +276,7 @@ impl ExecutionTicket {
         }
     }
 
-    /// Unconditionally declares a running execution timed out (the HTTP edge
-    /// owns its own deadline timer). A parked execution is not wedged and is
-    /// left alone; a completed one wins the race.
     pub(crate) fn mark_timed_out(&self) -> bool {
-        // Reserve the aggregate slot before publishing TIMED_OUT. Otherwise a
-        // concurrent completion can observe TIMED_OUT and decrement the
-        // aggregate before this thread increments it.
         self.timed_out_inflight.fetch_add(1, Ordering::AcqRel);
         let mut word = self.state.load(Ordering::Acquire);
         loop {
@@ -368,9 +308,6 @@ impl ExecutionTicket {
         self.origin.elapsed()
     }
 
-    /// Marks the ticket timed out only when its *current running span* has
-    /// lasted at least `deadline`. Time spent parked never counts: resuming
-    /// starts a fresh span, so the deadline restarts when work resumes.
     pub(crate) fn mark_timed_out_if_overdue(&self, deadline: Duration) -> DeadlineCheck {
         loop {
             let word = self.state.load(Ordering::Acquire);
@@ -402,14 +339,10 @@ impl ExecutionTicket {
                 self.publish_overdue();
                 return DeadlineCheck::TimedOut;
             }
-            // The worker parked, resumed or completed between the read and
-            // the publish: release the reservation and judge the new state.
             self.timed_out_inflight.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
-    /// RUNNING -> PARKED. A ticket that already timed out stays timed out:
-    /// only completion recovers readiness for an execution declared wedged.
     fn park(&self) -> bool {
         let mut word = self.state.load(Ordering::Acquire);
         loop {
@@ -428,7 +361,6 @@ impl ExecutionTicket {
         }
     }
 
-    /// PARKED -> RUNNING with a fresh span starting now.
     fn resume(&self) {
         let now_us = u64::try_from(self.span_clock().as_micros()).unwrap_or(u64::MAX >> 2);
         let resumed = (now_us << SPAN_SHIFT) | RUNNING;
@@ -461,25 +393,16 @@ impl ExecutionTicket {
     }
 }
 
-/// Deadline marker for one execution. Runs on its own task so it degrades
-/// readiness the moment a running span overruns `deadline`, while a parked
-/// span (an intentional long-poll) suspends the deadline instead of tripping
-/// it. Returns once the ticket times out or settles.
 pub(crate) async fn enforce_deadline(ticket: Arc<ExecutionTicket>, deadline: Duration) {
     loop {
         match ticket.mark_timed_out_if_overdue(deadline) {
             DeadlineCheck::TimedOut => {
                 ticket.report_overdue();
-                // Keep naming it for as long as it stays stuck; the reporter
-                // ends by itself once the worker settles.
                 tokio::spawn(report_while_overdue(ticket));
                 return;
             }
             DeadlineCheck::Settled => return,
             DeadlineCheck::Pending(remaining) => tokio::time::sleep(remaining).await,
-            // Polling at `deadline` keeps the restart precise: the poll after
-            // a resume lands inside the fresh span and sleeps exactly its
-            // remainder.
             DeadlineCheck::Parked => tokio::time::sleep(deadline.max(MIN_PARKED_POLL)).await,
         }
     }
@@ -495,8 +418,6 @@ async fn report_while_overdue(ticket: Arc<ExecutionTicket>) {
     }
 }
 
-/// Names what the current thread's execution is running. No-op without a
-/// ticket; `describe` is only evaluated when one is installed.
 pub(crate) fn label_current_execution(describe: impl FnOnce() -> String) {
     let ticket = CURRENT_TICKET
         .with(|slot| slot.borrow().clone())
@@ -519,7 +440,6 @@ fn bounded_label(mut text: String) -> String {
     text
 }
 
-/// Thread-affine guard restoring the enclosing label ticket (if any) on drop.
 pub(crate) struct ExecutionLabelScope {
     previous: Option<Arc<ExecutionTicket>>,
     _thread: PhantomData<*const ()>,
@@ -532,10 +452,6 @@ impl Drop for ExecutionLabelScope {
     }
 }
 
-/// Suspends the current thread's execution deadline for the guard's lifetime.
-/// Engine code calls this around an *intentional* park — never around work —
-/// so a long-poll does not read as a wedged worker. No-op when no ticket is
-/// installed (embedded callers, HTTP) or the ticket already timed out.
 pub(crate) fn park_current_execution() -> ParkedExecution {
     let ticket = CURRENT_TICKET
         .with(|slot| slot.borrow().clone())
@@ -559,7 +475,6 @@ impl Drop for ParkedExecution {
     }
 }
 
-/// Thread-affine guard restoring the enclosing ticket (if any) on drop.
 pub(crate) struct ExecutionTicketScope {
     previous: Option<Arc<ExecutionTicket>>,
     _thread: PhantomData<*const ()>,
@@ -589,7 +504,6 @@ mod tests {
         let watchdog = ExecutionWatchdog::default();
         let ticket = watchdog.start();
         assert_eq!(ticket.describe(), "<unlabelled execution>");
-        // Without an installed ticket the label is neither built nor stored.
         label_current_execution(|| unreachable!("no ticket installed"));
         {
             let _scope = ticket.install();
@@ -599,8 +513,6 @@ mod tests {
         let label = ticket.describe();
         assert!(label.len() <= OVERDUE_LABEL_BYTES_MAX && label.starts_with('é'));
 
-        // The HTTP edge names the route and lets the engine add the statement
-        // through a label-only scope that parking cannot see.
         let http = watchdog.start();
         http.set_origin("HTTP POST /query".to_string());
         assert_eq!(http.describe(), "HTTP POST /query");
@@ -632,8 +544,6 @@ mod tests {
             DeadlineCheck::TimedOut
         );
 
-        // Both timeout paths publish; a running execution inside its deadline
-        // is not listed. Oldest first.
         let (count, listed) = watchdog.overdue_executions();
         assert_eq!(count, 2);
         assert_eq!(
@@ -644,7 +554,6 @@ mod tests {
             vec![Some("HTTP POST /query"), None]
         );
 
-        // Finishing or dropping an execution removes it from the listing.
         drop(from_http.completion());
         assert_eq!(watchdog.overdue_executions().0, 1);
         drop(from_wire.completion());
@@ -767,8 +676,6 @@ mod tests {
         if timed {
             std::thread::sleep(deadline * 2);
         } else {
-            // Advance only this ticket past the old deadline. Resume and the
-            // first check then see the same instant, even if preempted.
             ticket.frozen_elapsed.set(deadline * 2).unwrap();
         }
         assert!(matches!(

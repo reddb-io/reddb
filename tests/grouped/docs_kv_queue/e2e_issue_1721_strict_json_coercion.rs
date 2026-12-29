@@ -1,10 +1,3 @@
-// Regression coverage for issue #1721 — ADR 0067 point 9: no runtime
-// string→JSON coercion. The parser already rejects a quoted-string document
-// body literal; these tests pin the two *runtime* positions the parser cannot
-// see — a parameter-bound document body and a bare string bound to a
-// JSON-typed table column — and prove `JSON_PARSE(<expr>)` is the sanctioned
-// escape hatch for both.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -14,8 +7,6 @@ use reddb_types::Value;
 fn runtime() -> RedDBRuntime {
     RedDBRuntime::in_memory().expect("runtime")
 }
-
-// --- Document body via parameter -------------------------------------------
 
 #[test]
 fn document_body_param_bound_string_is_rejected() {
@@ -42,14 +33,11 @@ fn document_body_via_json_parse_is_accepted() {
     rt.execute_query("CREATE DOCUMENT issue1721_events_ok")
         .expect("create document");
 
-    // The sanctioned escape hatch: wrap the runtime string in JSON_PARSE.
     rt.execute_query(
         "INSERT INTO issue1721_events_ok DOCUMENT VALUES (JSON_PARSE('{\"level\":\"warn\"}'))",
     )
     .expect("JSON_PARSE-wrapped body must be accepted");
 }
-
-// --- JSON-typed table column ------------------------------------------------
 
 #[test]
 fn json_column_string_literal_is_rejected() {

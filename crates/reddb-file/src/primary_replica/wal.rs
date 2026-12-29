@@ -13,9 +13,6 @@ struct OpenPrimaryWalSegment {
     file: File,
 }
 
-/// Per-primary open-file cache for O(batch) append-only v2 `.redwal` segments.
-/// Owned by the primary runtime so file handles are released immediately on drop
-/// and before segment pruning (required for Windows file deletion semantics).
 #[derive(Default)]
 pub struct PrimaryWalAppendCache {
     active: Option<OpenPrimaryWalSegment>,
@@ -26,7 +23,6 @@ impl PrimaryWalAppendCache {
         Self { active: None }
     }
 
-    /// Flush any buffered (outbox-backed) bytes on the active v2 segment handle.
     pub fn sync_active(&mut self) -> RdbFileResult<()> {
         if let Some(open) = self.active.as_mut() {
             if open.dirty {
@@ -219,17 +215,10 @@ impl PrimaryReplicaFilePlan {
         Ok(self.wal_segment_path(lsn))
     }
 
-    /// Publish in input order using O(batch) append-only v2 segments.
-    /// Already durable prefixes are verified on retry.
     pub fn append_wal_records(&self, records: &[(u64, &[u8])]) -> RdbFileResult<()> {
         self.append_wal_records_with_sync(records, true)
     }
 
-    /// Publish in input order into the OS page cache without issuing a per-call
-    /// `sync_data()` barrier on hot appends. Callers MUST already hold a durable
-    /// outbox copy (e.g. `red.replication.outbox` in `.rdb` WAL) and MUST call
-    /// [`PrimaryWalAppendCache::sync_active`] before retiring that outbox.
-    /// Segment creation/rollover still syncs the completed segment before switching.
     pub fn append_wal_records_buffered(&self, records: &[(u64, &[u8])]) -> RdbFileResult<()> {
         self.append_wal_records_with_sync(records, false)
     }
@@ -256,7 +245,6 @@ impl PrimaryReplicaFilePlan {
         let start_lsn = self.wal_segment_start_lsn(segment_index);
         let path = self.wal_segment_path(first);
 
-        // Validate LSN bounds up front.
         for &(lsn, _) in group {
             let end = lsn
                 .checked_add(1)
@@ -268,8 +256,6 @@ impl PrimaryReplicaFilePlan {
             }
         }
 
-        // Hot path: append directly to an already-open v2 segment when every LSN
-        // in `group` strictly advances past the cached durable frontier.
         if let Some(cache) = &self.append_cache {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(open) = guard.active.as_mut() {
@@ -321,7 +307,6 @@ impl PrimaryReplicaFilePlan {
                     return Ok(());
                 }
             }
-            // Flush any buffered bytes before dropping a rolled-over or stale handle.
             if let Some(open) = guard.active.as_mut() {
                 if open.dirty {
                     open.file.sync_data()?;
@@ -331,11 +316,8 @@ impl PrimaryReplicaFilePlan {
             guard.active = None;
         }
 
-        // Slow/cold path: segment creation, first open after restart, legacy v1
-        // upgrade/compat, or idempotent replay / conflict verification.
         match fs::read(&path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // Brand new segment: create atomically in v2 append-only format.
                 let mut out = encode_v2_header(self.timeline, segment_index, start_lsn);
                 let mut seq = 0u64;
                 let mut prev_crc = 0u32;
@@ -462,7 +444,6 @@ impl PrimaryReplicaFilePlan {
                     }
                     Ok(())
                 } else {
-                    // Legacy v1 segment on disk: preserve existing atomic rewrite compatibility.
                     let mut segment = PrimaryReplicaWalSegment::decode(&existing_bytes)?;
                     if segment.timeline != self.timeline {
                         return Err(RdbFileError::InvalidOperation(format!(
@@ -676,7 +657,6 @@ impl PrimaryReplicaFilePlan {
         })
     }
 
-    /// Total size of this timeline's WAL segments, without planning or running a prune.
     pub fn wal_bytes_on_disk(&self) -> RdbFileResult<u64> {
         Ok(self
             .existing_wal_segments()?
@@ -1081,7 +1061,6 @@ mod tests {
             .with_segment_bytes(4_096)
             .with_append_cache(std::sync::Arc::clone(&cache));
 
-        // Append a large batch (> legacy 8-record chunk limit) + single incremental appends.
         let batch_owned: Vec<(u64, Vec<u8>)> = (1..=64u64)
             .map(|lsn| (lsn, format!("batch-payload-{lsn}").into_bytes()))
             .collect();
@@ -1097,17 +1076,14 @@ mod tests {
                 .expect("append incremental record");
         }
 
-        // Idempotent retry of already-appended records must succeed without duplicating.
         plan.append_wal_records(&batch_refs[..10])
             .expect("idempotent prefix retry");
-        // Conflicting payload at an existing LSN must fail closed.
         let conflict = plan.append_wal_record(10, b"tampered-payload");
         assert!(
             conflict.is_err(),
             "conflicting payload at existing LSN must fail"
         );
 
-        // Verify v2 magic/version header and full decode.
         let raw = fs::read(&path).expect("read v2 redwal bytes");
         assert_eq!(&raw[..8], PRIMARY_WAL_SEGMENT_MAGIC);
         assert_eq!(
@@ -1120,8 +1096,6 @@ mod tests {
         assert_eq!(decoded.records[79].lsn, 80);
         assert_eq!(decoded.records[79].payload, b"single-payload-80");
 
-        // Simulate a crash leaving a torn trailing frame, reopen with a cold cache,
-        // and verify torn tail is truncated cleanly while subsequent appends succeed.
         cache.lock().unwrap().clear();
         {
             let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -1140,7 +1114,6 @@ mod tests {
         assert_eq!(recovered.records[80].lsn, 81);
         assert_eq!(recovered.records[80].payload, b"post-crash-81");
 
-        // Drop cached handle before cleanup (Windows handle safety).
         cache.lock().unwrap().clear();
         let _ = fs::remove_dir_all(root);
     }
@@ -1165,7 +1138,6 @@ mod tests {
             u16::from_le_bytes(raw[8..10].try_into().unwrap()),
             PRIMARY_REPLICA_ARTIFACT_VERSION
         );
-        // Appending on top of an existing v1 segment upgrades/preserves records cleanly.
         plan.append_wal_record(2, b"new-rec-2")
             .expect("append on top of v1 segment");
         let decoded = PrimaryReplicaWalSegment::read_from_path(&path).expect("decode upgraded");

@@ -1,12 +1,3 @@
-//! Cross-type [`Value`] comparison (ADR 0053, RQL Phase 2 S4b).
-//!
-//! Pure value-ordering helpers whose only dependencies — [`Value`] and the
-//! [`value_codec`](crate::value_codec) type-tag registry — already live in this
-//! crate. Re-homed here as the minimal transitive closure that lets the
-//! [`vector_metadata`](crate::vector_metadata) AST leaves keep their inherent
-//! comparison methods without a `reddb-server` edge. The server's
-//! `storage::query::value_compare` module keeps a re-export shim.
-
 use crate::canonical_key::value_to_canonical_key;
 use crate::types::{DataType, Value};
 use crate::value_codec::type_tag as registry_type_tag;
@@ -54,11 +45,6 @@ pub fn total_compare_values(a: &Value, b: &Value) -> Ordering {
     partial_compare_values(a, b).unwrap_or_else(|| value_type_tag(a).cmp(&value_type_tag(b)))
 }
 
-/// Order of two values by the meaning of their types, for the pairs that row
-/// conditions used to compare as text, where `9` came after `100` (B-402).
-///
-/// `None`: no rule here, the caller keeps its own. `Some(None)`: the values
-/// have no order and are not equal, such as a date and a word.
 pub fn compare_by_type(left: &Value, right: &Value) -> Option<Option<Ordering>> {
     match (left, right) {
         (Value::Text(text), typed) => {
@@ -69,26 +55,15 @@ pub fn compare_by_type(left: &Value, right: &Value) -> Option<Option<Ordering>> 
     }
 }
 
-/// How a column of a type compares with text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TextRule {
-    /// The text is read as a value of the type. Text that is no such value
-    /// equals none of them, and a write refuses it.
     Value,
-    /// The column holds text in one spelling, such as `br` as `BR`. Any other
-    /// text can still be compared with it, as in `email < 'm'`.
     OneSpelling,
-    /// The column holds text.
     Text,
-    /// Other rules come first: an ENUM compares by the names of its values, and
-    /// a SECRET after it is decrypted.
     Before,
-    /// No column has this type.
     NoColumn,
 }
 
-/// The rule of every type. There is no `_` here, so that a new type gets one:
-/// without it, `=` finds no row and `<>` selects all (B-402, B-804).
 fn text_rule(target: DataType) -> TextRule {
     match target {
         DataType::Integer
@@ -123,7 +98,6 @@ fn text_rule(target: DataType) -> TextRule {
         | DataType::PageRef
         | DataType::Vector
         | DataType::Json
-        // An INSERT accepts no text for these two either.
         | DataType::Array
         | DataType::Password => TextRule::Value,
         DataType::Email
@@ -139,7 +113,6 @@ fn text_rule(target: DataType) -> TextRule {
         | DataType::RowRef
         | DataType::VectorRef
         | DataType::DocRef
-        // An index has a key of its own for these, not the one of the text.
         | DataType::NodeRef
         | DataType::EdgeRef
         | DataType::TableRef
@@ -152,17 +125,10 @@ fn text_rule(target: DataType) -> TextRule {
     }
 }
 
-/// Whether a column of this type compares with text by reading the text as a
-/// value of the type.
 fn reads_text(target: DataType) -> bool {
     text_rule(target) == TextRule::Value
 }
 
-/// Read text as an INSERT into a column of this type would. Where the type
-/// would round or refuse a number or a moment, the result keeps it exact:
-/// `5.5` next to an INTEGER, noon next to a DATE.
-///
-/// Text without a time zone is UTC, and a date alone is its midnight.
 pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
     match text_rule(target) {
         TextRule::Value if target != DataType::Blob => {}
@@ -175,10 +141,9 @@ pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
     let read = |target| crate::coerce::coerce(text, target, None).ok();
     match target {
         DataType::Timestamp | DataType::TimestampMs | DataType::Date => moment(text, target),
-        DataType::Float => read(target).filter(|value| {
-            // `NaN` and `1e999` have no place in an order.
-            matches!(value, Value::Float(number) if number.is_finite())
-        }),
+        DataType::Float => {
+            read(target).filter(|value| matches!(value, Value::Float(number) if number.is_finite()))
+        }
         DataType::DecimalText => read(target).or_else(|| read(DataType::Decimal)),
         DataType::Time => read(target).or_else(|| time_beside_a_column(text)),
         DataType::Integer
@@ -188,7 +153,6 @@ pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
         | DataType::Port
         | DataType::Latitude
         | DataType::Longitude => read(target).or_else(|| read(DataType::DecimalText)),
-        // An answer shows page 7 as `page:7`.
         DataType::PageRef => {
             let page = text.strip_prefix("page:").unwrap_or(text);
             crate::coerce::coerce(page, target, None).ok()
@@ -198,10 +162,8 @@ pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
     }
 }
 
-/// Text next to this value, as a value of its type.
 fn text_beside(value: &Value, text: &str) -> Option<Value> {
     match value {
-        // Text without a time zone has the one of the row.
         Value::Cron(rule) => crate::CronSchedule::parse(text.trim(), rule.index_fields().0)
             .ok()
             .map(|rule| Value::Cron(rule.into())),
@@ -209,8 +171,6 @@ fn text_beside(value: &Value, text: &str) -> Option<Value> {
     }
 }
 
-/// Read a list as an INSERT into a column of this type would: `[1, 2]` next to
-/// a VECTOR or a JSON column. A driver can send it as JSON.
 pub fn list_as_type(list: &Value, target: DataType) -> Option<Value> {
     match (target, list) {
         (DataType::Vector, Value::Array(_)) => text_as_type(&list.display_string(), target),
@@ -222,9 +182,6 @@ pub fn list_as_type(list: &Value, target: DataType) -> Option<Value> {
     }
 }
 
-/// Whether a comparison of a column of this type with this literal has no
-/// answer: `created < 'yesterday'`, or a MONEY next to a number without a
-/// currency.
 pub fn is_unreadable(literal: &Value, target: DataType) -> bool {
     match literal {
         Value::Text(text) => reads_text(target) && text_as_type(text, target).is_none(),
@@ -258,31 +215,24 @@ pub fn is_unreadable(literal: &Value, target: DataType) -> bool {
     }
 }
 
-/// A number next to a column of this type, as a value of the type.
 pub fn number_as_type(number: &Value, target: DataType) -> Option<Value> {
     if number.data_type() == target {
         return None;
     }
     match (target, number) {
         (DataType::BigInt, Value::Integer(number)) => Some(Value::BigInt(*number)),
-        // Dates and times need the unit of the number, see `number_as_moment`.
         (DataType::Date | DataType::Timestamp | DataType::TimestampMs, _) => None,
-        // Text next to a decimal is read as one, see `compare_by_type`.
         (DataType::Text, Value::Decimal(_) | Value::DecimalText(_)) => None,
         (DataType::Text, _) => numeric_value_text(number).map(Value::text),
         _ => text_as_type(&numeric_value_text(number)?, target),
     }
 }
 
-/// A whole number next to a column of moments, as a value that is equal to the
-/// same rows. Its size tells the unit, see `nanoseconds`.
 pub fn number_as_moment(number: i64, target: DataType) -> Option<Value> {
     let unit = unit_of_size(number.unsigned_abs());
     match target {
         DataType::Timestamp => Some(Value::Timestamp(number)),
         DataType::TimestampMs if unit == MILLISECOND => Some(Value::TimestampMs(number)),
-        // Only each row can tell the unit. A decimal has no key in an index, so
-        // every row is read.
         DataType::TimestampMs => Some(Value::DecimalText(number.to_string())),
         DataType::Date => {
             let moment = nanoseconds(&Value::Integer(number), &Value::Date(0))?;
@@ -294,9 +244,6 @@ pub fn number_as_moment(number: i64, target: DataType) -> Option<Value> {
     }
 }
 
-/// A number that equal values share, for a join of two columns with different
-/// types: the value of a number, or the time of a moment. `target` is the type
-/// that text is read as. The caller still compares the values themselves.
 pub fn shared_number(value: &Value, target: DataType) -> Option<f64> {
     let typed = match value {
         Value::Text(text) => Some(text_as_type(text, target)?),
@@ -314,8 +261,6 @@ pub fn shared_number(value: &Value, target: DataType) -> Option<f64> {
 
 const DAY_MS: i64 = 86_400_000;
 
-/// A time that an INSERT refuses, but that has a place among the others: the
-/// end of the day, and a time with milliseconds.
 fn time_beside_a_column(text: &str) -> Option<Value> {
     if matches!(text, "24:00" | "24:00:00") {
         return Some(Value::Time(DAY_MS as u32));
@@ -336,7 +281,6 @@ fn time_beside_a_column(text: &str) -> Option<Value> {
 
 fn moment(text: &str, target: DataType) -> Option<Value> {
     if target != DataType::Date {
-        // Digits are the number that the column stores.
         if let Ok(number) = text.parse::<i64>() {
             return Some(Value::Integer(number));
         }
@@ -357,8 +301,6 @@ fn moment(text: &str, target: DataType) -> Option<Value> {
 
 fn compare_with_text(typed: &Value, text: &str) -> Option<Option<Ordering>> {
     let target = typed.data_type();
-    // A plain number is also what a JSON field or an untyped column holds.
-    // Only the declared type of a column says that text next to it is a number.
     if !reads_text(target)
         || matches!(
             target,
@@ -375,7 +317,6 @@ fn compare_with_text(typed: &Value, text: &str) -> Option<Option<Ordering>> {
         Some(parsed) => Some(
             compare_typed(typed, &parsed).unwrap_or_else(|| partial_compare_values(typed, &parsed)),
         ),
-        // A field of a document can hold JSON next to text that is none.
         None if target == DataType::Json => None,
         None => Some(None),
     }
@@ -384,7 +325,6 @@ fn compare_with_text(typed: &Value, text: &str) -> Option<Option<Ordering>> {
 fn compare_typed(left: &Value, right: &Value) -> Option<Option<Ordering>> {
     let order = match (left, right) {
         (Value::Money(left), Value::Money(right)) => {
-            // Without a rate, two currencies have no order.
             let amount = |minor_units: i64, scale: u8| format!("{minor_units}e-{scale}");
             return Some(if left.asset_code == right.asset_code {
                 compare_decimal_text(
@@ -404,13 +344,11 @@ fn compare_typed(left: &Value, right: &Value) -> Option<Option<Ordering>> {
         (Value::Blob(left), Value::Blob(right)) => left.cmp(right),
         (Value::Color(left), Value::Color(right)) => left.cmp(right),
         (Value::ColorAlpha(left), Value::ColorAlpha(right)) => left.cmp(right),
-        // The order in which the type lists its values.
         (Value::EnumValue(left), Value::EnumValue(right)) => left.cmp(right),
         (Value::Latitude(left), Value::Latitude(right))
         | (Value::Longitude(left), Value::Longitude(right)) => left.cmp(right),
         (Value::Ipv4(left), Value::Ipv4(right)) => left.cmp(right),
         (Value::Ipv6(left), Value::Ipv6(right)) => left.cmp(right),
-        // The order of the index keys, which mix both versions.
         (Value::IpAddr(_), Value::IpAddr(_)) => {
             value_to_canonical_key(left)?.cmp(&value_to_canonical_key(right)?)
         }
@@ -422,7 +360,6 @@ fn compare_typed(left: &Value, right: &Value) -> Option<Option<Ordering>> {
         }
         (Value::Cron(left), Value::Cron(right)) => left.as_str().cmp(right.as_str()),
         (Value::PageRef(left), Value::PageRef(right)) => left.cmp(right),
-        // The order of the index keys: `t:9` comes before `t:10`.
         (Value::RowRef(left, left_id), Value::RowRef(right, right_id))
         | (Value::VectorRef(left, left_id), Value::VectorRef(right, right_id))
         | (Value::DocRef(left, left_id), Value::DocRef(right, right_id)) => {
@@ -430,8 +367,6 @@ fn compare_typed(left: &Value, right: &Value) -> Option<Option<Ordering>> {
         }
         (Value::KeyRef(left), Value::KeyRef(right)) => left.cmp(right),
         (Value::Json(left), Value::Json(right)) => left.cmp(right),
-        // These are equal or not, and have no order. Every PASSWORD is shown as
-        // the same text.
         (Value::Vector(_), Value::Vector(_)) | (Value::Password(_), Value::Password(_)) => {
             return Some((left == right).then_some(Ordering::Equal));
         }
@@ -453,8 +388,6 @@ fn compare_typed(left: &Value, right: &Value) -> Option<Option<Ordering>> {
     Some(Some(order))
 }
 
-/// A number next to a type without numbers reads like the same text: `USD 5`
-/// has no order next to `7`.
 fn compare_with_number(left: &Value, right: &Value) -> Option<Option<Ordering>> {
     match (numeric_value_text(left), numeric_value_text(right)) {
         (None, Some(number)) => compare_with_text(left, &number),
@@ -484,9 +417,6 @@ const MILLISECOND: i128 = 1_000_000;
 const SECOND: i128 = 1_000 * MILLISECOND;
 const DAY: i128 = 86_400 * SECOND;
 
-/// The unit of a time since 1970 that is written as a plain number: seconds up
-/// to the year 2286, milliseconds from April 1970 to the year 11476, and
-/// microseconds and nanoseconds from 1979.
 fn unit_of_size(size: u64) -> i128 {
     match size {
         0..=9_999_999_999 => SECOND,
@@ -496,11 +426,6 @@ fn unit_of_size(size: u64) -> i128 {
     }
 }
 
-/// Nanoseconds since 1970 of a moment, or of a number next to one.
-///
-/// A number has no unit. Next to a TIMESTAMP it is seconds. Next to the others
-/// its size tells the unit, as it did while both were compared as text:
-/// `created_at > NOW()` works with seconds, milliseconds and nanoseconds.
 fn nanoseconds(value: &Value, other: &Value) -> Option<i128> {
     let (number, literal) = match value {
         Value::Timestamp(seconds) => return Some(i128::from(*seconds) * SECOND),
@@ -508,7 +433,6 @@ fn nanoseconds(value: &Value, other: &Value) -> Option<i128> {
         Value::Date(days) => return Some(i128::from(*days) * DAY),
         Value::Integer(number) | Value::BigInt(number) => (i128::from(*number), false),
         Value::UnsignedInteger(number) => (i128::from(*number), false),
-        // `number_as_moment` marks the numbers of a statement like this.
         Value::DecimalText(number) => (i128::from(number.parse::<i64>().ok()?), true),
         Value::Float(number) if number.is_finite() => {
             let unit = unit_next_to(other, number.abs() as u64, false);
@@ -525,8 +449,6 @@ fn unit_next_to(other: &Value, size: u64, literal: bool) -> i128 {
     match other {
         Value::Timestamp(_) => SECOND,
         Value::Date(_) if size < 10_000_000 => DAY,
-        // A column of milliseconds that holds another unit, next to that unit.
-        // Small stored numbers, such as `created_at`, are seconds in any case.
         Value::TimestampMs(ms)
             if unit_of_size(ms.unsigned_abs()) == unit && (literal || unit != SECOND) =>
         {
@@ -543,7 +465,6 @@ fn compare_numbers(left: &Value, right: &Value) -> Option<Option<Ordering>> {
     ))
 }
 
-/// The number that a value is, also as the value of another type.
 fn number_text(value: &Value) -> Option<String> {
     match value {
         Value::Port(number) => Some(number.to_string()),
@@ -636,8 +557,6 @@ impl ParsedDecimal {
             ord => return ord,
         }
 
-        // Equal magnitudes align the leading digits. Pad only to the longer
-        // significand, regardless of the exponent written in either input.
         let len = self.digits.len().max(other.digits.len());
         self.digits
             .bytes()
@@ -727,11 +646,6 @@ mod tests {
         );
     }
 
-    /// Cross-type ordering must consult the registry's tag space, not a
-    /// local copy. If a new `Value` variant is added without registering
-    /// a tag, the registry returns the same byte as `DataType::to_byte`
-    /// and this test still passes — but a parallel hand-rolled table
-    /// (deleted in this slice) would have drifted.
     #[test]
     fn type_tag_delegates_to_registry() {
         let samples: &[Value] = &[
@@ -753,9 +667,6 @@ mod tests {
         }
     }
 
-    /// Cross-type orderings between disjoint variants stay total: any
-    /// two distinct variants must produce a non-Equal ordering through
-    /// the registry-derived tag fallback.
     #[test]
     fn cross_type_total_compare_is_total() {
         let pairs: &[(Value, Value)] = &[
@@ -855,7 +766,7 @@ mod tests {
     fn values_compare_by_the_meaning_of_their_types() {
         use Ordering::*;
         let text = |text: &str| Value::text(text);
-        let day = 20_240; // 2025-06-01
+        let day = 20_240;
         let seconds = 1_748_736_000;
         for (left, right, expected) in [
             (Value::Decimal(1_000_000), Value::Integer(50), Greater),
@@ -954,7 +865,6 @@ mod tests {
                 assert_eq!(order == Some(Ordering::Less), before, "{number:?}");
             }
         }
-        // A column of milliseconds that holds seconds agrees with seconds.
         assert_eq!(
             compare_by_type(
                 &Value::TimestampMs(1_748_736_000),
@@ -962,7 +872,6 @@ mod tests {
             ),
             Some(Some(Ordering::Less))
         );
-        // A small number next to a date is a day.
         for (number, order) in [(20_239, Ordering::Less), (1_748_736_001, Ordering::Greater)] {
             assert_eq!(
                 compare_by_type(&Value::Integer(number), &Value::Date(20_240)),
@@ -1034,8 +943,6 @@ mod tests {
         assert!(!is_unreadable(&Value::text("anything"), DataType::Text));
     }
 
-    /// The text of two values of each type, and text that is none of them. Not
-    /// every type refuses text. `None`: no text is a value of the type.
     fn samples(target: DataType) -> Option<([&'static str; 2], Option<&'static str>)> {
         Some(match target {
             DataType::Integer | DataType::BigInt => (["9", "10"], Some("many")),
@@ -1099,8 +1006,6 @@ mod tests {
         })
     }
 
-    /// `=` found no row and `<>` selected all of them for each type without a
-    /// rule, so that a `DELETE` emptied the table (B-402, B-804).
     #[test]
     fn every_type_has_a_rule_for_text() {
         let stored = |text: &str, target: DataType| {
@@ -1125,8 +1030,6 @@ mod tests {
             };
             let values = texts.map(|text| stored(text, target));
             assert_ne!(values[0], values[1], "{target}");
-            // A range over an index, new or stored by an older version, finds
-            // the rows that the comparison finds.
             let [low, high] = [&values[0], &values[1]].map(value_to_canonical_key);
             if let (Some(low), Some(high), Some(Some(order))) =
                 (low, high, compare_by_type(&values[0], &values[1]))
@@ -1143,7 +1046,6 @@ mod tests {
                             let read = text_as_type(text, target).expect(&what);
                             let order = compare_by_type(value, &read)
                                 .or_else(|| Some(partial_compare_values(value, &read)));
-                            // Types with one spelling compare as that text.
                             let is_same = order == is_equal || *value == read;
                             assert_eq!(is_same, own == position, "{what}, read");
                         }
@@ -1151,8 +1053,6 @@ mod tests {
                             assert_eq!(text_as_type(text, target), None, "{what}");
                         }
                     }
-                    // The caller compares plain numbers and booleans itself, and
-                    // the types that hold text.
                     if let Some(order) = compare_by_type(value, &Value::text(*text)) {
                         assert_eq!(order == Some(Ordering::Equal), own == position, "{what}");
                     }
@@ -1219,7 +1119,6 @@ mod tests {
             (Value::PageRef(9), Value::Integer(9), Some(Equal)),
             (Value::PageRef(9), Value::text("page:9"), Some(Equal)),
             (row(9), row(10), Some(Less)),
-            // The zone of the row counts, unless the text names one.
             (
                 rule("0 6 * * 1 [America/New_York]"),
                 Value::text("0 6 * * 1"),
@@ -1236,7 +1135,6 @@ mod tests {
         ] {
             assert_eq!(compare_by_type(&left, &right), Some(order), "{right:?}");
         }
-        // A join of two such columns finds the same number on both sides.
         for (value, target) in [
             (Value::PageRef(443), DataType::PageRef),
             (Value::Port(443), DataType::Port),
@@ -1273,7 +1171,6 @@ mod tests {
         ] {
             assert!(is_unreadable(&Value::Integer(7), target), "{target}");
         }
-        // A price without a currency has no place among prices.
         assert_eq!(
             compare_by_type(&Value::money("USD", 5, 0), &Value::Integer(7)),
             Some(None)
@@ -1282,7 +1179,7 @@ mod tests {
 
     #[test]
     fn a_number_literal_finds_the_moments_of_its_unit() {
-        let day_1960 = -315_619_200_000; // 1960-01-01, in milliseconds
+        let day_1960 = -315_619_200_000;
         let day_1985 = 473_385_600_000;
         let day_2000 = 946_684_800_000;
         for (column, literal, order) in [
@@ -1304,7 +1201,6 @@ mod tests {
                 "{column} and {literal}"
             );
         }
-        // Next to a TIMESTAMP a number is always seconds.
         assert_eq!(
             number_as_moment(1_748_736_000, DataType::Timestamp),
             Some(Value::Timestamp(1_748_736_000))

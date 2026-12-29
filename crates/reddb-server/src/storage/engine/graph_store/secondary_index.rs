@@ -1,41 +1,17 @@
-//! Secondary indexes on graph nodes for fast non-ID lookups.
-//!
-//! The primary `node_index` answers "give me node by id". Traversal queries
-//! frequently need the *inverse*: "give me every node of type T" or "give
-//! me every node whose label equals L". Without a secondary structure these
-//! require a full scan over all pages.
-//!
-//! This module provides [`NodeSecondaryIndex`] — two inverted maps plus a
-//! label bloom filter — wired into [`super::GraphStore`] insert/remove
-//! paths. All reads are lock-free through `RwLock::read`.
-//!
-//! It implements [`crate::storage::index::IndexBase`] to participate in the
-//! cross-structure planner cost model and bloom-based pruning.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
 use super::LabelId;
 use crate::storage::index::{BloomSegment, HasBloom, IndexBase, IndexKind, IndexStats};
 
-/// Inverted secondary indexes on graph nodes.
-///
-/// - `by_type`: `LabelId → set of node ids` — keyed by the registry-assigned
-///   identifier so user-defined labels participate in the same fast path
-///   the legacy enum used to enjoy.
-/// - `by_label`: `label string → set of node ids` (display label, not category)
-/// - `label_bloom`: fast negative filter over distinct display labels
 pub struct NodeSecondaryIndex {
     by_type: RwLock<HashMap<LabelId, HashSet<String>>>,
     by_label: RwLock<HashMap<String, HashSet<String>>>,
     label_bloom: RwLock<BloomSegment>,
-    /// Counter for `IndexStats::entries` — total `(node, index_slot)` pairs.
     entry_count: RwLock<usize>,
 }
 
 impl NodeSecondaryIndex {
-    /// Create an empty index sized for `expected_labels` distinct label
-    /// values (used to size the bloom filter).
     pub fn new(expected_labels: usize) -> Self {
         Self {
             by_type: RwLock::new(HashMap::new()),
@@ -45,10 +21,6 @@ impl NodeSecondaryIndex {
         }
     }
 
-    /// Record `(label_id, label, node_id)` in both inverted maps.
-    ///
-    /// Safe to call concurrently — each map takes its own write lock.
-    /// Duplicate inserts are idempotent (sets).
     pub fn insert(&self, node_id: &str, label_id: LabelId, label: &str) {
         let mut delta = 0usize;
 
@@ -83,8 +55,6 @@ impl NodeSecondaryIndex {
         }
     }
 
-    /// Remove a node from both inverted maps. Does not rebuild the bloom
-    /// (bloom filters don't support removal — stale positives are harmless).
     pub fn remove(&self, node_id: &str, label_id: LabelId, label: &str) {
         let mut delta = 0usize;
 
@@ -117,7 +87,6 @@ impl NodeSecondaryIndex {
         }
     }
 
-    /// Return all node ids of a given label. O(1) lookup + clone.
     pub fn nodes_by_type(&self, label_id: LabelId) -> Vec<String> {
         self.by_type
             .read()
@@ -129,8 +98,6 @@ impl NodeSecondaryIndex {
             .unwrap_or_default()
     }
 
-    /// Return all node ids with a given label. Uses the bloom as a pre-check
-    /// — callers get an immediate empty `Vec` for definitely-absent labels.
     pub fn nodes_by_label(&self, label: &str) -> Vec<String> {
         if let Ok(bloom) = self.label_bloom.read() {
             if bloom.definitely_absent(label.as_bytes()) {
@@ -147,7 +114,6 @@ impl NodeSecondaryIndex {
             .unwrap_or_default()
     }
 
-    /// Cardinality of a label bucket (fast stat for the planner).
     pub fn count_by_type(&self, label_id: LabelId) -> usize {
         self.by_type
             .read()
@@ -155,9 +121,6 @@ impl NodeSecondaryIndex {
             .unwrap_or(0)
     }
 
-    /// Snapshot `(label_id, cardinality)` for every populated bucket. Cheap
-    /// enough for `stats()` to call on demand instead of a full
-    /// `iter_nodes()` scan.
     pub fn label_id_counts(&self) -> Vec<(LabelId, u64)> {
         self.by_type
             .read()
@@ -169,17 +132,14 @@ impl NodeSecondaryIndex {
             .unwrap_or_default()
     }
 
-    /// Number of distinct labels tracked.
     pub fn distinct_labels(&self) -> usize {
         self.by_label.read().map(|m| m.len()).unwrap_or(0)
     }
 
-    /// Number of distinct node types tracked.
     pub fn distinct_types(&self) -> usize {
         self.by_type.read().map(|m| m.len()).unwrap_or(0)
     }
 
-    /// Reset everything. Used by `rebuild_indexes`.
     pub fn clear(&self) {
         if let Ok(mut m) = self.by_type.write() {
             m.clear();
@@ -202,12 +162,6 @@ impl Default for NodeSecondaryIndex {
     }
 }
 
-/// `HasBloom` impl pushes the label bloom through the shared trait so the
-/// unified query planner can consult it uniformly.
-///
-/// Note: this returns `None` because the underlying bloom is behind a
-/// `RwLock`. See [`NodeSecondaryIndex::may_contain_label`] for the actual
-/// fast-path.
 impl HasBloom for NodeSecondaryIndex {
     fn bloom_segment(&self) -> Option<&BloomSegment> {
         None
@@ -222,8 +176,6 @@ impl HasBloom for NodeSecondaryIndex {
 }
 
 impl NodeSecondaryIndex {
-    /// Public fast-path for label membership. Returns `false` iff the bloom
-    /// proves the label was never inserted.
     pub fn may_contain_label(&self, label: &str) -> bool {
         !HasBloom::definitely_absent(self, label.as_bytes())
     }
@@ -297,9 +249,7 @@ mod tests {
         let idx = NodeSecondaryIndex::new(64);
         idx.insert("host:1", LabelId::new(1), "Web Server");
 
-        // Existing label must never be reported absent.
         assert!(idx.may_contain_label("Web Server"));
-        // Looking up an absent label returns empty (possibly via bloom).
         assert!(idx.nodes_by_label("DefinitelyNotThere").is_empty());
     }
 
@@ -334,7 +284,6 @@ mod tests {
         idx.insert("a", LabelId::new(1), "x");
         idx.insert("b", LabelId::new(2), "y");
         let s = idx.stats();
-        // 2 inserts × (by_type + by_label) = 4 entries
         assert_eq!(s.entries, 4);
         assert!(s.has_bloom);
         assert_eq!(s.kind, IndexKind::Inverted);

@@ -1,8 +1,3 @@
-//! Analytics source profile catalog persisted in `red.config`.
-//!
-//! Source profiles describe how ordinary table/document collections represent
-//! event-shaped facts. They do not create or redirect raw event storage.
-
 use crate::api::{RedDBError, RedDBResult};
 use crate::catalog::CollectionModel;
 use crate::physical::CollectionContract;
@@ -63,12 +58,6 @@ fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsS
         return Ok(None);
     }
     if !tokens[2].eq_ignore_ascii_case("SOURCE") {
-        // Issue #789 — Analytics v0 explicitly excludes generic
-        // `CREATE ANALYTICS …` objects (PRD #782 non-goal). The only
-        // supported form starting with `CREATE ANALYTICS` is the
-        // source-profile path `CREATE ANALYTICS SOURCE …` over an
-        // ordinary backing collection. Surface the v0 boundary in the
-        // message so accidental use does not look like a syntax glitch.
         return Err(RedDBError::Query(
             "CREATE ANALYTICS is not supported in Analytics v0 — \
              use CREATE METRIC <dotted.path> for the metric-centric \
@@ -570,8 +559,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let options = crate::RedDBOptions::persistent(dir.path().join("scoped.rdb"));
         let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
-        // The statement gate checks the view itself before the catalog
-        // filters individual profiles by SELECT on their backing tables.
         let grant = |tenant: Option<&str>, table: &str| {
             auth.grant(
                 &UserId::platform("admin"),

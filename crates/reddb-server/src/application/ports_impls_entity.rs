@@ -37,8 +37,6 @@ fn refresh_context_index(
     Ok(())
 }
 
-/// The rows as an `INSERT` stored them, for its answer. Read them while their
-/// keys are locked: no `UPDATE` or `DELETE` reaches them before that ends.
 fn rows_as_stored(
     store: &crate::storage::unified::UnifiedStore,
     collection: &str,
@@ -52,8 +50,6 @@ fn rows_as_stored(
         .collect()
 }
 
-/// Where a test lets another client change rows that are stored and unlocked,
-/// but not yet answered.
 #[inline]
 fn rows_are_unlocked() {
     #[cfg(test)]
@@ -81,7 +77,6 @@ pub(crate) fn ensure_insert_entity_rls(
     }
 }
 
-/// [`ensure_insert_entity_rls`] for a vector and its metadata.
 fn ensure_insert_vector_rls(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -103,7 +98,6 @@ fn ensure_insert_vector_rls(
     )))
 }
 
-/// [`ensure_insert_entity_rls`] for a node, before it is stored.
 pub(crate) fn ensure_insert_node_rls(
     runtime: &RedDBRuntime,
     input: &CreateNodeInput,
@@ -128,8 +122,6 @@ pub(crate) fn ensure_insert_node_rls(
     ensure_insert_entity_rls(runtime, &input.collection, &candidate)
 }
 
-/// The property that names the tenant of a node, with its value. An edge that
-/// comes with the node belongs to the same tenant.
 fn tenant_field(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -152,7 +144,6 @@ fn tenant_field(
     let Some(tail) = tail else {
         return Ok(Some((name.clone(), value.clone())));
     };
-    // Only the tenant, not what else this property holds.
     let Some(tenant) = dotted_tenant_text(value, tail)? else {
         return Ok(None);
     };
@@ -160,7 +151,6 @@ fn tenant_field(
     Ok(Some((name.clone(), value)))
 }
 
-/// [`ensure_insert_entity_rls`] for an edge, before it is stored.
 pub(crate) fn ensure_insert_edge_rls(
     runtime: &RedDBRuntime,
     input: &CreateEdgeInput,
@@ -185,9 +175,6 @@ pub(crate) fn ensure_insert_edge_rls(
     ensure_insert_entity_rls(runtime, &input.collection, &candidate)
 }
 
-/// Pull `(name, value)` pairs for every indexable field on an entity.
-/// Returns empty if field names are not recoverable here, so secondary-index
-/// maintenance has nothing to act on. Used by the delete + update paths.
 pub(crate) fn entity_row_fields_snapshot(
     entity: &crate::storage::UnifiedEntity,
 ) -> Vec<(String, Value)> {
@@ -350,11 +337,6 @@ fn reject_document_array_position_path(path: &[String]) -> RedDBResult<()> {
     Ok(())
 }
 
-/// Reject a document body `set` whose path would traverse *through* an existing
-/// non-object value (e.g. `SET a.b = …` where `a` is already a scalar). This
-/// mirrors the HTTP JSON-patch contract: intermediate objects are created only
-/// where a slot is absent, never by silently clobbering a scalar. `body` is the
-/// pre-merge document body.
 fn reject_document_patch_path_through_scalar(body: &JsonValue, path: &[String]) -> RedDBResult<()> {
     if path.len() < 2 {
         return Ok(());
@@ -367,8 +349,6 @@ fn reject_document_patch_path_through_scalar(body: &JsonValue, path: &[String]) 
         ))
     };
     let mut current = body;
-    // Walk the parent path (every segment but the leaf). Each container we index
-    // into must be an object; an absent slot is fine (the merge creates it).
     for (idx, segment) in path[..path.len() - 1].iter().enumerate() {
         let JsonValue::Object(map) = current else {
             return Err(scalar_error(&path[..idx].join(".")));
@@ -378,18 +358,12 @@ fn reject_document_patch_path_through_scalar(body: &JsonValue, path: &[String]) 
             None => return Ok(()),
         }
     }
-    // `current` is now the leaf's parent container; it must be an object.
     if !matches!(current, JsonValue::Object(_)) {
         return Err(scalar_error(&path[..path.len() - 1].join(".")));
     }
     Ok(())
 }
 
-/// Apply document body `set`/`unset` operations, enforcing the shared document
-/// patch contract first: array-positional paths and paths that traverse through
-/// a scalar are rejected with clear errors before any mutation touches `body`.
-/// Used by both the SQL nested-`SET` executor and the HTTP JSON-patch operation
-/// path so the two surfaces stay consistent (ADR 0067).
 fn apply_document_body_patch_operations(
     body: &mut JsonValue,
     operations: &[PatchEntityOperation],
@@ -408,9 +382,6 @@ fn document_body_from_row(
 ) -> RedDBResult<JsonValue> {
     match row.get_field("body") {
         Some(Value::Json(bytes)) => {
-            // The stored body may be the native binary container (PRD-1398) or
-            // plain JSON; decode either form back to JSON.
-            // The caller changes some fields and stores all of them.
             if let Some(body) = crate::document_body::decode_container_to_stored_json(bytes) {
                 Ok(body)
             } else {
@@ -445,8 +416,6 @@ fn document_body_from_assignment(value: &Value) -> RedDBResult<JsonValue> {
 }
 
 fn document_body_set_operation(column: &str, value: Value) -> PatchEntityOperation {
-    // `body.x` is the field `x` of the document. `body` alone, which replaces
-    // the document, doesn't get here.
     let field = column.strip_prefix("body.").unwrap_or(column);
     PatchEntityOperation {
         op: PatchEntityOperationType::Set,
@@ -500,9 +469,6 @@ fn replace_document_row_body(
     let fields = row.named.get_or_insert_with(Default::default);
     replace_document_fields_body(fields, body, binary, modified_columns)?;
 
-    // Full body replacement rebuilds the document from the canonical `body`.
-    // Stale positional/schema values would otherwise leak back through JSON
-    // presentation even after the named map was pruned.
     row.columns.clear();
     row.schema = None;
     Ok(())
@@ -585,8 +551,6 @@ fn collect_document_json_merge_patch_operations(
     }
 }
 
-/// A row of a table, a document or a key: what an `UPDATE` gives a new version
-/// and a `DELETE` marks as deleted.
 fn is_table_row(entity: &crate::storage::UnifiedEntity) -> bool {
     matches!(entity.kind, crate::storage::EntityKind::TableRow { .. })
         && matches!(entity.data, crate::storage::EntityData::Row(_))
@@ -608,13 +572,8 @@ impl RedDBRuntime {
         let epoch = self.vcs_writer_epoch(&collection)?;
         let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
         let operations = normalize_ttl_patch_operations(operations)?;
-        // Snapshot pre-patch row fields for the secondary-index hook —
-        // empty for non-row entities, which is the desired no-op.
         let pre_mutation_fields = entity_row_fields_snapshot(&entity);
 
-        // A row gets a new version, like by an UPDATE: an older transaction
-        // still reads the old one, and a ROLLBACK brings it back. The others
-        // keep their history for VCS and transactional graph contracts.
         let patch_versions = is_table_row(&entity)
             || epoch.is_some()
             || self.needs_constraint_publication(&collection);
@@ -634,7 +593,6 @@ impl RedDBRuntime {
         let mut context_index_dirty = false;
         let mut graph_node_type: Option<String> = None;
         let mut graph_edge_weight: Option<f32> = None;
-        // The names in a document that set its lifetime. The others are fields.
         let mut document_orders = None;
 
         let row_contract_timestamps = db
@@ -644,9 +602,6 @@ impl RedDBRuntime {
 
         match &mut entity.data {
             crate::storage::EntityData::Row(row) => {
-                // PATCH mutates a named map. A recovered row may instead own
-                // its values under a shared schema; move those values into
-                // the map before applying only the requested field changes.
                 if row.named.is_none() {
                     if let Some(schema) = row.schema.as_ref() {
                         let fields: HashMap<String, Value> = if schema.len() == row.columns.len() {
@@ -673,13 +628,11 @@ impl RedDBRuntime {
                 let mut document_body_ops = Vec::new();
                 let mut document_body_replace: Option<JsonValue> = None;
                 let has_patch_operations = !operations.is_empty();
-                // Beside `operations` a document takes no fields either.
                 if !is_document_collection || has_patch_operations {
                     check_patch_of_a_row(&payload)?;
                 }
 
                 for mut op in operations {
-                    // `/fields/body` is the document, as `/body` is.
                     if is_document_collection
                         && matches!(
                             op.path.first().map(String::as_str),
@@ -804,9 +757,6 @@ impl RedDBRuntime {
                 if !field_ops.is_empty() {
                     context_index_dirty = true;
                     if is_document_collection {
-                        // Document fields are projections of the canonical
-                        // `body` JSON. Apply the assignment to the body so the
-                        // stored document remains single-source.
                         let mut body = document_body_from_row(row)?;
                         apply_patch_operations_to_json(&mut body, &field_ops)
                             .map_err(crate::RedDBError::Query)?;
@@ -844,10 +794,7 @@ impl RedDBRuntime {
                     }
                     context_index_dirty = true;
                     if is_document_collection {
-                        // Mirror the `field_ops` path above: keep the canonical
-                        // `body` JSON as the single stored representation.
                         let mut body = document_body_from_row(row)?;
-                        // `body` is the document, as in `{"body": {...}}`.
                         if let Some(patch) = fields.get("body") {
                             if !matches!(patch, JsonValue::Object(_)) {
                                 return Err(crate::RedDBError::Query(
@@ -1302,11 +1249,6 @@ impl RedDBRuntime {
             .unwrap_or_default()
             .as_secs();
 
-        // Versioned PATCH: re-stamp the merged post-image as a fresh
-        // physical version keyed on the same logical_id, and close the
-        // prior version's xmax at the same xid. `install_versioned_*`
-        // in persist installs the new row and tombstones the old one;
-        // `record_pending_versioned_update` arms first-committer-wins.
         let current_xid = if patch_versions {
             self.write_xid_closing(&collection, closes)
         } else {
@@ -1394,9 +1336,6 @@ impl RedDBRuntime {
         let mut modified_columns = row_modified_columns_template.to_vec();
         let mut context_index_dirty = !modified_columns.is_empty();
 
-        // Snapshot OLD field values BEFORE applying the assignments —
-        // the secondary-index maintenance hook needs both before/after to
-        // delete-then-insert under changed indexed columns.
         let pre_mutation_fields = entity_row_fields_snapshot(&entity);
 
         let crate::storage::EntityData::Row(row) = &mut entity.data else {
@@ -1407,11 +1346,6 @@ impl RedDBRuntime {
 
         let _ = row_contract_plan;
 
-        // Documents store the full JSON under the `body` column. Legacy rows
-        // also promote top-level keys for filtering, while binary body mode
-        // keeps `body` as the single source of truth. Reflect non-body SET
-        // assignments into `body` as patch operations so dotted paths update
-        // nested JSON instead of becoming literal top-level keys.
         let declared_model = db
             .collection_contract_arc(&collection)
             .map(|contract| contract.declared_model);
@@ -1421,10 +1355,6 @@ impl RedDBRuntime {
         );
         let is_table_collection =
             matches!(declared_model, Some(crate::catalog::CollectionModel::TABLE));
-        // Only preserve the implicit KV `key` column on KeyValue collections or
-        // legacy schemaless KV rows — NEVER on SQL tables (`CollectionModel::TABLE`),
-        // where injecting a synthetic `"key"` field corrupts the row and forces
-        // columnar `RowData` (`Arc<RowSchema>`) into an unshared `HashMap`.
         let is_kv_row = !is_table_collection
             && !is_document_collection
             && (matches!(declared_model, Some(crate::catalog::CollectionModel::KV))
@@ -1438,9 +1368,6 @@ impl RedDBRuntime {
             None
         };
         if is_document_collection {
-            // #1366: when a SET assigns to `body`, treat it as a FULL REPLACE of
-            // the stored document — drop other column assignments, the new body
-            // is the single source of truth.
             let body_assignment = static_field_assignments
                 .iter()
                 .chain(dynamic_field_assignments.iter())
@@ -1461,8 +1388,6 @@ impl RedDBRuntime {
                     context_index_dirty = true;
                 }
                 None => {
-                    // #1365: no `body` assignment — fall back to nested-path
-                    // partial update via document_body_set_operation.
                     let mut static_row_assignments = Vec::new();
                     let mut dynamic_row_assignments = Vec::new();
                     let mut document_body_ops = Vec::new();
@@ -1497,7 +1422,6 @@ impl RedDBRuntime {
                 }
             }
         } else {
-            // Non-document collection: every assignment is a regular row column.
             let mut all_assignments: Vec<(String, Value)> = static_field_assignments.to_vec();
             all_assignments.extend(dynamic_field_assignments);
             apply_row_field_assignments_raw(row, all_assignments);
@@ -1600,7 +1524,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// The caller holds store publication until every checked version has been installed.
     pub(crate) fn check_autocommit_update_predecessors(
         &self,
         manager: &crate::storage::SegmentManager,
@@ -1636,9 +1559,6 @@ impl RedDBRuntime {
             applied.iter().map(|item| &item.entity),
         );
         let store = db.store();
-        // Fence the in-memory change and its WAL append together. Otherwise a
-        // checkpoint can copy a new transaction's rows or truncate a concurrent
-        // autocommit's WAL before those rows belong to its frozen generation.
         let publication = store.vault_publication_lock.lock();
         let collection = &applied[0].collection;
         let Some(manager) = store.get_collection(collection) else {
@@ -1660,8 +1580,6 @@ impl RedDBRuntime {
             ));
         }
         let mut ordinary = Vec::with_capacity(applied.len());
-        // Check the whole chunk before installing its first version. An explicit
-        // writer may have claimed a preimage after the UPDATE selected its targets.
         self.check_autocommit_update_predecessors(&manager, epoch, applied)?;
         let can_defer_embedded_wait = applied.len() == 1
             && applied[0].replaced_entity.is_some()
@@ -1675,8 +1593,6 @@ impl RedDBRuntime {
                     .ok_or_else(|| crate::RedDBError::NotFound(old_version.id.to_string()))?;
                 let previous_xmax =
                     epoch.map_or(old_version.xmax, |epoch| old_version.branch_xmax(epoch));
-                // A stale transaction can stage its replacement for conflict detection,
-                // but changing a committed xmax would expose history to fresh readers.
                 if previous_xmax != 0 && previous_xmax != item.entity.xmin {
                     self.snapshot_manager().record_contested_predecessor(
                         old_version.id,
@@ -1714,9 +1630,6 @@ impl RedDBRuntime {
                             if let Some(update) = &item.autocommit_update {
                                 self.snapshot_manager().note_logged(update.xid);
                             }
-                            // Release `vault_publication_lock` before awaiting the
-                            // embedded group-commit fsync so concurrent autocommit
-                            // writers coalesce into one durable WAL publication.
                             drop(publication);
                             let res = store.complete_grouped_actions(&mut pending, &actions);
                             if let Err(error) = res {
@@ -1843,14 +1756,6 @@ impl RedDBRuntime {
             }))
             .map_err(|err| crate::RedDBError::Query(err.to_string()))?;
 
-        // PG-HOT-like fast path: segment in-place is done; when no
-        // mutation touches a secondary-indexed column AND no metadata
-        // payload needs to be folded into a B-tree record, skip the
-        // in-line B-tree upsert. The WAL still records the update
-        // (durability preserved; recovery replay rebuilds the B-tree),
-        // and `manager.get()` prefers the live segment over the
-        // B-tree for reads — so the short-circuit is invisible to
-        // callers. See `persist_entities_to_pager_wal_only`.
         let indexed_cols = self
             .index_store_ref()
             .indexed_columns_set(collection.as_str());
@@ -1864,9 +1769,6 @@ impl RedDBRuntime {
             })
             || indexed_cols.is_empty() && ordinary.iter().all(|item| !item.persist_metadata);
 
-        // Pass `&[&UnifiedEntity]` — no per-entity clone. The SQL UPDATE
-        // inner loop hands us `applied` which already owns the post-image
-        // entity; all we need for the persist path is a read borrow.
         let entity_refs: Vec<&crate::storage::UnifiedEntity> =
             ordinary.iter().map(|item| &item.entity).collect();
         let persist_fn = if all_hot {
@@ -1892,13 +1794,6 @@ impl RedDBRuntime {
             self.db()
                 .refresh_turbo_vector(&applied.collection, &applied.entity);
         }
-        // Secondary-index maintenance for SQL UPDATE / JSON-Patch flows.
-        // Skip when pre_mutation_fields is empty (entity wasn't a row, or
-        // didn't carry recoverable column names) — there's nothing to
-        // delete-then-insert in that case.
-        //
-        // Also build the CDC damage vector here so downstream consumers
-        // see which columns changed without re-diffing.
         let mut changed_columns: Option<Vec<String>> = None;
         if applied.replaced_entity.is_some() {
             self.refresh_indexes_of_updates(std::slice::from_ref(applied))?;
@@ -1921,23 +1816,9 @@ impl RedDBRuntime {
                 }
             }
             if !post.is_empty() && applied.replaced_entity.is_none() {
-                // HOT-like fast path (P3.T2/T3): when no modified
-                // column is covered by a secondary index, skip the
-                // `index_entity_update` call entirely. The function
-                // would short-circuit internally, but the call still
-                // reads the registry lock + walks the damage vector
-                // — avoiding it saves a few microseconds per UPDATE.
-                // Page-local replace + t_ctid chain support (true
-                // HOT) lives in a follow-up storage spec.
-                // Use the parent-expanded set so that dot-path indexes
-                // (e.g. "body.service.tier") are triggered when the root
-                // field ("body") appears in modified_columns.
                 let indexed_cols: std::collections::HashSet<String> = self
                     .index_store_ref()
                     .indexed_columns_set_with_parents(applied.collection.as_str());
-                // Single-source documents keep promoted index columns in the
-                // body — surface them so the index sees the value move (a no-op
-                // for ordinary stored columns).
                 let pre_index_fields = self
                     .index_store_ref()
                     .augment_body_derived_index_fields(&applied.pre_mutation_fields, &indexed_cols);
@@ -1958,9 +1839,6 @@ impl RedDBRuntime {
                         collection: applied.collection.as_str(),
                         indexed_columns: &indexed_cols,
                         modified_columns: &modified_cols,
-                        // The storage layer currently handles fit via
-                        // the segment abstraction; we bypass the
-                        // page-size check here.
                         new_tuple_size: 0,
                         page_free_space: usize::MAX,
                     },
@@ -1975,9 +1853,6 @@ impl RedDBRuntime {
                         )
                         .map_err(crate::RedDBError::Internal)?;
                 } else {
-                    // F-04: `applied.collection` is tenant-supplied;
-                    // strip CR/LF/control bytes via the LogField
-                    // escaper (ADR 0010).
                     tracing::debug!(
                         collection = %reddb_wire::audit_safe_log_field(&applied.collection),
                         "hot_update fast-path: skipped index_entity_update"
@@ -1992,7 +1867,6 @@ impl RedDBRuntime {
             crate::runtime::MutationTestPhase::BeforeEvents,
         );
         if let Some(records) = records {
-            // They were logged with the row. Only the event is missing.
             return records.announce_update(&applied.collection, &applied.entity, changed_columns);
         }
         self.cdc_emit_prebuilt_with_columns(
@@ -2058,7 +1932,6 @@ impl RedDBRuntime {
         );
         let lsn = self.flush_applied_entity_mutation(&applied, records, topology_guard)?;
         self.note_table_write(&applied.collection);
-        // An event names the changed columns. A patch can change none.
         if send_events && !applied.modified_columns.is_empty() {
             self.emit_update_events_for_collection(
                 &applied.collection,
@@ -2066,7 +1939,6 @@ impl RedDBRuntime {
                 &[lsn],
             )?;
         }
-        // The reply carries fields the caller did not write.
         let shown = self
             .denied_columns(&applied.collection)
             .is_none_or(|denied| denied.may_show(&applied.entity));
@@ -2081,14 +1953,6 @@ impl RedDBRuntime {
     }
 }
 
-/// Shape the canonical binary-body document into the public response entity.
-/// The stored `body` is the single source of truth (RDOC binary container),
-/// but callers read the returned entity two ways, so the response satisfies
-/// both: top-level body fields are surfaced into `named` (mirroring the GET
-/// presentation derive in `named_fields_json`), and `body` itself is decoded
-/// back to plain JSON. Derivation runs against the binary container first,
-/// then `body` is replaced with its JSON form. This only reshapes the
-/// returned copy — persistence already happened against the binary body.
 fn public_document_entity(
     mut entity: crate::storage::UnifiedEntity,
 ) -> crate::storage::UnifiedEntity {
@@ -2163,7 +2027,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<CreateEntityOutput> {
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
-        // The edges to other nodes are rows of their own: all or none.
         if !input.node_links.is_empty()
             || self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection)
@@ -2195,9 +2058,6 @@ impl RedDBRuntime {
             crate::runtime::memory_admission::estimate_row_growth(&input.properties)
                 .saturating_add(vector_bytes as u64),
         )?;
-        // Each edge is a row of its own. It is checked and completed like one,
-        // before anything is stored. The node is not there yet, so a policy that
-        // looks it up with a subquery refuses the edge, and with it the node.
         let id = db.store().next_entity_id();
         let tenant = tenant_field(self, &input.collection, &input.properties)?;
         let mut edges = Vec::with_capacity(input.node_links.len());
@@ -2288,7 +2148,6 @@ impl RedDBRuntime {
         self.save_edge(input)
     }
 
-    /// Whether the caller may insert this edge. Fills in the caller's tenant.
     pub(crate) fn check_edge_insert(&self, input: &mut CreateEdgeInput) -> RedDBResult<()> {
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
         crate::runtime::mutation::enforce_tenant_fields(
@@ -2299,7 +2158,6 @@ impl RedDBRuntime {
         ensure_insert_edge_rls(self, input)
     }
 
-    /// Store an edge as it is. The caller has checked it.
     pub(crate) fn save_edge(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
         if self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection)
@@ -2354,7 +2212,6 @@ impl RedDBRuntime {
     }
 }
 
-/// Every column that at least one row of the batch sets.
 fn batch_columns(input: &CreateRowsBatchInput) -> impl Iterator<Item = &str> {
     input
         .rows
@@ -2401,10 +2258,6 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
             suppress_events: false,
         });
     }
-    // Schema prevalidation does not admit standalone index keys. Route these
-    // collections through the guarded columnar kernel (O(1) batch uniqueness +
-    // zero per-row tuple cloning) before installing any row. The same kernel
-    // checks the types of SECRET and PASSWORD columns.
     if runtime.index_store_ref().has_unique_index(&collection)
         || runtime.insert_needs_typed_secrets(&collection)
     {
@@ -2578,9 +2431,6 @@ impl RuntimeEntityPort for RedDBRuntime {
         contract.apply_default_ttl(&mut metadata);
         let fields = contract.normalize_insert_fields(fields)?;
         contract.enforce_row_uniqueness(&fields, None)?;
-        // Route through MutationEngine for unified hot path. Release
-        // `row_constraint_lock` before awaiting `WalDurableGrouped` fsync so
-        // concurrent single-row inserts coalesce into one durable WAL flush.
         let engine = self.mutation_engine();
         let (result, pending_wal) = if _branch_publication.is_none() {
             engine.apply_with_deferred_wal(
@@ -2607,10 +2457,6 @@ impl RuntimeEntityPort for RedDBRuntime {
             )
         };
         let id = result.ids[0];
-        // Perf: `db.get(id)` does a *cross-collection* scan (get_any)
-        // that also takes a write lock on the entity cache. We know
-        // the collection — hit the manager directly. Cuts
-        // create_row() p50 roughly in half on the hot path.
         let entity = db.store().get(&collection, id);
         drop(_constraint_guard);
         drop(_branch_publication);
@@ -2665,15 +2511,6 @@ impl RuntimeEntityPort for RedDBRuntime {
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
         contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
 
-        // Fast path: when the collection carries no contract (or the
-        // contract has no declared columns) `normalize_insert_fields`
-        // is a no-op and `enforce_row_uniqueness` finds no unique
-        // columns to check. Skip the per-row `(String, Value)` tuple
-        // materialisation entirely and route through the prevalidated
-        // columnar kernel — same write, CDC, and index path, just
-        // without the wasted (String, Value) clones. This is the
-        // bench `bench_users` shape (no contract declared by the
-        // adapter's `setup_schema`).
         let needs_normalisation = self.index_store_ref().has_unique_index(&collection)
             || match db.collection_contract(&collection) {
                 Some(c) => {
@@ -2695,12 +2532,6 @@ impl RuntimeEntityPort for RedDBRuntime {
             );
         }
 
-        // Slow path: contract requires per-row normalisation /
-        // uniqueness checks. Materialise `Vec<(String, Value)>` from
-        // the columnar layout (this still pays N×ncols `String::clone`
-        // — but it's deferred out of the wire decoder hot loop and
-        // happens behind a runtime API, not the per-row decode loop)
-        // and fall through to the existing `create_rows_batch` path.
         let ncols = column_names.len();
         let tuple_rows: Vec<CreateRowInput> = rows
             .into_iter()
@@ -2749,18 +2580,9 @@ impl RuntimeEntityPort for RedDBRuntime {
         let db = self.db();
         let collection = input.collection;
         let suppress_events = input.suppress_events;
-        // Still verify the collection's declared model before we blast
-        // rows at it — this one-off check is O(1), independent of
-        // ncols, and catches schema-kind mismatches that the client
-        // can't always see.
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
         contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
 
-        // Hoist the per-collection default TTL lookup out of the
-        // per-row loop — it only depends on the collection, not on
-        // individual rows, and the old path did one HashMap read per
-        // row (25k reads for a 25k typed_insert bulk). Fetch it once,
-        // apply to any row whose metadata doesn't already carry a TTL.
         let default_ttl_plan = contract.default_ttl_plan();
 
         let mutation_rows: Vec<crate::runtime::mutation::MutationRow> =
@@ -2848,7 +2670,6 @@ impl RuntimeEntityPort for RedDBRuntime {
             let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
             contract.ensure_model(crate::catalog::CollectionModel::Vector)?;
             contract.ensure_vector_dimension(input.dense.len())?;
-            // The row and the search index each keep the vector.
             let content = input.content.as_ref().map_or(0, String::len);
             let bytes = 2 * size_of_val(input.dense.as_slice()) + content;
             self.check_memory_line(
@@ -2877,8 +2698,6 @@ impl RuntimeEntityPort for RedDBRuntime {
                 builder = builder.link_to_node(link_node);
             }
 
-            // The transaction stamp must be present on the first published version.
-            // Stamping after save exposed an xmin=0 vector to concurrent snapshots.
             let xmin = self
                 .write_xid(&input.collection)
                 .or_else(|| self.graph_insert_xid());
@@ -2891,19 +2710,11 @@ impl RuntimeEntityPort for RedDBRuntime {
                 _ => None,
             };
             refresh_context_index(&db, &input.collection, id)?;
-            // The entity is in the WAL already, with its dense vector, and the
-            // index is rebuilt from the entities after a restart. So the index
-            // needs no WAL record of its own: it cost one more disk wait for
-            // each vector, also inside a transaction.
             let turbo = db.turbo_state(&input.collection);
             let dense_for_turbo = dense_for_turbo
                 .and_then(|dense| self.defer_turbo_insert(turbo.as_ref()?, id, dense));
             if let (Some(state), Some(dense)) = (turbo, dense_for_turbo) {
-                // Lazy populate so an INSERT after restart sees the
-                // pre-restart vectors in the index before appending its
-                // own.
                 state.ensure_populated(&db.store(), &input.collection)?;
-                // Issue #694 — named crash boundaries for #673.
                 use crate::runtime::turbo_crash_inject::{fire, InjectionPoint};
                 fire(InjectionPoint::BeforeIndexCommit);
                 state.index.write().insert_slice(id, &dense);
@@ -2973,8 +2784,6 @@ impl RuntimeEntityPort for RedDBRuntime {
 
         let collection = input.collection;
         let id = self.insert_timeseries_point(&collection, fields, input.metadata)?;
-        // Phase 1.1 MVCC universal: stamp xmin on the point so
-        // concurrent range scans hide it until COMMIT.
         self.stamp_xmin_if_in_txn(&collection, id);
         refresh_context_index(&db, &collection, id)?;
 
@@ -3039,7 +2848,6 @@ impl RuntimeEntityPort for RedDBRuntime {
 }
 
 impl RedDBRuntime {
-    /// Refuse new rows with values that the caller may not write.
     fn check_new_values<'a>(
         &self,
         collection: &str,
@@ -3058,16 +2866,12 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
         self.check_document_inserted(&input.collection, &input.body)?;
-        // They can read rows, so before any lock of the write.
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         let (output, lsn) = loop {
-            // A checkpoint holds its gate while it waits for the store lock, so the
-            // gate comes first.
             let publication_first = self.vcs_is_versioned(&input.collection)?
                 || self.needs_constraint_publication(&input.collection);
             if publication_first {
-                // Not possible any more once this thread holds the lock.
                 self.checkpoint_before_statement()?;
             }
             let _admission = self.index_store_ref().admit_mutation();
@@ -3100,9 +2904,6 @@ impl RedDBRuntime {
                     )?;
                 }
 
-                // SQL has already parsed the document. Other callers can supply
-                // constructed JSON values, and tenant auto-fill can rewrite the
-                // body. Retain validation and normalization in both cases.
                 let binary = self.binary_document_body_enabled();
                 let fields = if parsed_body && self.tenant_column(&input.collection).is_none() {
                     let body = crate::document_body::serialize_document_body(&input.body, binary)?;
@@ -3188,15 +2989,12 @@ impl RedDBRuntime {
                 Ok((output, lsn))
             })()?;
         };
-        // An event is a write to its queue, so only after the locks of this one.
         if !suppress_events {
             self.emit_insert_events_for_collection(&input.collection, &[output.id], &[lsn])?;
         }
         Ok(output)
     }
 
-    /// Writes fields that the server derives from a row back into it. No client
-    /// asked for this change, so it is also done in an append-only table.
     pub(crate) fn patch_derived_fields(
         &self,
         input: PatchEntityInput,
@@ -3204,8 +3002,6 @@ impl RedDBRuntime {
         self.patch_entity_inner(input, None)
     }
 
-    /// Only the review worker can resolve a pending row. Public mutations
-    /// continue to use the normal read gate, including quarantine.
     pub(crate) fn apply_moderation_decision(
         &self,
         collection: &str,
@@ -3244,8 +3040,6 @@ impl RedDBRuntime {
         let Some(reviewed) = reviewed else {
             return self.get_collection_entity_for_action(collection, id, action);
         };
-        // The provider may have completed after a concurrent replacement.
-        // Never apply its decision to another version or to a rejected row.
         let (snapshot, _retention) = self.native_read_snapshot()?;
         let store = self.db().store();
         let current = store
@@ -3265,13 +3059,9 @@ impl RedDBRuntime {
         if let Some(row) = &current {
             record_serializable_read(&snapshot, row);
         }
-        // Both mutation paths still check the action's RLS policy below.
         Ok(current)
     }
 
-    /// The row a call by id changes, as it is now. The caller holds it, so it
-    /// stays like this until the change is stored. The guards keep the
-    /// snapshot it was read with.
     #[allow(clippy::type_complexity)]
     fn held_mutation_target(
         &self,
@@ -3304,12 +3094,9 @@ impl RedDBRuntime {
                 return Ok((target, guards));
             };
             if writer != 0 && !looked_again {
-                // Its transaction may have ended by now. Then it has written the
-                // row this call is about.
                 looked_again = true;
                 continue;
             }
-            // In a transaction, its COMMIT finds the conflict.
             if !in_transaction {
                 self.check_autocommit_predecessor(collection, id, writer)?;
             }
@@ -3317,8 +3104,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Runs `write`, which stores a version that others see after the COMMIT.
-    /// In a transaction, what it logs waits for that COMMIT as well.
     fn log_with_transaction<T>(&self, write: impl FnOnce() -> RedDBResult<T>) -> RedDBResult<T> {
         if crate::storage::unified::UnifiedStore::deferred_store_wal_capture_active() {
             write()
@@ -3421,7 +3206,6 @@ impl RedDBRuntime {
         self.refuse_write_to_a_view(&input.collection)?;
         self.check_legacy_uuid_writable(&input.collection)?;
         let reservation = self.reserve_row(&input.collection, input.id)?;
-        // A rejected row goes away at once, and no list of old versions has it.
         let _indexed_mutation = if reviewed.is_some() {
             self.index_store_ref()
                 .begin_indexed_mutation(&input.collection)
@@ -3442,9 +3226,6 @@ impl RedDBRuntime {
             .collection_topology_lock(&input.collection);
         let topology_guard = topology_lock.read();
         let store = self.db().store();
-        // Snapshot row fields before delete so we can mirror the removal
-        // into every secondary index. The fetch is best-effort: if the
-        // entity is already gone, the delete below is a no-op anyway.
         let held = self.hold_row(&input.collection, input.id, reservation)?;
         let (entity, _snapshot) = self.held_mutation_target(
             &input.collection,
@@ -3469,12 +3250,9 @@ impl RedDBRuntime {
                 id: input.id,
             });
         }
-        // The outcome of a review is no change by a user, so it sends no event.
         let send_events =
             reviewed.is_none() && self.collection_has_delete_subscriptions(&input.collection);
         let by_batch = send_events || self.update_keeps_old_version(&input.collection)?;
-        // The batch marks a row as deleted, like a DELETE does. It does not
-        // find a row that waits for its review, because nobody can see that.
         if by_batch || (reviewed.is_none() && is_table_row(&entity)) {
             if by_batch
                 && self
@@ -3516,9 +3294,6 @@ impl RedDBRuntime {
             });
         }
         let pre_delete_fields = entity_row_fields_snapshot(&entity);
-        // Store delete first (source of truth). Crash between here and index removal
-        // leaves the entity invisible to most queries but recoverable; the reverse
-        // (remove index first, then crash) leaves the entity permanently orphaned.
         let (removed, records) = self.remove_rows(&input.collection, "entity", &[entity.id])?;
         let deleted = !removed.is_empty();
         if deleted {
@@ -3528,8 +3303,6 @@ impl RedDBRuntime {
                 crate::runtime::MutationTestPhase::StoragePublished,
             );
             store.context_index().remove_entity(entity.id);
-            // Secondary index maintenance — surface only registry-shape
-            // errors; missing-index removals are tolerated inside the call.
             if !pre_delete_fields.is_empty() {
                 self.index_store_ref()
                     .index_entity_delete(&input.collection, entity.id, &pre_delete_fields)
@@ -3556,9 +3329,6 @@ enum ParallelColumnarBatchResult {
 }
 
 impl RedDBRuntime {
-    /// Whether rows need the mutation engine because the table has a tenant
-    /// column, row policies, synchronous moderation or versioning. The
-    /// columnar writers apply none of these.
     fn insert_needs_named_rows(&self, collection: &str) -> RedDBResult<bool> {
         Ok(self.tenant_column(collection).is_some()
             || (crate::runtime::execution_context::row_policies_limit_caller()
@@ -3569,9 +3339,6 @@ impl RedDBRuntime {
             || self.vcs_is_versioned(collection)?)
     }
 
-    /// Whether a prevalidated insert must check column types after all. A text
-    /// value for a SECRET or PASSWORD column is not encrypted or hashed, so it
-    /// must be refused. SQL `INSERT` has already prepared its values.
     fn insert_needs_typed_secrets(&self, collection: &str) -> bool {
         !crate::runtime::execution_context::SqlInsertScope::covers(collection)
             && self
@@ -3587,12 +3354,6 @@ impl RedDBRuntime {
                 })
     }
 
-    /// Direct columnar batch insert for PGWire `COPY ... FROM STDIN`.
-    /// Normalizes and validates uniqueness directly over `Vec<Vec<Value>>` +
-    /// shared `Arc<Vec<String>>` when no per-row features (TTL, VCS, tenant
-    /// discriminator, RLS, sync moderation, generated/CHECK expressions) need
-    /// named-field materialization; falls back cleanly to
-    /// `create_rows_batch_internal` otherwise.
     pub(crate) fn create_rows_batch_columnar_count(
         &self,
         collection: String,
@@ -3604,8 +3365,6 @@ impl RedDBRuntime {
             .map(|ids| ids.len())
     }
 
-    /// The same, and which rows it stored, in the order of `rows`. They are in
-    /// `stored` as well, if the statement answers with them.
     pub(crate) fn create_rows_batch_columnar_ids(
         &self,
         collection: String,
@@ -3620,7 +3379,6 @@ impl RedDBRuntime {
         self.check_insert_columns(&collection, column_names.iter().map(String::as_str))?;
         let columns = || column_names.iter().map(String::as_str);
         let values = rows.iter().flat_map(|row| columns().zip(row));
-        // Not for every value of a long COPY.
         if columns().any(crate::reserved_fields::is_moderation_mark) {
             crate::reserved_fields::ensure_no_moderation_mark_set(values.clone(), &collection)?;
         }
@@ -3635,8 +3393,6 @@ impl RedDBRuntime {
             if let Some(stored) = contract.complete_columnar_rows(&column_names, &mut rows)? {
                 column_names = std::sync::Arc::new(stored);
             }
-            // Several rows share the column list of the table and have `NULL`
-            // for the rest. One row stores only its own columns.
             if let Some(contract) = (rows.len() > 1)
                 .then(|| db.collection_contract_arc(&collection))
                 .flatten()
@@ -3647,15 +3403,6 @@ impl RedDBRuntime {
         }
         let mut rows_slot = Some(rows);
         if columnar {
-            // M-14 Pillar 1A: for multi-row resident single-PK batches, run
-            // contract normalization, intra-batch PK uniqueness, entity
-            // construction, and WAL record serialization 100% OUTSIDE all
-            // locks in parallel across cores, holding `row_constraint_lock`
-            // ONLY for the ~20 µs hash-probe + segment-append + WAL-enqueue
-            // critical section before awaiting coalesced `fdatasync`.
-            // One row of a saved table comes here when only the disk can tell
-            // that its key is new, as for a text key. This writer reads the
-            // disk before it locks.
             let saved = || {
                 self.db()
                     .store()
@@ -3692,7 +3439,6 @@ impl RedDBRuntime {
                         self,
                         &collection,
                     );
-                // An `INSERT` of literals comes here without a plan.
                 let _table_lock = (constraint_lock.is_some() && is_unexplained()).then(|| {
                     let contract = self.db().collection_contract_arc(&collection);
                     let rules = contract.map_or_else(Vec::new, |contract| {
@@ -3723,9 +3469,6 @@ impl RedDBRuntime {
                     };
                     let taken_rows = rows_slot.take().expect("rows present");
                     let defer = taken_rows.len() == 1 && _branch_publication.is_none();
-                    // Only single-row commits carry undo across this lock boundary.
-                    // A batch must finish its WAL wait inside bulk_insert so a
-                    // failure rolls back resident rows before indexes and CDC publish.
                     let (result, pending) = engine.apply_columnar_after_contract_unique_deferred(
                         collection.clone(),
                         std::sync::Arc::clone(&column_names),
@@ -3742,7 +3485,6 @@ impl RedDBRuntime {
                     (None, None)
                 }
             };
-            // The single-row path can still coalesce the WAL flush outside the locks.
             if let Some(pending) = pending_wal {
                 self.complete_pending_single_row_commit(pending)?;
             }
@@ -3751,9 +3493,6 @@ impl RedDBRuntime {
                 return Ok(ids);
             }
         }
-        // Fallback: materialize `CreateRowInput` for tables with TTL/VCS/RLS/
-        // tenant/moderation/generated/CHECK/subset columns. It checks the
-        // rights on the columns again, so only those of the statement go there.
         let inputs = rows_slot
             .expect("rows retained on fallback")
             .into_iter()
@@ -3785,17 +3524,6 @@ impl RedDBRuntime {
         Ok(ids)
     }
 
-    /// Parallel lock-free-prep multi-row columnar batch insert (`M-14` Pillar 1A).
-    ///
-    /// Moves ~85% of per-batch CPU (contract normalization, intra-batch PK
-    /// uniqueness validation, packed PK hash-key encoding, `UnifiedEntity`
-    /// construction, ID/row_id/sequence reservation, and WAL record
-    /// serialization) completely OUTSIDE `row_constraint_lock` and
-    /// `vault_publication_lock`, so 8 cores run batch preparation in full
-    /// parallel and only enter the ~20 µs critical section to check PK absence,
-    /// append into `GrowingSegment`, enqueue the pre-serialized WAL frame, and
-    /// insert PK postings — dropping all locks BEFORE awaiting the coalesced
-    /// `fdatasync`.
     fn try_create_rows_batch_columnar_parallel(
         &self,
         collection: &str,
@@ -3819,8 +3547,6 @@ impl RedDBRuntime {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         }
 
-        // This writer never reaches the mutation engine, which makes these
-        // checks for every other insert.
         self.admit_row_insert(collection)?;
         self.check_batch_size(rows.len())?;
         self.check_db_size()?;
@@ -3888,26 +3614,21 @@ impl RedDBRuntime {
         let (target_schema, places) = if shared_schema.as_slice() == column_names.as_slice() {
             (shared_schema, None)
         } else if places.is_some() && shared_schema.len() == column_names.len() {
-            // The same columns in another order: the other writer sorts them.
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         } else if places.is_some() {
             (shared_schema, places)
         } else {
-            // The shared list is from before an `ADD COLUMN`. These rows keep
-            // their own, as they do in the other writer.
             (Arc::clone(column_names), None)
         };
         let schema_epoch = manager.column_schema_epoch();
         let ddl_epoch = self.ddl_epoch();
 
-        // ── PHASE 1: 100% LOCK-FREE PARALLEL CPU PREPARATION ────────────────
         let contract_enforcer = CollectionContractWriteEnforcer::new(self, &db, collection);
         contract_enforcer.ensure_model(crate::catalog::CollectionModel::TABLE)?;
         let mut rows = rows;
         if !contract_enforcer.normalize_columnar_rows_in_place(column_names, &mut rows)? {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         }
-        // The keys below go into the index as they are.
         if idx_store.has_uuid_columns(collection)
             && rows.iter().filter_map(|row| row.get(pk_slot)).any(|key| {
                 idx_store
@@ -3918,8 +3639,6 @@ impl RedDBRuntime {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         }
 
-        // Single-pass PK non-null check, intra-batch uniqueness verification,
-        // and packed zero-per-row-alloc PK hash-key encoding.
         enum IntraBatchSeen {
             MonotonicI64(Option<(i64, usize)>),
             MapI64(std::collections::HashMap<i64, usize>),
@@ -4087,7 +3806,6 @@ impl RedDBRuntime {
                 1 << crate::application::collection_contract_enforcer::pk_value_stripe(val);
         }
 
-        // Snapshot secondary indexed columns (skipped entirely on PK-only tables).
         let (extra_indexed_schema, extra_indexed_slots): (Vec<String>, Vec<usize>) = if pk_only {
             (Vec::new(), Vec::new())
         } else {
@@ -4143,9 +3861,6 @@ impl RedDBRuntime {
             growth_bytes,
         )?;
 
-        // Reserve IDs, row_ids, and sequences with 3 single atomic fetch_adds,
-        // construct all N entities, and PRE-SERIALIZE all N WAL records
-        // completely outside all locks!
         let mut eid_range = store.reserve_entity_ids(n as u64);
         let mut rid_range = manager.reserve_row_ids(n as u64);
         let base_seq = manager.reserve_sequence_range(n as u64);
@@ -4213,9 +3928,6 @@ impl RedDBRuntime {
             };
             (pre_ser, None)
         } else if store.is_paged() || store.config().embedded_wal_path.is_some() {
-            // M-15 Slice 2: serialize the entire `BulkUpsertEntityRecords` action
-            // into one flat buffer and precompute both per-row checkpoint proofs
-            // and the outer WAL frame CRC32 state OFF-LOCK in parallel!
             let canonical = crate::storage::UnifiedStore::canonical_collection(collection);
             let prep = crate::storage::unified::store::PreparedBulkWalAction::build(
                 canonical,
@@ -4235,9 +3947,6 @@ impl RedDBRuntime {
                 .collect::<Vec<_>>()
         });
 
-        // Pre-probe the published disk base for PK disjointness OUTSIDE
-        // `row_constraint_lock` (`B-35a`) so post-checkpoint batches never hold
-        // table locks across B-tree seeks or pin index trees during checkpoints.
         let pk_published_precheck = pk_hash_index.precheck_published_packed(&pk_buf, &pk_ranges);
         #[cfg(test)]
         if let Some(pause) = crate::runtime::SAVED_KEYS_READ.take() {
@@ -4248,15 +3957,11 @@ impl RedDBRuntime {
             crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, &entities);
         }
 
-        // ── PHASE 2: MICRO-CRITICAL SECTION (~20 µs) ────────────────────────
         let constraint_lock =
             crate::application::collection_contract_enforcer::row_constraint_lock_for_manager(
                 &manager,
             );
         let (ids, pending_wal, staged_primary) = {
-            // The keys are enough: if one of them is in the index, or may be,
-            // the batch goes on to the writer that locks the table. A point
-            // UPDATE keeps its lock while it waits for the disk (B-801).
             let _constraint_guard = constraint_lock.lock_pk_stripes(pk_stripes);
             let topology_lock = idx_store.collection_topology_lock(collection);
             let _topology_guard = topology_lock.read();
@@ -4277,7 +3982,6 @@ impl RedDBRuntime {
                     pk_published_precheck,
                 )
             {
-                // Back to the order of `column_names`.
                 let back = places.map(|places| {
                     let place = |at| places.iter().position(|place| *place == Some(at));
                     (0..column_names.len()).map(place).collect::<Vec<_>>()
@@ -4297,10 +4001,6 @@ impl RedDBRuntime {
 
             let _publication = idx_store.begin_insert_publication(collection, writer_xid);
             let (ids, pending_wal, staged_primary) = if is_primary {
-                // M-07 Part 6B: hold `vault_publication_lock` continuously across
-                // staging + `RBO1`/`RCB1` outbox enqueue so user rows and their
-                // replication outbox fuse into ONE atomic `.rdb` WAL `TxCommitBatch`
-                // and drop all locks BEFORE awaiting the single coalesced `fdatasync`.
                 let _pub_guard = store.vault_publication_lock.lock();
                 let (ids, row_action) = store
                     .bulk_insert_preserialized_staged(
@@ -4374,7 +4074,6 @@ impl RedDBRuntime {
             (ids, pending_wal, staged_primary)
         };
 
-        // ── PHASE 3: LOCK-FREE FDATASYNC + CDC + RESULT CACHE ───────────────
         if let Some((cdc_lsns, staged)) = staged_primary {
             self.complete_staged_primary_outbox_with_rollback(staged, || {
                 {
@@ -4447,19 +4146,6 @@ impl RedDBRuntime {
         Ok(ParallelColumnarBatchResult::Inserted(ids))
     }
 
-    /// PK-striped single-row columnar insert fast path driven by
-    /// `FastParamInsertPlan`.
-    ///
-    /// Normalizes the row outside all locks, hashes the normalized single
-    /// primary key into 1 of 64 stripes (`lock_pk_stripe`), checks the unique
-    /// hash pocket with zero heap allocations, enqueues the row into
-    /// `WalDurableGrouped`, releases the stripe lock before awaiting the
-    /// coalesced `fsync`, and seamlessly falls back to
-    /// `create_rows_batch_columnar_count` on any schema/DDL drift, or when a
-    /// saved table cannot rule the key out without reading the disk.
-    ///
-    /// `row` has the values of `plan.given_columns`. The stored row is in the
-    /// answer if `returning` is set.
     pub(crate) fn create_single_row_columnar_fast(
         &self,
         plan: &crate::runtime::FastParamInsertPlan,
@@ -4528,9 +4214,6 @@ impl RedDBRuntime {
                                 &manager,
                             );
                         let _stripe_guard = constraint_lock.lock_pk_stripe(stripe);
-                        // Re-verify invariants under `stripe_gate.read()` so
-                        // concurrent DDL / FK transitions are strictly
-                        // linearizable.
                         let still_valid = self.ddl_epoch() == plan.ddl_epoch
                             && !self.needs_constraint_publication(&plan.table)
                             && !self.index_store_ref().needs_auto_id_index_for_schema(
@@ -4593,8 +4276,6 @@ impl RedDBRuntime {
                                             left_out: &[],
                                         },
                                     )?;
-                                    // No UPDATE or DELETE reaches the row before
-                                    // the lock of the key is free again.
                                     if returning {
                                         output = result.ids.first().map(|&id| CreateEntityOutput {
                                             id,
@@ -4609,7 +4290,6 @@ impl RedDBRuntime {
                             (None, None)
                         }
                     };
-                    // Stripe lock is dropped before awaiting the coalesced WAL fsync.
                     if let Some(pending) = pending_wal {
                         self.complete_pending_single_row_commit(pending)?;
                     }
@@ -4622,8 +4302,6 @@ impl RedDBRuntime {
             }
         }
 
-        // The rest checks the rights on the columns again, so it gets only
-        // those that the statement names.
         if !std::sync::Arc::ptr_eq(&columns, &plan.given_columns) {
             row = plan
                 .given_columns
@@ -4648,9 +4326,6 @@ impl RedDBRuntime {
         Ok((ids.len(), stored.pop()))
     }
 
-    /// Insert a batch of table rows with full contract normalization and
-    /// uniqueness validation without re-fetching every persisted `UnifiedEntity`
-    /// back from storage when the caller has no `RETURNING` or auto-embed consumer.
     pub(crate) fn create_rows_batch_count(
         &self,
         input: CreateRowsBatchInput,
@@ -4660,10 +4335,6 @@ impl RedDBRuntime {
         Ok(count)
     }
 
-    /// Variant of [`Self::create_rows_batch_count`] that returns an unawaited
-    /// [`crate::runtime::mutation::PendingSingleRowCommit`] when a single-row
-    /// insert can release outer `row_constraint_lock` in `execute_insert`
-    /// before awaiting the coalesced `WalDurableGrouped` `fsync`.
     pub(crate) fn create_rows_batch_count_deferred(
         &self,
         input: CreateRowsBatchInput,
@@ -4749,9 +4420,6 @@ impl RedDBRuntime {
             let without = |&id| CreateEntityOutput { id, entity: None };
             result.ids.iter().map(without).collect()
         };
-        // Release `row_constraint_lock` before awaiting the coalesced
-        // `WalDurableGrouped` fsync so concurrent writers on PRIMARY KEY /
-        // UNIQUE tables overlap into a single durable WAL flush.
         drop(_constraint_guard);
         drop(_branch_publication);
         if return_pending_to_caller {
@@ -4773,9 +4441,6 @@ impl RedDBRuntime {
             if let Err(error) =
                 store.complete_grouped_actions(&mut wal_pending, &pending.wal_actions)
             {
-                // Canonical lock order for rollback: constraint_lock ->
-                // topology_lock -> vault_publication_lock. `complete_grouped_actions`
-                // already released any paged WAL epoch lease before returning Err.
                 let constraint_lock =
                     crate::application::collection_contract_enforcer::row_constraint_lock(
                         self,

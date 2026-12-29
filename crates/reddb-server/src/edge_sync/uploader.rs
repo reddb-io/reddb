@@ -1,20 +1,3 @@
-//! Resumable edge uploader, redundant gateway custody, and mesh peer relay
-//! (ADR 0089 Steps 8 & 9).
-//!
-//! - [`EdgeUploader`] pairs a bounded local [`EdgeJournal`] with a
-//!   [`CustodyTrustPolicy`] and [`EdgeSyncTransport`]. It resumes bounded
-//!   uploads while new samples continue appending, cryptographically verifies
-//!   every returned [`CustodyReceipt`], and applies it through the journal's
-//!   two-phase durable-floor-before-reclaim barrier.
-//! - [`RedundantGatewayCluster`] implements Step 9 optional gateway custody:
-//!   it requires `>= 2` durable replica stores before minting a
-//!   [`CustodyTier::RedundantGateway`] receipt, survives replica failures, and
-//!   drains persisted gateway backlog upstream to cloud, reclaiming local
-//!   gateway payloads ONLY after verifying a [`CustodyTier::Cloud`] receipt.
-//! - [`MeshPeerRelay`] implements Step 9 peer forwarding: it wraps batches in
-//!   [`RelayEnvelope`] (`RelayStatus::ForwardedOnly`), buffers and forwards
-//!   them upstream, and structurally carries NO [`CustodyAuthority`].
-
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,8 +17,6 @@ use crate::edge_sync::receiver::{
     EdgeReceiver, EdgeReceiverError, EdgeStreamStore, InMemoryEdgeStore, IngestOutcome,
 };
 
-/// Errors produced by [`EdgeUploader`], [`RedundantGatewayCluster`], and
-/// [`MeshPeerRelay`].
 #[derive(Debug)]
 pub enum EdgeUploadError {
     Journal(EdgeJournalError),
@@ -103,18 +84,12 @@ impl From<EdgeReceiverError> for EdgeUploadError {
     }
 }
 
-/// Transport abstraction used by [`EdgeUploader`] to query receiver progress
-/// and submit bounded [`SyncBatch`] uploads.
 pub trait EdgeSyncTransport {
-    /// Fetch the receiver's read-only synchronization status for `stream`.
     fn fetch_status(&self, stream: &StreamIdentity) -> Result<StreamStatus, EdgeUploadError>;
 
-    /// Upload a bounded [`SyncBatch`] and return the receiver's signed
-    /// [`CustodyReceipt`].
     fn upload_batch(&self, batch: SyncBatch) -> Result<CustodyReceipt, EdgeUploadError>;
 }
 
-/// In-process [`EdgeSyncTransport`] adapter targeting an [`EdgeReceiver`].
 #[derive(Debug)]
 pub struct DirectReceiverTransport<S: EdgeStreamStore> {
     receiver: Arc<EdgeReceiver<S>>,
@@ -123,8 +98,6 @@ pub struct DirectReceiverTransport<S: EdgeStreamStore> {
 }
 
 impl<S: EdgeStreamStore> DirectReceiverTransport<S> {
-    /// Wrap an [`EdgeReceiver`] with a tenant identity and monotonic logical
-    /// clock in milliseconds.
     pub fn new(
         receiver: Arc<EdgeReceiver<S>>,
         caller_tenant: impl Into<String>,
@@ -155,7 +128,6 @@ impl<S: EdgeStreamStore> EdgeSyncTransport for DirectReceiverTransport<S> {
     }
 }
 
-/// Result of one [`EdgeUploader::sync_once`] round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncRoundOutcome {
     pub uploaded_records: usize,
@@ -164,7 +136,6 @@ pub struct SyncRoundOutcome {
     pub caught_up: bool,
 }
 
-/// Aggregated result of [`EdgeUploader::sync_until_caught_up`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncCatchupOutcome {
     pub rounds_executed: usize,
@@ -175,8 +146,6 @@ pub struct SyncCatchupOutcome {
     pub caught_up: bool,
 }
 
-/// Resumable bounded uploader driving an [`EdgeJournal`] against an
-/// [`EdgeSyncTransport`].
 pub struct EdgeUploader<F: VfsFile, T: EdgeSyncTransport> {
     journal: EdgeJournal<F>,
     stream: StreamIdentity,
@@ -187,7 +156,6 @@ pub struct EdgeUploader<F: VfsFile, T: EdgeSyncTransport> {
 }
 
 impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
-    /// Construct a validated [`EdgeUploader`].
     pub fn new(
         journal: EdgeJournal<F>,
         stream: StreamIdentity,
@@ -226,44 +194,30 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
         })
     }
 
-    /// Borrow the underlying [`EdgeJournal`].
     pub const fn journal(&self) -> &EdgeJournal<F> {
         &self.journal
     }
 
-    /// Mutably borrow the underlying [`EdgeJournal`] so local samples can
-    /// continue appending between upload rounds.
     pub fn journal_mut(&mut self) -> &mut EdgeJournal<F> {
         &mut self.journal
     }
 
-    /// Return the stream identity owned by this uploader.
     pub const fn stream(&self) -> &StreamIdentity {
         &self.stream
     }
 
-    /// Return the configured [`CustodyTrustPolicy`].
     pub const fn trust(&self) -> &CustodyTrustPolicy {
         &self.trust
     }
 
-    /// Return the configured [`EdgeSyncTransport`].
     pub const fn transport(&self) -> &T {
         &self.transport
     }
 
-    /// Consume this uploader and return the underlying [`EdgeJournal`].
     pub fn into_journal(self) -> EdgeJournal<F> {
         self.journal
     }
 
-    /// Execute one bounded resumable upload round:
-    /// 1. Query receiver status (bounded resume point).
-    /// 2. Read a bounded batch from the local [`EdgeJournal`].
-    /// 3. Upload the [`SyncBatch`] and cryptographically verify the returned
-    ///    [`CustodyReceipt`] against `self.trust`.
-    /// 4. Persist the verified receipt durably BEFORE reclaiming covered
-    ///    journal segments.
     pub fn sync_once(&mut self) -> Result<SyncRoundOutcome, EdgeUploadError> {
         let status = self.transport.fetch_status(&self.stream)?;
         status.validate()?;
@@ -339,7 +293,6 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
         })
     }
 
-    /// Run up to `rounds_max` bounded upload rounds until caught up.
     pub fn sync_until_caught_up(
         &mut self,
         rounds_max: usize,
@@ -381,7 +334,6 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
     }
 }
 
-/// Result of one [`RedundantGatewayCluster::ingest_batch`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayIngestOutcome {
     pub acked_replicas: usize,
@@ -391,8 +343,6 @@ pub struct GatewayIngestOutcome {
     pub receipt: CustodyReceipt,
 }
 
-/// Result of draining persisted gateway backlog upstream to a cloud
-/// [`EdgeReceiver`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayDrainOutcome {
     pub forwarded_records: usize,
@@ -400,9 +350,6 @@ pub struct GatewayDrainOutcome {
     pub reclaimed_replica_records: usize,
 }
 
-/// Step 9 redundant gateway cluster requiring `>= 2` durable replicas to issue
-/// a [`CustodyTier::RedundantGateway`] receipt and verifying a
-/// [`CustodyTier::Cloud`] receipt before reclaiming local gateway backlog.
 #[derive(Debug)]
 pub struct RedundantGatewayCluster {
     replicas: Vec<InMemoryEdgeStore>,
@@ -413,7 +360,6 @@ pub struct RedundantGatewayCluster {
 }
 
 impl RedundantGatewayCluster {
-    /// Construct a validated [`RedundantGatewayCluster`].
     pub fn new(
         replicas: Vec<InMemoryEdgeStore>,
         min_quorum_replicas: usize,
@@ -449,22 +395,18 @@ impl RedundantGatewayCluster {
         })
     }
 
-    /// Borrow the gateway's Ed25519 [`CustodyAuthority`].
     pub const fn authority(&self) -> &CustodyAuthority {
         &self.gateway_authority
     }
 
-    /// Return the total number of configured gateway replicas.
     pub fn replica_count(&self) -> usize {
         self.replicas.len()
     }
 
-    /// Borrow replica `index` for inspection.
     pub fn replica(&self, index: usize) -> Option<&InMemoryEdgeStore> {
         self.replicas.get(index)
     }
 
-    /// Mark replica `index` offline or online (for replica-kill testing).
     pub fn set_replica_offline(&self, index: usize, offline: bool) -> Result<(), EdgeUploadError> {
         let replica = self
             .replicas
@@ -476,7 +418,6 @@ impl RedundantGatewayCluster {
         Ok(())
     }
 
-    /// Return the highest cloud-verified `contiguous_seq` drained for `stream`.
     pub fn cloud_acked_seq(&self, stream: &StreamIdentity) -> u64 {
         let guard = self
             .cloud_acked_seq
@@ -485,8 +426,6 @@ impl RedundantGatewayCluster {
         guard.get(stream).copied().unwrap_or(0)
     }
 
-    /// Compute the quorum-durable [`StreamStatus`] across currently online
-    /// gateway replicas.
     pub fn stream_status(
         &self,
         caller_tenant: &str,
@@ -533,9 +472,6 @@ impl RedundantGatewayCluster {
         })
     }
 
-    /// Persist `batch` across available gateway replicas and mint a signed
-    /// [`CustodyTier::RedundantGateway`] receipt ONLY when `>= min_quorum_replicas`
-    /// (`>= 2`) replicas durably commit the batch.
     pub fn ingest_batch(
         &self,
         caller_tenant: &str,
@@ -607,10 +543,6 @@ impl RedundantGatewayCluster {
         })
     }
 
-    /// Forward persisted un-drained samples from surviving online gateway
-    /// replicas to `cloud_receiver`, verify each returned [`CustodyTier::Cloud`]
-    /// receipt, and ONLY THEN reclaim local gateway payloads covered by the
-    /// verified cloud receipt.
     pub fn drain_to_cloud<S: EdgeStreamStore>(
         &self,
         caller_tenant: &str,
@@ -720,8 +652,6 @@ impl RedundantGatewayCluster {
     }
 }
 
-/// In-process [`EdgeSyncTransport`] adapter targeting a
-/// [`RedundantGatewayCluster`].
 #[derive(Debug)]
 pub struct RedundantGatewayTransport {
     gateway: Arc<RedundantGatewayCluster>,
@@ -730,7 +660,6 @@ pub struct RedundantGatewayTransport {
 }
 
 impl RedundantGatewayTransport {
-    /// Wrap a [`RedundantGatewayCluster`] as an [`EdgeSyncTransport`].
     pub fn new(
         gateway: Arc<RedundantGatewayCluster>,
         caller_tenant: impl Into<String>,
@@ -761,11 +690,6 @@ impl EdgeSyncTransport for RedundantGatewayTransport {
     }
 }
 
-/// Acknowledgement returned to a sender when an ordinary [`MeshPeerRelay`]
-/// buffers a batch for later forwarding.
-///
-/// Structurally carries [`RelayStatus::ForwardedOnly`] and NEVER a
-/// [`CustodyReceipt`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayAcceptOutcome {
     pub relay_peer_id: String,
@@ -774,18 +698,11 @@ pub struct RelayAcceptOutcome {
 }
 
 impl RelayAcceptOutcome {
-    /// Forwarding peer acceptance never authorizes device journal eviction.
     pub const fn authorizes_eviction(&self) -> bool {
         self.status.authorizes_eviction()
     }
 }
 
-/// Step 9 ordinary mesh peer relay.
-///
-/// Explicitly owns NO [`CustodyAuthority`] and NO signing key: it can buffer
-/// batches inside [`RelayEnvelope`]s and forward them to an upstream
-/// [`EdgeReceiver`] or [`RedundantGatewayCluster`], but can never issue
-/// eviction-authorizing receipts.
 #[derive(Debug)]
 pub struct MeshPeerRelay {
     relay_peer_id: String,
@@ -795,7 +712,6 @@ pub struct MeshPeerRelay {
 }
 
 impl MeshPeerRelay {
-    /// Construct a bounded [`MeshPeerRelay`].
     pub fn new(
         relay_peer_id: impl Into<String>,
         hop_count: u8,
@@ -816,13 +732,10 @@ impl MeshPeerRelay {
         })
     }
 
-    /// Return this relay peer's identifier.
     pub fn relay_peer_id(&self) -> &str {
         &self.relay_peer_id
     }
 
-    /// Return how many [`RelayEnvelope`]s are currently buffered awaiting
-    /// upstream delivery.
     pub fn buffered_count(&self) -> usize {
         self.buffered
             .lock()
@@ -830,8 +743,6 @@ impl MeshPeerRelay {
             .len()
     }
 
-    /// Accept and buffer `batch` inside a [`RelayEnvelope`], returning
-    /// [`RelayStatus::ForwardedOnly`] (never a [`CustodyReceipt`]).
     pub fn accept_batch(&self, batch: SyncBatch) -> Result<RelayAcceptOutcome, EdgeUploadError> {
         let envelope = RelayEnvelope::new(self.relay_peer_id.clone(), self.hop_count, batch)?;
         assert!(
@@ -856,8 +767,6 @@ impl MeshPeerRelay {
         })
     }
 
-    /// Forward buffered [`RelayEnvelope`]s upstream to a cloud [`EdgeReceiver`],
-    /// retaining any envelope in the buffer if upstream delivery fails.
     pub fn forward_to_cloud<S: EdgeStreamStore>(
         &self,
         caller_tenant: &str,
@@ -876,8 +785,6 @@ impl MeshPeerRelay {
         Ok(outcomes)
     }
 
-    /// Forward buffered [`RelayEnvelope`]s upstream to a
-    /// [`RedundantGatewayCluster`], retaining any envelope if delivery fails.
     pub fn forward_to_gateway(
         &self,
         caller_tenant: &str,
@@ -939,9 +846,6 @@ fn choose_resume_plan(
     } else if local_receipt_seq < local_max_seq {
         Some((local_receipt_seq, batch_records_max))
     } else if stats.active_segments > 0 {
-        // All written samples are already covered by `durable_receipt_seq`,
-        // but a prior crash left covered segments un-reclaimed. Replay one
-        // sample idempotently to obtain a verified receipt and finish reclaim.
         Some((0, 1))
     } else {
         None

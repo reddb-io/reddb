@@ -1,72 +1,28 @@
-//! Type coercion and validation for rich types.
-//!
-//! Converts human-readable input strings into compact native Value representations.
-//! Each parser validates format, enforces constraints, and produces the most compact
-//! binary encoding possible for the target type.
-//!
-//! ## Phase 2 cutover bridge
-//!
-//! The legacy `coerce()` function below is the historical entry point —
-//! it owns ~1400 LOC of bespoke parsing logic for every reddb type. Phase 2
-//! of the closing plan retires the bulk of it in favor of the catalog-driven
-//! resolver in `cast_catalog`, `function_catalog`, `operator_catalog`, and
-//! `expr_typing`. The cutover is a *bridge*, not a flag flip: callers that
-//! understand the catalog flow call `coerce_via_catalog` first, and only
-//! drop into the legacy `coerce()` when the catalog returns `NotCovering`.
-
 use crate::cast_catalog::{find_cast, CastContext};
 use crate::types::{DataType, Value};
 
-/// Phase 2 cutover entry point. Routes through the cast catalog when
-/// possible, falls back to the legacy `coerce()` text parser when
-/// the catalog has no entry for the (src, target) pair.
-///
-/// `src_type` is the type of `value` BEFORE coercion (typically
-/// `DataType::Text` when coming from a JSON literal or SQL parser
-/// expression). `target` is the destination column type.
-///
-/// Resolution:
-/// 1. Identity (src == target) → return value unchanged.
-/// 2. `cast_catalog::find_cast(src, target, Assignment)` hit → use
-///    catalog cast logic (currently delegates to legacy `coerce()`
-///    for actual conversion since catalog is metadata-only at Phase 2).
-/// 3. Catalog miss → fall back to legacy `coerce()` for backward compat.
-///
-/// As the catalog grows in later phases, more (src, target) pairs
-/// hit the catalog path and the legacy fallback shrinks.
 pub fn coerce_via_catalog(
     value: &Value,
     src_type: DataType,
     target: DataType,
     enum_variants: Option<&[String]>,
 ) -> Result<Value, String> {
-    // Identity: zero work.
     if src_type == target {
         return Ok(value.clone());
     }
 
-    // SQL text contents are already decoded; Display adds SQL quoting.
     let input = match value {
         Value::Text(text) => text.to_string(),
         _ => value.display_string(),
     };
 
-    // Catalog lookup at Assignment context (INSERT/UPDATE RHS).
     if find_cast(src_type, target, CastContext::Assignment).is_some() {
-        // Catalog says the cast is legal. Delegate the actual byte-level
-        // conversion to the legacy `coerce()` text parser using the
-        // value's display form.  When the catalog grows native cast
-        // function pointers, this branch materializes the function.
         return coerce(&input, target, enum_variants);
     }
 
-    // No catalog entry. Try legacy `coerce()` for backwards compat.
-    // Any `Value::text(_)` succeeds via the legacy text parsers; other
-    // shapes go through display_string + parse round-trip.
     coerce(&input, target, enum_variants)
 }
 
-/// Coerce a string input into the target type. Returns error description on failure.
 pub fn coerce(
     input: &str,
     target: DataType,
@@ -231,7 +187,6 @@ fn parse_scoped_ref(input: &str, prefix: &str) -> Result<(String, u64), String> 
     ))
 }
 
-/// Strip the six SQL whitespace characters without accepting non-ASCII spaces.
 pub fn trim_integer_whitespace(input: &str) -> &str {
     input.trim_matches(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
 }
@@ -456,8 +411,6 @@ fn parse_boolean(input: &str) -> Result<Value, String> {
     }
 }
 
-/// PostgreSQL-style text for the SQL timestamp types. Native Display keeps
-/// its ISO representation for other transports and stored values.
 pub fn sql_timestamp_text(value: &Value) -> Option<String> {
     sql_timestamp_text_with_offset(value, true)
 }
@@ -497,8 +450,6 @@ pub fn cast_text_to_sql_json(input: &str) -> Result<Value, String> {
     Ok(Value::Json(json.to_string_compact().into_bytes()))
 }
 
-/// A list that is written in a statement, such as `[1, {"a": 2}]`, as JSON.
-/// `None`: JSON has no such value.
 pub fn list_to_sql_json(items: &[Value]) -> Option<Value> {
     fn json(value: &Value) -> Option<crate::json::Value> {
         use crate::json::Value as Json;
@@ -528,7 +479,6 @@ pub fn parse_sql_local_timestamp(input: &str) -> Option<i64> {
     let datetime = pieces
         .date()
         .to_datetime(pieces.time().unwrap_or(jiff::civil::Time::MIN));
-    // SQL TIMESTAMP WITHOUT TIME ZONE deliberately discards an offset.
     jiff::tz::Offset::UTC
         .to_timestamp(datetime)
         .ok()
@@ -540,8 +490,6 @@ pub fn sql_timestamp_at_time_zone(millis: i64, name: &str, local_input: bool) ->
     let timestamp = jiff::Timestamp::from_millisecond(millis).ok()?;
     let utc = jiff::tz::Offset::UTC;
     let converted = if local_input {
-        // PostgreSQL shifts a time in a gap forward and chooses the
-        // later instant when there are two candidates during a fold.
         zone.to_ambiguous_timestamp(utc.to_datetime(timestamp))
             .later()
             .ok()?
@@ -558,7 +506,6 @@ pub fn truncate_sql_timestamp(field: &str, millis: i64) -> Option<i64> {
         "minute" => 60_000,
         "hour" => 3_600_000,
         "day" => 86_400_000,
-        // ISO weeks start on Monday. The Unix epoch was a Thursday.
         "week" => {
             let days = millis.div_euclid(86_400_000);
             return (days - (days + 3).rem_euclid(7)).checked_mul(86_400_000);
@@ -588,7 +535,6 @@ pub fn truncate_sql_timestamp(field: &str, millis: i64) -> Option<i64> {
 }
 
 fn parse_timestamp_ms(input: &str) -> Result<Value, String> {
-    // Try epoch ms first, then ISO datetime
     if let Ok(ms) = input.parse::<i64>() {
         return Ok(Value::TimestampMs(ms));
     }
@@ -816,7 +762,6 @@ fn parse_color_alpha(input: &str) -> Result<Value, String> {
     Ok(Value::ColorAlpha([r, g, b, a]))
 }
 
-/// Parse a list of numbers such as `[0.1, 0.2]`.
 fn parse_vector(input: &str) -> Result<Value, String> {
     let list = input
         .trim()
@@ -873,7 +818,6 @@ fn parse_ipv4_to_u32(input: &str) -> Result<u32, String> {
         | (parts[3] as u32))
 }
 
-/// Days since Unix epoch from civil date (Howard Hinnant's algorithm)
 fn civil_days(year: i32, month: u32, day: u32) -> i32 {
     let y = if month <= 2 { year - 1 } else { year } as i64;
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -1020,8 +964,6 @@ mod tests {
         }
     }
 
-    // --- Color ---
-
     #[test]
     fn test_coerce_color_valid_hash() {
         let val = coerce("#FF5733", DataType::Color, None).unwrap();
@@ -1049,8 +991,6 @@ mod tests {
     fn test_coerce_color_invalid_hex() {
         assert!(coerce("#GGHHII", DataType::Color, None).is_err());
     }
-
-    // --- Email ---
 
     #[test]
     fn test_coerce_email_valid() {
@@ -1084,8 +1024,6 @@ mod tests {
         assert!(coerce("user@@example.com", DataType::Email, None).is_err());
     }
 
-    // --- URL ---
-
     #[test]
     fn test_coerce_url_valid_https() {
         let val = coerce("https://example.com/path", DataType::Url, None).unwrap();
@@ -1114,8 +1052,6 @@ mod tests {
         assert!(coerce("ssh://example.com", DataType::Url, None).is_err());
     }
 
-    // --- Phone ---
-
     #[test]
     fn test_coerce_phone_valid_with_plus() {
         let val = coerce("+55 11 99988-7766", DataType::Phone, None).unwrap();
@@ -1143,8 +1079,6 @@ mod tests {
     fn test_coerce_phone_too_long() {
         assert!(coerce("1234567890123456", DataType::Phone, None).is_err());
     }
-
-    // --- Semver ---
 
     #[test]
     fn test_coerce_semver_valid() {
@@ -1178,8 +1112,6 @@ mod tests {
     fn test_coerce_semver_non_numeric() {
         assert!(coerce("1.2.beta", DataType::Semver, None).is_err());
     }
-
-    // --- CIDR ---
 
     #[test]
     fn test_coerce_cidr_valid() {
@@ -1216,8 +1148,6 @@ mod tests {
         assert!(coerce("999.0.0.0/8", DataType::Cidr, None).is_err());
     }
 
-    // --- Date ---
-
     #[test]
     fn test_coerce_date_epoch() {
         let val = coerce("1970-01-01", DataType::Date, None).unwrap();
@@ -1227,7 +1157,6 @@ mod tests {
     #[test]
     fn test_coerce_date_valid() {
         let val = coerce("2024-06-15", DataType::Date, None).unwrap();
-        // 2024-06-15 is 19889 days since epoch
         if let Value::Date(days) = val {
             assert!(days > 19000 && days < 20000, "days={}", days);
         } else {
@@ -1249,8 +1178,6 @@ mod tests {
     fn test_coerce_date_invalid_format() {
         assert!(coerce("01/15/2024", DataType::Date, None).is_err());
     }
-
-    // --- Time ---
 
     #[test]
     fn test_coerce_time_hms() {
@@ -1291,8 +1218,6 @@ mod tests {
         assert!(coerce("noon", DataType::Time, None).is_err());
     }
 
-    // --- Decimal ---
-
     #[test]
     fn test_coerce_decimal_valid() {
         let val = coerce("123.4567", DataType::Decimal, None).unwrap();
@@ -1321,8 +1246,6 @@ mod tests {
     fn test_coerce_decimal_invalid() {
         assert!(coerce("not_a_number", DataType::Decimal, None).is_err());
     }
-
-    // --- Enum ---
 
     #[test]
     fn test_coerce_enum_valid() {
@@ -1362,8 +1285,6 @@ mod tests {
         assert!(coerce("anything", DataType::Enum, Some(&[])).is_err());
     }
 
-    // --- Boolean ---
-
     #[test]
     fn test_coerce_boolean_true_variants() {
         for input in &["true", "1", "yes", "on", "TRUE", "Yes", "ON"] {
@@ -1384,8 +1305,6 @@ mod tests {
     fn test_coerce_boolean_invalid() {
         assert!(coerce("maybe", DataType::Boolean, None).is_err());
     }
-
-    // --- Numeric passthrough ---
 
     #[test]
     fn test_coerce_integer() {
@@ -1410,8 +1329,6 @@ mod tests {
         let val = coerce("anything goes", DataType::Text, None).unwrap();
         assert_eq!(val, Value::text("anything goes".to_string()));
     }
-
-    // --- Roundtrip: coerce then serialize then deserialize ---
 
     #[test]
     fn test_coerce_roundtrip_color() {
@@ -1484,15 +1401,10 @@ mod tests {
 
     #[test]
     fn test_civil_days_known_dates() {
-        // 1970-01-01 should be day 0
         assert_eq!(civil_days(1970, 1, 1), 0);
-        // 2000-01-01 should be day 10957
         assert_eq!(civil_days(2000, 1, 1), 10957);
-        // 1969-12-31 should be day -1
         assert_eq!(civil_days(1969, 12, 31), -1);
     }
-
-    // --- TimestampMs ---
 
     #[test]
     fn test_coerce_timestamp_ms_epoch() {
@@ -1515,8 +1427,6 @@ mod tests {
         assert!(coerce("not-a-timestamp", DataType::TimestampMs, None).is_err());
     }
 
-    // --- IPv4 ---
-
     #[test]
     fn test_coerce_ipv4_valid() {
         let val = coerce("192.168.1.1", DataType::Ipv4, None).unwrap();
@@ -1533,8 +1443,6 @@ mod tests {
     fn test_coerce_ipv4_too_few_octets() {
         assert!(coerce("192.168.1", DataType::Ipv4, None).is_err());
     }
-
-    // --- IPv6 ---
 
     #[test]
     fn test_coerce_ipv6_valid() {
@@ -1565,8 +1473,6 @@ mod tests {
         assert!(coerce("not-an-ipv6", DataType::Ipv6, None).is_err());
     }
 
-    // --- Subnet ---
-
     #[test]
     fn test_coerce_subnet_cidr() {
         let val = coerce("10.0.0.0/16", DataType::Subnet, None).unwrap();
@@ -1588,8 +1494,6 @@ mod tests {
         assert!(coerce("10.0.0.0", DataType::Subnet, None).is_err());
     }
 
-    // --- Port ---
-
     #[test]
     fn test_coerce_port_valid() {
         let val = coerce("8080", DataType::Port, None).unwrap();
@@ -1607,8 +1511,6 @@ mod tests {
         assert!(coerce("70000", DataType::Port, None).is_err());
     }
 
-    // --- Latitude ---
-
     #[test]
     fn test_coerce_latitude_valid() {
         let val = coerce("-23.550520", DataType::Latitude, None).unwrap();
@@ -1620,8 +1522,6 @@ mod tests {
         assert!(coerce("91.0", DataType::Latitude, None).is_err());
     }
 
-    // --- Longitude ---
-
     #[test]
     fn test_coerce_longitude_valid() {
         let val = coerce("-46.633308", DataType::Longitude, None).unwrap();
@@ -1632,8 +1532,6 @@ mod tests {
     fn test_coerce_longitude_out_of_range() {
         assert!(coerce("181.0", DataType::Longitude, None).is_err());
     }
-
-    // --- GeoPoint ---
 
     #[test]
     fn test_coerce_geopoint_valid() {
@@ -1657,8 +1555,6 @@ mod tests {
         assert!(coerce("91.0,0.0", DataType::GeoPoint, None).is_err());
     }
 
-    // --- Country2 ---
-
     #[test]
     fn test_coerce_country2_valid() {
         let val = coerce("br", DataType::Country2, None).unwrap();
@@ -1681,8 +1577,6 @@ mod tests {
         assert!(coerce("12", DataType::Country2, None).is_err());
     }
 
-    // --- Country3 ---
-
     #[test]
     fn test_coerce_country3_valid() {
         let val = coerce("bra", DataType::Country3, None).unwrap();
@@ -1693,8 +1587,6 @@ mod tests {
     fn test_coerce_country3_invalid() {
         assert!(coerce("BR", DataType::Country3, None).is_err());
     }
-
-    // --- Lang2 ---
 
     #[test]
     fn test_coerce_lang2_valid() {
@@ -1712,8 +1604,6 @@ mod tests {
     fn test_coerce_lang2_invalid() {
         assert!(coerce("por", DataType::Lang2, None).is_err());
     }
-
-    // --- Lang5 ---
 
     #[test]
     fn test_coerce_lang5_valid() {
@@ -1737,8 +1627,6 @@ mod tests {
         assert!(coerce("PT-br", DataType::Lang5, None).is_err());
     }
 
-    // --- Currency ---
-
     #[test]
     fn test_coerce_currency_valid() {
         let val = coerce("brl", DataType::Currency, None).unwrap();
@@ -1755,8 +1643,6 @@ mod tests {
     fn test_coerce_currency_invalid() {
         assert!(coerce("US", DataType::Currency, None).is_err());
     }
-
-    // --- AssetCode ---
 
     #[test]
     fn test_coerce_asset_code_valid() {
@@ -1777,8 +1663,6 @@ mod tests {
         assert_eq!(recovered, Value::AssetCode("STETH".to_string()));
         assert_eq!(recovered.display_string(), "STETH");
     }
-
-    // --- Money ---
 
     #[test]
     fn test_coerce_money_asset_amount() {
@@ -1807,8 +1691,6 @@ mod tests {
         assert_eq!(recovered.display_string(), "ETH 1.5");
     }
 
-    // --- ColorAlpha ---
-
     #[test]
     fn test_coerce_color_alpha_valid() {
         let val = coerce("#FF573380", DataType::ColorAlpha, None).unwrap();
@@ -1826,8 +1708,6 @@ mod tests {
         assert!(coerce("#FF5733", DataType::ColorAlpha, None).is_err());
     }
 
-    // --- BigInt ---
-
     #[test]
     fn test_coerce_bigint_valid() {
         let val = coerce("9223372036854775807", DataType::BigInt, None).unwrap();
@@ -1844,8 +1724,6 @@ mod tests {
     fn test_coerce_bigint_invalid() {
         assert!(coerce("not_a_number", DataType::BigInt, None).is_err());
     }
-
-    // --- Roundtrip tests for new types ---
 
     #[test]
     fn test_coerce_roundtrip_ipv4() {
@@ -1936,8 +1814,6 @@ mod tests {
         assert_eq!(recovered.display_string(), "123456789012345");
     }
 
-    // --- KeyRef ---
-
     #[test]
     fn test_coerce_key_ref_valid() {
         let val = coerce("users:alice", DataType::KeyRef, None).unwrap();
@@ -1955,8 +1831,6 @@ mod tests {
         assert!(coerce("usersalice", DataType::KeyRef, None).is_err());
     }
 
-    // --- DocRef ---
-
     #[test]
     fn test_coerce_doc_ref_valid() {
         let val = coerce("orders#42", DataType::DocRef, None).unwrap();
@@ -1973,15 +1847,11 @@ mod tests {
         assert!(coerce("orders#abc", DataType::DocRef, None).is_err());
     }
 
-    // --- TableRef ---
-
     #[test]
     fn test_coerce_table_ref_valid() {
         let val = coerce("my_table", DataType::TableRef, None).unwrap();
         assert_eq!(val, Value::TableRef("my_table".to_string()));
     }
-
-    // --- PageRef ---
 
     #[test]
     fn test_coerce_page_ref_valid() {
@@ -1993,8 +1863,6 @@ mod tests {
     fn test_coerce_page_ref_invalid() {
         assert!(coerce("not_a_number", DataType::PageRef, None).is_err());
     }
-
-    // --- Roundtrip tests ---
 
     #[test]
     fn test_coerce_roundtrip_key_ref() {

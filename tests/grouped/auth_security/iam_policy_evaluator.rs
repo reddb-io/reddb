@@ -1,10 +1,3 @@
-//! Pure-evaluator regression tests on top of the IAM policy kernel.
-//!
-//! These tests exercise the precedence rules (`Deny > Allow > DefaultDeny`),
-//! conditions, policy-first admin authority, and tenant scoping. They run
-//! against the kernel directly (no AuthStore round-trip) so the assertions
-//! stay tight to the algorithm in `crate::auth::policies`.
-
 use reddb::auth::policies::{evaluate, Decision, EvalContext, Policy, ResourceRef};
 
 fn parse(json: &str) -> Policy {
@@ -96,8 +89,6 @@ fn empty_policy_set_is_default_deny() {
 
 #[test]
 fn admin_does_not_bypass_explicit_deny() {
-    // Policy-first authorization: admin authority grants a broad allow but
-    // an explicit Deny is a managed guardrail that wins even for admins.
     let p = parse(
         r#"{
             "id": "p-deny-all",
@@ -121,9 +112,6 @@ fn admin_does_not_bypass_explicit_deny() {
 
 #[test]
 fn admin_without_matching_allow_falls_through_to_default_deny() {
-    // After retiring the AdminBypass shortcut, admin authority is no longer
-    // an evaluator-level fallback. An admin without a matching Allow (and
-    // no matching Deny either) gets DefaultDeny like any other principal.
     let p = parse(
         r#"{
             "id": "p-allow-orders",
@@ -165,8 +153,6 @@ fn condition_mfa_blocks_when_absent() {
     assert!(matches!(d2, Decision::Allow { .. }), "got {d2:?}");
 }
 
-/// Build a context for the platform-scoped condition matrix.
-/// `tenant` of `None` is platform-scoped.
 fn ctx_matrix(tenant: Option<&str>) -> EvalContext {
     EvalContext {
         principal_tenant: tenant.map(|t| t.to_string()),
@@ -199,10 +185,6 @@ fn system_owned_condition_is_rejected() {
 
 #[test]
 fn platform_scoped_condition_gates_on_principal_attribute() {
-    // A guardrail that denies platform-scoped principals — exercising
-    // deny-on-attribute across the matrix. Resources are wildcards so the
-    // assertions stay tight to the `platform_scoped` condition rather than
-    // tenant resource-scoping.
     let allow = parse(
         r#"{
             "id": "p-allow",
@@ -230,13 +212,11 @@ fn platform_scoped_condition_gates_on_principal_attribute() {
     let r = ResourceRef::new("table", "public.orders");
     let pols = [&allow, &deny_platform];
 
-    // tenant user: allowed because the deny condition does not match.
     let d = evaluate(&pols, "select", &r, &ctx_matrix(Some("acme")));
     assert!(
         matches!(d, Decision::Allow { .. }),
         "tenant user: got {d:?}"
     );
-    // platform-scoped user: denied by guardrail.
     let d = evaluate(&pols, "select", &r, &ctx_matrix(None));
     assert!(
         matches!(&d, Decision::Deny { matched_policy_id, .. } if matched_policy_id == "p-deny-platform"),

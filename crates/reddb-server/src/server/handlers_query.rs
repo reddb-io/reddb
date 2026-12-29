@@ -20,13 +20,6 @@ struct HttpPreparedIndex {
     fifo: VecDeque<(PreparedId, String)>,
 }
 
-/// Bounded server-wide prepared-statement AST cache for HTTP `/query` requests.
-///
-/// Caches only the unbound parser syntax tree (via [`PreparedRegistry::prepare`])
-/// keyed by exact SQL text and stamped with `runtime.ddl_epoch()`. Tenant,
-/// authorization, RLS, view resolution, and MVCC snapshot isolation remain
-/// per-request inside `StatementExecutionFrame`. Any DDL bumps `ddl_epoch`,
-/// immediately invalidating stale entries.
 pub(crate) struct HttpPreparedPlanCache {
     registry: PreparedRegistry,
     index: parking_lot::RwLock<HttpPreparedIndex>,
@@ -172,8 +165,6 @@ fn is_http_prepared_cache_eligible(
     {
         return false;
     }
-    // Preserve the single-node compiled hash-index point lookup fast path
-    // (`try_fast_param_indexed_lookup`), which handles 1-param local SELECTs.
     if !clustered && is_select && params_len == 1 {
         return false;
     }
@@ -357,8 +348,6 @@ impl RedDBServer {
                         },
                     };
                 }
-                // Acknowledgements follow committed DML/DDL. Do not turn a
-                // successful write into a late memory-admission failure.
                 use crate::presentation::query_result_toon::{
                     write_runtime_query_toon, write_runtime_query_toonl, QueryResponseFormat,
                 };
@@ -477,12 +466,6 @@ impl RedDBServer {
                     }
                     return response;
                 }
-                // Issue #769 — an aggregating executor blew its
-                // materialization ceiling. Emit a structured envelope so
-                // the client can branch on the code and read which limit
-                // fired without parsing the (operator-controlled)
-                // message: `{ ok, error: { code, executor, limit,
-                // current, message } }`.
                 if let crate::api::RedDBError::MaterializationLimitExceeded {
                     executor,
                     limit,
@@ -817,31 +800,6 @@ impl RedDBServer {
         }
     }
 
-    /// Issue #760 — output-stream MVP. NDJSON over HTTP/1.1
-    /// chunked encoding. Wraps the existing materialising
-    /// [`UnifiedResult`] (the shim slice per ADR 0029): server memory
-    /// is unchanged, but the client sees rows arrive incrementally as
-    /// the chunk producer flushes its N × 16 KiB production buffer.
-    ///
-    /// Wire shape (per row):  `{"row": {…projected values…}}\n`
-    /// Terminal envelope:     `{"end":  {row_count, lease_handle, snapshot_lsn}}\n`
-    /// Mid-stream errors:     `{"error":{code, message}}\n` followed by `{"end": …}`.
-    ///
-    /// Issue #767 / S8 — the terminal envelope carries `lease_handle`
-    /// (opaque 128-bit hex) rather than the internal monotonic id.
-    /// Audit events `stream.opened` and `stream.closed` are emitted
-    /// around the body so operators can answer "did this stream
-    /// outlive its bearer token" without parsing the body.
-    ///
-    /// Failure modes are differentiated:
-    ///   * `OpenStream` time refusals (`stream_in_transaction_unsupported`)
-    ///     return a non-streaming JSON response so the client can
-    ///     distinguish "the server never accepted my stream" from
-    ///     "the server accepted it then failed midway".
-    ///   * Errors raised by the executor after headers have been sent
-    ///     surface inside the NDJSON body — the HTTP status is already
-    ///     200 OK on the wire, and the structured `{"error": …}` line
-    ///     carries the failure detail.
     pub(crate) fn handle_query_ndjson_stream<W: std::io::Write>(
         &self,
         body: Vec<u8>,
@@ -868,9 +826,6 @@ impl RedDBServer {
             ..
         } = request;
 
-        // This transport also accepts DML. Do not turn a committed mutation's
-        // acknowledgement into a read-budget failure. The executor retains its
-        // own canonical result check for reads that require special lowering.
         let limits = self.runtime.resource_limits();
         let enabled = limits.read_execution_limits_enabled()
             || limits.max_result_bytes.is_some_and(|value| value > 0);
@@ -887,17 +842,8 @@ impl RedDBServer {
             None
         };
 
-        // Issue #766 / S7 — resume coordinator. Parse the optional
-        // `resume` block from the body. When present, the request is
-        // a resumption of a prior stream: the server must validate
-        // resumability, lease freshness, and prefix-hash agreement
-        // before delivering any rows.
         let resume_params = parse_resume_params(&body);
 
-        // Acceptance criterion #4 — refuse OpenStream when a `BEGIN`
-        // is active on the session. An HTTP request has its own
-        // connection and starts outside any transaction, so this only
-        // guards a caller that runs on a session's connection.
         let conn_id = crate::runtime::impl_core::current_connection_id();
         if self.runtime.connection_in_transaction(conn_id) {
             let err = OpenStreamError::TransactionActive;
@@ -917,9 +863,6 @@ impl RedDBServer {
         };
         let resumable = output_stream::assess_resumability(&query);
 
-        // For a resume request, the snapshot_lsn comes from the client
-        // (the original OpenAck); for a fresh open we capture
-        // `cdc_current_lsn()` exactly as before.
         let snapshot_lsn = resume_params
             .as_ref()
             .map(|r| r.snapshot_lsn)
@@ -927,10 +870,6 @@ impl RedDBServer {
         let lease = output_stream::open_stream(config, snapshot_lsn, false, &clock)
             .expect("OpenStream succeeds once the in-transaction gate has passed");
 
-        // Issue #767 / S8 — emit `stream.opened` audit event with the
-        // opaque handle, principal, snapshot lsn, and query hash. The
-        // emit is non-blocking; audit failures never terminate a
-        // stream that would otherwise succeed.
         let query_hash = query_hash_prefix(&query);
         crate::server::output_stream::audit_stream_opened(
             &self.runtime,
@@ -939,11 +878,6 @@ impl RedDBServer {
             snapshot_lsn,
             &query_hash,
         );
-        // Issue #767 / S8 — if the bearer token is a JWT whose `exp`
-        // falls before the lease's snapshot-TTL deadline, the stream
-        // *will* outlive the credential. Emit the dedicated audit
-        // event so compliance reviewers can answer "did we serve
-        // reads after the token expired" without log archaeology.
         let token_expiry_emitted =
             maybe_audit_token_expired_during_lease(&self.runtime, ctx, &lease, clock.now_ms());
 
@@ -954,9 +888,6 @@ impl RedDBServer {
         let mut stream_error: Option<(String, String)> = None;
         let mut close_reason = crate::server::output_stream::CloseReason::Ok;
         let _ = token_expiry_emitted;
-        // Resume requests defer registry record until after validation;
-        // fresh opens record immediately so a subsequent resume can find
-        // them.
         if resume_params.is_none() {
             self.lease_registry
                 .record(snapshot_lsn, lease.opened_at_ms, config.snapshot_ttl_ms);
@@ -967,9 +898,6 @@ impl RedDBServer {
                 crate::server::output_stream::write_chunk(writer, bytes)
             };
 
-            // Issue #766 — every stream opens with an `open_ack`
-            // envelope so the client learns `lease_id`, `snapshot_lsn`,
-            // and `resumable` before any rows arrive.
             {
                 let mut envelope = crate::json::Map::new();
                 let mut payload = crate::json::Map::new();
@@ -988,7 +916,6 @@ impl RedDBServer {
                 producer.push_line(line.as_bytes(), &mut flush)?;
             }
 
-            // Validate resume preconditions before re-executing.
             if let Some(rp) = resume_params.as_ref() {
                 if !resumable {
                     stream_error = Some((
@@ -1028,9 +955,6 @@ impl RedDBServer {
                         );
                         let columns = &result.result.columns;
 
-                        // For resumable plans, force RID ASC order so
-                        // both the original stream and any resume re-
-                        // execution produce rows in the same sequence.
                         if resumable {
                             records
                                 .to_mut()
@@ -1038,10 +962,6 @@ impl RedDBServer {
                         }
 
                         if let Some(rp) = resume_params.as_ref() {
-                            // Resume path — hash the prefix up to and
-                            // including `resume_after_rid`, compare with
-                            // the client's hash, then emit rows whose
-                            // rid > resume_after_rid.
                             let mut prefix_hash_check = PrefixHasher::new();
                             let mut crossed = false;
                             let mut hash_mismatch = false;
@@ -1059,8 +979,6 @@ impl RedDBServer {
                                     continue;
                                 }
                                 if !crossed {
-                                    // First row past the boundary —
-                                    // finalize and compare hashes.
                                     let computed = std::mem::replace(
                                         &mut prefix_hash_check,
                                         PrefixHasher::new(),
@@ -1088,10 +1006,6 @@ impl RedDBServer {
                                 close_reason =
                                     crate::server::output_stream::CloseReason::IntegrityFailed;
                             } else if !crossed {
-                                // Whole result was inside the prefix —
-                                // validate hash anyway so a bogus
-                                // resume_after_rid past the end still
-                                // catches divergence.
                                 let computed = prefix_hash_check.finalize_hex();
                                 if !constant_time_str_eq(&computed, &rp.prefix_hash) {
                                     row_count = 0;
@@ -1105,9 +1019,6 @@ impl RedDBServer {
                                 }
                             }
                         } else {
-                            // Fresh open — emit every row, hashing as
-                            // we go so the `end` envelope can carry
-                            // `prefix_hash` for future resume.
                             for record in records.iter() {
                                 if lease.snapshot_expired(clock.now_ms()) {
                                     stream_error = Some((
@@ -1156,9 +1067,6 @@ impl RedDBServer {
                 producer.push_line(line.as_bytes(), &mut flush)?;
             }
 
-            // Terminal envelope. `prefix_hash` covers the rows actually
-            // emitted in this stream (so a fresh open ships the hash of
-            // its full result; a resume ships the hash of its suffix).
             let mut envelope = crate::json::Map::new();
             let mut payload = crate::json::Map::new();
             payload.insert(
@@ -1197,27 +1105,6 @@ impl RedDBServer {
         crate::server::output_stream::write_chunked_terminator(writer)
     }
 
-    /// Issue #763 / S4 — input-stream MVP over HTTP NDJSON.
-    ///
-    /// Wire shape (request body):
-    ///   line 0 — open frame: `{"open":{"target":"<table>","columns":["c1","c2"]}}`
-    ///   line N — row frame:  `{"row":{"c1": v1, "c2": v2}}`
-    ///
-    /// Wire shape (response, `application/x-ndjson` chunked):
-    ///   success → silent during ingest, single terminal
-    ///     `{"end":{"row_count":N,"committed_rid":L,"lease_handle":H,"snapshot_lsn":S}}`
-    ///   error   → single `{"error":{"code":...,"message":...,
-    ///                                 "chunk_seq":K,"recoverable_rid":L}}` then close.
-    ///
-    /// Issue #767 / S8 — the terminal envelope carries `lease_handle`
-    /// (opaque 128-bit hex) rather than the internal monotonic id.
-    /// `stream.opened` / `stream.closed` audit events bracket the
-    /// body for compliance reporting.
-    ///
-    /// Auto-commit per chunk: rows from a successful chunk are durable
-    /// and visible before the next chunk arrives. A mid-stream failure
-    /// leaves the recoverable prefix identified by `recoverable_rid`
-    /// (the current CDC LSN at last successful commit).
     pub(crate) fn handle_query_ndjson_input_stream<W: std::io::Write>(
         &self,
         body: Vec<u8>,
@@ -1229,9 +1116,6 @@ impl RedDBServer {
             self, ChunkProducer, Clock, OpenStreamError, StreamConfig, SystemClock,
         };
 
-        // Acceptance criterion #4 — refuse OpenStream when a `BEGIN`
-        // is active on the session. Mirrors the output-stream gate so
-        // the structured code is identical across input/output.
         let conn_id = crate::runtime::impl_core::current_connection_id();
         if self.runtime.connection_in_transaction(conn_id) {
             let err = OpenStreamError::TransactionActive;
@@ -1240,10 +1124,6 @@ impl RedDBServer {
             return writer.flush();
         }
 
-        // Parse line 0 as the open frame so the target table is bound
-        // before we send any wire framing — a missing/invalid open
-        // returns a non-streaming 400 so callers can distinguish
-        // "never accepted" from "accepted then failed mid-stream".
         let mut lines = ndjson_split(&body);
         let open_line = match lines.next() {
             Some(b) if !b.is_empty() => b,
@@ -1271,14 +1151,7 @@ impl RedDBServer {
                 return writer.flush();
             }
         };
-        // Issue #765 / S6 — opt-in end-to-end SHA-256. The open frame may
-        // request `verify` ("sha256" / "none"); absent that, the
-        // `stream.integrity.default_verify` config applies. When disabled
-        // (the default) no rolling hash is computed and the row path is
-        // byte-identical to the S4 baseline.
         let verify_mode = parse_open_verify(open_line, config.default_verify);
-        // Resolve quarantine state before accepting any verified write. An
-        // unavailable authority cannot be treated as an empty table/list.
         if verify_mode.is_enabled() {
             if let Err(error) = self.runtime.ensure_integrity_tombstones_loaded() {
                 let (status, message) = map_runtime_error(&error);
@@ -1290,7 +1163,6 @@ impl RedDBServer {
         let lease = output_stream::open_stream(config, snapshot_lsn, false, &clock)
             .expect("OpenStream succeeds once the in-transaction gate has passed");
 
-        // Issue #767 / S8 — open audit + token-expiry hint.
         let open_query_repr = format!("INSERT INTO {target}");
         let query_hash = query_hash_prefix(&open_query_repr);
         crate::server::output_stream::audit_stream_opened(
@@ -1311,9 +1183,6 @@ impl RedDBServer {
         let chunk_size = config.chunk_max_rows.max(1);
         let mut stream_error: Option<(String, String)> = None;
         let mut close_reason = crate::server::output_stream::CloseReason::Ok;
-        // Issue #765 / S6 — rolling SHA-256 over the row payloads (raw row
-        // frame bytes, in arrival order) and the client's expected digest
-        // parsed off the terminal `{"end":{"sha256":...}}` frame.
         let mut hasher = verify_mode
             .is_enabled()
             .then(crate::server::output_stream::PrefixHasher::new);
@@ -1393,10 +1262,6 @@ impl RedDBServer {
                     close_reason = crate::server::output_stream::CloseReason::SnapshotExpired;
                     break;
                 }
-                // Issue #765 / S6 — when verifying, the client closes the
-                // row sequence with a terminal `{"end":{"sha256":...}}`
-                // frame carrying the expected digest. Detect it before the
-                // row parser so it is not mistaken for a malformed row.
                 if verify_mode.is_enabled() {
                     if let Some(digest) = parse_client_end_digest(raw) {
                         expected_digest = Some(digest);
@@ -1434,7 +1299,6 @@ impl RedDBServer {
                     }
                 }
             }
-            // Drain the tail.
             if stream_error.is_none() {
                 if let Err(err) = commit_chunk(
                     &self.runtime,
@@ -1449,11 +1313,6 @@ impl RedDBServer {
                 }
             }
 
-            // Issue #765 / S6 — integrity verification outcome. Only when
-            // verification was requested and the ingest itself did not fail.
-            // `integrity_ok` flips the terminal `end` envelope's `integrity`
-            // field to "ok"; `integrity_failure` carries the expected and
-            // actual digests for the dedicated quarantine error envelope.
             let mut integrity_ok = false;
             let mut integrity_failure: Option<(String, String)> = None;
             if stream_error.is_none() && verify_mode.is_enabled() {
@@ -1463,8 +1322,6 @@ impl RedDBServer {
                         if constant_time_str_eq(&expected, &actual) {
                             integrity_ok = true;
                         } else {
-                            // Quarantine only identities returned by this stream's
-                            // INSERTs. Global RID intervals can include other writers.
                             match self.runtime.record_integrity_tombstones(&committed_ranges) {
                                 Ok(()) => {
                                     close_reason =
@@ -1482,11 +1339,6 @@ impl RedDBServer {
                         }
                     }
                     _ => {
-                        // verify=sha256 requested but no terminal digest
-                        // frame arrived — we cannot assert corruption, so the
-                        // committed rows are NOT tombstoned. Fail closed with
-                        // a distinct code so the client knows verification did
-                        // not actually run.
                         stream_error = Some((
                             "integrity_missing_digest".to_string(),
                             "verify=sha256 requested but no terminal digest frame was sent"
@@ -1520,9 +1372,6 @@ impl RedDBServer {
                 line.push('\n');
                 producer.push_line(line.as_bytes(), &mut flush)?;
             } else if let Some((expected, actual)) = integrity_failure.as_ref() {
-                // Issue #765 / S6 — integrity mismatch envelope. Rows are
-                // already durable (auto-commit); the RID range was tombstoned
-                // above and is reported so the client can correlate.
                 let mut envelope = crate::json::Map::new();
                 let mut payload = crate::json::Map::new();
                 payload.insert(
@@ -1546,8 +1395,6 @@ impl RedDBServer {
                         ])
                     })
                     .collect();
-                // Keep the existing optional single-range field for contiguous
-                // streams; report every exact range in an additive field.
                 let range_value = if ranges.len() == 1 {
                     ranges[0].clone()
                 } else {
@@ -1585,8 +1432,6 @@ impl RedDBServer {
                     "snapshot_lsn".to_string(),
                     crate::json::Value::Number(lease.snapshot_lsn as f64),
                 );
-                // Issue #765 / S6 — surface the verification result only when
-                // it ran. Without `verify`, no integrity field appears.
                 if integrity_ok {
                     payload.insert(
                         "integrity".to_string(),
@@ -1708,59 +1553,6 @@ impl RedDBServer {
         Ok(())
     }
 
-    /// Issue #805 / #750 — read-only SELECT streaming transport.
-    ///
-    /// **Wire format (FROZEN for the #750 family): newline-delimited
-    /// JSON (NDJSON, `application/x-ndjson`) over HTTP/1.1 chunked
-    /// transfer encoding.** NDJSON — not SSE — is the chosen format:
-    /// it matches the existing output-stream surface (#760), needs no
-    /// `data:`/`event:` envelope around each row, and a UI parses one
-    /// frame per line. Frames are emitted strictly in this order:
-    ///
-    ///   1. **descriptor** — `{"descriptor":{result_kind, columns:
-    ///      [{name,type,nullable}], schema_fingerprint, models_present,
-    ///      counts_by_kind, has_*}}`. Emitted FIRST, before any row, so
-    ///      a client can initialise its columns/renderer before rows
-    ///      arrive (acceptance #2). Reuses the #737 descriptor and adds
-    ///      `schema_fingerprint`.
-    ///   2. **cursor** (#807 / 750c) — `{"cursor":{token, snapshot_lsn,
-    ///      ttl_ms, expires_at_ms, resumable}}`. An early control frame
-    ///      carrying the opaque resume token. Emitted right after the
-    ///      descriptor so the client learns the cursor before any row.
-    ///   3. **rows** — `{"row":{…projected values…}}`, one per record.
-    ///   4. **terminal** — `{"end":{"row_count":N}}`.
-    ///
-    /// **Cursor resume (#807 / 750c):** the prelude returns an opaque
-    /// `token` scoped to the requesting `(tenant, principal)` and pinned
-    /// to the read snapshot, valid for `ttl_ms`. To resume, POST
-    /// `{"cursor":"<token>"}` (no `query` needed — the pinned query and
-    /// snapshot are server-side). A resume re-streams the same view. A
-    /// token that is unknown, or presented by a different tenant or
-    /// principal, is refused with `404 cursor_not_found` — a uniform shape
-    /// that never confirms the token's existence to an unauthorized caller.
-    /// A token whose TTL has elapsed is refused to its rightful owner with
-    /// `410 cursor_expired`.
-    ///
-    /// **Read-only gate (acceptance #3):** the query is parsed and
-    /// classified BEFORE any wire framing. Only `SELECT … FROM …` (table
-    /// scan) is accepted. Mutations, DDL, graph algorithms, vector/
-    /// hybrid search, ASK, queue, KV, config, and CDC/backfill
-    /// statements are refused with a non-streaming structured error
-    /// (`{"ok":false,"code":"stream_unsupported_statement","error":…,
-    /// "statement_kind":…}`) that names the rejected kind and points at
-    /// the contract to use instead. Returning a non-streaming error
-    /// (no chunked body) lets the client distinguish "never accepted"
-    /// from "accepted then failed midway".
-    ///
-    /// **Backpressure (acceptance #4):** rows flush through a bounded
-    /// [`ChunkProducer`] buffer and chunked socket writes block on a
-    /// slow client, so a slow consumer throttles production rather than
-    /// forcing the whole serialised body to be buffered. This slice
-    /// reuses the materialising executor (the shim per ADR 0029): the
-    /// bounded-memory executor refactor, cursor registry, and
-    /// cancellation are deferred to subsequent #750 siblings, so
-    /// server-side memory here is bounded by the result size plus one
-    /// producer buffer — never the full serialised output.
     pub(crate) fn handle_query_select_stream<W: std::io::Write>(
         &self,
         body: Vec<u8>,
@@ -1790,11 +1582,6 @@ impl RedDBServer {
             }
         };
 
-        // Issue #807 / 750c — resume vs fresh open. A body carrying
-        // `{"cursor":"<token>"}` resumes a prior stream: the pinned query
-        // and snapshot come from the registry (scoped to this caller), not
-        // the body. A query-only body opens a fresh stream and mints a new
-        // cursor in the prelude.
         let resume_token = parse_cursor_token(&body);
         let (query, entity_types, capabilities, snapshot_lsn, cursor_token, expires_at_ms) =
             if let Some(token) = resume_token {
@@ -1811,10 +1598,6 @@ impl RedDBServer {
                         resume.expires_at_ms,
                     ),
                     Err(reject) => {
-                        // Structured, non-streaming refusal — the client
-                        // can tell "stream never accepted" from a mid-stream
-                        // failure, and an unauthorized caller cannot learn
-                        // the cursor exists.
                         let response = cursor_reject_response(&reject);
                         response.write_to(writer)?;
                         return writer.flush();
@@ -1834,9 +1617,6 @@ impl RedDBServer {
                     capabilities,
                     ..
                 } = request;
-                // Pin the read snapshot at open. Per the sibling lease
-                // ledger's shim semantics (#766), the pin is the recorded
-                // `cdc_current_lsn()`; a resume replays the pinned query.
                 let snapshot_lsn = self.runtime.cdc_current_lsn();
                 let opened_at_ms = clock.now_ms();
                 let ttl_ms = config.snapshot_ttl_ms;
@@ -1860,7 +1640,6 @@ impl RedDBServer {
                 )
             };
 
-        // Read-only gate — parse and classify before any wire framing.
         match reddb_rql::modes::parse_multi(&query) {
             Ok(expr) => {
                 if let Err((kind, hint)) = classify_stream_read_only(&expr) {
@@ -1887,8 +1666,6 @@ impl RedDBServer {
             }
         }
 
-        // Execute before sending headers so an execution failure surfaces
-        // as a non-streaming error (client can tell "never accepted").
         let result = match self.runtime.execute(ExecuteQueryInput { query }) {
             Ok(result) => result,
             Err(err) => {
@@ -1923,10 +1700,6 @@ impl RedDBServer {
         );
         let columns = &result.result.columns;
 
-        // Issue #808 / 750d — clone out the stream's shared cancel token so
-        // the row loop can observe a cancel raised by the cancel endpoint
-        // (or by client-disconnect detection below) and terminate with a
-        // structured frame instead of running to `end`.
         let cancel = self.cursor_registry.cancel_token_for(&cursor_token);
 
         output_stream::write_chunked_response_header(writer, 200, "application/x-ndjson")?;
@@ -1935,16 +1708,11 @@ impl RedDBServer {
         let mut row_count: u64 = 0;
         let mut cancelled_midstream = false;
 
-        // Emission is wrapped so a write failure (client TCP disconnect) or
-        // an observed cancel can be handled after the borrow of `writer`
-        // ends, rather than bubbling straight out of the function — we must
-        // tombstone the cursor + raise the executor's cancel token first.
         let emit: io::Result<()> = (|| -> io::Result<()> {
             let mut flush = |bytes: &[u8]| -> io::Result<()> {
                 crate::server::output_stream::write_chunk(writer, bytes)
             };
 
-            // 1. descriptor frame — first, before any row.
             {
                 let descriptor =
                     crate::presentation::query_result_json::stream_query_descriptor_json(
@@ -1958,11 +1726,6 @@ impl RedDBServer {
                 producer.push_line(line.as_bytes(), &mut flush)?;
             }
 
-            // 2. cursor control frame (#807 / 750c) — the opaque resume
-            //    token, emitted as an early control frame right after the
-            //    descriptor so a client learns its cursor before any row.
-            //    Kept as its own frame (not folded into the descriptor)
-            //    so the descriptor wire shape stays frozen for #750.
             {
                 let mut cursor = crate::json::Map::new();
                 cursor.insert(
@@ -1989,10 +1752,6 @@ impl RedDBServer {
                 producer.push_line(line.as_bytes(), &mut flush)?;
             }
 
-            // 3. row frames. The cancel token is polled before each row so a
-            //    cancel raised mid-stream stops production promptly rather
-            //    than draining the remaining rows to a client that asked to
-            //    stop (or has gone away).
             for record in records.iter() {
                 if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                     cancelled_midstream = true;
@@ -2008,8 +1767,6 @@ impl RedDBServer {
                 row_count += 1;
             }
 
-            // 4. terminal envelope — a documented `cancelled` frame when the
-            //    stream was cut short, otherwise the normal `end` frame.
             {
                 let mut envelope = crate::json::Map::new();
                 let mut payload = crate::json::Map::new();
@@ -2041,9 +1798,6 @@ impl RedDBServer {
 
         match emit {
             Ok(()) => {
-                // A cancel observed mid-stream tombstones the cursor so the
-                // abandoned snapshot cannot be resumed; the structured
-                // `cancelled` frame was already written above.
                 if cancelled_midstream {
                     let _ = self
                         .cursor_registry
@@ -2052,12 +1806,6 @@ impl RedDBServer {
                 output_stream::write_chunked_terminator(writer)
             }
             Err(err) if is_client_disconnect(&err) => {
-                // Issue #808 / 750d — the client closed the connection
-                // mid-stream. Raise the executor's cancel token and
-                // tombstone the cursor so the server stops producing rows
-                // for a dead client and the abandoned snapshot is not
-                // resumable. The socket is gone, so there is nothing to
-                // flush — swallow the write error and return cleanly.
                 let _ = self
                     .cursor_registry
                     .cancel(&cursor_token, tenant, principal);
@@ -2067,14 +1815,6 @@ impl RedDBServer {
         }
     }
 
-    /// Issue #808 / 750d — out-of-band cancel for a live `/query/stream`.
-    /// The body carries `{"cursor":"<token>"}`; the cursor is resolved and
-    /// cancelled under the caller's `(tenant, principal)` scope. A matched
-    /// cursor is tombstoned and its executor cancel token raised (so an
-    /// in-flight stream stops producing rows) and the call returns a
-    /// structured `200 {"ok":true,"status":"cancelled"}`. An unknown or
-    /// foreign token is masked as `404 cursor_not_found` — identical to the
-    /// resume path — so cancellation cannot be used to probe for cursors.
     pub(crate) fn handle_query_stream_cancel(
         &self,
         body: &[u8],
@@ -2112,11 +1852,6 @@ fn is_budgeted_stream_read(query: &str) -> bool {
         .is_ok_and(|expr| crate::runtime::query_budget::is_materialized_read(&expr))
 }
 
-/// Issue #808 / 750d — does this write error mean the client went away
-/// mid-stream? A disconnected peer surfaces as a broken pipe or a reset /
-/// aborted connection; those are the signals that the rows we are
-/// producing have nowhere to go, so the stream should be cancelled rather
-/// than retried.
 fn is_client_disconnect(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -2126,14 +1861,6 @@ fn is_client_disconnect(err: &io::Error) -> bool {
     )
 }
 
-/// Issue #805 — read-only gate for `/query/stream`. Returns `Ok(())`
-/// for an accepted read-only SELECT/scan, or `Err((kind, hint))`
-/// naming the rejected statement kind and the contract a client should
-/// use instead. Only a pure table `SELECT … FROM …` is accepted in this
-/// tracer-bullet slice; widening the allowlist (queue projections,
-/// graph reads) is left to subsequent #750 siblings, so the default is
-/// a clear refusal rather than silent acceptance of a shape whose
-/// streaming descriptor is not yet specified.
 fn classify_stream_read_only(
     expr: &reddb_rql::ast::QueryExpr,
 ) -> Result<(), (&'static str, &'static str)> {
@@ -2153,10 +1880,6 @@ fn classify_stream_read_only(
     }
 }
 
-/// Insert a `statement_kind` field into the structured rejection so a
-/// client can branch on the rejected kind without parsing the message.
-/// The body is server-produced JSON so the round-trip never fails; if
-/// it somehow does, the original response is returned unchanged.
 fn with_statement_kind(response: HttpResponse, kind: &str) -> HttpResponse {
     let Ok(text) = std::str::from_utf8(&response.body) else {
         return response;
@@ -2176,8 +1899,6 @@ fn with_statement_kind(response: HttpResponse, kind: &str) -> HttpResponse {
     updated
 }
 
-/// Issue #766 / S7 — resume parameters parsed off the optional
-/// `resume` block on the request body.
 #[derive(Debug, Clone)]
 pub(crate) struct ResumeParams {
     pub snapshot_lsn: u64,
@@ -2185,10 +1906,6 @@ pub(crate) struct ResumeParams {
     pub prefix_hash: String,
 }
 
-/// Re-parse the request body to surface the optional `resume` block.
-/// Returns `None` for any shape that is not a JSON object with a
-/// well-formed `resume` field — the resume contract is opt-in and a
-/// missing/invalid block must not break the legacy non-resuming open.
 pub(crate) fn parse_resume_params(body: &[u8]) -> Option<ResumeParams> {
     let text = std::str::from_utf8(body).ok()?;
     let parsed = crate::json::parse_json(text.trim()).ok()?;
@@ -2207,10 +1924,6 @@ pub(crate) fn parse_resume_params(body: &[u8]) -> Option<ResumeParams> {
     })
 }
 
-/// Issue #807 / 750c — extract the optional opaque resume token from a
-/// `/query/stream` request body (`{"cursor":"<token>"}`). Returns `None`
-/// for any body that is not a JSON object with a non-empty string `cursor`
-/// field, so a fresh open (query-only body) is unaffected.
 pub(crate) fn parse_cursor_token(body: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(body).ok()?;
     let parsed = crate::json::parse_json(text.trim()).ok()?;
@@ -2222,12 +1935,6 @@ pub(crate) fn parse_cursor_token(body: &[u8]) -> Option<String> {
     Some(token.to_string())
 }
 
-/// Issue #807 / 750c — structured, non-streaming refusal for a resume
-/// token that did not resolve. `NotFound` (unknown OR cross-tenant/
-/// cross-principal, masked by the registry) returns `404 cursor_not_found`
-/// with a message that never confirms the token existed, so an
-/// unauthorized caller learns nothing. Only the rightful owner of an
-/// aged-out cursor sees `410 cursor_expired`.
 fn cursor_reject_response(reject: &crate::server::output_stream::CursorReject) -> HttpResponse {
     use crate::server::output_stream::CursorReject;
     match reject {
@@ -2239,9 +1946,6 @@ fn cursor_reject_response(reject: &crate::server::output_stream::CursorReject) -
             "cursor_expired",
             "cursor TTL has elapsed; open a new stream to obtain a fresh cursor",
         ),
-        // Issue #808 / 750d — a cancelled (tombstoned) cursor is gone for
-        // good; 409 Conflict distinguishes "you cancelled this" from a
-        // never-issued token (404) or an aged-out one (410).
         CursorReject::Cancelled => json_error_code(
             409,
             "cursor_cancelled",
@@ -2250,10 +1954,6 @@ fn cursor_reject_response(reject: &crate::server::output_stream::CursorReject) -
     }
 }
 
-/// Extract a record's internal `rid` value as `u64`, if present.
-/// Returns `None` for records without a `rid` field (the resume path
-/// treats these as ineligible — the resumable assessor refuses queries
-/// where this would happen).
 pub(crate) fn record_rid(record: &crate::storage::query::unified::UnifiedRecord) -> Option<u64> {
     use reddb_types::types::Value;
     match record.get("rid")? {
@@ -2263,19 +1963,10 @@ pub(crate) fn record_rid(record: &crate::storage::query::unified::UnifiedRecord)
     }
 }
 
-/// Constant-time string equality for the prefix-hash compare. Both
-/// inputs are user-controlled hex digests so a timing side-channel is
-/// of limited cryptographic interest, but consistency with the rest
-/// of the auth-adjacent code path is the cheaper default.
 pub(crate) fn constant_time_str_eq(a: &str, b: &str) -> bool {
     crate::crypto::constant_time_eq(a.as_bytes(), b.as_bytes())
 }
 
-/// Issue #760 — map a runtime error to a stable NDJSON error code so
-/// clients can branch on the failure class without parsing the
-/// (translated, operator-controlled) message string. Mirrors the HTTP
-/// status table in [`map_runtime_error`] but emits the shorter
-/// machine-readable token.
 pub(crate) fn ndjson_error_code(err: &crate::api::RedDBError) -> &'static str {
     use crate::api::RedDBError::*;
     match err {
@@ -2296,9 +1987,6 @@ pub(crate) fn ndjson_error_code(err: &crate::api::RedDBError) -> &'static str {
     }
 }
 
-/// Issue #763 — iterate over the NDJSON request body line by line,
-/// trimming optional trailing `\r`. Empty lines are kept as empty
-/// slices so callers can position-track for error reporting.
 pub(crate) fn ndjson_split(body: &[u8]) -> impl Iterator<Item = &[u8]> {
     body.split(|b| *b == b'\n').map(|line| {
         if line.last() == Some(&b'\r') {
@@ -2309,8 +1997,6 @@ pub(crate) fn ndjson_split(body: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// Issue #763 — parse the open frame.
-/// Shape: `{"open":{"target":"<table>","columns":["c1","c2",...]}}`
 pub(crate) fn parse_open_frame(line: &[u8]) -> Result<(String, Vec<String>), String> {
     let value: crate::json::Value =
         crate::json::from_slice(line).map_err(|err| format!("open frame is not JSON: {err}"))?;
@@ -2345,10 +2031,6 @@ pub(crate) fn parse_open_frame(line: &[u8]) -> Result<(String, Vec<String>), Str
     Ok((target, columns))
 }
 
-/// Issue #765 / S6 — read the optional `verify` field off the open frame
-/// (`{"open":{...,"verify":"sha256"}}`). Falls back to `default` (the
-/// `stream.integrity.default_verify` config) when absent or unparseable —
-/// a malformed opt-in must never terminate a stream that would otherwise run.
 pub(crate) fn parse_open_verify(
     line: &[u8],
     default: crate::runtime::integrity_tombstone::VerifyMode,
@@ -2366,10 +2048,6 @@ pub(crate) fn parse_open_verify(
     }
 }
 
-/// Issue #765 / S6 — parse the client's terminal digest frame
-/// (`{"end":{"sha256":"<hex>"}}`). Returns the expected digest string, or
-/// `None` for any line that is not a well-formed end frame (those fall
-/// through to the row parser).
 pub(crate) fn parse_client_end_digest(line: &[u8]) -> Option<String> {
     let value: crate::json::Value = crate::json::from_slice(line).ok()?;
     value
@@ -2379,8 +2057,6 @@ pub(crate) fn parse_client_end_digest(line: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Coalesce only adjacent identities actually returned by this stream. Gaps
-/// can belong to concurrent writers or other collections and stay visible.
 fn retain_integrity_rid(
     ranges: &mut Vec<crate::runtime::integrity_tombstone::TombstoneRange>,
     table: &str,
@@ -2397,8 +2073,6 @@ fn retain_integrity_rid(
     ));
 }
 
-/// Issue #763 — parse a row frame `{"row":{"c1":v1,...}}` into the
-/// values aligned with `columns`. Missing keys map to JSON `null`.
 pub(crate) fn parse_row_frame(
     line: &[u8],
     columns: &[String],
@@ -2420,10 +2094,6 @@ pub(crate) fn parse_row_frame(
 
 pub(crate) use reddb_wire::redwire::stream::is_safe_sql_identifier;
 
-/// Issue #763 — render one JSON value as a SQL literal. Strings are
-/// single-quote escaped; arrays/objects collapse to a JSON-encoded
-/// string literal so the row still parses (the engine accepts text
-/// for these in shim form).
 pub(crate) fn render_sql_literal(value: &crate::json::Value) -> String {
     use crate::json::Value;
     match value {
@@ -2461,9 +2131,6 @@ fn sql_quote(s: &str) -> String {
     out
 }
 
-/// Issue #763 — build a single `INSERT INTO ... VALUES (...),(...),...`
-/// SQL statement for one chunk. Identifiers were validated at open;
-/// values are escaped per [`render_sql_literal`].
 pub(crate) fn build_insert_sql(
     table: &str,
     columns: &[String],
@@ -2506,19 +2173,11 @@ pub(crate) fn build_insert_sql(
     Ok(sql)
 }
 
-/// Issue #767 / S8 — sha-256 prefix of the query text. Used as the
-/// `query_hash` field on `stream.opened` audit events so operators can
-/// correlate events to query templates without leaking parameter
-/// values into the audit log.
 pub(crate) fn query_hash_prefix(query: &str) -> String {
     let digest = crate::crypto::sha256(query.as_bytes());
     crate::utils::to_hex_prefix(&digest, 8)
 }
 
-/// Issue #767 / S8 — when the lease will outlive the bearer credential
-/// (JWT `exp` lands inside the snapshot-TTL window), emit the
-/// dedicated `stream.token_expired_during_lease` audit event exactly
-/// once per open. Returns `true` if the event was emitted.
 pub(crate) fn maybe_audit_token_expired_during_lease(
     runtime: &crate::runtime::RedDBRuntime,
     ctx: &crate::server::routing::StreamAuditCtx,
@@ -2534,10 +2193,6 @@ pub(crate) fn maybe_audit_token_expired_during_lease(
     let deadline = lease
         .opened_at_ms
         .saturating_add(lease.config.snapshot_ttl_ms);
-    // Token already expired by the time we cleared the auth gate, or
-    // will expire before the lease's snapshot TTL would. Either way,
-    // the lease — not the bearer — is what governs subsequent chunks,
-    // so flag the event for compliance review.
     if exp_ms <= now_ms || exp_ms < deadline {
         crate::server::output_stream::audit_token_expired_during_lease(
             runtime,
@@ -2552,8 +2207,6 @@ pub(crate) fn maybe_audit_token_expired_during_lease(
 }
 
 pub(crate) fn is_stream_ask_query_body(body: &[u8]) -> bool {
-    // Fast rejection: an `ASK ... STREAM` query must contain both `ask` and
-    // `stream` (case-insensitive) somewhere in the request bytes.
     if body.len() < 10
         || !body.windows(3).any(|w| w.eq_ignore_ascii_case(b"ask"))
         || !body.windows(6).any(|w| w.eq_ignore_ascii_case(b"stream"))
@@ -3250,8 +2903,6 @@ mod tests {
 
     #[test]
     fn http_query_buffers_compete_with_storage_growth_and_release_it_for_retry() {
-        // The 256KiB insert also reserves its complete storage/WAL workspace.
-        // This larger control budget admits that write when responses are gone.
         assert_http_query_buffer_ownership(2 * 1024 * 1024, true);
     }
 
@@ -3373,9 +3024,6 @@ mod tests {
 
     #[test]
     fn http_query_params_select_round_trip() {
-        // Mirrors `rpc_stdio::query_with_int_text_params_round_trips` over
-        // the HTTP transport. Inserts via unparameterized SQL, then issues
-        // a SELECT carrying both an int and a text `$N`.
         let server = make_server();
         let ddl = br#"{"query": "CREATE TABLE p (id INTEGER, name TEXT)"}"#;
         let r = server.handle_query(ddl.to_vec());
@@ -3521,8 +3169,6 @@ mod tests {
 
     #[test]
     fn http_query_no_params_keeps_legacy_path() {
-        // Sanity: absence of `params` keeps the existing single-arg
-        // `execute_query(sql)` path so legacy clients are unaffected.
         let server = make_server();
         let ddl = br#"{"query": "CREATE TABLE legacy (id INTEGER)"}"#;
         assert_eq!(server.handle_query(ddl.to_vec()).status, 200);
@@ -3565,7 +3211,6 @@ mod tests {
             .runtime
             .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
             .expect("disable retries");
-        // Legacy plaintext config path removed (#1745); provision via env.
         std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
 
         let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
@@ -3592,7 +3237,6 @@ mod tests {
             .runtime
             .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
             .expect("disable retries");
-        // Legacy plaintext config path removed (#1745); provision via env.
         std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
 
         let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
@@ -4043,7 +3687,6 @@ mod tests {
 
         let server = make_server();
         configure_ask_stub_runtime(&server);
-        // Legacy plaintext config path removed (#1745); provision via env.
         std::env::set_var("REDDB_GROQ_API_KEY", "sk-groq");
 
         let r = server.handle_query(
@@ -4094,7 +3737,6 @@ mod tests {
 
         let server = make_server();
         configure_ask_stub_runtime(&server);
-        // Legacy plaintext config path removed (#1745); provision via env.
         std::env::set_var("REDDB_GROQ_API_KEY", "sk-groq");
         server
             .runtime
@@ -4127,7 +3769,6 @@ mod tests {
 
         let server = make_server();
         configure_ask_stub_runtime(&server);
-        // Legacy plaintext config path removed (#1745); provision via env.
         std::env::set_var("REDDB_GROQ_API_KEY", "sk-groq");
 
         let r = server.handle_query(
@@ -4367,7 +4008,6 @@ mod tests {
     #[test]
     fn http_query_ask_stream_socket_flushes_provider_tokens_before_completion() {
         let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        // The provider cannot finish until the client has observed the first token.
         let (resume, paused) = std::sync::mpsc::channel();
         let stub = StreamingOpenAiStub::start_with_gate(vec!["streamed ", "answer"], Some(paused));
         let _api_base =
@@ -4554,9 +4194,6 @@ mod tests {
             .runtime
             .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
             .expect("disable transport retries");
-        // Provision the credential via the env fallback. The legacy plaintext
-        // config path was removed (#1745); callers hold ASK_ENV_LOCK and an
-        // EnvVarGuard for this var, so the value is scoped to the test.
         std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
     }
 
@@ -5073,7 +4710,6 @@ mod tests {
         assert_eq!(r2.status, 200, "{}", body_str(&r2));
         assert_eq!(server.http_prepared_cache.stats(), (2, 2));
 
-        // DDL bumps runtime.ddl_epoch(), immediately invalidating cached entries.
         assert_eq!(
             server
                 .handle_query(
@@ -5126,7 +4762,6 @@ mod tests {
 
         let select_body = br#"{"query": "SELECT id, name, note FROM users ORDER BY id"}"#.to_vec();
 
-        // 1. `Accept: text/toon` returns direct tabular TOON with `Vary: Accept`.
         let mut toon_headers = std::collections::BTreeMap::new();
         toon_headers.insert("content-type".to_string(), "application/json".to_string());
         toon_headers.insert(
@@ -5151,7 +4786,6 @@ mod tests {
             "[2]{id,name,note}:\n  1,Ada,\"hello, world\"\n  2,Linus,fast\n"
         );
 
-        // 2. `Accept: application/toonl` returns line-oriented streaming TOONL.
         let mut toonl_headers = std::collections::BTreeMap::new();
         toonl_headers.insert("content-type".to_string(), "application/json".to_string());
         toonl_headers.insert("accept".to_string(), "application/toonl".to_string());
@@ -5169,7 +4803,6 @@ mod tests {
             "[]{id,name,note}:\n  1,Ada,\"hello, world\"\n  2,Linus,fast\n"
         );
 
-        // 3. Default / `Accept: application/json` stays 100% JSON envelope.
         let json_resp = server.handle_query(select_body);
         assert_eq!(json_resp.status, 200);
         assert_eq!(json_resp.content_type, "application/json");

@@ -1,19 +1,3 @@
-//! Issue #684 — final conformance coverage for the local embedding
-//! operating model.
-//!
-//! Drives the same registered+installed local model through every
-//! surface the PRD promises:
-//!
-//!   1. HTTP `POST /ai/embeddings`
-//!   2. gRPC `crate::ai::grpc_embeddings`
-//!   3. SQL `VECTOR SEARCH ... SIMILAR TO '<text>'` with `REDDB_AI_PROVIDER=local`
-//!   4. SQL `INSERT ... WITH AUTO EMBED (...) USING local MODEL '<name>'`
-//!
-//! Every assertion runs against an in-process backend installed via
-//! `install_local_embedding_backend`. No outbound network, no fixture
-//! download — proving the contract "normal test commands do not
-//! require live HuggingFace network access" for the `local` provider.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -34,15 +18,10 @@ use reddb::server::RedDBServer;
 use reddb::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
-/// Shared serial lock for the process-global backend slot — every test
-/// that installs a backend must take this before swapping the slot.
 fn backend_lock() -> &'static Mutex<()> {
     super::support::backend_lock()
 }
 
-/// Serial lock for env var mutations — `VECTOR SEARCH SIMILAR TO
-/// '<text>'` resolves the provider from `REDDB_AI_PROVIDER`, so the
-/// test must own those vars exclusively while it runs.
 fn env_lock() -> &'static Mutex<()> {
     super::support::env_lock()
 }
@@ -88,17 +67,12 @@ fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32
     let payload = format!(
         r#"{{"name":"{name}","provider":"local","source":"sentence-transformers/all-MiniLM-L6-v2","task":"embedding","revision":"v1.0","engine":"candle","dimensions":{dimensions},"status":"installed","pull_policy":"if_missing"}}"#
     );
-    // Model registry entries live in the config store, as production
-    // writes them; red.config is not a KV collection.
     rt.db()
         .store()
         .try_set_config_tree(&key, &reddb::json::Value::String(payload))
         .expect("register model entry");
 }
 
-/// Backend that emits a fixed vector for every input. The test asserts
-/// the wire layer surfaces exactly what the in-process backend produced
-/// — proving the round-trip does not silently re-route.
 struct FixedBackend {
     vector: Vec<f32>,
     calls: Arc<Mutex<usize>>,
@@ -151,9 +125,6 @@ fn post_json(addr: &str, path: &str, body: &str) -> (u16, String) {
     (status, body)
 }
 
-/// All four surfaces resolve the same registered model through the
-/// same in-process backend. No remote calls, no silent fallback,
-/// identical embedding shape end-to-end.
 #[test]
 fn local_provider_conformance_all_surfaces_offline() {
     let _bg = backend_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -169,12 +140,6 @@ fn local_provider_conformance_all_surfaces_offline() {
         calls: Arc::clone(&calls),
     }));
 
-    // -- (1) HTTP POST /ai/embeddings ------------------------------
-    // The HTTP server takes ownership of its runtime, so spin up a
-    // dedicated one for the HTTP exercise. The model registry is a
-    // pure KV write, so registering the same name on each runtime
-    // gives the local backend the same registry view it would see
-    // in a single-process deployment.
     let (_http_db, http_rt) = support::persistent_runtime("local-embedding-http");
     register_installed_local_model(&http_rt, "mini-en", 2);
     let addr = spawn_http_server(http_rt);
@@ -197,7 +162,6 @@ fn local_provider_conformance_all_surfaces_offline() {
         "HTTP response must pin registered dimensions: {body}"
     );
 
-    // -- (2) gRPC grpc_embeddings ----------------------------------
     let grpc_rt = rt();
     register_installed_local_model(&grpc_rt, "mini-en", 2);
     let mut payload = Map::new();
@@ -231,12 +195,6 @@ fn local_provider_conformance_all_surfaces_offline() {
         .expect("grpc embeddings array");
     assert_eq!(grpc_vecs.len(), 2, "one row per input");
 
-    // -- (3) SQL VECTOR SEARCH SIMILAR TO '<text>' via env defaults
-    // The text-vector-search path resolves the provider from
-    // REDDB_AI_PROVIDER / REDDB_AI_MODEL (set above) and embeds the
-    // text in-process before scoring. Seed a dense vector that
-    // exactly matches the FixedBackend output so the search resolves
-    // to the seeded record.
     let search_rt = rt();
     register_installed_local_model(&search_rt, "mini-en", 2);
     let q = &search_rt;
@@ -256,7 +214,6 @@ fn local_provider_conformance_all_surfaces_offline() {
         "VECTOR SEARCH SIMILAR TO '<text>' with provider=local must resolve seeded vector"
     );
 
-    // -- (4) WITH AUTO EMBED through the local provider -----------
     let ae_rt = rt();
     register_installed_local_model(&ae_rt, "mini-en", 2);
     let ae_q = &ae_rt;
@@ -277,8 +234,6 @@ fn local_provider_conformance_all_surfaces_offline() {
         "auto-embedded vector must be searchable"
     );
 
-    // Backend was called at least once per surface that invokes it:
-    // HTTP (1), gRPC (1), VECTOR SEARCH text (1), AUTO EMBED (1).
     let total_calls = *calls.lock().unwrap();
     assert!(
         total_calls >= 4,
@@ -288,8 +243,6 @@ fn local_provider_conformance_all_surfaces_offline() {
     clear_local_embedding_backend_for_tests();
 }
 
-/// Boundary: omitting `model` for the local provider on HTTP is a
-/// pre-flight error, not a silent fallback to an OpenAI default.
 #[test]
 fn local_provider_http_requires_explicit_model_name() {
     let _bg = backend_lock().lock().unwrap_or_else(|p| p.into_inner());

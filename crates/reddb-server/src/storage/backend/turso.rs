@@ -1,45 +1,8 @@
-//! Turso/libSQL Storage Backend
-//!
-//! Stores RedDB database snapshots as base64-encoded BLOBs in a Turso/libSQL
-//! database via the HTTP Pipeline API (`/v2/pipeline`).
-//!
-//! # Schema
-//!
-//! The backend automatically creates a table (default `reddb_snapshots`) with:
-//!
-//! ```sql
-//! CREATE TABLE IF NOT EXISTS reddb_snapshots (
-//!     key        TEXT PRIMARY KEY,
-//!     data       BLOB,
-//!     size       INTEGER,
-//!     updated_at INTEGER
-//! )
-//! ```
-//!
-//! # Transport
-//!
-//! Uses `curl` via `std::process::Command` for HTTP transport, consistent with
-//! the S3 backend approach. No TLS library dependency required.
-//!
-//! # Example
-//! ```ignore
-//! use reddb::storage::backend::turso::{TursoBackend, TursoConfig};
-//!
-//! let backend = TursoBackend::new(TursoConfig::new(
-//!     "https://mydb-myorg.turso.io",
-//!     "eyJhbGciOi...",
-//! ));
-//! ```
-
 use super::{curl, BackendError, RemoteBackend};
 use reddb_types::encoding::base64_encode;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-// ---------------------------------------------------------------------------
-// Base64 encode / decode
-// ---------------------------------------------------------------------------
 
 fn base64_decode(input: &str) -> Result<Vec<u8>, BackendError> {
     let input = input.trim_end_matches('=');
@@ -85,23 +48,14 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, BackendError> {
     Ok(buf)
 }
 
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
-
-/// Configuration for Turso/libSQL HTTP backend.
 #[derive(Debug, Clone)]
 pub struct TursoConfig {
-    /// Database URL (e.g., `"https://mydb-myorg.turso.io"`).
     pub url: String,
-    /// Auth token for the Turso database.
     pub auth_token: String,
-    /// Table name for storing database snapshots (default: `"reddb_snapshots"`).
     pub table_name: String,
 }
 
 impl TursoConfig {
-    /// Create a new Turso config with default table name.
     pub fn new(url: impl Into<String>, auth_token: impl Into<String>) -> Self {
         Self {
             url: url.into(),
@@ -110,38 +64,26 @@ impl TursoConfig {
         }
     }
 
-    /// Override the table name used for snapshot storage.
     pub fn with_table(mut self, table: impl Into<String>) -> Self {
         self.table_name = table.into();
         self
     }
 }
 
-// ---------------------------------------------------------------------------
-// Backend
-// ---------------------------------------------------------------------------
-
-/// Turso/libSQL storage backend.
-///
-/// Stores database snapshots as BLOBs in a Turso-hosted SQLite database
-/// via the HTTP Pipeline API. Uses `curl(1)` for HTTP transport.
 pub struct TursoBackend {
     config: TursoConfig,
 }
 
 impl TursoBackend {
-    /// Create a new Turso backend with the given configuration.
     pub fn new(config: TursoConfig) -> Self {
         Self { config }
     }
 
-    /// Pipeline API endpoint URL.
     fn pipeline_url(&self) -> String {
         let base = self.config.url.trim_end_matches('/');
         format!("{base}/v2/pipeline")
     }
 
-    /// Execute a pipeline request via curl. Returns the raw JSON response body.
     fn exec_pipeline(&self, json_body: &str) -> Result<String, BackendError> {
         let url = self.pipeline_url();
 
@@ -153,7 +95,6 @@ impl TursoBackend {
         let output = curl::run(&["-sf", "-X", "POST"], &url, &headers, Some(json_body))?;
 
         if !output.status.success() {
-            // The address can hold a password.
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stderr = stderr.replace(&url, "the address");
             let code = output.status.code().unwrap_or(-1);
@@ -173,7 +114,6 @@ impl TursoBackend {
             .map_err(|e| BackendError::Internal(format!("turso response is not valid UTF-8: {e}")))
     }
 
-    /// Ensure the snapshot table exists.
     fn ensure_table(&self) -> Result<(), BackendError> {
         let sql = format!(
             "CREATE TABLE IF NOT EXISTS {} (key TEXT PRIMARY KEY, data BLOB, size INTEGER, updated_at INTEGER)",
@@ -184,7 +124,6 @@ impl TursoBackend {
         Ok(())
     }
 
-    /// Build a pipeline request body with a parameterised statement.
     fn build_stmt(sql: &str, args: &[&str]) -> String {
         let args_json: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
         let args_str = args_json.join(",");
@@ -195,27 +134,7 @@ impl TursoBackend {
         )
     }
 
-    /// Extract a string value from the first row, first column of a Turso
-    /// pipeline response. Returns `None` if there are no rows.
-    ///
-    /// The Turso response shape (simplified):
-    /// ```json
-    /// {
-    ///   "results": [{
-    ///     "type": "ok",
-    ///     "response": {
-    ///       "type": "execute",
-    ///       "result": {
-    ///         "rows": [[ { "type": "blob", "base64": "..." } ]]
-    ///       }
-    ///     }
-    ///   }]
-    /// }
-    /// ```
-    ///
-    /// We use a minimal JSON scanner rather than pulling in serde.
     fn extract_first_blob(response: &str) -> Result<Option<String>, BackendError> {
-        // Look for "rows":[[...]] -- if empty, return None.
         let rows_start = match response.find("\"rows\"") {
             Some(pos) => pos,
             None => {
@@ -225,14 +144,12 @@ impl TursoBackend {
             }
         };
 
-        // Find the opening of rows array.
         let after_rows = &response[rows_start..];
         let arr_start = match after_rows.find("[[") {
             Some(pos) => pos,
-            None => return Ok(None), // "rows": [] -- empty result set
+            None => return Ok(None),
         };
 
-        // Check for empty rows: `"rows":[]`
         if let Some(bracket_pos) = after_rows.find('[') {
             let after_bracket = after_rows[bracket_pos + 1..].trim_start();
             if after_bracket.starts_with(']') {
@@ -240,11 +157,9 @@ impl TursoBackend {
             }
         }
 
-        // Find "base64" value in the first row element.
         let row_data = &after_rows[arr_start..];
         if let Some(b64_key) = row_data.find("\"base64\"") {
-            let after_key = &row_data[b64_key + 8..]; // skip `"base64"`
-                                                      // Find the opening quote of the value.
+            let after_key = &row_data[b64_key + 8..];
             if let Some(quote_start) = after_key.find('"') {
                 let value_start = quote_start + 1;
                 let rest = &after_key[value_start..];
@@ -254,9 +169,8 @@ impl TursoBackend {
             }
         }
 
-        // Might be a text value instead of blob.
         if let Some(val_key) = row_data.find("\"value\"") {
-            let after_key = &row_data[val_key + 7..]; // skip `"value"`
+            let after_key = &row_data[val_key + 7..];
             if let Some(quote_start) = after_key.find('"') {
                 let value_start = quote_start + 1;
                 let rest = &after_key[value_start..];
@@ -269,8 +183,6 @@ impl TursoBackend {
         Ok(None)
     }
 
-    /// Extract an integer value from the first row, first column.
-    /// Returns `None` if there are no rows.
     fn extract_first_integer(response: &str) -> Result<Option<i64>, BackendError> {
         match Self::extract_first_blob(response)? {
             Some(val) => val
@@ -299,10 +211,6 @@ impl TursoBackend {
         values
     }
 }
-
-// ---------------------------------------------------------------------------
-// RemoteBackend implementation
-// ---------------------------------------------------------------------------
 
 impl RemoteBackend for TursoBackend {
     fn name(&self) -> &str {
@@ -410,10 +318,6 @@ impl RemoteBackend for TursoBackend {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,7 +326,6 @@ mod tests {
     #[test]
     fn no_argument_of_curl_holds_a_secret() {
         let backend = TursoBackend::new(TursoConfig::new("https://db.example", "made-up"));
-        // More than Linux allows in one argument.
         let body = format!("{{\"sql\":\"{}\"}}", "private ".repeat(100_000));
         let (answer, seen) = curl::tests::with_stand_in("{}", || backend.exec_pipeline(&body));
         assert_eq!(answer.expect("answer"), "{}");
@@ -460,7 +363,6 @@ mod tests {
 
     #[test]
     fn test_base64_roundtrip_all_lengths() {
-        // Test padding for lengths 0..=5
         for len in 0..=5 {
             let data: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
             let encoded = base64_encode(&data);

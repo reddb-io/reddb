@@ -1,8 +1,3 @@
-//! AuthStore manages users, sessions, and API keys for the database.
-//!
-//! Password hashing delegates to the existing Argon2id implementation in
-//! `crate::storage::encryption::argon2id`.  Token generation uses the
-//! OS CSPRNG (`crate::crypto::os_random`) plus SHA-256.
 #![deny(clippy::disallowed_methods)]
 
 use reddb_types::encoding::hex;
@@ -37,25 +32,16 @@ use crate::runtime::control_events::{
     Sensitivity,
 };
 
-// ---------------------------------------------------------------------------
-// PrincipalRef + SimCtx — IAM policy attachments
-// ---------------------------------------------------------------------------
-
-/// Principal targeted by `attach_policy` / `detach_policy`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PrincipalRef {
     User(UserId),
     Group(String),
 }
 
-/// Reserved IAM group that every principal belongs to. Used by the
-/// GRANT-to-PUBLIC compatibility layer.
 pub const PUBLIC_IAM_GROUP: &str = "__public__";
 
-/// Where the vault keeps the policy enforcement mode.
 const ENFORCEMENT_MODE_KEY: &str = "red.config.policy.enforcement_mode";
 
-/// Policy that gives the first administrator every action on every resource.
 pub(crate) const FIRST_ADMIN_ALLOW_ALL_POLICY: &str = "system.bootstrap.first-admin-allow-all";
 
 pub(crate) fn first_admin_allow_all_policy() -> Policy {
@@ -73,9 +59,6 @@ pub(crate) fn first_admin_allow_all_policy() -> Policy {
     .expect("first administrator policy must compile")
 }
 
-/// Taken before a change of users, rights or secrets, until it is saved. A
-/// change that cannot be saved is undone by reading the saved state again,
-/// which must not undo another change that still waits to be saved.
 fn lock_changes(
     store: &Option<Arc<crate::storage::UnifiedStore>>,
 ) -> Option<crate::storage::unified::store::publication_fence::PublicationFenceGuard<'_>> {
@@ -84,18 +67,13 @@ fn lock_changes(
         .map(|store| store.vault_publication_lock.lock())
 }
 
-/// What a user may do beyond its role.
 #[derive(Default)]
 struct UserRights {
     grants: Option<Vec<Grant>>,
-    /// Also holds its groups.
     attributes: Option<UserAttributes>,
-    /// Ids of the policies attached to it.
     policies: Option<Vec<String>>,
 }
 
-/// Optional context overrides for `simulate` — anything not set falls back
-/// to a default value when the kernel evaluates the request.
 #[derive(Debug, Clone, Default)]
 pub struct SimCtx {
     pub current_tenant: Option<String>,
@@ -104,12 +82,6 @@ pub struct SimCtx {
     pub now_ms: Option<u128>,
 }
 
-/// Control-event dependencies for audited IAM policy mutations.
-///
-/// The existing `put_policy` / `delete_policy` / attach / detach
-/// methods remain unaudited for bootstrap and synthetic GRANT internals.
-/// Public mutation surfaces that need evidence pass this context to the
-/// `*_with_control_events` siblings.
 pub struct PolicyMutationControl<'a> {
     pub ctx: &'a ControlEventCtx<'a>,
     pub ledger: &'a dyn ControlEventLedger,
@@ -119,7 +91,6 @@ pub struct PolicyMutationControl<'a> {
     pub eval_ctx: &'a EvalContext,
 }
 
-/// Control-event dependencies for audited user lifecycle mutations.
 pub struct UserLifecycleControl<'a> {
     pub ctx: &'a ControlEventCtx<'a>,
     pub ledger: &'a dyn ControlEventLedger,
@@ -132,18 +103,9 @@ struct AuthStoreControlEvents {
     config: ControlEventConfig,
 }
 
-// ---------------------------------------------------------------------------
-// BootstrapResult
-// ---------------------------------------------------------------------------
-
-/// Result of a successful bootstrap operation.
-///
-/// The `certificate` is the hex-encoded string the admin must save --
-/// it is the ONLY way to unseal the vault after a restart.
 pub struct BootstrapResult {
     pub user: User,
     pub api_key: ApiKey,
-    /// Certificate hex string.  `None` when vault is not configured.
     pub certificate: Option<String>,
 }
 
@@ -160,156 +122,57 @@ impl std::fmt::Debug for BootstrapResult {
     }
 }
 
-// ---------------------------------------------------------------------------
-// AuthStore
-// ---------------------------------------------------------------------------
-
-/// Central in-process authority for auth state.
-///
-/// All mutations are guarded by `RwLock`s so the store is `Send + Sync`.
 pub struct AuthStore {
-    /// `(tenant_id, username) -> User`. Tenant scoping is built into the
-    /// key so `alice@acme` and `alice@globex` are distinct identities.
     users: RwLock<HashMap<UserId, User>>,
     sessions: RwLock<HashMap<String, Session>>,
     pub(crate) credential_registry: parking_lot::RwLock<Option<Arc<CredentialRegistry>>>,
     counted_session_tokens: RwLock<HashSet<String>>,
-    /// key-string -> (owner UserId, role)
     api_key_index: RwLock<HashMap<String, (UserId, Role)>>,
-    /// Once true, bootstrap() is permanently sealed.
     bootstrapped: AtomicBool,
     config: AuthConfig,
-    /// Optional encrypted vault for persisting auth state to pager pages.
     vault: RwLock<Option<Vault>>,
-    /// Pager for vault page I/O. A replica that takes a fresh copy of the
-    /// database replaces it.
     pager: RwLock<Option<Arc<Pager>>>,
-    /// The runtime that sends each saved vault to the replicas.
     runtime: RwLock<Option<crate::runtime::WeakRuntime>>,
-    /// Signals open connections that users or rights may have changed.
     account_changes: tokio::sync::watch::Sender<()>,
-    /// Called after each successful vault save. Vault pages are written to
-    /// the data file directly, outside the commit WAL, so a serverless WAL
-    /// archive must publish a generation to capture them.
     vault_persist_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Set while [`Self::as_one_change`] runs: whether something changed that
-    /// is not saved yet. Only the thread that holds the change lock uses it.
     waiting_change: parking_lot::Mutex<Option<bool>>,
-    /// Existing operator credential; bootstrap must preserve this seal.
     provided_certificate: Option<String>,
-    /// Certificate-based keypair for token signing and vault seal.
-    /// Populated after bootstrap or after restoring from a sealed vault.
     keypair: RwLock<Option<KeyPair>>,
-    /// Encrypted key-value store for arbitrary secrets.
-    /// Persisted to vault alongside users/api_keys.
     vault_kv: RwLock<HashMap<String, String>>,
     secret_key_init: std::sync::Mutex<()>,
-    /// Plain (non-encrypted) user key-value store for `$kv.*` / `SET KV`
-    /// (#1602). Deliberately isolated from `vault_kv` (encrypted secrets)
-    /// and from the runtime config store — three independent flat-maps,
-    /// no mixing. Backs the `kv:read` / `kv:write` IAM-gated resolver.
     plain_kv: RwLock<HashMap<String, String>>,
-    /// Per-user GRANT rows. Persisted via `vault_kv` under the
-    /// `red.acl.grants.<tenant>/<user>` key prefix so existing snapshot
-    /// logic keeps working without modification. See `privileges` module
-    /// for the resolution algorithm.
     grants: RwLock<HashMap<UserId, Vec<Grant>>>,
-    /// PUBLIC grants — apply to every authenticated principal.
     public_grants: RwLock<Vec<Grant>>,
-    /// PG-style account attributes (`VALID UNTIL`, `CONNECTION LIMIT`,
-    /// `search_path`). Keyed by `UserId`. Persisted under
-    /// `red.acl.attrs.<tenant>/<user>`.
     user_attributes: RwLock<HashMap<UserId, UserAttributes>>,
-    /// Live session count per user — used by `CONNECTION LIMIT`
-    /// enforcement on login. Bumped at authenticate, decremented at
-    /// session revoke / expiry.
     session_count_by_user: RwLock<HashMap<UserId, u32>>,
-    /// Pre-resolved (resource, action) cache built per-user so the
-    /// hot path skips a linear scan of the user's grants on every
-    /// statement. Invalidated on GRANT / REVOKE / ALTER USER.
     permission_cache: RwLock<HashMap<UserId, PermissionCache>>,
-    /// IAM-style policies, keyed by id. Persisted under
-    /// `red.iam.policies`. The kernel in `super::policies` owns the
-    /// Policy type — this map just deduplicates and shares.
     policies: RwLock<HashMap<String, Arc<Policy>>>,
-    /// Per-user policy attachments — ordered list of policy ids.
-    /// Persisted under `red.iam.attachments.users`.
     user_attachments: RwLock<HashMap<UserId, Vec<String>>>,
-    /// Per-group policy attachments. Users join groups through
-    /// `UserAttributes::groups`; effective policies resolve group
-    /// attachments before user-direct attachments.
     group_attachments: RwLock<HashMap<String, Vec<String>>>,
-    /// Cached effective policies per user, shared by every statement that
-    /// reads them. Invalidated on any policy mutation that affects the user's
-    /// attachments.
     iam_effective_cache: RwLock<HashMap<UserId, Arc<[Arc<Policy>]>>>,
-    /// Once any IAM policy is installed, authorization switches to the
-    /// IAM evaluator and stays deny-by-default even if policies are
-    /// later deleted. Persisted under `red.iam.enabled`.
     iam_authorization_enabled: AtomicBool,
-    /// Selects the fallback behaviour when the IAM evaluator returns
-    /// `DefaultDeny`. See [`PolicyEnforcementMode`] and #712 / S5A.
-    /// Default is [`PolicyEnforcementMode::default_existing_install`]
-    /// (`LegacyRbac`) so an existing install upgrading past #712
-    /// keeps its current authorization posture until the operator
-    /// flips it explicitly. The bootstrap path sets this to
-    /// `PolicyOnly` for fresh installs; the boot-time config loader
-    /// supersedes both when a `policy.enforcement_mode` key in `red.config`
-    /// value is present in the configured value store.
     enforcement_mode: RwLock<PolicyEnforcementMode>,
-    /// Once-per-boot flag used by [`AuthStore::take_legacy_rbac_warn_once`]
-    /// to deliver exactly one `warn`-level log line when the store is
-    /// running under [`PolicyEnforcementMode::LegacyRbac`]. The boot
-    /// path checks the flag and, if it can claim it, emits the line.
     legacy_rbac_boot_warn_emitted: AtomicBool,
-    /// `(tenant, role) → HashSet<CollectionId>` cache used by the AI
-    /// pipeline (issue #119). Distinct from `permission_cache`, which
-    /// is keyed by `UserId` and answers `(resource, action)` lookups —
-    /// this cache answers the inverse "what collections is this scope
-    /// allowed to read?" query that `AuthorizedSearch` uses to
-    /// pre-filter SEARCH SIMILAR / SEARCH CONTEXT candidates before any
-    /// similarity score is computed. Entries TTL out at 60s and are
-    /// invalidated explicitly on GRANT/REVOKE/CREATE POLICY/DROP
-    /// POLICY/DROP COLLECTION.
     visible_collections_cache: super::scope_cache::AuthCache,
     control_events: RwLock<Option<AuthStoreControlEvents>>,
-    /// Token buckets consulted by every password-login transport before
-    /// the Argon2 verification. See [`super::login_rate_limit`].
     login_rate_limiter: parking_lot::RwLock<Arc<LoginRateLimiter>>,
-    /// Failure-driven source bans and account delay, consulted before the
-    /// rate limiter. See [`super::login_guard`].
     login_guard: parking_lot::RwLock<Arc<LoginGuard>>,
-    /// Session lifetime in force: `AuthConfig::session_ttl_secs` unless
-    /// `REDDB_AUTH_SESSION_TTL_SECS` or `auth.session_ttl_secs` says
-    /// otherwise. See [`super::login_config`].
     session_ttl_secs: AtomicU64,
-    /// Effective login-protection settings and their sources, as last
-    /// resolved. Read by `SHOW CONFIG auth.login` and the admin listing.
     login_settings: parking_lot::RwLock<Arc<Vec<super::login_config::Effective>>>,
-    /// Password verifications run by login since construction.
     password_verifications: AtomicU64,
-    /// Per-principal count of durable-grant revocations. Bumped under the
-    /// user-map write lock; a login compares it around its out-of-lock
-    /// grant write so a revocation that lands in between wins.
     durable_revocations: parking_lot::Mutex<HashMap<UserId, u64>>,
     unsaved_logins: parking_lot::Mutex<UnsavedLogins>,
 }
 
-/// Logins whose file could not be written, for example on a full disk. They
-/// work like saved ones and end when the server stops.
 #[derive(Default)]
 struct UnsavedLogins {
-    /// By the key of the session, never by its token.
     grants: HashMap<String, SessionGrant>,
-    /// Whether the log already says that logins are not saved.
     reported: bool,
 }
 
 impl UnsavedLogins {
-    /// One entry is a few hundred bytes.
     const MAX: usize = 1_024;
 
-    /// Returns whether there was room.
     fn keep(&mut self, key: &str, grant: &SessionGrant, now: u128) -> bool {
         self.grants.retain(|_, grant| grant.expires_ms > now);
         if self.grants.len() >= Self::MAX {
@@ -320,11 +183,6 @@ impl UnsavedLogins {
     }
 }
 
-/// An admitted login attempt. Settle it with
-/// [`AuthStore::record_login_outcome`]; dropped unsettled (a bucket
-/// refusal, an aborted exchange, a client that hung up), it releases its
-/// in-flight reservation in the failed-login guard, so an attempt that
-/// never reaches a verdict can never count as a failure.
 pub struct LoginAttempt {
     guard: Arc<LoginGuard>,
     limiter: Arc<LoginRateLimiter>,
@@ -353,8 +211,6 @@ impl std::fmt::Debug for LoginAttempt {
     }
 }
 
-/// RAII reservation for a long-lived wire connection. Dropping the lease
-/// releases exactly one CONNECTION LIMIT slot.
 pub struct ConnectionLease {
     store: Arc<AuthStore>,
     principal: UserId,
@@ -362,26 +218,21 @@ pub struct ConnectionLease {
 }
 
 impl ConnectionLease {
-    /// Tie the connection to the API key it logged in with.
     pub(crate) fn bind_bearer(&mut self, token: &str) {
         self.account.bind_bearer(token);
     }
 
-    /// Tells the connection when its login stops being valid.
     pub(crate) fn account(&self) -> AccountWatch {
         self.account.clone()
     }
 }
 
-/// Follows the account of an open connection. A connection keeps the role it
-/// logged in with, so it must end when the account changes.
 #[derive(Clone)]
 pub(crate) struct AccountWatch {
     store: Arc<AuthStore>,
     principal: UserId,
     login: Option<(String, Role)>,
     api_key: Option<String>,
-    /// When the user or the API key expires, whichever is first.
     expires_at: Option<u128>,
     changes: tokio::sync::watch::Receiver<()>,
     ended: bool,
@@ -400,9 +251,6 @@ impl AccountWatch {
         self.expires_at = self.store.login_expires_at(&self.principal, key);
     }
 
-    /// Whether the user or the API key expired, or was removed, disabled or
-    /// changed since the login. Costs one atomic read while nothing changes,
-    /// and the time of day if the login can expire.
     pub(crate) fn ended(&mut self) -> bool {
         if !self.ended && self.changes.has_changed().unwrap_or(true) {
             self.changes.mark_unchanged();
@@ -417,7 +265,6 @@ impl AccountWatch {
         self.ended || self.expires_at.is_some_and(|expiry| now_ms() >= expiry)
     }
 
-    /// Completes when `ended` becomes true.
     pub(crate) async fn until_ended(&mut self) {
         while !self.ended() {
             let expiry = self.expires_at;
@@ -444,11 +291,9 @@ impl Drop for ConnectionLease {
     }
 }
 
-// Use fast-but-safe Argon2id params for auth hashing (smaller than the
-// default 64 MB so that user-management RPCs respond quickly).
 fn auth_argon2_params() -> Argon2Params {
     Argon2Params {
-        m_cost: 4 * 1024, // 4 MB
+        m_cost: 4 * 1024,
         t_cost: 3,
         p: 1,
         tag_len: 32,
@@ -574,9 +419,6 @@ fn api_key_resource(api_key_id: &str) -> String {
     format!("apikey:{api_key_id}")
 }
 
-/// Hex digest that identifies an API key in control events and, with the
-/// `rkh_` prefix, at rest. Accepts either the secret or the stored id, so
-/// every entry point can take whichever the caller holds.
 fn api_key_id(key: &str) -> String {
     match key.strip_prefix("rkh_") {
         Some(hex) => hex.to_string(),
@@ -584,13 +426,10 @@ fn api_key_id(key: &str) -> String {
     }
 }
 
-/// Stored form of an API key: `rkh_<sha256(secret)>`. The secret is only
-/// ever compared by hashing it and looking the result up.
 pub(crate) fn api_key_credential_id(token: &str) -> String {
     format!("rkh_{}", api_key_id(token))
 }
 
-// The SCRAM salt changes on reset or re-creation and survives transparent KDF upgrades.
 fn account_stamp(user: &User) -> String {
     let salt = user
         .scram_verifier
@@ -648,13 +487,7 @@ fn user_error_is_denied(err: &AuthError) -> bool {
 }
 
 impl AuthStore {
-    // -----------------------------------------------------------------
-    // Construction
-    // -----------------------------------------------------------------
-
     pub fn new(config: AuthConfig) -> Self {
-        // The environment alone until the runtime layers `red.config` on
-        // top (see `apply_login_settings`).
         let resolved = super::login_config::resolve_from_env(config.session_ttl_secs);
         Self {
             users: RwLock::new(HashMap::new()),
@@ -703,20 +536,14 @@ impl AuthStore {
         }
     }
 
-    /// The login token buckets shared by every password-login transport.
     pub fn login_rate_limiter(&self) -> Arc<LoginRateLimiter> {
         Arc::clone(&self.login_rate_limiter.read())
     }
 
-    /// Replace the login token buckets (tests, or a config reload).
     pub fn set_login_rate_limiter(&self, limiter: LoginRateLimiter) {
         *self.login_rate_limiter.write() = Arc::new(limiter);
     }
 
-    /// Apply resolved login-protection settings in place: the limiter and
-    /// the guard keep their buckets, bans and failures, and take the new
-    /// limits from the next attempt. Called on boot and whenever an
-    /// `auth.login.*` or `auth.session_ttl_secs` config value changes.
     pub fn apply_login_settings(&self, resolved: super::login_config::Resolved) {
         self.login_rate_limiter().reconfigure(resolved.limiter);
         self.login_guard().reconfigure(resolved.guard);
@@ -725,40 +552,26 @@ impl AuthStore {
         *self.login_settings.write() = Arc::new(resolved.effective);
     }
 
-    /// Effective login-protection settings and where each came from.
     pub fn login_settings(&self) -> Arc<Vec<super::login_config::Effective>> {
         Arc::clone(&self.login_settings.read())
     }
 
-    /// Default session lifetime, before the environment and `red.config`.
     pub fn default_session_ttl_secs(&self) -> u64 {
         self.config.session_ttl_secs
     }
 
-    /// Session lifetime in force.
     pub fn session_ttl_secs(&self) -> u64 {
         self.session_ttl_secs.load(Ordering::Relaxed)
     }
 
-    /// The failed-login guard shared by every password and SCRAM transport.
     pub fn login_guard(&self) -> Arc<LoginGuard> {
         Arc::clone(&self.login_guard.read())
     }
 
-    /// Replace the failed-login guard (tests, or a config reload).
     pub fn set_login_guard(&self, guard: LoginGuard) {
         *self.login_guard.write() = Arc::new(guard);
     }
 
-    /// Admit one password-login attempt for `(tenant_id, username)` from
-    /// `source`. Transports call this before any credential work so a
-    /// refused attempt costs neither an Argon2 verification nor a
-    /// control-event ledger append. The failed-login guard (source ban,
-    /// account delay or lock) is consulted first, then the token buckets,
-    /// so a banned caller spends no token. `source` must be the real
-    /// client address (the transport peer), never a forwarded header.
-    /// Hand the returned attempt to [`Self::record_login_outcome`]; dropped
-    /// without an outcome, it is released.
     pub fn admit_login(
         &self,
         tenant_id: Option<&str>,
@@ -766,7 +579,6 @@ impl AuthStore {
         source: Option<std::net::IpAddr>,
     ) -> Result<LoginAttempt, AuthError> {
         let attempt = self.admit_guarded(tenant_id, username, source, false)?;
-        // Refused here, the attempt is dropped and its reservation released.
         self.login_rate_limiter
             .read()
             .check(&attempt.principal, source)
@@ -774,8 +586,6 @@ impl AuthStore {
         Ok(attempt)
     }
 
-    /// Admit one SCRAM exchange: the failed-login guard, then the SCRAM
-    /// bucket of the rate limit, whose token a successful exchange refunds.
     pub fn admit_scram_login(
         &self,
         tenant_id: Option<&str>,
@@ -797,8 +607,6 @@ impl AuthStore {
         source: Option<std::net::IpAddr>,
         scram: bool,
     ) -> Result<LoginAttempt, AuthError> {
-        // No account can be named this long; refuse before the name reaches
-        // the buckets or the ledger, with the same error as a bad password.
         if username.len() > MAX_LOGIN_USERNAME_BYTES
             || tenant_id.is_some_and(|tenant| tenant.len() > MAX_LOGIN_TENANT_BYTES)
         {
@@ -821,12 +629,6 @@ impl AuthStore {
         })
     }
 
-    /// Feed a login outcome to the failed-login guard. Only
-    /// `InvalidCredentials` (wrong password or proof, unknown or disabled
-    /// account) counts as a failure; a success clears the account's
-    /// consecutive failures (and refunds a SCRAM token); any other error
-    /// (expired account, connection limit, ledger outage) only releases the
-    /// attempt.
     pub fn record_login_outcome<T>(
         &self,
         mut attempt: LoginAttempt,
@@ -852,8 +654,6 @@ impl AuthStore {
         }
     }
 
-    /// Admit, run `login`, and record its outcome: the whole guarded
-    /// password-login sequence for transports that verify synchronously.
     pub fn guarded_password_login<T>(
         &self,
         tenant_id: Option<&str>,
@@ -867,8 +667,6 @@ impl AuthStore {
         outcome
     }
 
-    /// Record an operator lifting login bans: one warning and one ledger
-    /// event naming the actor and what was released.
     pub fn report_login_guard_release(
         &self,
         actor: Option<&UserId>,
@@ -917,8 +715,6 @@ impl AuthStore {
         }
     }
 
-    /// One warning and (rate-limited) one ledger event per ban started,
-    /// never per refused attempt.
     fn report_login_ban(&self, ban: &LoginBan, id: &UserId) {
         let (scope, resource) = match ban.target {
             LoginBanTarget::Source(ip) => ("source", format!("source:{ip}")),
@@ -1002,7 +798,6 @@ impl AuthStore {
             .unwrap_or(0)
     }
 
-    /// Password verifications run by login since construction.
     #[doc(hidden)]
     pub fn password_verification_count(&self) -> u64 {
         self.password_verifications.load(Ordering::Relaxed)
@@ -1026,12 +821,6 @@ impl AuthStore {
             .clone()
     }
 
-    /// Create an `AuthStore` backed by encrypted vault pages inside the
-    /// main `.rdb` database file.
-    ///
-    /// If vault pages already exist, their contents are loaded and
-    /// restored into the in-memory store.  All subsequent mutations are
-    /// automatically persisted to the vault pages via the pager.
     pub fn with_vault(config: AuthConfig, pager: Arc<Pager>) -> Result<Self, AuthError> {
         let certificate = crate::utils::env_with_file_fallback("REDDB_CERTIFICATE");
         let passphrase =
@@ -1079,9 +868,6 @@ impl AuthStore {
     ) -> Result<Self, AuthError> {
         let mut store = Self::new(config);
 
-        // Restore persisted state if vault pages exist. A fresh database does
-        // not need a temporary seal: bootstrap generates the certificate and
-        // installs the first real vault atomically.
         if Vault::has_saved_state(&pager) {
             let vault = match certificate_hex {
                 Some(certificate) => Vault::with_certificate(&pager, certificate)?,
@@ -1112,32 +898,19 @@ impl AuthStore {
         self.config.enabled
     }
 
-    /// Returns true when no users exist yet and bootstrap hasn't been sealed.
     pub fn needs_bootstrap(&self) -> bool {
         !self.bootstrapped.load(Ordering::Acquire)
             && self.users.read().map(|u| u.is_empty()).unwrap_or(true)
     }
 
-    /// Internal: read-locked lookup by `UserId`.
     fn get_user_cloned(&self, id: &UserId) -> Option<User> {
         self.users.read().ok().and_then(|m| m.get(id).cloned())
     }
 
-    /// Whether bootstrap has already been performed (sealed).
     pub fn is_bootstrapped(&self) -> bool {
         self.bootstrapped.load(Ordering::Acquire)
     }
 
-    /// Bootstrap the first admin user. One-shot, irreversible.
-    ///
-    /// Uses an atomic compare-exchange to guarantee that even under
-    /// concurrent calls, only the first one succeeds. Once sealed,
-    /// all subsequent calls fail immediately -- there is no undo.
-    ///
-    /// When a vault/pager is configured, a certificate-based keypair is
-    /// generated and the vault is re-encrypted with the certificate-derived
-    /// key.  The certificate hex string is returned in `BootstrapResult`
-    /// so the admin can save it.
     pub fn bootstrap(&self, username: &str, password: &str) -> Result<BootstrapResult, AuthError> {
         if let Some(configured) = self.configured_control_events() {
             let ctx = bootstrap_user_lifecycle_ctx();
@@ -1152,8 +925,6 @@ impl AuthStore {
         }
     }
 
-    /// Bootstrap while durably delivering a newly generated vault
-    /// certificate before the sealed vault is installed or persisted.
     pub fn bootstrap_with_certificate_delivery(
         &self,
         username: &str,
@@ -1201,10 +972,6 @@ impl AuthStore {
         self.bootstrap_with_control_events_inner(username, password, &control)
     }
 
-    /// Backwards-compatible bootstrap entry point for older callers
-    /// that used to ask for an operator-owned first admin. Authorization
-    /// is now policy-first, so this creates the same ordinary platform
-    /// admin as [`Self::bootstrap`].
     pub fn bootstrap_system_admin(
         &self,
         username: &str,
@@ -1227,7 +994,6 @@ impl AuthStore {
         password: &str,
         mut certificate_delivery: Option<&mut dyn FnMut(&str) -> Result<(), AuthError>>,
     ) -> Result<BootstrapResult, AuthError> {
-        // Atomic seal: only the first caller wins.
         if self
             .bootstrapped
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1238,7 +1004,6 @@ impl AuthStore {
             ));
         }
 
-        // Double-check users are actually empty (belt and suspenders).
         {
             let users = self.users.read().map_err(lock_err)?;
             if !users.is_empty() {
@@ -1257,8 +1022,6 @@ impl AuthStore {
             None,
         )?;
 
-        // Token signing gets a fresh master secret. Preserve an existing
-        // certificate/passphrase seal instead of replacing the operator's key.
         let credential_result = (|| -> Result<Option<String>, AuthError> {
             let certificate = if let Some(pager) = self.pager() {
                 let keypair = KeyPair::generate();
@@ -1358,13 +1121,6 @@ impl AuthStore {
         }
     }
 
-    /// Auto-bootstrap from environment variables if no users exist.
-    ///
-    /// Checks `REDDB_USERNAME` and `REDDB_PASSWORD`. If both are set and
-    /// the user store is empty, creates the first admin user automatically.
-    /// This mirrors the Docker pattern (`MYSQL_ROOT_PASSWORD`, etc.).
-    ///
-    /// Returns `Some(BootstrapResult)` if bootstrapped, `None` if skipped.
     pub fn bootstrap_from_env(&self) -> Option<BootstrapResult> {
         if !self.needs_bootstrap() {
             return None;
@@ -1432,11 +1188,6 @@ impl AuthStore {
 
         match bootstrap_result {
             Ok(result) => {
-                // F-04: `username` is REDDB_USERNAME — operator-supplied
-                // (env), but still routed through the LogField escaper
-                // because env strings cross trust boundaries in some
-                // deployment models (k8s downward API, Vault sidecar,
-                // external secret operator). See ADR 0010.
                 tracing::info!(
                     username = %reddb_wire::audit_safe_log_field(&username),
                     "bootstrapped admin user from REDDB_USERNAME/REDDB_PASSWORD"
@@ -1479,10 +1230,6 @@ impl AuthStore {
         }
     }
 
-    // -----------------------------------------------------------------
-    // Vault persistence
-    // -----------------------------------------------------------------
-
     fn pager(&self) -> Option<Arc<Pager>> {
         self.pager.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -1499,8 +1246,6 @@ impl AuthStore {
         self.runtime().map(|runtime| runtime.db().store())
     }
 
-    /// Send every later vault save to the replicas of `runtime`. Returns
-    /// `false` when the store already belongs to it.
     pub(crate) fn attach_runtime(&self, runtime: crate::runtime::WeakRuntime) -> bool {
         let mut attached = self.runtime.write().unwrap_or_else(|e| e.into_inner());
         if attached.as_ref().is_some_and(|old| old.is(&runtime)) {
@@ -1510,12 +1255,9 @@ impl AuthStore {
         true
     }
 
-    /// Persist the current auth state to the vault pages (if configured) and
-    /// send it to the replicas.
     pub(crate) fn persist_to_vault_result(&self) -> Result<(), AuthError> {
         self.account_changes.send_replace(());
         let runtime = self.runtime();
-        // One save at a time, so that replicas get the states in this order.
         let store = self.data_store();
         let _change = lock_changes(&store);
         if !self.is_vault_backed() {
@@ -1549,7 +1291,6 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Go back to what is saved.
     fn undo_unsaved(&self, pager: &Pager) {
         if !Vault::has_saved_state(pager) {
             self.restore_from_vault(VaultState::default());
@@ -1558,13 +1299,10 @@ impl AuthStore {
         }
     }
 
-    /// Make several changes of users or rights with one save at the end. If
-    /// one of them or the save fails, none of them stays.
     pub(crate) fn as_one_change<T>(
         &self,
         change: impl FnOnce() -> Result<T, AuthError>,
     ) -> Result<T, AuthError> {
-        /// Also ends the wait after a panic, or nothing would be saved again.
         struct Waiting<'a>(&'a parking_lot::Mutex<Option<bool>>);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
@@ -1576,7 +1314,6 @@ impl AuthStore {
         let store = self.data_store();
         let _change = lock_changes(&store);
         let pager = self.pager().filter(|_| self.is_vault_backed());
-        // Without a store there is no lock that keeps other changes out.
         let (Some(pager), Some(_)) = (pager, &store) else {
             return change();
         };
@@ -1617,7 +1354,6 @@ impl AuthStore {
         Ok(sealed)
     }
 
-    /// The next record of the primary would silently undo a change made here.
     fn refuse_on_replica(&self) -> Result<(), AuthError> {
         let runtime = self.runtime().filter(|_| self.is_vault_backed());
         if runtime.is_some_and(|runtime| runtime.is_replica()) {
@@ -1626,8 +1362,6 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Replace everything with the vault that the primary saved. The pages are
-    /// stored as they came; the key never travels with them.
     pub(crate) fn install_sealed_vault(
         &self,
         sealed: &SealedVault,
@@ -1635,13 +1369,11 @@ impl AuthStore {
     ) -> Result<(), AuthError> {
         sealed.write(pager)?;
         if self.pager().is_none() {
-            return Ok(()); // This server does not use the vault.
+            return Ok(());
         }
         self.load_vault(pager)
     }
 
-    /// Repeat the saved vault to the replicas, in case this primary stopped
-    /// before it could send the last change.
     pub(crate) fn publish_saved_vault(&self) -> Result<(), AuthError> {
         match self.pager() {
             Some(pager) if Vault::has_saved_state(&pager) => self.persist_to_vault_result(),
@@ -1649,8 +1381,6 @@ impl AuthStore {
         }
     }
 
-    /// Read users, rights and secrets again: a replica can receive them
-    /// before this store is attached.
     pub(crate) fn reload_vault(&self) -> Result<(), AuthError> {
         match self.pager() {
             Some(pager) => self.load_vault(&pager),
@@ -1677,7 +1407,6 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Continue with the vault of a fresh copy of the database.
     pub(crate) fn replace_pager(&self, pager: Arc<Pager>) -> Result<(), AuthError> {
         if self.pager().is_none() {
             return Ok(());
@@ -1686,7 +1415,6 @@ impl AuthStore {
         self.reload_vault()
     }
 
-    /// Install the callback run after every successful vault save.
     pub fn set_vault_persist_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self
             .vault_persist_hook
@@ -1694,18 +1422,9 @@ impl AuthStore {
             .unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
-    /// Persist the current auth state to the vault pages (if configured).
-    ///
-    /// A change that cannot be saved is undone, logged and returned as an
-    /// error.
     fn persist_to_vault(&self) -> Result<(), AuthError> {
         if let Err(e) = self.persist_to_vault_result() {
             tracing::error!(err = %e, "vault persist failed");
-            // Issue #205 — vault persist is the secret-rotation
-            // serialization point: when this fails, freshly rotated
-            // credentials live only in memory and a process restart
-            // loses them. Operator-grade event so the operator can
-            // intervene before the next restart.
             crate::telemetry::operator_event::OperatorEvent::SecretRotationFailed {
                 secret_ref: "auth_vault".to_string(),
                 error: e.to_string(),
@@ -1716,7 +1435,6 @@ impl AuthStore {
         Ok(())
     }
 
-    /// True when this store has an encrypted vault and pager wired in.
     pub fn is_vault_backed(&self) -> bool {
         self.pager().is_some()
             && self
@@ -1726,9 +1444,6 @@ impl AuthStore {
                 .unwrap_or(false)
     }
 
-    /// Whether first-admin bootstrap must mint and deliver a new certificate
-    /// before the vault can be activated. Passphrase-backed and already
-    /// credentialed vaults preserve their existing seal and need no output.
     pub fn bootstrap_requires_certificate_delivery(&self) -> bool {
         self.pager().is_some()
             && self
@@ -1738,11 +1453,6 @@ impl AuthStore {
                 .unwrap_or(true)
     }
 
-    // -----------------------------------------------------------------
-    // Vault KV — encrypted key-value store for arbitrary secrets
-    // -----------------------------------------------------------------
-
-    /// Read a value from the vault KV store. Returns `None` if not set.
     pub fn vault_kv_get(&self, key: &str) -> Option<String> {
         self.vault_kv
             .read()
@@ -1750,7 +1460,6 @@ impl AuthStore {
             .and_then(|kv| kv.get(key).cloned())
     }
 
-    /// Snapshot vault KV values for statement-local secret resolution.
     pub fn vault_kv_snapshot(&self) -> HashMap<String, String> {
         self.vault_kv
             .read()
@@ -1758,8 +1467,6 @@ impl AuthStore {
             .unwrap_or_default()
     }
 
-    /// Export vault KV as an encrypted logical blob for JSONL dump/restore.
-    /// Returns `None` when the vault has no KV entries.
     pub fn vault_kv_export_encrypted(&self) -> Result<Option<String>, AuthError> {
         if !self.is_vault_backed() {
             return Err(AuthError::Forbidden(
@@ -1785,8 +1492,6 @@ impl AuthStore {
         Ok(Some(vault.seal_logical_export(&state)?))
     }
 
-    /// Merge imported vault KV entries and fail if the encrypted vault
-    /// write cannot be made durable.
     pub fn vault_kv_try_import(
         &self,
         entries: HashMap<String, String>,
@@ -1808,8 +1513,6 @@ impl AuthStore {
         Ok(count)
     }
 
-    /// Import false placeholders for secrets whose encrypted payload
-    /// could not be decrypted during logical restore.
     pub fn vault_kv_try_import_placeholders(&self, keys: &[String]) -> Result<usize, AuthError> {
         let entries = keys
             .iter()
@@ -1818,7 +1521,6 @@ impl AuthStore {
         self.vault_kv_try_import(entries)
     }
 
-    /// Write a value to the vault KV store, persisting to disk.
     pub fn vault_kv_set(&self, key: String, value: String) {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -1828,7 +1530,6 @@ impl AuthStore {
         let _ = self.persist_to_vault();
     }
 
-    /// Replace every key under `prefix`, with one save.
     fn vault_kv_replace(
         &self,
         prefix: &str,
@@ -1838,15 +1539,12 @@ impl AuthStore {
         self.persist_to_vault()
     }
 
-    /// Replace every key under `prefix`. The caller saves the vault.
     fn set_vault_kv(&self, prefix: &str, entries: Vec<(String, String)>) {
         let mut kv = self.vault_kv.write().unwrap_or_else(|e| e.into_inner());
         kv.retain(|key, _| !key.starts_with(prefix));
         kv.extend(entries);
     }
 
-    /// Write a value to the vault KV store and fail if the vault write
-    /// cannot be made durable.
     pub fn vault_kv_try_set(&self, key: String, value: String) -> Result<(), AuthError> {
         if !self.is_vault_backed() {
             return Err(AuthError::Forbidden(
@@ -1860,7 +1558,6 @@ impl AuthStore {
         self.persist_to_vault_result()
     }
 
-    /// Delete a value from the vault KV store. Returns true if it existed.
     pub fn vault_kv_delete(&self, key: &str) -> bool {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -1875,8 +1572,6 @@ impl AuthStore {
         existed
     }
 
-    /// Delete a value from the vault KV store and fail if the vault write
-    /// cannot be made durable.
     pub fn vault_kv_try_delete(&self, key: &str) -> Result<bool, AuthError> {
         if !self.is_vault_backed() {
             return Err(AuthError::Forbidden(
@@ -1894,7 +1589,6 @@ impl AuthStore {
         Ok(true)
     }
 
-    /// List all keys in the vault KV store.
     pub fn vault_kv_keys(&self) -> Vec<String> {
         self.vault_kv
             .read()
@@ -1902,16 +1596,6 @@ impl AuthStore {
             .unwrap_or_default()
     }
 
-    // -----------------------------------------------------------------
-    // Plain KV — non-encrypted user key-value store (#1602)
-    //
-    // A sibling to the vault KV above, but stored in its own flat-map
-    // with no encryption. Backs `$kv.*` / `SET KV` / `DELETE KV` and is
-    // gated by `kv:read` / `kv:write` at the runtime layer. Kept fully
-    // separate from `vault_kv` (secrets) and the config store.
-    // -----------------------------------------------------------------
-
-    /// Read a value from the plain KV store. Returns `None` if not set.
     pub fn plain_kv_get(&self, key: &str) -> Option<String> {
         self.plain_kv
             .read()
@@ -1919,7 +1603,6 @@ impl AuthStore {
             .and_then(|kv| kv.get(key).cloned())
     }
 
-    /// Snapshot plain KV values for statement-local resolution.
     pub fn plain_kv_snapshot(&self) -> HashMap<String, String> {
         self.plain_kv
             .read()
@@ -1927,14 +1610,12 @@ impl AuthStore {
             .unwrap_or_default()
     }
 
-    /// Write a value to the plain KV store.
     pub fn plain_kv_set(&self, key: String, value: String) {
         if let Ok(mut kv) = self.plain_kv.write() {
             kv.insert(key, value);
         }
     }
 
-    /// Delete a value from the plain KV store. Returns true if it existed.
     pub fn plain_kv_delete(&self, key: &str) -> bool {
         self.plain_kv
             .write()
@@ -1942,7 +1623,6 @@ impl AuthStore {
             .unwrap_or(false)
     }
 
-    /// List all keys in the plain KV store.
     pub fn plain_kv_keys(&self) -> Vec<String> {
         self.plain_kv
             .read()
@@ -1950,8 +1630,6 @@ impl AuthStore {
             .unwrap_or_default()
     }
 
-    /// Convenience: get the 32-byte secret key for Value::Secret encryption.
-    /// Generated on first boot and stored at `red.secret.aes_key`.
     pub fn vault_secret_key(&self) -> Option<[u8; 32]> {
         let hex_str = self.vault_kv_get("red.secret.aes_key")?;
         let bytes = hex::decode(hex_str).ok()?;
@@ -1964,7 +1642,6 @@ impl AuthStore {
         }
     }
 
-    /// Generate and store the AES-256 secret key on first boot if not present.
     pub fn ensure_vault_secret_key(&self) {
         if let Err(err) = self.ensure_vault_secret_key_result() {
             tracing::error!(error = %err, "vault secret key initialization failed");
@@ -1975,7 +1652,6 @@ impl AuthStore {
         if self.vault_secret_key().is_some() {
             return Ok(());
         }
-        // Callers may hold this fence already, so it always comes first.
         let store = self.data_store();
         let _change = lock_changes(&store);
         let _guard = self.secret_key_init.lock().map_err(lock_err)?;
@@ -1999,13 +1675,10 @@ impl AuthStore {
         }
     }
 
-    /// Take a snapshot of the current auth state for vault serialization.
     fn snapshot(&self) -> VaultState {
         let users_guard = self.users.read().unwrap_or_else(|e| e.into_inner());
         let users: Vec<User> = users_guard.values().cloned().collect();
 
-        // Collect (owner UserId, api_key) pairs from all users so a
-        // tenant-scoped owner can be reattached on restore.
         let mut api_keys = Vec::new();
         for user in &users {
             let owner = UserId::from_parts(user.tenant_id.as_deref(), &user.username);
@@ -2014,7 +1687,6 @@ impl AuthStore {
             }
         }
 
-        // Include the master secret if a keypair is loaded.
         let master_secret = self
             .keypair
             .read()
@@ -2032,14 +1704,12 @@ impl AuthStore {
         }
     }
 
-    /// Replace the in-memory auth state with a vault snapshot.
     fn restore_from_vault(&self, state: VaultState) {
         self.bootstrapped
             .store(state.bootstrapped, Ordering::Release);
         *self.keypair.write().unwrap_or_else(|e| e.into_inner()) =
             state.master_secret.map(KeyPair::from_master_secret);
         *self.vault_kv.write().unwrap_or_else(|e| e.into_inner()) = state.kv;
-        // Rights come first: a new user must not work without its limits.
         self.rehydrate_acl();
         self.rehydrate_iam();
 
@@ -2047,9 +1717,6 @@ impl AuthStore {
         let mut index = HashMap::new();
         for mut user in state.users {
             let id = UserId::from_parts(user.tenant_id.as_deref(), &user.username);
-            // A vault written before keys were hashed at rest holds the
-            // secret itself. Hash it on the way in; the next persist
-            // rewrites the line and the secret is gone from disk.
             for key in &mut user.api_keys {
                 if !key.key.starts_with("rkh_") {
                     key.key = api_key_credential_id(&key.key);
@@ -2067,7 +1734,6 @@ impl AuthStore {
             std::mem::replace(&mut *users, restored)
         };
 
-        // End the logins of users that are gone, disabled or changed.
         for (id, old) in &previous {
             let unchanged = self.get_user_cloned(id).is_some_and(|new| {
                 new.enabled && new.role == old.role && account_stamp(&new) == account_stamp(old)
@@ -2085,13 +1751,6 @@ impl AuthStore {
         self.account_changes.send_replace(());
     }
 
-    // -----------------------------------------------------------------
-    // User management
-    // -----------------------------------------------------------------
-
-    /// Create a new platform-scoped user (`tenant_id = None`).
-    ///
-    /// For tenant-scoped creation, use [`Self::create_user_in_tenant`].
     pub fn create_user(
         &self,
         username: &str,
@@ -2115,10 +1774,6 @@ impl AuthStore {
         )
     }
 
-    /// Create a user under the given tenant scope. `tenant_id == None`
-    /// produces a platform-wide user. `(tenant, username)` is the
-    /// uniqueness key — the same `username` may exist independently
-    /// under multiple tenants.
     pub fn create_user_in_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -2185,8 +1840,6 @@ impl AuthStore {
         password: &str,
         role: Role,
     ) -> Result<User, AuthError> {
-        // `anonymous` stands for a caller without a login, and accounts with
-        // the platform owner's name are hidden from every list.
         if username.is_empty()
             || username.eq_ignore_ascii_case("anonymous")
             || crate::auth::self_lock_guard::is_synthetic_principal(username)
@@ -2195,8 +1848,6 @@ impl AuthStore {
                 "username `{username}` is reserved"
             )));
         }
-        // Password login refuses longer names before the rate limiter, so
-        // such an account could never log in.
         if username.len() > MAX_LOGIN_USERNAME_BYTES {
             return Err(AuthError::Forbidden(format!(
                 "username must be at most {MAX_LOGIN_USERNAME_BYTES} bytes"
@@ -2208,7 +1859,6 @@ impl AuthStore {
             )));
         }
         let id = UserId::from_parts(tenant_id, username);
-        // Slow, so before the lock, which other writes wait for.
         let password_hash = hash_password(password);
         let scram_verifier = Some(make_scram_verifier(password));
         let store = self.data_store();
@@ -2231,7 +1881,7 @@ impl AuthStore {
             enabled: true,
         };
         users.insert(id, user.clone());
-        drop(users); // release lock before vault I/O
+        drop(users);
         self.persist_to_vault()?;
         Ok(user)
     }
@@ -2278,30 +1928,17 @@ impl AuthStore {
         }
     }
 
-    /// Look up a user's SCRAM verifier by full `UserId`.
-    ///
-    /// The wire handshake passes the tenant resolved from the session
-    /// (or `None` for the bootstrap admin) so cross-tenant collisions
-    /// never authenticate the wrong identity.
     pub fn lookup_scram_verifier(&self, id: &UserId) -> Option<crate::auth::scram::ScramVerifier> {
-        // Synthetic platform-owner principal must never authenticate.
         if crate::auth::self_lock_guard::is_synthetic_principal(&id.username) {
             return None;
         }
         let users = self.users.read().ok()?;
-        // A disabled account keeps its verifier (re-enable restores it)
-        // but must not authenticate; returning `None` here makes the
-        // handshake use the dummy verifier, so timing stays uniform.
         users
             .get(id)
             .filter(|u| u.enabled)
             .and_then(|u| u.scram_verifier.clone())
     }
 
-    /// Backwards-compatible shim for the v2 wire bootstrap path: looks
-    /// up a user by username assuming the platform (`tenant=None`)
-    /// scope. Use this only where the handshake hasn't yet learned the
-    /// caller's tenant.
     pub fn lookup_scram_verifier_global(
         &self,
         username: &str,
@@ -2309,11 +1946,6 @@ impl AuthStore {
         self.lookup_scram_verifier(&UserId::platform(username))
     }
 
-    /// Return all users (password hashes redacted).
-    ///
-    /// The synthetic [`crate::auth::self_lock_guard::PLATFORM_OWNER_USERNAME`]
-    /// principal is filtered out — it is a policy-graph anchor, not an
-    /// operator-visible account.
     pub fn list_users(&self) -> Vec<User> {
         let users = match self.users.read() {
             Ok(g) => g,
@@ -2323,18 +1955,12 @@ impl AuthStore {
             .values()
             .filter(|u| !crate::auth::self_lock_guard::is_synthetic_principal(&u.username))
             .map(|u| User {
-                password_hash: String::new(), // redacted
+                password_hash: String::new(),
                 ..u.clone()
             })
             .collect()
     }
 
-    /// Return users restricted to a tenant scope.
-    ///
-    /// `tenant_filter`:
-    ///   - `None` listing in `Some(None)` — only platform users
-    ///   - `Some(Some("acme"))` — only users in tenant `acme`
-    ///   - `None` argument — all users (admin-only callers)
     pub fn list_users_scoped(&self, tenant_filter: Option<Option<&str>>) -> Vec<User> {
         let users = match self.users.read() {
             Ok(g) => g,
@@ -2348,16 +1974,12 @@ impl AuthStore {
             })
             .filter(|u| !crate::auth::self_lock_guard::is_synthetic_principal(&u.username))
             .map(|u| User {
-                password_hash: String::new(), // redacted
+                password_hash: String::new(),
                 ..u.clone()
             })
             .collect()
     }
 
-    /// Resource shape used by IAM policies that govern user lifecycle
-    /// mutations. Platform users are addressed as `user:<username>`;
-    /// tenant users are addressed as `user:tenant/<tenant>/<username>`
-    /// by the existing policy resource qualifier.
     pub fn user_lifecycle_resource(uid: &UserId) -> ResourceRef {
         let resource = ResourceRef::new("user", uid.username.clone());
         match &uid.tenant {
@@ -2383,12 +2005,6 @@ impl AuthStore {
         }
     }
 
-    /// Policy gate for user lifecycle mutations.
-    ///
-    /// This is intentionally separate from the store mutation methods:
-    /// bootstrap and manifest loading can still seed users directly,
-    /// while public surfaces must authorize `user:*` before calling the
-    /// mutator. Explicit Deny wins even in `LegacyRbac` mode.
     pub fn check_user_lifecycle_authz(
         &self,
         actor: &UserId,
@@ -2408,11 +2024,6 @@ impl AuthStore {
             || self.check_policy_authz_with_role(actor, action, &resource, &ctx, actor_role)
     }
 
-    /// Returns `true` only when an IAM policy explicitly denies the
-    /// action on the target. `DefaultDeny` (no matching policy) is
-    /// treated as permitted, so this is safe to call after the caller
-    /// has already verified the actor's role — it only blocks protected
-    /// principals (e.g. the cloud-preset `red_admin` guardrail).
     pub fn has_explicit_user_lifecycle_deny(
         &self,
         actor: &UserId,
@@ -2438,10 +2049,6 @@ impl AuthStore {
         })
     }
 
-    /// Delete a platform-scoped user (`tenant_id = None`) and revoke
-    /// all of their API keys + sessions.
-    ///
-    /// For tenant-scoped deletes, use [`Self::delete_user_in_tenant`].
     pub fn delete_user(&self, username: &str) -> Result<(), AuthError> {
         self.delete_user_in_tenant(None, username)
     }
@@ -2456,8 +2063,6 @@ impl AuthStore {
         self.delete_user_in_tenant_with_control_events(None, username, ctx, ledger, config)
     }
 
-    /// Delete a user identified by `(tenant_id, username)` and revoke
-    /// all of their API keys + sessions.
     pub fn delete_user_in_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -2507,7 +2112,6 @@ impl AuthStore {
             .remove(&id)
             .ok_or_else(|| AuthError::UserNotFound(id.to_string()))?;
 
-        // Remove API key index entries.
         if let Ok(mut idx) = self.api_key_index.write() {
             for api_key in &user.api_keys {
                 idx.remove(&api_key.key);
@@ -2516,7 +2120,6 @@ impl AuthStore {
 
         self.purge_sessions_for(&id);
         drop(users);
-        // A later user with this name starts without these rights.
         self.set_user_rights(&id, UserRights::default());
 
         self.persist_to_vault()?;
@@ -2566,9 +2169,6 @@ impl AuthStore {
         }
     }
 
-    /// Change password (requires the old password). Defaults to
-    /// platform tenant; use [`Self::change_password_in_tenant`] for
-    /// scoped users.
     pub fn change_password(
         &self,
         username: &str,
@@ -2664,7 +2264,6 @@ impl AuthStore {
     ) -> Result<(), AuthError> {
         self.refuse_on_replica()?;
         let id = UserId::from_parts(tenant_id, username);
-        // Slow, so before the lock, which other writes wait for.
         let old_hash = self
             .get_user_cloned(&id)
             .ok_or_else(|| AuthError::UserNotFound(id.to_string()))?
@@ -2688,21 +2287,16 @@ impl AuthStore {
         user.password_hash = password_hash;
         user.scram_verifier = scram_verifier;
         user.updated_at = now_ms();
-        drop(users); // release lock before vault I/O
+        drop(users);
         self.persist_to_vault()?;
         Ok(())
     }
 
-    /// Administrative password reset (`ALTER USER … PASSWORD '…'`): no
-    /// old-password check. Rehashes, regenerates the SCRAM verifier and
-    /// revokes every live session of the account so a rotated credential
-    /// cannot keep an existing session alive. Callers gate authorization.
     pub fn set_password_by_admin(&self, id: &UserId, new_password: &str) -> Result<(), AuthError> {
         if new_password.is_empty() {
             return Err(AuthError::Forbidden("password cannot be empty".to_string()));
         }
         self.refuse_on_replica()?;
-        // Slow, so before the lock, which other writes wait for.
         let password_hash = hash_password(new_password);
         let scram_verifier = Some(make_scram_verifier(new_password));
         let store = self.data_store();
@@ -2780,8 +2374,6 @@ impl AuthStore {
         }
     }
 
-    /// Change a user's role (admin-only operation). Defaults to platform
-    /// tenant; use [`Self::change_role_in_tenant`] for scoped users.
     pub fn change_role(&self, username: &str, new_role: Role) -> Result<(), AuthError> {
         self.change_role_in_tenant(None, username, new_role)
     }
@@ -2844,10 +2436,6 @@ impl AuthStore {
         user.role = new_role;
         user.updated_at = now_ms();
 
-        // Issue #205 — promotion to Admin is an operator-grade event:
-        // the new role grants destructive capabilities (DROP, ALTER,
-        // GRANT) that an operator must observe out-of-band even when
-        // the auth path itself is healthy.
         if new_role == Role::Admin && prior_role != Role::Admin {
             crate::telemetry::operator_event::OperatorEvent::AdminCapabilityGranted {
                 granted_to: id.to_string(),
@@ -2857,14 +2445,12 @@ impl AuthStore {
             .emit_global();
         }
 
-        // Downgrade any API keys that now exceed the user's role.
         for key in &mut user.api_keys {
             if key.role > new_role {
                 key.role = new_role;
             }
         }
 
-        // Update the api_key_index as well.
         if let Ok(mut idx) = self.api_key_index.write() {
             for key in &user.api_keys {
                 if let Some(entry) = idx.get_mut(&key.key) {
@@ -2873,9 +2459,6 @@ impl AuthStore {
             }
         }
 
-        // Sessions snapshot the role at login. A change in either direction
-        // must not keep riding on a token minted under the old one — a
-        // demotion would otherwise stay ineffective for the session TTL.
         if prior_role != new_role {
             self.purge_sessions_for(&id);
         }
@@ -2937,30 +2520,10 @@ impl AuthStore {
         }
     }
 
-    // -----------------------------------------------------------------
-    // Authentication (login)
-    // -----------------------------------------------------------------
-
-    /// Verify credentials for a platform-tenant user (`tenant_id = None`)
-    /// and create a session. For tenant-scoped login use
-    /// [`Self::authenticate_in_tenant`].
-    ///
-    /// When a keypair is available (certificate-based seal), session tokens
-    /// are signed with the master secret so the server can verify they were
-    /// genuinely issued by this vault instance.
     pub fn authenticate(&self, username: &str, password: &str) -> Result<Session, AuthError> {
         self.authenticate_in_tenant(None, username, password)
     }
 
-    /// Verify credentials for `(tenant_id, username, password)` and
-    /// create a session. Tenant-aware: `alice@acme` and `alice@globex`
-    /// authenticate independently.
-    ///
-    /// Every outcome is recorded in the control-event ledger when one is
-    /// configured: login was the one credential decision with no chained
-    /// trace, so a brute-force run or a login from a freshly re-enabled
-    /// account was invisible to an audit of the store. Under a
-    /// compliance-mode ledger a login that cannot be recorded is refused.
     pub fn authenticate_in_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -3000,7 +2563,6 @@ impl AuthStore {
                 } else {
                     Outcome::Error
                 };
-                // Already refusing; a ledger failure cannot make it worse.
                 let _ = self.emit_auth_event(
                     EventKind::AuthLoginFailed,
                     outcome,
@@ -3013,8 +2575,6 @@ impl AuthStore {
         }
     }
 
-    /// Record one authentication decision. `Err` only when the ledger is
-    /// configured to require persistence and refused the event.
     fn emit_auth_event(
         &self,
         kind: EventKind,
@@ -3070,22 +2630,13 @@ impl AuthStore {
         password: &str,
         issue_bearer: bool,
     ) -> Result<Session, AuthError> {
-        // Initialize once on the first login, regardless of whether the
-        // principal exists. Subsequent missing/disabled-account attempts use
-        // this verifier instead of returning before production-cost Argon2.
         let dummy_hash = dummy_password_hash();
-        // The synthetic platform-owner principal exists only as a
-        // policy-graph anchor (see `crate::auth::self_lock_guard`); it
-        // must never authenticate via any transport.
         if crate::auth::self_lock_guard::is_synthetic_principal(username) {
             self.password_verifications.fetch_add(1, Ordering::Relaxed);
             let _ = verify_password(password, dummy_hash);
             return Err(AuthError::InvalidCredentials);
         }
         let id = UserId::from_parts(tenant_id, username);
-        // Verify outside the user-map lock: Argon2 takes tens of ms, and a
-        // queued writer (user/password/key change) would otherwise stall
-        // every token validation behind each in-flight login.
         let (stored_hash, account_enabled) = match self.users.read().map_err(lock_err)?.get(&id) {
             Some(user) => (user.password_hash.clone(), user.enabled),
             None => (dummy_hash.to_string(), false),
@@ -3096,9 +2647,6 @@ impl AuthStore {
             return Err(AuthError::InvalidCredentials);
         }
 
-        // Re-read under the lock and issue only if the verified hash is
-        // still current: a password change, disable or delete that landed
-        // during the verification wins.
         let users = self.users.read().map_err(lock_err)?;
         let Some(user) = users
             .get(&id)
@@ -3107,12 +2655,10 @@ impl AuthStore {
             return Err(AuthError::InvalidCredentials);
         };
 
-        // Generate token: signed if keypair is available, random otherwise.
         let token = match self.keypair.read().ok().and_then(|g| {
             g.as_ref().map(|kp| {
                 let token_id = random_hex(16);
                 let sig = kp.sign(format!("session:{}", token_id).as_bytes());
-                // Take first 16 bytes of signature for compact token.
                 format!("rs_{}{}", token_id, hex::encode(&sig[..16]))
             })
         }) {
@@ -3140,12 +2686,6 @@ impl AuthStore {
             expires_at: now + (u128::from(self.session_ttl_secs()) * 1000),
         };
 
-        // The durable grant is stamped with the account and role read under
-        // the lock, then written after it is released: the registry write is
-        // file I/O proportional to the principal's live grants. A password
-        // reset, delete/re-create or role change that lands in between
-        // changes the stamp or role, and token resolution re-checks both
-        // (and `enabled`) against the live user record.
         let durable_grant = registry.map(|registry| {
             let revocations = self.durable_revocation_count(&id);
             let grant = SessionGrant {
@@ -3178,11 +2718,6 @@ impl AuthStore {
                 }
                 Err(error) => return Err(AuthError::Internal(error)),
             }
-            // A disable, role change, password change or delete revoked the
-            // principal's grants after the read above but before this write
-            // landed. Its revocation must win: otherwise re-enabling the
-            // account (same stamp, same role) would resurrect this grant.
-            // A revocation after this point clears the grant itself.
             if self.durable_revocation_count(&id) != revocations {
                 self.unsaved_logins.lock().grants.remove(&key);
                 registry
@@ -3192,8 +2727,6 @@ impl AuthStore {
             }
         }
 
-        // Transparently upgrade a hash produced by the retired in-tree KDF.
-        // This is the only point where the verified plaintext is in hand.
         if password_hash_needs_upgrade(&stored_hash) && self.refuse_on_replica().is_ok() {
             let upgraded = hash_password(password);
             let store = self.data_store();
@@ -3201,7 +2734,6 @@ impl AuthStore {
             let mut rehashed = false;
             if let Ok(mut users) = self.users.write() {
                 if let Some(user) = users.get_mut(&id) {
-                    // Skip if a concurrent password change already moved it.
                     if user.password_hash == stored_hash {
                         user.password_hash = upgraded;
                         rehashed = true;
@@ -3216,38 +2748,20 @@ impl AuthStore {
         Ok(session)
     }
 
-    // -----------------------------------------------------------------
-    // Token validation
-    // -----------------------------------------------------------------
-
-    /// Validate a token (session or API key).
-    ///
-    /// Returns `(username, role)` if valid, `None` otherwise. Tenant
-    /// scope is dropped here for compatibility with the bulk of the
-    /// existing caller surface (routing, gRPC control, redwire). Use
-    /// [`Self::validate_token_full`] when the caller needs the
-    /// resolved `UserId` (e.g. to pin `CURRENT_TENANT()`).
     pub fn validate_token(&self, token: &str) -> Option<(String, Role)> {
         self.validate_token_full(token)
             .map(|(id, role)| (id.username, role))
     }
 
-    /// Tenant-aware token validation. Returns the resolved `UserId`
-    /// (which carries the tenant) and the granted `Role`.
     pub fn validate_token_full(&self, token: &str) -> Option<(UserId, Role)> {
         let resolved = self.resolve_token_unchecked(token)?;
-        // Every credential is re-checked against the live user record so
-        // `ALTER USER … DISABLE` / `VALID UNTIL` take effect immediately for
-        // sessions and API keys, not only at password login.
         if !self.principal_is_active(&resolved.0) {
             return None;
         }
         Some(resolved)
     }
 
-    /// Token → `(UserId, Role)` without consulting the owning user record.
     fn resolve_token_unchecked(&self, token: &str) -> Option<(UserId, Role)> {
-        // Try session tokens first.
         if token.starts_with("rs_") {
             if let Some(registry) = self.credential_registry.read().as_ref() {
                 let (owner, key) = session_keys(token)?;
@@ -3280,8 +2794,6 @@ impl AuthStore {
             return None;
         }
 
-        // Try API keys: the index is keyed by the credential id, so the
-        // presented secret is hashed and never compared as text.
         if token.starts_with("rk_") {
             let id = api_key_credential_id(token);
             let (owner, role) = self
@@ -3298,8 +2810,6 @@ impl AuthStore {
         None
     }
 
-    /// Whether the key `id` owned by `owner` has passed its `expires_at`.
-    /// A key the owner no longer lists counts as expired.
     fn api_key_expired(&self, owner: &UserId, id: &str) -> bool {
         let Ok(users) = self.users.read() else {
             return true;
@@ -3315,7 +2825,6 @@ impl AuthStore {
         self.users.read().ok()?.get(id).map(account_stamp)
     }
 
-    /// What an open connection of `id` logged in as.
     fn account_login(&self, id: &UserId) -> Option<(String, Role)> {
         let users = self.users.read().ok()?;
         users.get(id).map(|user| (account_stamp(user), user.role))
@@ -3327,7 +2836,6 @@ impl AuthStore {
             .is_ok_and(|index| index.contains_key(id))
     }
 
-    /// When `id`, or its API key `key`, stops being valid.
     fn login_expires_at(&self, id: &UserId, key: Option<&str>) -> Option<u128> {
         let user = self.user_attributes(id).valid_until;
         let key = key.and_then(|key| {
@@ -3339,7 +2847,6 @@ impl AuthStore {
     }
 
     fn watch_account(self: &Arc<Self>, principal: &UserId) -> AccountWatch {
-        // Subscribe first: a change during the login must not go unseen.
         let changes = self.account_changes.subscribe();
         AccountWatch {
             store: Arc::clone(self),
@@ -3352,8 +2859,6 @@ impl AuthStore {
         }
     }
 
-    /// Follow the user of an open stream. Other identities, such as a client
-    /// certificate, have no account here.
     pub(crate) fn follow_account(
         self: &Arc<Self>,
         user: &UserId,
@@ -3365,11 +2870,6 @@ impl AuthStore {
         Some(account)
     }
 
-    /// The current role of `id` when the account is active, else `None`.
-    ///
-    /// Callers holding a long-lived credential (the browser refresh cookie)
-    /// use this to re-derive the principal's role at use time rather than
-    /// trusting a role captured when the credential was minted.
     pub fn active_user_role(&self, id: &UserId) -> Option<Role> {
         if !self.principal_is_active(id) {
             return None;
@@ -3377,8 +2877,6 @@ impl AuthStore {
         self.users.read().ok()?.get(id).map(|user| user.role)
     }
 
-    /// Whether `id` names an enabled account whose `VALID UNTIL` (if any)
-    /// has not passed. Unknown accounts are inactive.
     fn principal_is_active(&self, id: &UserId) -> bool {
         let enabled = match self.users.read() {
             Ok(users) => users.get(id).map(|u| u.enabled).unwrap_or(false),
@@ -3393,13 +2891,6 @@ impl AuthStore {
         }
     }
 
-    // -----------------------------------------------------------------
-    // API Key management
-    // -----------------------------------------------------------------
-
-    /// Create a persistent API key for a platform-tenant user.
-    ///
-    /// For tenant-scoped users use [`Self::create_api_key_in_tenant`].
     pub fn create_api_key(
         &self,
         username: &str,
@@ -3433,8 +2924,6 @@ impl AuthStore {
         self.create_api_key_in_tenant_expiring(tenant_id, username, name, role, None)
     }
 
-    /// Create an API key that stops validating at `expires_at` (ms since
-    /// epoch). The returned value carries the secret; nothing else does.
     pub fn create_api_key_in_tenant_expiring(
         &self,
         tenant_id: Option<&str>,
@@ -3493,7 +2982,6 @@ impl AuthStore {
             .get_mut(&id)
             .ok_or_else(|| AuthError::UserNotFound(id.to_string()))?;
 
-        // The key's role cannot exceed the user's role.
         if role > user.role {
             return Err(AuthError::RoleExceeded {
                 requested: role,
@@ -3513,14 +3001,12 @@ impl AuthStore {
         user.api_keys.push(stored.clone());
         user.updated_at = now_ms();
 
-        // Update the index.
         if let Ok(mut idx) = self.api_key_index.write() {
             idx.insert(stored.key.clone(), (id.clone(), stored.role));
         }
 
-        drop(users); // release lock before vault I/O
+        drop(users);
         self.persist_to_vault()?;
-        // The secret leaves the store exactly once, here.
         Ok(ApiKey {
             key: secret,
             ..stored
@@ -3571,7 +3057,6 @@ impl AuthStore {
         }
     }
 
-    /// Resolve the tenant-aware owner of an API key without exposing its record.
     pub fn api_key_owner(&self, key: &str) -> Option<UserId> {
         let key_id = api_key_credential_id(key);
         self.api_key_index
@@ -3580,7 +3065,6 @@ impl AuthStore {
             .and_then(|index| index.get(&key_id).map(|(id, _)| id.clone()))
     }
 
-    /// Revoke (delete) an API key.
     pub fn revoke_api_key(&self, key: &str) -> Result<(), AuthError> {
         if let Some(configured) = self.configured_control_events() {
             let ctx = default_user_lifecycle_ctx();
@@ -3617,9 +3101,6 @@ impl AuthStore {
         let _change = lock_changes(&store);
         let mut users = self.users.write().map_err(lock_err)?;
 
-        // Find which user owns this key (look up by the api_key_index
-        // first; fall back to a scan for legacy state restored before
-        // the index was reseeded).
         let owner_id: UserId = {
             if let Ok(idx) = self.api_key_index.read() {
                 if let Some((id, _)) = idx.get(key) {
@@ -3644,12 +3125,11 @@ impl AuthStore {
         user.api_keys.retain(|k| k.key != key);
         user.updated_at = now_ms();
 
-        // Remove from index.
         if let Ok(mut idx) = self.api_key_index.write() {
             idx.remove(key);
         }
 
-        drop(users); // the vault save below reads the user map
+        drop(users);
         self.persist_to_vault()?;
         Ok(())
     }
@@ -3701,11 +3181,6 @@ impl AuthStore {
         }
     }
 
-    // -----------------------------------------------------------------
-    // Session management
-    // -----------------------------------------------------------------
-
-    /// Success means the presented session has been removed from the authoritative registry.
     pub fn revoke_session(&self, token: &str) -> Result<(), AuthError> {
         if let (Some(registry), Some((owner, key))) = (
             self.credential_registry.read().as_ref(),
@@ -3733,7 +3208,6 @@ impl AuthStore {
             .unwrap_or(false)
     }
 
-    /// Purge expired sessions (housekeeping).
     pub fn purge_expired_sessions(&self) -> usize {
         let now = now_ms();
         self.unsaved_logins
@@ -3759,25 +3233,6 @@ impl AuthStore {
         0
     }
 
-    // -----------------------------------------------------------------
-    // Granular RBAC — GRANT / REVOKE
-    //
-    // The privilege engine lives in `super::privileges`. These helpers
-    // are the AuthStore facade: they keep an in-memory map of grants per
-    // user (plus a `public_grants` list), persist additions/removals to
-    // the existing `vault_kv` store, and rebuild the per-user
-    // `PermissionCache` so the hot path stays O(1).
-    //
-    // Persistence design: rather than extend the snapshot/restore
-    // pipeline (Agent #2's territory) we serialise grants and account
-    // attributes to the vault KV store. That gives us atomic write +
-    // encrypted-at-rest semantics for free without touching the
-    // existing USER/KEY/KV serializer paths. On restart `rehydrate_acl`
-    // reads these KV entries back into the in-memory maps.
-    // -----------------------------------------------------------------
-
-    /// Persist a grant. Returns `Forbidden` when the granting user is
-    /// not Admin or attempts a cross-tenant grant.
     pub fn grant(
         &self,
         granter: &UserId,
@@ -3800,8 +3255,6 @@ impl AuthStore {
         )
     }
 
-    /// Persist a table-wide or column-scoped grant (e.g.
-    /// `GRANT UNMASK (email) ON TABLE users TO analyst`).
     #[allow(clippy::too_many_arguments)]
     pub fn grant_with_columns(
         &self,
@@ -3821,18 +3274,12 @@ impl AuthStore {
             )));
         }
 
-        // Cross-tenant guard: a tenant-scoped admin cannot mint grants
-        // outside their tenant. Platform admin (tenant=None) may grant
-        // anywhere.
         if granter.tenant.is_some() && granter.tenant != tenant {
             return Err(AuthError::Forbidden(format!(
                 "cross-tenant GRANT denied: granter tenant `{:?}` != grant tenant `{:?}`",
                 granter.tenant, tenant
             )));
         }
-        // The grant's tenant comes from the granter, so on its own the check
-        // above says nothing about who receives the grant or about what the
-        // granter may pass on.
         if let Some(granter_tenant) = granter.tenant.as_deref() {
             if let GrantPrincipal::User(uid) = &principal {
                 if uid.tenant.as_deref() != Some(granter_tenant) {
@@ -3906,20 +3353,12 @@ impl AuthStore {
             }
         }
 
-        // Issue #119: a fresh grant changes the visible-collections set
-        // for `(tenant, role)` callers under the same tenant. Drop those
-        // cache entries so the next AI command sees the new SELECT
-        // privilege immediately.
         self.invalidate_visible_collections_for_tenant(g.tenant.as_deref());
 
         self.persist_acl_to_kv()?;
         Ok(())
     }
 
-    /// Whether an administrator holds, for good, everything a grant in `tenant`
-    /// would pass on. A grant becomes an unconditional policy, so an allow
-    /// that depends on time, address or MFA does not count, and any deny that
-    /// could touch the object does.
     fn may_delegate(
         &self,
         granter: &UserId,
@@ -3929,11 +3368,9 @@ impl AuthStore {
     ) -> bool {
         use crate::auth::policies::Effect;
 
-        // Without policies the Admin role itself holds every privilege.
         if !self.iam_authorization_enabled() {
             return true;
         }
-        // In this mode the Admin role allows what no policy denies.
         let role_allows = self.enforcement_mode() == PolicyEnforcementMode::LegacyRbac;
         let policies = self.effective_policies(granter);
         let statements = |effect: Effect| {
@@ -3944,7 +3381,6 @@ impl AuthStore {
                 .filter(move |statement| statement.effect == effect)
         };
         actions.iter().all(|action| {
-            // UNMASK only reveals columns of a table its holder can read.
             let verb = match action {
                 Action::All => None,
                 Action::Unmask => Some("select".to_string()),
@@ -3982,9 +3418,6 @@ impl AuthStore {
         })
     }
 
-    /// Take `actions` away from the matching grants of a principal. A grant
-    /// keeps its other actions. Returns the number of grants removed or
-    /// narrowed.
     pub fn revoke(
         &self,
         granter: &UserId,
@@ -4005,8 +3438,6 @@ impl AuthStore {
         )
     }
 
-    /// Drop or narrow matching grants from a principal, honouring an optional
-    /// column list (e.g. `REVOKE UNMASK (email) ON TABLE users FROM analyst`).
     pub fn revoke_with_columns(
         &self,
         granter: &UserId,
@@ -4024,12 +3455,6 @@ impl AuthStore {
             )));
         }
 
-        // Cross-tenant guard, mirroring GRANT: a tenant-scoped admin can only
-        // touch grants of principals in its own tenant. The target tenant
-        // comes from the statement text, so without this a tenant admin could
-        // strip another tenant's grants. Platform admin (tenant=None) may
-        // revoke anywhere. PUBLIC spans tenants, so there each grant's own
-        // tenant decides, and `scope` is the tenant the statement works for.
         if let GrantPrincipal::User(uid) = principal {
             if granter.tenant.is_some() && granter.tenant != uid.tenant {
                 return Err(AuthError::Forbidden(format!(
@@ -4105,11 +3530,6 @@ impl AuthStore {
         };
 
         if removed > 0 {
-            // Issue #119: REVOKE may shrink the visible-collections set
-            // for any `(tenant, role)` slot. We don't know the exact
-            // tenant when the principal is `Public`, so a `Public`
-            // revoke clears the whole cache; user revokes scope to the
-            // user's tenant.
             match principal {
                 GrantPrincipal::User(uid) => {
                     self.invalidate_visible_collections_for_tenant(uid.tenant.as_deref());
@@ -4123,10 +3543,6 @@ impl AuthStore {
         Ok(removed)
     }
 
-    /// True when `principal` is allowed to read unmasked values for
-    /// `table.column`. `Role::Admin` always bypasses masking; otherwise an
-    /// explicit `GRANT UNMASK [(cols)]` covering the table/schema/database
-    /// (for the principal or `PUBLIC` in the same tenant) is required.
     pub fn can_unmask_column(
         &self,
         principal: &UserId,
@@ -4170,19 +3586,6 @@ impl AuthStore {
         false
     }
 
-    /// Compute the set of collection ids that the user `principal` of
-    /// `tenant` can read, consulting the explicit grant table. The result
-    /// is cached for `super::scope_cache::DEFAULT_TTL` (60s) and
-    /// invalidated on every GRANT/REVOKE/policy/collection mutation
-    /// that could change the answer.
-    ///
-    /// `all_collections` is the full list of collection ids known to
-    /// the storage layer. The runtime hands it in so this module stays
-    /// decoupled from the storage crate. Each collection passes through
-    /// `check_grant(SELECT)` under a synthetic `(principal, role,
-    /// tenant)` view. The cache key includes principal because direct
-    /// grants can differ between users that share the same tenant and
-    /// role.
     pub fn visible_collections_for_scope(
         &self,
         tenant: Option<&str>,
@@ -4196,8 +3599,6 @@ impl AuthStore {
         if let Some(hit) = self.visible_collections_cache.get(&key, of) {
             return hit;
         }
-        // Slow path: walk every collection through `check_grant`. We
-        // build the AuthzContext once, then reuse it per resource.
         let ctx = AuthzContext {
             principal,
             effective_role: role,
@@ -4217,28 +3618,18 @@ impl AuthStore {
         visible
     }
 
-    /// Stats probe required by issue #119 — exposes hit/miss counts and
-    /// invalidations for the visible-collections cache so metrics
-    /// pipelines can compute a hit rate.
     pub fn auth_cache_stats(&self) -> super::scope_cache::AuthCacheStats {
         self.visible_collections_cache.stats()
     }
 
-    /// Drop every cached `(tenant, role)` entry. Called from CREATE
-    /// POLICY / DROP POLICY / DROP COLLECTION paths where the affected
-    /// tenant set is unknown.
     pub fn invalidate_visible_collections_cache(&self) {
         self.visible_collections_cache.invalidate_all();
     }
 
-    /// Drop cached entries for one tenant. Called from GRANT / REVOKE
-    /// where the principal's tenant is known.
     pub fn invalidate_visible_collections_for_tenant(&self, tenant: Option<&str>) {
         self.visible_collections_cache.invalidate_tenant(tenant);
     }
 
-    /// Snapshot of every grant the principal effectively has, including
-    /// `Public` grants. Audit / introspection helper.
     pub fn effective_grants(&self, uid: &UserId) -> Vec<Grant> {
         let mut out = Vec::new();
         if let Ok(g) = self.grants.read() {
@@ -4252,8 +3643,6 @@ impl AuthStore {
         out
     }
 
-    /// Run a privilege check using the in-memory grant tables. Returns
-    /// `Ok(())` on allow, `Err(AuthzError)` on deny.
     pub fn check_grant(
         &self,
         ctx: &AuthzContext<'_>,
@@ -4266,7 +3655,6 @@ impl AuthStore {
 
         let uid = UserId::from_parts(ctx.tenant, ctx.principal);
 
-        // Fast path: per-user pre-resolved cache.
         if let Ok(cache) = self.permission_cache.read() {
             if let Some(pc) = cache.get(&uid) {
                 if pc.allows(resource, action) {
@@ -4275,17 +3663,12 @@ impl AuthStore {
             }
         }
 
-        // Slow path: linear scan + rebuild cache as a side-effect. Both locks
-        // are held until the cache has the answer. A `REVOKE` changes the
-        // grants first and empties the cache after that, so without the locks
-        // its old answer could come in last and stay.
         let grants = self.grants.read().ok();
         let public = self.public_grants.read().ok();
         let user_grants = grants
             .as_ref()
             .and_then(|g| g.get(&uid).cloned())
             .unwrap_or_default();
-        // `UNMASK` for one user must not take the role's rights from the rest.
         let any_access_grants = grants
             .as_ref()
             .is_some_and(|g| g.values().flatten().any(Grant::gives_access));
@@ -4304,7 +3687,6 @@ impl AuthStore {
         let result = check_grant(ctx, action, resource, &view);
 
         if result.is_ok() {
-            // Cache hits skip the tenant comparison `check_grant` just made.
             let own = |grants: &[Grant]| -> Vec<Grant> {
                 grants
                     .iter()
@@ -4322,11 +3704,6 @@ impl AuthStore {
         result
     }
 
-    // -----------------------------------------------------------------
-    // ALTER USER attributes (VALID UNTIL, CONNECTION LIMIT, etc.)
-    // -----------------------------------------------------------------
-
-    /// Replace the attribute record for `uid`.
     pub fn set_user_attributes(
         &self,
         uid: &UserId,
@@ -4349,8 +3726,6 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Read the attributes for `uid`. Returns `Default::default()` for
-    /// users that have never been altered.
     pub fn user_attributes(&self, uid: &UserId) -> UserAttributes {
         self.user_attributes
             .read()
@@ -4377,7 +3752,6 @@ impl AuthStore {
         self.set_user_attributes(uid, attrs)
     }
 
-    /// Toggle `User.enabled` without rotating credentials.
     pub fn set_user_enabled(&self, uid: &UserId, enabled: bool) -> Result<(), AuthError> {
         if let Some(configured) = self.configured_control_events() {
             let ctx = default_user_lifecycle_ctx();
@@ -4447,7 +3821,6 @@ impl AuthStore {
                 .lock()
                 .entry(id.clone())
                 .or_default() += 1;
-            // First the ones in memory: this cannot fail.
             self.unsaved_logins.lock().grants.retain(|_, grant| {
                 UserId::from_parts(grant.tenant.as_deref(), &grant.username) != *id
             });
@@ -4484,8 +3857,6 @@ impl AuthStore {
         }
     }
 
-    /// Drop every live session belonging to `uid` (tenant + username match
-    /// so a same-named user in another tenant is untouched).
     fn purge_sessions_for(&self, uid: &UserId) {
         if let Ok(mut sessions) = self.sessions.write() {
             let tokens: Vec<String> = sessions
@@ -4692,9 +4063,6 @@ impl AuthStore {
         self.rollback_create_user(id);
     }
 
-    /// Give the first administrator its allow-all policy. Policy checks stay
-    /// off until the first `GRANT` or operator policy, so other users keep the
-    /// access of their role until then. The caller saves the vault.
     fn attach_first_admin_policy(&self, admin: &UserId) -> Result<(), AuthError> {
         self.policies.write().map_err(lock_err)?.insert(
             FIRST_ADMIN_ALLOW_ALL_POLICY.to_string(),
@@ -4710,14 +4078,12 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Copy the policies into the vault KV without saving the vault.
     fn refresh_iam_kv(&self) {
         self.invalidate_all_iam_cache();
         self.invalidate_visible_collections_cache();
         self.set_vault_kv("red.iam.", self.iam_kv_entries());
     }
 
-    /// What was granted and attached to one user.
     fn user_rights(&self, id: &UserId) -> UserRights {
         fn of<T: Clone>(map: &RwLock<HashMap<UserId, T>>, id: &UserId) -> Option<T> {
             let map = map.read().unwrap_or_else(|e| e.into_inner());
@@ -4730,8 +4096,6 @@ impl AuthStore {
         }
     }
 
-    /// Replace what was granted and attached to one user. The caller saves
-    /// the vault.
     fn set_user_rights(&self, id: &UserId, rights: UserRights) {
         fn set<T>(map: &RwLock<HashMap<UserId, T>>, id: &UserId, value: Option<T>) {
             let mut map = map.write().unwrap_or_else(|e| e.into_inner());
@@ -4880,15 +4244,6 @@ impl AuthStore {
         }
     }
 
-    // -----------------------------------------------------------------
-    // Login-side enforcement (HTTP path)
-    // -----------------------------------------------------------------
-
-    /// Authenticate with VALID UNTIL / CONNECTION LIMIT enforcement.
-    /// Wraps `authenticate_in_tenant` and additionally:
-    ///   * rejects logins after `valid_until`,
-    ///   * rejects logins when the live session count would exceed the
-    ///     `connection_limit` attribute.
     pub fn authenticate_with_attrs(
         &self,
         tenant_id: Option<&str>,
@@ -4914,9 +4269,6 @@ impl AuthStore {
         Ok(session)
     }
 
-    /// Authenticate a stateless/token login while enforcing account expiry.
-    /// CONNECTION LIMIT is reserved for live wire leases, not for merely
-    /// issuing a reusable bearer token.
     pub fn authenticate_active(
         &self,
         tenant_id: Option<&str>,
@@ -4934,15 +4286,12 @@ impl AuthStore {
         self.authenticate_in_tenant(tenant_id, username, password)
     }
 
-    /// Authenticate a wire connection and hold its admission slot until the
-    /// returned lease is dropped at EOF/Bye/error.
     pub fn authenticate_connection(
         self: &Arc<Self>,
         tenant_id: Option<&str>,
         username: &str,
         password: &str,
     ) -> Result<(Session, ConnectionLease), AuthError> {
-        // A socket owns its connection lease and never exposes a reusable bearer.
         let principal = UserId::from_parts(tenant_id, username);
         let account = self.watch_account(&principal);
         let session = self.password_login(tenant_id, username, password, false)?;
@@ -4955,8 +4304,6 @@ impl AuthStore {
         Ok((session, lease))
     }
 
-    /// Finish an audited PG SCRAM exchange. Bind the role and quota lease to
-    /// the principal and verifier originally selected for this exchange.
     pub(crate) fn finish_pg_scram(
         self: &Arc<Self>,
         id: &UserId,
@@ -4988,8 +4335,6 @@ impl AuthStore {
         }
     }
 
-    /// Reserve a slot after a non-password proof (SCRAM, API key, session,
-    /// or a locally mapped OAuth principal) has already been validated.
     pub fn acquire_connection_lease(
         self: &Arc<Self>,
         principal: &UserId,
@@ -5031,8 +4376,6 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Decrement the live-session count for `uid`. Call from session
-    /// revoke / expiry paths so CONNECTION LIMIT stays accurate.
     pub fn decrement_session_count(&self, uid: &UserId) {
         if let Ok(mut counts) = self.session_count_by_user.write() {
             if let Some(c) = counts.get_mut(uid) {
@@ -5041,12 +4384,6 @@ impl AuthStore {
         }
     }
 
-    // -----------------------------------------------------------------
-    // ACL persistence — vault_kv backed
-    // -----------------------------------------------------------------
-
-    /// Re-read the ACL state from `vault_kv`. Call after vault load /
-    /// restore so the in-memory maps equal the persisted data.
     pub fn rehydrate_acl(&self) {
         let kv_snapshot: Vec<(String, String)> = self
             .vault_kv
@@ -5074,8 +4411,6 @@ impl AuthStore {
             } else if let Some(suffix) = k.strip_prefix("red.acl.grants.") {
                 if let Some(uid) = decode_uid(suffix) {
                     if let Some(mut parsed) = decode_grants_blob(&v) {
-                        // Restore the principal field — the on-disk
-                        // line stores only resource+action shape.
                         for g in parsed.iter_mut() {
                             g.principal = GrantPrincipal::User(uid.clone());
                         }
@@ -5106,7 +4441,6 @@ impl AuthStore {
             .clear();
     }
 
-    /// Snapshot every ACL change back into the vault KV store.
     fn persist_acl_to_kv(&self) -> Result<(), AuthError> {
         self.vault_kv_replace("red.acl.", self.acl_kv_entries())
     }
@@ -5144,14 +4478,6 @@ impl AuthStore {
             }
         }
     }
-
-    // -----------------------------------------------------------------
-    // IAM policies — put / delete / attach / detach / simulate
-    //
-    // The kernel in `super::policies` owns the Policy type and the
-    // evaluator. AuthStore handles persistence + per-user cache + the
-    // GRANT translation layer (synthetic `_grant_*` policies).
-    // -----------------------------------------------------------------
 
     pub fn put_policy_with_control_events(
         &self,
@@ -5497,12 +4823,6 @@ impl AuthStore {
         })
     }
 
-    /// Run the [`crate::auth::self_lock_guard`] invariant against the
-    /// current policy set. Returns `Some(error_message)` when an attach
-    /// must be refused, `None` when the system would remain unlockable.
-    ///
-    /// `_policy_id` is informational — the invariant is on the full
-    /// graph and doesn't currently special-case the new entry.
     fn check_self_lock_invariant_for_attach(&self, _policy_id: &str) -> Option<String> {
         use crate::auth::self_lock_guard::{
             check_self_lock_invariant, format_block_error, InvariantOutcome,
@@ -5675,10 +4995,6 @@ impl AuthStore {
         let _ = self.persist_iam_to_kv();
     }
 
-    /// Insert or replace a policy by id. Rejects synthetic ids
-    /// (`_grant_*` / `_default_*`) so callers can't hand-write them
-    /// from the public API. Use `put_policy_internal` for synthetic
-    /// inserts.
     pub fn put_policy(&self, p: Policy) -> Result<(), AuthError> {
         if p.id.starts_with("_grant_") || p.id.starts_with("_default_") {
             return Err(AuthError::Forbidden(format!(
@@ -5689,15 +5005,10 @@ impl AuthStore {
         self.put_policy_internal(p)
     }
 
-    /// Internal put bypassing the synthetic-namespace guard. Used by
-    /// the GRANT translation layer; exposed publicly so integration
-    /// tests can register synthetic `_grant_*` policies without going
-    /// through the SQL frontend.
     pub fn put_policy_internal(&self, p: Policy) -> Result<(), AuthError> {
         self.store_policy(p, true)
     }
 
-    /// Keep an existing operator-authored definition intact on a name collision.
     pub(crate) fn ensure_rest_insert_policy(&self, p: Policy) -> Result<(), AuthError> {
         self.store_policy(p, false)
     }
@@ -5729,23 +5040,15 @@ impl AuthStore {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // Issue #119: a policy mutation can change the visible-
-        // collections answer for any (tenant, role); we don't know
-        // which up-front, so blow the whole cache.
         self.invalidate_visible_collections_cache();
         self.persist_iam_to_kv()?;
         Ok(())
     }
 
-    /// Whether the IAM evaluator should be authoritative for runtime
-    /// authorization. This flips on the first policy write and remains
-    /// on after deletes so dropping all policies leaves the instance in
-    /// default-deny rather than silently returning to role fallback.
     pub fn iam_authorization_enabled(&self) -> bool {
         self.iam_authorization_enabled.load(Ordering::Acquire)
     }
 
-    /// Remove a policy and any attachments referencing it.
     pub fn delete_policy(&self, id: &str) -> Result<(), AuthError> {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -5758,7 +5061,6 @@ impl AuthStore {
         if !removed {
             return Err(AuthError::Forbidden(format!("policy `{id}` not found")));
         }
-        // Detach from every user / group.
         if let Ok(mut ua) = self.user_attachments.write() {
             for ids in ua.values_mut() {
                 ids.retain(|p| p != id);
@@ -5775,14 +5077,11 @@ impl AuthStore {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // Issue #119: dropping a policy can shrink any caller's visible
-        // set; clear the (tenant, role) cache so AI commands re-resolve.
         self.invalidate_visible_collections_cache();
         self.persist_iam_to_kv()?;
         Ok(())
     }
 
-    /// List all policies (id-sorted for deterministic output).
     pub fn list_policies(&self) -> Vec<Arc<Policy>> {
         let map = match self.policies.read() {
             Ok(g) => g,
@@ -5793,12 +5092,10 @@ impl AuthStore {
         out
     }
 
-    /// Fetch a single policy by id.
     pub fn get_policy(&self, id: &str) -> Option<Arc<Policy>> {
         self.policies.read().ok().and_then(|m| m.get(id).cloned())
     }
 
-    /// List policies directly attached to a group.
     pub fn group_policies(&self, group: &str) -> Vec<Arc<Policy>> {
         let policies = self.policies.read();
         let attachments = self.group_attachments.read();
@@ -5816,8 +5113,6 @@ impl AuthStore {
         out
     }
 
-    /// Delete the policies of a GRANT that belong to nobody. An older version
-    /// left one behind when a GRANT failed halfway.
     pub(crate) fn delete_unattached_grant_policies(
         &self,
         revoker_tenant: Option<&str>,
@@ -5855,13 +5150,6 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Take `actions` away from the synthetic policies produced by SQL GRANT
-    /// translation, and delete the ones that allow nothing any more.
-    /// REVOKE uses this to keep the IAM lane and the legacy grant table
-    /// in lock-step. Returns how many were changed or deleted.
-    ///
-    /// `revoker_tenant` is the tenant of a tenant administrator: PUBLIC spans
-    /// tenants, and only the grants of that tenant are theirs to remove.
     pub fn revoke_synthetic_grant_policies(
         &self,
         principal: &GrantPrincipal,
@@ -5923,39 +5211,21 @@ impl AuthStore {
         Ok(count)
     }
 
-    /// Apply the `REDDB_POLICY_BREAK_GLASS` recovery path: install or
-    /// refresh the unlock policy, ensure the synthetic platform-owner
-    /// user record exists, rebind the unlock policy to it, and emit a
-    /// `policy.break_glass` audit event. Idempotent across reboots.
-    ///
-    /// `boot_ts_ms` is recorded in the audit event so operators can
-    /// correlate the recovery with the boot transcript.
     pub fn apply_policy_break_glass(&self, boot_ts_ms: u128) -> Result<(), AuthError> {
         use crate::auth::self_lock_guard::{
             break_glass_audit_fields, unlock_policy, PLATFORM_OWNER_UNLOCK_POLICY_ID,
             PLATFORM_OWNER_USERNAME,
         };
 
-        // (1) Install or refresh the unlock policy. `put_policy_internal`
-        // bypasses the synthetic-namespace guard, lets us replace any
-        // tampered persisted copy, and persists to vault on success.
         let policy = unlock_policy();
         self.put_policy_internal(policy)?;
 
-        // (2) Ensure the synthetic platform-owner user record exists.
-        // We bypass the public user-creation API to keep this user
-        // immutable, disabled, and absent from operator listings even
-        // if our filter ever regresses.
         let owner_id = UserId::platform(PLATFORM_OWNER_USERNAME);
         {
             let mut users = self.users.write().unwrap_or_else(|e| e.into_inner());
             users.entry(owner_id.clone()).or_insert_with(|| User {
                 username: PLATFORM_OWNER_USERNAME.to_string(),
                 tenant_id: None,
-                // No usable password; even if `authenticate` were
-                // wired to accept the principal it would fail
-                // verification. Defence in depth: `enabled = false`
-                // and the username filter both block it.
                 password_hash: String::new(),
                 scram_verifier: None,
                 role: Role::Admin,
@@ -5966,18 +5236,11 @@ impl AuthStore {
             });
         }
 
-        // (3) Rebind the unlock policy to the synthetic principal.
-        // `attach_policy` is idempotent (the helper checks for an
-        // existing binding before appending).
         self.attach_policy(
             PrincipalRef::User(owner_id.clone()),
             PLATFORM_OWNER_UNLOCK_POLICY_ID,
         )?;
 
-        // (4) Emit a loud audit event. If the control-event ledger
-        // isn't configured (e.g. unit tests without runtime wiring),
-        // log a warn and proceed — recovery must not depend on audit
-        // wiring being live.
         let fields_raw = break_glass_audit_fields(boot_ts_ms);
         let mut fields: HashMap<String, Sensitivity> = HashMap::new();
         for (k, v) in fields_raw {
@@ -6010,8 +5273,6 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Attach a policy to a user or group. Returns an error if the
-    /// policy id doesn't exist.
     pub fn attach_policy(&self, principal: PrincipalRef, policy_id: &str) -> Result<(), AuthError> {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -6055,7 +5316,6 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Remove a policy attachment from a user or group.
     pub fn detach_policy(&self, principal: PrincipalRef, policy_id: &str) -> Result<(), AuthError> {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -6087,9 +5347,6 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Resolve the ordered list of effective policies for a user:
-    /// group attachments first (least specific), then user
-    /// attachments (most specific). Cached per user.
     pub fn effective_policies(&self, user: &UserId) -> Arc<[Arc<Policy>]> {
         use crate::runtime::execution_context::{VisitorInsert, VISITOR_GROUP};
         if VisitorInsert::active() {
@@ -6104,8 +5361,6 @@ impl AuthStore {
                 return hit.clone();
             }
         }
-        // The locks are held until the cache has the answer, as in
-        // `check_grant`: a change empties the cache after it has changed these.
         let policies = self.policies.read();
         let user_attachments = self.user_attachments.read();
         let group_attachments = self.group_attachments.read();
@@ -6146,8 +5401,6 @@ impl AuthStore {
         out
     }
 
-    /// The policies that `user` has directly and through its groups, without
-    /// those of everybody.
     pub(super) fn own_policies(&self, user: &UserId) -> Vec<Arc<Policy>> {
         let groups = self.user_attributes(user).groups;
         let policies = self.policies.read().unwrap_or_else(|e| e.into_inner());
@@ -6168,8 +5421,6 @@ impl AuthStore {
             .collect()
     }
 
-    /// Whether `principal` can read or acknowledge the replication log. It holds
-    /// the rows of every tenant, so no policy gives it to a user with a tenant.
     pub(crate) fn may_replicate(&self, principal: &UserId, action: &str) -> bool {
         principal.tenant.is_none()
             && matches!(
@@ -6184,8 +5435,6 @@ impl AuthStore {
             )
     }
 
-    /// Run the policy simulator for a principal. Synthesises an
-    /// `EvalContext` from the user record + caller-supplied extras.
     pub fn simulate(
         &self,
         principal: &UserId,
@@ -6214,16 +5463,6 @@ impl AuthStore {
         iam_policies::simulate(&refs, action, resource, &ctx)
     }
 
-    /// Production hot-path policy evaluation. Returns `true` on Allow
-    /// / AdminBypass, `false` on Deny / DefaultDeny.
-    ///
-    /// This entry point is **strict**: it never consults the
-    /// [`PolicyEnforcementMode`] fallback. Governance APIs that gate
-    /// admin-tier mutations (managed-config writes, registry
-    /// supersedes, managed-policy lifecycle) call this so they cannot
-    /// accidentally pick up the lenient `LegacyRbac` posture. Runtime
-    /// hot-path callers that should respect the mode call
-    /// [`AuthStore::check_policy_authz_with_role`] instead.
     pub fn check_policy_authz(
         &self,
         principal: &UserId,
@@ -6240,21 +5479,6 @@ impl AuthStore {
         )
     }
 
-    /// Mode-aware policy evaluation for runtime SQL/HTTP/wire surfaces.
-    ///
-    /// Returns `true` on `Allow`/`AdminBypass`, `false` on an explicit
-    /// `Deny`. On `DefaultDeny` (no statement matched) the result
-    /// depends on the active [`PolicyEnforcementMode`]:
-    ///
-    /// * `LegacyRbac` — defer to
-    ///   [`legacy_rbac_decision`][super::enforcement_mode::legacy_rbac_decision]
-    ///   using the caller's `role`. This preserves the pre-#712
-    ///   behaviour where a principal with no attached policy is gated
-    ///   only by their role.
-    /// * `PolicyOnly` — return `false`. A principal needs an explicit
-    ///   matching `Allow` to be authorized.
-    ///
-    /// An explicit `Deny` always wins, irrespective of mode and role.
     pub fn check_policy_authz_with_role(
         &self,
         principal: &UserId,
@@ -6283,18 +5507,12 @@ impl AuthStore {
         }
     }
 
-    /// Whether `role` alone permits `action` to a user whom no policy names:
-    /// always until the first `GRANT` or operator policy, afterwards only in
-    /// `LegacyRbac` mode.
     pub fn role_permits(&self, role: Role, action: &str) -> bool {
         (!self.iam_authorization_enabled()
             || self.enforcement_mode() == PolicyEnforcementMode::LegacyRbac)
             && legacy_rbac_decision(role, action)
     }
 
-    /// Whether a user whom no policy names may read `table` because of the
-    /// role. The check of the table and the check of its columns both ask
-    /// here, so that neither opens what the other keeps closed.
     pub fn role_opens_table(&self, ctx: &AuthzContext<'_>, table: &str) -> bool {
         self.role_permits(ctx.effective_role, "select")
             && (self.iam_authorization_enabled()
@@ -6303,12 +5521,6 @@ impl AuthStore {
                     .is_ok())
     }
 
-    // -----------------------------------------------------------------
-    // PolicyEnforcementMode (#712)
-    // -----------------------------------------------------------------
-
-    /// Read the active enforcement mode. Cheap (a single `RwLock` read);
-    /// safe to call on the hot path.
     pub fn enforcement_mode(&self) -> PolicyEnforcementMode {
         *self
             .enforcement_mode
@@ -6316,18 +5528,12 @@ impl AuthStore {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Overwrite the active enforcement mode and persist it to the
-    /// vault KV so the new value survives a restart. Returns the
-    /// previous value so callers logging a transition (e.g. the
-    /// boot-time loader, the S5B migration command) can record the
-    /// before/after. A mode that cannot be saved is logged and undone.
     pub fn set_enforcement_mode(&self, mode: PolicyEnforcementMode) -> PolicyEnforcementMode {
         let previous = self.enforcement_mode();
         let _ = self.try_set_enforcement_mode(mode);
         previous
     }
 
-    /// Change the enforcement mode, or keep the old one if it cannot be saved.
     pub fn try_set_enforcement_mode(&self, mode: PolicyEnforcementMode) -> Result<(), AuthError> {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -6339,11 +5545,6 @@ impl AuthStore {
         self.persist_to_vault()
     }
 
-    /// Claim the "emit the one-time legacy-RBAC boot warning" token.
-    /// Returns `true` on the first call after construction (or after a
-    /// process restart) **iff** the active mode is `LegacyRbac`;
-    /// returns `false` on every subsequent call so the boot path can
-    /// guarantee the warning is logged at most once per boot.
     pub fn take_legacy_rbac_warn_once(&self) -> bool {
         if self.enforcement_mode() != PolicyEnforcementMode::LegacyRbac {
             return false;
@@ -6353,9 +5554,6 @@ impl AuthStore {
             .swap(true, Ordering::AcqRel)
     }
 
-    /// Evaluate a resolved table projection through the column policy
-    /// gate. Query paths should pass already-resolved column names; this
-    /// helper intentionally does not parse SQL projection syntax.
     pub fn check_column_projection_authz(
         &self,
         principal: &UserId,
@@ -6378,20 +5576,10 @@ impl AuthStore {
         }
     }
 
-    /// Drop every effective-policy cache entry. Called from execution
-    /// paths that mutate policies/attachments without knowing which
-    /// users will be affected.
     pub fn invalidate_all_iam_cache(&self) {
         self.invalidate_iam_cache(None);
     }
 
-    // -----------------------------------------------------------------
-    // IAM persistence — vault_kv backed under `red.iam.*` keys
-    // -----------------------------------------------------------------
-
-    /// Reload IAM state (policies + attachments) from the vault KV.
-    /// Replaces the legacy `rehydrate_acl` reader — pre-1.0 we drop
-    /// the old `red.acl.*` blob format entirely.
     pub fn rehydrate_iam(&self) {
         let stored_enabled = self.vault_kv_get("red.iam.enabled").map(|v| v == "true");
         let mut enabled = stored_enabled.unwrap_or(false);
@@ -6399,7 +5587,6 @@ impl AuthStore {
             let blob = self.vault_kv_get(key)?;
             crate::serde_json::from_str::<crate::serde_json::Value>(&blob).ok()
         };
-        // Policies — single JSON object keyed by id.
         let mut policies = HashMap::new();
         if let Some(val) = stored("red.iam.policies") {
             if let Some(obj) = val.as_object() {
@@ -6411,11 +5598,8 @@ impl AuthStore {
                 }
             }
         }
-        // The first administrator's policy is stored while the checks are
-        // still off, so the stored switch decides.
         enabled |= stored_enabled.is_none() && !policies.is_empty();
         *self.policies.write().unwrap_or_else(|e| e.into_inner()) = policies;
-        // User attachments.
         let mut users: HashMap<UserId, Vec<String>> = HashMap::new();
         if let Some(val) = stored("red.iam.attachments.users") {
             if let Some(obj) = val.as_object() {
@@ -6437,7 +5621,6 @@ impl AuthStore {
             .user_attachments
             .write()
             .unwrap_or_else(|e| e.into_inner()) = users;
-        // Group attachments.
         let mut groups: HashMap<String, Vec<String>> = HashMap::new();
         if let Some(val) = stored("red.iam.attachments.groups") {
             if let Some(obj) = val.as_object() {
@@ -6460,12 +5643,6 @@ impl AuthStore {
             .store(enabled, Ordering::Release);
         self.invalidate_iam_cache(None);
 
-        // #712 / S5A: load persisted enforcement mode, if any. Absence
-        // of the key means an existing install upgrading past #712 —
-        // use the lenient default.
-        // Fresh installs receive `PolicyOnly` via the bootstrap path
-        // (`mark_bootstrap_complete`) before the first restart, so this
-        // hydrate path picks it up on every subsequent boot.
         let mode = self
             .vault_kv_get(ENFORCEMENT_MODE_KEY)
             .and_then(|stored| PolicyEnforcementMode::parse(&stored));
@@ -6475,10 +5652,6 @@ impl AuthStore {
             .unwrap_or_else(|e| e.into_inner()) =
             mode.unwrap_or_else(PolicyEnforcementMode::default_existing_install);
 
-        // #712 / S5A: legacy_rbac is a transitional posture; emit one
-        // boot-time warning so operators see the migration nudge in
-        // their logs. The flag inside take_legacy_rbac_warn_once
-        // guarantees we don't spam reload cycles.
         if self.take_legacy_rbac_warn_once() {
             tracing::warn!(
                 target: "reddb::auth::enforcement_mode",
@@ -6492,10 +5665,7 @@ impl AuthStore {
         }
     }
 
-    /// Snapshot policies + attachments into the vault KV. Called
-    /// after every mutation.
     fn persist_iam_to_kv(&self) -> Result<(), AuthError> {
-        // The list and its save belong together.
         let store = self.data_store();
         let _change = lock_changes(&store);
         self.vault_kv_replace("red.iam.", self.iam_kv_entries())
@@ -6508,7 +5678,6 @@ impl AuthStore {
             "false"
         };
 
-        // Policies: `{ "<id>": <policy_json>, ... }`
         let policies_obj = {
             let map = self.policies.read().unwrap_or_else(|e| e.into_inner());
             let mut obj = crate::serde_json::Map::new();
@@ -6521,7 +5690,6 @@ impl AuthStore {
             crate::serde_json::Value::Object(obj).to_string_compact()
         };
 
-        // User attachments: `{ "<encoded_uid>": [ "<policy_id>", ... ], ... }`
         let users_obj = {
             let map = self
                 .user_attachments
@@ -6539,7 +5707,6 @@ impl AuthStore {
             crate::serde_json::Value::Object(obj).to_string_compact()
         };
 
-        // Group attachments.
         let groups_obj = {
             let map = self
                 .group_attachments
@@ -6565,7 +5732,6 @@ impl AuthStore {
     }
 }
 
-/// `verb` is `None` for a grant of every action.
 fn delegated_action_covers(
     pattern: &crate::auth::policies::ActionPattern,
     verb: Option<&str>,
@@ -6585,8 +5751,6 @@ fn delegated_action_overlaps(
     verb.is_none() || delegated_action_covers(pattern, verb)
 }
 
-/// The kind and name of a policy resource, without the tenant qualifier the
-/// evaluator adds. `None` when the pattern names another tenant.
 fn delegated_pattern_parts<'a>(
     pattern: &'a crate::auth::policies::ResourcePattern,
     tenant: Option<&str>,
@@ -6607,7 +5771,6 @@ fn delegated_pattern_parts<'a>(
     }
 }
 
-/// The kind and name a grant on `resource` allows, as its policy spells them.
 fn delegated_target(resource: &Resource) -> (String, String) {
     use crate::auth::policies::ResourcePattern;
     match grant_resource_pattern(resource) {
@@ -6620,8 +5783,6 @@ fn delegated_target(resource: &Resource) -> (String, String) {
     }
 }
 
-/// Every object the grant reaches is inside `pattern`. A `*` in the grant is
-/// compared as a plain character: only a `*` in the pattern can absorb it.
 fn delegated_resource_covers(
     pattern: &crate::auth::policies::ResourcePattern,
     resource: &Resource,
@@ -6642,7 +5803,6 @@ fn delegated_resource_covers(
         })
 }
 
-/// A `red.*` view has a second name, and a policy can use either.
 fn delegated_names(target: String) -> Vec<String> {
     match crate::runtime::view_names(&target) {
         Some((public, internal)) => vec![public.to_string(), internal.to_string()],
@@ -6650,8 +5810,6 @@ fn delegated_names(target: String) -> Vec<String> {
     }
 }
 
-/// Some object the grant reaches may be inside `pattern`. Errs on the side of
-/// an overlap.
 fn delegated_resource_overlaps(
     pattern: &crate::auth::policies::ResourcePattern,
     resource: &Resource,
@@ -6660,7 +5818,6 @@ fn delegated_resource_overlaps(
     use crate::auth::policies::{compile_glob, glob_matches, ResourcePattern};
     let (kind, name) = match delegated_pattern_parts(pattern, tenant) {
         Some(parts) => parts,
-        // Another tenant's object, unless the owner itself is a glob.
         None => {
             return matches!(pattern, ResourcePattern::Glob(raw)
                 if raw
@@ -6669,8 +5826,6 @@ fn delegated_resource_overlaps(
         }
     };
     let (target_kind, target) = delegated_target(resource);
-    // A table grant also reaches the collection behind the name, its columns
-    // and its keys.
     let part = target_kind == "table" && matches!(kind, "column" | "kv" | "config");
     let same =
         kind == "*" || kind == target_kind || (target_kind == "table" && kind == "collection");
@@ -6682,7 +5837,6 @@ fn delegated_resource_overlaps(
         targets.push("__red_schema_*".to_string());
     }
     targets.iter().any(|target| {
-        // The text every object the grant reaches starts with.
         let reach = match target.split_once('*') {
             Some((prefix, _)) => prefix.to_string(),
             None if part && name == target => return true,
@@ -6697,8 +5851,6 @@ fn delegated_resource_overlaps(
     })
 }
 
-/// What `ALL` stands for once a REVOKE names a part of it. `UNMASK` is never
-/// a part of `ALL`.
 const ACTIONS_OF_ALL: [Action; 8] = [
     Action::Select,
     Action::Insert,
@@ -6710,7 +5862,6 @@ const ACTIONS_OF_ALL: [Action; 8] = [
     Action::Usage,
 ];
 
-/// The actions of a grant that stay when `revoked` is taken away.
 fn actions_left(
     held: &std::collections::BTreeSet<Action>,
     revoked: &[Action],
@@ -6726,8 +5877,6 @@ fn actions_left(
     left
 }
 
-/// The synthetic policy without `actions` on `resource`, or `None` if it
-/// allows none of them. Without a statement left, it has no use any more.
 fn synthetic_grant_without(
     policy: &Policy,
     resource: &Resource,
@@ -6753,7 +5902,6 @@ fn synthetic_grant_without(
     changed.then_some(left)
 }
 
-/// [`actions_left`] for the actions of a synthetic policy.
 fn action_patterns_left(
     held: &[crate::auth::policies::ActionPattern],
     revoked: &[Action],
@@ -6814,21 +5962,6 @@ fn grant_resource_pattern(resource: &Resource) -> crate::auth::policies::Resourc
         },
     }
 }
-
-// ===========================================================================
-// ACL serialization helpers — line-oriented, human-readable so an
-// operator inspecting the vault dump can spot misconfigurations.
-//
-// Format (one record per line):
-//   GRANT|<resource>|<actions_csv>|<with_grant_option>|<tenant_or_*>|<granted_by>|<granted_at>
-//   ATTR|<valid_until>|<connection_limit>|<search_path>
-//
-// Resources are encoded as:
-//   db                          → Database
-//   schema:<name>               → Schema(name)
-//   table:<schema_or_*>:<name>  → Table { schema, table }
-//   func:<schema_or_*>:<name>   → Function { schema, name }
-// ===========================================================================
 
 fn encode_uid(uid: &UserId) -> String {
     match &uid.tenant {
@@ -6962,8 +6095,6 @@ fn decode_grants_blob(s: &str) -> Option<Vec<Grant>> {
             }
         });
         out.push(Grant {
-            // Principal field is reconstructed by the loader from the
-            // storage-key prefix; default to `Public` here.
             principal: GrantPrincipal::Public,
             resource,
             actions,
@@ -7030,15 +6161,6 @@ fn decode_attrs_blob(s: &str) -> Option<UserAttributes> {
     })
 }
 
-// ===========================================================================
-// Password hashing
-// ===========================================================================
-
-/// Derive a SCRAM-SHA-256 verifier for a fresh user / password
-/// rotation. Salt is 16 random bytes; iter is the engine default
-/// (`scram::DEFAULT_ITER`). Stored alongside the Argon2 password
-/// hash so HTTP login + v2 SCRAM can both authenticate the same
-/// user.
 fn make_scram_verifier(password: &str) -> crate::auth::scram::ScramVerifier {
     let salt = random_bytes(16);
     crate::auth::scram::ScramVerifier::from_password(
@@ -7048,10 +6170,6 @@ fn make_scram_verifier(password: &str) -> crate::auth::scram::ScramVerifier {
     )
 }
 
-/// Argon2id cost parameters for password hashing, at the OWASP floor
-/// (19 MiB, t=2, p=1). The previous in-tree KDF ran at 4 MiB / t=3, which
-/// is below that floor; the parameters are encoded in the PHC string so
-/// they can be raised again without another format change.
 const PASSWORD_M_COST_KIB: u32 = 19 * 1024;
 const PASSWORD_T_COST: u32 = 2;
 const PASSWORD_P_COST: u32 = 1;
@@ -7059,9 +6177,7 @@ const PASSWORD_TAG_LEN: usize = 32;
 
 static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
 
-/// Longest username a password login accepts.
 pub(crate) const MAX_LOGIN_USERNAME_BYTES: usize = 256;
-/// Longest tenant id a password login accepts.
 pub(crate) const MAX_LOGIN_TENANT_BYTES: usize = 128;
 
 fn dummy_password_hash() -> &'static str {
@@ -7081,37 +6197,18 @@ fn password_hasher() -> argon2::Argon2<'static> {
     argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
 }
 
-/// Hash a password with Argon2id (RFC 9106) via the RustCrypto `argon2`
-/// crate, encoded as a PHC string:
-/// `$argon2id$v=19$m=19456,t=2,p=1$<salt_b64>$<hash_b64>`.
-///
-/// The previous in-tree implementation was not RFC 9106 — its `G` mixing
-/// function added the block indices where the specification calls for the
-/// `2·lo32(a)·lo32(b)` term, and its compression function was ad hoc — so
-/// its memory-hardness was unknown. Hashes in the old
-/// `argon2id$<salt_hex>$<hash_hex>` form still verify (see
-/// [`verify_password`]) and are transparently upgraded on the owner's next
-/// successful login.
 pub(crate) fn hash_password(password: &str) -> String {
     use argon2::PasswordHasher;
-    // The salt comes from the OS CSPRNG inside the hasher and, like
-    // `random_bytes`, fails closed rather than degrading.
     password_hasher()
         .hash_password(password.as_bytes())
         .expect("Argon2id hashing cannot fail for valid parameters and a working CSPRNG")
         .to_string()
 }
 
-/// Whether `stored_hash` was produced by the retired in-tree KDF and should
-/// be re-hashed the next time its owner authenticates.
 pub(crate) fn password_hash_needs_upgrade(stored_hash: &str) -> bool {
     stored_hash.starts_with("argon2id$")
 }
 
-/// Verify a password against either encoding: the current PHC string, or a
-/// legacy `argon2id$<salt_hex>$<hash_hex>` produced by the retired in-tree
-/// KDF. Legacy hashes stay verifiable so an upgrade does not lock every
-/// account out; [`password_hash_needs_upgrade`] drives the rehash.
 pub(crate) fn verify_password(password: &str, stored_hash: &str) -> bool {
     if let Some(rest) = stored_hash.strip_prefix("argon2id$") {
         return verify_legacy_password(password, rest);
@@ -7125,8 +6222,6 @@ pub(crate) fn verify_password(password: &str, stored_hash: &str) -> bool {
         .is_ok()
 }
 
-/// Verify against the retired in-tree KDF, whose stored form is
-/// `<salt_hex>$<hash_hex>` (the `argon2id$` prefix is already stripped).
 fn verify_legacy_password(password: &str, salt_and_hash: &str) -> bool {
     let Some((salt_hex, hash_hex)) = salt_and_hash.split_once('$') else {
         return false;
@@ -7138,14 +6233,9 @@ fn verify_legacy_password(password: &str, salt_and_hash: &str) -> bool {
     constant_time_eq(&computed, &expected)
 }
 
-/// Constant-time byte comparison — one implementation for the crate.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     crate::crypto::constant_time_eq(a, b)
 }
-
-// ===========================================================================
-// Token generation
-// ===========================================================================
 
 fn generate_session_token() -> String {
     format!("rs_{}", hex::encode(random_bytes(32)))
@@ -7155,27 +6245,19 @@ fn generate_api_key() -> String {
     format!("rk_{}", hex::encode(random_bytes(32)))
 }
 
-/// Generate `n` random bytes and return as a hex string.
 fn random_hex(n: usize) -> String {
     hex::encode(random_bytes(n))
 }
 
-/// Generate `n` cryptographically random bytes using the OS CSPRNG,
-/// then mix with SHA-256 for domain separation.
 pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n.max(32)];
-    // Fail closed: these bytes become session tokens, API keys, salts and
-    // AES-GCM nonces. A predictable fallback (the old time-derived seed)
-    // is strictly worse than refusing the operation.
     if let Err(err) = os_random::fill_bytes(&mut buf) {
         panic!("OS CSPRNG unavailable; refusing to generate credential material: {err}");
     }
-    // SHA-256 mix to ensure uniform distribution.
     let digest = sha256(&buf);
     if n <= 32 {
         digest[..n].to_vec()
     } else {
-        // Chain SHA-256 for longer outputs (unusual but supported).
         let mut out = Vec::with_capacity(n);
         let mut prev = digest;
         while out.len() < n {
@@ -7186,19 +6268,10 @@ pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
     }
 }
 
-// ===========================================================================
-// Helpers
-// ===========================================================================
-
 fn lock_err<T>(_: T) -> AuthError {
     AuthError::Internal("lock poisoned".to_string())
 }
 
-// ===========================================================================
-// Tests
-// ===========================================================================
-
-/// Everything that must end the open connections of `alice`.
 #[cfg(test)]
 pub(crate) const LOGIN_ENDINGS: [(&str, fn(&AuthStore)); 6] = [
     ("deleted", |store| store.delete_user("alice").unwrap()),
@@ -7233,8 +6306,6 @@ mod tests {
 
     type Hook = (&'static str, Box<dyn FnOnce()>);
     thread_local! {
-        /// Runs once, after this thread has read the rights of that kind and
-        /// before a cache gets them.
         static RIGHTS_WERE_READ: std::cell::RefCell<Option<Hook>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -7249,8 +6320,6 @@ mod tests {
         }
     }
 
-    /// Runs `ask` once with `change` on another thread, started when `ask` has
-    /// read the rights. Returns when both are done.
     fn change_while_asking(
         kind: &'static str,
         change: impl FnOnce() + Send + 'static,
@@ -7263,7 +6332,6 @@ mod tests {
                 change();
                 let _ = done.send(());
             });
-            // The change may have to wait for `ask`.
             let _ = changed.recv_timeout(std::time::Duration::from_millis(300));
             started.send(changing).unwrap();
         };
@@ -7273,7 +6341,6 @@ mod tests {
         changing.join().unwrap();
     }
 
-    /// A store in which ann may read `orders` by a grant and by a policy.
     struct AnnReadsOrders(Arc<AuthStore>);
 
     impl AnnReadsOrders {
@@ -7282,7 +6349,6 @@ mod tests {
             store
                 .create_user("ann", "made-up pass", Role::Read)
                 .unwrap();
-            // With a grant for somebody, the role alone gives nothing.
             for user in ["bob", "ann"] {
                 let user = GrantPrincipal::User(UserId::platform(user));
                 let (root, orders) = (UserId::platform("root"), Self::orders());
@@ -7332,7 +6398,6 @@ mod tests {
             !self.0.effective_policies(&Self::ann()).is_empty()
         }
 
-        /// `has` is true while `change` comes, and false after it.
         fn loses(
             &self,
             kind: &'static str,
@@ -7360,7 +6425,6 @@ mod tests {
             .unwrap();
     }
 
-    /// What a replica does with a vault in which ann has no rights any more.
     fn read_rights_without_ann(store: &AuthStore) {
         let grants = format!("red.acl.grants.{}", encode_uid(&AnnReadsOrders::ann()));
         let without_ann = |entries: Vec<(String, String)>| {
@@ -7452,7 +6516,6 @@ mod tests {
 
         let users = store.list_users();
         assert_eq!(users.len(), 2);
-        // Password hashes should be redacted.
         for u in &users {
             assert!(u.password_hash.is_empty());
         }
@@ -7534,7 +6597,6 @@ mod tests {
         assert_eq!(stored.key, api_key_credential_id(&key.key));
 
         assert!(store.validate_token(&key.key).is_some());
-        // Expire the same stored key without racing the wall clock.
         {
             let mut users = store.users.write().unwrap();
             users.get_mut(&owner).unwrap().api_keys[0].expires_at = Some(0);
@@ -7544,7 +6606,6 @@ mod tests {
             "an expired key must not validate"
         );
 
-        // Revocation accepts the stored id as well as the secret.
         store.revoke_api_key(&stored.key).unwrap();
         assert!(store.revoke_api_key(&key.key).is_err());
     }
@@ -7565,7 +6626,6 @@ mod tests {
             )
             .expect_err("a tenant admin must not touch another tenant's grants");
         assert!(err.to_string().contains("cross-tenant"), "{err}");
-        // Platform admin may.
         store
             .revoke(
                 &UserId::from_parts(None, "platform"),
@@ -7607,7 +6667,6 @@ mod tests {
                 .is_ok()
         };
         assert!(!select("acme_catalog"));
-        // An allowed check fills the cache for this user.
         assert!(select("orders") && select("orders"));
         assert!(!select("acme_catalog"), "another tenant's PUBLIC grant");
     }
@@ -7738,9 +6797,7 @@ mod tests {
 
         store.change_password("alice", "old", "new").unwrap();
 
-        // Old password should fail.
         assert!(store.authenticate("alice", "old").is_err());
-        // New password should succeed.
         assert!(store.authenticate("alice", "new").is_ok());
     }
 
@@ -7752,12 +6809,10 @@ mod tests {
 
         store.change_role("alice", Role::Read).unwrap();
 
-        // User's role should be Read now.
         let users = store.list_users();
         let alice = users.iter().find(|u| u.username == "alice").unwrap();
         assert_eq!(alice.role, Role::Read);
 
-        // API keys should have been downgraded.
         assert_eq!(alice.api_keys[0].role, Role::Read);
     }
 
@@ -7776,9 +6831,6 @@ mod tests {
         let key = store
             .create_api_key("system", "rotation", Role::Read)
             .unwrap();
-        // The account is disabled at this point: every credential it owns
-        // must stop validating, API keys included (they used to be resolved
-        // straight from the index without consulting the user record).
         assert!(store.validate_token(&key.key).is_none());
         store.set_user_enabled(&uid, true).unwrap();
         assert!(store.validate_token(&key.key).is_some());
@@ -7950,7 +7002,6 @@ mod tests {
             AuthStore::with_vault_passphrase(config, Arc::clone(&pager), "test-passphrase")
                 .expect("vault store")
         };
-        // The first admin, and a user with the same name in a tenant.
         let ann = UserId::platform("ann");
         let other_ann = UserId::from_parts(Some("acme"), "ann");
         let rights = |store: &AuthStore, user: &UserId| {
@@ -8013,10 +7064,6 @@ mod tests {
 
     #[test]
     fn test_password_hash_format() {
-        // PHC string: `$argon2id$v=19$m=19456,t=2,p=1$<salt_b64>$<hash_b64>`.
-        // Encoding the parameters is what lets the cost be raised later
-        // without another format change — the retired in-tree form stored
-        // only salt and tag, so its 4 MiB / t=3 cost was frozen.
         let hash = hash_password("test");
         assert!(
             hash.starts_with("$argon2id$v=19$"),
@@ -8038,9 +7085,6 @@ mod tests {
 
     #[test]
     fn legacy_password_hashes_still_verify_and_upgrade_on_login() {
-        // Records written by the retired in-tree KDF must keep verifying —
-        // otherwise the upgrade locks every existing account out — and must
-        // be re-hashed with the real KDF once the plaintext is in hand.
         let legacy = {
             let salt = random_bytes(16);
             let hash = derive_key(b"hunter2", &salt, &auth_argon2_params());
@@ -8095,27 +7139,22 @@ mod tests {
         assert!(store.needs_bootstrap());
         assert!(!store.is_bootstrapped());
 
-        // First bootstrap succeeds
         let result = store.bootstrap("admin", "secret");
         assert!(result.is_ok());
         let br = result.unwrap();
         assert_eq!(br.user.username, "admin");
         assert_eq!(br.user.role, Role::Admin);
         assert!(br.api_key.key.starts_with("rk_"));
-        // No vault configured, so no certificate.
         assert!(br.certificate.is_none());
 
-        // Sealed now
         assert!(!store.needs_bootstrap());
         assert!(store.is_bootstrapped());
 
-        // Second bootstrap fails -- sealed permanently
         let result = store.bootstrap("admin2", "secret2");
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("sealed permanently"));
 
-        // Only 1 user exists (the first one)
         assert_eq!(store.list_users().len(), 1);
         assert_eq!(store.list_users()[0].username, "admin");
     }
@@ -8262,7 +7301,6 @@ mod tests {
         ends(with_key.account()).await;
         assert!(!without_key.account().ended());
 
-        // Set while the connection is open, then moved, then removed.
         expire_user_at(Some(soon()));
         ends(without_key.account()).await;
         expire_user_at(Some(now_ms() + 60_000));
@@ -8304,8 +7342,6 @@ mod tests {
             .create_api_key("reader", "current", Role::Read)
             .expect("current key");
 
-        // The save after a revoke reads the users again, so it must not run
-        // under the users lock. A thread keeps a hang from blocking the suite.
         let (done, finished) = std::sync::mpsc::channel();
         let (revoking, key) = (Arc::clone(&store), revoked.key.clone());
         std::thread::spawn(move || {
@@ -8326,17 +7362,10 @@ mod tests {
     fn test_bootstrap_after_manual_user_creation() {
         let store = AuthStore::new(test_config());
 
-        // Create a user manually first
         store.create_user("existing", "pass", Role::Read).unwrap();
 
-        // Bootstrap sees the seal hasn't been set but users exist
-        // The atomic seal fires first, then the users check catches it
-        assert!(!store.needs_bootstrap()); // users exist → false
+        assert!(!store.needs_bootstrap());
     }
-
-    // ---------------------------------------------------------------
-    // Tenant scoping
-    // ---------------------------------------------------------------
 
     #[test]
     fn test_same_username_two_tenants_distinct() {
@@ -8348,11 +7377,9 @@ mod tests {
             .create_user_in_tenant(Some("globex"), "alice", "pw-globex", Role::Read)
             .unwrap();
 
-        // Two distinct users.
         let users = store.list_users();
         assert_eq!(users.len(), 2);
 
-        // Each verifies its own password under its own tenant.
         assert!(store
             .authenticate_in_tenant(Some("acme"), "alice", "pw-acme")
             .is_ok());
@@ -8360,7 +7387,6 @@ mod tests {
             .authenticate_in_tenant(Some("globex"), "alice", "pw-globex")
             .is_ok());
 
-        // Cross-tenant credentials are rejected.
         assert!(store
             .authenticate_in_tenant(Some("acme"), "alice", "pw-globex")
             .is_err());
@@ -8405,15 +7431,12 @@ mod tests {
             .create_user_in_tenant(Some("acme"), "admin", "pw", Role::Admin)
             .unwrap();
 
-        // The global helper picks the platform-tenant user only.
         let v = store.lookup_scram_verifier_global("admin");
         assert!(v.is_some());
 
-        // The tenant-scoped user has its own verifier.
         let v_acme = store.lookup_scram_verifier(&UserId::scoped("acme", "admin"));
         assert!(v_acme.is_some());
 
-        // The two verifiers carry independent salts.
         assert_ne!(v.unwrap().salt, v_acme.unwrap().salt);
     }
 
@@ -8429,11 +7452,9 @@ mod tests {
 
         store.delete_user_in_tenant(Some("acme"), "alice").unwrap();
 
-        // Globex still alive.
         assert!(store
             .authenticate_in_tenant(Some("globex"), "alice", "pw")
             .is_ok());
-        // Acme gone.
         assert!(store
             .authenticate_in_tenant(Some("acme"), "alice", "pw")
             .is_err());
@@ -8444,10 +7465,6 @@ mod tests {
         assert_eq!(UserId::platform("admin").to_string(), "admin");
         assert_eq!(UserId::scoped("acme", "alice").to_string(), "acme/alice");
     }
-
-    // -----------------------------------------------------------------
-    // PolicyEnforcementMode wiring (#712 / S5A)
-    // -----------------------------------------------------------------
 
     fn enforcement_eval_ctx(role: Role) -> EvalContext {
         EvalContext {
@@ -8461,9 +7478,6 @@ mod tests {
         }
     }
 
-    /// Helper: install a single unrelated allow policy so the IAM
-    /// path is the authoritative one — without any installed policy
-    /// the auth flow short-circuits before we ever consult the mode.
     fn install_unrelated_policy(store: &AuthStore) {
         store
             .put_policy(
@@ -8477,10 +7491,6 @@ mod tests {
 
     #[test]
     fn enforcement_mode_default_for_new_store_is_legacy_rbac() {
-        // Pre-bootstrap construction = "existing install" path.
-        // Defaulting to LegacyRbac preserves pre-#712 behaviour on
-        // upgrade so an operator that has not yet attached IAM
-        // policies does not lose access after the upgrade.
         let store = AuthStore::new(test_config());
         assert_eq!(store.enforcement_mode(), PolicyEnforcementMode::LegacyRbac);
     }
@@ -8497,9 +7507,6 @@ mod tests {
 
     #[test]
     fn policy_only_mode_treats_no_matching_policy_as_deny() {
-        // Acceptance #2: in `policy_only` mode a principal with no
-        // matching policy is denied even when the action's role
-        // floor would otherwise have allowed it.
         let store = AuthStore::new(test_config());
         store.create_user("alice", "p", Role::Admin).unwrap();
         let uid = UserId::platform("alice");
@@ -8507,8 +7514,6 @@ mod tests {
         store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
 
         let resource = ResourceRef::new("table", "public.t");
-        // Even Role::Admin is denied — DefaultDeny is the deciding
-        // signal in `policy_only`, regardless of role.
         assert!(!store.check_policy_authz_with_role(
             &uid,
             "select",
@@ -8520,10 +7525,6 @@ mod tests {
 
     #[test]
     fn legacy_rbac_mode_falls_back_to_role_decision() {
-        // Acceptance #3: in `legacy_rbac` mode the same principal
-        // falls through to the role-based decision. `select` requires
-        // only `Read`, so all three roles satisfy it; a write verb
-        // requires `Write`, so `Read` does not.
         let store = AuthStore::new(test_config());
         store.create_user("alice", "p", Role::Read).unwrap();
         let uid = UserId::platform("alice");
@@ -8531,7 +7532,6 @@ mod tests {
         store.set_enforcement_mode(PolicyEnforcementMode::LegacyRbac);
 
         let table = ResourceRef::new("table", "public.t");
-        // Read role + select action: allowed via the legacy fallback.
         assert!(store.check_policy_authz_with_role(
             &uid,
             "select",
@@ -8539,7 +7539,6 @@ mod tests {
             &enforcement_eval_ctx(Role::Read),
             Role::Read,
         ));
-        // Read role + insert action: legacy decision says no.
         assert!(!store.check_policy_authz_with_role(
             &uid,
             "insert",
@@ -8547,7 +7546,6 @@ mod tests {
             &enforcement_eval_ctx(Role::Read),
             Role::Read,
         ));
-        // Admin role + insert action: legacy decision says yes.
         assert!(store.check_policy_authz_with_role(
             &uid,
             "insert",
@@ -8559,9 +7557,6 @@ mod tests {
 
     #[test]
     fn explicit_deny_wins_irrespective_of_mode_or_role() {
-        // Even in `legacy_rbac` with an Admin role, an explicit
-        // matching Deny statement always denies. The mode only
-        // influences the `DefaultDeny` arm, never an explicit one.
         let store = AuthStore::new(test_config());
         store.create_user("alice", "p", Role::Admin).unwrap();
         let uid = UserId::platform("alice");
@@ -8598,9 +7593,6 @@ mod tests {
 
     #[test]
     fn explicit_allow_wins_irrespective_of_mode_or_role() {
-        // Symmetric guarantee: an explicit Allow is honoured even in
-        // `policy_only` mode for a role that the legacy fallback
-        // would have rejected (Read role + admin-tier action).
         let store = AuthStore::new(test_config());
         store.create_user("alice", "p", Role::Read).unwrap();
         let uid = UserId::platform("alice");
@@ -8630,10 +7622,7 @@ mod tests {
     #[test]
     fn take_legacy_rbac_warn_once_is_at_most_once_per_boot() {
         let store = AuthStore::new(test_config());
-        // Default mode = LegacyRbac, so the first call wins the token.
         assert!(store.take_legacy_rbac_warn_once());
-        // Every subsequent call is a no-op for the lifetime of this
-        // process / AuthStore — that is the "once per boot" guarantee.
         for _ in 0..3 {
             assert!(!store.take_legacy_rbac_warn_once());
         }
@@ -8641,18 +7630,9 @@ mod tests {
 
     #[test]
     fn take_legacy_rbac_warn_once_is_silent_under_policy_only() {
-        // Acceptance #5 phrases the warning as "Boot in legacy_rbac
-        // mode emits exactly one warn entry per boot" — implicitly,
-        // `policy_only` boots emit zero. The token must not be
-        // claimable when the mode is strict so the boot path stays
-        // quiet.
         let store = AuthStore::new(test_config());
         store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         assert!(!store.take_legacy_rbac_warn_once());
-        // And, importantly, switching back to LegacyRbac later does
-        // not "owe" us a warning — the token was never claimed under
-        // policy_only, so it is still available the first time the
-        // mode is legacy_rbac.
         store.set_enforcement_mode(PolicyEnforcementMode::LegacyRbac);
         assert!(store.take_legacy_rbac_warn_once());
         assert!(!store.take_legacy_rbac_warn_once());
@@ -8660,10 +7640,6 @@ mod tests {
 
     #[test]
     fn strict_check_policy_authz_ignores_enforcement_mode() {
-        // Governance APIs (managed_config, registry, managed_policy)
-        // call the strict `check_policy_authz` — it must return
-        // `false` on DefaultDeny regardless of mode so the lenient
-        // posture cannot accidentally elevate an admin-tier mutation.
         let store = AuthStore::new(test_config());
         store.create_user("alice", "p", Role::Admin).unwrap();
         let uid = UserId::platform("alice");
@@ -8694,9 +7670,6 @@ mod tests {
         let uid = UserId::platform("carol");
         store.set_user_enabled(&uid, false).unwrap();
 
-        // API keys resolved straight from the index and never consulted the
-        // user record, so a disabled (or offboarded) account kept a working
-        // credential forever.
         assert!(
             store.validate_token(&key).is_none(),
             "an API key must stop working the moment its owner is disabled"
@@ -8734,10 +7707,6 @@ mod tests {
             "a password rotation must revoke live sessions"
         );
     }
-
-    // Review of #3270: the password is verified outside the user-map lock.
-    // These run a change while a login is inside Argon2 and check that the
-    // issued credential reflects it.
 
     fn shared_store(durable: bool) -> Arc<AuthStore> {
         let store = Arc::new(AuthStore::new(test_config()));
@@ -8842,9 +7811,6 @@ mod tests {
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
     }
 
-    /// Failed-login guard wired into the store: refusals happen before the
-    /// Argon2 verification and the ledger, successes are never punished,
-    /// one ledger event per ban, and unknown accounts look like known ones.
     mod login_guard_integration {
         use super::*;
         use crate::auth::login_guard::{
@@ -8869,7 +7835,6 @@ mod tests {
             let store = AuthStore::new(test_config());
             store.create_user("alice", "right", Role::Read).unwrap();
             store.create_user("bob", "right", Role::Read).unwrap();
-            // Volume buckets off: this module tests the failure layer alone.
             store.set_login_rate_limiter(LoginRateLimiter::new(LoginRateLimitConfig {
                 principal: BucketLimit {
                     burst: 0,
@@ -8939,7 +7904,6 @@ mod tests {
             }
             assert_eq!(store.password_verification_count(), hashes, "no Argon2");
             assert_eq!(ledger.0.lock().unwrap().len(), events, "no ledger append");
-            // After the delay, the right password gets in and clears it.
             clock.advance(Duration::from_secs(1));
             login(&store, "alice", "right", src(1)).expect("delay served");
             login(&store, "alice", "right", src(1)).expect("cleared by success");
@@ -8964,7 +7928,6 @@ mod tests {
         fn source_ban_spans_accounts_and_is_audited_once() {
             let clock = ManualClock::new();
             let (store, ledger) = store_with_guard(clock.clone(), 3, 0);
-            // Password spraying: one failure per account from one source.
             for user in ["alice", "bob", "nobody"] {
                 assert!(matches!(
                     login(&store, user, "guess", src(7)),
@@ -8987,7 +7950,6 @@ mod tests {
                 .filter(|(kind, _)| kind == "auth.login_ban")
                 .count();
             assert_eq!(bans, 1, "one audit event per ban, not per refusal");
-            // Other sources and the same accounts elsewhere are unaffected.
             login(&store, "bob", "right", src(8)).expect("other source");
             clock.advance(Duration::from_secs(600));
             login(&store, "bob", "right", src(7)).expect("ban expired");
@@ -9020,16 +7982,12 @@ mod tests {
             login(&store, "alice", "right", src(1)).expect("nothing counted");
         }
 
-        /// Second round of the #3281 review, inverted: SCRAM pools are not
-        /// throttled, and attempts that end without a credential verdict
-        /// never count as failures.
         mod review_3281_delta {
             use super::*;
             use crate::auth::login_guard::LoginGuardCounter;
 
             const SRC: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)));
 
-            /// Trusted-source config (REDDB_AUTH_BAN_SOURCE=on, delay Auto).
             fn store(bucket_burst: u32) -> AuthStore {
                 let store = AuthStore::new(test_config());
                 store.create_user("svc", "right", Role::Read).unwrap();
@@ -9057,9 +8015,6 @@ mod tests {
                 }
             }
 
-            /// A pool of 50 SCRAM connections of one principal opening at
-            /// once, all with the right proof, is admitted whole, and keeps
-            /// being admitted: successes refund their token.
             #[test]
             fn review_scram_pool_vs_default_bucket() {
                 let store = AuthStore::new(test_config());
@@ -9073,19 +8028,15 @@ mod tests {
                         store.record_login_outcome::<()>(attempt, &Ok(()));
                     }
                 }
-                // Failed proofs are still charged.
                 let mut failures = 0;
                 while let Ok(attempt) = store.admit_scram_login(None, "svc", None) {
                     store.record_login_outcome::<()>(attempt, &Err(AuthError::InvalidCredentials));
                     failures += 1;
                 }
-                // The burst, plus whatever refilled at 1/s while looping.
                 let burst = crate::auth::login_rate_limit::DEFAULT_SCRAM_BURST;
                 assert!((burst..burst + 3).contains(&failures), "{failures}");
             }
 
-            /// A pool of 20 in flight from one trusted source with the right
-            /// password is never delayed by its own attempts.
             #[test]
             fn review_pool_refused_by_its_own_in_flight_attempts() {
                 let store = store(1000);
@@ -9095,9 +8046,6 @@ mod tests {
                 assert_eq!(pool.len(), 20);
             }
 
-            /// Attempts the volume bucket refuses release their reservation:
-            /// a client retrying with the right password is throttled by the
-            /// bucket only, never delayed by the guard.
             #[test]
             fn review_phantom_pending_from_bucket_refusals() {
                 let store = store(1);
@@ -9114,8 +8062,6 @@ mod tests {
                 assert_eq!(store.login_guard().counter(LoginGuardCounter::Failures), 0);
             }
 
-            /// Non-credential errors (expired account, CONNECTION LIMIT,
-            /// ledger outage) release the attempt, also after a real failure.
             #[test]
             fn review_phantom_pending_from_non_credential_errors() {
                 let store = store(1000);
@@ -9129,15 +8075,11 @@ mod tests {
                         Err(AuthError::Forbidden("connection limit".into()));
                     store.record_login_outcome(attempt, &outcome);
                 }
-                // Dropped attempts (an abandoned SCRAM exchange) too.
                 for _ in 0..50 {
                     drop(store.admit_scram_login(None, "svc", SRC).expect("released"));
                 }
             }
 
-            /// The reviewer's first-round burst, through the whole admission:
-            /// the first burst is bounded by the volume bucket, later ones
-            /// by the in-flight count.
             #[test]
             fn adv_parallel_burst_below_threshold_then_reset() {
                 let store = AuthStore::new(test_config());
@@ -9163,9 +8105,6 @@ mod tests {
             }
         }
 
-        /// Review of #3281: `(None, "acme/alice")` rendered like
-        /// `(Some("acme"), "alice")`, so one account's success cleared the
-        /// other's delay.
         #[test]
         fn tenant_and_platform_namesakes_never_share_guard_state() {
             let clock = ManualClock::new();
@@ -9233,8 +8172,6 @@ mod tests {
             .expect("the limit itself is accepted");
     }
 
-    /// Review of #3270: revocations that land between the login's read of
-    /// the account and its out-of-lock grant write.
     mod out_of_lock_grant_races {
         use super::*;
         use crate::storage::backend::{
@@ -9244,10 +8181,9 @@ mod tests {
         use std::path::Path;
         use std::sync::{Condvar, Mutex};
 
-        /// Parks the upload of the thread named "racing-login" until released.
         #[derive(Default)]
         struct Gate {
-            state: Mutex<(bool, bool)>, // (arrived, released)
+            state: Mutex<(bool, bool)>,
             cv: Condvar,
             full: AtomicBool,
         }
@@ -9347,17 +8283,13 @@ mod tests {
             gate.cv.notify_all();
         }
 
-        /// Disable (which revokes every durable grant) lands between the
-        /// lock release and the grant write; an admin later re-enables
-        /// without a password reset. The session minted across the disable
-        /// must not come back.
         #[test]
         fn disable_between_read_and_write_does_not_resurrect_after_enable() {
             let (store, gate, _dir) = setup();
             store.create_user("dave", "pw", Role::Write).unwrap();
             let id = UserId::from_parts(None, "dave");
             let login = park_login(&store, &gate, "dave");
-            store.set_user_enabled(&id, false).unwrap(); // revokes grants
+            store.set_user_enabled(&id, false).unwrap();
             release(&gate);
             let outcome = login.join().unwrap();
             let Ok(session) = outcome else { return };
@@ -9372,13 +8304,12 @@ mod tests {
             );
         }
 
-        /// Role demotion (revokes grants) then re-promotion.
         #[test]
         fn role_flip_between_read_and_write_does_not_resurrect_old_grant() {
             let (store, gate, _dir) = setup();
             store.create_user("erin", "pw", Role::Admin).unwrap();
             let login = park_login(&store, &gate, "erin");
-            store.change_role("erin", Role::Read).unwrap(); // revokes grants
+            store.change_role("erin", Role::Read).unwrap();
             release(&gate);
             let Ok(session) = login.join().unwrap() else {
                 return;
@@ -9394,8 +8325,6 @@ mod tests {
             );
         }
 
-        /// A login works while its file cannot be written, and everything that
-        /// ends a saved login ends this one too.
         #[test]
         fn a_login_works_while_the_disk_is_full() {
             let dir = tempfile::tempdir().unwrap();
@@ -9468,13 +8397,11 @@ mod tests {
             store.purge_expired_sessions();
             assert_eq!(unsaved(), 0);
 
-            // Another start knows only what is saved.
             let session = store.authenticate("gail", "pw").unwrap();
             assert!(works(&session));
             store.unsaved_logins.lock().grants.clear();
             assert!(!works(&session));
 
-            // There is a limit, and room again once logins have expired.
             let now = now_ms();
             let grant = SessionGrant {
                 account: None,
@@ -9493,7 +8420,6 @@ mod tests {
             store.authenticate("gail", "pw").expect("room again");
             assert_eq!(unsaved(), 1);
 
-            // With space again, logins are saved.
             full(false);
             assert!(store.unsaved_logins.lock().reported);
             let session = store.authenticate("gail", "pw").unwrap();
@@ -9504,8 +8430,6 @@ mod tests {
             store.set_user_enabled(&id, false).unwrap();
         }
 
-        /// Password change: the stamp (SCRAM salt) changes, so the late grant
-        /// stays dead. Expected to pass.
         #[test]
         fn password_change_between_read_and_write_keeps_late_grant_dead() {
             let (store, gate, _dir) = setup();

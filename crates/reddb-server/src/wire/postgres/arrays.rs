@@ -1,4 +1,3 @@
-//! PostgreSQL's one-dimensional array wire formats.
 use super::types::{pg_param_to_param_value, PgOid};
 use reddb_types::Value;
 
@@ -32,8 +31,6 @@ pub(super) fn is_text_array(values: &[Value]) -> bool {
         .all(|value| matches!(value, Value::Text(_) | Value::Null))
 }
 
-/// Infer the PostgreSQL array type OID for a homogeneous `Value::Array`.
-/// Preserves `TextArray` for empty and all-text/null arrays.
 pub(super) fn array_oid_for_values(values: &[Value]) -> Option<PgOid> {
     if is_text_array(values) {
         return Some(PgOid::TextArray);
@@ -67,8 +64,6 @@ pub(super) fn array_oid_for_values(values: &[Value]) -> Option<PgOid> {
     None
 }
 
-/// Encode a homogeneous `Value::Array` in PostgreSQL `{elem1,elem2}` text
-/// wire format (`NULL` unquoted for SQL null elements).
 pub(super) fn encode_typed_array(values: &[Value]) -> Option<Vec<u8>> {
     if is_text_array(values) {
         return Some(encode_text_array(values));
@@ -186,7 +181,6 @@ fn decode_binary_array(element_oid: u32, mut bytes: &[u8]) -> Result<Vec<Value>,
     let length =
         usize::try_from(read_i32(&mut bytes)?).map_err(|_| "negative binary array length")?;
     let _lower_bound = read_i32(&mut bytes)?;
-    // Every value needs a four-byte length, even when its value is NULL.
     if length > bytes.len() / 4 {
         return Err("truncated binary array elements".into());
     }

@@ -1,10 +1,3 @@
-//! Commit-time observable-effect invariant.
-//!
-//! ADR 0071 depends on every side channel firing only at COMMIT. These
-//! e2e checks pin the public effects that can otherwise leak from an
-//! execute-and-abort transaction: event subscriptions, queue messages,
-//! and queue-wait notifications.
-
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};

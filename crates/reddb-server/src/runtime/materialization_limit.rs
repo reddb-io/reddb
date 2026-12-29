@@ -1,48 +1,11 @@
-//! Issue #769 (PRD #759 / S10) — materialization ceiling for the
-//! aggregating executors.
-//!
-//! Scans became pull-based in S9, so they need no row ceiling. The
-//! executors that must buffer by design — aggregation (GROUP BY),
-//! sort (ORDER BY) and window functions — cannot stream, so they get
-//! an explicit cap instead: `stream.executor.max_materialized_rows`
-//! in `red.config`. When an executor's in-memory row count crosses
-//! the cap the query terminates with
-//! [`RedDBError::MaterializationLimitExceeded`] naming the executor
-//! and the live count.
-//!
-//! The limit is read fresh from `red.config` per query, so a config
-//! hot-reload affects new queries only — an in-flight query keeps the
-//! ceiling it started with (the read happens once at the materialise
-//! point, not on a back-reference). The same guard fires identically
-//! in streaming and non-streaming delivery because both share the one
-//! materialising execute path.
-
 use crate::api::{RedDBError, RedDBResult};
 use crate::RedDB;
 use reddb_types::Value;
 
-/// The single config key this guard consults.
 const CONFIG_KEY: &str = "stream.executor.max_materialized_rows";
 
-/// Default ceiling when the operator hasn't pinned one (issue #769
-/// suggested 10⁶). High enough that ordinary analytical queries never
-/// trip it, low enough that a runaway aggregation cannot exhaust
-/// process memory before it fires.
 pub(crate) const DEFAULT_MAX_MATERIALIZED_ROWS: usize = 1_000_000;
 
-/// Read `stream.executor.max_materialized_rows` from `red.config`.
-///
-/// Goes through the store's setting lookup, which finds the newest row of the
-/// key and notices a `SET CONFIG`; that is what makes a hot-reload take effect
-/// for new queries. Reading the whole collection here costs every sort,
-/// aggregation and join as much as there are settings.
-///
-/// Missing or unparseable values fall back to
-/// [`DEFAULT_MAX_MATERIALIZED_ROWS`] — bad config never terminates a
-/// query that would otherwise succeed. Physical read failures propagate rather
-/// than silently relaxing admission. A configured `0` means
-/// "explicitly unbounded" (mirrors the `RED_MAX_*` resource-limit
-/// convention) and disables the guard by returning [`usize::MAX`].
 pub(crate) fn max_materialized_rows(db: &RedDB) -> RedDBResult<usize> {
     let configured: Option<u64> = match db.store().try_get_config(CONFIG_KEY)? {
         Some(Value::Integer(v)) if v >= 0 => Some(v as u64),
@@ -53,15 +16,11 @@ pub(crate) fn max_materialized_rows(db: &RedDB) -> RedDBResult<usize> {
     };
     Ok(match configured {
         None => DEFAULT_MAX_MATERIALIZED_ROWS,
-        Some(0) => usize::MAX, // explicit unbounded
+        Some(0) => usize::MAX,
         Some(v) => v as usize,
     })
 }
 
-/// Terminate the query when `current` materialized rows have exceeded
-/// `limit`. `executor` is one of `"aggregation"`, `"sort"`,
-/// `"window"`. Pure and limit-injected so the threshold logic is unit
-/// testable without a live store.
 pub(crate) fn check(executor: &'static str, current: usize, limit: usize) -> RedDBResult<()> {
     if current > limit {
         return Err(RedDBError::MaterializationLimitExceeded {
@@ -73,9 +32,6 @@ pub(crate) fn check(executor: &'static str, current: usize, limit: usize) -> Red
     Ok(())
 }
 
-/// Read the live ceiling from `red.config` and enforce it against
-/// `current`. Convenience wrapper over [`check`] for the executor call
-/// sites that hold a `&RedDB`.
 pub(crate) fn guard(db: &RedDB, executor: &'static str, current: usize) -> RedDBResult<()> {
     check(executor, current, max_materialized_rows(db)?)
 }

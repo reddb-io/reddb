@@ -1,35 +1,11 @@
-//! Login-protection settings: one catalog for the environment and
-//! `red.config`.
-//!
-//! Every knob of the login rate limit ([`super::login_rate_limit`]), the
-//! failed-login guard ([`super::login_guard`]) and the session lifetime has a
-//! `red.config` key (`auth.login.*`, `auth.session_ttl_secs`) and an
-//! environment variable. Precedence is **environment > `red.config` >
-//! default**, and the environment is a per-key **lock**: a key set in the
-//! environment takes that value whatever `red.config` says, so a platform
-//! can pin a setting that a database admin cannot change with
-//! `SET CONFIG`. It is not a floor: the environment value wins even when
-//! `red.config` asks for stricter protection. A key set in the environment
-//! to an invalid value stays locked (at its default, never at the
-//! `red.config` value), logs an error and is reported as `env-invalid`.
-//!
-//! A `red.config` value is validated against the same bounds when it is
-//! written ([`validate`]), so an invalid value is refused at `SET CONFIG`
-//! time instead of being ignored later. [`resolve`] runs only when the
-//! configuration changes (boot, `SET CONFIG`, the HTTP config API); the
-//! login path reads the resulting in-memory snapshot and never touches
-//! storage.
-
 use reddb_types::Value;
 
 use super::login_guard::{IpCidr, LoginGuardConfig};
 use super::login_rate_limit::LoginRateLimitConfig;
 
-/// Where an effective value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingSource {
     Env,
-    /// Set in the environment to an invalid value: locked at the default.
     EnvInvalid,
     Config,
     Default,
@@ -46,44 +22,29 @@ impl SettingSource {
     }
 }
 
-/// Longest accepted duration: a year (366 days).
 pub const MAX_DURATION_SECS: u64 = 366 * 24 * 3600;
 pub const SESSION_TTL_KEY: &str = "auth.session_ttl_secs";
 pub const ENV_SESSION_TTL_SECS: &str = "REDDB_AUTH_SESSION_TTL_SECS";
-/// Session lifetime bounds: one minute to 30 days.
 pub const SESSION_TTL_MIN_SECS: u64 = 60;
 pub const SESSION_TTL_MAX_SECS: u64 = 30 * 24 * 3600;
 
-/// How a value is parsed and bounded.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
-    /// Unsigned integer within `min..=max`.
     Count { min: u64, max: u64 },
-    /// Non-negative finite rate (tokens per second); `0` disables.
     Rate,
-    /// Positive finite multiplier.
     Factor,
-    /// Whole seconds within `min..=max`.
     Secs { min: u64, max: u64 },
-    /// Whole milliseconds up to a year.
     Millis,
-    /// `on` / `off` (or `true` / `false`, `1` / `0`).
     Switch,
-    /// `auto`, `on` or `off`.
     DelayMode,
-    /// Comma- or space-separated IPv4/IPv6 networks.
     Cidrs,
 }
 
-/// One login-protection setting.
 #[derive(Debug, Clone, Copy)]
 pub struct Setting {
-    /// Canonical `red.config` key.
     pub key: &'static str,
-    /// Environment variable that overrides it.
     pub env: &'static str,
     pub kind: Kind,
-    /// Default, as it is displayed.
     pub default: &'static str,
 }
 
@@ -99,8 +60,6 @@ const SECS: Kind = Kind::Secs {
 use super::login_guard as g;
 use super::login_rate_limit as r;
 
-/// Every setting. The defaults mirror the constants of the two modules; a
-/// test checks that resolving them yields the built-in defaults.
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "auth.login.principal.burst",
@@ -281,14 +240,12 @@ pub const SETTINGS: &[Setting] = &[
     },
 ];
 
-/// The setting stored under `key`, if it is a login-protection key.
 pub fn setting(key: &str) -> Option<&'static Setting> {
     SETTINGS
         .iter()
         .find(|setting| setting.key.eq_ignore_ascii_case(key))
 }
 
-/// Whether writing `key` (a key or a subtree prefix) can change a setting.
 pub fn touches_settings(key: &str) -> bool {
     let key = key.trim_matches('.');
     key.is_empty()
@@ -301,7 +258,6 @@ pub fn touches_settings(key: &str) -> bool {
         })
 }
 
-/// The text of a scalar config value, or `None` for anything else.
 pub(crate) fn value_text(value: &Value) -> Option<String> {
     match value {
         Value::Text(text) => Some(text.trim().to_string()),
@@ -314,7 +270,6 @@ pub(crate) fn value_text(value: &Value) -> Option<String> {
 }
 
 impl Setting {
-    /// Check `text` against this setting's kind and bounds.
     pub fn check(&self, text: &str) -> Result<(), String> {
         let text = text.trim();
         let fail = |expected: String| {
@@ -369,11 +324,8 @@ impl Setting {
     }
 }
 
-/// Settings that look as if they turned the login on. Only an option of the
-/// server does that.
 pub(crate) const WITHOUT_EFFECT: [&str; 2] = ["auth.enabled", "auth.require_auth"];
 
-/// Whether `value` of the setting `key` asks for a login.
 pub(crate) fn asks_for_login(key: &str, value: &str) -> bool {
     WITHOUT_EFFECT
         .iter()
@@ -383,8 +335,6 @@ pub(crate) fn asks_for_login(key: &str, value: &str) -> bool {
             .any(|off| off.eq_ignore_ascii_case(value.trim()))
 }
 
-/// Validate a `red.config` write. `Ok(())` for keys that are neither
-/// login-protection settings nor one of [`WITHOUT_EFFECT`].
 pub fn validate(key: &str, value: &Value) -> Result<(), String> {
     if value_text(value).is_some_and(|text| asks_for_login(key, &text)) {
         return Err(format!(
@@ -402,7 +352,6 @@ pub fn validate(key: &str, value: &Value) -> Result<(), String> {
     }
 }
 
-/// One setting's effective value and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effective {
     pub key: &'static str,
@@ -410,7 +359,6 @@ pub struct Effective {
     pub source: SettingSource,
 }
 
-/// The configuration every component runs with, plus the per-setting view.
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub limiter: LoginRateLimitConfig,
@@ -419,11 +367,6 @@ pub struct Resolved {
     pub effective: Vec<Effective>,
 }
 
-/// Combine the environment, `red.config` and the defaults. A value that
-/// fails validation is skipped: an invalid environment variable logs an
-/// error and locks the key at its default (the operator meant to pin it, so
-/// `red.config` must not take over), and a `red.config` value written
-/// before a bound existed falls back to the default with a warning.
 pub fn resolve(
     env: impl Fn(&str) -> Option<String>,
     config: impl Fn(&str) -> Option<Value>,
@@ -524,7 +467,6 @@ fn valid_or_warn(setting: &Setting, text: &str, origin: &str) -> bool {
     }
 }
 
-/// Resolve from the process environment alone (no `red.config` yet).
 pub fn resolve_from_env(default_session_ttl_secs: u64) -> Resolved {
     resolve(
         |name| std::env::var(name).ok(),
@@ -600,7 +542,6 @@ mod tests {
             .effective
             .iter()
             .all(|e| e.source == SettingSource::Default));
-        // Every non-empty displayed default passes its own validation.
         for setting in SETTINGS.iter().filter(|s| !s.default.is_empty()) {
             setting.check(setting.default).expect(setting.key);
         }
@@ -637,7 +578,6 @@ mod tests {
 
     #[test]
     fn the_environment_locks_a_key_against_config_writes() {
-        // A platform enforces bans; a database admin tries to turn them off.
         let resolved = resolve_with(
             &[(g::ENV_SOURCE_BAN, "on"), (g::ENV_SOURCE_MAX_RETRY, "5")],
             &[
@@ -658,7 +598,6 @@ mod tests {
                 ("auth.login.ban.max_retry", Value::Integer(-1)),
             ],
         );
-        // The operator meant to pin the key: red.config must not take over.
         assert_eq!(
             resolved.limiter.principal.burst,
             r::DEFAULT_PRINCIPAL_BURST,
@@ -722,9 +661,7 @@ mod tests {
         bad(SESSION_TTL_KEY, Value::Integer(30 * 24 * 3600 + 1));
         bad("auth.login.max_keys", Value::Integer(0));
         bad("auth.login.principal.burst", Value::Null);
-        // Key case does not dodge the bounds.
         bad("AUTH.LOGIN.PRINCIPAL.BURST", Value::text("x"));
-        // Keys outside the catalog are not ours to judge.
         ok("durability.mode", Value::text("anything"));
     }
 

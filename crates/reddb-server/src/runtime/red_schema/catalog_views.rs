@@ -1,10 +1,3 @@
-//! Schema / catalog introspection `red.*` snapshot builders.
-//!
-//! Extracted from the `red_schema` dispatcher (issue #1640). Serves
-//! `red.collections`, `red.columns`, `red.describe`, `red.show_create`,
-//! `red.show_indexes`, `red.indices`, and `red.stats`, along with the
-//! DDL renderers and document-column inference that back them.
-
 use super::helpers::*;
 use super::*;
 
@@ -179,7 +172,6 @@ pub(super) fn describe_snapshot(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let collection = describe_target_collection(query)?;
     let db = runtime.db();
-    // Only the named collection: the whole catalog decodes every stored row.
     let exists = runtime
         .try_catalog_for_collections(Some(&HashSet::from([collection.clone()])), true)?
         .collections
@@ -261,7 +253,6 @@ pub(super) fn show_create_snapshot(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let collection = show_create_target_collection(query)?;
     let db = runtime.db();
-    // Only the named collection: the whole catalog decodes every stored row.
     let catalog_entry = runtime
         .try_catalog_for_collections(Some(&HashSet::from([collection.clone()])), true)?
         .collections
@@ -298,7 +289,6 @@ pub(super) fn show_create_snapshot(
         )));
     }
 
-    // An ordinary user sees neither masks nor tenancy anywhere else.
     let ddl = runtime
         .table_definition(contract, runtime.caller_is_platform_admin())?
         .to_script();
@@ -335,7 +325,6 @@ fn field_is_column(field: &FieldRef, expected: &str) -> bool {
     matches!(field, FieldRef::TableColumn { column, .. } if column == expected)
 }
 
-/// The collections a filter allows, when `column` holds their name. `None`: any.
 fn collection_name_candidates_from_filter(
     filter: &Filter,
     column: &str,
@@ -397,9 +386,6 @@ fn filter_references_column(filter: &Filter, expected: &str) -> bool {
             filter_references_column(left, expected) || filter_references_column(right, expected)
         }
         Filter::Not(inner) => filter_references_column(inner, expected),
-        // Expression trees may reference any virtual column. Keep the
-        // expensive value available until expression-level column analysis is
-        // shared with the normal table executor.
         Filter::CompareExpr { .. } => true,
     }
 }
@@ -412,8 +398,6 @@ fn collections_query_needs_column(query: &TableQuery, name: &str) -> bool {
                 Projection::All => true,
                 Projection::Column(column) | Projection::Alias(column, _) => column == name,
                 Projection::Field(field, _) => field_is_column(field, name),
-                // Functions, expressions, and windows may contain nested field
-                // references. Be conservative rather than returning a wrong row.
                 Projection::Function(_, _)
                 | Projection::Expression(_, _)
                 | Projection::Window { .. } => true,
@@ -572,8 +556,6 @@ pub(super) fn collections_snapshot(
             let entities = if !needs_entities {
                 Value::Null
             } else if runtime.is_rls_enabled(&collection.name) {
-                // The catalog's stored total includes every tenant. Use the same
-                // authorized aggregate and statement snapshot as a direct read.
                 scoped_entity_count(runtime, &collection.name)?
             } else {
                 Value::UnsignedInteger(collection.entities as u64)
@@ -625,7 +607,6 @@ fn scoped_entity_count(runtime: &RedDBRuntime, collection: &str) -> RedDBResult<
     let identifier = render_sql_identifier(collection);
     let query = format!("SELECT COUNT(*) AS visible_count FROM {identifier}");
     let result = runtime.execute_query(&query)?;
-    // A deny-all RLS policy can short-circuit SELECT before aggregation.
     match result
         .result
         .records
@@ -641,34 +622,13 @@ fn scoped_entity_count(runtime: &RedDBRuntime, collection: &str) -> RedDBResult<
     }
 }
 
-/// Number of most-common values surfaced per column in `red.stats`.
-/// The planner tracks up to 100; the introspection view keeps the
-/// hottest handful so the long-format `value` array stays readable.
 const STATS_MCV_LIMIT: usize = 10;
 
-/// Synthetic `collection` label carrying the process-scoped memory-budget
-/// rows in `red.stats`. The budget belongs to the process, not to any user
-/// collection, so it occupies a reserved `red.`-prefixed label rather than
-/// being repeated once per collection.
 const MEMORY_BUDGET_COLLECTION: &str = "red.memory_budget";
 const SCRUB_COLLECTION: &str = "red.scrub";
 
-/// Synthetic `collection` label carrying the process-scoped consolidation
-/// thresholds in `red.stats`. The thresholds are engine constants shared by
-/// every collection, so they get one reserved label rather than N copies.
 const CONSOLIDATION_COLLECTION: &str = "red.consolidation";
 
-/// Long-format `red.stats` profiling view (issue #1787). This is the
-/// **computed** freshness tier: every read runs an on-demand profiling
-/// scan over the target collections rather than serving a cached
-/// snapshot. Emitted rows are `(collection, entity, metric, value)`:
-///
-/// * `row_count` — one row per collection, `entity` is `NULL`.
-/// * `null_count` / `distinct_count` / `most_common_values` — one row
-///   per column, `entity` is the column name.
-///
-/// The view also carries the process-scoped memory-budget section under the
-/// `red.memory_budget` collection label — see `append_memory_budget_stats`.
 pub(super) fn stats_snapshot(
     runtime: &RedDBRuntime,
     visible_collections: Option<&std::collections::HashSet<String>>,
@@ -680,12 +640,7 @@ pub(super) fn stats_snapshot(
             .map(|name| Arc::<str>::from(*name))
             .collect::<Vec<_>>(),
     );
-    // `SHOW STATS <name>` desugars to a `collection = '<name>'` filter;
-    // scope the profiling scan to that one collection so an unfiltered
-    // `SELECT * FROM red.stats` is the only path that scans everything.
     let target = stats_target_collection(query);
-    // Process memory counters need no catalog, snapshot validation or WAL scan.
-    // In particular, reporting RAM must not materialize pending WAL payloads.
     if target.as_deref() == Some(MEMORY_BUDGET_COLLECTION) {
         let mut rows = Vec::new();
         append_memory_budget_stats(&mut rows, &schema, runtime, target.as_deref());
@@ -761,7 +716,6 @@ pub(super) fn stats_snapshot(
             "last_checkpoint_duration_ms",
             Value::UnsignedInteger(checkpoint_stats.last_checkpoint_duration_ms),
         ));
-        // The rest counts rows and names fields, labels and metrics of all rows.
         if crate::runtime::rls_injection::caller_reads_a_part(runtime, &collection.name) {
             continue;
         }
@@ -893,32 +847,6 @@ fn append_scrub_stats(
     ));
 }
 
-/// Memory-budget section of `red.stats` (ADR 0073 §1–§2, issues #1958/#1962).
-///
-/// Rows live under the `red.memory_budget` collection label:
-///
-/// * `resolved_bytes` (entity NULL) — the one budget this process runs under.
-/// * `source` (entity NULL) — which precedence tier produced it (`config`,
-///   `profile-default`, `cgroup-v2`, `cgroup-v1`, `physical-fraction`).
-/// * `share_bytes` / `used_bytes` (entity = pool name) — one pair per governed
-///   pool, in `MEMORY_POOLS` order.
-/// * `total_share_bytes` / `total_used_bytes` (entity NULL) — the shared
-///   accounting totals. `total_share_bytes` never exceeds `resolved_bytes`;
-///   that is the property the boot assertion and the share property test both
-///   guard.
-/// * enforcement counters (entity NULL) — admissions denied, pressure
-///   reclamations, bytes reclaimed under pressure, and shared-total high-water.
-///
-/// The `pool_shares` / `live_accounting` empty-array placeholders #1958 shipped
-/// are gone: the pools are real now, so the surface reports numbers rather than
-/// promising them.
-///
-/// `used_bytes` is sampled here rather than pushed by each subsystem — see
-/// `runtime::memory_accounting`. A pool over its share is visible and nothing
-/// more; admission enforcement is the next slice (ADR 0073 §4).
-///
-/// Budget rows are process-scoped, so a `SHOW STATS <collection>` scan that
-/// targets a user collection skips them entirely.
 fn append_memory_budget_stats(
     rows: &mut Vec<UnifiedRecord>,
     schema: &Arc<Vec<Arc<str>>>,
@@ -1015,12 +943,6 @@ fn append_memory_budget_stats(
     }
 }
 
-/// Consolidation thresholds (ADR 0073 §5, issue #1961).
-///
-/// The three thresholds that arm a paced sealed-segment merge. They are
-/// implementation constants shared by every collection, surfaced so an operator
-/// can see what the engine decided — read-only, and free to move between
-/// releases. Nothing here is a compatibility contract.
 fn append_consolidation_thresholds(
     rows: &mut Vec<UnifiedRecord>,
     schema: &Arc<Vec<Arc<str>>>,
@@ -1058,12 +980,6 @@ fn append_consolidation_thresholds(
     ));
 }
 
-/// Per-collection consolidation counters (ADR 0073 §5, issue #1961).
-///
-/// Consolidation is the budget's reclamation tool, so what it reclaimed is part
-/// of the memory story: these counters describe the logical reduction from
-/// source segments to merged storage. Readers may still retain the old sources;
-/// the live arena sample determines memory available to admission.
 fn append_consolidation_stats(
     rows: &mut Vec<UnifiedRecord>,
     schema: &Arc<Vec<Arc<str>>>,
@@ -1146,8 +1062,6 @@ fn append_table_stats(
     Ok(())
 }
 
-/// Legacy positional records get names from the collection schema without
-/// cloning their payloads. Explicit per-row names remain authoritative.
 fn stats_row_field<'a>(
     row: &'a crate::storage::unified::entity::RowData,
     columns: Option<&[String]>,
@@ -1219,8 +1133,6 @@ fn append_document_stats(
         "row_count",
         Value::UnsignedInteger(row_count as u64),
     ));
-    // Decoded document fields live for just one row, never alongside a
-    // materialized copy of every document in the collection.
     let field_names: Vec<String> = field_names.into_iter().collect();
     let columns = crate::storage::query::planner::stats_catalog::analyze_columns(
         &manager,
@@ -1542,7 +1454,6 @@ fn append_queue_stats(
             return true;
         };
         message_count += 1;
-        // The first delivery is counted on the delivery record, not the message.
         let attempts = recorded_attempts
             .get(&entity.id.raw())
             .map_or(0, |recorded| *recorded)
@@ -1761,9 +1672,6 @@ fn timeseries_series_key(metric: &str, tags: &std::collections::HashMap<String, 
     key
 }
 
-/// Extract the single collection targeted by a `collection = '<name>'`
-/// equality filter (as produced by `SHOW STATS <name>`). Returns `None`
-/// for any other shape so the caller profiles every visible row table.
 fn stats_target_collection(query: &TableQuery) -> Option<String> {
     match effective_table_filter(query).as_ref() {
         Some(Filter::Compare {
@@ -1801,7 +1709,6 @@ pub(super) fn columns_snapshot(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let db = runtime.db();
     let mut records = Vec::new();
-    // Don't read the documents of collections that the query leaves out anyway.
     let wanted = query
         .and_then(effective_table_filter)
         .and_then(|filter| collection_name_candidates_from_filter(&filter, "collection"));
@@ -1924,9 +1831,6 @@ struct InferredColumn {
     saw_null: bool,
 }
 
-/// So many of the first documents, and as many of the newest, tell which fields a
-/// collection has, besides those in memory. Drivers and `ASK` read this view
-/// often, so it must stay fast when most documents are only on disk.
 const DOCUMENTS_FOR_COLUMNS: usize = 10_000;
 
 fn infer_document_columns(
@@ -1961,12 +1865,6 @@ fn infer_document_columns(
 
         document_count += 1;
 
-        // Record every stored row field, plus the top-level fields derived
-        // from the binary document body. Post-cutover (PRD-1398) documents
-        // store the canonical document only inside the binary `body`
-        // container and no longer promote top-level columns onto the row, so
-        // schema inference must offset-read the body's top-level fields —
-        // mirroring the GET presentation derive in `named_fields_json`.
         let mut record = |name: &str, value: &Value| {
             let entry = fields.entry(name.to_string()).or_insert(InferredColumn {
                 data_type: None,
@@ -2003,8 +1901,6 @@ fn infer_document_columns(
         read <= DOCUMENTS_FOR_COLUMNS && visit(entity)
     })?;
     if read > DOCUMENTS_FOR_COLUMNS {
-        // A document that is read twice changes neither a type nor whether a
-        // field is always there.
         manager.try_for_each_newest_base_entity(DOCUMENTS_FOR_COLUMNS, usize::MAX, &mut visit)?;
         manager.for_each_entity(visit);
     }
@@ -2065,8 +1961,6 @@ mod scoped_stats_memory_tests {
         };
         observe();
         let (before, baseline) = measure_allocations(observe);
-        // Repeated bytes compress away in the native WAL. Keep this fixture
-        // deterministic while forcing a genuinely large encoded payload.
         let mut state = 0x6a09_e667_f3bc_c909u64;
         let payload: String = (0..2 * 1024 * 1024)
             .map(|_| {
@@ -2424,8 +2318,6 @@ mod scoped_collection_introspection_io_tests {
             let error = runtime.execute_query(sql).expect_err(sql).to_string();
             assert!(error.contains("COLLECTION_NOT_FOUND"), "{sql}: {error}");
         }
-        // A collection without a declared schema is still told apart from a
-        // missing one.
         for sql in [
             "SHOW CREATE TABLE unrelated_payloads",
             "DESCRIBE unrelated_payloads",

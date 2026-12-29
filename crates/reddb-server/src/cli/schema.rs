@@ -1,21 +1,14 @@
-/// Schema-driven flag parser.
-///
-/// Given a list of `FlagSchema` descriptors and a token stream from the
-/// lexer, validates flags, coerces values to the declared types, applies
-/// defaults, and collects all errors so they can be reported at once.
 use super::error::{suggest, ParseError};
 use super::token::Token;
 use super::types::{FlagSchema, FlagValue, ValueType};
 use std::collections::HashMap;
 
-/// Result of parsing tokens against a flag schema.
 pub struct SchemaResult {
     pub flags: HashMap<String, FlagValue>,
     pub positionals: Vec<String>,
     pub errors: Vec<ParseError>,
 }
 
-/// Schema-driven flag parser.
 pub struct SchemaParser {
     flags: Vec<FlagSchema>,
 }
@@ -25,13 +18,7 @@ impl SchemaParser {
         Self { flags }
     }
 
-    /// Parse tokens against the schema.
-    ///
-    /// Returns parsed flags (with defaults applied), remaining positionals,
-    /// and any validation errors. Errors are collected rather than thrown so
-    /// the caller can display all of them at once.
     pub fn parse(&self, tokens: &[Token]) -> SchemaResult {
-        // Build lookup maps keyed by long name and short char.
         let mut long_map: HashMap<&str, &FlagSchema> = HashMap::new();
         let mut short_map: HashMap<char, &FlagSchema> = HashMap::new();
 
@@ -42,10 +29,8 @@ impl SchemaParser {
             }
         }
 
-        // Collect all long names for suggestion generation.
         let all_longs: Vec<&str> = self.flags.iter().map(|f| f.long.as_str()).collect();
 
-        // Initialize flags map with defaults from schema.
         let mut flags: HashMap<String, FlagValue> = HashMap::new();
         for schema in &self.flags {
             if let Some(ref default) = schema.default {
@@ -62,8 +47,6 @@ impl SchemaParser {
         while i < tokens.len() {
             match &tokens[i] {
                 Token::LongFlag { name, value } => {
-                    // Handle --no-<name> boolean negation ONLY when no explicit
-                    // `no-<name>` flag (e.g. `--no-auth`) is declared in the schema.
                     if !long_map.contains_key(name.as_str()) {
                         if let Some(base) = name.strip_prefix("no-") {
                             if let Some(schema) = long_map.get(base) {
@@ -104,14 +87,13 @@ impl SchemaParser {
                 Token::ShortFlag { name, value } => {
                     match short_map.get(name) {
                         None => {
-                            // Build suggestions from short flags that exist.
                             let all_shorts: Vec<&str> = self
                                 .flags
                                 .iter()
                                 .filter_map(|f| f.short.as_ref())
                                 .map(|_| "")
                                 .collect();
-                            let _ = all_shorts; // short flags are single chars, suggestion not very useful
+                            let _ = all_shorts;
                             errors.push(ParseError::UnknownFlag {
                                 flag: format!("-{}", name),
                                 suggestions: vec![],
@@ -144,7 +126,6 @@ impl SchemaParser {
                             }
                             Some(schema) => {
                                 if ci < last_idx {
-                                    // All chars except the last must be boolean.
                                     if schema.expects_value {
                                         errors.push(ParseError::InvalidValue {
                       flag: format!("-{}", ch),
@@ -156,7 +137,6 @@ impl SchemaParser {
                                         store_flag(&mut flags, schema, FlagValue::Bool(true));
                                     }
                                 } else {
-                                    // Last char: may consume next positional if it expects a value.
                                     if schema.expects_value {
                                         if i + 1 < tokens.len() {
                                             if let Token::Positional(ref val) = tokens[i + 1] {
@@ -175,7 +155,7 @@ impl SchemaParser {
                                                         });
                                                     }
                                                 }
-                                                i += 1; // consume the peeked positional
+                                                i += 1;
                                             } else {
                                                 errors.push(ParseError::MissingFlagValue {
                                                     flag: format!("-{}", ch),
@@ -204,13 +184,10 @@ impl SchemaParser {
                 }
 
                 Token::EndOfOptions => {
-                    // Everything after becomes positional.
                     i += 1;
                     while i < tokens.len() {
                         match &tokens[i] {
                             Token::Positional(s) => positionals.push(s.clone()),
-                            // After EndOfOptions the tokenizer already wraps everything as Positional,
-                            // but handle other variants defensively.
                             Token::LongFlag { name, value } => {
                                 let mut repr = format!("--{}", name);
                                 if let Some(v) = value {
@@ -241,7 +218,6 @@ impl SchemaParser {
             }
         }
 
-        // Post-parse validation: required flags.
         for schema in &self.flags {
             if schema.required && !flags.contains_key(&schema.long) {
                 errors.push(ParseError::MissingRequired {
@@ -250,7 +226,6 @@ impl SchemaParser {
             }
         }
 
-        // Post-parse validation: choices.
         for schema in &self.flags {
             if let Some(ref choices) = schema.choices {
                 if let Some(val) = flags.get(&schema.long) {
@@ -273,8 +248,6 @@ impl SchemaParser {
         }
     }
 
-    /// Process a single flag (long or short) that matched a schema entry.
-    /// Handles value consumption, peek-ahead, and boolean rejection.
     fn process_flag(
         &self,
         schema: &FlagSchema,
@@ -310,7 +283,6 @@ impl SchemaParser {
                     }
                 },
                 None => {
-                    // Peek next token for the value.
                     if *i + 1 < tokens.len() {
                         if let Token::Positional(ref val) = tokens[*i + 1] {
                             match coerce_value(val, schema.value_type) {
@@ -326,7 +298,7 @@ impl SchemaParser {
                                     });
                                 }
                             }
-                            *i += 1; // consume the peeked token
+                            *i += 1;
                             return;
                         }
                     }
@@ -337,7 +309,6 @@ impl SchemaParser {
                 }
             }
         } else {
-            // Boolean flag -- must not have an inline value.
             if let Some(inline_value) = value {
                 errors.push(ParseError::InvalidValue {
                     flag: flag_display,
@@ -352,7 +323,6 @@ impl SchemaParser {
     }
 }
 
-/// Store a flag value, handling repeated-flag semantics.
 fn store_flag(flags: &mut HashMap<String, FlagValue>, schema: &FlagSchema, value: FlagValue) {
     if schema.value_type == ValueType::Count {
         let current = flags.get(&schema.long).and_then(|v| {
@@ -367,12 +337,10 @@ fn store_flag(flags: &mut HashMap<String, FlagValue>, schema: &FlagSchema, value
             FlagValue::Count(current.unwrap_or(0) + 1),
         );
     } else {
-        // Last value wins for all other types.
         flags.insert(schema.long.clone(), value);
     }
 }
 
-/// Coerce a raw string to the declared value type.
 fn coerce_value(raw: &str, value_type: ValueType) -> Result<FlagValue, String> {
     match value_type {
         ValueType::String => Ok(FlagValue::Str(raw.to_string())),
@@ -393,7 +361,6 @@ fn coerce_value(raw: &str, value_type: ValueType) -> Result<FlagValue, String> {
     }
 }
 
-/// Human-readable name for a value type (used in error messages).
 fn format_type(vt: ValueType) -> String {
     match vt {
         ValueType::String => "string".to_string(),
@@ -602,7 +569,6 @@ mod tests {
             result.flags.get("output"),
             Some(&FlagValue::Str("text".to_string()))
         );
-        // Boolean without default should not be in the map.
         assert!(!result.flags.contains_key("verbose"));
     }
 
@@ -630,7 +596,6 @@ mod tests {
 
     #[test]
     fn test_parse_mixed_realistic() {
-        // red serve --path /data --bind 0.0.0.0:6380 --role primary -vo json --no-color
         let parser = make_parser(vec![
             FlagSchema::new("path").with_short('p'),
             FlagSchema::new("bind").with_short('b'),

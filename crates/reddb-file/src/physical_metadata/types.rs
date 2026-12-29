@@ -183,25 +183,18 @@ pub struct PersistedPhysicalHypertable {
     pub default_ttl_ns: Option<u64>,
     pub chunks: Vec<PersistedPhysicalHypertableChunk>,
     pub projection_seal: Option<ProjectionSeal>,
-    /// Every stored row has its chunk in `chunks`. Versions before v1.62.26
-    /// don't write this, and their lists can miss chunks.
     pub chunks_complete: bool,
 }
 
-/// Optional verification cache for a specific sealed primary and its RDCC blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProjectionSeal {
     pub digest: [u8; 32],
     pub writer_range: Option<(u64, u64)>,
     pub sum_exact: bool,
-    /// Missing in files of older versions, which also ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_types: Option<SealedValueTypes>,
 }
 
-/// The types of the numbers behind a sealed `value` column. A block stores
-/// them all as `f64`, so a SUM over it needs this to answer with the type that
-/// a SUM over the rows has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SealedValueTypes {
@@ -314,11 +307,8 @@ pub struct PhysicalDeclaredColumnContract {
     pub sql_type: Option<PhysicalSqlTypeName>,
     pub not_null: bool,
     pub default: Option<String>,
-    /// Persisted, deterministic expression for a stored generated field.
     pub generated: Option<String>,
-    /// SQL CHECK: FALSE rejects, TRUE or NULL accepts.
     pub check: Option<String>,
-    /// Canonical dynamic PII masking specification (`email()`, `partial(...)`, etc.).
     pub masking: Option<String>,
     pub compress: Option<u8>,
     pub unique: bool,
@@ -328,7 +318,6 @@ pub struct PhysicalDeclaredColumnContract {
     pub decimal_precision: Option<u8>,
 }
 
-/// Persisted form of an `EMBED (...)` AI-policy block (issue #1271).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PhysicalAiEmbedPolicy {
     pub fields: Vec<String>,
@@ -336,9 +325,6 @@ pub struct PhysicalAiEmbedPolicy {
     pub model: String,
 }
 
-/// Persisted form of a `MODERATE (...)` AI-policy block (issue #1271).
-/// `degraded_mode` / `reject_action` are stored as their canonical
-/// lower-case tokens (`open`/`closed`, `reject`/`flag`/`redact`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PhysicalAiModeratePolicy {
     pub fields: Vec<String>,
@@ -347,14 +333,9 @@ pub struct PhysicalAiModeratePolicy {
     pub sync_gate: bool,
     pub degraded_mode: String,
     pub reject_action: String,
-    /// When true, a quarantined row that re-moderates to a reject is
-    /// hard-deleted rather than tombstoned-and-retained. Defaults to
-    /// false (audit-retaining tombstone) on sidecars written before this
-    /// field existed.
     pub hard_delete_on_reject: bool,
 }
 
-/// Persisted form of a `VISION (...)` AI-policy block (issue #1271).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PhysicalAiVisionPolicy {
     pub image_field: String,
@@ -363,9 +344,6 @@ pub struct PhysicalAiVisionPolicy {
     pub model: String,
 }
 
-/// Persisted per-collection AI policy (issue #1271). Each block is
-/// optional; the whole policy is `None` on sidecars written before the
-/// feature, so reopen is migration-safe.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PhysicalAiPolicy {
     pub embed: Option<PhysicalAiEmbedPolicy>,
@@ -379,8 +357,6 @@ pub struct PhysicalCollectionContract {
     pub description: Option<String>,
     pub description_generated: bool,
     pub declared_model: String,
-    /// Optional model-scoped profile (ADR 0087, e.g. `"ledger"` on `Table`).
-    /// Omitted on older sidecars — decode defaults to `None` (`standard`).
     pub declared_profile: Option<String>,
     pub schema_mode: String,
     pub origin: String,
@@ -390,8 +366,6 @@ pub struct PhysicalCollectionContract {
     pub default_ttl_ms: Option<u64>,
     pub vector_dimension: Option<usize>,
     pub vector_metric: Option<String>,
-    /// Optional vector index/storage strategy (ADR 0087, e.g. `"turbo"`).
-    /// Omitted on older sidecars — decode defaults to `None` (`standard`).
     pub vector_index_strategy: Option<String>,
     pub context_index_fields: Vec<String>,
     pub declared_columns: Vec<PhysicalDeclaredColumnContract>,
@@ -409,12 +383,8 @@ pub struct PhysicalCollectionContract {
     pub session_key: Option<String>,
     pub session_gap_ms: Option<u64>,
     pub retention_duration_ms: Option<u64>,
-    /// Explicit anchor for new policies. Absent on legacy policies that infer the column.
     pub retention_column: Option<String>,
     pub analytical_storage: Option<PhysicalAnalyticalStorageConfig>,
-    /// Per-collection AI policy (issue #1271). `None` on sidecars written
-    /// before the feature — decode defaults to `None` for migration
-    /// safety.
     pub graph_contract: Option<PhysicalGraphContract>,
     pub ai_policy: Option<PhysicalAiPolicy>,
 }

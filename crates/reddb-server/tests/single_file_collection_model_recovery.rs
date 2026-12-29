@@ -1,11 +1,3 @@
-//! Regression: in the Embedded + SingleFile storage profile (the default for
-//! `RedDBOptions::persistent`), a collection's declared model must survive a
-//! restart. The contracts that carry `declared_model` live only in RedDB's
-//! in-memory cache; before the fix they were never persisted, so on reopen the
-//! catalog re-inferred the model from the stored entities. A KV collection is
-//! physically stored as table rows, so it came back as a `Table` instead of
-//! `Kv` — the bug reported against 1.12.0.
-
 use reddb_server::catalog::CollectionModel;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
@@ -28,8 +20,6 @@ fn kv_collection_model_survives_single_file_restart() {
             .expect("runtime boots persistent (single-file)");
         rt.execute_query("CREATE KV sessions")
             .expect("create kv collection");
-        // Store a value so the collection holds table-row entities — exactly
-        // the shape that made recovery re-infer the model as a table.
         rt.execute_query("KV PUT sessions.token = 'abc123'")
             .expect("kv put");
 
@@ -38,7 +28,6 @@ fn kv_collection_model_survives_single_file_restart() {
             Some(CollectionModel::KV),
             "model should be Kv before restart"
         );
-        // Drop closes the runtime and flushes the single-file artifact.
     }
 
     {
@@ -52,9 +41,6 @@ fn kv_collection_model_survives_single_file_restart() {
     }
 }
 
-/// #2536 contract regression. Parent kills the writer only after acknowledged DDL
-/// and KV writes; no Drop or bootstrap checkpoint can rescue the missing catalog.
-/// This is a minimal contract fixture, not the private Hunter/RedWire reproducer.
 #[test]
 fn kv_model_and_value_survive_kill_without_bootstrap_checkpoint() {
     qualify_kv_kill(

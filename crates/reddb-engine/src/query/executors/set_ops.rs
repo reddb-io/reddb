@@ -1,52 +1,25 @@
-//! Set Operations Executor
-//!
-//! Provides UNION, INTERSECT, and EXCEPT operations for query results.
-//!
-//! # Operations
-//!
-//! - **UNION**: Combines results from two queries (with deduplication)
-//! - **UNION ALL**: Combines results without deduplication
-//! - **INTERSECT**: Returns only rows that appear in both queries
-//! - **EXCEPT**: Returns rows from the first query that don't appear in the second
-//!
-//! # Implementation
-//!
-//! Uses hash-based algorithms for O(n+m) performance where n and m are
-//! the sizes of the input result sets.
-
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 use super::super::engine::binding::{Binding, Value};
 
-/// Type of set operation
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetOpType {
-    /// Union with deduplication
     Union,
-    /// Union without deduplication
     UnionAll,
-    /// Intersection
     Intersect,
-    /// Set difference (EXCEPT)
     Except,
 }
 
-/// Statistics for set operations
 #[derive(Debug, Clone, Default)]
 pub struct SetOpStats {
-    /// Size of left input
     pub left_size: usize,
-    /// Size of right input
     pub right_size: usize,
-    /// Size of result
     pub result_size: usize,
-    /// Number of duplicates removed (for UNION)
     pub duplicates_removed: usize,
 }
 
-/// Execute a set operation on two binding vectors
 pub fn execute_set_op(
     left: Vec<Binding>,
     right: Vec<Binding>,
@@ -72,23 +45,17 @@ pub fn execute_set_op(
     (result, stats)
 }
 
-/// UNION operation
-///
-/// If deduplicate is true, removes duplicate rows (UNION DISTINCT).
-/// If deduplicate is false, keeps all rows (UNION ALL).
 pub fn set_union(
     left: Vec<Binding>,
     right: Vec<Binding>,
     deduplicate: bool,
 ) -> (Vec<Binding>, usize) {
     if !deduplicate {
-        // UNION ALL - just concatenate
         let mut result = left;
         result.extend(right);
         return (result, 0);
     }
 
-    // UNION with deduplication
     let mut seen: HashSet<u64> = HashSet::new();
     let mut result: Vec<Binding> = Vec::new();
     let mut duplicates = 0;
@@ -105,14 +72,9 @@ pub fn set_union(
     (result, duplicates)
 }
 
-/// INTERSECT operation
-///
-/// Returns only rows that appear in both left and right.
 pub fn set_intersect(left: Vec<Binding>, right: Vec<Binding>) -> Vec<Binding> {
-    // Build hash set of right side
     let right_hashes: HashSet<u64> = right.iter().map(binding_hash).collect();
 
-    // Filter left to only include those in right
     let mut seen: HashSet<u64> = HashSet::new();
     let mut result: Vec<Binding> = Vec::new();
 
@@ -126,14 +88,9 @@ pub fn set_intersect(left: Vec<Binding>, right: Vec<Binding>) -> Vec<Binding> {
     result
 }
 
-/// EXCEPT operation (set difference)
-///
-/// Returns rows from left that don't appear in right.
 pub fn set_except(left: Vec<Binding>, right: Vec<Binding>) -> Vec<Binding> {
-    // Build hash set of right side
     let right_hashes: HashSet<u64> = right.iter().map(binding_hash).collect();
 
-    // Filter left to only include those NOT in right
     let mut seen: HashSet<u64> = HashSet::new();
     let mut result: Vec<Binding> = Vec::new();
 
@@ -147,11 +104,9 @@ pub fn set_except(left: Vec<Binding>, right: Vec<Binding>) -> Vec<Binding> {
     result
 }
 
-/// Compute a deterministic hash for a binding
 fn binding_hash(binding: &Binding) -> u64 {
     let mut hasher = DefaultHasher::new();
 
-    // Get sorted keys for deterministic ordering
     let mut vars: Vec<_> = binding.all_vars();
     vars.sort_by_key(|v| v.name());
 
@@ -203,10 +158,6 @@ fn hash_value(value: &Value, hasher: &mut DefaultHasher) {
     }
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
 #[cfg(test)]
 mod tests {
     use super::super::super::engine::binding::Var;
@@ -243,8 +194,8 @@ mod tests {
         let right = vec![make_binding(&[("x", "b")]), make_binding(&[("x", "c")])];
 
         let (result, stats) = execute_set_op(left, right, SetOpType::Union);
-        assert_eq!(result.len(), 3); // a, b, c
-        assert_eq!(stats.duplicates_removed, 1); // one 'b' removed
+        assert_eq!(result.len(), 3);
+        assert_eq!(stats.duplicates_removed, 1);
     }
 
     #[test]
@@ -261,7 +212,7 @@ mod tests {
         ];
 
         let (result, stats) = execute_set_op(left, right, SetOpType::Intersect);
-        assert_eq!(result.len(), 2); // b, c
+        assert_eq!(result.len(), 2);
         assert_eq!(stats.left_size, 3);
         assert_eq!(stats.right_size, 3);
     }
@@ -276,7 +227,7 @@ mod tests {
         let right = vec![make_binding(&[("x", "b")])];
 
         let (result, stats) = execute_set_op(left, right, SetOpType::Except);
-        assert_eq!(result.len(), 2); // a, c
+        assert_eq!(result.len(), 2);
         assert_eq!(stats.left_size, 3);
         assert_eq!(stats.right_size, 1);
     }

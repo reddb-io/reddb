@@ -1,16 +1,9 @@
-//! Embedded integration tests for the ephemeral-store tracer
-//! (PRD #1785, issue #1786): fixture file → materialize → query.
-//!
-//! Exercises `RedDBRuntime::materialize_data_file` directly against an
-//! in-memory runtime, the same seam the `red` binary drives.
-
 use std::fs;
 use std::path::Path;
 
 use reddb_server::runtime::impl_ephemeral::sanitize_stem;
 use reddb_server::{RedDBRuntime, POSITIONAL_ALIAS};
 
-/// Auto-cleaning temp dir for fixture files.
 fn temp_dir(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-ephemeral-{label}-"))
@@ -27,9 +20,6 @@ fn write_fixture(dir: &Path, name: &str, contents: &str) -> std::path::PathBuf {
 #[test]
 fn csv_materializes_as_row_table_addressable_by_stem_and_alias() {
     let dir = temp_dir("csv-basic");
-    // Ages 30 and 9 discriminate numeric vs. lexical comparison: `age > 26`
-    // returns only Alice under numeric typing, but both rows if the column
-    // stayed textual ('9' > '26' lexically).
     let path = write_fixture(
         dir.path(),
         "people.csv",
@@ -43,20 +33,16 @@ fn csv_materializes_as_row_table_addressable_by_stem_and_alias() {
     assert_eq!(table.alias, POSITIONAL_ALIAS);
     assert_eq!(table.rows_imported, 2);
 
-    // Addressable by the sanitized file-stem name.
     let by_stem = rt
         .execute_query("SELECT * FROM people")
         .expect("select by stem");
     assert_eq!(by_stem.result.records.len(), 2);
 
-    // Addressable by the positional alias `t`.
     let by_alias = rt
         .execute_query("SELECT * FROM t")
         .expect("select by alias");
     assert_eq!(by_alias.result.records.len(), 2);
 
-    // Header-derived column with inferred integer type: numeric `>` keeps
-    // only the age-30 row through either name.
     let filtered_stem = rt
         .execute_query("SELECT name FROM people WHERE age > 26")
         .expect("numeric filter by stem");
@@ -67,8 +53,6 @@ fn csv_materializes_as_row_table_addressable_by_stem_and_alias() {
         .expect("numeric filter by alias");
     assert_eq!(filtered_alias.result.records.len(), 1);
 
-    // Aggregates resolve identically through the alias (regression guard:
-    // a rewrite-view alias silently dropped the aggregate).
     let count_alias = rt
         .execute_query("SELECT count(*) AS n FROM t")
         .expect("aggregate by alias");
@@ -164,7 +148,6 @@ fn file_stem_is_sanitized_into_a_collection_name() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let table = rt.materialize_data_file(&path).expect("materialize");
     assert_eq!(table.collection, "vendas_2026_v2");
-    // The sanitized name resolves; the raw stem never would.
     let rows = rt
         .execute_query("SELECT * FROM vendas_2026_v2")
         .expect("query sanitized name");
@@ -249,7 +232,6 @@ fn non_array_json_top_level_is_rejected() {
 #[test]
 fn malformed_csv_is_a_didactic_error_not_a_panic() {
     let dir = temp_dir("malformed");
-    // Unterminated quoted field: the RFC-4180 parser rejects it.
     let path = write_fixture(dir.path(), "broken.csv", "a,b\n1,\"unterminated\n");
 
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");

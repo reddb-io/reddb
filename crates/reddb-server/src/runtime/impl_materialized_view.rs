@@ -1,16 +1,3 @@
-//! Runtime materialized-view refresh and retention sweep.
-//!
-//! Extracted verbatim from `impl_core.rs` (impl_core slice 6/10, issue #1627).
-//! Houses the background-tick surface for scheduled view refresh and retention
-//! sweeps:
-//!
-//! - `materialized_view_metadata` — snapshot of every registered view's
-//!   runtime state (feeds `red.materialized_views`).
-//! - `retention_sweeper_snapshot` — snapshot of every sweeper's state
-//!   (feeds `red.retention`).
-//! - `sweep_retention_tick` — one tick of the retention sweeper.
-//! - `refresh_due_materialized_views` — claim and refresh views due for
-//!   a scheduled refresh.
 use super::continuous_materialized_view::MaterializedViewOwner;
 use super::execution_context::{
     anonymous_request_active, caller_account, capture_current_snapshot, current_auth_identity,
@@ -20,18 +7,9 @@ use super::within_clause::{FieldOverride, ScopeOverride};
 use super::*;
 
 impl RedDBRuntime {
-    /// Snapshot of every registered materialized view's runtime
-    /// state — feeds the `red.materialized_views` virtual table.
-    /// Issue #583 slice 10.
     pub fn materialized_view_metadata(
         &self,
     ) -> Vec<crate::storage::cache::result::MaterializedViewMetadata> {
-        // Issue #595 slice 9c — `current_row_count` is now scraped
-        // live from the backing collection rather than read from the
-        // cache slot. Mirrors the slice-10 invariant on
-        // `queue_pending_gauge` in #527: the live store is the source
-        // of truth, the cache slot only carries last-refresh telemetry
-        // (timing, error, refresh cadence).
         let store = self.inner.db.snapshot().store();
         let mut entries = self.inner.materialized_views.read().metadata();
         for entry in &mut entries {
@@ -42,39 +20,12 @@ impl RedDBRuntime {
         entries
     }
 
-    /// Drive scheduled refreshes for materialized views with a
-    /// `REFRESH EVERY <duration>` clause. Called from the background
-    /// scheduler thread (and from unit tests with a fake clock via
-    /// `claim_due_at`). Each invocation atomically claims the set of
-    /// due views (so two concurrent ticks never double-fire the same
-    /// view) and runs each refresh through the standard execution
-    /// path — failures are captured in `last_error` and the prior
-    /// content stays intact. Issue #583 slice 10.
-    /// Snapshot of every tracked retention sweeper state — feeds the
-    /// sweeper observability columns on `red.retention`.
     pub(crate) fn retention_sweeper_snapshot(
         &self,
     ) -> Vec<(String, crate::runtime::retention_sweeper::SweeperState)> {
         self.inner.retention_sweeper.read().snapshot()
     }
 
-    /// Drive one tick of the retention sweeper. Mutable and append-only
-    /// collections physically delete at most `batch_size` expired rows across
-    /// collections through the regular WAL path. Records the counters that
-    /// `red.retention` exposes.
-    /// Called from the background sweeper thread; safe to invoke directly
-    /// from tests with a small batch size to drain rows deterministically.
-    /// Issue #584 slice 12.
-    ///
-    /// Deletes are issued as `DELETE FROM <collection> WHERE
-    /// <ts_column> < <cutoff>` through the standard `execute_query`
-    /// chokepoint so WAL participation and snapshot guards apply
-    /// exactly as for a user-issued DELETE — replicas replay the
-    /// sweeper's deletes via the same WAL stream with no special
-    /// handling on the replication side.
-    ///
-    /// Scans inspect at most `batch_size` physical positions across
-    /// collections and resume from their previous position on the next tick.
     pub fn sweep_retention_tick(&self, batch_size: usize) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -131,8 +82,6 @@ impl RedDBRuntime {
         if !coord.local_node_owns_collection_range(collection, None) {
             return (Vec::new(), false);
         }
-        // Filter range ownership BEFORE truncating to `limit` so non-owned
-        // hot-mirror rows with earlier deadlines can never starve owned rows (`B-67`).
         let page_size = limit.clamp(64, 512);
         let mut cursor = None;
         let mut owned = Vec::with_capacity(limit.min(page_size));
@@ -384,15 +333,10 @@ impl RedDBRuntime {
             let Some(contract) = db.collection_contract(name) else {
                 continue;
             };
-            // ADR 0087: Ledger collections forbid retention deletes because
-            // removing a block breaks the cryptographic hash chain.
             if contract.is_ledger() {
                 continue;
             }
             let Some(retention_ms) = contract.retention_duration_ms else {
-                // Even without a declarative retention policy, hypertables
-                // with `HYPERTABLE_SET_TTL` expire sealed chunks in O(1) on
-                // the range owner (never on hot mirrors).
                 if db.hypertables().get(name).is_some()
                     && self.owns_collection_range_for_sweep(name)
                 {
@@ -417,9 +361,6 @@ impl RedDBRuntime {
             }
             let cutoff = super::retention_sweeper::cutoff_ms(now_ms, retention_ms);
 
-            // ADR 0087: TimeSeries / Hypertable collections drop expired sealed
-            // chunks in O(1) instead of issuing row-by-row WAL deletes. In
-            // cluster mode, only the range owner executes chunk drops.
             if db.hypertables().get(name).is_some() && self.owns_collection_range_for_sweep(name) {
                 let cutoff_ns = u64::try_from(cutoff.max(0))
                     .unwrap_or(0)
@@ -439,17 +380,11 @@ impl RedDBRuntime {
             if !self.owns_collection_range_for_sweep(name) {
                 continue;
             }
-            // Marking a row removed changes it. The collection takes a share
-            // of the next checkpoint's delta and the rest waits for the
-            // checkpoint: see `maintenance_allowance`.
             let allowance = store.maintenance_allowance(name);
             if allowance == 0 {
                 continue;
             }
 
-            // Control-event ledger and `Stream` collections are append-only and
-            // ordered by creation time, so their rows expire in id order (O(1)
-            // head-offset advance rather than scanning the live tail).
             let ledger_expired = |entity: &crate::storage::UnifiedEntity| {
                 super::control_events_retention::is_expired(entity, cutoff)
             };
@@ -482,8 +417,6 @@ impl RedDBRuntime {
                         .retention_sweeper
                         .write()
                         .record_tick(name, 0, 1, now_ms);
-                    // The failed scan may already have consumed its budget.
-                    // Retry other collections on a later tick.
                     remaining = 0;
                     self.inner
                         .retention_sweeper
@@ -492,9 +425,6 @@ impl RedDBRuntime {
                     continue;
                 }
             };
-            // ADR 0087 Cluster Invariant #2: in cluster mode, only the current
-            // range owner sweeps expired rows; hot mirrors wait for replicated
-            // deletes so clock skew never causes mirror_digest divergence.
             self.retain_owned_sweep_candidates(&store, name, &mut candidates);
             remaining -= scanned;
             if remaining == 0 && !collections.is_empty() {
@@ -511,9 +441,6 @@ impl RedDBRuntime {
                 continue;
             }
 
-            // When the scan read every candidate as expired, a statement that
-            // removes none of them is a fault. It used to go unseen: the
-            // ledger of a store kept every event.
             let submitted = candidates.len();
             let first = candidates.first().copied();
             let mutations_before = store.mutations_since_checkpoint(name);
@@ -529,8 +456,6 @@ impl RedDBRuntime {
             );
             #[cfg(target_family = "wasm")]
             let result = {
-                // Quoted like the TTL sweep so system collections such as
-                // `red.control_events` bypass the virtual `red.*` rewrite.
                 let table = quote_maintenance_identifier(name);
                 if contract.retention_column.is_some() {
                     super::retention_sweeper::with_explicit_retention_delete_candidates(
@@ -586,8 +511,6 @@ impl RedDBRuntime {
                 usize::try_from(deleted).unwrap_or(usize::MAX),
                 mutations_before,
             );
-            // What the sweeper costs and achieves was only visible through a
-            // view that scans. One line every ten minutes while it works.
             let activity = self.inner.retention_sweeper.write().note_activity(
                 name,
                 scanned,
@@ -615,11 +538,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Reclaim per-entity `WITH TTL` / `WITH EXPIRES AT` deadlines without a
-    /// metadata or collection scan. Current paged files restore the deadline
-    /// index from the resume trailer; legacy files build it in bounded ticks.
-    /// Only the primary materializes deletes, and every batch uses the regular
-    /// DELETE/WAL path.
     pub fn sweep_individual_ttl_tick(&self, batch_size: usize) -> u64 {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -663,15 +581,10 @@ impl RedDBRuntime {
             if remaining == 0 {
                 break;
             }
-            // Blob Cache owns this collection's byte counter and must delete
-            // the cache row plus its counter update in one WAL publication.
-            // The dedicated cache sweeper consumes the same persisted
-            // deadline projection without routing through SQL DELETE.
             if collection == crate::storage::cache::blob::INTERNAL_L2_COLLECTION {
                 continue;
             }
             let contract = db.collection_contract(collection);
-            // ADR 0087: Ledger collections forbid per-row TTL deletion.
             if contract.as_ref().is_some_and(|c| c.is_ledger()) {
                 continue;
             }
@@ -696,10 +609,6 @@ impl RedDBRuntime {
                     break;
                 }
             }
-            // ADR 0087 Cluster Invariant #2: only the current range owner
-            // sweeps expired entities in cluster mode; filter ownership BEFORE
-            // truncating to `remaining` so hot-mirror rows cannot starve owned
-            // rows (`B-67`).
             let (mut candidates, has_more) = self.collect_owned_expired_ttl_candidates(
                 &store, collection, &manager, now_ms, remaining,
             );
@@ -708,9 +617,6 @@ impl RedDBRuntime {
             }
             remaining = remaining.saturating_sub(candidates.len());
 
-            // ADR 0087: expiring a `GraphNode` cascades deletion to incident
-            // `GraphEdge`s in the same collection so dangling edges never
-            // accumulate.
             let mut cascade_ids = std::collections::HashSet::new();
             let is_graph = contract
                 .as_ref()
@@ -802,7 +708,6 @@ impl RedDBRuntime {
             .filter(|store| store.is_enabled())
     }
 
-    /// The owner to record for a materialized view the current caller creates.
     pub(super) fn materialized_view_owner(&self) -> RedDBResult<Option<MaterializedViewOwner>> {
         let Some(auth_store) = self.authentication_enabled() else {
             return Ok(None);
@@ -815,8 +720,6 @@ impl RedDBRuntime {
             }));
         };
         let owner = caller_account(&username);
-        // Its refreshes look the user up again: an identity this server does
-        // not store could never be refreshed.
         if !auth_store
             .get_user(owner.tenant.as_deref(), &owner.username)
             .is_some_and(|user| user.enabled)
@@ -828,8 +731,6 @@ impl RedDBRuntime {
         Ok(Some(MaterializedViewOwner::User(owner, role)))
     }
 
-    /// A view and a collection cannot share a name: `name` would mean one when
-    /// it is read and the other when it is written or dropped.
     pub(super) fn refuse_taken_view_name(&self, name: &str) -> RedDBResult<()> {
         if self
             .inner
@@ -846,7 +747,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// The other direction, for a collection that is about to be created.
     pub(crate) fn refuse_name_of_a_view(&self, name: &str) -> RedDBResult<()> {
         if self.inner.views.read().contains_key(name) {
             return Err(RedDBError::Query(format!(
@@ -856,11 +756,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// A write to a view would land in a collection that `SELECT` never shows,
-    /// or in rows that the next refresh replaces.
-    ///
-    /// An older version could store a materialized view over a table that
-    /// existed first. `SELECT` reads that table, so it stays writable.
     pub(crate) fn refuse_write_to_a_view(&self, name: &str) -> RedDBResult<()> {
         let materialized = match self.inner.views.read().get(name) {
             Some(view) => view.materialized,
@@ -885,15 +780,6 @@ impl RedDBRuntime {
         )))
     }
 
-    /// Whether the collection `name` was made for a materialized view, so that
-    /// a refresh may replace its rows and `DROP` may delete it.
-    ///
-    /// The definition of a view can name a collection that was not made for
-    /// it. That one keeps the contract it had, while one made for a view
-    /// has the contract of `ensure_materialized_view_backing`. A collection
-    /// without a contract got that one too, but it has rows from before the
-    /// contract. In doubt it is a table: a view that is not refreshed is
-    /// better than lost rows.
     pub(super) fn holds_rows_of_a_view(&self, name: &str) -> RedDBResult<bool> {
         use crate::runtime::continuous_materialized_view::view_ownership;
 
@@ -913,7 +799,6 @@ impl RedDBRuntime {
         let Some(manager) = store.get_collection(name) else {
             return Ok(true);
         };
-        // Rows record the second they were created in.
         let made_at = contract.map_or(u64::MAX, |contract| {
             u64::try_from(contract.created_at_unix_ms / 1_000).unwrap_or(u64::MAX)
         });
@@ -927,8 +812,6 @@ impl RedDBRuntime {
         Ok(!older_row)
     }
 
-    /// Whether the collection `name` still has the contract it got when it was
-    /// made for a materialized view. `ALTER TABLE` has to keep it that way.
     pub(super) fn has_contract_of_a_view(&self, name: &str) -> RedDBResult<bool> {
         use crate::runtime::continuous_materialized_view::view_ownership;
 
@@ -939,7 +822,6 @@ impl RedDBRuntime {
             && !view_ownership(db.store().as_ref(), Some(&[name]))?.is_empty())
     }
 
-    /// Make the collection of `view` again if somebody dropped it as a table.
     pub(super) fn restore_backing_of_a_view(
         &self,
         name: &str,
@@ -949,8 +831,6 @@ impl RedDBRuntime {
         if db.store().get_collection(name).is_some() && db.collection_contract_arc(name).is_some() {
             return Ok(());
         }
-        // `DROP MATERIALIZED VIEW` removes the view first and the collection
-        // after that. One made for a view that is gone would keep its name.
         self.with_locks_of(name, || -> RedDBResult<()> {
             let views = self.inner.views.read();
             let current = views.get(name);
@@ -961,11 +841,8 @@ impl RedDBRuntime {
         })
     }
 
-    /// When a view is loaded: note whether [`Self::restore_contract_of_a_view`]
-    /// has to look at it.
     pub(super) fn note_altered_view(&self, name: &str) {
         let db = self.inner.db.snapshot();
-        // Version 1 was never altered.
         let altered = !db.options().read_only
             && db.collection_contract(name).is_some_and(|mut contract| {
                 contract.table_def.take().is_some()
@@ -977,18 +854,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// In older versions any `ALTER TABLE` on a materialized view gave its
-    /// collection the contract of a table made by its first `INSERT`, and the
-    /// view was never refreshed again. Give it back the contract of a view.
-    ///
-    /// This reads the rows, so it waits for the first refresh, write or `DROP`
-    /// after a start, and does it once.
-    ///
-    /// `CREATE MATERIALIZED VIEW` saves the definition and makes the contract
-    /// right after it, so a contract from any other time is the one of a
-    /// table. The rows must be those of a refresh as well: stored without a
-    /// transaction and newer than the definition. A bulk insert can store such
-    /// rows too, so they are not enough. In doubt it stays a table.
     fn restore_contract_of_a_view(&self, name: &str) -> RedDBResult<()> {
         if self.inner.altered_views.lock().contains(name) {
             self.restore_contract_by_rows(name)?;
@@ -1004,7 +869,6 @@ impl RedDBRuntime {
         let Some(mut contract) = db.collection_contract(name) else {
             return Ok(());
         };
-        // It can have changed since the start.
         if contract.table_def.take().is_none() || !may_be_made_for_a_view(&contract) {
             return Ok(());
         }
@@ -1039,9 +903,6 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
 
-    /// Called under the view lock, before a definition is stored. The rows a
-    /// view holds are those one definition gave one owner, so they go when
-    /// either changes.
     pub(super) fn prepare_materialized_view_backing(
         &self,
         name: &str,
@@ -1070,8 +931,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// The definition a refresh runs and its owner, read together: a body
-    /// must never run with the rights of the owner of another one.
     pub(super) fn materialized_view_to_refresh(
         &self,
         name: &str,
@@ -1079,7 +938,6 @@ impl RedDBRuntime {
         Option<Arc<reddb_rql::ast::CreateViewQuery>>,
         Option<MaterializedViewOwner>,
     )> {
-        // `CREATE MATERIALIZED VIEW` writes both under this lock.
         let views = self.inner.views.hold();
         let view = views.get(name).cloned();
         let owner = if view.as_ref().is_some_and(|view| view.materialized)
@@ -1096,9 +954,6 @@ impl RedDBRuntime {
         Ok((view, owner))
     }
 
-    /// Run the body of a materialized view for a refresh. Its rows are stored
-    /// for every reader, so they are the ones its owner may read now, whoever
-    /// asks for the refresh. The scheduler has no caller at all.
     pub(super) fn run_materialized_view_body(
         &self,
         name: &str,
@@ -1138,8 +993,6 @@ impl RedDBRuntime {
                 )))
             }
         }
-        // The refreshing session's `WITHIN` and `SET LOCAL TENANT` are not
-        // the owner's.
         let scope = ScopeOverride {
             tenant: bundle
                 .tenant
@@ -1149,7 +1002,6 @@ impl RedDBRuntime {
         };
         with_snapshot_bundle(&bundle, || {
             let _scope = ScopeOverrideGuard::install(scope);
-            // A cached result would not see a grant revoked since.
             let _live = UncachedResults::enter();
             self.execute_query_expr(body.clone())
         })
@@ -1166,8 +1018,6 @@ impl RedDBRuntime {
     }
 
     pub fn refresh_due_materialized_views(&self) {
-        // A replica gets the rows of each refresh from its primary. A server
-        // that takes no writes now refreshes the views later.
         if self.write_gate().is_read_only() {
             return;
         }
@@ -1176,16 +1026,9 @@ impl RedDBRuntime {
             cache.claim_due_at(std::time::Instant::now())
         };
         for name in due {
-            // Round-trip through `execute_query` (rather than the
-            // expression-only `execute_query_expr` entry, which
-            // explicitly rejects DDL/maintenance statements). Failures
-            // are captured inside the RefreshMaterializedView handler
-            // via `record_refresh_failure`; the scheduler ignores the
-            // Result so one bad view doesn't halt the loop.
             let stmt = format!("REFRESH MATERIALIZED VIEW {}", name);
             let previous = self.materialized_view_last_error(&name);
             if let Err(error) = self.execute_query(&stmt) {
-                // Once per cause, not once per tick.
                 let error = error.to_string();
                 if previous.as_deref() != Some(error.as_str()) {
                     tracing::warn!(view = %name, %error, "scheduled materialized view refresh failed");
@@ -1195,14 +1038,12 @@ impl RedDBRuntime {
     }
 }
 
-/// Whether `contract` is like the one of `ensure_materialized_view_backing`.
 fn may_be_made_for_a_view(contract: &crate::physical::CollectionContract) -> bool {
     contract.origin == crate::physical::ContractOrigin::Implicit
         && contract.declared_model == crate::catalog::CollectionModel::TABLE
         && contract.table_def.is_none()
 }
 
-/// Why a view over a table that existed first is not refreshed.
 pub(super) fn rows_of_a_table(name: &str) -> String {
     format!(
         "materialized view {name} has the name of a collection that existed first or got rows of its own, and a refresh would replace its rows; DROP MATERIALIZED VIEW {name} removes the view and keeps the collection; to delete those rows and have the view, use DROP TABLE {name} after that and create the view again"
@@ -1343,7 +1184,6 @@ mod universal_ttl_tests {
             "unexpected error: {ret_err:?}"
         );
 
-        // Normal inserts without TTL still succeed.
         rt.execute_query("INSERT INTO audit (action) VALUES ('login')")
             .expect("ledger insert without TTL");
     }
@@ -1354,7 +1194,6 @@ mod universal_ttl_tests {
         rt.execute_query("CREATE GRAPH social")
             .expect("create graph");
 
-        // Node 'alice' expires at t=1_000_000 ms; 'bob' and 'carol' do not expire.
         rt.execute_query(
             "INSERT INTO social NODE (label, node_type) VALUES ('alice', 'Person') WITH EXPIRES AT 1000000",
         )
@@ -1364,7 +1203,6 @@ mod universal_ttl_tests {
         rt.execute_query("INSERT INTO social NODE (label, node_type) VALUES ('carol', 'Person')")
             .expect("insert carol");
 
-        // Edges: alice -> bob (must cascade), bob -> carol (must survive).
         rt.execute_query(
             "INSERT INTO social EDGE (from, to, label) VALUES ('alice', 'bob', 'KNOWS')",
         )
@@ -1374,7 +1212,6 @@ mod universal_ttl_tests {
         )
         .expect("insert edge bob->carol");
 
-        // Sweep after alice's deadline.
         let swept = rt.sweep_individual_ttl_tick_at(64, 2_000_000);
         assert_eq!(
             swept, 2,
@@ -1411,7 +1248,6 @@ mod universal_ttl_tests {
         rt.execute_query("CREATE HYPERTABLE telemetry TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'")
             .expect("create hypertable");
 
-        // Seed an old chunk (t = 1_000 ms) and a fresh chunk (t = 100_000 ms).
         let db = rt.db();
         let ht = db.hypertables();
         ht.route("telemetry", 1_000 * 1_000_000).expect("old chunk");
@@ -1419,7 +1255,6 @@ mod universal_ttl_tests {
             .expect("fresh chunk");
         assert_eq!(ht.show_chunks("telemetry").len(), 2);
 
-        // Sweep at t = 100_000 ms (cutoff = 95_000 ms): old chunk drops in O(1).
         rt.sweep_retention_tick_at(64, 100_000);
         assert_eq!(ht.show_chunks("telemetry").len(), 1);
         let state = rt.inner.retention_sweeper.read().get("telemetry");
@@ -1580,7 +1415,6 @@ mod universal_ttl_tests {
             shard_column: "key".to_string(),
             shard_key_mode: "hash".to_string(),
             ranges: vec![
-                // Range 1: owned by node-2, node-1 is hot mirror.
                 WireRangeOwnership {
                     collection: "starve_kv".to_string(),
                     range_id: 1,
@@ -1593,7 +1427,6 @@ mod universal_ttl_tests {
                     catalog_version: 1,
                     shard_key_mode: "hash".to_string(),
                 },
-                // Range 2: owned by node-1, node-2 is hot mirror.
                 WireRangeOwnership {
                     collection: "starve_kv".to_string(),
                     range_id: 2,
@@ -1616,8 +1449,6 @@ mod universal_ttl_tests {
         cp_log.commit_entry(&entry).expect("commit");
         coordinator.sync_from_control_log(&cp_log);
 
-        // Seed 80 mirror-owned keys with earlier deadlines (t=1_000..1_080) and
-        // 5 locally-owned keys with later deadlines (t=2_000..2_005).
         let mut mirror_keys = Vec::new();
         let mut owned_keys = Vec::new();
         for idx in 0..400 {
@@ -1665,9 +1496,6 @@ mod universal_ttl_tests {
             store.set_metadata("starve_kv", id, meta).expect("set meta");
         }
 
-        // Single tick with batch_size = 8 (far smaller than the 80 preceding mirror rows)
-        // must sweep all 5 owned rows without being starved by mirror deadlines, while
-        // leaving all 80 mirror rows physically untouched.
         let swept = rt.sweep_individual_ttl_tick_at(8, 5_000);
         assert_eq!(swept, 5, "all 5 owned rows must be swept in one tick");
         let manager = store.get_collection("starve_kv").expect("manager");
@@ -1702,9 +1530,6 @@ mod universal_ttl_tests {
             .map(|i| dir.path().join(format!("{}.rdb", node_ids[i])))
             .collect();
 
-        // Run the live 3-node gRPC cluster in a dedicated Tokio runtime so
-        // `shutdown_timeout` terminates every detached Tonic HTTP/2 connection
-        // and mirror-shipper task cleanly before cold `.rdb` reopen on Windows.
         let cluster_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -1779,7 +1604,6 @@ mod universal_ttl_tests {
                         .expect("cluster preset"),
                 )
                 .expect("persistent runtime");
-                // Keep background sweepers off so this test controls exact sweep timing.
                 rt.stop_background_tasks_for_test();
                 let sup_cfg = SupervisorConfig::from_failover_profile(
                     node_ids[i],
@@ -1826,8 +1650,6 @@ mod universal_ttl_tests {
                 servers.push(task);
             }
 
-            // Write 30 TTL keys (EXPIRE 2s) + 1 permanent key (`ttl_z`) via cluster ingress
-            // under CommitPolicy::Quorum across all 3 owners / 6 RF=3 ranges.
             let coord0 = Arc::clone(&coords[0]);
             tokio::task::spawn_blocking(move || {
                 for i in 0..30usize {
@@ -1849,7 +1671,6 @@ mod universal_ttl_tests {
             .await
             .expect("seed cluster ttl");
 
-            // Wait briefly for all 3 RF=3 replicas to hold all 31 rows.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let counts: Vec<usize> = runtimes
@@ -1871,8 +1692,6 @@ mod universal_ttl_tests {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
 
-            // Sweep at future clock (now + 10s) on each node. Each owner sweeps ONLY its
-            // owned ranges and replicates ChangeOperation::Delete to both hot mirrors!
             let future_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -1893,7 +1712,6 @@ mod universal_ttl_tests {
                 "exactly 30 owned expired rows must be swept across the 3 range owners"
             );
 
-            // Wait for hot-mirror shippers to deliver all replicated deletes to every node.
             let converge_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let visible_counts: Vec<usize> = runtimes
@@ -1933,8 +1751,6 @@ mod universal_ttl_tests {
         });
         cluster_rt.shutdown_timeout(std::time::Duration::from_secs(2));
 
-        // Reopen all 3 `.rdb` files directly from disk and prove 0 expired rows
-        // survive across restart on every node and every read surface.
         for (i, path) in db_paths.iter().enumerate() {
             let reopened = RedDBRuntime::with_options(
                 crate::RedDBOptions::persistent(path)

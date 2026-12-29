@@ -13,8 +13,6 @@ fn is_catalog_create_envelope(record: &reddb_server::replication::cdc::ChangeRec
             .is_some_and(ChangeOperation::is_catalog_create)
 }
 
-/// Closes the log file, so that a test can take it away. Records still on their
-/// way would open it again, and later ones would go into the file taken away.
 fn close_spool(replication: &reddb_server::replication::primary::PrimaryReplication) {
     replication
         .sync_durable_projections()
@@ -150,7 +148,6 @@ fn approximate_search_on_a_replica_finds_vectors_that_arrive_later() {
     }
 }
 
-/// A new node can bring edges to other nodes along. A replica gets them too.
 #[test]
 fn a_replica_gets_the_edges_of_a_new_node() {
     use reddb_server::application::{CreateNodeGraphLinkInput, CreateNodeInput, EntityUseCases};
@@ -388,7 +385,6 @@ fn transaction_projection_crash_child() {
     runtime
         .execute_query("DELETE FROM crash_rows WHERE id = 99")
         .expect("delete");
-    // Opening the store publishes records too. Only this commit may stop there.
     let point = std::env::var("REDDB_TRANSACTION_REPLICATION_CRASH_TEST").expect("crash point");
     let marker = std::path::Path::new(&path).with_extension("committing");
     std::fs::write(marker, b"").expect("marker");
@@ -397,7 +393,6 @@ fn transaction_projection_crash_child() {
     panic!("expected crash point");
 }
 
-/// Statements of one crash test: the collections, then the change.
 #[cfg(debug_assertions)]
 const STATEMENTS_AT_A_CRASH: &[(&str, &[&str], &str)] = &[
     (
@@ -564,8 +559,6 @@ const STATEMENTS_AT_A_CRASH: &[(&str, &[&str], &str)] = &[
     ),
 ];
 
-/// A primary that stops at any moment of a statement must not keep a change
-/// that its replicas never get, and must not send one that it lost (B-452).
 #[test]
 #[cfg(debug_assertions)]
 fn a_statement_and_its_records_survive_a_crash_together() {
@@ -586,8 +579,6 @@ fn a_statement_and_its_records_survive_a_crash_together() {
             })
             .collect()
     };
-    // The numbers of the entities. A replica keeps a removed one for its older
-    // readers.
     let entities = |runtime: &RedDBRuntime| -> Vec<String> {
         let store = runtime.db().store();
         let collection = store.get_collection("changed").expect("collection");
@@ -599,7 +590,6 @@ fn a_statement_and_its_records_survive_a_crash_together() {
         ids.sort_unstable();
         ids.iter().map(u64::to_string).collect()
     };
-    // The numbers of the change events, as a subscriber reads them.
     let events = |runtime: &RedDBRuntime| -> Vec<u64> {
         run(runtime, "SELECT payload FROM QUEUE sent LIMIT 1000")
             .result
@@ -681,7 +671,6 @@ fn a_statement_and_its_records_survive_a_crash_together() {
             let mut applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
             for record in every_logical_record(&primary) {
                 if is_catalog_create_envelope(&record) {
-                    // The replica has these collections already.
                     let last = applier.last_applied_lsn();
                     assert!(
                         last == 0 || record.lsn == last + 1,
@@ -731,7 +720,6 @@ fn a_statement_and_its_records_survive_a_crash_together() {
                         sent.len() - events_before.len()
                     ));
                 }
-                // The next event may not repeat a number.
                 run(&primary, "INSERT INTO changed (id, n) VALUES (200, 0)");
                 let all = events(&primary);
                 let last = sent.iter().max().copied().unwrap_or(0);
@@ -758,7 +746,6 @@ fn statement_crash_child() {
         RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary()),
     )
     .expect("primary");
-    // Opening the store publishes records too. Only this statement may stop there.
     let marker = std::path::Path::new(&path).with_extension("running");
     std::fs::write(marker, b"").expect("marker");
     let point = std::env::var("REDDB_STATEMENT_CRASH_POINT").expect("crash point");
@@ -767,7 +754,6 @@ fn statement_crash_child() {
     panic!("expected crash point");
 }
 
-/// The rows of the queues `jobs` and `other`, and of their deliveries.
 #[cfg(debug_assertions)]
 fn queue_rows(runtime: &RedDBRuntime) -> [std::collections::BTreeSet<u64>; 3] {
     ["jobs", "other", "red.queue.meta"].map(|name| {
@@ -775,7 +761,6 @@ fn queue_rows(runtime: &RedDBRuntime) -> [std::collections::BTreeSet<u64>; 3] {
         let Some(rows) = store.get_collection(name) else {
             return Default::default();
         };
-        // A replica keeps a removed row for its older readers.
         rows.query_all(|row| row.xmax == 0)
             .into_iter()
             .map(|row| row.id.raw())
@@ -783,15 +768,12 @@ fn queue_rows(runtime: &RedDBRuntime) -> [std::collections::BTreeSet<u64>; 3] {
     })
 }
 
-/// As for statements: after a crash, both servers have the change of a queue
-/// command, or neither has it (B-452).
 #[test]
 #[cfg(debug_assertions)]
 fn a_queue_command_and_its_records_survive_a_crash_together() {
     queue_commands_at_a_crash(false);
 }
 
-/// The same for queues with history, which keep their rows in another way.
 #[test]
 #[cfg(debug_assertions)]
 fn a_command_on_a_versioned_queue_and_its_records_survive_a_crash_together() {
@@ -880,7 +862,6 @@ fn queue_commands_at_a_crash(versioned: bool) {
                     "{name}, {point}: the primary has the change: {kept}"
                 ));
             }
-            // On both servers, a message is in one of the two queues.
             if name == "move" && here[0].len() + here[1].len() != 4 {
                 wrong.push(format!("{name}, {point}: messages {here:?}"));
             }
@@ -896,7 +877,6 @@ fn queue_commands_at_a_crash(versioned: bool) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// PUSHes that share one write still see each other.
 #[test]
 fn pushes_at_the_same_time_respect_their_key_and_the_size_of_the_queue() {
     const CLIENTS: usize = 16;
@@ -975,10 +955,8 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     primary
         .execute_query("INSERT INTO durable_rows (id) VALUES (1)")
         .expect("insert");
-    // The records are safe in the log, so this doesn't wait for the files.
     primary.execute_query("COMMIT").expect("stored");
     clear_current_connection_id();
-    // The error is counted without a later statement.
     let replication = primary.primary_replication().expect("primary replication");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while replication.projection_failures_total() == 0 {
@@ -988,8 +966,6 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     let insert_error = primary
         .execute_query("INSERT INTO durable_rows (id) VALUES (2)")
         .expect_err("publication failed");
-    // B-571: the client learns that the write is stored. The cause, which can
-    // name files, stays in the server's log.
     let lsn = schema + 2;
     assert_eq!(
         reddb_server::api::client_facing_message(&insert_error),
@@ -1006,8 +982,6 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     );
     std::fs::remove_dir(&spool).expect("remove injected failure");
     std::fs::rename(&saved, &spool).expect("restore original spool");
-    // Recovery must also work without a restart. A third commit drains the
-    // retained prefix before publishing its own record.
     primary
         .execute_query("INSERT INTO durable_rows (id) VALUES (3)")
         .expect("recover and publish");
@@ -1069,7 +1043,6 @@ fn queue_messages_are_delivered_and_acknowledged_while_projection_fails() {
     std::fs::rename(&spool, &saved).expect("retain original spool");
     std::fs::create_dir(&spool).expect("make spool append fail");
 
-    // The delivery counts as an attempt, so the consumer must get the messages.
     let delivered = run(read).result.records;
     assert_eq!(delivered.len(), 2);
     let mut acknowledged = Vec::new();
@@ -1081,8 +1054,6 @@ fn queue_messages_are_delivered_and_acknowledged_while_projection_fails() {
         run(&format!("QUEUE ACK jobs GROUP workers '{id}'"));
         acknowledged.push(id.parse::<u64>().expect("numeric message id"));
     }
-    // The files are written after the answer, so a later statement gets the
-    // error, not always the next one.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut pushed = 0;
     let push_error = loop {
@@ -1177,9 +1148,6 @@ fn oversized_transaction_cannot_commit_a_partial_source_or_projection() {
     primary
         .execute_query("BEGIN")
         .expect("transaction should begin");
-    // Incompressible bytes exercise the encoded-record limit (MAX_PENDING_BYTES = 4 MiB),
-    // not the value compressor's best case for a repeated string. With M-07 Part 6A `RCB1`
-    // compact binary encoding (zero 2x hex expansion), 5 MiB raw exceeds the 4 MiB ceiling.
     let mut seed = 1u64;
     let bytes = (0..5 * 1024 * 1024)
         .map(|_| {
@@ -1241,16 +1209,12 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
         ))
         .expect("50-row autocommit insert should succeed");
 
-    // Advance durable projection frontier (automatic syncs are amortized every
-    // 256 records) so the follow-up insert can safely retire the 50-row outbox
-    // atomically in its replacement WAL batch.
     primary
         .primary_replication()
         .expect("primary replication")
         .sync_durable_projections()
         .expect("sync durable projections");
 
-    // Follow with a single-row autocommit insert and verify outbox stays at 1 retained frontier row.
     primary
         .execute_query("INSERT INTO bulk_items (id, note) VALUES (51, 'row-51')")
         .expect("single-row follow-up insert should succeed");
@@ -1280,10 +1244,8 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
     let lsns: Vec<u64> = records.iter().map(|r| r.lsn).collect();
     assert_eq!(lsns, (schema + 1..=schema + 51).collect::<Vec<_>>());
 
-    // Reopen must preserve all 51 DML records and continue allocating without a gap.
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
-    // A start adds the definition of the vault, which `logical_records` leaves out.
     let started = reopened.primary_logical_head_lsn();
     assert!(started <= schema + 52);
     reopened
@@ -1327,17 +1289,14 @@ fn outbox_backed_projection_amortizes_syncs_and_recovers_cleanly() {
         "durable_projection_lsn ({durable_lsn}) must never exceed current_lsn ({current_lsn})"
     );
 
-    // Explicit flush must advance durable_projection_lsn to current_lsn.
     primary.flush().expect("flush should sync projections");
     let (after_cur, after_dur, _, records_total) = repl.projection_stats();
     assert_eq!(after_dur, after_cur);
-    // Counted when a worker has written them, a moment after each INSERT.
     assert!(
         records_total >= 20,
         "expected projection_records_total >= 20, got {records_total}"
     );
 
-    // Clean drop + reopen must preserve every record in both WAL segment and spool.
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
     assert_eq!(logical_records(&reopened).len(), 20);
@@ -1362,8 +1321,6 @@ fn async_projection_worker_io_failure_latches_and_recovers_in_order() {
         .expect("schema");
     let schema = primary.primary_logical_head_lsn();
     let repl = primary.primary_replication().expect("primary replication");
-    // Simulate a live StreamWalBidi subscriber so PrimaryProjectionWorker runs
-    // on the asynchronous background offload path.
     let _stream_guard = repl.register_active_wal_stream();
     let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
     close_spool(&repl);
@@ -1371,17 +1328,12 @@ fn async_projection_worker_io_failure_latches_and_recovers_in_order() {
     std::fs::rename(&spool, &saved).expect("retain original spool");
     std::fs::create_dir(&spool).expect("make spool append fail");
 
-    // Enqueue an async projection write whose background disk write will fail.
     let _ = primary.execute_query("INSERT INTO async_rows (id) VALUES (1)");
-    // Draining projections MUST surface the latched background I/O error and
-    // leave reconciliation armed rather than silently dropping the record.
     let sync_err = repl
         .sync_durable_projections()
         .expect_err("background projection I/O failure must surface");
     assert!(!sync_err.to_string().is_empty());
 
-    // Restore the spool and commit a second row: recovery must replay row 1
-    // from the durable `.rdb` outbox before publishing row 2 with zero gaps.
     std::fs::remove_dir(&spool).expect("remove injected failure");
     std::fs::rename(&saved, &spool).expect("restore original spool");
     primary
@@ -1417,7 +1369,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
         .execute_query("CREATE KV kv_b48")
         .expect("create kv catalog");
 
-    // Seed 10 keys with TTL metadata, then overwrite them 30 times, plus INCR & CAS.
     for i in 0..10usize {
         primary
             .execute_query(&format!("KV PUT kv_b48.k{i} = 'seed-{i}' EXPIRE 600s"))
@@ -1441,8 +1392,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
         .execute_query("KV CAS kv_b48.guard EXPECT 'keep-me' SET 'swapped'")
         .expect("kv cas");
 
-    // Verify Strict mode also fuses cleanly on WAL-backed stores without
-    // losing data across restart.
     primary
         .execute_query("SET CONFIG durability.mode = 'strict'")
         .expect("set strict");
@@ -1459,7 +1408,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
         Some(&Value::text("strict-ok"))
     );
 
-    // Outbox rows must be retired atomically rather than accumulating per KV op.
     let mut outbox_rows = 0usize;
     if let Some(manager) = primary.db().store().get_collection("red.config") {
         let _ = manager.try_for_each_entity(
@@ -1481,8 +1429,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
         "already-published KV outbox rows must be retired atomically, found {outbox_rows}"
     );
 
-    // Verify logical WAL records decode cleanly including compact inner
-    // Transaction members for overwrites.
     primary.flush().expect("flush projections");
     let records = logical_records(&primary);
     let tx_count = records
@@ -1503,7 +1449,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
         "expected >= 40 compact KV replacement Transaction records, got {tx_count}"
     );
 
-    // Reopen Primary from disk and confirm all values & logical LSN continuity survive.
     let head_before_drop = primary.primary_logical_head_lsn();
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
@@ -1631,8 +1576,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         }
     }
 
-    // Cover BOTH groups created after follower connects AND pre-seeded groups
-    // created before follower connects, across BOTH DURABLE and VOLATILE FANOUT.
     for (lease_mode, is_volatile, preseed_groups) in [
         ("DURABLE", false, false),
         ("VOLATILE", true, false),
@@ -1665,7 +1608,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         replica_cfg.poll_interval_ms = 20;
         let replica_opts = replica_base_opts.clone().with_replication(replica_cfg);
 
-        // Seed beacon table + FANOUT queue before follower connects.
         let p_seed = primary.clone();
         let seed_lsn = tokio::task::spawn_blocking(move || {
             p_seed
@@ -1699,7 +1641,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         .expect("join open replica");
         wait_replica_lsn(&replica, seed_lsn, &format!("{lease_mode}:seed")).await;
 
-        // 1. GROUP CREATE for both `grp` and `untouched` must advance logical head & reach replica.
         let p_ops = primary.clone();
         let (mid_p0, mid_p1, after_ack_lsn) = tokio::task::spawn_blocking(move || {
             if !preseed_groups {
@@ -1757,7 +1698,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
                 .expect("p1 id")
                 .to_string();
 
-            // Out-of-order hole: ACK ONLY `p1` (leaving `p0` unacked!).
             let lsn_before_ack = p_ops.primary_logical_head_lsn();
             p_ops
                 .execute_query(&format!("QUEUE ACK events GROUP grp '{mid_p1}'"))
@@ -1768,7 +1708,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
                 "{lease_mode}: FANOUT out-of-order ACK must advance primary logical head"
             );
 
-            // Witness write to confirm full barrier.
             p_ops
                 .execute_query("INSERT INTO beacon (id) VALUES (2)")
                 .expect("witness write");
@@ -1779,7 +1718,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
 
         wait_replica_lsn(&replica, after_ack_lsn, &format!("{lease_mode}:after_ack")).await;
 
-        // Live follower MUST know BOTH groups (zero NotFound!) and match pending count.
         let r_check = replica.clone();
         let mid_p0_chk = mid_p0.clone();
         let mid_p1_chk = mid_p1.clone();
@@ -1820,9 +1758,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         .await
         .expect("join primary flush");
 
-        // Clean shutdown + independent cold reopen of BOTH .rdb files on isolated
-        // copies (so destructive DURABLE `QUEUE READ` verification never mutates
-        // the live 1P+1R files before Phase 2).
         service.abort();
         drop(replica);
         drop(primary);
@@ -1871,8 +1806,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         .await
         .expect("join cold reopen parity check");
 
-        // Phase 2: Reopen as 1P+1R again, close the hole (ACK p0) + GROUP SEEK TO EARLIEST,
-        // and verify replica stays 100% in parity after a second cold reopen.
         let p_path2 = primary_path.clone();
         let r_path2 = replica_path.clone();
         let primary2 = tokio::task::spawn_blocking(move || {
@@ -1904,7 +1837,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         let p2_ops = primary2.clone();
         let mid_p0_close = mid_p0.clone();
         let seek_lsn = tokio::task::spawn_blocking(move || {
-            // Close the out-of-order hole (`ACK p0`) before seeking to earliest.
             if is_volatile {
                 let rr = p2_ops
                     .execute_query("QUEUE READ events GROUP grp CONSUMER alice2 COUNT 1")
@@ -1975,7 +1907,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
     }
 }
 
-/// Bytes that do not compress, so a value keeps its size in the record.
 fn incompressible(bytes: usize, mut seed: u64) -> reddb_types::Value {
     reddb_types::Value::Blob(
         (0..bytes)
@@ -2041,7 +1972,6 @@ async fn a_large_row_reaches_the_replica_and_one_that_cannot_be_sent_is_refused(
         let primary = primary.clone();
         tokio::task::spawn_blocking(move || primary.execute_query_with_params(sql, &[body]))
     };
-    // Larger than one replication batch (1 MiB), smaller than a gRPC message.
     let large = incompressible(3 * 1024 * 1024, 1);
     write("INSERT INTO files (id, body) VALUES (1, $1)", large.clone())
         .await
@@ -2055,7 +1985,6 @@ async fn a_large_row_reaches_the_replica_and_one_that_cannot_be_sent_is_refused(
     .expect("join insert")
     .expect("insert a small row after it");
 
-    // Larger than a gRPC message: refused, and nothing changes.
     for sql in [
         "INSERT INTO files (id, body) VALUES (3, $1)",
         "UPDATE files SET body = $1 WHERE id = 2",
@@ -2186,7 +2115,6 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
             "{lease_mode}: rejected FANOUT txn ops must not advance primary logical head"
         );
 
-        // Verify ZERO `queue_acked_lc` or `queue_group_offset_lc` rows leaked into `red.queue.meta`.
         let mut leaked_rows = 0usize;
         if let Some(manager) = primary.db().store().get_collection("red.queue.meta") {
             let _ = manager.try_for_each_entity(
@@ -2209,7 +2137,6 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
             "{lease_mode}: rejected FANOUT ACK/SEEK must leave zero queue_acked_lc/watermark rows"
         );
 
-        // Clean flush + cold reopen must still preserve untouched pre-txn state.
         primary.flush().expect("flush");
         drop(primary);
         let reopened = RedDBRuntime::with_options(

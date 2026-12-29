@@ -1,13 +1,3 @@
-//! Runtime implementation of the VCS ("Git for Data") surface.
-//!
-//! Branches retain immutable ancestor snapshots and independently version
-//! subsequent writes. Native merge plans publish data and history together.
-//!
-//! Every VCS entity is stored as a plain TableRow in a `red_*`
-//! collection (same pattern as `red.queue.meta` / `red.query.stats_catalog`).
-//! Commits reuse the MVCC snapshot xid as their immutable root, and
-//! pin that xid so VACUUM cannot reclaim historical row versions.
-
 use reddb_types::encoding::hex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -89,10 +79,6 @@ impl RedDBRuntime {
             .collect()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Utilities
-// ---------------------------------------------------------------------------
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -197,10 +183,6 @@ fn head_ref_id(connection_id: u64) -> String {
     format!("{}{}", vc::HEAD_ID_PREFIX, connection_id)
 }
 
-// ---------------------------------------------------------------------------
-// Commit load / save
-// ---------------------------------------------------------------------------
-
 fn load_metadata_entity(
     store: &UnifiedStore,
     collection: &str,
@@ -293,8 +275,6 @@ fn capture_commit_snapshot(manager: &SnapshotManager) -> CommitSnapshot<'_> {
     let xid = manager.begin();
     let mut snapshot = manager.snapshot(xid);
     snapshot.in_progress.retain(|pending| *pending < xid);
-    // An excluded writer may later delete a version visible to this commit.
-    // Pin its horizon before committing the temporary xid releases protection.
     let horizon = snapshot.in_progress.iter().copied().fold(xid, Xid::min);
     manager.pin(horizon);
     manager.commit(xid);
@@ -309,7 +289,6 @@ fn commit_snapshot_from_row(row: &RowData) -> RedDBResult<Snapshot> {
     let xid = row_u64(row, "root_xid")
         .ok_or_else(|| RedDBError::Internal("vcs: commit has no root snapshot".to_string()))?;
     let mut in_progress = HashSet::new();
-    // Legacy commits recorded only the root xid; their exclusions are unknown.
     if let Some(value) = row.get_field("snapshot_in_progress") {
         let Value::Array(values) = value else {
             return Err(RedDBError::Internal(
@@ -404,10 +383,6 @@ fn commit_fields(
     fields
 }
 
-// ---------------------------------------------------------------------------
-// Ref load / save / delete
-// ---------------------------------------------------------------------------
-
 fn ref_kind_from_str(s: &str) -> Option<RefKind> {
     match s {
         "branch" => Some(RefKind::Branch),
@@ -493,16 +468,6 @@ fn delete_ref(store: &UnifiedStore, name: &str) -> RedDBResult<bool> {
     Ok(true)
 }
 
-// ---------------------------------------------------------------------------
-// Opt-in per-collection versioning (Phase 7 — disk-cost isolation)
-// ---------------------------------------------------------------------------
-
-/// Is this user collection opted in to Git-for-Data?
-///
-/// Default is `false`: a fresh collection stays outside the VCS so
-/// transactional churn (sessions, caches, queues) doesn't pin
-/// extra row versions. Internal `red_*` collections are never
-/// versioned — they store VCS metadata itself.
 fn is_versioned(store: &UnifiedStore, name: &str) -> RedDBResult<bool> {
     if name.starts_with("red_") || name.starts_with("red.") {
         return Ok(false);
@@ -512,9 +477,6 @@ fn is_versioned(store: &UnifiedStore, name: &str) -> RedDBResult<bool> {
         .any(|versioned| versioned == name))
 }
 
-/// Enumerate every user collection currently opted in. Order
-/// undefined — callers that need a deterministic iteration should
-/// sort the returned list.
 fn versioned_collections(store: &UnifiedStore) -> RedDBResult<Vec<String>> {
     Ok(versioned_collections_shared(store)?.to_vec())
 }
@@ -523,9 +485,6 @@ fn versioned_collections_shared(store: &UnifiedStore) -> RedDBResult<Arc<Vec<Str
     let Some(manager) = store.get_collection(vc::SETTINGS) else {
         return Ok(Arc::new(Vec::new()));
     };
-    // Every statement asks this. The answer only changes with the settings
-    // collection, so it is read once per state of it instead of walking that
-    // collection under the publication fence each time.
     store.versioned_collections_cached(&manager, || scan_versioned_collections(store, &manager))
 }
 
@@ -574,10 +533,6 @@ fn list_refs_by_prefix(store: &UnifiedStore, prefix: Option<&str>) -> RedDBResul
     }
     Ok(refs)
 }
-
-// ---------------------------------------------------------------------------
-// Ancestry helpers
-// ---------------------------------------------------------------------------
 
 fn ancestor_set(
     store: &UnifiedStore,
@@ -655,7 +610,6 @@ fn topo_walk(store: &UnifiedStore, start: &str, range: &LogRange) -> RedDBResult
         }
         out.push(commit);
     }
-    // Highest height first (newest commits on top).
     out.sort_by(|a, b| {
         b.height
             .cmp(&a.height)
@@ -663,10 +617,6 @@ fn topo_walk(store: &UnifiedStore, start: &str, range: &LogRange) -> RedDBResult
     });
     Ok(out)
 }
-
-// ---------------------------------------------------------------------------
-// Commitish resolution
-// ---------------------------------------------------------------------------
 
 fn resolve_ref_chain(store: &UnifiedStore, name: &str) -> RedDBResult<Option<CommitHash>> {
     let mut current = name.to_string();
@@ -707,10 +657,6 @@ fn resolve_short_commit(store: &UnifiedStore, prefix: &str) -> RedDBResult<Optio
     Ok(if ambiguous { None } else { found })
 }
 
-// ---------------------------------------------------------------------------
-// Workset helpers (lightweight — full WIP tracking lands in Phase 3)
-// ---------------------------------------------------------------------------
-
 fn stage_workset(
     store: &UnifiedStore,
     publication: &mut crate::storage::unified::store::RowPublication,
@@ -738,14 +684,11 @@ fn load_workset(
     Ok(load_workset_state(store, connection_id)?.map(|(branch, base, _)| (branch, base)))
 }
 
-/// Whether the stored position of `connection_id` belongs to somebody.
 fn position_is_open(store: &UnifiedStore, connection_id: u64) -> bool {
     connection_id == crate::runtime::request_connection::SHARED
         || store.open_positions.lock().contains(&connection_id)
 }
 
-/// Visit the stored positions on `branch` that belong to somebody, until
-/// `visit` returns `false`.
 fn for_each_open_position(
     store: &UnifiedStore,
     branch: &str,
@@ -812,10 +755,6 @@ fn ensure_no_pending_merge(store: &UnifiedStore, connection_id: u64) -> RedDBRes
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Runtime impl
-// ---------------------------------------------------------------------------
-
 impl RedDBRuntime {
     pub(crate) fn vcs_has_versioned_collections(&self) -> RedDBResult<bool> {
         Ok(!versioned_collections_shared(&self.db().store())?.is_empty())
@@ -879,8 +818,6 @@ impl RedDBRuntime {
 
         ensure_no_pending_merge(store, input.connection_id)?;
 
-        // Resolve current HEAD for this connection: workset -> HEAD:<conn>
-        // -> default branch.
         let workset = load_workset(store, input.connection_id)?;
         let branch_ref = workset
             .as_ref()
@@ -913,11 +850,6 @@ impl RedDBRuntime {
             parent_height + 1
         };
 
-        // Allocate a fresh xid for this commit and immediately mark
-        // it committed so all future snapshots see the commit record.
-        // Each commit therefore has a unique, monotonic root_xid — a
-        // prerequisite for `AS OF BRANCH` to map to distinct
-        // snapshots across divergent branches.
         let snapshot_manager = self.inner.transaction_state.snapshot_manager();
         let mut snapshot = capture_commit_snapshot(&snapshot_manager);
         let root_xid = snapshot.xid;
@@ -982,7 +914,6 @@ impl RedDBRuntime {
         let target_hash = match &input.from {
             Some(spec) => RedDBRuntime::vcs_resolve_commitish(self, spec)?,
             None => {
-                // Fall back to the connection's current HEAD branch, then default.
                 let workset = load_workset(store, input.connection_id)?;
 
                 workset
@@ -1127,8 +1058,6 @@ impl RedDBRuntime {
             }
             CheckoutTarget::Commit(hash) => {
                 let resolved = RedDBRuntime::vcs_resolve_commitish(self, hash)?;
-                // Detached HEAD — we point HEAD directly at a commit via
-                // the workset base; no branch ref is updated.
                 (String::new(), resolved)
             }
         };
@@ -1145,7 +1074,6 @@ impl RedDBRuntime {
                 .peek_next_xid(),
         )?;
 
-        // Update per-connection HEAD pointer for status/introspection.
         stage_ref(
             store,
             &mut publication,
@@ -1186,13 +1114,11 @@ impl RedDBRuntime {
         let _publication = store.vault_publication_lock.lock();
         ensure_no_pending_merge(store, input.connection_id)?;
 
-        // Resolve source commit (the one being merged in).
         let from_hash = RedDBRuntime::vcs_resolve_commitish(self, &input.from)?;
         let from_commit = load_commit(store, &from_hash)?.ok_or_else(|| {
             RedDBError::NotFound(format!("source commit `{from_hash}` not found"))
         })?;
 
-        // Resolve current HEAD for the connection.
         let workset = load_workset(store, input.connection_id)?;
         let (head_branch, head_hash) = match workset {
             Some((branch, Some(head))) => (branch, head),
@@ -1215,7 +1141,6 @@ impl RedDBRuntime {
             ));
         }
 
-        // Fast-forward check: is HEAD an ancestor of `from`?
         let from_ancestors = ancestor_set(store, &from_hash, 100_000)?;
         let can_fast_forward = from_ancestors.contains(&head_hash);
 
@@ -1380,10 +1305,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Give up the merge that waits on `connection_id`. A waiting merge has
-    /// changed no data yet, so both branches stay as they are. All requests
-    /// are on one connection, so there it takes the user who started it, or an
-    /// administrator.
     pub fn vcs_merge_abort(&self, connection_id: u64) -> RedDBResult<()> {
         self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
@@ -1428,7 +1349,6 @@ impl RedDBRuntime {
         let _publication = store.vault_publication_lock.lock();
         ensure_no_pending_merge(store, connection_id)?;
 
-        // Resolve the commit being cherry-picked and its parent.
         let src_hash = RedDBRuntime::vcs_resolve_commitish(self, commit)?;
         let src_commit = load_commit(store, &src_hash)?.ok_or_else(|| {
             RedDBError::NotFound(format!("cherry-pick source `{src_hash}` not found"))
@@ -1509,7 +1429,6 @@ impl RedDBRuntime {
             RedDBError::NotFound(format!("target commit `{target_hash}` not found"))
         })?;
 
-        // Find the current branch for this connection.
         let workset = load_workset(store, input.connection_id)?;
         let branch = workset
             .as_ref()
@@ -1526,7 +1445,6 @@ impl RedDBRuntime {
                 "finish active transactions before reset".into(),
             ));
         }
-        // Soft and Mixed retain working data; Hard installs the target view.
         match input.mode {
             ResetMode::Soft | ResetMode::Mixed => {
                 let mut publication = crate::storage::unified::store::RowPublication::default();
@@ -1583,7 +1501,6 @@ impl RedDBRuntime {
         let to_snap = self.vcs_commit_read_context(&to_hash)?;
         let _row_policies = self.row_policy_scope();
 
-        // Iterate every *user* collection (skip internal red_*).
         let mut entries: Vec<DiffEntry> = Vec::new();
         let mut added = 0usize;
         let mut removed = 0usize;
@@ -1611,7 +1528,6 @@ impl RedDBRuntime {
                 entities.push(entity.clone());
                 true
             })?;
-            // Compare physical versions under the stable logical identity.
             for entity in &entities {
                 let in_from = snapshot_sees_entity(&from_snap, entity);
                 let in_to = snapshot_sees_entity(&to_snap, entity);
@@ -1652,10 +1568,6 @@ impl RedDBRuntime {
             }
         }
 
-        // Modified rows in an append-only MVCC are expressed as a pair
-        // (remove old version + add new version sharing entity_id);
-        // collapse them into DiffChange::Modified so the wire format
-        // matches user intuition.
         entries = coalesce_modifications(entries, &mut added, &mut removed, &mut modified);
 
         Ok(Diff {
@@ -1706,8 +1618,6 @@ impl RedDBRuntime {
         let b_hash = RedDBRuntime::vcs_resolve_commitish(self, b)?;
         let a_ancestors = ancestor_set(store, &a_hash, 100_000)?;
 
-        // BFS from b, return first hit in a_ancestors with the greatest
-        // height (closest common ancestor to b).
         let mut visited: HashSet<CommitHash> = HashSet::new();
         let mut stack: Vec<CommitHash> = vec![b_hash];
         let mut best: Option<(u64, CommitHash)> = None;
@@ -1721,8 +1631,6 @@ impl RedDBRuntime {
                     Some((h, _)) if *h >= height => {}
                     _ => best = Some((height, hash.clone())),
                 }
-                // Don't descend below an ancestor; higher-height hits
-                // further from root are already captured.
                 continue;
             }
             {
@@ -1739,7 +1647,6 @@ impl RedDBRuntime {
         Ok(best.map(|(_, h)| h))
     }
 
-    /// The waiting conflicts, with the values of both sides.
     pub fn vcs_conflicts_list(&self, merge_state_id: &str) -> RedDBResult<Vec<Conflict>> {
         let conflicts = self.pending_conflicts(merge_state_id)?;
         let masked = |conflict: &&Conflict| self.has_active_masking_for(&conflict.collection);
@@ -1847,7 +1754,6 @@ impl RedDBRuntime {
                 let manager = store
                     .get_collection(vc::COMMITS)
                     .ok_or_else(|| RedDBError::NotFound("no commits exist yet".to_string()))?;
-                // Find the commit with the greatest timestamp_ms <= ts.
                 let mut best: Option<(i64, UnifiedEntity)> = None;
                 let mut entities = Vec::new();
                 manager.try_for_each_entity(usize::MAX, |entity| {
@@ -1888,9 +1794,6 @@ impl RedDBRuntime {
         if is_versioned(store, collection)? == enabled {
             return Ok(());
         }
-        // Never wait for a point update while holding the fence it needs to
-        // publish. Keep the VCS mode stable until admitted updates finish.
-        // ALTER TABLE has waited for them already and holds the gate.
         let update_gate = store
             .get_collection(collection)
             .filter(|manager| {
@@ -2019,7 +1922,6 @@ impl RedDBRuntime {
             return Err(RedDBError::InvalidConfig("empty commitish".to_string()));
         }
 
-        // 1. Exact commit hash.
         if spec.len() == 64
             && spec.chars().all(|c| c.is_ascii_hexdigit())
             && load_commit(store, spec)?.is_some()
@@ -2027,14 +1929,12 @@ impl RedDBRuntime {
             return Ok(spec.to_string());
         }
 
-        // 2. Full ref name (refs/heads/..., refs/tags/...).
         if spec.starts_with("refs/") {
             if let Some(hash) = resolve_ref_chain(store, spec)? {
                 return Ok(hash);
             }
         }
 
-        // 3. Short branch / tag name.
         let normalized_branch = normalize_branch_name(spec);
         if let Some(hash) = resolve_ref_chain(store, &normalized_branch)? {
             return Ok(hash);
@@ -2044,7 +1944,6 @@ impl RedDBRuntime {
             return Ok(hash);
         }
 
-        // 4. Short commit hash prefix (≥ 4 chars, unique match).
         if let Some(hash) = resolve_short_commit(store, spec)? {
             return Ok(hash);
         }
@@ -2055,7 +1954,6 @@ impl RedDBRuntime {
     }
 }
 
-/// Stage a paused merge's conflicts in the same publication as its workset.
 fn stage_merge_conflicts(
     store: &UnifiedStore,
     publication: &mut crate::storage::unified::store::RowPublication,
@@ -2117,7 +2015,6 @@ fn stage_merge_conflicts(
     Ok(())
 }
 
-/// Differences and conflicts show whole rows as they are stored.
 fn masked_history(collection: &str) -> RedDBError {
     RedDBError::Query(format!(
         "differences and conflicts show whole rows, and a column of `{collection}` is masked for you. Ask for the UNMASK right, or read the table itself"
@@ -2191,8 +2088,6 @@ fn vcs_entity_body(runtime: &RedDBRuntime, collection: &str, entity: &UnifiedEnt
         .collection_contract(collection)
         .is_some_and(|contract| contract.declared_model == crate::catalog::CollectionModel::VAULT)
     {
-        // VCS exposes secret metadata, never the encrypted envelope. Native
-        // merge images retain the original sealed bytes without rendering them.
         let mut fields = Map::new();
         fields.insert(
             "id".into(),
@@ -2250,9 +2145,6 @@ fn vcs_entity_body(runtime: &RedDBRuntime, collection: &str, entity: &UnifiedEnt
     body
 }
 
-// Collapse Add+Remove pairs sharing the same (collection, entity_id)
-// into a single `Modified` entry. Called by `vcs_diff` after the
-// naive pass so the caller sees one row per change, not two.
 fn coalesce_modifications(
     entries: Vec<DiffEntry>,
     added: &mut usize,
@@ -2298,6 +2190,5 @@ fn coalesce_modifications(
     out
 }
 
-// Unused-import guards for stubs that reference types via `_`.
 #[allow(dead_code)]
 fn _touch_types(_: BTreeSet<()>) {}

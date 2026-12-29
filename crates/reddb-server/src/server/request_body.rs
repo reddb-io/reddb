@@ -5,8 +5,6 @@ pub(crate) fn extract_query(body: &[u8]) -> Result<String, HttpResponse> {
 }
 
 pub(crate) fn is_trivial_scalar_query(body: &[u8]) -> bool {
-    // Fast rejection: any trivial `SELECT 1 [AS alias]` body is short and must
-    // contain `1` and `select` (case-insensitive) without `from`/`where`.
     if body.len() > 256 || !body.contains(&b'1') {
         return false;
     }
@@ -104,9 +102,6 @@ fn parse_commit_policy_field(
     }
 }
 
-/// Parse the optional `params` JSON array on a query request body.
-/// JSON transports decode into the Request module's transport-neutral
-/// parameter vocabulary before execution.
 fn parse_params_field(
     json: &JsonValue,
 ) -> Result<Option<Vec<crate::runtime::query_request::ParamValue>>, HttpResponse> {

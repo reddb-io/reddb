@@ -1,25 +1,3 @@
-//! Crash-injection harness for `vector.turbo` (issue #673).
-//!
-//! Drives the two named boundaries established by #694
-//! (`BeforeIndexCommit`, `MidCheckpoint`) by installing a panicking [`TurboCrashInjector`]
-//! and using `std::panic::catch_unwind` to simulate a process kill
-//! at each point. After the simulated crash the runtime is dropped
-//! and the persistent database is reopened against the same files,
-//! at which point the post-restart logical state is asserted.
-//!
-//! Contract (per issue #673 acceptance criteria):
-//!
-//! - A kill at `BeforeIndexCommit` is recovered on boot: the INSERT is
-//!   fully present (WAL had fsync'd).
-//! - A kill at `MidCheckpoint` does not corrupt the WAL — recovery
-//!   replays from the prior checkpoint LSN and converges on the same
-//!   logical state.
-//!
-//! Gated behind the `turbo-crash-inject` Cargo feature so the
-//! panicking installable injector pathway is available outside the
-//! lib's own `#[cfg(test)]` build (integration tests do not inherit
-//! `cfg(test)` from the library under test).
-
 #![cfg(feature = "turbo-crash-inject")]
 
 use std::sync::Arc;
@@ -27,11 +5,6 @@ use std::sync::Arc;
 use reddb_server::runtime::turbo_crash_inject::{install, InjectionPoint, TurboCrashInjector};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
-/// Auto-cleaning DB path: holds the [`tempfile::TempDir`] guard so the temp
-/// directory and the `.rdb` (plus every sidecar artifact) are removed on drop,
-/// including on panic. Derefs/coerces to `&Path` so callers keep using `&path`
-/// / `RedDBOptions::persistent(&path)` unchanged while the directory lives for
-/// the whole test.
 struct TempDb {
     _dir: tempfile::TempDir,
     path: std::path::PathBuf,
@@ -50,14 +23,6 @@ impl From<&TempDb> for std::path::PathBuf {
     }
 }
 
-/// Process-global lock — the injector slot is global, so every
-/// kill-point scenario in this file must serialise against every
-/// other. `cargo test` runs integration tests in the same binary on
-/// multiple threads by default; without this, two scenarios can
-/// stomp on each other's installed injector. Uses `parking_lot`
-/// because each scenario deliberately panics; a `std::sync::Mutex`
-/// would be poisoned by the first panic and every subsequent
-/// scenario would unwrap on a `PoisonError`.
 fn injector_test_lock() -> &'static parking_lot::Mutex<()> {
     static LOCK: std::sync::OnceLock<parking_lot::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| parking_lot::Mutex::new(()))
@@ -72,9 +37,6 @@ fn db_path(tag: &str) -> TempDb {
     TempDb { _dir: dir, path }
 }
 
-/// Injector that panics the first time `target` is fired and
-/// thereafter is inert. Subsequent operations (e.g. recovery on
-/// reopen) must not be killed by the same trip-wire.
 struct PanicOnce {
     target: InjectionPoint,
     fired: std::sync::atomic::AtomicBool,
@@ -170,8 +132,6 @@ fn install_panic_injector(point: InjectionPoint) -> Arc<PanicOnce> {
     injector
 }
 
-/// After a kill at `BeforeIndexCommit`, recovery via WAL replay must
-/// resurrect the INSERT — the WAL had fsync'd before the crash.
 #[test]
 fn crash_before_index_commit_recovers_via_wal_replay() {
     let _serial = injector_test_lock().lock();
@@ -198,9 +158,6 @@ fn crash_before_index_commit_recovers_via_wal_replay() {
     );
 }
 
-/// Kill mid-checkpoint: the WAL is intact and recovery resumes from
-/// the prior checkpoint LSN. Every pre-crash INSERT remains
-/// searchable.
 #[test]
 fn crash_mid_checkpoint_does_not_lose_acked_inserts() {
     let _serial = injector_test_lock().lock();
@@ -215,7 +172,6 @@ fn crash_mid_checkpoint_does_not_lose_acked_inserts() {
             insert_vector(&rt, "cx", &format!("v{i}"), &synth_vector(i));
         }
         let _injector = install_panic_injector(InjectionPoint::MidCheckpoint);
-        // Drive a checkpoint — failures are caught.
         let rt_ref = std::panic::AssertUnwindSafe(&rt);
         let _ = std::panic::catch_unwind(move || {
             let _ = rt_ref.execute_query("CHECKPOINT");
@@ -235,16 +191,10 @@ fn crash_mid_checkpoint_does_not_lose_acked_inserts() {
     }
 }
 
-/// Partial-block tail crash safety (PRD #688, ADR 0024): a kill mid-
-/// INSERT into the partial-tail block must leave recovery at a clean
-/// boundary — either the pre-INSERT tail or the post-INSERT tail,
-/// never a half-visible lane.
 #[test]
 fn crash_in_partial_tail_recovers_to_clean_boundary() {
     let _serial = injector_test_lock().lock();
     let path = db_path("partial-tail");
-    // Insert 33 vectors so block 0 is full (32 lanes) and block 1 is
-    // a 1-lane partial tail; the crash hits while extending the tail.
     let n = 33;
 
     {
@@ -270,13 +220,6 @@ fn crash_in_partial_tail_recovers_to_clean_boundary() {
             "pre-tail INSERT must survive ({want})"
         );
     }
-    // The killed INSERT either fully recovered (WAL had fsync'd) or
-    // is fully absent — never half-visible. Both outcomes are
-    // acceptable per the partial-block tail acceptance criterion.
     let killed_present = hits.iter().any(|c| c == "tail-killed");
-    if killed_present {
-        // If present, it must be searchable as a complete entity —
-        // no panic, no NOT_READY — the search above already proved
-        // that.
-    }
+    if killed_present {}
 }

@@ -1,4 +1,3 @@
-//! Replication control state must recover with the database, without sidecars.
 use reddb_server::api::DurabilityMode;
 use reddb_server::replication::{primary::PrimaryReplication, ReplicationConfig};
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
@@ -52,7 +51,6 @@ fn control_records_survive_process_exit_and_repeated_cold_boot_in_every_durabili
             .record_replica_relay_batch("replica-a", &[(1, b"record".to_vec())], 1)
             .expect("persist relay");
         assert_no_control_sidecars(&runtime, Path::new(&path));
-        // Deliberately bypass shutdown, destructors and checkpoint.
         std::process::exit(0);
     }
     for mode in ["strict", "grouped", "async"] {

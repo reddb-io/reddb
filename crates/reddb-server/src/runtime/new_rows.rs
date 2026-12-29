@@ -1,7 +1,3 @@
-//! New and removed rows of one statement on a primary: they and their records
-//! for the replicas go into the log as one batch, so a crash keeps both or neither,
-//! and the statement waits for the disk once (B-886).
-
 use super::transactional_replication::StatementRecords;
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
@@ -9,20 +5,9 @@ use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
 use crate::storage::unified::store::{StoreError, StoreWalAction};
 use crate::storage::{EntityId, UnifiedStore};
 
-/// Rows that are read again at once for their records.
 const ROWS_PER_READ: usize = 1024;
 
 impl RedDBRuntime {
-    /// Runs `add`, which stores up to `count` new rows in `collection` and
-    /// returns their ids. An error of `add` must leave no row behind.
-    ///
-    /// On a primary, outside a transaction, this logs the rows together with
-    /// their records, and the caller passes what it gets to
-    /// [`Self::announce_new_rows`]. After an error none of the rows is left.
-    /// Everywhere else `add` logs its rows itself.
-    ///
-    /// `fence` is a hold of the store lock that `add` needs. It ends before
-    /// the wait for the disk.
     pub(crate) fn add_rows(
         &self,
         collection: &str,
@@ -58,8 +43,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Change events for rows from [`Self::add_rows`], in their order, and
-    /// their records unless they are logged already.
     pub(crate) fn announce_new_rows(
         &self,
         collection: &str,
@@ -76,7 +59,6 @@ impl RedDBRuntime {
         Ok(lsns)
     }
 
-    /// [`Self::add_rows`] for one entity.
     pub(crate) fn add_row(
         &self,
         collection: &str,
@@ -89,8 +71,6 @@ impl RedDBRuntime {
         Ok((ids[0], records))
     }
 
-    /// [`Self::announce_new_rows`] for one entity. Returns the position of the
-    /// change in the change log.
     pub(crate) fn announce_new_row(
         &self,
         collection: &str,
@@ -103,10 +83,6 @@ impl RedDBRuntime {
         Ok(lsns[0])
     }
 
-    /// Removes rows of `collection` for good and returns those that were
-    /// there. The caller passes what it gets to
-    /// [`Self::announce_removed_rows`]. Not for rows that an older snapshot or
-    /// a `ROLLBACK` may still need.
     pub(crate) fn remove_rows(
         &self,
         collection: &str,
@@ -118,7 +94,6 @@ impl RedDBRuntime {
         let failed = |error: StoreError| RedDBError::Internal(error.to_string());
         let Some(mut statement) = self.records_of_rows(ids.len()) else {
             let removed = match ids {
-                // Does not keep the store lock while it waits for the disk.
                 [id] => {
                     let removed = store.delete(collection, *id).map_err(failed)?;
                     removed.then_some(*id).into_iter().collect()
@@ -141,8 +116,6 @@ impl RedDBRuntime {
         Ok((removed, Some(statement)))
     }
 
-    /// Change events for rows from [`Self::remove_rows`], in their order, and
-    /// their records unless they are logged already.
     pub(crate) fn announce_removed_rows(
         &self,
         collection: &str,
@@ -164,8 +137,6 @@ impl RedDBRuntime {
         records.send()
     }
 
-    /// `None` if the rows log themselves: a statement that logs everything at
-    /// its end is running, or this server sends no records.
     fn records_of_rows(&self, count: usize) -> Option<StatementRecords<'_>> {
         if UnifiedStore::deferred_store_wal_capture_active() {
             return None;
@@ -173,8 +144,6 @@ impl RedDBRuntime {
         self.statement_records(count)
     }
 
-    /// What replicas get for new rows. The caller has held the store lock
-    /// since it stored them.
     fn insertion_records(
         &self,
         collection: &str,
@@ -183,7 +152,6 @@ impl RedDBRuntime {
         with_metadata: bool,
     ) -> RedDBResult<Vec<ChangeRecord>> {
         let store = self.inner.db.snapshot().store();
-        // The same for every row but its id, bytes and metadata.
         let mut record = ChangeRecord {
             term: self.current_replication_term(),
             lsn: 0,

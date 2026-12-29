@@ -1,8 +1,3 @@
-//! `SECRET()` and `PASSWORD()` values must be encrypted or hashed before the
-//! server writes them anywhere. One row and several rows take different code,
-//! so each statement runs with both. The search covers every file of the
-//! database, before and after a checkpoint and after the database is closed.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -80,8 +75,6 @@ fn readable(dir: &Path, moment: &str, needles: &[(String, String)], wrong: &mut 
     }
 }
 
-/// `COUNT(*)` of the rows that match, which reads passwords and secrets
-/// through the normal functions.
 fn matches(runtime: &RedDBRuntime, table: &str, predicate: &str) -> usize {
     let sql = format!("SELECT id FROM {table} WHERE {predicate}");
     runtime
@@ -92,8 +85,6 @@ fn matches(runtime: &RedDBRuntime, table: &str, predicate: &str) -> usize {
         .len()
 }
 
-/// An index stores the start of numbers, texts and ids as they are, and a hash
-/// alone of everything else.
 #[test]
 fn no_index_leaves_a_secret_in_plain_text() {
     for paged in [true, false] {
@@ -109,14 +100,12 @@ fn no_index_leaves_a_secret_in_plain_text() {
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-        // A text column may refuse these. If it takes them, then not as text.
         for sql in [
             "INSERT INTO notes (id, note) VALUES (1, PASSWORD('zq902secret'))",
             "INSERT INTO notes (id, note) VALUES (2, SECRET('zq903secret'))",
         ] {
             let _ = runtime.execute_query(sql);
         }
-        // In an index on two columns only the first 8 bytes of each could show.
         let needles: Vec<_> = (900..904)
             .map(|n| (format!("text {n}"), format!("zq{n}sec")))
             .collect();
@@ -132,7 +121,6 @@ fn no_index_leaves_a_secret_in_plain_text() {
 
 #[test]
 fn no_statement_leaves_a_secret_in_plain_text() {
-    // `#` becomes a different text for each statement.
     let statements = [
         "INSERT INTO pw_plain (id, pw) VALUES (1, PASSWORD('#a'))",
         "INSERT INTO pw_plain (id, pw) VALUES (2, PASSWORD('#a')), (3, PASSWORD('#b'))",
@@ -146,7 +134,6 @@ fn no_statement_leaves_a_secret_in_plain_text() {
         "INSERT INTO both_plain (id, pw, tok) VALUES (2, PASSWORD('#a'), SECRET('#c')), (3, PASSWORD('#b'), SECRET('#d'))",
         "INSERT INTO both_keyed (id, pw, tok) VALUES (1, PASSWORD('#a'), SECRET('#c'))",
         "INSERT INTO both_keyed (id, pw, tok) VALUES (2, PASSWORD('#a'), SECRET('#c')), (3, PASSWORD('#b'), SECRET('#d'))",
-        // A table without declared columns takes another path once it exists.
         "INSERT INTO undeclared (id, v) VALUES (1, PASSWORD('#a')), (2, SECRET('#b'))",
         "INSERT INTO undeclared (id, v) VALUES (3, PASSWORD('#a')), (4, SECRET('#b'))",
         "INSERT INTO undeclared (id, v) VALUES (5, [PASSWORD('#a'), 1])",
@@ -166,7 +153,6 @@ fn no_statement_leaves_a_secret_in_plain_text() {
         "QUEUE PUSH jobs BATCH (PASSWORD('#a'), SECRET('#b'))",
         "INSERT INTO points (metric, value, pw) VALUES ('cpu', 1, PASSWORD('#a')), ('cpu', 2, SECRET('#b'))",
     ];
-    // Values and literals can also mix with parameters.
     let with_params: [(&str, &[&str]); 4] = [
         (
             "INSERT INTO pw_keyed (id, pw) VALUES ($1, PASSWORD('#a'))",
@@ -273,7 +259,6 @@ fn no_statement_leaves_a_secret_in_plain_text() {
             }
         }
 
-        // The search must be able to find text that is stored as text.
         runtime
             .execute_query("INSERT INTO control (id, v) VALUES (1, 'zqcontroltext')")
             .expect("control row");
@@ -290,7 +275,6 @@ fn no_statement_leaves_a_secret_in_plain_text() {
     }
 }
 
-/// Write the entries that wait in memory to the database file now.
 fn flush_result_cache(runtime: &RedDBRuntime) {
     for _ in 0..2_000 {
         {
@@ -300,19 +284,15 @@ fn flush_result_cache(runtime: &RedDBRuntime) {
             }
             cache.5 = Some(std::time::Instant::now());
         }
-        // It writes nothing while a background write runs.
         runtime.promote_volatile_result_cache_entry();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     panic!("the result cache still waits to write an entry");
 }
 
-/// The result cache writes the text of a query to the database file. A login
-/// query has the typed password in it.
 #[test]
 fn the_result_cache_never_writes_a_typed_secret() {
     const CACHED: &str = "SELECT id FROM ordinary WHERE v = '#'";
-    // SECRET() makes a value to store. No condition can compare with it.
     const REFUSED: &str = "SELECT id FROM both_keyed WHERE tok = SECRET('#')";
     let queries: [(&str, bool); 15] = [
         (CACHED, false),
@@ -325,12 +305,10 @@ fn the_result_cache_never_writes_a_typed_secret() {
         ("SELECT id FROM both_keyed WHERE tok = '#'", false),
         ("SELECT id FROM both_keyed WHERE tok = $1", true),
         (REFUSED, false),
-        // No row matches the key, so the server never reads the stored secret.
         ("SELECT id FROM both_keyed WHERE id = 99 AND tok = '#'", false),
         ("SELECT id FROM people WHERE id = 99 AND tok = '#'", false),
         ("SELECT id FROM ordinary WHERE id IN (SELECT id FROM both_keyed WHERE tok = '#')", false),
         ("SELECT COUNT(*) AS n FROM both_keyed WHERE tok = '#'", false),
-        // No declared column says that this value is a secret.
         ("SELECT id FROM undeclared WHERE v = '#'", false),
     ];
     for paged in [true, false] {
@@ -347,8 +325,6 @@ fn the_result_cache_never_writes_a_typed_secret() {
         let mut found = Vec::new();
         for (index, (query, parameter)) in queries.into_iter().enumerate() {
             let typed = format!("zq{index:03}typed");
-            // A result isn't cached while a background write runs. One try could
-            // miss the first query, and also a secret that reaches the files.
             for _ in 0..5 {
                 let result = if parameter {
                     runtime.execute_query_with_params(query, &[Value::text(typed.clone())])
@@ -374,7 +350,6 @@ fn the_result_cache_never_writes_a_typed_secret() {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
-        // The first query shows that the test sees what the cache writes.
         assert_eq!(found, [CACHED], "paged {paged}");
     }
 }
@@ -467,8 +442,6 @@ fn send_text(
     }
 }
 
-/// A bulk client can't send a hash or ciphertext, only text. The server must
-/// refuse text for these columns, or encrypt it.
 #[test]
 fn bulk_text_for_a_protected_column_is_never_stored_as_text() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -545,7 +518,6 @@ fn typed_rows(table: &str, first_id: i64, rows: i64, password: &str) -> CreateRo
     }
 }
 
-/// The last check before storage does not depend on the caller.
 #[test]
 fn storage_refuses_a_password_that_is_not_hashed() {
     for in_memory in [true, false] {
@@ -608,7 +580,6 @@ fn storage_refuses_a_password_that_is_not_hashed() {
             }
             assert_eq!(matches(&runtime, table, "id >= 0"), 0, "{table}");
 
-            // A refused update leaves the row as it was.
             runtime
                 .execute_query(&format!(
                     "INSERT INTO {table} (id, n, pw) VALUES (1, 1, PASSWORD('right'))"
@@ -630,7 +601,6 @@ fn storage_refuses_a_password_that_is_not_hashed() {
     }
 }
 
-/// Rows that an older version stored in plain text must stay usable.
 #[test]
 fn a_row_from_an_older_version_can_still_be_updated() {
     let dir = tempfile::tempdir().expect("temp dir");

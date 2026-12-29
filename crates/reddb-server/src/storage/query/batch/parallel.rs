@@ -1,22 +1,3 @@
-//! Morsel-driven parallel reductions and vectorized HTAP aggregations over
-//! columnar batches (`M-14` Pillar 5 / `B-14`).
-//!
-//! Inspired by Umbra / DuckDB morsel-driven parallelism:
-//!
-//! - Input [`ColumnBatch`]es (one large batch or many frozen segments) are
-//!   partitioned into fixed L2-cache-resident morsels (`2,048–4,096` rows,
-//!   zero-copy [`MorselSlice`] descriptors).
-//! - Worker threads (`1..=32`, sized from [`AutoTuningPlan::effective_htap_workers`])
-//!   dynamically pull morsels via a lock-free `AtomicUsize` cursor inside
-//!   `std::thread::scope`, accumulating into strictly thread-local `IndexMap`
-//!   partial states (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, and `GROUP BY`) with
-//!   **zero shared lock contention** during scan/filter/aggregate, followed by
-//!   one deterministic final merge.
-//! - **Stress-First Governor Coupling (`M-12`):** under
-//!   [`HardwareGreedMode::Yielding`] or small scans (`< 8,192` rows), execution
-//!   stays strictly single-threaded (`workers = 1`) on the calling thread so
-//!   OLTP p99 latency is never disturbed by background analytics.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use indexmap::IndexMap;
@@ -36,7 +17,6 @@ use crate::utils::hardware_governor::HardwareGreedMode;
 
 const DEFAULT_MIN_PARALLEL_SUM_LEN: usize = 4096;
 
-/// Zero-copy descriptor referencing one L2-resident morsel inside a batch list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MorselSlice {
     pub batch_idx: usize,
@@ -56,7 +36,6 @@ impl MorselSlice {
     }
 }
 
-/// Execution telemetry returned by [`morsel_parallel_aggregate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MorselAggregateStats {
     pub total_rows: usize,
@@ -65,14 +44,11 @@ pub struct MorselAggregateStats {
     pub fell_back_single_threaded: bool,
 }
 
-/// Resolve host/container cgroup-aware default HTAP worker count (`1..=32`).
 pub fn default_htap_workers() -> usize {
     let (vcpus, _, _) = crate::utils::cgroup_cpu::resolve_effective_vcpus();
     (vcpus.floor() as usize).clamp(1, HTAP_MAX_PARALLEL_WORKERS)
 }
 
-/// Partition `batches` into zero-copy L2-resident morsel descriptors of at most
-/// `morsel_rows` rows each.
 pub fn build_morsel_slices(batches: &[ColumnBatch], morsel_rows: usize) -> Vec<MorselSlice> {
     let step = morsel_rows.max(1);
     let total_morsels: usize = batches.iter().map(|b| b.len().div_ceil(step)).sum();
@@ -93,15 +69,10 @@ pub fn build_morsel_slices(batches: &[ColumnBatch], morsel_rows: usize) -> Vec<M
     morsels
 }
 
-/// Parallel reduction for `sum_f64`. Falls back to single-threaded
-/// SIMD under `DEFAULT_MIN_PARALLEL_SUM_LEN`.
 pub fn parallel_sum_f64(data: &[f64]) -> f64 {
     parallel_sum_f64_with(data, DEFAULT_MIN_PARALLEL_SUM_LEN)
 }
 
-/// Parallel reduction for `sum_f64` using morsel-stealing scoped threads
-/// bounded to cgroup-aware `effective_vcpus` (`1..=32`). Falls back to inline
-/// SIMD under `min_parallel_len` or on `wasm32`.
 pub fn parallel_sum_f64_with(data: &[f64], min_parallel_len: usize) -> f64 {
     let workers = default_htap_workers();
     if cfg!(target_family = "wasm") || workers <= 1 || data.len() < min_parallel_len {
@@ -149,8 +120,6 @@ pub fn parallel_sum_f64_with(data: &[f64], min_parallel_len: usize) -> f64 {
     }
 }
 
-/// Merge worker-local partial group maps into one combined map without
-/// finalizing intermediate `AVG` values.
 pub fn merge_partial_group_maps(
     partials: Vec<IndexMap<Vec<GroupKeyPart>, Vec<PartialAggregateState>>>,
 ) -> IndexMap<Vec<GroupKeyPart>, Vec<PartialAggregateState>> {
@@ -175,9 +144,6 @@ pub fn merge_partial_group_maps(
     combined
 }
 
-/// Execute one morsel slice against optional `WHERE` predicate and optional
-/// MVCC visibility mask, folding directly into the caller's thread-local
-/// `groups` map with zero batch copying.
 #[inline]
 fn process_morsel(
     batches: &[ColumnBatch],
@@ -215,17 +181,6 @@ fn process_morsel(
     }
 }
 
-/// Umbra/DuckDB-style morsel-driven parallel vectorized aggregation over one
-/// or more [`ColumnBatch`]es with optional `WHERE` predicate and MVCC
-/// visibility masks.
-///
-/// - Partitions input rows into fixed `plan.morsel_rows` (`2,048–4,096`)
-///   L2-resident morsels.
-/// - Runs strictly single-threaded when `total_rows < plan.min_parallel_rows`,
-///   `plan.workers <= 1`, `morsels.len() <= 1`, or on `wasm32`.
-/// - Otherwise fans out across `plan.workers.min(morsels.len())` scoped
-///   threads using an `AtomicUsize` work-stealing cursor, building completely
-///   thread-local partial hash maps and merging once at completion.
 pub fn morsel_parallel_aggregate(
     batches: &[ColumnBatch],
     group_columns: &[usize],
@@ -329,11 +284,6 @@ pub fn morsel_parallel_aggregate(
     }
 }
 
-/// Convenience entrypoint coupling [`morsel_parallel_aggregate`] directly to
-/// [`AutoTuningPlan`] and live [`HardwareGreedMode`] (`M-12` stress-first
-/// governor: automatically drops to `workers = 1` under `Yielding` or
-/// `< 8,192` rows, and scales smoothly across `effective_vcpus` up to 32
-/// under `Balanced`/`Greedy`).
 pub fn morsel_parallel_aggregate_with_tuning(
     batches: &[ColumnBatch],
     group_columns: &[usize],
@@ -355,13 +305,6 @@ pub fn morsel_parallel_aggregate_with_tuning(
     )
 }
 
-/// Parallel aggregate over one or more [`ColumnBatch`]es using morsel-driven
-/// execution sized from container/host `effective_vcpus` (`1..=32`).
-///
-/// Small inputs (`< 8,192` rows) run inline on the calling thread; larger
-/// single-batch or multi-batch inputs automatically fan out across L2-resident
-/// `2,048`-row morsels with exact partial-state merging (no intermediate `AVG`
-/// rounding drift).
 pub fn parallel_aggregate(
     batches: &[ColumnBatch],
     group_columns: &[usize],
@@ -470,12 +413,10 @@ mod tests {
         let mut f64_valid = Vec::with_capacity(rows);
 
         for i in 0..rows {
-            // 1 in 17 rows has NULL region key to test NULL-group parity.
             if i % 17 == 0 {
                 region_data.push(String::new());
                 region_valid.push(false);
             } else {
-                // Zipf-like skew: "us" appears much more frequently than others.
                 let idx = if i % 3 == 0 {
                     0
                 } else {
@@ -487,7 +428,6 @@ mod tests {
             let tier = (i % 5) as i64;
             tier_data.push(tier);
 
-            // Group (NULL, tier=0) has all-NULL amount values to test all-NULL groups!
             let force_null = (i % 17 == 0 && tier == 0) || (i % 13 == 0);
             if force_null {
                 int_data.push(0);
@@ -498,7 +438,6 @@ mod tests {
                 let signed = (i as i64 % 200) - 75;
                 int_data.push(signed);
                 int_valid.push(true);
-                // Dyadic floats (multiples of 0.25) ensure exact bit-level representation.
                 f64_data.push((signed as f64) * 0.25);
                 f64_valid.push(true);
             }
@@ -663,10 +602,8 @@ mod tests {
             },
         ];
 
-        // Baseline: single-threaded batch_aggregate on the full batch.
         let baseline = batch_aggregate(&batch, &[0, 1], &specs);
 
-        // Verify exact parity across workers = 1, 2, 4, 8 and morsel sizes 2048 & 4096.
         for &(workers, morsel_rows) in &[(1, 2048), (2, 2048), (4, 2048), (8, 4096)] {
             let plan = MorselExecutionPlan::new(workers, morsel_rows, HTAP_MIN_PARALLEL_ROWS);
             let (rows, stats) = morsel_parallel_aggregate(
@@ -689,7 +626,6 @@ mod tests {
             }
         }
 
-        // Also check un-grouped scalar aggregate across all ops.
         let scalar_base = batch_aggregate(&batch, &[], &specs);
         let (scalar_par, _) = morsel_parallel_aggregate(
             std::slice::from_ref(&batch),
@@ -766,7 +702,6 @@ mod tests {
         assert_eq!(par_stats.workers_used, 8);
         assert_rows_bit_identical(&seq_rows, &par_rows);
 
-        // Filter eliminating 100% of rows yields an empty result set on both paths.
         let empty_pred = Predicate::Gt {
             column: 1,
             value: Literal::Int64(999),
@@ -807,7 +742,6 @@ mod tests {
             op: AggregateOp::Sum,
         }];
 
-        // Small scan (< 8,192 rows) stays single-threaded even under Greedy.
         let small = large_htap_batch(4_096);
         let (_, small_stats) = morsel_parallel_aggregate_with_tuning(
             std::slice::from_ref(&small),
@@ -821,7 +755,6 @@ mod tests {
         assert!(small_stats.fell_back_single_threaded);
         assert_eq!(small_stats.workers_used, 1);
 
-        // Large scan under Yielding stays strictly single-threaded to protect OLTP p99.
         let large = large_htap_batch(32_768);
         let (yield_rows, yield_stats) = morsel_parallel_aggregate_with_tuning(
             std::slice::from_ref(&large),
@@ -835,7 +768,6 @@ mod tests {
         assert!(yield_stats.fell_back_single_threaded);
         assert_eq!(yield_stats.workers_used, 1);
 
-        // Same large scan under Greedy unlocks all 8 vCPUs with bit-identical results.
         let (greedy_rows, greedy_stats) = morsel_parallel_aggregate_with_tuning(
             std::slice::from_ref(&large),
             &[0],

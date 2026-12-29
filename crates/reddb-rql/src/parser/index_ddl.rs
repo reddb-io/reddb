@@ -1,18 +1,10 @@
-//! DDL Parser for CREATE INDEX and DROP INDEX
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{CreateIndexQuery, DropIndexQuery, IndexMethod, QueryExpr, DEFAULT_H3_RESOLUTION};
 use crate::lexer::Token;
 
 impl<'a> Parser<'a> {
-    /// Parse: CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (col1, ...) [USING method]
-    ///
-    /// Called after `Token::Create` has been consumed and we've peeked `Token::Index`
-    /// or `Token::Unique`.
     pub fn parse_create_index_query(&mut self) -> Result<QueryExpr, ParseError> {
-        // CREATE has already been consumed by the dispatcher
-
         let unique = self.consume(&Token::Unique)?;
 
         self.expect(Token::Index)?;
@@ -26,14 +18,12 @@ impl<'a> Parser<'a> {
 
         let table = self.parse_collection_name()?;
 
-        // PostgreSQL / Laravel standard placement: `ON table USING btree (cols)`
         let method_before = if self.consume(&Token::Using)? {
             Some(self.parse_index_method()?)
         } else {
             None
         };
 
-        // Parse column list: (col1 [ASC|DESC] [NULLS FIRST|LAST], ...)
         self.expect(Token::LParen)?;
         let mut columns = Vec::new();
         let mut keyword_columns = Vec::new();
@@ -62,7 +52,6 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::RParen)?;
 
-        // Existing RedDB placement: `ON table (cols) USING method`
         let method_after = if self.consume(&Token::Using)? {
             Some(self.parse_index_method()?)
         } else {
@@ -107,12 +96,7 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: DROP INDEX [IF EXISTS] name ON table
-    ///
-    /// Called after `Token::Drop` has been consumed and we've peeked `Token::Index`.
     pub fn parse_drop_index_query(&mut self) -> Result<QueryExpr, ParseError> {
-        // DROP has already been consumed by the dispatcher
-
         self.expect(Token::Index)?;
 
         let if_exists = self.match_if_exists()?;
@@ -130,17 +114,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse index method identifier: HASH | BTREE | BITMAP | SPATIAL | H3.
-    /// `HASH` is also a reserved keyword token, so we match both the
-    /// keyword form and the ident form — otherwise `USING HASH`
-    /// fails with "Unexpected token: HASH" even though the parser
-    /// lists HASH as an expected option.
-    ///
-    /// `H3` additionally accepts an optional parenthesised resolution
-    /// (`USING H3 (12)`); when omitted it defaults to
-    /// [`DEFAULT_H3_RESOLUTION`]. The column list is already consumed
-    /// before `USING`, so the trailing `(...)` is unambiguously the
-    /// resolution argument.
     fn parse_index_method(&mut self) -> Result<IndexMethod, ParseError> {
         let peeked = self.peek().clone();
         if matches!(peeked, Token::Hash) {
@@ -188,9 +161,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse the optional `(resolution)` argument that follows `USING H3`.
-    /// Resolution must be an integer in H3's valid `0..=15` range; absence
-    /// of the parenthesised argument yields [`DEFAULT_H3_RESOLUTION`].
     fn parse_h3_resolution_opt(&mut self) -> Result<u8, ParseError> {
         if !self.consume(&Token::LParen)? {
             return Ok(DEFAULT_H3_RESOLUTION);
@@ -211,7 +181,6 @@ impl<'a> Parser<'a> {
         Ok(resolution)
     }
 
-    /// The column, and whether it starts with a keyword without quotes.
     fn parse_index_column_path(&mut self) -> Result<(String, bool), ParseError> {
         let (mut column, is_keyword) = self.parse_index_column_segment()?;
         while self.consume(&Token::Dot)? {
@@ -221,8 +190,6 @@ impl<'a> Parser<'a> {
         Ok((column, is_keyword))
     }
 
-    /// A keyword arrives in capitals, but a condition reads it in lower case.
-    /// An index on another name finds no row, and UNIQUE refuses nothing.
     fn parse_index_column_segment(&mut self) -> Result<(String, bool), ParseError> {
         let is_name = matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_));
         let name = self.expect_ident_or_keyword()?;
@@ -296,8 +263,6 @@ mod tests {
 
     #[test]
     fn unique_is_rejected_for_methods_that_cannot_enforce_it() {
-        // BITMAP, SPATIAL and H3 were accepted with UNIQUE and then silently
-        // ignored it; reject instead of advertising a constraint nobody checks.
         for method in ["BITMAP", "CRON", "SPATIAL", "H3"] {
             let input = format!("CREATE UNIQUE INDEX idx ON t (c) USING {method}");
             let mut parser = parser(&input);
@@ -317,7 +282,6 @@ mod tests {
             assert!(query.unique, "{method}");
         }
         assert!(parse_create_index("CREATE UNIQUE INDEX idx ON t (c)").unique);
-        // Non-unique indexes of every method are unaffected.
         for method in ["BITMAP", "CRON", "SPATIAL", "H3"] {
             let query = parse_create_index(&format!("CREATE INDEX idx ON t (c) USING {method}"));
             assert!(!query.unique, "{method}");
@@ -351,7 +315,6 @@ mod tests {
             ]
         );
         assert_eq!(query.keyword_columns, ["level", "key", "data.Code"]);
-        // These keep their spelling in every statement.
         let query = parse_create_index("CREATE INDEX i ON t (count, hash)");
         assert_eq!(query.columns, ["count", "hash"]);
         assert!(query.keyword_columns.is_empty());
@@ -405,7 +368,6 @@ mod tests {
         let query = parse_create_index("CREATE INDEX idx_loc ON places (loc) USING H3 (12)");
         assert_eq!(query.method, IndexMethod::H3 { resolution: 12 });
 
-        // Lowercase method ident is accepted too.
         let query = parse_create_index("CREATE INDEX idx_loc ON places (loc) USING h3 (0)");
         assert_eq!(query.method, IndexMethod::H3 { resolution: 0 });
     }
@@ -454,12 +416,8 @@ mod tests {
 
     #[test]
     fn parse_create_index_using_spatial_is_generic_spatial_method() {
-        // `USING SPATIAL` is the generic spatial request; the engine maps
-        // it to the default spatial backend (H3 as of #1578). The parser
-        // only needs to surface the generic `Spatial` method here.
         let query = parse_create_index("CREATE INDEX gix ON places (loc) USING SPATIAL");
         assert_eq!(query.method, IndexMethod::Spatial);
-        // Lowercase ident is accepted too.
         let query = parse_create_index("CREATE INDEX gix ON places (loc) USING spatial");
         assert_eq!(query.method, IndexMethod::Spatial);
     }

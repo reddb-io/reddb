@@ -1,19 +1,3 @@
-//! Versioned GRAPH collections retain MVCC history (Phase 3 of the
-//! multi-model versioning rollout; KV was Phase 1, documents Phase 2).
-//!
-//! A graph collection that has opted into versioning
-//! (`vcs.set_versioned(collection, true)`) must keep prior node
-//! versions physically alive so time-travel (`AS OF`) reads resolve the
-//! snapshot-visible version per logical node — exactly like a versioned
-//! table row / document. Graph nodes are stored as their own
-//! `EntityKind::GraphNode`, but they carry the same `logical_id` /
-//! `xmin` / `xmax` MVCC fields a table row does, so the table-row
-//! versioning machinery applies once the node carries an explicit
-//! logical id.
-//!
-//! A non-versioned graph collection keeps last-writer-wins semantics
-//! (in-place mutation, no history accumulation).
-
 use std::sync::Arc;
 
 use reddb::application::{
@@ -54,7 +38,6 @@ fn commit(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
         .hash
 }
 
-/// Insert a node `(label, node_type, score)` and return its stable `rid`.
 fn insert_node(rt: &RedDBRuntime, collection: &str, label: &str, score: i64) -> u64 {
     let sql = format!(
         "INSERT INTO {collection} NODE (label, node_type, score) \
@@ -86,15 +69,12 @@ fn insert_edge(rt: &RedDBRuntime, collection: &str, from: u64, to: u64) -> u64 {
     }
 }
 
-/// UPDATE the node's `score` to `value`.
 fn update_score(rt: &RedDBRuntime, collection: &str, label: &str, value: i64) {
     let sql = format!("UPDATE {collection} NODES SET score = {value} WHERE label = '{label}'");
     rt.execute_query(&sql)
         .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
-/// Read `score` for the node with `label` at a historical commit via
-/// SQL `AS OF`. Returns `None` when not visible.
 fn as_of_score(rt: &RedDBRuntime, collection: &str, label: &str, commit_hash: &str) -> Option<i64> {
     let sql = format!(
         "SELECT score FROM {collection} AS OF COMMIT '{commit_hash}' WHERE label = '{label}'"
@@ -102,7 +82,6 @@ fn as_of_score(rt: &RedDBRuntime, collection: &str, label: &str, commit_hash: &s
     read_single_score(rt, &sql)
 }
 
-/// Read `score` for the node with `label` against the live snapshot.
 fn live_score(rt: &RedDBRuntime, collection: &str, label: &str) -> Option<i64> {
     let sql = format!("SELECT score FROM {collection} WHERE label = '{label}'");
     read_single_score(rt, &sql)
@@ -1348,7 +1327,6 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
 
 #[test]
 fn pending_graph_merge_status_survives_reopen() {
-    // The shared workset survives a restart, including its unresolved merge.
     check_pending_graph_merge_after_reopen(0);
 }
 
@@ -1427,7 +1405,6 @@ fn check_pending_graph_merge_after_reopen(conn: u64) {
         .unwrap();
     assert_eq!(status.head_commit.as_deref(), Some(main_head.as_str()));
     if conn != 0 {
-        // A new connection can have the old number but has its own workset.
         assert!(status.merge_state_id.is_none());
         assert_eq!(status.unresolved_conflicts, 0);
         clear_current_connection_id();
@@ -1465,8 +1442,6 @@ fn check_pending_graph_merge_after_reopen(conn: u64) {
     clear_current_connection_id();
 }
 
-/// Time-travel: versioned graph node, insert score=1 @P1, UPDATE to 2,
-/// AS OF P1 must still see score=1.
 #[test]
 fn versioned_graph_node_update_retains_prior_version_for_as_of() {
     let rt = rt();
@@ -1494,8 +1469,6 @@ fn versioned_graph_node_update_retains_prior_version_for_as_of() {
     clear_current_connection_id();
 }
 
-/// Delete-tombstone: versioned graph node, insert score=1 @P1, DELETE,
-/// current read absent, AS OF P1 still resolves the node.
 #[test]
 fn versioned_graph_node_delete_keeps_history_for_as_of() {
     let rt = rt();
@@ -1524,8 +1497,6 @@ fn versioned_graph_node_delete_keeps_history_for_as_of() {
     clear_current_connection_id();
 }
 
-/// First-committer-wins: two txns both snapshot score=1, both UPDATE,
-/// T1 commits, T2 commit must fail with a serialization conflict.
 #[test]
 fn concurrent_versioned_graph_node_update_conflicts_on_second_commit() {
     let rt = rt();
@@ -1563,9 +1534,6 @@ fn concurrent_versioned_graph_node_update_conflicts_on_second_commit() {
     clear_current_connection_id();
 }
 
-/// Regression: a NON-versioned graph collection keeps last-writer-wins —
-/// sequential UPDATEs do not conflict, the live read sees the latest
-/// value, and no prior versions accumulate.
 #[test]
 fn non_versioned_graph_node_is_last_writer_wins() {
     let rt = rt();

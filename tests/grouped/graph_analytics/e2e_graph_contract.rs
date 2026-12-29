@@ -364,8 +364,6 @@ fn graph_contract_rejects_commit_write_skew() {
 
 const PEOPLE: &str = "INSERT INTO people NODE (label,node_type,age) VALUES ('alice','Person',30),('acme','Company',NULL)";
 
-/// One transaction deletes the company, another one adds an edge to it. Each
-/// is right alone, so only a COMMIT that checks the rules can refuse the second.
 fn the_second_commit_is_refused(runtime: &RedDBRuntime) {
     set_current_connection_id(CONNECTION);
     runtime.execute_query("BEGIN").unwrap();
@@ -391,11 +389,9 @@ fn the_first_rules_of_a_graph_count_for_the_next_commit() {
     let runtime = RedDBRuntime::in_memory().unwrap();
     set_current_connection_id(CONNECTION);
     runtime.execute_query("CREATE GRAPH people").unwrap();
-    // This COMMIT learns that no graph has rules.
     for sql in ["BEGIN", PEOPLE, "COMMIT", "BEGIN"] {
         runtime.execute_query(sql).unwrap();
     }
-    // Rules wait for open transactions, so none can miss the first ones.
     set_current_connection_id(CONNECTION + 1);
     let refused = runtime.set_graph_contract("people", Some(contract()));
     assert!(refused.unwrap_err().to_string().contains("transactions"));

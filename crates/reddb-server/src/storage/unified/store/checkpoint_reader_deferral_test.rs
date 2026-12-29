@@ -1,12 +1,3 @@
-//! A checkpoint that finds a reader holding a collection defers it instead of
-//! copying it with every writer waiting.
-//!
-//! On RedDB Cloud a 3.6-second scan of a 308,000-row table overlapped the
-//! periodic checkpoint: the delta waited for it, gave up, and the checkpoint
-//! copied the whole table and rebuilt its indexes, holding writers for 75
-//! seconds. The table here is under the size the checkpoint waits for scans
-//! of before it holds writers, which stands for a scan that begins after that
-//! wait, as that one did.
 use crate::storage::unified::store::{
     arm_checkpoint_kill, set_checkpoint_hook, set_reader_deferral_wal_bytes_max_for_test,
     take_deferred_collections, take_republished_collections,
@@ -18,7 +9,6 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const ROWS: u64 = 30_000;
-/// Rows whose score the statements before the checkpoint change.
 const UPDATED: u64 = 200;
 
 fn open(path: &Path) -> RedDBRuntime {
@@ -46,8 +36,6 @@ fn load(runtime: &RedDBRuntime, table: &str, from: u64, to: u64) {
     }
 }
 
-/// A table of `ROWS` rows published by a checkpoint, then changed by a
-/// statement, so that the next checkpoint has a delta to write.
 fn prepare(runtime: &RedDBRuntime) {
     for table in ["ratings", "side"] {
         runtime
@@ -76,7 +64,6 @@ fn scalar(runtime: &RedDBRuntime, sql: &str) -> u64 {
         .unwrap_or_else(|_| panic!("{sql} returned {value}")) as u64
 }
 
-/// The rows and the sum of the scores of `ratings`.
 fn state(runtime: &RedDBRuntime) -> (u64, u64) {
     (
         scalar(runtime, "SELECT COUNT(*) AS n FROM ratings"),
@@ -84,14 +71,11 @@ fn state(runtime: &RedDBRuntime) -> (u64, u64) {
     )
 }
 
-/// The state `prepare` leaves, with `inserted` rows of score 1 added after it.
 fn expected(inserted: u64) -> (u64, u64) {
     let loaded: u64 = (0..ROWS).map(|id| id % 7).sum();
     (ROWS + inserted, loaded + 100 * UPDATED + inserted)
 }
 
-/// A scan of `ratings` in progress: it holds the table's base until released,
-/// or until `hold` has passed.
 struct HeldScan {
     release: mpsc::Sender<()>,
     thread: std::thread::JoinHandle<()>,
@@ -119,12 +103,6 @@ impl HeldScan {
         let thread = std::thread::spawn(move || {
             manager
                 .try_for_each_entity(usize::MAX, |entity| {
-                    // A resident row is visited under its segment's read
-                    // lock, which every insert into the table waits for: a
-                    // scan stopped on one is a lock cycle with the writers
-                    // of this test, not the reader of the incident. A scan
-                    // stays on such a row for a moment only; it is the base
-                    // it holds for as long as it runs. Stop on a base row.
                     if resident.contains(&entity.id) {
                         return true;
                     }
@@ -145,8 +123,6 @@ impl HeldScan {
         Self { release, thread }
     }
 
-    /// A scan that stops on the first row it visits, resident or not, holding
-    /// the collection's base lock (and, on a resident row, a segment lock).
     fn start_any(runtime: &RedDBRuntime, table: &str, hold: Duration) -> Self {
         let manager = runtime
             .db()
@@ -168,9 +144,6 @@ impl HeldScan {
         Self { release, thread }
     }
 
-    /// A scan of a table that has no base yet: all its rows are resident, and
-    /// the scan holds the collection's base lock (empty) and a segment lock
-    /// while it is stopped, so no insert into that table can run meanwhile.
     fn start_resident(runtime: &RedDBRuntime, table: &str, hold: Duration) -> Self {
         let manager = runtime
             .db()
@@ -198,26 +171,15 @@ impl HeldScan {
         self.thread.join().expect("scan thread");
     }
 
-    /// Let the scan run until its hold ends on its own, without waiting.
     fn abandon(self) {
         std::mem::forget(self);
     }
 }
 
-/// The data tree, the key index and the secondary indexes of each table agree,
-/// and its primary key is enforced:
-/// - every row of a full scan is found by its key, and only it: every key of
-///   a table of up to 3,000 rows; beyond that the first and last 50 and every
-///   127th key;
-/// - for up to 12 score values, `WHERE score = v` (the index on `score` where
-///   there is one) finds exactly the rows the scan has with that score;
-/// - inserting a row with an existing key fails, and the row is unchanged.
 fn check_invariants(runtime: &RedDBRuntime, tables: &[String], context: &str) {
     check_invariants_on(runtime, tables, "score", true, context);
 }
 
-/// `check_invariants` for tables whose indexed column is `column`, with or
-/// without a `payload` column.
 fn check_invariants_on(
     runtime: &RedDBRuntime,
     tables: &[String],
@@ -262,8 +224,6 @@ fn check_invariants_on(
                 .collect()
         };
         for (id, score, payload) in sampled {
-            // The key is not projected: with it the statement is planned as
-            // a scan, not as the lookup this checks.
             let found: Vec<i64> = runtime
                 .execute_query(&format!("SELECT {column} FROM {table} WHERE id = {id}"))
                 .unwrap_or_else(|error| panic!("{context}: {table} id {id}: {error}"))
@@ -330,8 +290,6 @@ fn check_invariants_on(
     }
 }
 
-/// Statements that insert one row at a time into `ratings` and `side` and
-/// record the longest any of them waited.
 struct Writers {
     progress: mpsc::Receiver<()>,
     stop: Arc<AtomicBool>,
@@ -362,7 +320,6 @@ impl Writers {
                         longest = longest.max(started.elapsed());
                     }
                     inserted.fetch_add(1, Ordering::AcqRel);
-                    // Coalesce notifications without ever blocking the writer.
                     let _ = notify.try_send(());
                     id += 1;
                     std::thread::sleep(Duration::from_millis(2));
@@ -370,7 +327,6 @@ impl Writers {
                 longest
             })
         };
-        // Let them reach their steady pace before the checkpoint.
         while inserted.load(Ordering::Acquire) < 5 {
             progress.recv().expect("writer stopped during startup");
         }
@@ -389,7 +345,6 @@ impl Writers {
         }
     }
 
-    /// Rows inserted into `ratings`, and the longest wait of a statement.
     fn stop(self) -> (u64, Duration) {
         self.stop.store(true, Ordering::Release);
         let longest = self.thread.join().expect("writer thread");
@@ -397,9 +352,6 @@ impl Writers {
     }
 }
 
-/// Fails a test that has not finished within `limit`: names the step it was
-/// at and the state of every thread of the process, and aborts it, instead of
-/// leaving a deadlock to hang the run.
 struct Deadline {
     step: Arc<std::sync::Mutex<String>>,
     done: Arc<AtomicBool>,
@@ -408,8 +360,6 @@ struct Deadline {
 impl Deadline {
     fn new(test: &'static str, limit: Duration) -> Self {
         #[cfg(target_os = "linux")]
-        // SAFETY: lets a debugger attach to this process to dump its stacks;
-        // no memory is touched.
         unsafe {
             libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0);
         }
@@ -427,8 +377,6 @@ impl Deadline {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let step = step.lock().map(|step| step.clone()).unwrap_or_default();
-                // Straight to the file descriptor: the test harness captures
-                // `eprintln!`, and loses it when the process aborts.
                 use std::io::Write;
                 let report = format!(
                     "{test}: still at `{step}` after {limit:?}; threads:\n{}\n{}\n",
@@ -457,10 +405,6 @@ impl Drop for Deadline {
     }
 }
 
-/// Every thread's stack, which names the lock each one waits for, from gdb
-/// when the machine has it. gdb stops every thread of this process, the one
-/// waiting for it included, so its output goes to a file: through a pipe it
-/// would fill the pipe and wait for a reader it has stopped.
 fn thread_stacks() -> String {
     let path = std::env::temp_dir().join(format!("deferral-stacks-{}.txt", std::process::id()));
     let Ok(file) = std::fs::File::create(&path) else {
@@ -486,7 +430,6 @@ fn thread_stacks() -> String {
     format!("{status:?}\n{stacks}")
 }
 
-/// Name, scheduler state and kernel wait channel of every thread.
 fn thread_states() -> String {
     let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
         return "(no /proc)".into();
@@ -521,9 +464,6 @@ fn of_ratings(log: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// A checkpoint the writers wait on for as long as a scan of a table runs,
-/// and longer, is what took the control database down. This one must leave
-/// the table and keep its delta for the next.
 #[test]
 fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     let deadline = Deadline::new(
@@ -536,7 +476,6 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     prepare(&runtime);
 
     deadline.step("hold a scan");
-    // Keep the scan pinned until both the checkpoint and a subsequent write finish.
     let scan = HeldScan::start(&runtime, None);
     deadline.step("start writers");
     let writers = Writers::start(&runtime, ROWS);
@@ -564,7 +503,6 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
         1,
         "the checkpoint did not defer: {deferred:?}"
     );
-    // Enforce the latency budget on optimized builds. Progress above is required on every build.
     if !cfg!(debug_assertions) {
         assert!(
             checkpoint < Duration::from_millis(1_500),
@@ -581,8 +519,6 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     assert!(stats.retained_wal_bytes > 0, "{stats:?}");
     assert_eq!(state(&runtime), expected(inserted_during));
 
-    // The scan ends; the next checkpoint writes the delta it kept, the
-    // statements before and during the first checkpoint included.
     deadline.step("release the scan");
     scan.release();
     runtime
@@ -613,8 +549,6 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     assert_eq!(state(&reopened), expected(inserted));
 }
 
-/// A store that stops between a checkpoint that deferred a table and the next
-/// one has that table's changes in the WAL only. Recovery must find them.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_crash_after_a_deferring_checkpoint_recovers_every_change() {
@@ -652,8 +586,6 @@ fn a_crash_after_a_deferring_checkpoint_recovers_every_change() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("crash child");
-    // The child aborts itself on its own deadline; this one covers a child
-    // that cannot even do that.
     let started = Instant::now();
     while child.try_wait().expect("child status").is_none() {
         if started.elapsed() > Duration::from_secs(300) {
@@ -683,7 +615,6 @@ fn a_crash_after_a_deferring_checkpoint_recovers_every_change() {
     assert_eq!(state(&reopened), expected(AFTER));
 }
 
-/// Rows of score 1, the way the writers insert them.
 fn load_scored(runtime: &RedDBRuntime, from: u64, to: u64) {
     for id in from..to {
         runtime
@@ -694,9 +625,6 @@ fn load_scored(runtime: &RedDBRuntime, from: u64, to: u64) {
     }
 }
 
-/// A scan that never ends: no checkpoint copies the table for it or holds the
-/// writers longer than its bounded wait, and the WAL kept for the table stops
-/// at its bound, past which the table is published as before deferral.
 #[test]
 fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() {
     let deadline = Deadline::new(
@@ -740,8 +668,6 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
         );
         assert!(of_ratings(take_republished_collections()).is_empty());
         assert_eq!(of_ratings(take_deferred_collections()).len(), 1);
-        // The first three give up at once; later ones wait a second for the
-        // readers, with new ones queued, before they give up again.
         let bound = if checkpoint <= 3 {
             Duration::from_millis(1_500)
         } else {
@@ -767,8 +693,6 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
     );
     assert_eq!(state(&runtime), expected(inserted));
 
-    // Force the fallback while the scan still holds the base. Release it
-    // only after the copy has been made, just before installation.
     set_reader_deferral_wal_bytes_max_for_test(*wal_bytes.last().unwrap());
     set_checkpoint_hook(move || scan.release());
     deadline.step("checkpoint at the WAL bound");
@@ -793,8 +717,6 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
     assert_eq!(state(&reopened), expected(inserted));
 }
 
-/// Without a reader nothing changes: the checkpoint writes the delta and
-/// cuts the WAL.
 #[test]
 fn without_a_reader_the_checkpoint_writes_the_delta_and_cuts_the_wal() {
     let _deadline = Deadline::new(
@@ -816,9 +738,6 @@ fn without_a_reader_the_checkpoint_writes_the_delta_and_cuts_the_wal() {
     assert_eq!(state(&runtime), expected(0));
 }
 
-/// A planned stop finds statements that still read. It must not copy the
-/// table they hold: the changes are in the WAL, and the next start has them
-/// (B-810, where such a stop took six minutes).
 #[test]
 fn a_stop_defers_a_table_a_scan_holds_and_the_next_start_has_its_changes() {
     let deadline = Deadline::new(
@@ -870,9 +789,6 @@ fn a_stop_defers_a_table_a_scan_holds_and_the_next_start_has_its_changes() {
     assert_eq!(state(&open(&path)), expected(1));
 }
 
-/// The size and the settings of the reported stop (B-810): 500,000 rows with
-/// an index in a single file with bounded disk residency, a vault and a login,
-/// and a reader that never ends. Run an optimized build with `--ignored`.
 #[test]
 #[ignore = "loads 500,000 rows"]
 fn a_stop_beside_a_reader_of_500_000_rows_takes_less_than_ten_seconds() {
@@ -951,8 +867,6 @@ fn a_stop_beside_a_reader_of_500_000_rows_takes_less_than_ten_seconds() {
     assert!(stop < Duration::from_secs(10), "the stop took {stop:?}");
 }
 
-/// An explicit checkpoint, which backups and snapshots take before copying
-/// the data file, never leaves a change outside of it.
 #[test]
 fn an_explicit_checkpoint_never_defers() {
     let _deadline = Deadline::new(
@@ -977,16 +891,8 @@ fn an_explicit_checkpoint_never_defers() {
     assert_eq!(state(&runtime), expected(0));
 }
 
-// ---------------------------------------------------------------------------
-// Durability of a deferral: a process killed (SIGKILL) at any point between a
-// checkpoint that defers a table and the checkpoint that finally publishes it
-// recovers every committed change, row by row, by key and through indexes.
-// ---------------------------------------------------------------------------
-
-/// The committed contents the store must hold: table -> id -> (score, payload).
 type Model = std::collections::BTreeMap<String, std::collections::BTreeMap<i64, (i64, String)>>;
 
-/// Statements applied to the store and to the model alike.
 struct Scenario<'a> {
     runtime: &'a RedDBRuntime,
     model: Model,
@@ -1055,7 +961,6 @@ impl Scenario<'_> {
         }
     }
 
-    /// Record what is committed now, for the parent to check after the kill.
     fn save(&self, directory: &Path) {
         let mut text = String::new();
         for (table, rows) in &self.model {
@@ -1097,9 +1002,6 @@ fn integer(value: Option<&reddb_types::Value>) -> i64 {
     }
 }
 
-/// The store holds exactly `model`: every row of every table in order, each
-/// sampled key by lookup, the scores through the index on `ratings.score`, and
-/// no table the model does not have.
 fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
     for (table, rows) in model {
         let result = runtime
@@ -1139,10 +1041,7 @@ fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
                 first.map(|index| &expected[index]),
             );
         }
-        // Lookups by key: present rows, and removed or never-written ones.
         let mut keys: Vec<i64> = rows.keys().copied().step_by(97).collect();
-        // Not -1: a cached plan answers `WHERE id = -1` with the row of id 1,
-        // with or without any deferral (reddb#3145).
         keys.push(1_000_000);
         keys.extend(1_000..1_003);
         for key in keys {
@@ -1160,7 +1059,6 @@ fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
         }
     }
     if let Some(rows) = model.get("ratings") {
-        // Through the index on `payload`, declared while the table was deferred.
         {
             for id in [5i64, 1_050, 5_005, ROWS as i64 + 60] {
                 let found: Vec<i64> = runtime
@@ -1178,10 +1076,6 @@ fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
             }
         }
         for score in [3, 103, 1_003, 7_003] {
-            // Compared as a set: with an index on `score`, `ORDER BY id`
-            // here does not come back in id order, with or without a
-            // deferral (`the_deferral_scenario_without_deferral`); that is a
-            // defect of the query, not of what the store holds.
             let mut found: Vec<i64> = runtime
                 .execute_query(&format!(
                     "SELECT id FROM ratings WHERE score = {score} ORDER BY id"
@@ -1223,16 +1117,10 @@ fn verify(runtime: &RedDBRuntime, model: &Model, context: &str) {
     }
 }
 
-/// How the store of a scenario is configured.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Profile {
-    /// Bounded disk residency, as the control stores run: scans hold bases
-    /// and checkpoints defer.
     Bounded,
-    /// No bounded residency: no base to hold, nothing deferred, but the WAL
-    /// images kept for deltas (`finish_paged_write`) are exercised.
     Unbounded,
-    /// Bounded, with strict checkpoints and no scans.
     Control,
 }
 
@@ -1240,17 +1128,12 @@ fn open_profile(path: &Path, profile: Profile) -> RedDBRuntime {
     if profile != Profile::Unbounded {
         return open(path);
     }
-    // A paged, operational store (the server's layout), without bounded
-    // residency: the default persistent options are a single embedded file,
-    // which a checkpoint rewrites whole and never publishes in pages.
     let mut runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(path)
             .with_storage_profile(
                 crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
             .expect("paged profile")
-            // Every row stays resident without bounded residency, and the
-            // scenario's tables with their WAL replay outgrow 64 MiB.
             .with_memory_budget(256 * 1024 * 1024),
     )
     .expect("open runtime");
@@ -1265,7 +1148,6 @@ fn open_profile(path: &Path, profile: Profile) -> RedDBRuntime {
 fn kill_now() -> ! {
     #[cfg(unix)]
     {
-        // SAFETY: sends a signal to this process; touches no memory.
         unsafe {
             libc::kill(libc::getpid(), libc::SIGKILL);
         }
@@ -1275,8 +1157,6 @@ fn kill_now() -> ! {
     std::process::abort()
 }
 
-/// Inserts one row at a time into `concurrent` while a checkpoint runs, and
-/// records each id after its statement returned: those must survive a kill.
 struct ConcurrentWriter {
     stop: Arc<AtomicBool>,
     thread: std::thread::JoinHandle<()>,
@@ -1321,8 +1201,6 @@ impl ConcurrentWriter {
     }
 }
 
-/// Every insert into `concurrent` that returned is there; at most the one in
-/// flight when the process died is there besides.
 fn verify_concurrent(runtime: &RedDBRuntime, directory: &Path, context: &str) {
     let returned = std::fs::read_to_string(directory.join("concurrent.log"))
         .map(|text| text.lines().count() as i64)
@@ -1343,9 +1221,6 @@ fn verify_concurrent(runtime: &RedDBRuntime, directory: &Path, context: &str) {
     );
 }
 
-/// The scenario, run in a child process: `stage` names where it is killed:
-/// `<checkpoint>:<point>` inside a checkpoint (see `arm_checkpoint_kill`), or
-/// `after-<checkpoint>` right after it.
 fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, deadline: &Deadline) {
     let scans_held = profile == Profile::Bounded;
     let runtime = open_profile(&directory.join("store.rdb"), profile);
@@ -1355,7 +1230,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     };
     let checkpoint = |scenario: &Scenario, name: &str, deferring: bool| {
         deadline.step(format!("checkpoint {name}"));
-        // What is committed before a checkpoint is what must survive it.
         scenario.save(directory);
         let point = stage
             .and_then(|stage| stage.strip_prefix(name))
@@ -1366,7 +1240,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
             "cut" => "cut",
             other => panic!("unknown kill point {other}"),
         });
-        // Writes keep arriving while the checkpoint runs.
         let writer =
             (name != "baseline").then(|| ConcurrentWriter::start(scenario.runtime, directory));
         arm_checkpoint_kill(point);
@@ -1388,9 +1261,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
             point.is_none(),
             "the kill at {name}:{point:?} was not reached"
         );
-        // Not with the two transactions of the first deferral still open:
-        // lookups by key are then answered by scans (about 250 ms each in a
-        // debug build), and the check is made once they end instead.
         if stage.is_none() && name != "first-deferral" {
             check_invariants(
                 scenario.runtime,
@@ -1415,7 +1285,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
         assert_eq!(deferred, expected, "{context}");
     };
 
-    // A table that will be deferred, with an index, and others beside it.
     deadline.step("setup");
     scenario.create("ratings");
     scenario.insert("ratings", 0..ROWS as i64, |id| id % 7);
@@ -1424,7 +1293,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.insert("side", 0..2_000, |id| id % 5);
     scenario.create("doomed");
     scenario.insert("doomed", 0..100, |id| id);
-    // Large enough that changing every row overflows a delta: copied.
     scenario.create("copied");
     let copied = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 1;
     scenario.insert("copied", 0..copied, |id| id % 5);
@@ -1432,9 +1300,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.sql("CREATE TABLE concurrent (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
     checkpoint(&scenario, "baseline", false);
 
-    // Changes of every kind to the table a scan will hold, and to another
-    // that the same checkpoint publishes; one transaction left open across it
-    // that commits later, another that rolls back.
     deadline.step("changes before the first deferral");
     scenario.add_score("ratings", 0..UPDATED as i64, 100);
     scenario.delete("ratings", 1_000..1_100);
@@ -1443,7 +1308,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.delete("side", 1_500..1_600);
     {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-        // Not in the model: uncommitted until after the first deferral.
         set_current_connection_id(901);
         scenario.sql("BEGIN");
         scenario.sql("UPDATE ratings SET score = score + 7000 WHERE id >= 5000 AND id < 5010");
@@ -1462,10 +1326,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     }
     stop_after(&scenario, "after-first-deferral");
 
-    // Between the two deferrals: one transaction commits and the other rolls
-    // back, the deferred table changes again and has its schema and indexes
-    // changed, tables are created, truncated and dropped, and another table
-    // gets an index.
     deadline.step("between the deferrals");
     {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -1499,15 +1359,11 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.insert("transient", 0..10, |id| id);
     scenario.drop_table("transient");
     scenario.drop_table("doomed");
-    // Every row of `copied` changes: the next checkpoint copies it.
     scenario.add_score("copied", 0..copied, 1);
-    // A table created and indexed between the deferrals, first published by
-    // the second one while a scan holds it.
     scenario.create("late");
     scenario.insert("late", 0..300, |id| id % 4);
     scenario.sql("CREATE INDEX late_score ON late (score)");
 
-    // Two tables held: the first deferred again, the second for the first time.
     deadline.step("hold scans of ratings and side");
     let scans = scans_held.then(|| {
         (
@@ -1515,18 +1371,11 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
             HeldScan::start_on(&runtime, "side", None),
         )
     });
-    // `late` has no base yet; a scan of it keeps its first base from being
-    // installed. A reader of `copied` arrives once the copy is made, before
-    // its base is locked for installation.
-    // Held until the checkpoint returns: one that ended during the wait for
-    // the scans of `ratings` and `side` let the first base be installed.
     let late_scan =
         scans_held.then(|| HeldScan::start_resident(&runtime, "late", Duration::from_secs(120)));
     if scans_held {
         let reader = runtime.clone();
         set_checkpoint_hook(move || {
-            // Every row of `copied` changed and is resident: the scan stops
-            // on the first one, holding the base's lock all the same.
             HeldScan::start_any(&reader, "copied", Duration::from_secs(3)).abandon();
         });
     }
@@ -1537,15 +1386,10 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     expect_deferred(deferred, &["copied", "ratings", "side"], "second deferral");
     stop_after(&scenario, "after-second-deferral");
 
-    // More changes, then an operator's checkpoint while both scans still run.
     deadline.step("changes before the explicit checkpoint");
     scenario.add_score("ratings", 4_000..4_010, 3);
     scenario.delete("side", 0..10);
     scenario.insert("fresh", 50..60, |id| id);
-    // `late` was first published by the second deferral, its base left
-    // uninstalled and its indexes published: changing it now gives the
-    // explicit checkpoint the delta a table without a base must not take
-    // (it would leave the key and score indexes behind the data tree).
     scenario.insert("late", 300..320, |id| id % 4);
     scenario.add_score("late", 0..10, 5);
     let release = std::thread::spawn(move || {
@@ -1571,7 +1415,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
 }
 
 impl Scenario<'_> {
-    /// Every table the scenario keeps, `concurrent` included.
     fn tables(&self) -> Vec<String> {
         let mut tables: Vec<String> = self.model.keys().cloned().collect();
         tables.push("concurrent".into());
@@ -1585,8 +1428,6 @@ impl Scenario<'_> {
     }
 }
 
-/// The scenario with strict checkpoints and no scans: what the deferral run
-/// must match.
 #[test]
 fn the_deferral_scenario_without_deferral() {
     let deadline = Deadline::new("control scenario", Duration::from_secs(420));
@@ -1594,9 +1435,6 @@ fn the_deferral_scenario_without_deferral() {
     deferral_scenario(directory.path(), None, Profile::Control, &deadline);
 }
 
-/// Run the scenario in a child process killed at `stage`, recover, and
-/// compare everything; then a checkpoint that may defer, with a scan held, a
-/// reopen, an explicit checkpoint and another reopen, comparing each time.
 #[cfg(target_os = "linux")]
 fn kill_stage(test: &'static str, stage: Option<&'static str>, profile: Profile) {
     const CHILD: &str = "REDDB_TEST_DEFERRAL_SCENARIO_DIR";
@@ -1649,7 +1487,6 @@ fn kill_stage(test: &'static str, stage: Option<&'static str>, profile: Profile)
         .chain(std::iter::once("concurrent".to_string()))
         .collect();
     let recovered = open_profile(&path, profile);
-    // Without a checkpoint first (B-1056).
     let health = recovered.db().health();
     assert!(health.is_healthy(), "{context}: {:?}", health.issues);
     verify(&recovered, &model, &format!("{context}, recovered"));
@@ -1660,8 +1497,6 @@ fn kill_stage(test: &'static str, stage: Option<&'static str>, profile: Profile)
         &format!("{context}, recovered"),
     );
     deadline.step("deferring checkpoint after recovery");
-    // Released a little later: recovery may leave more WAL than a deferral
-    // may keep, and then this checkpoint copies and waits for the scan.
     let scan = (profile == Profile::Bounded)
         .then(|| HeldScan::start(&recovered, Some(Duration::from_millis(1_500))));
     recovered
@@ -1705,7 +1540,6 @@ fn kill_stage(test: &'static str, stage: Option<&'static str>, profile: Profile)
     );
 }
 
-/// One test per stage, so each fits its own timeout and names what failed.
 macro_rules! kill_stage_tests {
     ($($name:ident => $stage:expr, $profile:expr;)*) => {$(
         #[cfg(target_os = "linux")]
@@ -1735,7 +1569,6 @@ kill_stage_tests! {
     unbounded_killed_publishing_the_explicit_checkpoint => Some("explicit:published"), Profile::Unbounded;
 }
 
-/// Rows of about a kilobyte into `side`, `count` of them from `first`.
 fn fill_side(runtime: &RedDBRuntime, first: u64, count: u64) {
     let payload = "x".repeat(1_000);
     for start in (first..first + count).step_by(128) {
@@ -1751,10 +1584,6 @@ fn fill_side(runtime: &RedDBRuntime, first: u64, count: u64) {
     }
 }
 
-/// The WAL a deferral keeps is replayed into resident memory by recovery, so
-/// it is bounded by a quarter of the store's resident memory as well as by
-/// 256 MiB. A store killed with that much WAL recovers under its limit, and a
-/// checkpoint past the bound defers nothing and cuts the WAL.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
@@ -1782,7 +1611,6 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
             vec!["ratings".to_string()]
         );
         scan.release();
-        // Up to just under the bound, with the deferral outstanding.
         deadline.step("fill the WAL");
         let mut rows = 0;
         while store.wal_bytes() < cap / 20 * 19 && rows < 1_000_000 {
@@ -1825,7 +1653,6 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
     let runtime = open(&path);
     assert_eq!(state(&runtime), expected(0));
     assert_side_holds(&runtime, rows, "recovered under the memory limit");
-    // Past the bound a checkpoint that may defer does not: it cuts the WAL.
     deadline.step("past the bound");
     let store = runtime.db().store();
     let cap = store.reader_deferral_wal_bytes_max();
@@ -1859,8 +1686,6 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
     assert_eq!(state(&reopened), expected_with_first_ten_bumped());
 }
 
-/// `side` holds exactly the rows `fill_side` wrote, ids `0..rows`, each with
-/// its full payload.
 fn assert_side_holds(runtime: &RedDBRuntime, rows: u64, context: &str) {
     let payload = "x".repeat(1_000);
     let records = runtime
@@ -1886,17 +1711,11 @@ fn assert_side_holds(runtime: &RedDBRuntime, rows: u64, context: &str) {
     }
 }
 
-/// `expected(0)` with the score of ids 0..10 raised by one.
 fn expected_with_first_ten_bumped() -> (u64, u64) {
     let (rows, sum) = expected(0);
     (rows, sum + 10)
 }
 
-/// Each checkpoint validates the WAL's ownership journal before it may cut
-/// the WAL. Reading the whole WAL for it held the writers longer the more WAL
-/// a deferral kept. Run with `--ignored --nocapture` to see the stall at about
-/// 10 and 200 MiB of kept WAL, with the incremental validation and with a
-/// full one.
 #[test]
 #[ignore = "measurement: writes about 200 MiB"]
 fn measure_the_write_stall_with_200_mib_of_kept_wal() {
@@ -1948,8 +1767,6 @@ fn measure_the_write_stall_with_200_mib_of_kept_wal() {
     }
 }
 
-/// A table of `2 * MAINTENANCE_PACED_FROM_ROWS + 500` rows and an empty one,
-/// published by a checkpoint.
 fn wide_store(directory: &Path) -> RedDBRuntime {
     use crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS;
     let mut runtime = RedDBRuntime::with_options(
@@ -1980,14 +1797,9 @@ fn wide_store(directory: &Path) -> RedDBRuntime {
     runtime
 }
 
-/// A checkpoint by volume deferred a table a lazy cursor pinned, and was
-/// asked for again before every later statement: 40 statements took 40
-/// checkpoints and 40 deferrals. A deferred table is not the reason for one
-/// again for a while.
 #[test]
 fn a_cursor_pinning_a_table_does_not_make_every_statement_checkpoint() {
     let _deadline = Deadline::new("volume backoff", Duration::from_secs(300));
-    // Off by default; this test is about what it does when turned on.
     crate::storage::unified::store::set_volume_deferral_for_test(Some(true));
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = wide_store(directory.path());
@@ -2029,7 +1841,6 @@ fn a_cursor_pinning_a_table_does_not_make_every_statement_checkpoint() {
         deferred <= 1,
         "40 statements deferred the table {deferred} times"
     );
-    // The cursor is gone: the table is published as usual.
     runtime.checkpoint().expect("checkpoint");
     assert!(runtime
         .db()
@@ -2038,16 +1849,11 @@ fn a_cursor_pinning_a_table_does_not_make_every_statement_checkpoint() {
         .is_empty());
 }
 
-/// The checkpoint's own staged copy of a table, gone stale because a writer
-/// kept writing, held the table's base and was taken for a reader: the
-/// flagged checkpoint copied the table and then left it unpublished with the
-/// WAL uncut, every time. With no reader, it must publish and cut.
 #[test]
 fn a_stale_staged_copy_is_not_taken_for_a_reader() {
     let _deadline = Deadline::new("stale staged copy", Duration::from_secs(600));
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = Arc::new(wide_store(directory.path()));
-    // More changed rows than a delta takes: the next checkpoint copies.
     assert_eq!(
         runtime
             .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
@@ -2103,10 +1909,6 @@ fn a_stale_staged_copy_is_not_taken_for_a_reader() {
     );
 }
 
-/// A reader that arrives between the copy of a table and the installation of
-/// the copy as its base used to hold the writers until it ended. A checkpoint
-/// that may defer holds the base's lock from the copy to the installation, so
-/// no reader arrives in between, and finishes within its bounded waits.
 #[test]
 fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
     let _deadline = Deadline::new("reader during copy", Duration::from_secs(600));
@@ -2119,7 +1921,6 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
             .affected_rows,
         6_000
     );
-    // Scans of `wide` back to back from another thread, each a fresh reader.
     let stop = Arc::new(AtomicBool::new(false));
     let scanner = {
         let runtime = Arc::clone(&runtime);
@@ -2135,7 +1936,6 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
             scans
         })
     };
-    // And a writer, whose longest wait is what a checkpoint costs it.
     let writer = {
         let runtime = Arc::clone(&runtime);
         let stop = Arc::clone(&stop);
@@ -2167,15 +1967,10 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
     eprintln!(
         "checkpoint {took:?} with {scans} scans, deferred {deferred:?}, longest write {longest:?}"
     );
-    // The checkpoint waits for scans and may stage a copy without holding
-    // writers. With them held it copies the table (a delta cannot take this
-    // many changes, reader or not) and waits for a reader no longer than its
-    // bound: a write never waits longer than the checkpoint.
     assert!(
         longest < took + Duration::from_secs(1),
         "a write waited {longest:?}, longer than the {took:?} checkpoint"
     );
-    // Published or deferred, the store holds every row.
     assert_eq!(
         scalar(&runtime, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
         6_000
@@ -2198,11 +1993,6 @@ fn volume_checkpoint_deferral_is_off_unless_turned_on() {
     assert!(volume_deferral_setting(Some(" ON ")));
 }
 
-/// A table published for the first time while a scan held it: its base could
-/// not be installed, and the checkpoint left it without one, its key and
-/// secondary indexes published. The next checkpoint applied a delta to the
-/// data tree alone and installed the base with the old indexes: rows found by
-/// a scan were not found by key or by score, even after a reopen.
 #[test]
 fn a_first_base_left_uninstalled_then_a_delta_keeps_every_index() {
     let _deadline = Deadline::new("first base left uninstalled", Duration::from_secs(300));
@@ -2245,7 +2035,6 @@ fn a_first_base_left_uninstalled_then_a_delta_keeps_every_index() {
         &tables,
         "after the first publication under a scan",
     );
-    // The delta of the reproduction: ten new rows of score 9, one row moved.
     insert(&runtime, 2_000..2_010, Some(9));
     runtime
         .execute_query("UPDATE fresh SET score = 100 WHERE id = 5")
@@ -2271,12 +2060,6 @@ fn a_first_base_left_uninstalled_then_a_delta_keeps_every_index() {
     assert_eq!(scalar(&reopened, "SELECT COUNT(*) AS n FROM fresh"), 2_010);
 }
 
-/// Readers of a table while a checkpoint that may defer copies it: the base
-/// is locked from the end of the copies to the installation (index rebuild
-/// and publication included), so scans and cursors of that table wait for
-/// that stretch; lookups by key wait for the whole checkpoint, as they always
-/// did (the published trees are locked for writing throughout). Nothing may
-/// deadlock, every read returns the right answer, and the indexes agree after.
 #[test]
 fn readers_of_a_table_while_it_is_copied_and_installed() {
     let deadline = Deadline::new("readers during a reserved copy", Duration::from_secs(600));
@@ -2356,8 +2139,6 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
         }),
         Duration::from_millis(5),
     );
-    // A fixed head start can expire before the first query has even run.
-    // Keep all four loops running while each completes its first operation.
     drop(ready);
     for count in 0..4 {
         deadline.step(format!("start concurrent workload ({count}/4 ready)"));
@@ -2401,25 +2182,17 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
     );
 }
 
-/// A reader that holds one table and then reads another, while a checkpoint
-/// copies both: the checkpoint has locked the second table's base for its
-/// installation, and the first table cannot be deferred (nothing of it was
-/// published since the store opened), so its copy is installed whatever it
-/// waits for. Waiting for that reader with the second base locked would be a
-/// cycle; the checkpoint installs every copy with no base locked instead.
 #[test]
 fn a_reader_of_two_tables_does_not_deadlock_a_copy_that_cannot_be_deferred() {
     let _deadline = Deadline::new("reader of two tables", Duration::from_secs(600));
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = wide_store(directory.path());
     let rows = 2 * crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS as usize + 500;
-    // Copy the same rows in one statement, before starting the concurrent reader.
     let copied = runtime
         .execute_query("INSERT INTO other (id, grp) SELECT id, grp FROM wide")
         .expect("load other");
     assert_eq!(copied.affected_rows, rows as u64);
     runtime.checkpoint().expect("other on disk");
-    // More changes than a delta takes: both tables are copied.
     for table in ["wide", "other"] {
         runtime
             .execute_query(&format!("UPDATE {table} SET grp = 1 WHERE id < 6000"))
@@ -2443,15 +2216,11 @@ fn a_reader_of_two_tables_does_not_deadlock_a_copy_that_cannot_be_deferred() {
         let mut waited = None;
         other
             .try_for_each_entity(usize::MAX, |entity| {
-                // Stop on a base row (a resident one is visited under a
-                // segment lock the writers of the checkpoint wait for).
                 if resident.contains(&entity.id) {
                     return true;
                 }
                 let _ = entered.send(());
                 let _ = go_rx.recv_timeout(Duration::from_secs(120));
-                // Past the bounded wait for `other`'s base: `wide`'s base is
-                // locked for its installation by now.
                 std::thread::sleep(Duration::from_millis(300));
                 let started = Instant::now();
                 wide.try_for_each_entity(usize::MAX, |_| false)
@@ -2474,9 +2243,6 @@ fn a_reader_of_two_tables_does_not_deadlock_a_copy_that_cannot_be_deferred() {
     let took = started.elapsed();
     let waited = reader.join().expect("reader");
     eprintln!("checkpoint {took:?}, deferred {deferred:?}, reader waited for wide {waited:?}");
-    // With `wide`'s base kept locked, the reader waits for the rest of the
-    // checkpoint (7.5 s in a debug build) if `wide` is installed first, and
-    // forever (this test's deadline) if `other` is.
     assert!(
         waited < Duration::from_secs(2),
         "the reader of other waited {waited:?} for wide's base"
@@ -2515,22 +2281,12 @@ pub(super) fn record_reader_wait(budget: super::ReaderWaits, wait: Duration) {
     });
 }
 
-/// Once deferral is due, each wait for a reader with the writers held is a
-/// second; one per held table took a checkpoint with many held tables past
-/// the 30 s an HTTP handler has. All of them come out of one budget, and the
-/// tables still held once it is spent are deferred without waiting.
-///
-/// Discard each table's mutation history after a real update, so its delta
-/// gives up before waiting and the copy must wait for the base reader. This
-/// exercises the same cutoff as journal overflow without a bulk load.
 #[test]
 fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     const TABLES: usize = 6;
     const CHANGED: u64 = 32;
     let _deadline = Deadline::new("due budget", Duration::from_secs(600));
     let directory = tempfile::tempdir().expect("temporary store");
-    // Room for every change before the first deferring checkpoint: a
-    // checkpoint by write volume in between would publish some tables.
     let mut runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.path().join("held.rdb"))
             .with_memory_budget(1024 * 1024 * 1024)
@@ -2546,7 +2302,6 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
                 "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
             ))
             .expect("create table");
-        // Leave unchanged rows on disk for HeldScan to pin.
         load(&runtime, table, 0, CHANGED * 2);
     }
     runtime.checkpoint().expect("baseline checkpoint");
@@ -2575,9 +2330,6 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
         .iter()
         .map(|table| HeldScan::start_on(&runtime, table, None))
         .collect();
-    // Three checkpoints that leave the WAL uncut make the next one due. They
-    // wait half a second in all for readers; the rest of their time is the
-    // checkpoint's own work, which the due one does as well.
     let mut work = Duration::ZERO;
     for round in 1..=3 {
         let started = Instant::now();
@@ -2603,8 +2355,6 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     let took = started.elapsed();
     eprintln!("due checkpoint: {took:?}, deferred {deferred:?}");
     assert_eq!(deferred.len(), TABLES, "{deferred:?}");
-    // Check the actual deadline shared by the six tables even when the host
-    // suspends this process in the middle of the checkpoint.
     let waits = READER_WAITS.take().unwrap();
     assert!(waits.len() >= TABLES, "{waits:?}");
     let deadline = waits[0].0.until;
@@ -2646,16 +2396,9 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     check_invariants(&runtime, &tables, "after the explicit checkpoint");
 }
 
-/// Without bounded residency a collection has no base for a scan to hold,
-/// but a reader of its published data tree keeps a delta out all the same,
-/// and a checkpoint that may defer leaves the collection where the previous
-/// one published it. The WAL it keeps recovers every change after a crash.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_unbounded_store_defers_a_table_whose_data_tree_a_reader_holds() {
-    // On the 8 MiB stack the server gives its threads: opening this store
-    // in a debug build takes about as much as a test thread's 2 MiB, and
-    // overflowed it in CI.
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(unbounded_deferral)
@@ -2695,7 +2438,6 @@ fn unbounded_deferral() {
             .expect("deferral available");
         assert_eq!(deferred, vec!["t".to_string()]);
         check_invariants(&runtime, &tables, "unbounded, deferred");
-        // Changes after the deferral, then a crash with the WAL uncut.
         load(&runtime, "t", 2_000, 2_100);
         runtime
             .execute_query("UPDATE t SET score = 50 WHERE id >= 100 AND id < 110")

@@ -1,10 +1,3 @@
-//! End-to-end: hypertable retention scalars over SQL.
-//!
-//! Covers HYPERTABLE_SHOW_CHUNKS, HYPERTABLE_DROP_CHUNKS_BEFORE, and
-//! HYPERTABLE_SWEEP_EXPIRED. All three are thin wrappers over
-//! HypertableRegistry — the tests prove they're wired correctly
-//! through the scalar dispatcher.
-
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -62,9 +55,6 @@ fn drop_chunks_before_cutoff_removes_stale() {
         })
         .expect("ins");
     }
-    // Drop chunks whose max_ts <= 1h — the first two chunks qualify
-    // (they cover [0h, 1h) and [1h, 2h) but max_ts observed is the
-    // insert timestamp, so chunk-0 max=0 and chunk-1 max=HOUR_NS).
     let r = q
         .execute(ExecuteQueryInput {
             query: format!("SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', {HOUR_NS}) AS n"),
@@ -85,8 +75,6 @@ fn drop_chunks_before_cutoff_removes_stale() {
 fn sweep_expired_respects_ttl() {
     let rt = rt();
     let q = &rt;
-    // 1-hour chunks, 1-hour TTL. A chunk with max_ts=0 expires at 1h;
-    // sweeping at 3h should reclaim it.
     q.execute(ExecuteQueryInput {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'".into(),
     })
@@ -111,8 +99,6 @@ fn sweep_expired_respects_ttl() {
 
 #[test]
 fn sweep_all_expired_crosses_every_hypertable() {
-    // Two hypertables, both TTL '1h'; sweep_all should reclaim
-    // expired chunks across both in one call.
     let rt = rt();
     let q = &rt;
     q.execute(ExecuteQueryInput {
@@ -146,11 +132,6 @@ fn sweep_all_expired_crosses_every_hypertable() {
 
 #[test]
 fn set_and_get_ttl_roundtrip() {
-    // Verifies the TTL mutation surface. Note: the runtime result
-    // cache collapses identical SELECTs; scalar calls with side
-    // effects on external registries don't invalidate it. We read
-    // the post-mutation state through the registry API directly —
-    // what production clients on a fresh session would also see.
     let rt = rt();
     let q = &rt;
     q.execute(ExecuteQueryInput {
@@ -158,7 +139,6 @@ fn set_and_get_ttl_roundtrip() {
     })
     .expect("create ok");
 
-    // SET via SQL.
     q.execute(ExecuteQueryInput {
         query: "SELECT HYPERTABLE_SET_TTL('metrics', '7d') AS ok".into(),
     })
@@ -168,7 +148,6 @@ fn set_and_get_ttl_roundtrip() {
     let spec = db.hypertables().get("metrics").expect("spec");
     assert_eq!(spec.default_ttl_ns, Some(7 * 86_400_000_000_000));
 
-    // Clear via null.
     q.execute(ExecuteQueryInput {
         query: "SELECT HYPERTABLE_SET_TTL('metrics', null) AS ok".into(),
     })
@@ -186,14 +165,11 @@ fn chunks_expiring_within_horizon_previews_without_drop() {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'".into(),
     })
     .expect("create ok");
-    // Insert chunk at ts=0. Its max_ts=0, effective expiry = 1h.
     q.execute(ExecuteQueryInput {
         query: "INSERT INTO metrics (ts, v) VALUES (0, 1.0)".into(),
     })
     .expect("ins");
 
-    // At now=30m, horizon=1h (so window = [30m, 1h30m]), the chunk's
-    // expiry at 1h falls inside — preview should show it.
     let now_ns: i64 = 30 * 60 * 1_000_000_000;
     let horizon: i64 = 3_600_000_000_000;
     let r = q
@@ -209,7 +185,6 @@ fn chunks_expiring_within_horizon_previews_without_drop() {
         other => panic!("expected Array, got {other:?}"),
     }
 
-    // Chunk still present — preview must be side-effect-free.
     let db = rt.db();
     assert_eq!(db.hypertables().show_chunks("metrics").len(), 1);
 }
@@ -218,7 +193,6 @@ fn chunks_expiring_within_horizon_previews_without_drop() {
 fn sweep_without_ttl_is_noop() {
     let rt = rt();
     let q = &rt;
-    // No TTL — even old chunks stay.
     q.execute(ExecuteQueryInput {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
     })

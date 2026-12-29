@@ -1,7 +1,3 @@
-//! Public contract coverage for statement execution context and DML
-//! routing. These tests intentionally drive `execute_query` and the
-//! application use case surface instead of private frame modules.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -27,8 +23,6 @@ fn temp_db_path(label: &str) -> support::TempDbFile {
     support::temp_db_file(label)
 }
 
-// A read deliberately skips caching when a writer owns the publication
-// fence. Warm one identity at a time and check every result, including misses.
 fn warm_scalar(rt: &RedDBRuntime, sql: &str, expected: &str) {
     let before = rt.result_blob_cache().stats().insertions();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -43,8 +37,6 @@ fn warm_scalar(rt: &RedDBRuntime, sql: &str, expected: &str) {
     assert_eq!(rt.result_blob_cache().stats().insertions(), before + 1);
 }
 
-// A read whose result was not cached leaves nothing to publish, so the query
-// runs again while waiting.
 fn wait_for_result_blob_insertions(
     rt: &RedDBRuntime,
     sql: &str,
@@ -772,25 +764,21 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
         assert!(read(empty).result.records.is_empty());
         runtime.result_cache_metrics().0 - before
     };
-    // The server itself can empty the cache now and then, so once is enough.
     let kept = (0..10).any(|round| {
         let warm = hits_of_both() == 2;
         update("amount", 250 + round, 2);
         hits_of_both() == 2 && warm
     });
-    // A primary may forget more: its writes also change its replication log.
     assert!(
         primary || kept,
         "an update outside of both ranges, parameters: {with_parameters}"
     );
 
-    // The row stays in its range, but the kept answer shows the changed column.
     update("amount", 150, 1);
     assert_eq!(
         read(low).result.records[0].get("amount"),
         Some(&Value::Integer(150))
     );
-    // It moves from one range to the other.
     update("store_id", 30, 1);
     assert!(read(low).result.records.is_empty());
     assert_eq!(

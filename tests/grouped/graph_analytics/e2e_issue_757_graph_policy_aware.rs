@@ -1,16 +1,3 @@
-//! Issue #757 — graph analytics and traversal are policy-aware.
-//!
-//! Pins the granular action names exposed for Red UI (`graph:read`,
-//! `graph:traverse`, `graph:algorithm:run`, `graph:*`) and the
-//! structured UI-safe denial envelope (`principal=… action=graph:…
-//! resource=graph:* denied by IAM policy`).
-//!
-//! The tests run under `PolicyOnly` enforcement so the IAM evaluator
-//! is exercised directly — `LegacyRbac` would let the role-based
-//! fallback mask a missing grant.
-//!
-//! Refs #757 — child of PRD #735.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -63,10 +50,6 @@ fn err_string<T: std::fmt::Debug>(result: Result<T, reddb::RedDBError>) -> Strin
     format!("{:?}", result.unwrap_err())
 }
 
-/// Seed a small graph (`alice -KNOWS-> bob`) so traversal /
-/// neighborhood / properties queries have data to operate on. CREATE
-/// + INSERT run as admin so the test focus stays on the read-side
-/// policy check.
 fn seed_graph(rt: &RedDBRuntime) {
     as_user("admin", Role::Admin, || {
         rt.execute_query("CREATE GRAPH tales").unwrap();
@@ -85,8 +68,6 @@ fn seed_graph(rt: &RedDBRuntime) {
 fn catalog_advertises_graph_actions() {
     use reddb::auth::action_catalog::{is_valid_action, lookup};
 
-    // The contract Red UI builds against: every verb in the action
-    // class set is in the catalog and validates as a policy action.
     for action in &[
         "graph:read",
         "graph:traverse",
@@ -122,8 +103,6 @@ fn properties_allowed_with_graph_read_grant() {
 fn properties_denied_returns_structured_reason() {
     let (_dir, rt, store) = runtime_with_auth();
     seed_graph(&rt);
-    // Grant traversal but not metadata read — Red UI should see the
-    // properties toolbar action rejected with a structured envelope.
     attach_alice_policy(
         &store,
         "graph-traverse-only",
@@ -160,10 +139,6 @@ fn neighborhood_allowed_with_graph_traverse_grant() {
 
 #[test]
 fn match_pattern_query_uses_graph_traverse() {
-    // The `MATCH … RETURN` surface maps to `QueryExpr::Graph` — it
-    // must gate on `graph:traverse`, not `graph:read`, so the
-    // explorer's pattern-walk toolbar action is independently
-    // grantable from plain metadata reads.
     let (_dir, rt, store) = runtime_with_auth();
     seed_graph(&rt);
     attach_alice_policy(
@@ -204,9 +179,6 @@ fn neighborhood_denied_without_traverse_grant() {
 fn algorithm_run_requires_dedicated_grant() {
     let (_dir, rt, store) = runtime_with_auth();
     seed_graph(&rt);
-    // Grant read + traversal but NOT algorithm — the expensive
-    // analytics toolbar must not be reachable through a plain
-    // traversal grant.
     attach_alice_policy(
         &store,
         "graph-no-algo",
@@ -221,7 +193,6 @@ fn algorithm_run_requires_dedicated_grant() {
     assert!(err.contains("action=`graph:algorithm:run`"), "got {err}");
     assert!(err.contains("resource=`graph:*`"), "got {err}");
 
-    // Granting graph:algorithm:run unblocks the call.
     attach_alice_policy(
         &store,
         "graph-algo-run",

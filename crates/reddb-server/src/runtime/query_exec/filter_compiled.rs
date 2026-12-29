@@ -1,31 +1,3 @@
-//! Compiled entity-level filter interpreter.
-//!
-//! Counterpart of `storage::query::filter_compiled::CompiledFilter`,
-//! but for the runtime's `ast::Filter` evaluated against
-//! `UnifiedEntity` (the schemaless production hot path used by
-//! every table scan in `runtime/query_exec/table.rs`).
-//!
-//! # Why this exists
-//!
-//! `evaluate_entity_filter` in `helpers.rs` is the legacy walker.
-//! For every (predicate × row) pair it calls `resolve_entity_field`,
-//! which walks ~6 system-field string compares plus an entity-kind
-//! match plus a HashMap lookup before it actually returns a value.
-//! On a 100k-row scan with a 3-predicate WHERE, that is ~1.8M
-//! string compares dominated by the per-call constant.
-//!
-//! `CompiledEntityFilter` runs the field-classification logic
-//! **once** at compile time: for every `FieldRef` in the filter
-//! AST it produces a single [`EntityFieldKind`] enum value that
-//! tells the per-row evaluator exactly where to read the value
-//! from. The hot loop then dispatches on a small enum (cheap match)
-//! instead of replaying the string-compare cascade on every row.
-//!
-//! Same opcode + bool-stack pattern as
-//! `storage::query::filter_compiled::CompiledFilter`. Same parity
-//! contract — a fuzz test compares 1 000 random filters against
-//! `evaluate_entity_filter` to guard against drift.
-
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -36,52 +8,21 @@ use crate::storage::unified::entity::{field_name_bloom, EntityData, EntityKind, 
 use reddb_rql::ast::{CompareOp, FieldRef, Filter};
 use reddb_types::{DataType, Value};
 
-/// Pre-classified field reference. The classifier in
-/// [`classify_field`] turns every `FieldRef` into one of these
-/// variants exactly once at compile time, so the per-row evaluator
-/// only does the cheap match dispatch.
 #[derive(Debug, Clone)]
 pub enum EntityFieldKind {
-    /// `entity.logical_id().raw()`.
     SystemEntityId,
-    /// `entity.created_at`.
     SystemCreatedAt,
-    /// `entity.updated_at`.
     SystemUpdatedAt,
-    /// `entity.sequence_id`.
     SystemSequenceId,
-    /// `entity.kind.collection()`.
     SystemCollection,
-    /// `entity.kind.storage_type()`.
     SystemKind,
-    /// Only valid for `EntityKind::TableRow` — returns its `row_id`.
     SystemRowId,
-    /// User column on a row, looked up by name. Plain SQL columns.
     RowField(String),
-    /// User column with compile-time resolved index into `row.columns`.
-    /// Hot path for bulk-inserted entities (schema path) — O(1) positional
-    /// access. Falls back to HashMap lookup when entity was single-inserted
-    /// (named path). Replaces `RowField` when the collection schema is
-    /// available at filter compile time.
     RowFieldFast { name: String, idx: u16 },
-    /// Document path traversal (`column.nested.field`). Falls back
-    /// to the slow `resolve_entity_document_path` only on rows
-    /// that have a matching root field.
     DocumentPath(String),
-    /// Field reference doesn't correspond to any known fast path.
-    /// The per-row evaluator falls back to the legacy
-    /// `resolve_entity_field` walker, preserving correctness.
     Unknown,
 }
 
-/// Classify a [`FieldRef`] against the table context. Equivalent
-/// to the work `resolve_entity_field` does on every call, but
-/// performed exactly once per compile.
-///
-/// `schema_cols` is the ordered list of user column names for the collection
-/// (from `SegmentManager::column_schema()`). When provided, plain user columns
-/// are classified as [`EntityFieldKind::RowFieldFast`] with a pre-resolved
-/// index — O(1) positional access in the per-row hot path.
 pub(crate) fn classify_field(
     field: &FieldRef,
     table_name: &str,
@@ -107,8 +48,6 @@ fn classify_field_inner(
 ) -> EntityFieldKind {
     let column = match field {
         FieldRef::TableColumn { table, column } => {
-            // If the qualifier targets a different table, treat as
-            // a document path lookup (slow fallback).
             if !table.is_empty()
                 && !runtime_table_context_matches(
                     table.as_str(),
@@ -123,8 +62,6 @@ fn classify_field_inner(
         _ => return EntityFieldKind::Unknown,
     };
 
-    // System fields take precedence — same order as
-    // `resolve_entity_field`.
     match column {
         "rid" | "entity_id" => return EntityFieldKind::SystemEntityId,
         "rcreated_at" | "created_at" => return EntityFieldKind::SystemCreatedAt,
@@ -136,14 +73,10 @@ fn classify_field_inner(
         _ => {}
     }
 
-    // Document path? Detected by the dot-separator in the column.
     if column.contains('.') {
         return EntityFieldKind::DocumentPath(column.to_string());
     }
 
-    // Schema-resolved fast path: when the collection schema is known at
-    // compile time, emit RowFieldFast with the pre-resolved column index.
-    // Per-row cost drops from O(n schema search) to O(1) array index.
     if let Some(schema) = schema_cols {
         if let Some(idx) = schema.iter().position(|s| s.as_str() == column) {
             return EntityFieldKind::RowFieldFast {
@@ -156,17 +89,11 @@ fn classify_field_inner(
     EntityFieldKind::RowField(column.to_string())
 }
 
-/// Compile-time resolver for a named list of columns.
-///
-/// Builds once before the hot loop; each `get_value` call is a
-/// direct enum-dispatch to the right entity accessor — no string
-/// compares or HashMap lookups.
 pub(crate) struct EntityColumnResolver {
     pub kinds: Vec<EntityFieldKind>,
 }
 
 impl EntityColumnResolver {
-    /// Classify `column_names` against `(table_name, table_alias)`.
     pub fn build(column_names: &[String], table_name: &str, table_alias: &str) -> Self {
         let kinds = column_names
             .iter()
@@ -181,9 +108,6 @@ impl EntityColumnResolver {
         Self { kinds }
     }
 
-    /// Try to read column `idx` directly from `entity`.
-    /// Returns `None` for complex kinds (DocumentPath, Unknown) that need
-    /// a full record.
     pub fn get_value<'a>(
         &'a self,
         idx: usize,
@@ -191,14 +115,11 @@ impl EntityColumnResolver {
     ) -> Option<Cow<'a, Value>> {
         let kind = self.kinds.get(idx)?;
         match kind {
-            // These two need the slow path — signal the caller to fall back.
             EntityFieldKind::DocumentPath(_) | EntityFieldKind::Unknown => None,
             other => resolve_kind(other, entity),
         }
     }
 
-    /// Returns `true` when every column in this resolver can be
-    /// answered directly from the entity (no record needed).
     pub fn is_all_fast(&self) -> bool {
         self.kinds.iter().all(|k| {
             !matches!(
@@ -209,9 +130,6 @@ impl EntityColumnResolver {
     }
 }
 
-/// Resolve an [`EntityFieldKind`] against a live entity. The fast
-/// counterpart of `resolve_entity_field`: every variant maps to a
-/// single direct accessor.
 pub(crate) fn resolve_kind<'a>(
     kind: &'a EntityFieldKind,
     entity: &'a UnifiedEntity,
@@ -268,17 +186,12 @@ pub(crate) fn resolve_kind<'a>(
         }
         EntityFieldKind::RowField(name) => resolve_named_field(name, entity),
         EntityFieldKind::RowFieldFast { name, idx } => {
-            // Only rows keep their values in schema order. A graph node with a
-            // declared column holds the value under its name.
             let Some(row) = entity.data.as_row() else {
                 return resolve_named_field(name, entity);
             };
-            // Single-source document: offset-read the promoted field
-            // straight from the body when it is no longer materialised.
             if let Some(v) = document_body_field(row, name) {
                 return Some(Cow::Owned(v));
             }
-            // Fast path (bulk-insert entities): columns[] in schema order, O(1).
             if row.named.is_none()
                 && row.schema.as_ref().is_none_or(|schema| {
                     schema
@@ -288,7 +201,6 @@ pub(crate) fn resolve_kind<'a>(
             {
                 return row.columns.get(*idx as usize).map(Cow::Borrowed);
             }
-            // Fallback (single-insert entities): named HashMap, also O(1).
             if let Some(v) = row.get_field(name) {
                 return Some(Cow::Borrowed(v));
             }
@@ -299,39 +211,25 @@ pub(crate) fn resolve_kind<'a>(
             }
             None
         }
-        EntityFieldKind::DocumentPath(_path) => {
-            // Document path needs the slow walker because the path
-            // segments are dynamic. Compile-time we can't resolve
-            // anything beyond noticing this is a path query.
-            None
-        }
+        EntityFieldKind::DocumentPath(_path) => None,
         EntityFieldKind::Unknown => None,
     }
 }
 
-/// Read a user column by its name from any kind of entity.
 fn resolve_named_field<'a>(name: &'a str, entity: &'a UnifiedEntity) -> Option<Cow<'a, Value>> {
-    // Hot path: SQL column on a TableRow.
     if let Some(row) = entity.data.as_row() {
-        // Single-source document: bare fields offset-read from the body.
         if let Some(v) = document_body_field(row, name) {
             return Some(Cow::Owned(v));
         }
         if let Some(v) = row.get_field(name) {
             return Some(Cow::Borrowed(v));
         }
-        // Document without a body-promoted `id` falls back to the
-        // entity logical id — keeps `WHERE id = <v>` matching the
-        // stable row identity (#1363) without overriding a real
-        // `id` column or a body-promoted `id` field above.
         if name == "id" && row_has_document_body(row) {
             return Some(Cow::Owned(Value::UnsignedInteger(
                 entity.logical_id().raw(),
             )));
         }
     }
-    // Graph node / edge property fallback for queries that
-    // run against graph data with column-style references.
     if let EntityData::Node(ref node) = entity.data {
         if let Some(v) = node.properties.get(name) {
             return Some(Cow::Borrowed(v));
@@ -342,11 +240,6 @@ fn resolve_named_field<'a>(name: &'a str, entity: &'a UnifiedEntity) -> Option<C
             return Some(Cow::Borrowed(v));
         }
     }
-    // EntityKind top-level fields (`label`, `node_type` on
-    // GraphNode; `label`, `from_node`, `to_node` on GraphEdge).
-    // Mirrors `resolve_entity_field` in helpers.rs so a SQL
-    // predicate like `WHERE label = 'X'` matches a node whose
-    // `label` lives on the kind, not in `properties`.
     match &entity.kind {
         EntityKind::GraphNode(ref gn) => match name {
             "label" => {
@@ -397,9 +290,6 @@ fn resolve_named_field<'a>(name: &'a str, entity: &'a UnifiedEntity) -> Option<C
     if let Some(value) = native_filter_value(&entity.data, name) {
         return Some(Cow::Owned(value));
     }
-    // `id` aliases the entity logical id when no real column or
-    // property named `id` exists — mirrors `resolve_entity_field`
-    // so documents/KV match `WHERE id = <v>` by logical id.
     if name == "id" {
         return Some(Cow::Owned(Value::UnsignedInteger(
             entity.logical_id().raw(),
@@ -408,21 +298,16 @@ fn resolve_named_field<'a>(name: &'a str, entity: &'a UnifiedEntity) -> Option<C
     None
 }
 
-/// The type for which a hash lookup in this list is the whole answer: every
-/// value has it, and two values of it are equal only when they are the same.
 fn hashed_type(values: &[Value]) -> Option<DataType> {
     let mut types = values
         .iter()
         .filter(|value| !value.is_null())
         .map(Value::data_type);
     let first = types.next()?;
-    // `7` and `7.0` are one number in two spellings.
     let one_spelling = !matches!(first, DataType::DecimalText | DataType::Money);
     (one_spelling && types.all(|other| other == first)).then_some(first)
 }
 
-/// A long `IN` list finds what a short one finds: `7` in a column of another
-/// number type, a moment in seconds next to milliseconds.
 fn equals_unhashed(candidate: &Value, set: &HashSet<Value>, hashed: Option<DataType>) -> bool {
     !matches!(
         candidate,
@@ -440,10 +325,6 @@ fn row_has_document_body(row: &crate::storage::unified::entity::RowData) -> bool
     )
 }
 
-/// Offset-read a single-source document's top-level field from its body.
-///
-/// Returns the value of top-level field `name` decoded from the row's binary
-/// `body` container, or `None` when the row has no binary-container body.
 fn document_body_field(
     row: &crate::storage::unified::entity::RowData,
     name: &str,
@@ -454,11 +335,6 @@ fn document_body_field(
     }
 }
 
-/// One opcode in a [`CompiledEntityFilter`] op stream.
-///
-/// All field references have been pre-classified into
-/// [`EntityFieldKind`] so the per-row evaluator is a small match
-/// over enum variants — no string compares, no AST walking.
 #[derive(Debug, Clone)]
 pub enum CompiledEntityOp {
     Compare {
@@ -471,21 +347,15 @@ pub enum CompiledEntityOp {
         low: Value,
         high: Value,
     },
-    /// IN-list with ≤ IN_SMALL_THRESHOLD values: linear scan (avoids HashSet overhead for tiny lists).
     InList {
         kind: EntityFieldKind,
         values: Vec<Value>,
     },
-    /// IN-list with > IN_SMALL_THRESHOLD values: O(1) HashSet probe.
-    /// Built once at compile time; shared across evaluate() calls via Arc.
     InSet {
         kind: EntityFieldKind,
         set: Arc<HashSet<Value>>,
         hashed: Option<DataType>,
     },
-    /// IN-list with > IN_BLOOM_THRESHOLD values: SplitBlockBloom pre-filter + HashSet fallback.
-    /// Bloom eliminates ~99% of non-matching rows before touching the HashSet.
-    /// Built once at compile time.
     InBloom {
         kind: EntityFieldKind,
         set: Arc<HashSet<Value>>,
@@ -514,32 +384,22 @@ pub enum CompiledEntityOp {
     IsNotNull {
         kind: EntityFieldKind,
     },
-    /// `GEO_DISTANCE(column, lat, lon) < number` and the like, on the point in
-    /// the column. A value that is no point is left to the full evaluation.
     Geo {
         kind: EntityFieldKind,
         test: GeoTest,
     },
-    /// Pop top 2 bools, push lhs && rhs.
     And,
-    /// Pop top 2 bools, push lhs || rhs.
     Or,
-    /// Pop top, push !top.
     Not,
-    /// One of the leaf variants whose AST shape doesn't have a
-    /// fast classification yet — falls back to the legacy walker
-    /// for that subtree. Box keeps the variant size small.
     Fallback(Box<Filter>),
 }
 
 impl CompiledEntityOp {
-    /// Whether a row can need the full evaluation of the filter.
     fn can_be_undecided(&self) -> bool {
         matches!(self, Self::Fallback(_) | Self::Geo { .. })
     }
 }
 
-/// A comparison that needs nothing of a row but the point in one column.
 #[derive(Debug, Clone)]
 pub enum GeoTest {
     Distance {
@@ -552,7 +412,6 @@ pub enum GeoTest {
 }
 
 impl GeoTest {
-    /// The column and the test of `lhs op rhs`, when all else is literal.
     pub(super) fn recognize<'a>(
         lhs: &'a Expr,
         op: CompareOp,
@@ -611,34 +470,19 @@ impl GeoTest {
     }
 }
 
-/// Whether `lhs op rhs` is a [`GeoTest`].
 pub(in crate::runtime) fn is_geo_test(lhs: &Expr, op: CompareOp, rhs: &Expr) -> bool {
     GeoTest::recognize(lhs, op, rhs).is_some()
 }
 
-/// A compiled entity filter: flat opcode list + the table context
-/// captured at compile time so fallback paths can re-enter the
-/// legacy walker.
 #[derive(Debug, Clone)]
 pub struct CompiledEntityFilter {
     ops: Vec<CompiledEntityOp>,
     table_name: String,
     table_alias: String,
     has_fallback: bool,
-    /// Bloom bits for user fields that must be present for this filter to
-    /// match. 0 means presence cannot be proved from the filter shape.
-    ///
-    /// At evaluate time: if `entity.field_bloom & required_bloom != required_bloom`
-    /// the entity cannot satisfy the whole filter and is skipped before any
-    /// HashMap probe.
     required_bloom: u64,
 }
 
-/// Result of evaluating one row with a [`CompiledEntityFilter`].
-///
-/// This deliberately is not a `bool`: fallback opcodes cannot be evaluated
-/// without runtime state, so every consumer must decide how to perform the
-/// full filter recheck before it can treat the row as a match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "compiled filter decisions must handle NeedsFallback"]
 pub enum CompiledEntityFilterDecision {
@@ -659,8 +503,6 @@ impl CompiledEntityFilterDecision {
         }
     }
 
-    /// Convert the three-way decision to a match only after supplying the
-    /// runtime evaluation required by an undecided compiled predicate.
     pub fn resolve_with_fallback(self, fallback: impl FnOnce() -> bool) -> bool {
         match self {
             Self::Match => true,
@@ -671,8 +513,6 @@ impl CompiledEntityFilterDecision {
 }
 
 impl CompiledEntityFilter {
-    /// Decide a single integer equality from its physical column when both inputs
-    /// are ordinary integers. A document body or a coerced value needs the normal evaluator.
     pub(super) fn physical_integer_equality(
         &self,
     ) -> Option<impl FnMut(&UnifiedEntity) -> Option<bool> + Clone + '_> {
@@ -695,8 +535,6 @@ impl CompiledEntityFilter {
             EntityFieldKind::RowField(name) => (name, None),
             _ => return None,
         };
-        // Recovered rows can share a physical order different from the catalog.
-        // Holding the Arc makes pointer identity valid for the lifetime of this binding.
         let mut layout: Option<(Arc<Vec<String>>, Option<usize>, Option<usize>)> = None;
         Some(move |entity: &UnifiedEntity| {
             let row = entity.data.as_row()?;
@@ -741,17 +579,6 @@ impl CompiledEntityFilter {
     }
 
     fn missing_required_field(&self, entity: &UnifiedEntity) -> bool {
-        // Field-name bloom gate: skip only when the filter shape proves that
-        // the whole predicate requires a field that this entity lacks.
-        // Only fires when entity.field_bloom is non-zero (named/document entities).
-        // Schema-based bulk rows have field_bloom == 0 (bloom tracked at segment
-        // level for those) so the gate is a no-op for the table hot path.
-        //
-        // Skip the gate for graph nodes / edges: their `field_bloom` only
-        // covers `properties`, but a SQL filter on `label` / `node_type`
-        // / `from_node` / `to_node` resolves to fields on `EntityKind`,
-        // not on `properties`. Without this carve-out the bloom would
-        // incorrectly reject a node whose `label` matches the filter.
         let kind_field_query = matches!(
             entity.kind,
             EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
@@ -762,7 +589,6 @@ impl CompiledEntityFilter {
             && (entity.field_bloom & self.required_bloom) != self.required_bloom
     }
 
-    /// Walk the AST filter once and produce a flat opcode list.
     pub fn compile(filter: &Filter, table_name: &str, table_alias: &str) -> Self {
         let mut ops = Vec::new();
         compile_into(filter, table_name, table_alias, None, &mut ops);
@@ -777,13 +603,6 @@ impl CompiledEntityFilter {
         }
     }
 
-    /// Like `compile`, but with a collection schema for pre-resolving column
-    /// indices. User columns become `RowFieldFast` (O(1) access) instead of
-    /// `RowField` (O(n schema search) for bulk-inserted entities).
-    ///
-    /// `schema_cols` is the ordered column name list from
-    /// `SegmentManager::column_schema()`. When `None`, falls back to
-    /// `compile()` semantics.
     pub fn compile_with_schema(
         filter: &Filter,
         table_name: &str,
@@ -803,27 +622,20 @@ impl CompiledEntityFilter {
         }
     }
 
-    /// Number of opcodes in the compiled program — useful for
-    /// tests and for diagnostics.
     pub fn op_count(&self) -> usize {
         self.ops.len()
     }
 
-    /// Whether evaluation must be rechecked with the generic filter walker to
-    /// preserve semantics for subtrees that can stay undecided.
     pub fn has_fallback(&self) -> bool {
         self.has_fallback
     }
 
-    /// Test convenience for fixtures that do not exercise operating failures.
     #[cfg(test)]
     pub fn evaluate(&self, entity: &UnifiedEntity) -> CompiledEntityFilterDecision {
         self.try_evaluate(entity)
             .expect("fixture compiled filter has no operating failure")
     }
 
-    /// Native execution must propagate decode/admission failures before a row
-    /// can be accepted, rejected, counted or published as a mutation target.
     pub fn try_evaluate(
         &self,
         entity: &UnifiedEntity,
@@ -832,17 +644,9 @@ impl CompiledEntityFilter {
             return Ok(CompiledEntityFilterDecision::Reject);
         }
 
-        // Fixed-size three-valued stack — no heap allocation per row.
-        // 32 slots is enough for any filter tree likely to appear in a real
-        // query (worst case: N binary ops need N+1 operand slots at once).
-        //
-        // The third value is `None`: "this subtree cannot be decided here".
-        // Only `Fallback` produces it, and it must survive negation — a row
-        // the prefilter cannot judge has to reach the runtime recheck, not
-        // be flipped into a definite `false` by an enclosing NOT.
         const STACK_CAP: usize = 32;
         let mut stack: [Option<bool>; STACK_CAP] = [None; STACK_CAP];
-        let mut sp = 0usize; // stack pointer (next free slot)
+        let mut sp = 0usize;
 
         macro_rules! push_opt {
             ($v:expr) => {
@@ -867,8 +671,6 @@ impl CompiledEntityFilter {
                 }
             }};
         }
-        // Kleene AND / OR: a definite short-circuit wins over an undecided
-        // operand; otherwise undecided propagates.
         fn kleene_and(lhs: Option<bool>, rhs: Option<bool>) -> Option<bool> {
             match (lhs, rhs) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
@@ -931,7 +733,6 @@ impl CompiledEntityFilter {
                     push!(result);
                 }
                 CompiledEntityOp::InSet { kind, set, hashed } => {
-                    // O(1) HashSet::contains — built once at compile time
                     let result = resolve_filter_kind(kind, entity)?
                         .as_ref()
                         .map(|candidate| {
@@ -947,7 +748,6 @@ impl CompiledEntityFilter {
                     hashed,
                     bloom,
                 } => {
-                    // Two-stage: bloom pre-filter eliminates ~99% of misses before HashSet probe.
                     let result = resolve_filter_kind(kind, entity)?
                         .as_ref()
                         .map(|candidate| {
@@ -961,7 +761,6 @@ impl CompiledEntityFilter {
                     push!(result);
                 }
                 CompiledEntityOp::Like { kind, pattern } => {
-                    // runtime_value_text_cow: borrow for Text/Email/Url, owned for others
                     let result = resolve_filter_kind(kind, entity)?
                         .as_ref()
                         .and_then(|v| runtime_value_text_cow(v.as_ref()))
@@ -1020,12 +819,6 @@ impl CompiledEntityFilter {
                     push_opt!(v.map(|decided| !decided));
                 }
                 CompiledEntityOp::Fallback(filter) => {
-                    // The compiled entity filter has no DB/runtime
-                    // context, so expression fallbacks such as
-                    // CONFIG(), $secret.* and boolean scalar functions
-                    // cannot be evaluated here. Yield "undecided" and
-                    // let callers that observe has_fallback() run the
-                    // full runtime evaluator after materializing the row.
                     let _ = filter;
                     push_opt!(None);
                 }
@@ -1038,16 +831,6 @@ impl CompiledEntityFilter {
         })
     }
 
-    /// Evaluate the filter against a batch of entities. Appends the
-    /// result of each row to `out` in the order it was scanned.
-    ///
-    /// This is a simple loop over [`Self::evaluate`] — the compiled
-    /// opcodes already avoid per-row allocation, so the only win from
-    /// a batch API today is letting the executor amortize its own
-    /// per-row setup across a larger inner loop. Future work: teach
-    /// the compiler to emit SIMD-capable kernels for the trivially
-    /// vectorizable `Compare` and `InSet` opcodes and widen `out` to
-    /// a roaring bitmap. The signature here is forward-compatible.
     #[inline]
     #[cfg(test)]
     pub fn evaluate_batch(
@@ -1091,17 +874,6 @@ fn json_value_contains(value: &crate::serde_json::Value, needle: &str) -> bool {
     }
 }
 
-/// For DocumentPath fields the fast resolver returns None, so
-/// callers fall through to the original `resolve_entity_field` via
-/// a fallback op. We push the leaf as a Fallback to preserve
-/// semantics. This keeps document-path queries on the slow path
-/// without breaking them — a future iteration can teach the
-/// classifier to walk paths too.
-/// Compute field-name bloom bits whose presence is necessary for the whole
-/// filter to match. A positive leaf needs its field, `AND` needs both sides,
-/// and `OR` can require only fields common to both alternatives. `IS NULL`
-/// and `NOT` intentionally contribute no bits because missing fields can make
-/// those predicates true under the runtime filter semantics.
 fn collect_required_bloom(filter: &Filter) -> u64 {
     const SYSTEM_FIELDS: &[&str] = &[
         "id",
@@ -1164,7 +936,6 @@ fn compile_into(
     schema_cols: Option<&[String]>,
     ops: &mut Vec<CompiledEntityOp>,
 ) {
-    // Helper: classify using schema when available, plain classify otherwise.
     let classify = |field: &FieldRef| -> EntityFieldKind {
         match schema_cols {
             Some(schema) => classify_field_with_schema(field, table_name, table_alias, schema),
@@ -1215,10 +986,6 @@ fn compile_into(
                 ops.push(CompiledEntityOp::Fallback(Box::new(filter.clone())));
                 return;
             }
-            // ≤8 values:    InList  — linear scan, avoids HashSet overhead
-            // 9..=1000:      InSet   — HashSet O(1) probe
-            // >1000 values:  InBloom — SplitBlockBloom pre-filter + HashSet fallback
-            //                         ~99% of non-matching rows skip HashSet entirely
             const IN_SMALL_THRESHOLD: usize = 8;
             const IN_BLOOM_THRESHOLD: usize = 1000;
             if values.len() <= IN_SMALL_THRESHOLD
@@ -1236,7 +1003,6 @@ fn compile_into(
                     hashed: hashed_type(values),
                 });
             } else {
-                // Build HashSet for exact membership + SplitBlockBloom for pre-filter.
                 let set: HashSet<Value> = values.iter().cloned().collect();
                 let mut bloom =
                     crate::storage::primitives::split_block_bloom::SplitBlockBloom::with_capacity(
@@ -1420,7 +1186,6 @@ mod tests {
         };
         let f = Filter::And(Box::new(lhs), Box::new(rhs));
         let c = CompiledEntityFilter::compile(&f, "users", "u");
-        // Two leaves + And opcode
         assert_eq!(c.op_count(), 3);
     }
 
@@ -1461,7 +1226,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(name, "name");
-                assert_eq!(*idx, 1); // "name" is at index 1 in schema
+                assert_eq!(*idx, 1);
             }
             other => panic!("expected RowFieldFast, got {other:?}"),
         }
@@ -1473,7 +1238,7 @@ mod tests {
         let f = Filter::Compare {
             field: FieldRef::TableColumn {
                 table: String::new(),
-                column: "email".to_string(), // not in schema
+                column: "email".to_string(),
             },
             op: CompareOp::Eq,
             value: Value::text("a@b.com".to_string()),
@@ -1576,12 +1341,6 @@ mod tests {
             CompiledEntityFilterDecision::Match
         );
     }
-
-    // Note: full evaluate() correctness is covered by the runtime
-    // integration tests under src/runtime/ that exercise table scans
-    // — those already have ~hundreds of WHERE-clause assertions, and
-    // wiring `CompiledEntityFilter` into table.rs runs every one of
-    // them through this path.
 
     fn make_row_entity(id: u64, columns: Vec<(String, Value)>) -> UnifiedEntity {
         let kind = crate::storage::EntityKind::TableRow {
@@ -1919,7 +1678,6 @@ mod tests {
                         .expect("create idx units");
                 }
 
-                // Row 1: business id = 900001, capture its physical rid = R1.
                 runtime
                     .execute_query(
                         "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
@@ -1937,35 +1695,30 @@ mod tests {
                     );
                 };
 
-                // Row 2: business id == R1 (direct collision with Row 1's physical rid!).
                 runtime
                     .execute_query(&format!(
                         "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                          VALUES ('cpu', 2.0, 1700000000000000001, {r1}, 'b', 41)"
                     ))
                     .expect("insert row 2");
-                // Row 3: duplicate business id == R1.
                 runtime
                     .execute_query(&format!(
                         "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                          VALUES ('cpu', 3.0, 1700000000000000002, {r1}, 'c', 42)"
                     ))
                     .expect("insert row 3");
-                // Row 4: numeric string business id == '{r1}'.
                 runtime
                     .execute_query(&format!(
                         "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                          VALUES ('cpu', 4.0, 1700000000000000003, '{r1}', 'd', 43)"
                     ))
                     .expect("insert row 4");
-                // Row 5: no `id` field at all -> must NOT match `WHERE id = R5`.
                 runtime
                     .execute_query(
                         "INSERT INTO ticks (metric, value, timestamp, region, units) \
                          VALUES ('cpu', 5.0, 1700000000000000004, 'e', 44)",
                     )
                     .expect("insert row 5");
-                // Row 6: non-numeric string business id == 'tick-{r1}'.
                 runtime
                     .execute_query(&format!(
                         "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
@@ -1986,9 +1739,6 @@ mod tests {
                 };
 
                 let assert_selects = |rt: &RedDBRuntime, phase: &str| {
-                    // WHERE id = R1 -> MUST NEVER return Row 1 (`rid == R1, id == 900001, 'a'`)
-                    // or Row 5 (absent `id`) or Row 6 (`id == 'tick-{r1}'`)!
-                    // Returns business-id rows matching R1 (`'b'`, `'c'`, and coerced `'d'`).
                     let by_r1 = rt
                         .execute_query(&format!(
                             "SELECT rid, id, region, units FROM ticks WHERE id = {r1} ORDER BY region ASC"
@@ -2012,7 +1762,6 @@ mod tests {
                         assert_ne!(rec.get("region"), Some(&Value::text("f")));
                     }
 
-                    // WHERE id = 900001 -> ONLY Row 1 (rid == R1, region == 'a')!
                     let by_900001 = rt
                         .execute_query("SELECT rid, id, region, units FROM ticks WHERE id = 900001")
                         .expect("where id = 900001");
@@ -2030,7 +1779,6 @@ mod tests {
                         Some(&Value::text("a"))
                     );
 
-                    // WHERE id = 'tick-{r1}' -> ONLY Row 6 (`region == 'f'`)!
                     let by_str = rt
                         .execute_query(&format!(
                             "SELECT rid, id, region, units FROM ticks WHERE id = 'tick-{r1}'"
@@ -2042,7 +1790,6 @@ mod tests {
                         Some(&Value::text("f"))
                     );
 
-                    // WHERE id = '{r1}' -> MUST include Row 4 (`'d'`) and NEVER Row 1 (`'a'`)!
                     let by_num_str = rt
                         .execute_query(&format!(
                             "SELECT rid, id, region FROM ticks WHERE id = '{r1}'"
@@ -2065,7 +1812,6 @@ mod tests {
                         "indexed={indexed} {phase}: WHERE id='{r1}' must never match physical rid={r1}"
                     );
 
-                    // WHERE id = R5 -> 0 rows (Row 5 has no `id` field)!
                     let by_r5 = rt
                         .execute_query(&format!(
                             "SELECT rid, id, region FROM ticks WHERE id = {r5}"
@@ -2077,7 +1823,6 @@ mod tests {
                         by_r5.result.records
                     );
 
-                    // WHERE region = 'b' & WHERE units = 41 -> ONLY Row 2!
                     let by_region = rt
                         .execute_query("SELECT id, units FROM ticks WHERE region = 'b'")
                         .expect("where region = b");
@@ -2111,7 +1856,6 @@ mod tests {
                         Some(&Value::text("b"))
                     );
 
-                    // WHERE rid = R1 -> ONLY Row 1 (physical rid lookup)!
                     let by_rid = rt
                         .execute_query(&format!(
                             "SELECT rid, id, region, units FROM ticks WHERE rid = {r1}"
@@ -2146,12 +1890,8 @@ mod tests {
                 (r1, r5)
             };
 
-            // Reopen, verify selects, then DELETE WHERE id = R1 and verify ONLY business id == R1
-            // rows are deleted while Row 1 (rid == R1, id == 900001, 'a'), Row 5 ('e'), and
-            // Row 6 (id == 'tick-{r1}', 'f') survive!
             {
                 let reopened = RedDBRuntime::with_options(opts.clone()).expect("reopen 1");
-                // Verify indexed + unindexed SELECTs work identically AFTER checkpoint + reopen!
                 let post_reopen_id = reopened
                     .execute_query(&format!(
                         "SELECT rid, id, region FROM ticks WHERE id = {r1} ORDER BY region ASC"
@@ -2261,7 +2001,6 @@ mod tests {
                 reopened.checkpoint().expect("checkpoint after delete");
             }
 
-            // Second reopen confirms durable post-delete state.
             let reopened2 = RedDBRuntime::with_options(opts).expect("reopen 2");
             let remaining2 = reopened2
                 .execute_query("SELECT rid, id, region FROM ticks ORDER BY region ASC")

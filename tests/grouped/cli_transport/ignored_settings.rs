@@ -1,13 +1,9 @@
-//! What `red server` says in its log about settings that it doesn't use.
-
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Start a server on `data` and return its log up to the line that contains
-/// `last`, without colours.
 fn log_until(data: &Path, settings: &[(&str, &str)], last: &str) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_red"))
         .args(["server", "--storage-preset", "embedded", "--no-auth"])
@@ -48,12 +44,8 @@ fn log_until(data: &Path, settings: &[(&str, &str)], last: &str) -> String {
     log
 }
 
-/// The server writes this once it is ready, so every warning of the start is
-/// in the log by then.
 const READY: &str = "listener online";
 
-/// B-661: a server with the name of the role misspelled started alone, with an
-/// empty database, and said nothing.
 #[test]
 fn a_variable_that_is_never_read_is_named_in_the_log() {
     let folder = tempfile::tempdir().expect("folder");
@@ -75,8 +67,6 @@ fn a_variable_that_is_never_read_is_named_in_the_log() {
     assert!(!log.contains("has no effect"), "{log}");
 }
 
-/// B-578 and B-660: the file sets the format of the log and the backups of a
-/// new database. Later the stored values win, and the log says so.
 #[test]
 fn the_configuration_file_counts_on_the_first_start() {
     let folder = tempfile::tempdir().expect("folder");

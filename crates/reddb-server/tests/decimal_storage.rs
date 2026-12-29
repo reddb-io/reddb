@@ -1,4 +1,3 @@
-//! Cross-column writes must preserve the numeric value of a fixed-scale DECIMAL.
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 

@@ -1,5 +1,3 @@
-//! Run with `cargo run --profile release-fast --example kv_counter_bench`.
-//! Each case uses a fresh in-memory engine and 2,300 completed counter writes.
 use reddb::catalog::CollectionModel;
 use reddb::runtime::impl_kv::KvAtomicOps;
 use reddb::RedDBRuntime;

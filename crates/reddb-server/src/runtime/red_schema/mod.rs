@@ -1,12 +1,3 @@
-//! Runtime-backed virtual `red.*` schema tables.
-//!
-//! The SQL parser does not currently accept schema-qualified table
-//! identifiers in `FROM`, so the runtime rewrites the small virtual
-//! surface it owns (`red.collections`, `red.columns`, `red.describe`,
-//! `red.show_create`, `red.show_indexes`, `red.indices`, `red.policies`,
-//! `red.stats`, `red.subscriptions`) to internal identifiers before normal parsing.
-//! Execution then intercepts that identifier and materializes rows from the live catalog snapshot.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -38,55 +29,24 @@ pub(super) const STATS: &str = "red.stats";
 pub(super) const STATS_INTERNAL: &str = "__red_schema_stats";
 pub(super) const SUBSCRIPTIONS: &str = "red.subscriptions";
 pub(super) const SUBSCRIPTIONS_INTERNAL: &str = "__red_schema_subscriptions";
-// Issue #580 — DeclarativeRetention slice 1. Per-collection retention
-// state: `(name, retention_duration, oldest_row_ts,
-// expired_row_count_estimate)`. Materialised views are not subject to
-// source retention by default in this slice.
 pub(super) const RETENTION: &str = "red.retention";
 pub(super) const RETENTION_INTERNAL: &str = "__red_schema_retention";
-// Issue #583 — ContinuousMaterializedView slice 10. Per-view runtime
-// state: `(name, query_text, refresh_every_ms, last_refresh_at,
-// last_refresh_duration_ms, last_error, current_row_count)`.
 pub(super) const MATERIALIZED_VIEWS: &str = "red.materialized_views";
 pub(super) const MATERIALIZED_VIEWS_INTERNAL: &str = "__red_schema_materialized_views";
-// Issue #536 — QueueLifecycle slice 9. Per-row pending-delivery drill-
-// down: `(queue, group, message_id, delivery_id, attempts,
-// lock_deadline, locked_by)`. Cold-scan tier (no caching) so operators
-// see live state when auditing stuck consumers.
 pub(super) const QUEUE_PENDING: &str = "red.queue_pending";
 pub(super) const QUEUE_PENDING_INTERNAL: &str = "__red_schema_queue_pending";
-// Issue #535 — QueueLifecycle slice 8. Per-queue introspection with
-// queue-shaped columns: `(name, mode, depth, total_pending,
-// oldest_pending_age, dlq_target, attention, internal)`. Hot fields
-// (mode, depth, dlq_target, attention) come from the catalog
-// descriptor; total_pending / oldest_pending_age are computed via a
-// single pass over `red.queue.meta` pending rows (`queue_pending`
-// legacy and `queue_pending_lc` lifecycle) so they remain consistent
-// with the source of truth. `internal` exists so the `SHOW QUEUES`
-// desugar can hide DLQ-target queues by default and surface them
-// under `SHOW QUEUES INCLUDING INTERNAL`, mirroring the
-// `red.collections.internal` contract.
 pub(super) const QUEUES: &str = "red.queues";
 pub(super) const QUEUES_INTERNAL: &str = "__red_schema_queues";
-// Issue #1777 — store-fork observability. One row per fork rooted
-// under the current persistent store's operational manifest.
 pub(super) const FORKS: &str = "red.forks";
 pub(super) const FORKS_INTERNAL: &str = "__red_schema_forks";
-// Issue #577 — AnalyticsSchemaRegistry slice 2. Per-event-name schema
-// versions: `(event_name, version, schema_json, registered_at)`.
 pub(super) const SCHEMA_REGISTRY: &str = "red.schema_registry";
 pub(super) const SCHEMA_REGISTRY_INTERNAL: &str = "__red_schema_schema_registry";
-// Issue #784 — Analytics v0 metric descriptor catalog.
 pub(super) const ANALYTICS_METRICS: &str = "red.analytics.metrics";
 pub(super) const ANALYTICS_METRICS_INTERNAL: &str = "__red_schema_analytics_metrics";
-// Issue #791 — Analytics v0 SLO descriptor catalog over SLI metrics.
 pub(super) const ANALYTICS_SLOS: &str = "red.analytics.slos";
 pub(super) const ANALYTICS_SLOS_INTERNAL: &str = "__red_schema_analytics_slos";
-// Issue #787 — event-shaped analytics source profiles over normal collections.
 pub(super) const ANALYTICS_SOURCES: &str = "red.analytics.sources";
 pub(super) const ANALYTICS_SOURCES_INTERNAL: &str = "__red_schema_analytics_sources";
-// Issue #655 — governance/evidence surfaces. These are read-only
-// projections over runtime-owned stores, not SQL collections.
 pub(super) const GOVERNANCE_REGISTRY: &str = "red.registry";
 pub(super) const GOVERNANCE_REGISTRY_INTERNAL: &str = "__red_schema_registry";
 pub(super) const GOVERNANCE_REGISTRY_HISTORY: &str = "red.registry_history";
@@ -101,62 +61,26 @@ pub(super) const API_KEYS: &str = "red.api_keys";
 pub(super) const API_KEYS_INTERNAL: &str = "__red_schema_api_keys";
 pub(super) const CONTROL_CAPABILITIES: &str = "red.control_capabilities";
 pub(super) const CONTROL_CAPABILITIES_INTERNAL: &str = "__red_schema_control_capabilities";
-// Issue #709 — ActionCatalog SQL surface. One row per entry in
-// `auth::action_catalog::ACTIONS` so operators can browse the canonical
-// list of policy action verbs from SQL.
 pub(super) const POLICY_ACTIONS: &str = "red.policy.actions";
 pub(super) const POLICY_ACTIONS_INTERNAL: &str = "__red_schema_policy_actions";
-// Issue #745 — typed red.* model-shaped projections for Red UI toolbars.
-// These are read-only projections over `red.collections`, declared
-// column contracts, and the existing stat surfaces — *not* new sources
-// of truth. The UI gains stable, type-specific columns without having
-// to derive everything from the generic catalog.
 pub(super) const TABLES: &str = "red.tables";
 pub(super) const TABLES_INTERNAL: &str = "__red_schema_tables";
 pub(super) const DOCUMENTS: &str = "red.documents";
 pub(super) const DOCUMENTS_INTERNAL: &str = "__red_schema_documents";
 pub(super) const KV: &str = "red.kv";
 pub(super) const KV_INTERNAL: &str = "__red_schema_kv";
-// Issue #746 — typed `red.vectors` / `red.graphs` model-shaped
-// projections for Red UI toolbars. Like #745's trio, these are
-// read-only projections over `red.collections` plus the catalog
-// contract (and, for vectors, the optional introspection registry
-// from #743). Rich fields that depend on later artifact / viewport
-// publish points (e.g. `artifact_state`) surface explicit
-// `unavailable` / NULL values rather than blocking on those slices.
 pub(super) const VECTORS: &str = "red.vectors";
 pub(super) const VECTORS_INTERNAL: &str = "__red_schema_vectors";
 pub(super) const GRAPHS: &str = "red.graphs";
 pub(super) const GRAPHS_INTERNAL: &str = "__red_schema_graphs";
-// Issue #747 — typed `red.timeseries` / `red.metrics` projections for
-// chart and KPI controls. `red.timeseries` is one row per `model =
-// time_series` collection (with hypertable-derived chunk metadata when
-// the collection was created via `CREATE HYPERTABLE`); `red.metrics`
-// is one row per descriptor registered through `CREATE METRIC`,
-// enriched with stable capability + retention columns the UI can lean
-// on without parsing the generic catalog or the analytics descriptor
-// surface.
 pub(super) const TIMESERIES: &str = "red.timeseries";
 pub(super) const TIMESERIES_INTERNAL: &str = "__red_schema_timeseries";
 pub(super) const METRICS: &str = "red.metrics";
 pub(super) const METRICS_INTERNAL: &str = "__red_schema_metrics";
-// Issue #748 — per-chunk metadata for hypertables (range bounds,
-// row count, sweep/expiry state) so the Red UI maintenance panel
-// can render a chunks-per-hypertable table without scraping the
-// internal registry.
 pub(super) const HYPERTABLE_CHUNKS: &str = "red.hypertable_chunks";
 pub(super) const HYPERTABLE_CHUNKS_INTERNAL: &str = "__red_schema_hypertable_chunks";
-// Issue #748 — writes-by-cohort bucketing over hypertable rows.
-// Emits one row per (hypertable, bucket_size_ms, bucket_start_ms)
-// tuple covering the canonical 1m/5m/10m cohort sizes. `events_count`
-// counts data rows by the hypertable's time column; `writes_count` is
-// the actual write/throughput field — held at `NULL` (unavailable)
-// until reliable WAL/operation telemetry exists, per the
-// thread-discussion decision on #748.
 pub(super) const TIMESERIES_WRITES: &str = "red.timeseries_writes";
 pub(super) const TIMESERIES_WRITES_INTERNAL: &str = "__red_schema_timeseries_writes";
-// ADR 0087 — standalone probabilistic sketches (`HLL`, `CountMinSketch`,
-// `CuckooFilter`) live in `red.sketches` rather than `red.collections`.
 pub(super) const SKETCHES: &str = "red.sketches";
 pub(super) const SKETCHES_INTERNAL: &str = "__red_schema_sketches";
 pub(super) const COMMITS: &str = "red.commits";
@@ -187,14 +111,10 @@ const COLLECTION_COLUMNS: [&str; 19] = [
     "queue_mode",
     "dimension",
     "metric",
-    // Timeseries-only — populated when `CREATE TIMESERIES ... WITH
-    // SESSION_KEY <col> SESSION_GAP <duration>` was used. NULL
-    // otherwise. Issue #576 slice 1.
     "session_key",
     "session_gap_ms",
     "description",
     "description_generated",
-    // ADR 0087 — trailing per ADR 0011 additive-only stability policy.
     "profile",
     "traits",
 ];
@@ -248,13 +168,6 @@ const POLICY_COLUMNS: [&str; 8] = [
     "enabled",
 ];
 
-// Issue #1787 — `red.stats` is the long-format profiling view served
-// from the third, **computed** freshness tier: reading it runs an
-// on-demand profiling scan (never a cached snapshot). Each row is one
-// `(collection, entity, metric, value)` tuple. `entity` is the column
-// name for per-column metrics and `NULL` for collection-wide metrics
-// (e.g. `row_count`). Model-specific vocabularies are emitted through
-// the same four-column shape.
 const STATS_COLUMNS: [&str; 4] = ["collection", "entity", "metric", "value"];
 
 const RETENTION_COLUMNS: [&str; 11] = [
@@ -262,7 +175,6 @@ const RETENTION_COLUMNS: [&str; 11] = [
     "retention_duration",
     "oldest_row_ts",
     "expired_row_count_estimate",
-    // Issue #584 slice 12 — sweeper observability columns.
     "last_sweep_at",
     "rows_swept_total",
     "segments_retired_total",
@@ -323,10 +235,6 @@ const ANALYTICS_METRIC_COLUMNS: [&str; 8] = [
     "kind",
     "role",
     "created_at",
-    // Issue #790 — derived metric descriptor metadata. NULL on
-    // non-derived (raw) descriptors. These are stable taxonomy
-    // columns, not high-cardinality dimensions: they name the
-    // *inputs* the future execution layer would consume.
     "source",
     "query",
     "window_ms",
@@ -438,9 +346,6 @@ const POLICY_ACTION_COLUMNS: [&str; 6] = [
     "gates_description",
 ];
 
-// Issue #745 — typed `red.tables`. `has_primary_key` is the edit
-// affordance the UI keys on: tables with a primary key support row-
-// level edits; the rest are append-mostly.
 const TABLE_COLUMNS: [&str; 10] = [
     "name",
     "schema_mode",
@@ -454,9 +359,6 @@ const TABLE_COLUMNS: [&str; 10] = [
     "internal",
 ];
 
-// Issue #745 — typed `red.documents`. `supports_json_path` is the
-// stable capability indicator the UI uses to decide whether to expose
-// JSON path edit affordances. Always true for the document model.
 const DOCUMENT_COLUMNS: [&str; 8] = [
     "name",
     "schema_mode",
@@ -468,10 +370,6 @@ const DOCUMENT_COLUMNS: [&str; 8] = [
     "internal",
 ];
 
-// Issue #745 — typed `red.kv`. `key_type`/`value_type` are the
-// declared key/value shape hints. `supports_prefix_scan` is a stable
-// capability flag — true for the KV model, which always supports
-// prefix scans through `KEYS WITH PREFIX`.
 const KV_COLUMNS: [&str; 8] = [
     "name",
     "entries",
@@ -483,12 +381,6 @@ const KV_COLUMNS: [&str; 8] = [
     "internal",
 ];
 
-// Issue #746 — typed `red.vectors`. `search_capable` is the UI's edit
-// affordance for SEARCH toolbars. `artifact_state` is a stable
-// lifecycle bucket sourced from the vector introspection registry
-// (#743); when no entry has been published it defaults to
-// `unavailable`, never NULL, so the UI can render a stable badge
-// without conditional rendering on missing data.
 const VECTOR_COLUMNS: [&str; 10] = [
     "name",
     "dimensions",
@@ -502,22 +394,6 @@ const VECTOR_COLUMNS: [&str; 10] = [
     "internal",
 ];
 
-// Issue #747 — typed `red.timeseries`. One row per `model =
-// time_series` collection. Hypertable-derived columns (`time_column`,
-// `chunk_interval_ms`, `chunk_count`, `oldest_ts_ms`, `newest_ts_ms`)
-// are populated from the live `HypertableRegistry` when the collection
-// was created via `CREATE HYPERTABLE`; standalone timeseries report
-// `is_hypertable = false` and `NULL` for the chunk-derived columns.
-// `retention_ms`, `session_key`, and `session_gap_ms` are sourced from
-// the collection descriptor so the UI can show TTL/sessionization
-// chips without a separate join.
-// Issue #748 — extends the #747 column set with four operational
-// indicators the Red UI hypertable / timeseries maintenance panels
-// need: declared downsample policies, count and names of continuous
-// aggregates that materialise from this collection, and a last-sweep
-// timestamp (NULL today — per-collection sweep tracking is not yet
-// wired into `RetentionRegistry::stats`, AC #3 wants missing optional
-// features represented as unavailable rather than inferred).
 const TIMESERIES_COLUMNS: [&str; 20] = [
     "name",
     "schema_mode",
@@ -541,15 +417,6 @@ const TIMESERIES_COLUMNS: [&str; 20] = [
     "last_sweep_ms",
 ];
 
-// Issue #748 — per-chunk hypertable metadata. One row per
-// `(hypertable, chunk_start_ms)` covering the registry's chunk map.
-// `min_ts_ms` / `max_ts_ms` come back `NULL` for empty chunks rather
-// than reporting the sentinel `u64::MAX` minimum. `ttl_override_ms` is
-// the per-chunk override (if any), `effective_ttl_ms` falls back to
-// the hypertable-wide default, `expiry_ms` is `max_ts_ns +
-// effective_ttl_ms` and `is_expired` is computed against `now()` at
-// snapshot time — this is what the retention sweeper would drop on
-// the next cycle.
 const HYPERTABLE_CHUNK_COLUMNS: [&str; 12] = [
     "hypertable",
     "chunk_start_ms",
@@ -565,12 +432,6 @@ const HYPERTABLE_CHUNK_COLUMNS: [&str; 12] = [
     "tenant_id",
 ];
 
-// Issue #748 — writes-by-cohort. `events_count` is the row count of
-// the hypertable's time column falling inside this bucket; the
-// thread-discussion decision (2026-05-27) on this issue requires we
-// keep a *separate* column for actual write throughput that may stay
-// `unavailable` until WAL/operation telemetry exists. `writes_count`
-// is that field — pinned `NULL` today.
 const TIMESERIES_WRITES_COLUMNS: [&str; 5] = [
     "collection",
     "bucket_size_ms",
@@ -621,14 +482,6 @@ const CONFLICT_COLUMNS: [&str; 8] = [
 
 const VERSIONED_COLUMNS: [&str; 2] = ["collection", "versioned"];
 
-// Issue #746 — typed `red.graphs`. `supports_viewport` is the stable
-// capability indicator the Red UI graph explorer keys on (graph
-// viewport contract #744 has landed). `supports_algorithms` is a
-// stable capability flag (true — `GRAPH CENTRALITY / SHORTEST_PATH /
-// ...` are always available against any graph collection).
-// `node_labels` / `edge_labels` are deterministic, sorted arrays of
-// the distinct labels observed in this collection's nodes / edges
-// at snapshot time.
 const GRAPH_COLUMNS: [&str; 10] = [
     "name",
     "node_count",
@@ -642,14 +495,6 @@ const GRAPH_COLUMNS: [&str; 10] = [
     "internal",
 ];
 
-// Issue #747 — typed `red.metrics`. One row per metric descriptor
-// registered through `CREATE METRIC`. `labels` / `unit` / `retention_ms`
-// are columns the UI can render today but the descriptor catalog does
-// not yet store them — populated as `NULL` until the catalog grows
-// them, so the schema is stable. `supports_prometheus_query` is a
-// stable capability indicator (true — every registered metric is
-// queryable through the Prometheus adapter when written into a
-// metrics collection).
 const METRICS_COLUMNS: [&str; 8] = [
     "path",
     "kind",
@@ -678,8 +523,6 @@ const SUBSCRIPTION_COLUMNS: [&str; 12] = [
 
 const SKETCH_COLUMNS: [&str; 5] = ["name", "kind", "estimate", "memory_bytes", "parameters"];
 
-// Only reject an unambiguous non-match. In particular, leave leading
-// comments and punctuation intact for the catalog recognizers.
 pub(super) fn may_start_with_keyword(sql: &str, keyword: &[u8]) -> bool {
     let start = sql.trim_start().as_bytes();
     !start.first().is_some_and(u8::is_ascii_alphabetic)
@@ -688,7 +531,6 @@ pub(super) fn may_start_with_keyword(sql: &str, keyword: &[u8]) -> bool {
             .is_none_or(|prefix| prefix.eq_ignore_ascii_case(keyword))
 }
 
-/// What a person writes and the name that the statement gets.
 const VIEW_NAMES: &[(&str, &str)] = &[
     (COLLECTIONS, COLLECTIONS_INTERNAL),
     (COLUMNS, COLUMNS_INTERNAL),
@@ -724,10 +566,6 @@ const VIEW_NAMES: &[(&str, &str)] = &[
     (KV, KV_INTERNAL),
     (VECTORS, VECTORS_INTERNAL),
     (GRAPHS, GRAPHS_INTERNAL),
-    // `red.timeseries_writes` and `red.hypertable_chunks` must
-    // run before `red.timeseries` because the substring rewrite
-    // would otherwise turn `red.timeseries_writes` into
-    // `__red_schema_timeseries_writes` (the wrong target).
     (TIMESERIES_WRITES, TIMESERIES_WRITES_INTERNAL),
     (HYPERTABLE_CHUNKS, HYPERTABLE_CHUNKS_INTERNAL),
     (TIMESERIES, TIMESERIES_INTERNAL),
@@ -741,7 +579,6 @@ const VIEW_NAMES: &[(&str, &str)] = &[
     (VERSIONED, VERSIONED_INTERNAL),
 ];
 
-/// Both names of the `red.*` view that `name` stands for, whichever it is.
 pub(crate) fn view_names(name: &str) -> Option<(&'static str, &'static str)> {
     let starts = |prefix: &str| {
         name.get(..prefix.len())
@@ -759,8 +596,6 @@ pub(crate) fn view_names(name: &str) -> Option<(&'static str, &'static str)> {
 }
 
 pub(super) fn rewrite_virtual_names(query: &str) -> Option<String> {
-    // Every virtual name contains this ASCII marker. Look only at dots and
-    // leave quoting, identifier boundaries and rewrite order to the rewriter.
     if !query
         .match_indices('.')
         .any(|(dot, _)| dot >= 3 && query.as_bytes()[dot - 3..dot].eq_ignore_ascii_case(b"red"))
@@ -784,8 +619,6 @@ fn rewrite_virtual_names_full(query: &str) -> Option<String> {
     changed.then_some(rewritten)
 }
 
-/// Whether `red.` stands anywhere in `query` outside quotes. In `shared.n` it
-/// is only the end of a longer name.
 pub(super) fn references_system_schema(query: &str) -> bool {
     const PREFIX: &str = "red.";
     let mut start = 0;
@@ -794,7 +627,6 @@ pub(super) fn references_system_schema(query: &str) -> bool {
         let before = query[..at]
             .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
             .len();
-        // The lexer reads `1red` as a number and a name.
         let ends_a_name = query[before..at]
             .chars()
             .next()
@@ -936,9 +768,6 @@ pub(super) fn catalog_collection_visible(
         .is_ok()
 }
 
-/// The rows of `red.collections`, `red.columns` and `red.indices` about what
-/// the caller may read. Unlike the views, these ask for no right on the view
-/// and for no tenant: drivers read the PostgreSQL catalog for every user.
 impl RedDBRuntime {
     pub(crate) fn collections_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
         catalog_views::collections_snapshot(
@@ -950,7 +779,6 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn columns_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
-        // The columns of a document collection are read from its rows.
         let (snapshot, _retention) = self.native_read_snapshot()?;
         let _snapshot = super::execution_context::CurrentSnapshotGuard::install(snapshot);
         catalog_views::columns_snapshot(self, &self.ai_scope(), None, None)
@@ -968,8 +796,6 @@ impl RedDBRuntime {
     }
 }
 
-/// The column with the collection of a listing, and the columns that count its
-/// rows or take something from them.
 fn columns_from_rows(kind: VirtualTableKind) -> Option<(&'static str, &'static [&'static str])> {
     Some(match kind {
         VirtualTableKind::Tables => ("name", &["row_count"]),
@@ -1004,7 +830,6 @@ fn columns_from_rows(kind: VirtualTableKind) -> Option<(&'static str, &'static [
     })
 }
 
-/// A listing shows no number and no name from rows that the caller can't read.
 fn leave_out_row_counts(
     runtime: &RedDBRuntime,
     kind: VirtualTableKind,
@@ -1024,10 +849,6 @@ fn leave_out_row_counts(
     }
 }
 
-/// Whether each row of a listing is about one object that the caller may not be
-/// allowed to read. The listings that check that on their own aren't among
-/// them, and neither are the policies and the control events: they are the
-/// record of who may do what and who did what.
 fn lists_objects(kind: VirtualTableKind) -> bool {
     matches!(
         kind,
@@ -1052,10 +873,6 @@ fn lists_objects(kind: VirtualTableKind) -> bool {
     )
 }
 
-/// Labels of nodes and edges, names of metrics and the most common values of a
-/// column come out of stored rows. A listing leaves them out where the caller
-/// can't read them: masked, denied, or perhaps from a row that a row policy
-/// hides. The numbers beside them stay.
 fn leave_out_stored_values(
     runtime: &RedDBRuntime,
     kind: VirtualTableKind,
@@ -1078,8 +895,6 @@ fn leave_out_stored_values(
     let limited = super::execution_context::row_policies_limit_caller();
     let hides_rows =
         |collection: &str| limited && super::rls_injection::rls_is_enabled(runtime, collection);
-    // The columns of the server's own collections hold names and values of all
-    // the others.
     let mut system_values = None;
     let mut hides_system_values = || {
         *system_values.get_or_insert_with(|| {
@@ -1097,7 +912,6 @@ fn leave_out_stored_values(
         let mut hidden = |column: &str| is_hidden(&collection, column);
         if matches!(kind, VirtualTableKind::Graphs) {
             let rows = hides_rows(&collection);
-            // A node without a type repeats its label there.
             let nodes = rows || hidden("label") || hidden("node_type");
             let edges = rows || hidden("label");
             for (column, hidden) in [("node_labels", nodes), ("edge_labels", edges)] {
@@ -1118,9 +932,7 @@ fn leave_out_stored_values(
             "metric_point_count" => hidden("metric"),
             "null_count" | "distinct_count" | "coverage" | "value_type_count" => return true,
             metric if metric.starts_with("type_count:") => return true,
-            // Parts of the memory and of the file, which are no collection.
             _ if store.get_collection(&collection).is_none() => return true,
-            // Whatever else is known about a column is taken from its values.
             _ => !sees_all_tenants || hidden(entity),
         };
         !(hidden
@@ -1150,8 +962,6 @@ pub(super) fn red_query(
         let columns = virtual_kind.columns().iter().copied();
         runtime.check_columns_read(&query.table, columns.chain(["*"]))?;
     }
-    // `COUNT`, `GROUP BY`, `DISTINCT` and window functions run on the finished
-    // rows, and what comes after them, like `ORDER BY` and `LIMIT`, does too.
     let steps = super::view_select::needs_all_rows(query).then_some(query);
     let every_row = steps.map(|query| TableQuery {
         select_items: vec![reddb_rql::ast::SelectItem::Wildcard],
@@ -1165,8 +975,6 @@ pub(super) fn red_query(
 
     let caller_is_admin = frame.identity().is_some_and(|(_, role)| role.can_admin())
         || (frame.identity().is_none() && frame.effective_scope().is_none());
-    // Whoever may use branches without a tenant can also list them. They are
-    // names, no data.
     let lists_branches = matches!(
         virtual_kind,
         VirtualTableKind::Branches | VirtualTableKind::Tags
@@ -1185,13 +993,9 @@ pub(super) fn red_query(
         frame.visible_collections()
     };
     let db = runtime.db();
-    // The visible set follows the grants, and an administrator has none. What
-    // a policy denies the caller, and the materialized views of other tenants,
-    // are taken out here.
     let refused: Vec<String> = if runtime.authentication_enabled().is_none() {
         Vec::new()
     } else if lists_objects(virtual_kind) {
-        // A platform administrator sees all tenants, whichever is chosen.
         let tenant = tenant.filter(|_| !runtime.caller_is_platform_admin());
         let hidden = runtime.hidden_collections(tenant).into_iter();
         hidden
@@ -1352,7 +1156,6 @@ pub(super) fn red_query(
     }
 
     if !control_events && !query.order_by.is_empty() {
-        // Issue #769 — cap the materialized sort buffer.
         crate::runtime::materialization_limit::guard(db.as_ref(), "sort", records.len())?;
         super::join_filter::try_sort_records_by_order_by_with_db(
             Some(db.as_ref()),
@@ -1413,7 +1216,6 @@ pub(super) fn red_query(
     })
 }
 
-/// Run `query` on the rows of a list. They are filtered already.
 fn run_steps(
     runtime: &RedDBRuntime,
     db: &crate::RedDB,
@@ -1424,7 +1226,6 @@ fn run_steps(
     super::materialization_limit::guard(db, "system view", records.len())?;
     super::query_budget::charge(u64::try_from(records.len()).unwrap_or(u64::MAX))?;
     let names = kind.columns();
-    // The steps work on a copy of the rows.
     let bytes = records
         .iter()
         .flat_map(|record| names.iter().filter_map(move |name| record.get(name)))
@@ -1826,7 +1627,6 @@ mod tests {
         assert!(COLLECTION_COLUMNS.contains(&"profile"));
         assert!(COLLECTION_COLUMNS.contains(&"traits"));
         assert!(COLLECTION_COLUMNS.contains(&"queue_mode"));
-        // Two timeseries session columns were added by #576 slice 1.
         assert!(COLLECTION_COLUMNS.contains(&"session_key"));
         assert!(COLLECTION_COLUMNS.contains(&"session_gap_ms"));
         assert_eq!(COLLECTION_COLUMNS.len(), 19);
@@ -1947,9 +1747,6 @@ mod tests {
         );
     }
 
-    // Issue #745 — typed `red.tables` / `red.documents` / `red.kv`
-    // each rewrite to their own dedicated internal identifier so the
-    // model-shaped projections do not collide with `red.collections`.
     #[test]
     fn rewrite_handles_typed_model_relations() {
         let tables = rewrite_virtual_names("SELECT * FROM red.tables").expect("tables");
@@ -1960,8 +1757,6 @@ mod tests {
         assert_eq!(kv, "SELECT * FROM __red_schema_kv");
     }
 
-    // Issue #746 — typed `red.vectors` / `red.graphs` join the trio
-    // from #745 with the same public→internal rewrite contract.
     #[test]
     fn rewrite_handles_typed_vector_and_graph_relations() {
         let vectors = rewrite_virtual_names("SELECT * FROM red.vectors").expect("vectors");
@@ -1997,9 +1792,6 @@ mod tests {
         assert_eq!(rewritten, "SELECT * FROM __red_schema_subscriptions");
     }
 
-    // Issue #709 — `red.policy.actions` is a new sibling of
-    // `red.policies` and must rewrite to its own internal name even
-    // though the public name shares the `red.po` prefix.
     #[test]
     fn rewrite_handles_red_policy_actions_and_red_policies_independently() {
         let actions =
@@ -2009,11 +1801,6 @@ mod tests {
         assert_eq!(policies, "SELECT * FROM __red_schema_policies");
     }
 
-    // Issue #709 — Active rows surface NULL for the deprecation
-    // columns and Deprecated rows surface the replacement +
-    // since_version pair. The snapshot encoder is the single source
-    // of truth shared by the SQL virtual table and the HTTP
-    // introspection surface; both contracts pivot on this shape.
     #[test]
     fn policy_actions_snapshot_encodes_lifecycle_columns() {
         use reddb_types::Value;

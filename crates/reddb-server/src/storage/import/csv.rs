@@ -1,42 +1,3 @@
-//! CSV Importer (Phase 1.5 PG parity)
-//!
-//! Imports data from CSV (comma-separated-values) files into Store.
-//! Implements a minimal RFC 4180 subset: quoted fields, escaped quotes
-//! (`""` → `"`), configurable delimiter, and optional header row.
-//!
-//! # Format examples
-//!
-//! ```text
-//! id,name,age
-//! 1,Alice,30
-//! 2,"Bob, Jr.",25
-//! 3,"Say ""hi""",40
-//! ```
-//!
-//! # Type coercion
-//!
-//! Each field is parsed with the following precedence:
-//! 1. Empty string + `treat_empty_as_null=true` → Null
-//! 2. Exact integer (`-?\d+`)  → Value::Integer
-//! 3. Floating point (contains `.` or `e/E`) → Value::Float
-//! 4. Boolean literal (`true`/`false`, case-insensitive) → Value::Boolean
-//! 5. Fallback → Value::Text
-//!
-//! # Usage
-//!
-//! ```no_run
-//! use reddb_server::storage::{Store, import::csv::*};
-//! let mut store = Store::new();
-//! let importer = CsvImporter::new(CsvConfig {
-//!     collection: "users".to_string(),
-//!     has_header: true,
-//!     delimiter: b',',
-//!     ..Default::default()
-//! });
-//! let stats = importer.import_file("users.csv", &mut store)?;
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-
 use crate::storage::Store;
 use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
 use reddb_types::types::Value;
@@ -47,30 +8,16 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 
-/// CSV import configuration
 #[derive(Debug, Clone)]
 pub struct CsvConfig {
-    /// Collection/table name
     pub collection: String,
-    /// Whether the first row contains column names.
-    /// When false, columns are named `c0`, `c1`, ...
     pub has_header: bool,
-    /// Field delimiter byte. Default `,`. Common alternates: `;`, `\t`.
     pub delimiter: u8,
-    /// Quote character used to wrap fields that contain the delimiter or
-    /// newlines. Default `"`. Doubled inside a field is an escaped quote.
     pub quote: u8,
-    /// Empty (unquoted) fields map to `Value::Null` when true.
-    /// An empty quoted field (`""`) is always `Value::text("")`.
     pub treat_empty_as_null: bool,
-    /// Batch size (records processed per bulk-insert chunk).
     pub batch_size: usize,
-    /// Skip lines that fail to parse instead of aborting.
     pub skip_errors: bool,
-    /// Maximum records to import (None for all).
     pub max_records: Option<usize>,
-    /// Explicit column names, used when `has_header` is false but the
-    /// caller wants typed names. Takes precedence over `c0`, `c1`, ...
     pub column_names: Option<Vec<String>>,
 }
 
@@ -90,7 +37,6 @@ impl Default for CsvConfig {
     }
 }
 
-/// Import statistics
 #[derive(Debug, Clone, Default)]
 pub struct CsvImportStats {
     pub lines_processed: usize,
@@ -99,7 +45,6 @@ pub struct CsvImportStats {
     pub duration_ms: u64,
 }
 
-/// CSV import error
 #[derive(Debug)]
 pub enum CsvError {
     Io(String),
@@ -117,7 +62,6 @@ impl std::fmt::Display for CsvError {
 
 impl std::error::Error for CsvError {}
 
-/// CSV importer
 pub struct CsvImporter {
     config: CsvConfig,
 }
@@ -131,7 +75,6 @@ impl CsvImporter {
         Self::new(CsvConfig::default())
     }
 
-    /// Import from a file path.
     pub fn import_file<P: AsRef<Path>>(
         &self,
         path: P,
@@ -142,7 +85,6 @@ impl CsvImporter {
         self.import_reader(reader, store)
     }
 
-    /// Import from any BufRead implementation.
     pub fn import_reader<R: BufRead>(
         &self,
         mut reader: R,
@@ -164,7 +106,6 @@ impl CsvImporter {
         .map_err(CsvError::Parse)?;
         let mut iter = records.into_iter();
 
-        // Resolve column names.
         let headers: Vec<String> = if self.config.has_header {
             match iter.next() {
                 Some(row) => row
@@ -245,18 +186,12 @@ impl CsvImporter {
     }
 }
 
-/// One field of a CSV file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CsvField<'a> {
     pub(crate) text: Cow<'a, str>,
-    /// An empty field is a missing value only without quotes.
     pub(crate) quoted: bool,
 }
 
-/// The records of a CSV text, one after the other.
-///
-/// Handles RFC 4180 quoting: a field wrapped in `"` may contain the
-/// delimiter, newlines, and literal `"` escaped as `""`.
 #[derive(Clone)]
 pub(crate) struct CsvRecords<'a> {
     rest: &'a str,
@@ -326,7 +261,6 @@ impl<'a> Iterator for CsvRecords<'a> {
             if end == Some(self.delimiter) {
                 continue;
             }
-            // A line ends with \n, \r\n or \r alone.
             if end == Some('\r') {
                 self.rest = self.rest.strip_prefix('\n').unwrap_or(self.rest);
             }
@@ -335,36 +269,30 @@ impl<'a> Iterator for CsvRecords<'a> {
     }
 }
 
-/// The value of a field whose column has no declared type.
 pub(crate) fn guess_value(field: &CsvField<'_>, treat_empty_as_null: bool) -> Value {
     coerce_field(&field.text, treat_empty_as_null && !field.quoted)
 }
 
-/// Coerce a raw CSV field string into the best-matching Value.
 fn coerce_field(raw: &str, treat_empty_as_null: bool) -> Value {
     if treat_empty_as_null && raw.is_empty() {
         return Value::Null;
     }
-    // Integer first — must not have decimal or exponent.
     if let Ok(n) = raw.parse::<i64>() {
         if !raw.contains('.') && !raw.contains('e') && !raw.contains('E') {
             return Value::Integer(n);
         }
     }
-    // Float.
     if let Ok(f) = raw.parse::<f64>() {
         if raw.contains('.') || raw.contains('e') || raw.contains('E') {
             return Value::Float(f);
         }
     }
-    // Boolean literal.
     if raw.eq_ignore_ascii_case("true") {
         return Value::Boolean(true);
     }
     if raw.eq_ignore_ascii_case("false") {
         return Value::Boolean(false);
     }
-    // Fallback.
     Value::text(raw.to_string())
 }
 

@@ -1,34 +1,9 @@
-//! Named crash-injection points for `vector.turbo` (issue #694).
-//!
-//! Defines the contract that the crash-safety slice (#673) drives its
-//! kill-point tests against. Production builds compile [`fire`] down
-//! to a no-op; test builds and the `turbo-crash-inject` feature build
-//! pull in the installable [`TurboCrashInjector`] trait so a test can
-//! observe — or panic at — any of the two named boundaries in the
-//! durable-write sequence.
-//!
-//! Boundary semantics, in the INSERT write order:
-//!
-//! 1. [`InjectionPoint::BeforeIndexCommit`] — fired after the entity,
-//!    with its vector, is in the WAL but before the in-memory
-//!    `TurboQuantIndex` observes the new vector. A crash here is
-//!    recovered on boot: the index is rebuilt from the entities.
-//! 2. [`InjectionPoint::MidCheckpoint`] — fired from inside the
-//!    checkpoint accounting loop when it encounters a turbo
-//!    `VectorInsert` record. Versions up to v1.62.24 wrote one for each
-//!    vector. A crash here leaves the WAL intact and recovery resumes
-//!    from the prior checkpoint LSN.
-
-/// Named boundary in the durable-write / checkpoint pipeline. Stable
-/// public contract: variant names appear in #673's test assertions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InjectionPoint {
     BeforeIndexCommit,
     MidCheckpoint,
 }
 
-/// Test-only contract for observing the named boundaries.
-/// Implementations may panic or longjmp to simulate a process crash.
 #[cfg(any(test, feature = "turbo-crash-inject"))]
 pub trait TurboCrashInjector: Send + Sync {
     fn before(&self, point: InjectionPoint);
@@ -42,8 +17,6 @@ mod test_only {
 
     static INJECTOR: RwLock<Option<Arc<dyn TurboCrashInjector>>> = RwLock::new(None);
 
-    /// Install a process-global injector. Test-only / feature-gated.
-    /// Returns the previously installed injector, if any.
     pub fn install(
         injector: Option<Arc<dyn TurboCrashInjector>>,
     ) -> Option<Arc<dyn TurboCrashInjector>> {
@@ -59,7 +32,6 @@ mod test_only {
 #[cfg(any(test, feature = "turbo-crash-inject"))]
 pub use test_only::install;
 
-/// Fire a named injection point. No-op in production builds.
 #[inline]
 pub fn fire(point: InjectionPoint) {
     #[cfg(any(test, feature = "turbo-crash-inject"))]
@@ -93,9 +65,6 @@ mod tests {
         }
     }
 
-    // The injector slot is process-global; tests that touch it must
-    // serialize against each other to avoid stomping on each other's
-    // installed state.
     fn injector_test_lock() -> &'static Mutex<()> {
         static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))

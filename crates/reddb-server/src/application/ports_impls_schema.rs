@@ -119,8 +119,6 @@ impl RuntimeSchemaPort for RedDBRuntime {
             hypertable: None,
             session_key: None,
             session_gap_ms: None,
-            // Programmatic create_timeseries follows the automatic
-            // projection policy; SQL callers can opt out with NO COLUMNAR.
             columnar: true,
         };
         RedDBRuntime::execute_create_timeseries(self, &raw_query, &query)

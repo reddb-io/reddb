@@ -1,5 +1,3 @@
-//! Identical volatile MVCC assertions on native hosts and inside browser workers.
-//! These fixtures do not claim durable transaction recovery or stored-data SQL.
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -154,7 +152,6 @@ fn live_head_skips_the_version_walk_only_when_visible() {
             Ok(self.head.clone())
         }
     }
-    // v1 (xmin 1) was replaced by v2 (xmin 2, live).
     let rows: Vec<UnifiedEntity> = [(1, 1, 2), (2, 2, 0)]
         .into_iter()
         .map(|(id, xmin, xmax)| {
@@ -184,11 +181,8 @@ fn live_head_skips_the_version_walk_only_when_visible() {
         rows: rows.clone(),
         walks: Cell::new(0),
     };
-    // A reader that sees the head gets it without walking, and it is the
-    // version the walk selects.
     assert_eq!(resolve(&hinted, 2), Some(EntityId::new(2)));
     assert_eq!(hinted.walks.get(), 0);
-    // An older snapshot cannot see the head and still walks to its version.
     assert_eq!(resolve(&hinted, 1), Some(EntityId::new(1)));
     assert_eq!(hinted.walks.get(), 1);
 
@@ -436,7 +430,6 @@ fn a_checkpoint_counts_a_logged_writer_as_committed() {
     assert!(manager.is_active(logged), "readers do not see it yet");
     manager.commit(logged);
     assert_eq!(excluded(&manager), HashSet::from([open]));
-    // The log could not be written after all.
     let failed = manager.begin();
     manager.note_logged(failed);
     manager.rollback(failed);
@@ -485,7 +478,6 @@ fn serializable_write_skew() {
 }
 
 fn serializable_vault_predicates() {
-    // Both absent-key reads and listing predicates must detect the skew.
     for key in [Some("b"), None] {
         let state = TransactionState::new();
         let manager = state.snapshot_manager();

@@ -1,20 +1,6 @@
-//! Boot-time recovery for `vector.turbo` (issue #694).
-//!
-//! End-to-end: create a turbo collection, insert vectors spanning
-//! at least two full blocks plus a partial tail, simulate a restart
-//! by dropping the in-memory runtime and reopening the persistent
-//! database, then assert that the rebuilt in-memory state matches
-//! the pre-restart state exactly — same block/lane placement, same
-//! encoded codes, same scale, same search results.
-
 use reddb_server::storage::engine::turboquant::storage::BLOCK_LANES;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
-/// Auto-cleaning DB path: holds the [`tempfile::TempDir`] guard so the temp
-/// directory and the `.rdb` (plus every sidecar artifact) are removed on drop,
-/// including on panic. Derefs/coerces to `&Path`, so callers keep using
-/// `&path` / `RedDBOptions::persistent(&path)` unchanged while the directory
-/// lives for the whole test.
 struct TempDb {
     _dir: tempfile::TempDir,
     path: std::path::PathBuf,
@@ -43,9 +29,6 @@ fn db_path(tag: &str) -> TempDb {
 }
 
 fn synth_vector(i: usize) -> Vec<f32> {
-    // 8-dim vectors with one dominant axis + a small jitter on a
-    // second axis. Distinct enough for the 4-bit codec to preserve
-    // ranking but deterministic across runs.
     let axis = i % 8;
     let off = ((i / 8) as f32) * 0.05;
     let mut v = vec![off; 8];
@@ -65,20 +48,12 @@ fn insert_vector(rt: &RedDBRuntime, collection: &str, idx: usize, vector: &[f32]
     .unwrap_or_else(|err| panic!("insert v{idx}: {err:?}"));
 }
 
-/// Acceptance test for issue #694.
-///
-/// Insert N = 2*BLOCK_LANES + 5 = 69 vectors so the index
-/// has two full blocks + a 5-lane partial tail. Drop the runtime,
-/// reopen, and confirm a vector search returns the same top-k as
-/// against an independently-rebuilt scalar oracle that consumed the
-/// same vectors in the same WAL order.
 #[test]
 fn turbo_collection_recovers_partial_block_tail_after_restart() {
     let path = db_path("multi-block");
     let n = 2 * BLOCK_LANES + 5;
     let vectors: Vec<Vec<f32>> = (0..n).map(synth_vector).collect();
 
-    // Pre-restart write phase.
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
             .expect("runtime boots persistent");
@@ -89,12 +64,9 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
         }
     }
 
-    // Restart phase: brand-new runtime against the same files.
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
         .expect("runtime reopens persistent");
 
-    // Query the dominant axis of the very last partial-tail vector
-    // (lane 4 of block 2). Recovery must surface it.
     let query = vectors[n - 1].clone();
     let query_lit = query
         .iter()
@@ -107,13 +79,6 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
         ))
         .expect("search after reopen");
 
-    // True scalar oracle: exact cosine distance over the raw FP32 vectors,
-    // in insertion order. The runtime over-fetches turbo candidates and
-    // re-ranks by full precision (#1372), so a correct boot rebuild must
-    // return the same top-k as a brute-force exact scan — independent of the
-    // lossy block/lane quantization. (The codec-quantized reference this test
-    // used before could not see the runtime's exact re-rank and diverged; the
-    // determinism-across-restarts contract is covered by the sibling test.)
     fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
         let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
         let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -136,9 +101,6 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
         5,
         "runtime returns top-5 after boot rebuild"
     );
-    // The runtime returns rows with a `content` column; compare by content
-    // since the runtime assigns its own ids — what matters is the ordering
-    // of the FP32 vectors, not the id values.
     let runtime_contents: Vec<String> = runtime_hits
         .result
         .records
@@ -159,9 +121,6 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
     );
 }
 
-/// Determinism contract: two independent restarts of the same
-/// persisted state must produce byte-identical TurboQuant search
-/// results.
 #[test]
 fn turbo_recovery_is_deterministic_across_restarts() {
     let path = db_path("determinism");
@@ -207,9 +166,6 @@ fn turbo_recovery_is_deterministic_across_restarts() {
     assert_eq!(a, b, "two restarts produce identical recovery state");
 }
 
-/// The search codes live in memory only. They used to be written to pages of
-/// their own as well, and the first `INSERT` after every start took at least
-/// 1 MiB of new ones for each collection, which nothing gave back.
 #[test]
 fn a_start_with_an_insert_does_not_grow_the_file_by_a_megabyte() {
     const COLLECTIONS: usize = 4;

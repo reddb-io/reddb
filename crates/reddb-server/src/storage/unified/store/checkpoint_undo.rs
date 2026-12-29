@@ -1,4 +1,3 @@
-//! Restore a checkpoint's first page images before loading its published trees.
 use super::*;
 use crate::storage::engine::{Page, PAGE_SIZE};
 use reddb_file::page_ownership_journal::{encode, pending_epoch, PageOwnershipRecord};
@@ -46,9 +45,6 @@ impl StoreCommitCoordinator {
             return Ok(());
         }
 
-        // Validate the entire journal and every image before changing a page.
-        // Keep page identities only; a second streaming pass restores images
-        // one at a time instead of retaining their payloads in recovery RAM.
         let mut journal = Vec::new();
         let mut active_epoch = None;
         let mut images = roaring::RoaringBitmap::new();
@@ -57,7 +53,6 @@ impl StoreCommitCoordinator {
             let (_, record) = match item {
                 Ok(record) => record,
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                    // The epoch may still be pending: restore its images below.
                     validate_incomplete_wal_tail(&mut records, &journal)?;
                     break;
                 }
@@ -122,7 +117,6 @@ impl StoreCommitCoordinator {
             return Err(invalid("checkpoint undo precedes the published epoch"));
         }
         if published_epoch == pending.epoch {
-            // The count was published with the epoch and covers its pages.
             if images.max() >= Some(header.page_count) {
                 return Err(invalid(
                     "a published checkpoint changed a page the file does not have",
@@ -130,8 +124,6 @@ impl StoreCommitCoordinator {
             }
             return Ok(());
         }
-        // A page taken before the epoch and after the page count was last
-        // written has an image, but no place in the file to return to.
         images.remove_range(header.page_count..);
 
         #[cfg(test)]
@@ -146,7 +138,6 @@ impl StoreCommitCoordinator {
 
         for item in WalReader::open(wal_path)?.iter() {
             let (_, record) = match item {
-                // The torn frame the validation above accepted.
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
                 item => item?,
             };
@@ -175,8 +166,6 @@ impl StoreCommitCoordinator {
                 }
             }
         }
-        // Restoration must survive another crash before allocator recovery can
-        // release newly allocated children/overflow pages from the failed epoch.
         if pager.is_read_only() {
             return Ok(());
         }
@@ -225,9 +214,6 @@ mod tests {
         UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![Value::text(payload)])
     }
 
-    /// Records of an epoch about pages past the page count of the file: the
-    /// image of one written before the epoch began, and one that was taken and
-    /// given back inside it.
     fn pages_past_the_count(pages: &[u8], epoch: u64) -> [(&'static str, Vec<u8>); 2] {
         let counted = reddb_file::decode_published_database_header(&pages[..PAGE_SIZE])
             .expect("header")
@@ -413,8 +399,6 @@ mod tests {
             }
             drop(recovered);
             if exit_code == 195 {
-                // The count is published with its epoch: a page past it that
-                // the epoch names is damage.
                 let wal_path = reddb_file::layout::unified_wal_path(&path);
                 let end = WalReader::open(&wal_path)
                     .unwrap()
@@ -483,7 +467,7 @@ mod tests {
                                 data.pop();
                             }
                             4 => data[64] ^= 1,
-                            5 => {} // Duplicate a valid first image.
+                            5 => {}
                             _ => unreachable!(),
                         }
                     }
@@ -518,8 +502,6 @@ mod tests {
                         "validate all images before restoring any page"
                     );
                 }
-                // Pages past the page count of the file are no reason to
-                // refuse.
                 let WalRecord::FullPageImage { ckpt_epoch, .. } = original_image else {
                     unreachable!()
                 };
@@ -546,9 +528,6 @@ mod tests {
                         recovered.persist().expect("a checkpoint after it");
                     }
                 }
-                // A WAL that ends inside a frame written beside the pending
-                // epoch (a page image, or a commit batch) describes no write the
-                // file holds: the store recovers as from the WAL before it.
                 let frame = original_image.encode();
                 let sql_frame = WalRecord::TxCommitBatch {
                     tx_id: 8,

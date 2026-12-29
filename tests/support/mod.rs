@@ -6,12 +6,6 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-// ---------------------------------------------------------------------------
-// Auto-cleaning temp helpers
-// ---------------------------------------------------------------------------
-
-/// An auto-cleaning temporary directory guard.  Derefs to `&Path`.  Removed on
-/// drop, including on panic.  The directory already exists when returned.
 pub struct TempDataDir {
     inner: TempDir,
 }
@@ -39,17 +33,12 @@ impl AsRef<Path> for TempDataDir {
     }
 }
 
-// Lets `&TempDataDir` satisfy `Into<PathBuf>` (via the std blanket
-// `From<&T> for PathBuf where T: AsRef<OsStr>`) and `Command::arg`.
 impl AsRef<std::ffi::OsStr> for TempDataDir {
     fn as_ref(&self) -> &std::ffi::OsStr {
         self.inner.path().as_os_str()
     }
 }
 
-/// An auto-cleaning `.rdb` file path guard inside a private temp directory.
-/// Derefs to `&Path`.  The parent directory (and the path itself if created)
-/// are removed on drop.
 pub struct TempDbFile {
     _dir: TempDir,
     path: PathBuf,
@@ -74,16 +63,12 @@ impl AsRef<Path> for TempDbFile {
     }
 }
 
-// Lets `&TempDbFile` satisfy `Into<PathBuf>` (via the std blanket
-// `From<&T> for PathBuf where T: AsRef<OsStr>`) and `Command::arg`, so
-// `RedDBOptions::persistent(&db_file)` and CLI subprocess args work.
 impl AsRef<std::ffi::OsStr> for TempDbFile {
     fn as_ref(&self) -> &std::ffi::OsStr {
         self.path.as_os_str()
     }
 }
 
-/// Return an auto-cleaning temporary directory.  The directory already exists.
 pub fn temp_data_dir(tag: &str) -> TempDataDir {
     let inner = tempfile::Builder::new()
         .prefix(&format!("reddb-{tag}-"))
@@ -92,7 +77,6 @@ pub fn temp_data_dir(tag: &str) -> TempDataDir {
     TempDataDir { inner }
 }
 
-/// Return an auto-cleaning `.rdb` file path inside a private temp directory.
 pub fn temp_db_file(tag: &str) -> TempDbFile {
     let dir = tempfile::Builder::new()
         .prefix(&format!("reddb-{tag}-"))
@@ -102,8 +86,6 @@ pub fn temp_db_file(tag: &str) -> TempDbFile {
     TempDbFile { _dir: dir, path }
 }
 
-/// Return an auto-cleaning persistent runtime and the guard that owns its
-/// parent temp directory.
 pub fn persistent_runtime(tag: &str) -> (TempDbFile, RedDBRuntime) {
     let path = temp_db_file(tag);
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path.path()))
@@ -111,8 +93,6 @@ pub fn persistent_runtime(tag: &str) -> (TempDbFile, RedDBRuntime) {
     (path, runtime)
 }
 
-/// Persistent test runtime that keeps the temp-db guard alive for as long as
-/// the runtime is in scope.
 pub struct PersistentRuntime {
     _db: TempDbFile,
     runtime: RedDBRuntime,
@@ -211,11 +191,6 @@ pub fn temp_db() -> (TempDir, PathBuf) {
     TestDb::new().into_parts()
 }
 
-/// A persistent `.rdb` path inside a private auto-cleaning temp directory.
-///
-/// The directory (and every engine artifact written beside `data.rdb`:
-/// `data.rdb.red/`, `-uwal`, lease, manifest, …) is removed when the guard
-/// drops, including on panic — so a failing test can never leak temp residue.
 #[derive(Debug)]
 pub struct PersistentDbPath {
     _dir: TempDir,
@@ -1302,15 +1277,6 @@ pub fn assert_native_consistency(rt: &RedDBRuntime) {
         "runtime health should not be unhealthy after reopen: {:?}",
         health
     );
-    // `native_bootstrap.ready` means "native pages alone can reconstruct the
-    // sidecar without any external file."  That flag is false when any section
-    // (e.g. indexes) has more entries than the per-page SAMPLE_LIMIT — a large
-    // fixture easily exceeds the limit.  What we actually want to verify is
-    // that (a) all three native-page sections were written (non-zero page IDs)
-    // and (b) they are in sync with the sidecar (`native_header.matches_metadata`).
-    // Operational readiness (`readiness_for_write`, `readiness_for_repair`) is
-    // checked below and is independent of the bootstrap-complete flag because
-    // the non-serverless path gates those on `sidecar_loaded_from.is_some()`.
     for key in [
         "native_header.registry_page",
         "native_header.recovery_page",
@@ -1432,7 +1398,6 @@ fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
         .unwrap_or_else(|| panic!("graph node '{label}' not found in collection '{collection}'"))
 }
 
-/// Without deleted rows and old values: background cleanup may remove those at any time.
 fn collection_entities(rt: &RedDBRuntime, collection: &str) -> Vec<reddb::storage::UnifiedEntity> {
     rt.db()
         .store()

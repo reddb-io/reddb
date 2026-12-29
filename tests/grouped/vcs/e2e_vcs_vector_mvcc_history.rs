@@ -1,26 +1,3 @@
-//! Versioned VECTOR collections retain MVCC history (Phase 3 of the
-//! multi-model versioning rollout; KV Phase 1, documents Phase 2, graph
-//! Phase 3a). A vector's only read surface is `VECTOR SEARCH`, so the
-//! correctness bar here is: a deleted / superseded vector must NOT
-//! appear in `VECTOR SEARCH` results.
-//!
-//! TWO bugs are fixed in this pass:
-//!
-//! 1. Pre-existing delete bug (ALL vector collections, independent of
-//!    versioning): the derived TurboQuant index is append-only and is
-//!    never pruned on delete, and the per-hit visibility filter used the
-//!    `entity_visible_with_context(None, …)` path which returns `true`
-//!    unconditionally in autocommit. So a physically-deleted vector
-//!    could linger in search results. The search read path now filters
-//!    each hit through `entity_visible_under_current_snapshot`, which in
-//!    autocommit hides any superseded/tombstoned physical version
-//!    (`xmax != 0`).
-//!
-//! 2. Versioned vector deletes now tombstone (xmax stamp) instead of
-//!    physically dropping, so history is retained — but the same
-//!    visibility post-filter keeps the tombstoned version out of live
-//!    search. Non-versioned vectors keep the legacy physical delete.
-
 use std::sync::Arc;
 
 use reddb::application::VcsUseCases;
@@ -76,10 +53,6 @@ fn search_contents(rt: &RedDBRuntime, collection: &str, dense: &str, limit: usiz
         .collect()
 }
 
-/// (a) Pre-existing delete bug — NON-versioned: a deleted vector must
-/// not appear in `VECTOR SEARCH`. Fails on `e4c7a640` because the turbo
-/// index is never pruned and the autocommit visibility filter is a
-/// no-op.
 #[test]
 fn non_versioned_vector_delete_excludes_from_search() {
     let rt = rt();
@@ -98,8 +71,6 @@ fn non_versioned_vector_delete_excludes_from_search() {
     );
 }
 
-/// (b) Versioned search returns only the live version after a delete +
-/// re-insert that supersedes: the tombstoned old version is excluded.
 #[test]
 fn versioned_vector_search_excludes_tombstoned_version() {
     let rt = rt();
@@ -122,8 +93,6 @@ fn versioned_vector_search_excludes_tombstoned_version() {
     );
 }
 
-/// (c) Versioned delete excludes from search, and the tombstone retains
-/// history (the entity stays physically alive with xmax set).
 #[test]
 fn versioned_vector_delete_excludes_from_search() {
     let rt = rt();
@@ -145,8 +114,6 @@ fn versioned_vector_delete_excludes_from_search() {
     );
 }
 
-/// Historical payload reads must resolve the retained vector at the commit,
-/// while live search excludes it after deletion.
 #[test]
 fn versioned_vector_as_of_resolves_prior_version() {
     use reddb::application::{Author, CreateCommitInput};
@@ -255,8 +222,6 @@ fn vector_paged_checkpoint_does_not_commit_pending_delete() {
     if let Some(path) = std::env::var_os("REDDB_TEST_VECTOR_CHECKPOINT_PATH") {
         let warm = std::env::var_os("REDDB_TEST_VECTOR_CHECKPOINT_WARM").is_some();
         let runtime = prepare_vector_pending_delete(std::path::Path::new(&path), true, warm);
-        // Exit without destructors: recovery must use the checkpoint made with
-        // an active transaction, not a shutdown checkpoint or rollback.
         std::mem::forget(runtime);
         std::process::exit(0);
     }
@@ -306,8 +271,6 @@ fn check_vector_checkpoint_pending_delete(paged: bool, warm_checkpoint: bool) {
     let path = directory.path().join("vector-live.rdb");
     let copy = directory.path().join("vector-copy.rdb");
     if paged {
-        // Windows prevents copying a live pager's exclusively locked file.
-        // A child process also exercises recovery after an actual abrupt exit.
         let mut child =
             std::process::Command::new(std::env::current_exe().expect("test executable"));
         child.args([
@@ -349,9 +312,6 @@ fn check_vector_checkpoint_pending_delete(paged: bool, warm_checkpoint: bool) {
     );
 }
 
-/// (d) First-committer-wins on concurrent versioned vector delete: two
-/// transactions both snapshot the same live vector and DELETE it; T1
-/// commits, T2's commit must fail with a serialization conflict.
 #[test]
 fn concurrent_versioned_vector_delete_conflicts_on_second_commit() {
     let rt = rt();

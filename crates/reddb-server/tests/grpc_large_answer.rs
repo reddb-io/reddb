@@ -1,5 +1,3 @@
-//! The gRPC client accepts every answer that a server sends.
-
 use std::sync::Arc;
 
 use reddb_grpc_proto::RedDBClient;

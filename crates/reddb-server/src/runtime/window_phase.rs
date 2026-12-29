@@ -1,4 +1,3 @@
-//! Native policy adapter for the canonical window phase.
 use crate::api::RedDBError;
 use crate::storage::query::unified::UnifiedRecord;
 use reddb_engine::query::runtime::window_phase::{apply_with_host, WindowHost};
@@ -57,8 +56,6 @@ impl WindowHost for NativeWindowHost<'_> {
             regex_cache: None,
             exists: None,
         };
-        // The pure typed evaluator rejects visited context functions. Keep its
-        // existing fast path and propagate operating failures from the fallback.
         match super::expr_eval::evaluate_typed_expr_with_secret_literals(expression, &row) {
             Ok(value) => return Ok(Some(value)),
             Err(error @ crate::storage::query::evaluator::EvalError::ReadLimitExceeded { .. }) => {
@@ -162,8 +159,6 @@ mod tests {
                 (id, rn)
             })
             .collect();
-        // u1 by ts: id=1 (100) → 1, id=4 (150) → 2, id=2 (200) → 3
-        // u2 by ts: id=3 (50) → 1, id=5 (75) → 2
         assert_eq!(by_id[&1], 1);
         assert_eq!(by_id[&4], 2);
         assert_eq!(by_id[&2], 3);
@@ -173,11 +168,7 @@ mod tests {
 
     #[test]
     fn rank_and_dense_rank_treat_ties_differently() {
-        let mut rows = vec![
-            rec(1, "u1", 100),
-            rec(2, "u1", 100), // tied with id=1
-            rec(3, "u1", 200),
-        ];
+        let mut rows = vec![rec(1, "u1", 100), rec(2, "u1", 100), rec(3, "u1", 200)];
         let spec = || WindowSpec {
             partition_by: vec![col_expr("user_id")],
             order_by: vec![WindowOrderItem {
@@ -217,8 +208,6 @@ mod tests {
                 (id, (rk, drk))
             })
             .collect();
-        // RANK: id=1 → 1, id=2 → 1 (tie), id=3 → 3 (gap)
-        // DENSE_RANK: id=1 → 1, id=2 → 1, id=3 → 2 (no gap)
         assert_eq!(result[&1], (1, 1));
         assert_eq!(result[&2], (1, 1));
         assert_eq!(result[&3], (3, 2));
@@ -351,11 +340,6 @@ mod tests {
                 (id, r.get("lag2").cloned().unwrap_or(Value::Null))
             })
             .collect();
-        // offset=2: positions [1..]=100, [2..]=200 ... so lag2:
-        // pos 0 → default -1
-        // pos 1 → default -1
-        // pos 2 → ts of pos 0 = 100
-        // pos 3 → ts of pos 1 = 200
         assert_eq!(by_id[&1], Value::Integer(-1));
         assert_eq!(by_id[&2], Value::Integer(-1));
         assert_eq!(by_id[&3], Value::Integer(100));

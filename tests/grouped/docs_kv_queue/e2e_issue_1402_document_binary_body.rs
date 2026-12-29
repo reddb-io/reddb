@@ -1,15 +1,3 @@
-// Issue #1402 — DOCUMENT: binary body write + binary→JSON read decode
-// (PRD-1398 / ADR-0063).
-//
-// Acceptance bullets:
-//   1. By default, a written document is stored as a binary body
-//      container (the stored `body` bytes start with the `RDOC` magic).
-//   2. `SELECT body` and field projection return JSON equal to today's
-//      behaviour.
-//   3. Rich types (Email, Ipv4, Subnet, Color, …) survive write→read.
-//   4. Existing document RQL behaviour (json_extract, body.field, UPDATE SET,
-//      PATCH, reopen) is unchanged with the flag on.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -33,9 +21,6 @@ fn text_field<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) ->
     }
 }
 
-/// Extract a top-level body field via `json_extract`, returning its compact
-/// JSON text (strings come back quoted). This exercises the binary→JSON decode
-/// path and avoids the case-folding of dotted `body.field` column names.
 fn body_json_extract(rt: &RedDBRuntime, collection: &str, field: &str) -> String {
     let out = rt
         .execute_query(&format!(
@@ -49,7 +34,6 @@ fn body_json_extract(rt: &RedDBRuntime, collection: &str, field: &str) -> String
     }
 }
 
-/// The single stored record `body` field as raw storage bytes.
 fn body_bytes(rt: &RedDBRuntime, collection: &str) -> Vec<u8> {
     let page = rt
         .scan_collection(collection, None, 1)
@@ -95,10 +79,6 @@ fn default_stores_body_as_binary_container() {
     );
 }
 
-/// Run the same document script with the default and with the flag explicitly
-/// set to true, and assert every observable RQL result matches — `SELECT
-/// body.field`, `json_extract`, bare-field projection, and a tag-array CONTAINS
-/// predicate.
 #[test]
 fn explicit_true_observable_behaviour_matches_default() {
     fn observe(explicit_true: bool) -> Vec<(String, String, String, usize)> {
@@ -116,7 +96,6 @@ fn explicit_true_observable_behaviour_matches_default() {
                 .expect("insert");
         }
 
-        // body.field access + json_extract + bare-field projection.
         let rows = rt
             .execute_query(
                 "SELECT level, body.level, json_extract(body, '$.level') \
@@ -136,7 +115,6 @@ fn explicit_true_observable_behaviour_matches_default() {
             ));
         }
 
-        // Array-membership predicate over the document body's tag array.
         let contains = rt
             .execute_query("SELECT seq FROM docs WHERE body.tags CONTAINS 'checkout' ORDER BY seq")
             .expect("contains");
@@ -156,8 +134,6 @@ fn explicit_true_observable_behaviour_matches_default() {
     );
 }
 
-/// Rich semantic types arrive on the JSON wire as strings; the binary body
-/// must round-trip exactly the JSON the client sent.
 #[test]
 fn rich_types_survive_write_then_read() {
     let rt = runtime();
@@ -171,8 +147,6 @@ fn rich_types_survive_write_then_read() {
     let bytes = body_bytes(&rt, "assets");
     assert_eq!(&bytes[..4], RDOC_MAGIC, "stored binary");
 
-    // These arrive on the JSON wire as strings; the body must round-trip them
-    // exactly (json_extract returns the JSON-quoted form).
     for (field, expected) in [
         ("email", "user@example.com"),
         ("ipv4", "127.0.0.1"),
@@ -187,8 +161,6 @@ fn rich_types_survive_write_then_read() {
     }
 }
 
-/// UPDATE SET on a bare document field keeps `body` in sync when the body is
-/// stored as a binary container.
 #[test]
 fn update_set_keeps_binary_body_in_sync() {
     let rt = runtime();
@@ -200,20 +172,16 @@ fn update_set_keeps_binary_body_in_sync() {
     rt.execute_query("UPDATE users SET tier = 'pro' WHERE name = 'Alice'")
         .expect("update");
 
-    // Still binary on disk after the update.
     assert_eq!(&body_bytes(&rt, "users")[..4], RDOC_MAGIC);
 
-    // Bare-field projection and body agree under binary storage.
     let col = rt
         .execute_query("SELECT tier FROM users")
         .expect("select tier");
     assert_eq!(text_field(&col.result.records[0], "tier"), "pro");
     assert_eq!(body_json_extract(&rt, "users", "tier"), "\"pro\"");
-    // The untargeted field must survive.
     assert_eq!(body_json_extract(&rt, "users", "name"), "\"Alice\"");
 }
 
-/// A binary body persists across a checkpoint + reopen and still reads as JSON.
 #[test]
 fn binary_body_survives_reopen() {
     let path = PersistentDbPath::new("issue1402_binary_body");

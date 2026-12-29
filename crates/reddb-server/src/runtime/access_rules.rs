@@ -1,10 +1,3 @@
-//! Sends everything that is not a row to the replicas: users, rights and
-//! secrets, the definition of each collection, settings, and which collections
-//! were dropped or emptied.
-//!
-//! A record holds everything there is: the sealed vault (users, rights and
-//! secrets), or the whole definition of one collection. The replica replaces
-//! what it has, so a record can arrive twice and the newest one always wins.
 use super::continuous_materialized_view::{self as materialized_view, MaterializedViewDescriptor};
 use super::*;
 use crate::auth::vault::SealedVault;
@@ -16,13 +9,11 @@ use reddb_wire::replication::ChangeRecordJsonValue;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-// What a record says about its collection.
 const RULES: &str = "access_rules";
 const DROPPED: &str = "collection_dropped";
 const EMPTIED: &str = "collection_emptied";
 const METRICS_RESET: &str = "metrics_reset_v1";
 const METRICS_DEFINITION: &str = "metrics_definition_v1";
-// Settings, also encrypted when they can hold a key or a password.
 const SETTING: &str = "setting";
 const SEALED_SETTING: &str = "sealed_setting";
 const KINDS: [&str; 7] = [
@@ -35,8 +26,6 @@ const KINDS: [&str; 7] = [
     METRICS_DEFINITION,
 ];
 
-/// Settings that belong to one server: its files, addresses, memory and
-/// position in the replication.
 const SERVER_SETTINGS: [&str; 14] = [
     "backup",
     "cache",
@@ -55,26 +44,20 @@ const SERVER_SETTINGS: [&str; 14] = [
 ];
 
 thread_local! {
-    /// The collections that the running statement has changed.
     static CHANGED: RefCell<Option<BTreeSet<String>>> = const { RefCell::new(None) };
 }
 
-/// What the contract of a collection does not hold.
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Definition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metrics_generation: Option<u64>,
-    /// A collection can exist without a contract.
     exists: bool,
     default_ttl_ms: Option<u64>,
     rules: TableRules,
     settings: BTreeMap<String, ChangeRecordJsonValue>,
     versioned: bool,
-    /// The time column of a time series, its chunk size and its lifetime.
     time_axis: Option<(String, u64, Option<u64>)>,
     view: Option<MaterializedViewDescriptor>,
-    /// A regular view of this name has changed, and nothing else has. Older
-    /// replicas skip this field and follow the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     regular_view: Option<ViewChange>,
 }
@@ -85,7 +68,6 @@ pub(super) enum ViewChange {
     Dropped,
 }
 
-/// The rules of a table that its contract does not hold.
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 struct TableRules {
     rls_enabled: bool,
@@ -108,7 +90,6 @@ impl TableRules {
         })
     }
 
-    /// Store these rules and return the ones they replace.
     fn save(&self, store: &crate::storage::UnifiedStore, table: &str) -> RedDBResult<Self> {
         let old = Self::stored(store, table)?;
         let set = |key: String, value| store.try_set_config_tree(&key, &value).map(|_| ());
@@ -160,15 +141,11 @@ fn flag(on: bool) -> crate::serde_json::Value {
 }
 
 impl RedDBRuntime {
-    /// How large the sealed vault may get. Only a server that has to send it
-    /// to replicas has a limit.
     pub(crate) fn vault_limit(&self) -> Option<usize> {
         self.primary_replication()
             .map(|_| crate::transport::max_replicated_entity_bytes().saturating_sub(1024))
     }
 
-    /// Send the saved users, rights and secrets to the replicas. They are
-    /// already saved here, so a failure does not undo the change.
     pub(crate) fn publish_vault(&self, sealed: &SealedVault) {
         if self.primary_replication().is_none() {
             return;
@@ -183,7 +160,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Run a statement, then tell the replicas which collections it changed.
     pub(super) fn with_definitions<T>(
         &self,
         statement: impl FnOnce() -> RedDBResult<T>,
@@ -202,7 +178,6 @@ impl RedDBRuntime {
         let result = statement();
         let changed = CHANGED.take().unwrap_or_default();
         drop(reset);
-        // Also after an error: the statement may have changed something first.
         let store = self.db().store();
         let mut published = Ok(());
         for name in changed {
@@ -213,8 +188,6 @@ impl RedDBRuntime {
         result.and_then(|value| published.map(|()| value))
     }
 
-    /// The definition of `name` has changed. The replicas hear about it when
-    /// the running statement ends, or now if there is none.
     pub(super) fn definition_changed(&self, name: &str) {
         let in_statement = CHANGED.with_borrow_mut(|changed| match changed {
             Some(changed) => {
@@ -235,14 +208,12 @@ impl RedDBRuntime {
         }
     }
 
-    /// Send the current definition of `name` to the replicas.
     pub(crate) fn publish_definition(&self, name: &str) -> RedDBResult<()> {
         if self.primary_replication().is_none() || !has_definition(name) {
             return Ok(());
         }
         let db = self.db();
         let store = db.store();
-        // An older definition must not follow a newer one.
         let _publication = store.vault_publication_lock.lock();
         CHANGED.with_borrow_mut(|changed| {
             if let Some(changed) = changed {
@@ -261,8 +232,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<Definition> {
         let db = self.db();
         let store = db.store();
-        // A view can have the name of a table. A replica must keep the rows of
-        // that table.
         let view = match self.holds_rows_of_a_view(name)? {
             true => materialized_view::load(&store, name)?,
             false => None,
@@ -293,7 +262,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Send rows that were stored without a record of their own.
     pub(super) fn publish_rows(
         &self,
         operation: ChangeOperation,
@@ -315,9 +283,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Change a setting, here and on the replicas. One that belongs to a single
-    /// server stays here. So does one that can hold a key or a password when
-    /// there is no vault to encrypt it.
     pub(crate) fn change_setting(
         &self,
         key: &str,
@@ -384,8 +349,6 @@ impl RedDBRuntime {
         self.change_and_publish(save, records)
     }
 
-    /// Repeat the rules of every protected table and vault. A primary that stopped
-    /// between a change and its record would otherwise leave replicas behind.
     pub(super) fn publish_all_table_rules(&self) -> RedDBResult<()> {
         if self.primary_replication().is_none() {
             return Ok(());
@@ -416,8 +379,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Send what a primary repeats at its start, and remember which log
-    /// positions that took. See `demote_to_replica_in_process`.
     fn send_at_start<T>(&self, send: impl FnOnce() -> T) -> T {
         let Some(primary) = self.primary_replication() else {
             return send();
@@ -428,16 +389,12 @@ impl RedDBRuntime {
         let mut records = self.inner.replication_state.start_records.lock();
         *records = match *records {
             Some((first, last)) if last == before => Some((first, after)),
-            // Something else was written in between.
             Some(earlier) => Some(earlier),
             None => Some((before, after)),
         };
         sent
     }
 
-    /// Tell the replicas that `name` is about to be dropped. The caller holds
-    /// the publication lock until the collection is gone. If the server stops
-    /// in between, its next start finishes the drop.
     pub(super) fn publish_collection_drop(&self, name: &str) -> RedDBResult<()> {
         if self.primary_replication().is_none() {
             return Ok(());
@@ -456,8 +413,6 @@ impl RedDBRuntime {
         Self::catalog_envelope(&self.access_record(METRICS_RESET, name, None, Some(metadata)))
     }
 
-    /// Delete `ids`, which are all the rows of `name`. The caller holds the
-    /// publication lock.
     pub(super) fn delete_all_rows(
         &self,
         name: &str,
@@ -468,8 +423,6 @@ impl RedDBRuntime {
         self.delete_and_publish(records, |store| store.delete_all_rows(name, ids))
     }
 
-    /// Delete old versions of a vault value. The caller holds the publication
-    /// lock.
     pub(super) fn delete_vault_versions(
         &self,
         vault: &str,
@@ -499,15 +452,11 @@ impl RedDBRuntime {
         self.change_and_publish(delete, records)
     }
 
-    /// Change the saved definition of a regular view, here and on the replicas.
-    /// The caller holds the publication lock.
     pub(super) fn change_saved_view(&self, name: &str, change: ViewChange) -> RedDBResult<()> {
         let store = self.db().store();
         if self.primary_replication().is_none() || !has_definition(name) {
             return saved_views::save(&store, name, &change);
         }
-        // An older version can have given the name to a table. An older replica
-        // must keep the rules of that table.
         let mut definition = self.definition(&stored_settings(&store)?, name)?;
         definition.regular_view = Some(change);
         let contract = self.db().collection_contract(name);
@@ -519,7 +468,6 @@ impl RedDBRuntime {
         self.change_and_publish(save, vec![Self::catalog_envelope(&record)?])
     }
 
-    /// Change stored rows and tell the replicas in the same commit.
     fn change_and_publish<T>(
         &self,
         change: impl FnOnce() -> RedDBResult<T>,
@@ -540,8 +488,6 @@ impl RedDBRuntime {
         Ok(changed)
     }
 
-    /// The record that takes a new vault value to the replicas. The value is
-    /// sent as it is stored: encrypted.
     pub(super) fn vault_value_record(
         &self,
         vault: &str,
@@ -571,8 +517,6 @@ impl RedDBRuntime {
         record
     }
 
-    /// Remove everything a replica knows about a collection that the primary
-    /// dropped.
     fn remove_dropped_collection(&self, name: &str) -> RedDBResult<()> {
         let indexes = &self.inner.index_store;
         let locks = self.locks_to_change(name);
@@ -628,7 +572,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Join users and rights with replication when the server gets its store.
     pub(super) fn start_access_rules(&self, auth: &crate::auth::store::AuthStore) {
         let store = self.db().store();
         let _publication = store.vault_publication_lock.lock();
@@ -691,8 +634,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Follow the stored rules of `table`. The strict steps come first: rows
-    /// must never be open while the rules change.
     fn load_table_rules(&self, table: &str, rules: &TableRules) -> RedDBResult<()> {
         let enabled = rules.rls_enabled || rules.tenant_column.is_some();
         if rules.rls_enabled || rules.rls_required {
@@ -735,7 +676,6 @@ impl RedDBRuntime {
     }
 }
 
-/// A contract was saved. One that came from a record does not get here.
 pub(crate) fn contract_saved(db: &RedDB, name: &str) {
     let runtime = db.runtime.get().and_then(WeakRuntime::upgrade);
     if let Some(runtime) = runtime.filter(|runtime| runtime.primary_replication().is_some()) {
@@ -761,14 +701,11 @@ pub(super) fn metrics_replay_limit(changes: &[ChangeRecord]) -> Option<usize> {
     }).map(|index| index.max(1))
 }
 
-/// Follow a record on a replica, or in a database that is being restored.
 pub(crate) fn apply(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
     let runtime = db.runtime.get().and_then(WeakRuntime::upgrade);
     let name = record.collection.as_str();
     if let Some(runtime) = &runtime {
         if let Some(primary) = runtime.primary_replication() {
-            // A primary makes the change itself. Only a drop that a crash cut
-            // short is left to finish, unless the name is in use again.
             if record.entity_kind == DROPPED
                 && primary.needs_boot_projection_reconcile()
                 && record.metadata.is_some()
@@ -782,7 +719,6 @@ pub(crate) fn apply(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
     if db.options().read_only {
         return Err(invalid_record());
     }
-    // A record that fails can have changed something already.
     let _answers = runtime.as_ref().map(|r| r.forget_answers_after());
     match record.entity_kind.as_str() {
         kind if !KINDS.contains(&kind) => return Err(invalid_record()),
@@ -829,7 +765,6 @@ pub(crate) fn apply(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
             None => {
                 let store = db.store();
                 if let Some(rows) = store.get_collection(name) {
-                    // `query_all` misses the rows that are only on disk.
                     let _publication = store.vault_publication_lock.lock();
                     let mut ids = Vec::new();
                     rows.try_for_each_physical_with_metadata(|row, _| {
@@ -845,7 +780,6 @@ pub(crate) fn apply(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
     Ok(())
 }
 
-/// The other `red.*` collections are the same on every server.
 fn has_definition(name: &str) -> bool {
     name == "red.vault" || !(name.is_empty() || is_system_schema_name(name))
 }
@@ -858,7 +792,6 @@ fn is_server_setting(key: &str) -> bool {
         || engine_config_keys::is_server_state(key)
 }
 
-/// Visit the single settings in `value`, as they are stored.
 fn each_setting(
     key: &str,
     value: &crate::serde_json::Value,
@@ -872,7 +805,6 @@ fn each_setting(
     }
 }
 
-/// Every stored setting with its newest value.
 fn stored_settings(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap<String, Value>> {
     let mut settings = BTreeMap::<String, (u64, Value)>::new();
     if let Some(rows) = store.get_collection("red.config") {
@@ -894,8 +826,6 @@ fn stored_settings(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap
     Ok(settings.map(|(key, (_, value))| (key, value)).collect())
 }
 
-/// The settings that belong to the collection `name`. One that was removed is
-/// stored, and sent, as null.
 fn settings_of(
     settings: &BTreeMap<String, Value>,
     name: &str,
@@ -929,7 +859,6 @@ fn settings_of(
     found
 }
 
-/// Tells a collection from a later one with the same name.
 fn created_at(db: &RedDB, name: &str) -> Option<ChangeRecordJsonValue> {
     let created = db.collection_contract(name)?.created_at_unix_ms;
     Some(u64::try_from(created).unwrap_or(u64::MAX).into())
@@ -945,7 +874,6 @@ pub(super) fn remove_stored_collection(db: &RedDB, name: &str) -> RedDBResult<()
             .map_err(|error| internal(error.to_string()))?;
     }
     db.clear_collection_default_ttl_ms(name);
-    // Also for a collection whose contract never arrived.
     red_schema::set_collection_tenant(&store, name, None, 0)?;
     if db.collection_contract(name).is_some() {
         db.remove_collection_contract(name)
@@ -1158,8 +1086,6 @@ fn apply_definition(
         old
     };
     if let Some(runtime) = runtime {
-        // Index changes take the table's topology lock, which comes before
-        // the publication lock.
         if old.tenant_column != rules.tenant_column {
             runtime.drop_tenant_index(table);
         }
@@ -1200,7 +1126,6 @@ mod tests {
             .with_replication(replication)
     }
 
-    /// A standalone database, where a checkpoint moves the rows out of memory.
     fn open_on_disk(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
         let options = RedDBOptions::persistent(path)
             .with_memory_budget(64 * 1024 * 1024)
@@ -1228,7 +1153,6 @@ mod tests {
         records.into_iter().map(|(_, bytes)| bytes).collect()
     }
 
-    /// Apply what the primary published since the applier's position.
     fn follow(primary: &RedDBRuntime, replica: &RedDBRuntime, applier: &LogicalChangeApplier) {
         for bytes in published(primary, applier.last_applied_lsn()) {
             let record = ChangeRecord::decode(&bytes).expect("record");
@@ -1307,7 +1231,6 @@ mod tests {
             }
         }
 
-        // A replica makes no changes of its own.
         let role = crate::replication::ReplicationRole::Replica {
             primary_addr: "http://127.0.0.1:1".into(),
         };
@@ -1324,7 +1247,6 @@ mod tests {
         assert!(logs_in(&copied, "bob") && !logs_in(&copied, "dave"));
         assert!(copied.validate_token(&session).is_some());
 
-        // The replica takes over as primary.
         users.change_password("bob", "secret", "new").unwrap();
         follow(&primary, &replica, &applier);
         drop((alice, bob, copied, replica));
@@ -1338,8 +1260,6 @@ mod tests {
         copied.delete_user("carol").unwrap();
     }
 
-    /// A replica refuses a kind that is not in `KINDS`, and this test fails
-    /// for one that it does not send.
     #[test]
     fn every_kind_of_record_reaches_a_replica() {
         let directory = tempfile::tempdir().expect("directory");
@@ -1640,8 +1560,6 @@ mod tests {
         assert!(logs_in(&copied, "alice"));
     }
 
-    /// A primary repeats the rules of `red.vault` at every start, also without
-    /// a login. A replica that refused this record never followed again.
     #[test]
     fn a_replica_follows_after_restarts_of_both_sides() {
         use crate::auth::privileges::{Action, GrantPrincipal, Resource};
@@ -1757,7 +1675,6 @@ mod tests {
         let path = directory.path().join("primary.rdb");
         let (primary, users) = open(&path, ReplicationConfig::primary());
         users.create_user("alice", "secret", Role::Read).unwrap();
-        // Fill the vault completely. It stores a value as two digits a byte.
         let fill = |size| users.vault_kv_try_set("large".into(), "x".repeat(size));
         let size = primary.vault_limit().unwrap() / 2;
         let refused = fill(size).unwrap_err();
@@ -1780,7 +1697,6 @@ mod tests {
         let largest = ChangeRecord::decode(&largest).unwrap();
         LogicalChangeApplier::apply_record(&replica.db(), &largest, ApplyMode::Replica).unwrap();
         assert!(logs_in(&copied, "alice"));
-        // Removing something makes room again.
         users.vault_kv_try_delete("large").unwrap();
         users.create_user("bob", "secret", Role::Read).unwrap();
 
@@ -1791,8 +1707,6 @@ mod tests {
         users.vault_kv_try_set("large".into(), large).unwrap();
     }
 
-    /// `GRANT` and `REVOKE` change a grant and its policy. Both are saved at
-    /// once, so a removed right never stays behind a success.
     #[test]
     fn a_grant_and_its_policy_are_saved_together() {
         let directory = tempfile::tempdir().expect("directory");
@@ -1830,7 +1744,6 @@ mod tests {
                     assert_eq!(reads(&runtime, user), allowed, "{sql}: {user}");
                 }
             }
-            // The policy of an older GRANT that failed halfway goes too.
             let policies = || users.list_policies().len();
             let granted = policies();
             let left = users.list_policies()[0].to_json_string();
@@ -1841,13 +1754,11 @@ mod tests {
             let revoked = policies();
             assert!(users.get_policy("_grant_left_behind").is_none());
             assert_eq!(granted - revoked, 2, "one for each user");
-            // If one target is refused, the others get nothing either.
             let mixed = "GRANT SELECT ON TABLE kept TO alice, GROUP staff";
             assert!(admin(&runtime, mixed).is_err());
             assert!(!reads(&runtime, "alice"));
             assert_eq!(policies(), revoked);
             admin(&runtime, grant).expect(grant);
-            // Too large for a primary, which then cannot save any change.
             let large = "x".repeat(crate::transport::max_replicated_entity_bytes() / 2);
             users.vault_kv_try_set("large".into(), large).unwrap();
         }
@@ -1886,7 +1797,6 @@ mod tests {
         users.create_user("bob", "secret", Role::Read).unwrap();
         let too_large = "x".repeat(primary.vault_limit().unwrap() / 2);
 
-        // Bob is deleted while another change is refused.
         let store = primary.db().store();
         let publication = store.vault_publication_lock.lock();
         let deletion = {
@@ -1904,7 +1814,6 @@ mod tests {
         deletion.join().unwrap().unwrap();
         assert!(logs_in(&users, "alice") && !logs_in(&users, "bob"));
 
-        // The policy mode was never saved here, and goes back to the default.
         let mode = PolicyEnforcementMode::PolicyOnly;
         let role = crate::replication::ReplicationRole::Replica {
             primary_addr: "http://127.0.0.1:1".into(),
@@ -1989,7 +1898,6 @@ mod tests {
         assert_eq!(rows_of(&primary, "alice"), masked[..1]);
         assert_eq!(rows_of(&replica, "alice"), masked[..1]);
 
-        // The same records can arrive again after a restart.
         drop((copied, replica));
         let (replica, _copied) = open(&replica_path, ReplicationConfig::standalone());
         assert_eq!(rows_of(&replica, "alice"), masked[..1]);
@@ -2048,7 +1956,6 @@ mod tests {
                 None,
             )
             .expect("grant");
-        // The GRANT statement does this too.
         primary.invalidate_result_cache();
         follow(&primary, &replica, &applier);
         for runtime in [&primary, &replica] {
@@ -2104,7 +2011,6 @@ mod tests {
         Some(count)
     }
 
-    /// A database that is restored from the log can have its rows only on disk.
     #[test]
     fn emptied_collections_follow_the_primary_when_the_rows_are_on_disk() {
         let directory = tempfile::tempdir().expect("directory");
@@ -2161,15 +2067,12 @@ mod tests {
         let (replica, _copied) = open_on_disk(&replica_path);
         empty(&replica);
 
-        // The table still takes new rows.
         let sql = "INSERT INTO notes (id, body) VALUES (1, 'a')";
         primary.execute_query(sql).expect(sql);
         follow(&primary, &replica, &applier);
         assert_eq!(count(&replica, "notes"), Some(1));
     }
 
-    /// A change of another server comes in while a local transaction has
-    /// changed the same row. The transaction came second.
     #[test]
     fn a_change_of_another_server_is_before_an_open_transaction() {
         const LOCAL: u64 = 71;
@@ -2198,8 +2101,6 @@ mod tests {
                 primary.execute_query(&sql).expect(&sql);
             }
             follow(&primary, &replica, &applier);
-            // Both servers count their rows on from here. Without these rows a
-            // local version of a row would get the number of an incoming one.
             let own: Vec<_> = (0..5_000).map(|id| format!("({id})")).collect();
             for sql in [
                 "CREATE TABLE own (id INTEGER)".to_string(),
@@ -2253,8 +2154,6 @@ mod tests {
         }
     }
 
-    /// A transaction has changed a table when another client empties it or makes
-    /// a new one with its name. The replica gets none of its changes.
     #[test]
     fn a_table_changed_beside_an_open_transaction_is_the_same_on_a_replica() {
         use crate::runtime::mvcc::set_current_connection_id;
@@ -2291,8 +2190,6 @@ mod tests {
                     on(2, sql);
                 }
                 on(1, "INSERT INTO t (id, n) VALUES (3, 3)");
-                // The COMMIT of an UPDATE or DELETE can be refused: another
-                // client removed its row.
                 let committed = primary.execute_query("COMMIT").is_ok();
                 follow(&primary, &replica, &applier);
                 set_current_connection_id(3);
@@ -2401,14 +2298,12 @@ mod tests {
         run("DROP QUEUE jobs");
         assert_eq!(stored_rows(&replica, "jobs"), None);
 
-        // A new table with the same name starts without the old rules.
         run("CREATE TABLE notes (id INT, owner TEXT, email TEXT)");
         run("INSERT INTO notes (id, owner, email) VALUES (2, 'eve', 'eve@example.com')");
         let expected = vec![("eve".to_string(), "eve@example.com".to_string())];
         assert_eq!(rows_of(&primary, "alice"), expected);
         assert_eq!(rows_of(&replica, "alice"), expected);
 
-        // Still true after a restart, also when every record arrives again.
         drop((copied, replica));
         let (replica, copied) = open(&replica_path, ReplicationConfig::standalone());
         for again in [false, true] {
@@ -2421,7 +2316,6 @@ mod tests {
             }
         }
 
-        // The table is dropped and created again while the replica is stopped.
         drop((copied, replica));
         for sql in [
             "DROP TABLE notes",
@@ -2442,8 +2336,6 @@ mod tests {
         assert_eq!(stored_rows(&replica, "notes"), Some(1));
     }
 
-    /// A replica can become the primary, and then it decides who may change a
-    /// collection.
     #[test]
     fn the_tenant_that_made_a_collection_follows_the_primary() {
         use crate::runtime::mvcc::{clear_current_tenant, set_current_tenant};
@@ -2484,7 +2376,6 @@ mod tests {
             }
         }
 
-        // Still true after a restart, also when every record arrives again.
         drop((copied, replica));
         let (replica, _copied) = open(&replica_path, ReplicationConfig::standalone());
         for again in [false, true] {
@@ -2532,7 +2423,6 @@ mod tests {
         run("VAULT PUT cards.visa = 'plain-visa-2'");
         same("cards.visa", Some("plain-visa-2"));
 
-        // Several values in one transaction, and one that is taken back.
         set_current_connection_id(1);
         for sql in [
             "BEGIN",
@@ -2555,7 +2445,6 @@ mod tests {
         same("cards.amex", None);
         run("PURGE VAULT cards.visa");
         same("cards.visa", None);
-        // A replica keeps a deleted row, marked as deleted, until it is cleaned up.
         let kept = |runtime: &RedDBRuntime| {
             let rows = runtime.db().store().get_collection("cards").expect("cards");
             let mut keys = Vec::new();
@@ -2710,7 +2599,6 @@ mod tests {
         check(&replica);
     }
 
-    /// The database that follows has answered "no graph has rules" once.
     #[test]
     fn the_first_rules_of_a_graph_reach_the_next_commit_of_a_replica() {
         use reddb_engine::catalog::GraphContract;
@@ -2744,7 +2632,6 @@ mod tests {
         assert_eq!(received.graph_contract, Some(rules));
         assert!(replica.db().has_graph_rules());
 
-        // Each transaction is right alone; together they leave an edge to nothing.
         let edge = "INSERT INTO people EDGE (label, \"from\", \"to\")                     VALUES ('WORKS_AT', 'alice', 'acme')";
         for (connection, sql) in [
             (1, "BEGIN"),
@@ -2814,7 +2701,6 @@ mod tests {
                 "the replication log shows a setting that can hold a secret"
             );
         }
-        // A replica never takes the state of another server from a setting.
         let sent = crate::json!({ "rls.enabled.sales": false, "app.size": 3 });
         let sent = sent.to_string_compact().into_bytes();
         let record = primary.access_record(SETTING, "red.config", Some(sent), None);
@@ -2850,7 +2736,6 @@ mod tests {
         assert_eq!(setting(&replica, "ai.note"), None);
     }
 
-    /// Each statement changed the replica alone, so the two differed.
     #[test]
     fn a_server_that_takes_no_writes_refuses_changes_of_definitions() {
         let changes = [
@@ -2911,7 +2796,6 @@ mod tests {
         primary
             .execute_query("CREATE TABLE sales (id INT)")
             .expect("table");
-        // An empty replica asks its primary for a copy when it starts.
         let (replica, copied) = open(&path("replica.rdb"), ReplicationConfig::standalone());
         follow(&primary, &replica, &applier);
         drop((copied, replica));
@@ -2937,7 +2821,6 @@ mod tests {
         assert!(replica.execute_query("SELECT id FROM stored").is_err());
     }
 
-    /// A replica of an earlier version can have such a view of its own.
     #[test]
     fn a_view_of_the_primary_replaces_one_of_the_replica() {
         let directory = tempfile::tempdir().expect("directory");
@@ -3015,7 +2898,6 @@ mod tests {
         assert_eq!(rows(&replica, "north"), 1);
         assert_eq!(stored_rows(&replica, "gone"), None);
 
-        // The new primary can go on refreshing the view.
         drop((copied, replica));
         let (promoted, _copied) = open(&replica_path, ReplicationConfig::primary());
         assert_eq!(rows(&promoted, "north"), 1);
@@ -3046,7 +2928,6 @@ mod tests {
             clear_current_connection_id();
             result
         };
-        // What the statement sent, without applying it.
         let sent = |sql: &str| -> Vec<ChangeRecord> {
             let log = primary.primary_replication().expect("primary");
             let before = log.current_logical_lsn();
@@ -3085,7 +2966,6 @@ mod tests {
         follow(&primary, &replica, &applier);
         assert_eq!(ids(&replica), [1]);
 
-        // The rows of the new definition arrive before the definition.
         let definition = sent(&view(2));
         let rows = sent(refresh);
         for record in rows.iter().chain(&definition).chain(&rows) {
@@ -3094,7 +2974,6 @@ mod tests {
             assert_eq!(saved(&replica), Some(view(2)));
         }
 
-        // Rows of an older version, first of this owner and then of another.
         let store = replica.db().store();
         let record = definition.last().expect("definition");
         materialized_view::remove_by_name(&store, "one").unwrap();
@@ -3105,7 +2984,6 @@ mod tests {
         apply(record).expect("apply");
         assert!(ids(&replica).is_empty());
 
-        // A refresh in an open transaction is sent after a new definition.
         on(2, "BEGIN").unwrap();
         on(2, refresh).unwrap();
         on(1, &view(3)).unwrap();
@@ -3115,7 +2993,6 @@ mod tests {
         assert_eq!(ids(&replica), ids(&primary));
         assert!(ids(&replica).is_empty());
 
-        // The same, after the view is gone.
         on(1, refresh).unwrap();
         on(2, "BEGIN").unwrap();
         on(2, refresh).unwrap();
@@ -3126,7 +3003,6 @@ mod tests {
         assert_eq!(stored_rows(&replica, "one"), None);
         assert_eq!(saved(&replica), None);
 
-        // A definition that the replica cannot read stops it, every time.
         let mut definition = sent(&view(1));
         let record = definition.last_mut().expect("definition");
         let member = &mut record.refresh_records.as_mut().expect("members")[0];
@@ -3168,7 +3044,6 @@ mod tests {
         run("CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE region = 'south'");
         assert_eq!(ids(&replica, "some"), [id(2)]);
 
-        // One name, one definition, whichever kind it has.
         run("CREATE OR REPLACE MATERIALIZED VIEW some AS SELECT id FROM sales");
         run("REFRESH MATERIALIZED VIEW some");
         assert_eq!(ids(&replica, "some"), [id(1), id(2)]);
@@ -3177,7 +3052,6 @@ mod tests {
 
         run("CREATE VIEW gone AS SELECT id FROM sales");
         run("DROP VIEW gone");
-        // Every record can arrive twice.
         follow(&primary, &replica, &LogicalChangeApplier::new(0));
         assert_eq!(ids(&replica, "some"), [id(1)]);
         assert!(replica.execute_query("SELECT id FROM gone").is_err());
@@ -3192,7 +3066,6 @@ mod tests {
         assert_eq!(ids(&promoted, "some"), [id(2)]);
     }
 
-    /// The replica has one of its own from the time before.
     #[test]
     fn a_regular_view_of_the_primary_replaces_one_of_the_replica() {
         let directory = tempfile::tempdir().expect("directory");
@@ -3261,7 +3134,6 @@ mod tests {
         }
     }
 
-    /// Change the definitions in a published record.
     fn with_definitions_changed(
         bytes: &[u8],
         change: impl Fn(&mut ChangeRecordJsonValue),
@@ -3299,7 +3171,6 @@ mod tests {
         follow(&primary, &replica, &applier);
         assert_eq!(answer(&replica, "SELECT id FROM some").len(), 1);
 
-        // A newer primary can use words that this version does not know.
         let sql = "CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE id = 2";
         primary.execute_query(sql).expect(sql);
         for bytes in published(&primary, applier.last_applied_lsn()) {
@@ -3332,7 +3203,6 @@ mod tests {
         };
         run("CREATE TABLE sales (id INT)");
         run("CREATE VIEW taken AS SELECT id FROM sales");
-        // An older version has no views after its start.
         primary.inner.views.write().clear();
         run("CREATE TABLE taken (id INT)");
         run("ALTER TABLE taken ENABLE ROW LEVEL SECURITY");
@@ -3348,7 +3218,6 @@ mod tests {
         run("DROP VIEW taken");
         let mut seen = 0;
         for bytes in published(&primary, applier.last_applied_lsn()) {
-            // An older version does not know the field.
             let record = with_definitions_changed(&bytes, |definition| {
                 let fields = definition.as_object_mut().expect("definition");
                 fields.remove("regular_view").expect("the changed view");

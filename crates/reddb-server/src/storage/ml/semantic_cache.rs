@@ -1,40 +1,17 @@
-//! Semantic cache for LLM responses (ML Feature 3, MVP).
-//!
-//! Caches `(prompt, response)` pairs keyed by the prompt's embedding
-//! vector. A lookup returns the cached response when any entry has
-//! cosine similarity to the query embedding ≥ the caller's threshold
-//! **and** has not expired. Only entries of the same scope count: the
-//! caller of `lookup` and `insert` says whose entry it is.
-//!
-//! This is a linear-scan implementation — fine for caches up to
-//! ~10k entries. A future sprint swaps the scan for the existing
-//! HNSW index when entry counts make that worth the added
-//! complexity. The external surface stays the same.
-//!
-//! Eviction is lazy: `lookup` drops any expired entry it skips
-//! over, and [`Self::evict_expired`] sweeps the whole set on
-//! demand. Bounded size is enforced on insert via LRU-by-age
-//! (oldest entries dropped first once `max_entries` is reached).
-
 use std::sync::{Arc, Mutex};
 
 use super::jobs::now_ms;
 use super::persist::{MlPersistence, MlPersistenceResult};
 use crate::json::{Map, Value as JsonValue};
 
-/// One cached entry.
 #[derive(Debug, Clone)]
 pub struct SemanticCacheEntry {
-    /// Whose entry it is. Only a lookup with the same scope finds it.
     pub scope: String,
     pub prompt: String,
     pub response: String,
     pub embedding: Vec<f32>,
-    /// Epoch millis; `0` means "never expires".
     pub expires_at_ms: u64,
-    /// Epoch millis of last read hit — used for LRU eviction.
     pub last_hit_ms: u64,
-    /// Epoch millis the entry landed in the cache.
     pub inserted_at_ms: u64,
 }
 
@@ -44,21 +21,11 @@ impl SemanticCacheEntry {
     }
 }
 
-/// Compile-time tuneables for a cache instance.
 #[derive(Debug, Clone)]
 pub struct SemanticCacheConfig {
-    /// Cosine similarity threshold above which a candidate counts
-    /// as a hit. Typical values: 0.90–0.98.
     pub similarity_threshold: f32,
-    /// Default TTL applied to freshly-inserted entries. `0` =
-    /// entries never expire. Callers can still pass a per-insert
-    /// override.
     pub default_ttl_ms: u64,
-    /// Maximum live entries. Oldest inserted entry is evicted once
-    /// this limit is reached. `0` = unbounded.
     pub max_entries: usize,
-    /// Persistence namespace suffix. Allows multiple named caches
-    /// to share one `MlPersistence` backend without colliding.
     pub namespace: String,
 }
 
@@ -73,8 +40,6 @@ impl Default for SemanticCacheConfig {
     }
 }
 
-/// Runtime statistics — exposed via `SELECT * FROM ML_CACHE_STATS`
-/// later, and useful in tests now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SemanticCacheStats {
     pub entries: usize,
@@ -89,7 +54,6 @@ struct Inner {
     stats: SemanticCacheStats,
 }
 
-/// The cache itself. Cloning shares state via the inner `Arc`.
 #[derive(Clone)]
 pub struct SemanticCache {
     inner: Arc<Mutex<Inner>>,
@@ -109,7 +73,6 @@ impl std::fmt::Debug for SemanticCache {
 }
 
 impl SemanticCache {
-    /// Build an in-process cache with no durable backend.
     pub fn new(config: SemanticCacheConfig) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -121,8 +84,6 @@ impl SemanticCache {
         }
     }
 
-    /// Build a cache that persists every mutation to `backend` under
-    /// `cache:{namespace}`. Entries rehydrate on construction.
     pub fn with_backend(config: SemanticCacheConfig, backend: Arc<dyn MlPersistence>) -> Self {
         let cache = Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -152,8 +113,6 @@ impl SemanticCache {
         }
     }
 
-    /// Re-read persisted entries into memory. Malformed rows are
-    /// skipped rather than crashing startup.
     pub fn load_from_backend(&self) -> MlPersistenceResult<usize> {
         let Some(backend) = self.backend.as_ref() else {
             return Ok(0);
@@ -171,10 +130,6 @@ impl SemanticCache {
                 continue;
             };
             if entry.is_expired_at(now) {
-                // Skip stale entries rather than loading-then-evicting —
-                // saves a pass. Their rows are left in the backend
-                // and removed on next insert of the same prompt or
-                // on explicit evict.
                 continue;
             }
             guard.entries.push(entry);
@@ -184,9 +139,6 @@ impl SemanticCache {
         Ok(loaded)
     }
 
-    /// Look up by embedding among the entries of `scope`. Returns the
-    /// cached response on hit; updates `last_hit_ms` and hit counter as a
-    /// side-effect.
     pub fn lookup(&self, scope: &str, embedding: &[f32]) -> Option<String> {
         if embedding.is_empty() {
             return None;
@@ -196,7 +148,6 @@ impl SemanticCache {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        // Drop expired entries in-place so the scan cost stays low.
         let before = guard.entries.len();
         guard.entries.retain(|e| !e.is_expired_at(now));
         let evicted = before - guard.entries.len();
@@ -224,8 +175,6 @@ impl SemanticCache {
                 guard.stats.hits += 1;
                 guard.stats.entries = guard.entries.len();
                 drop(guard);
-                // Persist the updated last_hit so LRU eviction
-                // respects read traffic across restarts.
                 let key = cache_key(&persisted);
                 self.persist_entry(&key, &persisted);
                 Some(response)
@@ -238,8 +187,6 @@ impl SemanticCache {
         }
     }
 
-    /// Insert `(prompt, response)` keyed by `embedding`, for `scope` only.
-    /// If `ttl_ms_override` is `None` the config default applies.
     pub fn insert(
         &self,
         scope: impl Into<String>,
@@ -271,9 +218,6 @@ impl SemanticCache {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            // Enforce capacity first. Oldest `inserted_at` loses —
-            // simple and deterministic; swap for LRU-on-read later
-            // if needed.
             let mut pruned: Vec<String> = Vec::new();
             if self.config.max_entries > 0 {
                 while guard.entries.len() >= self.config.max_entries {
@@ -283,8 +227,6 @@ impl SemanticCache {
                         .enumerate()
                         .min_by_key(|(_, e)| e.inserted_at_ms)
                     {
-                        // Victim is chosen by the min_by_key scan above, so the
-                        // vector's order is irrelevant: swap_remove is O(1).
                         let gone = guard.entries.swap_remove(oldest_idx);
                         guard.stats.capacity_evictions += 1;
                         pruned.push(cache_key(&gone));
@@ -305,7 +247,6 @@ impl SemanticCache {
         self.persist_entry(&stored_key, &persist_entry);
     }
 
-    /// Manually force a sweep. Returns number of entries dropped.
     pub fn evict_expired(&self) -> usize {
         let now = now_ms();
         let evicted_keys: Vec<String>;
@@ -336,7 +277,6 @@ impl SemanticCache {
         count
     }
 
-    /// Snapshot of counters.
     pub fn stats(&self) -> SemanticCacheStats {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -353,14 +293,7 @@ impl SemanticCache {
     }
 }
 
-/// Deterministic key per entry — the inserted_at timestamp plus a hash of
-/// the scope and the prompt gives a collision-resistant, sortable
-/// identifier without pulling sha2 into the ML module.
 fn cache_key(entry: &SemanticCacheEntry) -> String {
-    // Hash both with a small FNV-1a so the key is stable across
-    // processes. Avoids depending on `sha2` here; collisions between
-    // two distinct entries inserted in the exact same millisecond are
-    // acceptable (the second insert overwrites the first).
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x100000001b3;
     let mut h = FNV_OFFSET;
@@ -388,8 +321,6 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
     dot / (na.sqrt() * nb.sqrt())
 }
-
-// ---- JSON (en|de)coding of a single entry -------------------------------
 
 fn encode_entry(entry: &SemanticCacheEntry) -> String {
     let mut obj = Map::new();
@@ -431,7 +362,6 @@ fn decode_entry(raw: &str) -> Option<SemanticCacheEntry> {
     let parsed = crate::json::parse_json(raw).ok()?;
     let value = JsonValue::from(parsed);
     let obj = value.as_object()?;
-    // An entry that doesn't say whose it is belongs to nobody.
     let scope = obj.get("scope")?.as_str()?.to_string();
     let prompt = obj.get("prompt")?.as_str()?.to_string();
     let response = obj.get("response")?.as_str()?.to_string();
@@ -506,7 +436,6 @@ mod tests {
     fn below_threshold_is_a_miss() {
         let c = SemanticCache::new(cfg(0.99, 100, 0));
         c.insert("me", "p", "r", vec![1.0, 0.0, 0.0], None);
-        // Cosine of [1,0,0] vs [0.8, 0.6, 0] = 0.8 < 0.99
         assert!(c.lookup("me", &[0.8, 0.6, 0.0]).is_none());
     }
 
@@ -531,7 +460,6 @@ mod tests {
         c.insert("me", "third", "r3", vec![1.0, 1.0], None);
         assert_eq!(c.stats().entries, 2);
         assert!(c.stats().capacity_evictions >= 1);
-        // first should have been evicted
         assert!(
             c.lookup("me", &[1.0, 0.0]).is_none()
                 || c.lookup("me", &[1.0, 0.0]) != Some("r1".to_string())
@@ -584,7 +512,6 @@ mod tests {
         let backend: Arc<dyn MlPersistence> = Arc::new(InMemoryMlPersistence::new());
         let c = SemanticCache::with_backend(cfg(0.5, 100, 0), Arc::clone(&backend));
         c.insert("mine", "p", "MINE", vec![0.8, 0.6], None);
-        // The better match belongs to someone else.
         c.insert("theirs", "p", "THEIRS", vec![1.0, 0.0], None);
         let reopened = SemanticCache::with_backend(cfg(0.5, 100, 0), backend);
         for cache in [c, reopened] {

@@ -1,22 +1,3 @@
-//! Issue #1354 — Cross-transport result equivalence harness.
-//!
-//! Runs the same operation set — CREATE TABLE, INSERT, SELECT with ORDER BY —
-//! through all five transports (embedded, HTTP, gRPC, RedWire, PG-wire) wired
-//! to a single shared in-memory [`RedDBRuntime`].  Asserts that each transport
-//! produces identical observable results: same column projection, same row
-//! count, same per-cell values.
-//!
-//! Normalization: every transport's output is reduced to
-//! `(Vec<String> columns, Vec<Vec<String>> rows)` where each cell is a
-//! display string using the rules that are consistent across the five
-//! wire encodings:
-//! - INTEGER → decimal digits (no decimal point)
-//! - TEXT    → content as-is (no surrounding quotes)
-//! - NULL    → literal `"null"`
-//!
-//! A divergence is reported by naming the offending transport alongside the
-//! baseline (embedded) and the mismatching transport's actual values.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -43,19 +24,11 @@ use tonic::transport::Endpoint;
 
 const TABLE: &str = "xport_equiv_1354";
 const SELECT_SQL: &str = "SELECT id, label FROM xport_equiv_1354 ORDER BY id";
-/// RedWire's plain `Query` frame returns a summary envelope only (no column
-/// or row data) — this is documented protocol behaviour, not a bug.  For
-/// result-row parity we use `QueryWithParams` (triggered by passing at least
-/// one parameter), which serialises the full `runtime_query_json` envelope.
-/// `WHERE id > $1` with `$1 = 0` is semantically equivalent to the
-/// unfiltered SELECT since all inserted rows have id ∈ {1, 2, 3}.
 const SELECT_SQL_REDWIRE: &str = "SELECT id, label FROM xport_equiv_1354 WHERE id > $1 ORDER BY id";
 
-/// Transport-independent normalized result: (column names, rows-as-strings).
 type NormResult = (Vec<String>, Vec<Vec<String>>);
 type DocumentCrudTrace = Vec<(&'static str, NormResult)>;
 
-/// POST a JSON body to an HTTP/1.1 server and return the parsed response body.
 fn http_post_json(addr: SocketAddr, path: &str, body: &str) -> serde_json::Value {
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
@@ -77,7 +50,6 @@ fn http_post_json(addr: SocketAddr, path: &str, body: &str) -> serde_json::Value
         .unwrap_or_else(|e| panic!("HTTP response not valid JSON: {e}\nraw:\n{raw}"))
 }
 
-/// Wait until a TCP listener accepts connections on `port` (up to 10 s).
 async fn await_tcp(port: u16) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
@@ -91,10 +63,6 @@ async fn await_tcp(port: u16) {
     }
     panic!("127.0.0.1:{port} never came up within 10 s");
 }
-
-// ---------------------------------------------------------------------------
-// Per-cell normalization helpers
-// ---------------------------------------------------------------------------
 
 fn norm_cell_value_out(v: &ValueOut) -> String {
     match v {
@@ -139,11 +107,6 @@ fn norm_from_runtime_query_result(qr: reddb::runtime::RuntimeQueryResult) -> Nor
     (cols, rows)
 }
 
-// ---------------------------------------------------------------------------
-// Transport drivers
-// ---------------------------------------------------------------------------
-
-/// Embedded: direct synchronous call into the shared runtime.
 fn drive_embedded(runtime: &RedDBRuntime) -> NormResult {
     drive_embedded_sql(runtime, SELECT_SQL)
 }
@@ -152,7 +115,6 @@ fn drive_embedded_sql(runtime: &RedDBRuntime, sql: &str) -> NormResult {
     norm_from_runtime_query_result(runtime.execute_query(sql).expect("embedded execute_query"))
 }
 
-/// HTTP: raw HTTP/1.1 POST to `/query`, parse JSON response envelope.
 fn drive_http(addr: SocketAddr) -> NormResult {
     drive_http_sql(addr, SELECT_SQL)
 }
@@ -164,7 +126,6 @@ fn drive_http_sql(addr: SocketAddr, sql: &str) -> NormResult {
     norm_from_query_result(&qr)
 }
 
-/// gRPC: tonic client, synthesise an HTTP-style envelope from the reply.
 async fn drive_grpc(port: u16) -> NormResult {
     drive_grpc_sql(port, SELECT_SQL).await
 }
@@ -198,13 +159,6 @@ async fn drive_grpc_sql(port: u16, sql: &str) -> NormResult {
     norm_from_query_result(&qr)
 }
 
-/// RedWire: reference client over the wire protocol.
-///
-/// Must use `query_with` (which sends a `QueryWithParams` frame) to obtain
-/// the full `runtime_query_json` envelope including columns and rows.
-/// The plain `Query` frame only returns a summary (statement + affected count)
-/// so we pass `WHERE id > $1` with `$1 = 0` — semantically identical to the
-/// unfiltered SELECT since all rows have id ∈ {1, 2, 3}.
 async fn drive_redwire(addr: SocketAddr) -> NormResult {
     drive_redwire_sql(addr, SELECT_SQL_REDWIRE).await
 }
@@ -233,8 +187,6 @@ async fn drive_redwire_command_sql(addr: SocketAddr, sql: &str) {
     let _ = c.close().await;
 }
 
-/// PG-wire: raw TCP with the PostgreSQL frontend/backend protocol.
-/// Uses the simple-query flow (Q frame) and text-format row values.
 async fn drive_pgwire(addr: SocketAddr) -> NormResult {
     drive_pgwire_sql(addr, SELECT_SQL).await
 }
@@ -245,18 +197,16 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
         .await
         .expect("pgwire connect");
 
-    // --- Startup (protocol 3.0, user "reddb")
     let mut payload: Vec<u8> = Vec::new();
-    payload.extend_from_slice(&(196_608u32).to_be_bytes()); // protocol 3.0
+    payload.extend_from_slice(&(196_608u32).to_be_bytes());
     payload.extend_from_slice(b"user\0reddb\0");
-    payload.push(0); // parameter list terminator
+    payload.push(0);
     let total_len = (payload.len() + 4) as u32;
     s.write_all(&total_len.to_be_bytes())
         .await
         .expect("pg startup len");
     s.write_all(&payload).await.expect("pg startup payload");
 
-    // Drain until the server sends ReadyForQuery ('Z')
     loop {
         let tag = s.read_u8().await.expect("pg startup tag");
         let body_len = (s.read_i32().await.expect("pg startup len") as usize).saturating_sub(4);
@@ -267,7 +217,6 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
         }
     }
 
-    // --- Simple Query ('Q')
     let sql = format!("{sql}\0");
     let qmsg_len = (sql.len() + 4) as u32;
     s.write_all(&[b'Q']).await.expect("pg Q tag");
@@ -276,7 +225,6 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
         .expect("pg Q len");
     s.write_all(sql.as_bytes()).await.expect("pg Q sql");
 
-    // --- Parse response frames
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut error: Option<String> = None;
@@ -289,7 +237,6 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
 
         match tag {
             b'T' => {
-                // RowDescription: decode column names
                 let col_count = i16::from_be_bytes([body[0], body[1]]) as usize;
                 let mut pos = 2;
                 for _ in 0..col_count {
@@ -302,13 +249,10 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
                         .expect("pg column name utf8")
                         .to_string();
                     columns.push(name);
-                    // Skip null byte + 18 bytes of metadata
-                    // (table_oid 4, col_attr 2, type_oid 4, type_sz 2, type_mod 4, format 2)
                     pos = end + 1 + 18;
                 }
             }
             b'D' => {
-                // DataRow: decode text-format cell values
                 let col_count = i16::from_be_bytes([body[0], body[1]]) as usize;
                 let mut pos = 2;
                 let mut row = Vec::with_capacity(col_count);
@@ -336,12 +280,11 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
             b'E' => {
                 error = Some(String::from_utf8_lossy(&body).to_string());
             }
-            b'Z' => break, // ReadyForQuery — response complete
-            _ => {}        // CommandComplete, Notice, Error, etc.
+            b'Z' => break,
+            _ => {}
         }
     }
 
-    // Terminate cleanly
     let _ = s.write_all(&[b'X', 0, 0, 0, 4]).await;
 
     if let Some(error) = error {
@@ -533,15 +476,8 @@ async fn run_pgwire_document_crud(addr: SocketAddr, collection: &str) -> Documen
     ]
 }
 
-// ---------------------------------------------------------------------------
-// The test
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn cross_transport_select_results_are_equivalent() {
-    // One in-memory runtime shared across all five transports.
-    // Data is seeded once via the embedded path before any listener starts,
-    // so transport start-up races cannot create a read-before-write window.
     let runtime =
         Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
 
@@ -564,16 +500,13 @@ async fn cross_transport_select_results_are_equivalent() {
         ))
         .expect("insert 3");
 
-    // --- Embedded baseline (no network hop)
     let embedded = drive_embedded(&runtime);
 
-    // --- HTTP
     let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
     let http_addr = http_listener.local_addr().expect("http addr");
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
     let http = drive_http(http_addr);
 
-    // --- gRPC
     let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
     let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_opts = GrpcServerOptions {
@@ -590,7 +523,6 @@ async fn cross_transport_select_results_are_equivalent() {
     });
     let grpc = drive_grpc(grpc_port).await;
 
-    // --- RedWire
     let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("redwire bind");
@@ -603,7 +535,6 @@ async fn cross_transport_select_results_are_equivalent() {
     });
     let redwire = drive_redwire(wire_addr).await;
 
-    // --- PG-wire
     let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind PG wire");
@@ -622,7 +553,6 @@ async fn cross_transport_select_results_are_equivalent() {
     });
     let pgwire = drive_pgwire(pg_addr).await;
 
-    // --- Assert equivalence across all five transports
     let all: &[(&str, &NormResult)] = &[
         ("embedded", &embedded),
         ("http", &http),
@@ -652,7 +582,6 @@ async fn cross_transport_select_results_are_equivalent() {
         }
     }
 
-    // Sanity floor: verify the expected shape came through on the baseline.
     assert_eq!(base_cols, &["id".to_string(), "label".to_string()]);
     assert_eq!(base_rows.len(), 3, "expected 3 rows from all transports");
     assert_eq!(
@@ -677,12 +606,10 @@ async fn cross_transport_document_crud_results_are_equivalent() {
     let runtime =
         Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
 
-    // --- HTTP
     let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
     let http_addr = http_listener.local_addr().expect("http addr");
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
 
-    // --- gRPC
     let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
     let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_opts = GrpcServerOptions {
@@ -699,7 +626,6 @@ async fn cross_transport_document_crud_results_are_equivalent() {
     });
     await_tcp(grpc_port).await;
 
-    // --- RedWire
     let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("redwire bind");
@@ -712,7 +638,6 @@ async fn cross_transport_document_crud_results_are_equivalent() {
     });
     await_tcp(wire_addr.port()).await;
 
-    // --- PG-wire
     let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind PG wire");
@@ -759,12 +684,10 @@ struct Servers {
 }
 
 async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
-    // HTTP
     let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
     let http_addr = http_listener.local_addr().expect("http addr");
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
 
-    // gRPC
     let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
     let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_opts = GrpcServerOptions {
@@ -781,7 +704,6 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
     });
     await_tcp(grpc_port).await;
 
-    // RedWire
     let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("redwire bind");
@@ -794,7 +716,6 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
     });
     await_tcp(wire_addr.port()).await;
 
-    // PG-wire
     let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind PG wire");
@@ -875,7 +796,6 @@ async fn cross_transport_bigint_results_are_equivalent() {
         );
     }
 
-    // A document of the user that looks like such a number stays a document.
     runtime
         .execute_query("CREATE TABLE xport_document (id INT, doc JSON)")
         .expect("create document table");
@@ -890,7 +810,6 @@ async fn cross_transport_bigint_results_are_equivalent() {
     assert_eq!(drive_redwire_sql(wire_addr, sql).await.1, expected);
 }
 
-/// The row is there before every one of these statements.
 #[tokio::test]
 async fn every_transport_returns_the_columns_of_a_changed_row() {
     let runtime =
@@ -911,7 +830,6 @@ async fn every_transport_returns_the_columns_of_a_changed_row() {
     for (transport, n, (columns, rows)) in [
         ("http", "5", drive_http_sql(servers.http, &write("5"))),
         ("grpc", "6", drive_grpc_sql(servers.grpc, &write("6")).await),
-        // `drive_redwire_sql` binds 0.
         (
             "redwire",
             "0",

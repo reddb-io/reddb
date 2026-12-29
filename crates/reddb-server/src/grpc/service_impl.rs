@@ -1,5 +1,3 @@
-/// Status for an endpoint that authorizes a named collection itself: a refusal
-/// is reported as such instead of as an internal error.
 fn collection_access_status(error: crate::RedDBError) -> Status {
     match error {
         crate::RedDBError::NotFound(message) => Status::not_found(message),
@@ -19,7 +17,6 @@ impl GrpcRuntime {
         self.runtime.caller_may_list_collection(collection)
     }
 
-    /// Same rule as the HTTP `/physical/*` routes.
     fn require_platform_admin(&self) -> Result<(), Status> {
         if self.runtime.caller_may_see_layout() {
             Ok(())
@@ -30,7 +27,6 @@ impl GrpcRuntime {
         }
     }
 
-    /// Metadata of one named collection needs `select` on it.
     fn require_select_on_named(&self, collection: &str) -> Result<(), Status> {
         match none_if_empty(collection) {
             Some(collection) => self
@@ -41,8 +37,6 @@ impl GrpcRuntime {
         }
     }
 
-    /// Drop the entries of collections the caller may not select from. Entries
-    /// without a collection describe the database and stay.
     fn retain_selectable<T>(&self, items: &mut Vec<T>, collection: impl Fn(&T) -> Option<&str>) {
         items.retain(|item| {
             collection(item).is_none_or(|collection| self.may_select_collection(collection))
@@ -50,17 +44,6 @@ impl GrpcRuntime {
     }
 }
 
-/// Translate a shared `BatchOutcome` (HTTP-shaped JSON envelope) into
-/// the typed gRPC reply or a `Status` with the row-pinpoint metadata
-/// the brief asks for (`x-row-index`, `x-batch-error-code`). Used by
-/// the `BatchInsert` RPC (issue #586 / slice 5 of #575).
-///
-/// Mapping (mirrors `BatchInsertError::http_status` / `code`):
-/// * 2xx (`{"ok":true,"count":N}`) → `Ok(BatchInsertReply { ok, count })`.
-/// * 413 / `BatchTooLarge` → `Status::resource_exhausted` (per the brief).
-/// * anything else (`RowParseFailure`, `RowSchemaRejected`, …) →
-///   `Status::failed_precondition` with the typed code + row index
-///   echoed back as trailing metadata.
 fn grpc_batch_outcome_to_reply(
     outcome: crate::server::handlers_entity::BatchOutcome,
 ) -> Result<Response<BatchInsertReply>, Status> {
@@ -149,9 +132,6 @@ fn attach_basebackup_snapshot_fields(
 
 fn replication_snapshot_token_lsn(token: &str) -> Option<u64> {
     let rest = token.strip_prefix("snapshot:")?;
-    // Standard 5-field format: snapshot:<replica_id>:<lsn>:<bytes>:<uuid>
-    // Legacy 4-field format:   snapshot:<replica_id>:<lsn>:<bytes>
-    // Parse from the right so replica_id may legally contain ':' (e.g. host:port).
     let mut rparts = rest.rsplitn(4, ':');
     let last = rparts.next()?;
     let second_last = rparts.next()?;
@@ -189,9 +169,6 @@ fn file_catchup_mode_to_wire(
     }
 }
 
-/// Parse an optional unsigned-integer replication snapshot control header
-/// (issue #830 resumable transfer). Returns `Ok(None)` when the header is
-/// absent so callers can fall back to whole-snapshot behaviour.
 fn snapshot_metadata_usize(
     metadata: &tonic::metadata::MetadataMap,
     key: &str,
@@ -207,7 +184,6 @@ fn snapshot_metadata_usize(
         .map_err(|_| Status::invalid_argument(format!("{key} must be an unsigned integer")))
 }
 
-/// Parse an optional ASCII replication snapshot control header (issue #830).
 fn snapshot_metadata_string(
     metadata: &tonic::metadata::MetadataMap,
     key: &str,
@@ -584,8 +560,6 @@ fn grpc_wal_record_encoded_len(lsn: u64, payload_len: usize) -> usize {
     lsn_len + data_len
 }
 
-/// Take the records that fit in `max_chunk_bytes`. A record is never split, so
-/// one that needs more is sent alone, up to `max_message_bytes`.
 fn take_wal_stream_chunk(
     metadata: &GrpcWalStreamChunk,
     records: &mut std::collections::VecDeque<(u64, bytes::Bytes)>,
@@ -816,13 +790,6 @@ async fn start_wal_stream_sender(
                     if tx.is_closed() {
                         return;
                     }
-                    // B-39: Never park on `tokio::time::timeout(150 µs)` (Tokio's
-                    // 1 ms timer wheel rounds sub-ms timeouts into 1–2 ms stalls
-                    // on every concurrent wave). Wave-fused outbox publication in
-                    // `transactional_replication.rs` already publishes all sibling
-                    // commits from the same `.rdb` fsync in one batch; a single
-                    // zero-timer cooperative yield absorbs any immediately-ready
-                    // publication without stalling on a timer.
                     if runtime.has_inflight_primary_outboxes() {
                         tokio::task::yield_now().await;
                     }
@@ -943,8 +910,6 @@ impl RedDb for GrpcRuntime {
             .get(HEALTH_PROBE)
             .is_some_and(|value| value == "live")
         {
-            // Match GET /health/live. Building the full catalogue and runtime
-            // diagnostics can outlast the probe deadline just after recovery.
             return Ok(Response::new(HealthReply {
                 healthy: true,
                 state: "alive".into(),
@@ -998,13 +963,9 @@ impl RedDb for GrpcRuntime {
         let (tx, rx) = tokio::sync::mpsc::channel(BATCH);
         tokio::spawn(async move {
             loop {
-                // Wait for a slow client first. The changes are then sent
-                // right after the checks. Also ends when the client is gone.
                 let Ok(mut room) = tx.reserve_many(BATCH).await else {
                     return;
                 };
-                // The right to read comes last: every change in the batch is
-                // older than this check. Row policies are part of the read.
                 let batch =
                     crate::runtime::execution_context::with_snapshot_bundle(&bundle, || {
                         let batch = if prefix {
@@ -1124,7 +1085,6 @@ impl RedDb for GrpcRuntime {
 
     async fn stats(&self, _request: Request<Empty>) -> Result<Response<StatsReply>, Status> {
         let stats = self.runtime.stats_for_caller();
-        // The message has no value for "left out", so such a count is 0.
         let count = |count: usize| match count {
             crate::catalog::COUNT_LEFT_OUT => 0,
             count => count as u64,
@@ -1920,9 +1880,6 @@ impl RedDb for GrpcRuntime {
 
     async fn snapshots(&self, _request: Request<Empty>) -> Result<Response<PayloadReply>, Status> {
         let snapshots = self.native_use_cases().snapshots().map_err(to_status)?;
-        // Round-trip through the JSON guard rather than emit raw
-        // `Debug` text — the inner snapshot struct can carry user-
-        // supplied collection / path strings. ADR 0010 §3 / #178.
         let payload = format!("{snapshots:?}");
         Ok(Response::new(json_payload_reply(
             crate::json_field::SerializedJsonField::tainted(&payload),
@@ -1931,8 +1888,6 @@ impl RedDb for GrpcRuntime {
 
     async fn exports(&self, _request: Request<Empty>) -> Result<Response<PayloadReply>, Status> {
         let exports = self.native_use_cases().exports().map_err(to_status)?;
-        // See `snapshots` above — `exports` Debug text can carry user
-        // path fragments. ADR 0010 §3 / #178.
         let payload = format!("{exports:?}");
         Ok(Response::new(json_payload_reply(
             crate::json_field::SerializedJsonField::tainted(&payload),
@@ -2470,8 +2425,6 @@ impl RedDb for GrpcRuntime {
         let (entity_types, capabilities) = grpc_parse_query_filters(&request)?;
         let runtime = self.runtime.clone();
         let prepared_registry = Arc::clone(&self.prepared_registry);
-        // WAIT and storage I/O must not park the async worker that drives
-        // producer requests. Install request identity inside the blocking task.
         let result = grpc_spawn_blocking(&self.runtime, move || {
             let result = execute_grpc_query_request(
                 &runtime,
@@ -2506,7 +2459,6 @@ impl RedDb for GrpcRuntime {
         let bookmark = crate::replication::CausalBookmark::decode(&bookmark)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let (entity_types, capabilities) = grpc_parse_query_filters(&query)?;
-        // Bound how long a remote caller can hold an engine execution slot.
         let timeout = std::time::Duration::from_millis(wait_timeout_ms.min(30_000));
         let runtime = self.runtime.clone();
         let prepared_registry = Arc::clone(&self.prepared_registry);
@@ -2588,7 +2540,6 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<PrepareQueryRequest>,
     ) -> Result<Response<PrepareQueryReply>, Status> {
-        // The users of this listener share one registry.
         let owner = grpc_request_identity(&request).map(|(user, _)| user);
         let sql = request.into_inner().query;
         let runtime = self.runtime.clone();
@@ -3254,9 +3205,6 @@ impl RedDb for GrpcRuntime {
         request: Request<JsonBulkCreateRequest>,
     ) -> Result<Response<BulkEntityReply>, Status> {
         let request = request.into_inner();
-        // spawn_blocking: bulk_create_rows_fast acquires segment_arc.write() internally.
-        // Running it directly inside an async fn would block the Tokio worker thread,
-        // starving other concurrent requests under high write concurrency.
         let rt = self.clone();
         let reply = self
             .replicated_write(move || bulk_create_rows_fast(&rt, request))
@@ -3276,25 +3224,6 @@ impl RedDb for GrpcRuntime {
         Ok(Response::new(reply))
     }
 
-    /// Issue #586 — Analytics slice 5: gRPC mirror of HTTP
-    /// `BatchInsertEndpoint` (slice 4 / #582). The shared
-    /// `process_batch_insert` pipeline holds the all-or-nothing commit,
-    /// `AnalyticsSchemaRegistry` validation, and the process-wide
-    /// durable idempotency receipts that this RPC shares with the HTTP
-    /// (#582) and RedWire (#587) transports.
-    ///
-    /// Streaming contract:
-    /// * First chunk MUST set `collection`. Subsequent chunks MAY omit it.
-    ///   Switching `collection` mid-stream is rejected with
-    ///   `INVALID_ARGUMENT` — one stream = one batch = one collection.
-    /// * Initial-metadata `idempotency-key` (lowercase, gRPC convention)
-    ///   flips dedup. Empty value treated as absent.
-    /// * Oversize batches surface as `RESOURCE_EXHAUSTED` before any
-    ///   storage write (mirrors HTTP 413).
-    /// * Row K parse/schema failure surfaces as `FAILED_PRECONDITION`
-    ///   with `x-row-index` + `x-batch-error-code` trailing metadata so
-    ///   the caller can pinpoint the broken row without re-parsing the
-    ///   message text. Storage is untouched on failure.
     async fn batch_insert(
         &self,
         request: Request<tonic::Streaming<BatchInsertChunk>>,
@@ -3591,11 +3520,6 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<TopologyRequest>,
     ) -> Result<Response<TopologyReply>, Status> {
-        // Issue #167: the advertiser is the deep module — this RPC
-        // resolves the auth context, snapshots the replica registry,
-        // and hands the inputs over. The capability gate (ADR 0008 §1)
-        // is enforced inside `TopologyAdvertiser::advertise`; we don't
-        // duplicate it here.
         let auth = self.resolve_auth(request.metadata());
         if let Some(protocol) = request
             .metadata()
@@ -3624,9 +3548,6 @@ impl RedDb for GrpcRuntime {
                 repl.wal_buffer.current_lsn(),
                 repl.topology_epoch(),
             ),
-            // Standalone / replica role: advertise the primary slot
-            // empty and zero replicas. The consumer falls back to
-            // URI-only routing.
             None => (Vec::new(), 0, 0),
         };
         let lag = crate::replication::LagConfig::from_now();
@@ -3661,9 +3582,6 @@ impl RedDb for GrpcRuntime {
             }
             crate::replication::ReplicationRole::Primary => {
                 map.insert("role".into(), JsonValue::String("primary".into()));
-                // Leader identity + resync counters (issue #839) — mirror
-                // the HTTP `/replication/status` surface so a gRPC consumer
-                // sees the same observability fields.
                 map.insert("is_leader".into(), JsonValue::Bool(true));
                 map.insert("leader".into(), JsonValue::String(self.runtime.node_id()));
                 map.insert(
@@ -3689,7 +3607,6 @@ impl RedDb for GrpcRuntime {
                         "replica_count".into(),
                         JsonValue::Number(repl.replica_count() as f64),
                     );
-                    // Per-replica lag in LSN-offset and wall-clock (#839).
                     let head_lsn = repl.current_logical_lsn();
                     let now_ms = crate::utils::now_unix_millis() as u128;
                     let replicas = repl
@@ -3870,10 +3787,6 @@ impl RedDb for GrpcRuntime {
         let (rx, primary, resolved_replica_id) = start_wal_stream_sender(self, open_req).await?;
         let effective_replica_id = authenticated_replica_id.or(resolved_replica_id);
         let runtime = self.runtime.clone();
-        // Process inline binary replica ACKs directly on the same HTTP/2
-        // stream, waking `commit_waiter` in sub-microsecond time without JSON
-        // serialization, unary RPC overhead, or `spawn_blocking` thread hops
-        // on steady-state ACKs (offloading only rare segment/spool prunes).
         tokio::spawn(async move {
             let Some(replica_id) = effective_replica_id else {
                 return;
@@ -3942,21 +3855,15 @@ impl RedDb for GrpcRuntime {
         let max_count = open.max_count;
         let await_data = open.await_data;
         let await_timeout_ms = open.await_timeout_ms.clamp(1, 30_000);
-        // The records can be ahead of the log file, which is written later.
         let mut current_lsn = repl.current_logical_lsn();
         let mut oldest_available_lsn = repl
             .logical_wal_spool
             .as_ref()
             .and_then(|spool| spool.oldest_lsn().ok().flatten())
             .or_else(|| repl.wal_buffer.oldest_lsn());
-        // PLAN.md Phase 11.4 — caller may identify itself so primary can
-        // track per-replica `last_sent_lsn` and `last_seen_at_unix_ms`.
         let installed_snapshot_token = open.installed_snapshot_token;
         let replica_id = open.replica_id;
 
-        // A replica that fell behind within the retention window resumes
-        // via a partial resync from its slot position; one past the
-        // retention cap is told to re-bootstrap (issue #832).
         let mut partial_resync = false;
         if let Some(id) = &replica_id {
             repl.ensure_replica_registered(id, since_lsn);
@@ -4017,9 +3924,6 @@ impl RedDb for GrpcRuntime {
                 .or_else(|| repl.wal_buffer.oldest_lsn());
         }
 
-        // Fan-out reads share ref-counted payloads: caught-up replicas read
-        // straight from the in-memory WAL buffer without disk I/O (issue #832),
-        // falling back to the durable spool only when lagging beyond RAM.
         let records = read_wal_records_fast_or_blocking(
             &self.runtime,
             &repl,
@@ -4030,8 +3934,6 @@ impl RedDb for GrpcRuntime {
         .await?;
         let mut entries = Vec::with_capacity(records.len());
         let mut max_sent_lsn = since_lsn;
-        // JSON hex doubles each payload; reserve envelope/protobuf/routing
-        // overhead and never split a transaction record across replies.
         let budget = crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024);
         let mut response_bytes = 0usize;
         for (lsn, data) in &records {
@@ -4055,10 +3957,6 @@ impl RedDb for GrpcRuntime {
         }
 
         if let Some(id) = &replica_id {
-            // Issue #812 — the replica identifies itself on every pull. The
-            // first identified pull self-registers it (production path) so
-            // the primary is no longer blind to its existence; reconnects are
-            // idempotent. Per-replica `last_sent_lsn` then advances on pull.
             repl.note_replica_pull(id, max_sent_lsn);
         }
 
@@ -4082,10 +3980,6 @@ impl RedDb for GrpcRuntime {
         }))
     }
 
-    /// PLAN.md Phase 11.4 — replica reports applied + durable LSN to the
-    /// primary after persisting a WAL batch. The request/reply payload
-    /// contracts live in `reddb-wire`.
-    /// Idempotent — older LSN values are clamped to the existing maximum.
     async fn ack_replica_lsn(
         &self,
         request: Request<JsonPayloadRequest>,
@@ -4162,8 +4056,6 @@ impl RedDb for GrpcRuntime {
                     )
                 })?
         };
-        // Issue #830 resumable transfer control headers (all optional — their
-        // absence preserves the legacy whole-snapshot envelope).
         let snapshot_max_bytes =
             snapshot_metadata_usize(request.metadata(), "x-reddb-snapshot-max-bytes")?;
         let snapshot_offset =
@@ -4171,8 +4063,6 @@ impl RedDb for GrpcRuntime {
         let requested_snapshot_token =
             snapshot_metadata_string(request.metadata(), "x-reddb-snapshot-token")?;
         let resumed_snapshot_transfer = requested_snapshot_token.is_some();
-        // A new replica needs only the image and its side files, not the base
-        // backup, which has the same rows again in another form (B-508).
         let image_only = snapshot_max_bytes.is_some()
             && snapshot_metadata_string(request.metadata(), "x-reddb-snapshot-image")?.is_some();
         let db = self.runtime.db();
@@ -4193,9 +4083,6 @@ impl RedDb for GrpcRuntime {
         let reply = grpc_spawn_blocking_admitted(&self.runtime, &admission, move || {
             use std::io::{Read, Seek, SeekFrom};
 
-            // Pin a replication slot for this replica at bootstrap start so the WAL
-            // frontier it needs is retained until catch-up finishes (issue #830 —
-            // kills the initial-sync-vs-retention race that produces stalled_gap).
             let slot_restart_lsn = repl.register_replica(replica_id.clone());
 
             let basebackup_chunk_bytes = snapshot_max_bytes.unwrap_or(4 * 1024 * 1024).max(1);
@@ -4204,9 +4091,6 @@ impl RedDb for GrpcRuntime {
                 .and_then(replication_snapshot_token_lsn);
             let file_plan = runtime.primary_replica_file_plan();
 
-            // Fast path for resumed chunked transfers: serve directly from the
-            // pinned snapshot file without taking `vault_publication_lock`,
-            // re-capturing the live DB, or failing if the live DB shrank.
             let pinned_chunk = match (requested_snapshot_token.as_deref(), snapshot_max_bytes) {
                 (Some(token), Some(max_bytes)) => repl
                     .read_pinned_snapshot_chunk(token, &replica_id, snapshot_offset, max_bytes)
@@ -4221,7 +4105,6 @@ impl RedDb for GrpcRuntime {
             };
 
             if image_only && resumed_snapshot_transfer && pinned_chunk.is_none() {
-                // Another copy could have other bytes at the same place.
                 return Err(Status::failed_precondition(
                     "the primary no longer has this copy, so the replica has to start again",
                 ));
@@ -4292,9 +4175,6 @@ impl RedDb for GrpcRuntime {
                 return Ok::<(Vec<u8>, bool), Status>((chunk.encode_json(), false));
             }
 
-            // Keep the native image and its logical cursor on one publication
-            // boundary. The pager owns the lifetime file lock; a second handle
-            // cannot read that live file on Windows.
             let store = db.store();
             let publication = store.vault_publication_lock.lock();
             let snapshot = runtime.capture_serverless_snapshot().map_err(to_status)?;
@@ -4321,7 +4201,6 @@ impl RedDb for GrpcRuntime {
                     None
                 }
             } else if image_only {
-                // It would hold all rows in memory, and nothing reads it.
                 None
             } else {
                 runtime
@@ -4443,8 +4322,6 @@ impl RedDb for GrpcRuntime {
         .await??;
         let (payload, pinned) = reply;
         if pinned {
-            // Without this, the copy of a replica that never comes back stays
-            // on the disk until another one asks.
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -4484,17 +4361,12 @@ impl RedDb for GrpcRuntime {
         Ok(Response::new(json_payload_reply(applied)))
     }
 
-    // =========================================================================
-    // Auth RPCs
-    // =========================================================================
-
     async fn auth_bootstrap(
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let peer = request.remote_addr().map(|addr| addr.ip());
         crate::server::handlers_auth::admit_network_bootstrap(peer, |name| {
-            // Present but not ASCII still counts as present.
             request
                 .metadata()
                 .get(name)
@@ -4667,7 +4539,6 @@ impl RedDb for GrpcRuntime {
         }));
         let deleted = delete_user_for(&self.auth_store, &caller, tenant, &username)
             .map_err(account_refusal_status)?;
-        // See `handle_auth_delete_user`.
         self.runtime.invalidate_result_cache();
 
         let mut map = Map::new();
@@ -4836,7 +4707,6 @@ impl RedDb for GrpcRuntime {
 
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
         let named = grpc_account_tenant(&payload)?;
-        // Only a caller without a tenant can name one, as in the calls above.
         let tenant = actor.tenant.clone().or(named);
         let target_username =
             json_string_field(&payload, "username").unwrap_or_else(|| actor.username.clone());
@@ -4930,10 +4800,6 @@ impl RedDb for GrpcRuntime {
 
         Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
     }
-
-    // =========================================================================
-    // DDL: Create / Drop / Describe Collection
-    // =========================================================================
 
     async fn create_collection(
         &self,
@@ -5040,8 +4906,6 @@ mod tests {
     use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
     use tokio_stream::StreamExt;
 
-    /// A primary that has sent `payloads`, and the position before them: when
-    /// a primary opens, it sends the rules of its vault.
     fn grpc_primary_with_wal(payloads: &[Vec<u8>]) -> (GrpcRuntime, u64) {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
@@ -5057,7 +4921,6 @@ mod tests {
         (service, opened)
     }
 
-    /// `payloads` with the positions that follow `since_lsn`.
     fn numbered(since_lsn: u64, payloads: &[Vec<u8>]) -> Vec<(u64, Vec<u8>)> {
         (since_lsn + 1..).zip(payloads.iter().cloned()).collect()
     }
@@ -5336,7 +5199,6 @@ mod tests {
 
     #[test]
     fn b62_take_wal_stream_chunk_matches_prost_len_handles_oversize_and_shares_bytes() {
-        // 1. Exact prost wire length parity across all varint/length boundaries.
         for lsn in [0u64, 1, 127, 128, 16_383, 16_384, u64::MAX] {
             for len in [0usize, 1, 127, 128, 16_383, 16_384] {
                 let data = bytes::Bytes::from(vec![0x5au8; len]);
@@ -5349,8 +5211,6 @@ mod tests {
             }
         }
 
-        // 2. Partial chunk boundaries, indivisible oversize rejection, and
-        //    multi-replica (1R/2R/4R) zero-copy pointer & wire-byte identity.
         let metadata = GrpcWalStreamChunk {
             version: 1,
             records: Vec::new(),
@@ -5374,7 +5234,6 @@ mod tests {
             .collect();
         let ptrs: Vec<*const u8> = batch.iter().map(|(_, b)| b.as_ptr()).collect();
 
-        // Exact cap for 2 records splits 4 records cleanly into 2 chunks of 2.
         let mut two_probe: std::collections::VecDeque<_> = batch[..2].iter().cloned().collect();
         let two_chunk = take_wal_stream_chunk(&metadata, &mut two_probe, usize::MAX, usize::MAX)
             .expect("two-record probe");
@@ -5403,8 +5262,6 @@ mod tests {
             assert_eq!(pair, &replica_wire_outputs[0]);
         }
 
-        // An indivisible record above the chunk size is sent alone. Above the
-        // message size it returns ResourceExhausted without being dropped.
         let small = metadata.encoded_len() + 4;
         let mut oversize_pending: std::collections::VecDeque<_> =
             batch[..2].iter().cloned().collect();
@@ -5420,8 +5277,6 @@ mod tests {
         assert_eq!(oversize_pending.len(), 1);
     }
 
-    /// The row of a record is read after the write, and a consumer can be faster.
-    /// Its replicas stopped for good at a record without a row.
     #[tokio::test]
     async fn a_record_without_its_row_is_completed_before_a_replica_gets_it() {
         use crate::replication::cdc::{ChangeOperation, ChangeRecord};
@@ -5440,11 +5295,9 @@ mod tests {
             .raw();
         let start = primary.current_logical_lsn();
 
-        // Written by this version.
         runtime
             .cdc_emit(ChangeOperation::Insert, "jobs", GONE, "queue_message")
             .expect("log the insert");
-        // Written by an earlier one.
         let old = |lsn, collection: &str, entity_id, range_id| {
             let record = ChangeRecord {
                 term: crate::replication::DEFAULT_REPLICATION_TERM,
@@ -5516,10 +5369,8 @@ mod tests {
             oauth_validator: None,
         };
 
-        // A primary sends the rules of its vault when it opens.
         let opened = primary.current_logical_lsn();
 
-        // Seed 1 record while 0 streams are active (no-stream path).
         let mut initial = [(opened + 1, vec![0xa1u8; 64])];
         primary
             .try_append_logical_records_outbox_backed(&mut initial)
@@ -5528,7 +5379,6 @@ mod tests {
             .sync_durable_projections()
             .expect("sync the first record");
 
-        // Stale-term handshake (term 1 < primary term 7) must be fenced cleanly.
         let stale = Request::new(wal_stream_request(opened, 0));
         let stale_err = match RedDb::stream_wal_records(&service, stale).await {
             Ok(_) => panic!("stale term must be fenced"),
@@ -5536,7 +5386,6 @@ mod tests {
         };
         assert_eq!(stale_err.code(), tonic::Code::FailedPrecondition);
 
-        // Open 2 concurrent streaming replicas before that record in term 7.
         let mut req_a = wal_stream_request(opened, 0);
         req_a.term = 7;
         req_a.max_count = 16;
@@ -5560,15 +5409,12 @@ mod tests {
 
         let mut first_a = stream_a.next().await.expect("a1").expect("ok a1");
         let first_b = stream_b.next().await.expect("b1").expect("ok b1");
-        // `stream_a` may emit its initial chunk before `stream_b` increments `partial_resync_count`.
         assert!(first_a.partial_resync_count <= first_b.partial_resync_count);
         first_a.partial_resync_count = first_b.partial_resync_count;
         assert_eq!(first_a.encode_to_vec(), first_b.encode_to_vec());
         assert_eq!(first_a.records.len(), 1);
         assert_eq!(first_a.records[0].lsn, opened + 1);
 
-        // Publish live records while 2 streams are active -> single Vec -> Bytes
-        // handoff shared across both replicas with identical pointer & wire bytes.
         let p2 = vec![0xb2u8; 192];
         let p2_ptr = p2.as_ptr();
         let p3 = vec![0xc3u8; 192];
@@ -5587,8 +5433,6 @@ mod tests {
         assert_eq!(chunk_a.records[1].data.as_ptr(), p3_ptr);
         assert_eq!(chunk_b.records[1].data.as_ptr(), p3_ptr);
 
-        // Evict RAM ring and confirm a late-joining replica catches up cleanly
-        // from the durable spool via `owned_vec_to_bounded_bytes`.
         primary.sync_durable_projections().expect("sync spool");
         primary.wal_buffer.prune_through(opened + 3);
         let spooled = read_wal_records_bounded(&primary, opened, 16, usize::MAX)
@@ -5597,7 +5441,6 @@ mod tests {
         assert_eq!(spooled[1].1.as_ref(), &[0xb2u8; 192]);
         assert_eq!(spooled[2].1.as_ref(), &[0xc3u8; 192]);
 
-        // Demoting the primary fences both active streams immediately.
         primary.shutdown();
         let fenced_a = stream_a
             .next()
@@ -5659,7 +5502,6 @@ mod tests {
         assert_eq!(first.records.len(), 1);
         assert_eq!(first.records[0].lsn, opened + 1);
 
-        // Append two more batches while the same gRPC stream stays open.
         primary.append_logical_record(opened + 2, vec![0x22; 32]);
         let second = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
@@ -5678,7 +5520,6 @@ mod tests {
         assert_eq!(third.records.len(), 1);
         assert_eq!(third.records[0].lsn, opened + 3);
 
-        // Only the initial open counted as a partial resync, not every live batch.
         assert_eq!(primary.partial_resync_count(), 1);
     }
 
@@ -5702,8 +5543,6 @@ mod tests {
                 ))
                 .expect("insert");
         }
-        // Promote timeline to 2 and reopen as the promoted primary on timeline 2,
-        // matching real failover boot (`new_with_store` aligns `slot_timeline` to 2).
         runtime
             .record_failover_timeline_promotion("replica-promoter", 20)
             .expect("promote timeline to 2");
@@ -5741,7 +5580,6 @@ mod tests {
         assert!(!chunk1.snapshot_complete);
         let next_offset = chunk1.next_snapshot_offset.expect("next offset");
 
-        // Mutate and shrink the live DB before requesting chunk 2.
         runtime
             .execute_query("DELETE FROM items WHERE id > 1")
             .expect("delete rows");
@@ -5834,7 +5672,6 @@ mod tests {
         let checksum = first.snapshot_checksum.expect("checksum");
         let mut image = first.snapshot_chunk.expect("bytes");
         assert_eq!(image.len(), 4096);
-        // Later writes must not reach the copy that is on its way.
         runtime
             .execute_query("DELETE FROM items WHERE id > 1")
             .expect("delete rows");
@@ -5854,11 +5691,9 @@ mod tests {
             }
         }
         assert_eq!(Some(image.len() as u64), first.snapshot_total_bytes);
-        // The last piece ends the copy.
         let ended = fetch(headers(0, Some(&token))).await.expect_err("ended");
         assert_eq!(ended.code(), tonic::Code::FailedPrecondition);
 
-        // Many requests can't make the primary keep many copies.
         let mut codes = Vec::new();
         for _ in 0..6 {
             codes.push(
@@ -5875,13 +5710,11 @@ mod tests {
             checksum
         );
 
-        // A copy the primary no longer has can't be continued from another one.
         let lost = fetch(headers(4096, Some("snapshot:new-replica:1:4096:gone")))
             .await
             .expect_err("a lost copy");
         assert_eq!(lost.code(), tonic::Code::FailedPrecondition);
 
-        // Replicas of earlier versions don't send the header.
         let old = fetch(vec![("x-reddb-replica-id", "old-replica".to_string())])
             .await
             .expect("whole image");
@@ -6082,7 +5915,6 @@ mod tests {
         let grpc = accounts_grpc();
         let store = Arc::clone(&grpc.auth_store);
 
-        // A platform admin names the tenant, or leaves it out.
         let reply = account_reply(
             grpc.auth_create_user(account_request(
                 None,
@@ -6107,7 +5939,6 @@ mod tests {
         );
         assert!(store.get_user(None, "plain").is_some());
 
-        // Three users share a name: only the named one goes.
         account_reply(
             grpc.auth_delete_user(account_request(
                 None,
@@ -6251,7 +6082,6 @@ mod tests {
             .authenticate_in_tenant(None, "twin", "password")
             .is_ok());
 
-        // `null` is no tenant, as without the field.
         account_reply(
             grpc.auth_delete_user(account_request(
                 None,
@@ -6282,7 +6112,6 @@ mod tests {
         assert!(known(None, "password"));
         assert!(known(Some("globex"), "password"));
 
-        // The same name in another tenant is another user.
         let mut request = account_request(None, "twin", change);
         request
             .extensions_mut()
@@ -6329,7 +6158,6 @@ mod tests {
         assert_eq!(refused.code(), tonic::Code::Unauthenticated);
     }
 
-    // Poll under the caller's identity, as the dispatch layer does.
     async fn reply_as<T>(
         id: crate::auth::UserId,
         role: Role,
@@ -6617,8 +6445,6 @@ mod tests {
                 ..Default::default()
             })
         };
-        // (method, reply) for every metadata method, asked about `collection`;
-        // an empty name asks about the whole database.
         macro_rules! ask {
             ($id:expr, $collection:expr) => {{
                 let id = || $id;
@@ -6695,7 +6521,6 @@ mod tests {
             }
         }
 
-        // The refusals above only mean something if the data is there.
         let full = || UserId::platform("full");
         for name in ["b161_hidden", ""] {
             for (method, reply) in ask!(full(), name) {
@@ -6795,7 +6620,6 @@ mod tests {
             .expect("full grant");
         assert!(reply.payload.contains("b163_label"), "{}", reply.payload);
 
-        // The collection's nodes are gone, so the label resolves to nothing.
         let denied = UserId::platform("denied");
         assert!(
             reply_as(denied, Role::Write, grpc.graph_neighborhood(near()))
@@ -6824,7 +6648,6 @@ mod tests {
             }
         }
     }
-    /// B-738: `CreateKv` stored whole numbers, lists and objects as `NULL`.
     #[tokio::test]
     async fn create_kv_stores_the_same_values_as_http() {
         use reddb_types::Value;

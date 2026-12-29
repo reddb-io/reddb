@@ -1,4 +1,3 @@
-//! Canonical WHERE traversal. The host owns expression effects and secret admission.
 use super::field_resolution::*;
 use super::is_universal_entity_source;
 use super::values::{
@@ -8,8 +7,6 @@ use crate::query::unified::UnifiedRecord;
 use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
 use reddb_types::{json::Value as JsonValue, Value};
 
-/// Callbacks retain the native typed-evaluator fallback and secret policy.
-/// Records/candidates must already have passed host visibility and authorization.
 pub trait FilterHost {
     type Error;
     fn secret_query_input(&self, value: Value) -> Option<Value>;
@@ -63,8 +60,6 @@ pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
                     host.try_compare_values(left, right, CompareOp::Eq)
                 })
             }
-            // A side without a value makes the comparison unknown, so that a
-            // NOT around it does not match every row.
             Filter::CompareExpr { lhs, op, rhs } => {
                 let left = host.evaluate_expression(lhs)?;
                 let right = host.evaluate_expression(rhs)?;
@@ -111,9 +106,6 @@ pub(in crate::query) fn contains_json_function(expression: &Expr) -> bool {
     found
 }
 
-/// Whether a side of a comparison is NULL although the row has a value in every
-/// column that the comparison reads: a function found nothing, or a CASE has no
-/// branch for the row. That makes the comparison unknown.
 pub fn is_null_without_null_input(
     sides: [(&Expr, &Value); 2],
     column: impl Fn(&FieldRef) -> Option<Value>,
@@ -131,7 +123,6 @@ pub fn is_null_without_null_input(
                 Expr::Column { field, .. } => {
                     i32::from(column(field).is_none_or(|value| value.is_null()))
                 }
-                // `ARRAY[…]` without a type starts with a NULL in its place.
                 Expr::FunctionCall { name, args, .. }
                     if name == reddb_types::sql_array::ARRAY_CONSTRUCTOR
                         && matches!(args.first(), Some(Expr::Literal { value, .. }) if value.is_null()) =>
@@ -145,9 +136,6 @@ pub fn is_null_without_null_input(
     json_comparison || null_inputs == 0
 }
 
-/// Whether a row passes the conditions that an outer `AND` joins. They are
-/// tested in order, and the first that is not true ends the test, also when it
-/// is unknown.
 pub fn evaluate_conditions<E>(
     filter: &Filter,
     evaluate_leaf: &impl Fn(&Filter) -> Result<Option<bool>, E>,
@@ -315,13 +303,6 @@ fn json_value_contains(value: &JsonValue, needle: &str) -> bool {
     }
 }
 
-/// Map a legacy public-identity column name to its canonical rid-envelope
-/// field. The rid-envelope refactor exposes identity under `rid` /
-/// `collection` / `kind`, but WHERE/ORDER predicates written against the
-/// older `entity_id` / `red_collection` / `red_kind` names must still
-/// resolve. We only consult this alias when the literal column is absent
-/// from the materialized record, so it never shadows a real user column and
-/// never adds these names to `SELECT *` output (that stays envelope-clean).
 pub fn evaluate_metadata_field_compare(
     field: &FieldRef,
     candidate: &Value,
@@ -406,8 +387,6 @@ pub fn evaluate_metadata_field_in(
     Some(false)
 }
 
-/// Text conditions as functions, for the places that evaluate a condition as an
-/// expression. They compare like the typed filters above, and NULL gives NULL.
 pub(in crate::query) fn evaluate_text_predicate(name: &str, args: &[Value]) -> Option<Value> {
     let [value, pattern] = args else { return None };
     if value.is_null() || pattern.is_null() {
@@ -488,18 +467,8 @@ pub fn like_matches(value: &str, pattern: &str) -> bool {
     like_matches_bytes(value.as_bytes(), pattern.as_bytes())
 }
 
-/// O(m × n) iterative LIKE matching — mirrors the Wildcards/Leetcode-44 DP
-/// approach but without heap allocation. Replaces the recursive version which
-/// was exponential on patterns with many `%` wildcards.
-///
-/// `%` matches any sequence of zero or more characters.
-/// `_` matches exactly one character.
-/// `\` takes the next character as it is, so `\%` is a percent sign. At the end of
-/// the pattern it stands for itself.
-/// All other bytes are literal.
 pub fn like_matches_bytes(value: &[u8], pattern: &[u8]) -> bool {
     let (mut vi, mut pi) = (0usize, 0usize);
-    // `star_vi` / `star_pi`: position after the last `%` wildcard seen.
     let (mut star_vi, mut star_pi) = (usize::MAX, usize::MAX);
     let literal = |pi: usize| match pattern.get(pi..)? {
         [b'\\', escaped, ..] => Some((*escaped, 2)),
@@ -509,13 +478,10 @@ pub fn like_matches_bytes(value: &[u8], pattern: &[u8]) -> bool {
 
     while vi < value.len() {
         if pi < pattern.len() && pattern[pi] == b'%' {
-            // Record position right after `%`; the `%` matches empty for now.
-            // Checked first, because the value can contain a `%` too.
             star_vi = vi;
             star_pi = pi;
             pi += 1;
         } else if pi < pattern.len() && pattern[pi] == b'_' {
-            // One character, which can take several bytes in UTF-8.
             vi += 1;
             while vi < value.len() && value[vi] & 0xC0 == 0x80 {
                 vi += 1;
@@ -525,7 +491,6 @@ pub fn like_matches_bytes(value: &[u8], pattern: &[u8]) -> bool {
             vi += 1;
             pi += length;
         } else if star_pi != usize::MAX {
-            // Backtrack: the `%` consumes one more value character.
             star_vi += 1;
             vi = star_vi;
             pi = star_pi + 1;
@@ -534,7 +499,6 @@ pub fn like_matches_bytes(value: &[u8], pattern: &[u8]) -> bool {
         }
     }
 
-    // Consume trailing `%` wildcards in pattern.
     while pi < pattern.len() && pattern[pi] == b'%' {
         pi += 1;
     }
@@ -552,8 +516,6 @@ pub fn resolve_filter_field(
     resolve_runtime_field(record, field, table_name, table_alias).and_then(secret_input)
 }
 
-/// Resolve a typed evaluator field. Contract lookup runs only after a miss and
-/// after document/foreign-alias handling, exactly as on the native read path.
 pub fn resolve_filter_row_value(
     record: &UnifiedRecord,
     field: &FieldRef,

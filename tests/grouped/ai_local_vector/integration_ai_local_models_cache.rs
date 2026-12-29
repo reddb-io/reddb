@@ -1,9 +1,3 @@
-//! Local AI embedding model artifact cache tests (#679).
-//!
-//! Exercises the pull / inspect / drop lifecycle layered over the
-//! #678 registry. Artifact acquisition is fixture-based — these
-//! tests never reach out to HuggingFace.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -105,7 +99,6 @@ fn pull_installs_artifact_from_fixture_and_writes_manifest() {
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
 
-    // Cache should report missing before pull.
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"missing\""), "{body}");
@@ -127,13 +120,11 @@ fn pull_installs_artifact_from_fixture_and_writes_manifest() {
     assert!(body.contains("\"sha256\""), "{body}");
     assert!(body.contains("\"installed_at_unix_ms\""), "{body}");
 
-    // Cache report and on-disk manifest.
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"installed\""), "{body}");
     assert!(body.contains("\"footprint_bytes\""), "{body}");
 
-    // The registry-level inspect reflects installed status.
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"installed\""), "{body}");
@@ -169,8 +160,6 @@ fn pull_with_missing_fixture_dir_returns_400() {
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
 
-    // A path that is guaranteed not to exist: the temp dir is created and then
-    // immediately removed when the guard drops, so the joined child is absent.
     let bogus = support::temp_data_dir("ai-bogus").join("does_not_exist");
     let body_json =
         serde_json::json!({"fixture_dir": bogus.to_str().expect("UTF-8 fixture path")}).to_string();
@@ -181,7 +170,6 @@ fn pull_with_missing_fixture_dir_returns_400() {
         "{body}"
     );
 
-    // Cache stays missing.
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"missing\""), "{body}");
@@ -223,19 +211,16 @@ fn cache_drop_removes_artifacts_but_keeps_registration() {
     assert!(body.contains("\"status\":\"registered\""), "{body}");
     assert!(!model_dir.exists(), "model dir must be gone: {model_dir:?}");
 
-    // Registration still present after drop.
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"name\":\"minilm-l6-v2\""), "{body}");
     assert!(body.contains("\"status\":\"registered\""), "{body}");
     assert!(!body.contains("\"installed_at_unix_ms\""), "{body}");
 
-    // Cache status reports missing now.
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"missing\""), "{body}");
 
-    // Drop again is idempotent: returns 200 and removed=false.
     let (status, body) = send(&addr, "DELETE", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"removed\":false"), "{body}");
@@ -255,7 +240,6 @@ fn corrupt_manifest_makes_cache_unhealthy() {
     let (status, _) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
     assert_eq!(status, 200);
 
-    // Corrupt the manifest on disk.
     let manifest = cache_dir.join("minilm-l6-v2").join("manifest.json");
     fs::write(&manifest, b"not json at all").unwrap();
 
@@ -315,7 +299,6 @@ fn pull_is_idempotent_and_overwrites_existing_install() {
         "second pull must replace files: {config}"
     );
 
-    // tokenizer.json from the first install must be gone after replacement.
     assert!(!cache_dir
         .join("minilm-l6-v2")
         .join("tokenizer.json")

@@ -123,8 +123,6 @@ fn a_vector_column_refuses_another_length_also_after_a_restart() {
     check(&open());
 }
 
-/// Older versions stored vectors of every length in a `VECTOR(n)` column. A
-/// restore must not lose those rows, and they can still change.
 #[test]
 fn a_restore_keeps_a_vector_of_another_length() {
     let db = RedDBRuntime::in_memory().expect("open");
@@ -146,7 +144,6 @@ fn a_restore_keeps_a_vector_of_another_length() {
     let row = &rows.result.records[0];
     assert_eq!(row.get("note"), Some(&Value::text("new")));
     assert_eq!(row.get("e"), Some(&old));
-    // Only the restore may do this.
     db.execute_query_with_params("INSERT INTO kb (id, e) VALUES (2, $1)", &[old])
         .expect_err("a new row");
 }

@@ -1,15 +1,3 @@
-//! Sorted-index lookup helper for the table executor.
-//!
-//! `try_sorted_index_lookup` turns range filters (`BETWEEN`, `<`, `<=`,
-//! `>`, `>=`) into O(log N) probes against the sorted numeric index
-//! instead of full table scans. It refuses to help when the filter is
-//! not range-shaped or when the result set would be larger than the
-//! break-even point (≈5000 rows) where full scan wins.
-//!
-//! Split out of `query_exec.rs` with its unit tests co-located so the
-//! regression coverage for numeric boundaries (`i64::MIN`, `i64::MAX`,
-//! `u64 > i64::MAX`) lives next to the logic it guards.
-
 use super::super::index_store::IndexStore;
 use super::*;
 
@@ -17,11 +5,6 @@ use crate::storage::unified::hash_index::HashCandidates;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 type CandidateResult = crate::RedDBResult<Option<HashCandidates>>;
 
-/// None permits a source scan for an unsupported shape. Admission failures are
-/// authoritative: callers must not turn them into a second, unbudgeted attempt.
-///
-/// With a `limit` the lookup can stop before it has seen every candidate. The
-/// caller has to check `lookup_stopped_too_early` after filtering them.
 pub(crate) fn try_sorted_index_lookup(
     filter: &Filter,
     table: &str,
@@ -74,17 +57,11 @@ pub(crate) fn try_sorted_index_lookup(
             if let Some(ids) = try_composite_and_lookup(left, right, table, idx_store, limit)? {
                 return Ok(Some(ids));
             }
-            // Constrained multi-column skip scan (e.g. `a BETWEEN 1 AND 5 AND b = 42`,
-            // `a IN ('us', 'eu') AND b = 42`, or 3-col `a = 'us' AND c = 42` skipping `b`)
-            // leverages multiple columns of a composite B-tree before splitting into
-            // independent single-leaf lookups.
             if let Some(ids) =
                 try_composite_skip_scan_lookup(filter, table, idx_store, limit, true)?
             {
                 return Ok(Some(ids));
             }
-            // Both complete leaf sets are required before applying the final
-            // LIMIT; truncating either side can lose valid intersections.
             let left_ids = try_sorted_index_lookup_leaf(left, table, idx_store, None)?;
             let right_ids = try_sorted_index_lookup_leaf(right, table, idx_store, None)?;
             match (left_ids, right_ids) {
@@ -93,8 +70,6 @@ pub(crate) fn try_sorted_index_lookup(
                         .map(Some)
                 }
                 (Some(ids), None) | (None, Some(ids)) => Ok(Some(ids)),
-                // One side is only a part of the condition, so the LIMIT of the
-                // whole condition must not cut its candidates.
                 (None, None) => match try_sorted_index_lookup(left, table, idx_store, None)? {
                     Some(ids) => Ok(Some(ids)),
                     None => match try_sorted_index_lookup(right, table, idx_store, None)? {
@@ -110,8 +85,6 @@ pub(crate) fn try_sorted_index_lookup(
     }
 }
 
-/// The index keys of an `IN` list. A value without a key can still be equal to
-/// a row, so then the index does not answer. NULL is equal to nothing.
 fn in_list_keys(values: &[Value]) -> Option<Vec<reddb_types::CanonicalKey>> {
     let keys: Vec<_> = values
         .iter()
@@ -121,12 +94,6 @@ fn in_list_keys(values: &[Value]) -> Option<Vec<reddb_types::CanonicalKey>> {
     (!keys.is_empty()).then_some(keys)
 }
 
-/// Whether a lookup stopped at `limit` candidates and too few of them `passed`.
-///
-/// `LIMIT` counts the rows of the answer, but a candidate can still drop out:
-/// the index checks only a part of the condition, or this statement can't see
-/// the row. More rows can then match behind the cut, so the caller has to look
-/// up every candidate.
 pub(crate) fn lookup_stopped_too_early(candidates: usize, limit: usize, passed: usize) -> bool {
     candidates == limit && passed < limit
 }
@@ -213,10 +180,6 @@ fn try_composite_and_lookup(
     )
 }
 
-/// Detect `And(Eq(col_a), Range(col_b))` / `And(Range(col_b), Eq(col_a))`
-/// and resolve via a composite sorted index on `(col_a, col_b)` when one
-/// is registered. Returns `None` if the shape doesn't fit or no composite
-/// covers both columns in order.
 fn composite_lookup_parts(
     left: &Filter,
     right: &Filter,
@@ -231,7 +194,6 @@ fn composite_lookup_parts(
     use reddb_rql::ast::FieldRef;
     use reddb_types::CanonicalKey;
 
-    // Extract equality side (col, value) and range side (col, low, high).
     let extract_eq = |f: &Filter| -> Option<(String, CanonicalKey)> {
         let Filter::Compare {
             field,
@@ -265,9 +227,6 @@ fn composite_lookup_parts(
                     _ => return None,
                 };
                 let pivot = super::super::index_store::value_to_sorted_key(value)?;
-                // Saturating bounds for the pivot's numeric family so we
-                // can express `age > N` as `range(N-exclusive ..= MAX)`
-                // against the composite BTreeMap.
                 use reddb_types::{CanonicalKey, CanonicalKeyFamily};
                 let (family, is_signed) = match &pivot {
                     CanonicalKey::Signed(f, _) => (*f, true),
@@ -335,8 +294,6 @@ pub(crate) fn take_last_resident_skip_scan_stats(
     LAST_RESIDENT_SKIP_SCAN_STATS.with(|slot| slot.replace(None))
 }
 
-/// Extracted PG 18/19 B-Tree Skip Scan plan against a composite index `(c_0, ..., c_{k-1})`.
-/// Shared by resident execution (`indexed_scan.rs`) and `EXPLAIN` (`impl_search.rs`).
 #[derive(Debug, Clone)]
 pub(crate) struct CompositeSkipScanPlan {
     pub(crate) columns: Vec<String>,
@@ -625,8 +582,6 @@ fn extract_column_in_keys(
     None
 }
 
-/// Extract a composite B-tree skip-scan plan for `filter` over `columns`, or
-/// `None` if `filter` does not benefit from skipping leading/intermediate columns.
 pub(crate) fn plan_composite_skip_scan(
     filter: &Filter,
     columns: &[String],
@@ -728,8 +683,6 @@ fn try_composite_skip_scan_lookup(
     let mut plans: Vec<CompositeSkipScanPlan> = composites
         .iter()
         .filter_map(|cols| {
-            // Disk-paged collections are answered authoritatively by
-            // `paged_btree_lookup_for_query` before resident sorted lookup.
             if idx_store.has_paged_btree_for_columns(table, cols) {
                 return None;
             }
@@ -740,7 +693,6 @@ fn try_composite_skip_scan_lookup(
             if require_prefix_constraint && !has_prefix_constraint {
                 return None;
             }
-            // Never preempt a direct O(1) hash index on the seek column for equality/IN.
             if plan.seek_is_eq
                 && idx_store
                     .find_hash_index_for_column(table, &plan.seek_column)
@@ -748,8 +700,6 @@ fn try_composite_skip_scan_lookup(
             {
                 return None;
             }
-            // Never preempt a direct single-column B-tree on the seek column when
-            // no leading column constraint narrows the composite index.
             if !has_prefix_constraint && idx_store.sorted.has_index(table, &plan.seek_column) {
                 return None;
             }
@@ -776,7 +726,6 @@ fn try_composite_skip_scan_lookup(
 
     let eff_limit = limit.unwrap_or(usize::MAX);
     for plan in &plans {
-        // Fast single-probe path (99% of skip scans: single seek bound, no IN on skipped col).
         if plan.skip_in_keys.is_none() && plan.seek_bounds.len() == 1 {
             let skip_bounds_ref = plan
                 .skip_range
@@ -803,7 +752,6 @@ fn try_composite_skip_scan_lookup(
             continue;
         }
 
-        // Multi-probe path for `IN (...)` on the skipped column and/or seek column.
         let mut merged = Vec::new();
         let mut total_stats = super::super::index_store::SkipScanStats::default();
         let mut complete = true;
@@ -874,15 +822,6 @@ fn try_composite_skip_scan_lookup(
     Ok(None)
 }
 
-/// Like `try_sorted_index_lookup` but only matches leaf predicates (not AND/OR wrappers).
-/// Used by Phase 6 AND-of-sorted to prevent double-counting nested ANDs.
-///
-/// Falls through to hash-eq for `Eq`/`In` leaves when the sorted path doesn't
-/// apply — gives the `And` intersector a small candidate set from the equality
-/// side (e.g. `city='NYC'`) that it can cheaply cross against the sorted
-/// range side (e.g. `age > 30`). Without this path, an `Eq` on a hash-only
-/// indexed column contributes nothing and the AND returns the full range
-/// side's result, which can be 50k+ rows for low-selectivity ranges.
 fn try_sorted_index_lookup_leaf(
     filter: &Filter,
     table: &str,
@@ -902,8 +841,6 @@ fn try_sorted_index_lookup_leaf(
     }
 }
 
-/// Preserve the larger side's order and the existing hash-set fast path.
-/// Both candidate owners stay charged while the set and final output coexist.
 pub(crate) fn intersect_sorted_id_sets(
     idx_store: &IndexStore,
     a: HashCandidates,
@@ -1164,11 +1101,6 @@ fn unsigned_compare_bounds(op: CompareOp, value: &Value) -> IntegralBoundsResult
     }
 }
 
-/// Covered-query optimization: when the filter is a simple range/IN predicate on a sorted
-/// index column, and the projection only requests that column, return the BTree keys directly
-/// as Values — no entity fetch needed.
-///
-/// Returns `Some(Vec<Value>)` when the query is covered; `None` to fall through to entity fetch.
 pub(crate) fn try_covered_sorted_index_query(
     filter: &Filter,
     table: &str,
@@ -1176,7 +1108,6 @@ pub(crate) fn try_covered_sorted_index_query(
     explicit_cols: &[String],
     limit: usize,
 ) -> Option<Vec<reddb_types::Value>> {
-    // Only covers single-column projections on the exact indexed column.
     if explicit_cols.len() != 1 {
         return None;
     }
@@ -1253,10 +1184,6 @@ pub(crate) fn try_covered_sorted_index_query(
     }
 }
 
-// ─── Cross-index AND intersection helpers ────────────────────────────────────
-
-/// Check if `filter` is a range predicate (BETWEEN / Gt / Ge / Lt / Le) that
-/// has a sorted index on the referenced column for the given table.
 fn is_range_filter_with_sorted_index(filter: &Filter, table: &str, idx_store: &IndexStore) -> bool {
     match filter {
         Filter::Between { field, .. } => {
@@ -1282,15 +1209,6 @@ fn is_range_filter_with_sorted_index(filter: &Filter, table: &str, idx_store: &I
     }
 }
 
-/// Extract cross-index predicates from a compound AND filter.
-///
-/// Returns `(eq_column, eq_value_bytes, range_filter)` when the filter tree
-/// contains an equality predicate on a column with a hash index AND a range
-/// predicate on a column with a sorted index, joined by AND.
-///
-/// Used by the bitmap-AND path to perform:
-///   hash_lookup(eq_col = val) → HashSet  ∩  sorted_range(range_col op val2)
-/// instead of fetching all hash candidates and filtering in-memory.
 pub(crate) fn extract_cross_index_predicates<'a>(
     filter: &'a Filter,
     table: &str,
@@ -1300,7 +1218,6 @@ pub(crate) fn extract_cross_index_predicates<'a>(
         return None;
     };
 
-    // Try left = equality (hash index), right = range (sorted index)
     if is_range_filter_with_sorted_index(right, table, idx_store) {
         if let Some((col, bytes)) = super::helpers::extract_index_candidate(left) {
             if idx_store.find_hash_index_for_column(table, &col).is_some() {
@@ -1309,7 +1226,6 @@ pub(crate) fn extract_cross_index_predicates<'a>(
         }
     }
 
-    // Try right = equality (hash index), left = range (sorted index)
     if is_range_filter_with_sorted_index(left, table, idx_store) {
         if let Some((col, bytes)) = super::helpers::extract_index_candidate(right) {
             if idx_store.find_hash_index_for_column(table, &col).is_some() {
@@ -1318,16 +1234,10 @@ pub(crate) fn extract_cross_index_predicates<'a>(
         }
     }
 
-    // Recurse into nested AND
     extract_cross_index_predicates(left, table, idx_store)
         .or_else(|| extract_cross_index_predicates(right, table, idx_store))
 }
 
-/// Find any range predicate in an AND-tree that has a sorted index on its column.
-///
-/// Unlike `extract_cross_index_predicates`, this does NOT require a paired equality
-/// predicate — it is used by the TID bitmap path after the equality intersection is
-/// already built, to further narrow via a sorted range scan.
 pub(crate) fn find_range_predicate_with_sorted_index<'a>(
     filter: &'a Filter,
     table: &str,
@@ -1344,10 +1254,6 @@ pub(crate) fn find_range_predicate_with_sorted_index<'a>(
     }
 }
 
-/// Sorted-range scan filtered by a pre-built candidate `HashSet` (from hash index).
-/// Implements PG-style bitmap AND: iterate the BTree range, only collect IDs in the
-/// hash set. Stops after `limit` results.
-/// Returns None when the range filter is unsupported or no sorted index exists.
 pub(crate) fn try_sorted_index_filtered_by_set(
     range_filter: &Filter,
     table: &str,
@@ -1573,7 +1479,6 @@ mod tests {
     #[test]
     fn test_limit_aware_between_stops_early() {
         let idx_store = IndexStore::new();
-        // 1000 entities with age 1..=1000
         let entities: Vec<(EntityId, Vec<(String, Value)>)> = (1u64..=1000)
             .map(|i| {
                 (
@@ -1590,19 +1495,16 @@ mod tests {
             high: Value::Integer(1000),
         };
 
-        // Without limit: all 1000 results fit under the 5000 cap
         let all = try_sorted_index_lookup(&filter, "t", &idx_store, None)
             .expect("candidate admission")
             .expect("should use sorted index");
         assert_eq!(all.len(), 1000);
 
-        // With limit=10: should return exactly 10 IDs (the lowest-valued ones)
         let limited = try_sorted_index_lookup(&filter, "t", &idx_store, Some(10))
             .expect("candidate admission")
             .expect("should use sorted index with limit");
         assert_eq!(limited.len(), 10);
 
-        // Returned IDs must be a subset of valid IDs
         let all_set: std::collections::HashSet<u64> = all.iter().map(|id| id.raw()).collect();
         for id in limited.iter() {
             assert!(
@@ -1615,7 +1517,6 @@ mod tests {
     #[test]
     fn test_limit_bypasses_200k_cap_for_large_ranges() {
         let idx_store = IndexStore::new();
-        // 210_000 entities — exceeds the 200K break-even cap
         let entities: Vec<(EntityId, Vec<(String, Value)>)> = (1u64..=210_000)
             .map(|i| {
                 (
@@ -1632,7 +1533,6 @@ mod tests {
             high: Value::Integer(210_000),
         };
 
-        // Without limit: > 200K results → None (falls back to full scan)
         assert!(
             try_sorted_index_lookup(&filter, "t", &idx_store, None)
                 .expect("candidate admission")
@@ -1640,14 +1540,12 @@ mod tests {
             "should fall back to full scan when > 200K results and no limit"
         );
 
-        // With limit=100: should succeed and return exactly 100 IDs
         let limited = try_sorted_index_lookup(&filter, "t", &idx_store, Some(100))
             .expect("candidate admission")
             .expect("should use sorted index with limit even when total > 200K");
         assert_eq!(limited.len(), 100);
     }
 
-    /// UPDATE and DELETE use the same lookup, so a cut would leave rows behind.
     #[test]
     fn b410_a_two_column_index_returns_every_candidate() {
         const ROWS: u64 = 200_500;
@@ -1747,7 +1645,6 @@ mod tests {
             )
             .expect("composite index");
 
-        // 8 text regions + NULL region x 200 rows = 1,800 rows, plus NULL created_at rows.
         let mut expected_250 = Vec::new();
         let mut expected_between = Vec::new();
         let mut expected_lt_2 = Vec::new();
@@ -1796,7 +1693,6 @@ mod tests {
         expected_r2_r4.sort_unstable();
         expected_in.sort_unstable();
 
-        // 1. Trailing equality including NULL leading region.
         let _ = take_last_resident_skip_scan_stats();
         let got = query_i64_col(
             &runtime,
@@ -1808,7 +1704,6 @@ mod tests {
         assert_eq!(stats.prefix_jumps, 9);
         assert!(stats.keys_visited < 40, "got {}", stats.keys_visited);
 
-        // 2. Trailing BETWEEN.
         let got = query_i64_col(
             &runtime,
             "SELECT amount FROM orders WHERE created_at BETWEEN 10 AND 12 ORDER BY amount",
@@ -1818,7 +1713,6 @@ mod tests {
         let stats = take_last_resident_skip_scan_stats().expect("between skip scan stats");
         assert_eq!(stats.prefix_jumps, 9);
 
-        // 3. Trailing `< 2` must skip NULL `created_at` rows.
         let got = query_i64_col(
             &runtime,
             "SELECT amount FROM orders WHERE created_at < 2 ORDER BY amount",
@@ -1828,7 +1722,6 @@ mod tests {
         let stats = take_last_resident_skip_scan_stats().expect("lt skip scan stats");
         assert_eq!(stats.prefix_jumps, 9);
 
-        // 4. Leading range + trailing equality: only visits r2..r4 (3 jumps).
         let got = query_i64_col(
             &runtime,
             "SELECT amount FROM orders WHERE region BETWEEN 'r2' AND 'r4' AND created_at = 150 ORDER BY amount",
@@ -1838,7 +1731,6 @@ mod tests {
         let stats = take_last_resident_skip_scan_stats().expect("leading range skip scan stats");
         assert_eq!(stats.prefix_jumps, 3);
 
-        // 5. Leading IN list + trailing equality: only visits r1, r6 (2 jumps).
         let got = query_i64_col(
             &runtime,
             "SELECT amount FROM orders WHERE region IN ('r1', 'r6') AND created_at = 150 ORDER BY amount",
@@ -1848,7 +1740,6 @@ mod tests {
         let stats = take_last_resident_skip_scan_stats().expect("leading IN skip scan stats");
         assert_eq!(stats.prefix_jumps, 2);
 
-        // 6. EXPLAIN visibility.
         let explain = runtime
             .explain_query("SELECT * FROM orders WHERE created_at = 150")
             .expect("explain");
@@ -1945,7 +1836,6 @@ mod tests {
     fn sql_resident_skip_scan_high_cardinality_guardrail_and_mvcc_precedence() {
         let runtime = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
 
-        // 1. High-cardinality UUID leading column -> EXPLAIN shows table_scan, query still exact.
         runtime
             .execute_query("CREATE TABLE high_card (uid TEXT, bucket INTEGER)")
             .expect("table");
@@ -1983,7 +1873,6 @@ mod tests {
             "high-cardinality query must not report completed skip scan"
         );
 
-        // 2. Direct single-column index precedence + MVCC rollback/commit integrity.
         runtime
             .execute_query("CREATE TABLE mvcc_skip (grp TEXT, code INTEGER, id INTEGER)")
             .expect("table");
@@ -2004,7 +1893,6 @@ mod tests {
                     .expect("insert");
             }
         }
-        // Uncommitted / rolled-back writes must never leak through skip scan.
         runtime.execute_query("BEGIN").expect("begin");
         runtime
             .execute_query("INSERT INTO mvcc_skip (grp, code, id) VALUES ('g0', 7, 9999)")
@@ -2025,7 +1913,6 @@ mod tests {
             vec![7, 107, 207, 307]
         );
 
-        // Committed mutations are immediately reflected.
         runtime
             .execute_query("DELETE FROM mvcc_skip WHERE grp = 'g1' AND code = 7")
             .expect("commit delete");
@@ -2041,7 +1928,6 @@ mod tests {
             vec![7, 207, 307, 907]
         );
 
-        // Adding a direct index on `code` must take precedence over composite skip scan.
         runtime
             .execute_query("CREATE INDEX idx_mvcc_code ON mvcc_skip (code) USING BTREE")
             .expect("direct idx");

@@ -1,16 +1,3 @@
-//! End-to-end test for the centrality-family table-valued functions (#797):
-//! `betweenness(<graph>)`, `eigenvector(<graph> [, max_iterations, tolerance])`,
-//! and `pagerank(<graph> [, damping, max_iterations])`.
-//!
-//! Builds one graph collection with a clear hub-and-spoke shape, runs each TVF
-//! through the full SQL → parser → executor → row-projection path, and asserts
-//! every TVF returns `(node_id, score)` rows that rank the hub above the leaves,
-//! deterministically across reruns. Also exercises the named-argument forms.
-//!
-//! Known v0 limitation (shared with `components`/`louvain`, #795/#796): the
-//! `<collection>` argument is NOT resolved — the TVF runs over the WHOLE graph
-//! store. This test therefore places the whole structure in one collection.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -19,8 +6,6 @@ use reddb_types::Value;
 use std::collections::BTreeMap;
 use support::PersistentDbPath;
 
-/// Run a centrality TVF and return a map of node_id -> score, asserting the
-/// `(node_id, score)` shape and TVF routing.
 fn run_centrality(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, f64> {
     let result = rt.execute_query(sql).expect("centrality query");
     assert_eq!(
@@ -49,9 +34,6 @@ fn run_centrality(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, f64> {
     map
 }
 
-/// A hub-and-spoke graph: hub joined to three leaves, plus one extra edge
-/// between two leaves. The hub is unambiguously the most central node under all
-/// three measures, giving a sensible, distinct ranking to assert against.
 fn build_graph(rt: &RedDBRuntime) -> (String, Vec<String>) {
     let hub = make_node(rt, "g", "hub");
     let leaves: Vec<String> = (1..=3)
@@ -60,7 +42,6 @@ fn build_graph(rt: &RedDBRuntime) -> (String, Vec<String>) {
     for leaf in &leaves {
         make_edge(rt, "g", &hub, leaf);
     }
-    // One leaf-to-leaf edge breaks symmetry between the leaves.
     make_edge(rt, "g", &leaves[0], &leaves[1]);
     (hub, leaves)
 }
@@ -82,15 +63,12 @@ fn betweenness_tvf_ranks_hub_highest() {
             map[leaf]
         );
     }
-    // The hub bridges leaf3 to the rest, so it must carry strictly positive
-    // betweenness while leaf3 (a pure spoke) carries none.
     assert!(map[&hub] > 0.0, "hub has positive betweenness");
     assert!(
         map[&leaves[2]].abs() < 1e-9,
         "pure-spoke leaf3 has zero betweenness"
     );
 
-    // Determinism across reruns.
     assert_eq!(map, run_centrality(&rt, "SELECT * FROM betweenness(g)"));
 }
 
@@ -100,7 +78,6 @@ fn eigenvector_tvf_ranks_hub_highest_and_is_normalised() {
     let rt = db.open_runtime();
     let (hub, leaves) = build_graph(&rt);
 
-    // Exercise the named-argument form end to end.
     let map = run_centrality(
         &rt,
         "SELECT * FROM eigenvector(g, max_iterations => 200, tolerance => 0.0000001)",
@@ -109,7 +86,6 @@ fn eigenvector_tvf_ranks_hub_highest_and_is_normalised() {
     for leaf in &leaves {
         assert!(map[&hub] >= map[leaf], "hub eigenvector >= leaf {leaf}");
     }
-    // L2-normalised: Σ score² ≈ 1.
     let sumsq: f64 = map.values().map(|v| v * v).sum();
     assert!((sumsq - 1.0).abs() < 1e-6, "unit L2 norm, got {sumsq}");
 
@@ -128,7 +104,6 @@ fn pagerank_tvf_ranks_hub_highest_and_sums_to_one() {
     let rt = db.open_runtime();
     let (hub, leaves) = build_graph(&rt);
 
-    // Bare form first.
     let map = run_centrality(&rt, "SELECT * FROM pagerank(g)");
     assert_eq!(map.len(), 4);
     for leaf in &leaves {
@@ -137,7 +112,6 @@ fn pagerank_tvf_ranks_hub_highest_and_sums_to_one() {
     let sum: f64 = map.values().sum();
     assert!((sum - 1.0).abs() < 1e-9, "PageRank sums to 1, got {sum}");
 
-    // Named-argument form also routes and sums to 1.
     let map2 = run_centrality(
         &rt,
         "SELECT * FROM pagerank(g, damping => 0.85, max_iterations => 100)",
@@ -149,8 +123,6 @@ fn pagerank_tvf_ranks_hub_highest_and_sums_to_one() {
 
 #[test]
 fn centrality_family_produces_distinct_sensible_rankings() {
-    // All three TVFs over the SAME collection agree the hub is most central,
-    // yet each is a distinct measure (the score vectors differ).
     let db = PersistentDbPath::new("issue_797_centrality_family");
     let rt = db.open_runtime();
     let (hub, _leaves) = build_graph(&rt);
@@ -159,7 +131,6 @@ fn centrality_family_produces_distinct_sensible_rankings() {
     let eig = run_centrality(&rt, "SELECT * FROM eigenvector(g)");
     let pr = run_centrality(&rt, "SELECT * FROM pagerank(g)");
 
-    // Each ranks the hub top.
     let top = |m: &BTreeMap<String, f64>| -> String {
         m.iter()
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
@@ -170,8 +141,6 @@ fn centrality_family_produces_distinct_sensible_rankings() {
     assert_eq!(top(&eig), hub);
     assert_eq!(top(&pr), hub);
 
-    // The three measures are genuinely different — their raw score vectors are
-    // not identical (betweenness counts paths, the others are probabilities).
     assert_ne!(
         bet.values().cloned().collect::<Vec<_>>(),
         pr.values().cloned().collect::<Vec<_>>(),
@@ -184,7 +153,6 @@ fn centrality_family_produces_distinct_sensible_rankings() {
     );
 }
 
-/// Insert a graph node via SQL and return its assigned graph node id.
 fn make_node(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
     rt.execute_query(&format!(
         "INSERT INTO {collection} NODE (label, node_type) VALUES ('{label}', 'Host')"
@@ -193,7 +161,6 @@ fn make_node(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
     graph_node_id(rt, collection, label)
 }
 
-/// Insert a directed edge between two graph nodes via SQL.
 fn make_edge(rt: &RedDBRuntime, collection: &str, from: &str, to: &str) {
     rt.execute_query(&format!(
         "INSERT INTO {collection} EDGE (label, from, to, weight) VALUES ('connects', {from}, {to}, 1.0)"
@@ -201,7 +168,6 @@ fn make_edge(rt: &RedDBRuntime, collection: &str, from: &str, to: &str) {
     .unwrap_or_else(|err| panic!("insert edge {from}->{to}: {err:?}"));
 }
 
-/// Resolve a graph node's storage id by its label.
 fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
     use reddb::storage::EntityKind;
     rt.db()

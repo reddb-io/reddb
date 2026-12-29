@@ -1,5 +1,3 @@
-//! Operator-supplied physical hosts for live cluster placement. Peers without
-//! a label share one unknown domain, including members added after startup.
 use super::*;
 
 #[derive(Default, Debug)]
@@ -56,8 +54,6 @@ impl FailureDomains {
             })
     }
 
-    /// Preserve the candidate order as the tie breaker. Retain RF when there
-    /// are fewer hosts than copies, without repeating a member.
     pub(super) fn mirrors<'a>(
         &self,
         owner: &str,
@@ -89,8 +85,6 @@ impl FailureDomains {
         chosen
     }
 
-    /// Compare physical spread before considering logical load. An absent
-    /// map leaves the original node-only balancing order unchanged.
     pub(super) fn move_score(
         &self,
         range: &RangeOwnership,

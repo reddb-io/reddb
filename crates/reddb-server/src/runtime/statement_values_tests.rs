@@ -1,4 +1,3 @@
-//! A statement gets its secrets before it reads a row (B-840).
 use super::execution_context::{
     clear_current_auth_identity, current_secret_value, set_current_auth_identity, SecretStoreGuard,
 };
@@ -15,8 +14,6 @@ const POLICY: [&str; 2] = [
     "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
 ];
 
-/// A table with the tokens 'a', 'b' and 'a', and a secret with the value 'a'. A
-/// server in memory has no vault, and only a user without rights can ask it.
 fn runtime(options: RedDBOptions) -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(options).expect("runtime");
     if let Some(pager) = runtime.db().store().pager() {
@@ -52,8 +49,6 @@ fn runtime_with_vault() -> (tempfile::TempDir, RedDBRuntime) {
     (directory, runtime)
 }
 
-/// Runs `sql` as a user whom the row policies limit. This user may not use the
-/// secret and gets NULL for it.
 fn as_clerk(runtime: &RedDBRuntime, sql: &str) -> RedDBResult<RuntimeQueryResult> {
     set_current_auth_identity("clerk".into(), Role::Write);
     let result = runtime.execute_query(sql);
@@ -129,7 +124,6 @@ fn a_statement_with_a_secret_lets_a_write_in_progress_finish() {
         (&POLICY, "SELECT id FROM t"),
         (&POLICY, "UPDATE t SET id = 5"),
         (&POLICY, "DELETE FROM t"),
-        // A stored value whose policy has a subquery of its own.
         (&keys, "DELETE FROM t WHERE token = KV(cache, open)"),
     ];
     let mut wrong = Vec::new();
@@ -139,8 +133,6 @@ fn a_statement_with_a_secret_lets_a_write_in_progress_finish() {
         ("primary", &commands[..1]),
     ] {
         for (at, (setup, command)) in commands.iter().enumerate() {
-            // A server for each command: the lock of a blocked one is never
-            // released.
             let server_runtime = runtime(options(server, at));
             for sql in *setup {
                 server_runtime.execute_query(sql).expect(sql);
@@ -199,7 +191,6 @@ fn statements_with_a_secret_and_writes_do_not_block_each_other() {
                     (_, 1) => "UPDATE t SET id = 5 WHERE token = $secret.my.attack".into(),
                     _ => "DELETE FROM t WHERE token = $secret.my.attack".into(),
                 };
-                // Two changes of the same row can refuse each other.
                 let _ = runtime.execute_query(&sql);
             }
             finished.send(()).unwrap();
@@ -251,7 +242,6 @@ fn a_statement_looks_a_secret_up_once() {
     assert_eq!(uses_of_the_secret(&database) - before, 1);
     assert_eq!(ids(database.execute_query("SELECT id FROM t")), [2]);
 
-    // A policy gives a user the rows that the same condition would.
     let (_directory, database) = runtime_with_vault();
     let own = ids(as_clerk(
         &database,
@@ -293,7 +283,6 @@ fn a_failed_lookup_stops_the_statement_before_it_reads_a_row() {
     runtime
         .execute_query("CREATE TABLE empty (id INTEGER, token TEXT)")
         .expect("table");
-    // The name of a vault is missing.
     for sql in [
         "SELECT id FROM empty WHERE token = $secrets.platform.x",
         "SELECT id FROM t WHERE id = 1 AND token = $secrets.platform.x",
@@ -315,7 +304,6 @@ fn a_secret_that_a_statement_changes_is_looked_up_again() {
     assert_eq!(secret(), text("a"));
     let before = uses_of_the_secret(&runtime);
     {
-        // A part of the statement has its values, another user does not.
         let _part = SecretStoreGuard::install(&runtime);
         assert_eq!(secret(), text("a"));
         assert_eq!(uses_of_the_secret(&runtime), before);

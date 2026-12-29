@@ -1,4 +1,3 @@
-//! Independent fixtures for the PostgreSQL wire format.
 use super::protocol::{
     read_frame, write_frame, BackendMessage as Back, DescribeTarget, FrontendMessage as Front,
     TransactionStatus,

@@ -1,7 +1,3 @@
-//! Issue #1836 — durable writes pass through the ownership admission gate.
-//! Issue #1847 — planned cooperative handoff promotes a caught-up hot mirror.
-//! Issue #1852 — catalog-version hints accelerate topology refresh.
-
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 

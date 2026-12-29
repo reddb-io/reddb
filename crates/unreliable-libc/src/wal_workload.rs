@@ -1,21 +1,3 @@
-//! A seed-driven, representative WAL write workload.
-//!
-//! Reuses the engine's real WAL framing ([`reddb_file::wal_header`] +
-//! [`reddb_file::wal_record`]) so the durability path under test is the one the
-//! engine actually ships. Each transaction is `Begin` → one or more `PageWrite`
-//! → `Commit`, with `Commit` followed by an `fsync`; periodic checkpoints stamp
-//! the dual superblock with the highest durably-committed LSN and write an
-//! atomically-renamed `commit.manifest` (the embedded `.rdb` manifest analog).
-//!
-//! Every durable byte is written with `write_all`/`sync_all` through a [`Vfs`],
-//! so the same workload runs against the real filesystem ([`StdVfs`], the
-//! production default) and against the in-process fault-injecting [`SimVfs`].
-//! Under the `unreliable-libc` `LD_PRELOAD` shim, a short write torns the
-//! trailing record and an `EIO` surfaces as an [`io::Error`] that stops the
-//! workload *without* advancing the committed frontier or the superblock —
-//! exactly how a correct writer behaves. A power-cut simply terminates the
-//! workload mid-write.
-
 use crate::prng::SplitMix64;
 use crate::superblock::{self, Superblock};
 use reddb_file::wal_header::{encode_wal_file_header, WAL_FILE_VERSION};
@@ -24,19 +6,13 @@ use reddb_file::{OpenMode, StdVfs, Vfs, VfsFile};
 use std::io::{self, SeekFrom};
 use std::path::Path;
 
-/// File names produced by the workload inside the working directory.
 pub const WAL_FILE_NAME: &str = "wal.log";
 pub const SUPERBLOCK_FILE_NAME: &str = "super.block";
-/// Atomically-renamed checkpoint manifest (the embedded `.rdb` manifest analog).
 pub const MANIFEST_FILE_NAME: &str = "commit.manifest";
-/// Temp file the manifest is staged in before the atomic rename.
 pub const MANIFEST_TEMP_NAME: &str = "commit.manifest.tmp";
 
-/// The fixed term stamped on every record (term fencing is a later DST slice).
 const WORKLOAD_TERM: u64 = 1;
 
-/// What the workload believed it durably persisted (only meaningful for a
-/// fault-free run; under faults the process may be killed before returning).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkloadOutcome {
     pub transactions_committed: u64,
@@ -45,19 +21,12 @@ pub struct WorkloadOutcome {
     pub format_version: u8,
 }
 
-/// Drive a representative WAL workload in `dir` on the real filesystem,
-/// deriving every choice from `seed`. This is the production-default path and
-/// its on-disk bytes are unchanged from a direct `std::fs` writer.
 pub fn run_wal_workload(dir: &Path, seed: u64) -> io::Result<WorkloadOutcome> {
     run_wal_workload_on(&StdVfs, dir, seed)
 }
 
-/// Drive the workload routing every durable write through `vfs`. The same code
-/// path serves [`StdVfs`] (production) and [`SimVfs`](crate::vfs::SimVfs)
-/// (in-process fault injection), so the durability protocol under test is
-/// identical in both.
 pub fn run_wal_workload_on<V: Vfs>(vfs: &V, dir: &Path, seed: u64) -> io::Result<WorkloadOutcome> {
-    let mut rng = SplitMix64::new(seed ^ 0x5741_4C5F_5345_4544); // "WAL_SEED"
+    let mut rng = SplitMix64::new(seed ^ 0x5741_4C5F_5345_4544);
 
     let wal_path = dir.join(WAL_FILE_NAME);
     let sb_path = dir.join(SUPERBLOCK_FILE_NAME);
@@ -94,7 +63,6 @@ pub fn run_wal_workload_on<V: Vfs>(vfs: &V, dir: &Path, seed: u64) -> io::Result
         }
 
         append_frame(&mut wal, &MainWalRecordFrame::Commit { tx_id })?;
-        // The commit is durable only once the fsync returns success.
         wal.sync_all()?;
         last_committed_lsn = tx_id;
         committed = tx_id;
@@ -109,7 +77,6 @@ pub fn run_wal_workload_on<V: Vfs>(vfs: &V, dir: &Path, seed: u64) -> io::Result
         }
     }
 
-    // Final checkpoint so the superblock + manifest reflect the last commit.
     write_superblock(vfs, &sb_path, generation, last_committed_lsn)?;
     write_manifest_atomic(vfs, dir, generation, last_committed_lsn)?;
     checkpoints += 1;
@@ -123,8 +90,6 @@ pub fn run_wal_workload_on<V: Vfs>(vfs: &V, dir: &Path, seed: u64) -> io::Result
 }
 
 fn append_frame<F: VfsFile>(wal: &mut F, frame: &MainWalRecordFrame) -> io::Result<()> {
-    // Encode to a single buffer and write it in one `write_all`, so a short
-    // write torns within a record boundary rather than between fields.
     let bytes = encode_main_wal_record_frame(frame, WORKLOAD_TERM)?;
     wal.write_all(&bytes)
 }
@@ -140,20 +105,12 @@ fn write_superblock<V: Vfs>(
         committed_lsn,
     }
     .encode();
-    // Do not truncate: each checkpoint overwrites only its own slot and must
-    // preserve the other slot's durable copy.
     let mut file = vfs.open(path, OpenMode::create_keep())?;
     file.seek(SeekFrom::Start(superblock::slot_offset(generation)))?;
     file.write_all(&slot)?;
     file.sync_all()
 }
 
-/// Write the checkpoint manifest atomically: stage into a temp file, fsync it,
-/// rename it over the live manifest, then fsync the directory. This is the
-/// embedded `.rdb` manifest's durability protocol; under [`SimVfs`] it exercises
-/// the partial-rename fault, and a crash must always leave the manifest as the
-/// old value, the new value, or absent — never a fabricated commit ahead of the
-/// WAL.
 fn write_manifest_atomic<V: Vfs>(
     vfs: &V,
     dir: &Path,
@@ -173,11 +130,9 @@ fn write_manifest_atomic<V: Vfs>(
     vfs.sync_dir(dir)
 }
 
-/// Fixed-size manifest record: magic, generation, committed LSN, CRC, padding.
 pub const MANIFEST_BYTES: usize = 32;
 const MANIFEST_MAGIC: &[u8; 8] = b"DSTMNFS1";
 
-/// Encode a checkpoint manifest.
 pub fn encode_manifest(generation: u64, committed_lsn: u64) -> [u8; MANIFEST_BYTES] {
     let mut out = [0u8; MANIFEST_BYTES];
     out[0..8].copy_from_slice(MANIFEST_MAGIC);
@@ -188,8 +143,6 @@ pub fn encode_manifest(generation: u64, committed_lsn: u64) -> [u8; MANIFEST_BYT
     out
 }
 
-/// Decode a manifest, returning `(generation, committed_lsn)` only when the
-/// magic and CRC both match. A torn or absent manifest decodes to `None`.
 pub fn decode_manifest(bytes: &[u8]) -> Option<(u64, u64)> {
     if bytes.len() < 28 || &bytes[0..8] != MANIFEST_MAGIC {
         return None;

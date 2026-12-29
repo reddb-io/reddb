@@ -1,14 +1,3 @@
-//! Chaos test: concurrent writer-lease acquire race
-//! (PLAN.md Phase 5.3 + 8 slice).
-//!
-//! N threads call `try_acquire` for the same database key with the
-//! same backend at roughly the same instant. The lease invariant
-//! says **exactly one** wins; the rest must observe `Held` (or
-//! `LostRace` if their write hit the backend before the holder's
-//! re-read). State after the race must be consistent: a follow-up
-//! `current()` returns one canonical holder + generation, and a
-//! refresh from the winner still works.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -33,7 +22,6 @@ fn n_threads_racing_for_one_lease_yield_exactly_one_winner() {
         let barrier = Arc::clone(&barrier);
         handles.push(thread::spawn(move || {
             let holder_id = format!("writer-{i}");
-            // Synchronize launch to maximize contention pressure.
             barrier.wait();
             store.try_acquire("main", &holder_id, 60_000)
         }));
@@ -71,7 +59,6 @@ fn n_threads_racing_for_one_lease_yield_exactly_one_winner() {
         "every loser must report Held or LostRace"
     );
 
-    // Backend state must reflect the winner consistently.
     let observed = store.current("main").unwrap().expect("lease present");
     assert_eq!(
         Some(observed.holder_id.clone()),

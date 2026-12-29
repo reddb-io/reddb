@@ -1,6 +1,3 @@
-//! Changes of a collection beside writes to it. With two orders of the same
-//! locks, some of these stopped the whole server for good (B-868).
-
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -14,8 +11,6 @@ use reddb_types::Value;
 
 const ROUNDS: u64 = 12;
 
-/// Statements are separated by `;`. The writers start after `before` and don't
-/// stop for `create` and `change`, which run in turn.
 struct Case {
     name: &'static str,
     before: &'static str,
@@ -25,7 +20,6 @@ struct Case {
 }
 
 fn sql(runtime: &RedDBRuntime, text: &str) {
-    // Between a DROP and the next CREATE every write is refused.
     for statement in text.split(';') {
         let _ = runtime.execute_query(statement);
     }
@@ -74,7 +68,6 @@ fn key(runtime: &RedDBRuntime, n: u64) {
         2 => format!("BEGIN;KV PUT d.k{k} = 't';KV PUT d.k{} = 't';COMMIT", k + 1),
         3 => format!("KV INCR d.n{k}"),
         4 => format!("KV DELETE d.k{k}"),
-        // What a PATCH over HTTP does.
         5 => {
             let changed = |_: &Value| Ok::<_, ()>(Value::text("p"));
             let _ = KvAtomicOps::new(runtime).change("d", &format!("k{k}"), changed);
@@ -120,7 +113,6 @@ fn table_and_vacuum(runtime: &RedDBRuntime, n: u64) {
     }
 }
 
-/// HTTP and gRPC delete by number, without the lock that SQL statements take.
 fn delete_by_call(runtime: &RedDBRuntime, n: u64) {
     let Some(rows) = runtime.db().store().get_collection("d") else {
         return;
@@ -159,8 +151,6 @@ fn document_by_call(runtime: &RedDBRuntime, n: u64) {
     });
 }
 
-/// The rows of the view `d`, and those of the table that it reads. No `INSERT`
-/// into `d`: without the view it would create a table with this name.
 fn view(runtime: &RedDBRuntime, n: u64) {
     let id = n % 40;
     match n % 4 {
@@ -174,7 +164,6 @@ fn view(runtime: &RedDBRuntime, n: u64) {
     }
 }
 
-/// The server answers, whatever the order in which the threads arrive.
 fn run(cases: &[Case]) {
     for case in cases {
         let name = case.name;
@@ -212,7 +201,6 @@ fn run(cases: &[Case]) {
         let changes = std::thread::spawn(move || {
             crate::runtime::mvcc::set_current_connection_id(2_000);
             for round in 0..ROUNDS {
-                // Without the collection an INSERT creates it.
                 sql(&runtime, create);
                 std::thread::sleep(Duration::from_millis(30));
                 sql(&runtime, change);
@@ -270,7 +258,6 @@ fn a_table() {
     ]);
 }
 
-/// A `DELETE` with events holds its row locks while an `UPDATE` waits for one.
 #[test]
 fn a_table_with_events() {
     let events = "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT) WITH EVENTS TO q";
@@ -358,8 +345,6 @@ fn keys_nodes_and_vectors() {
     ]);
 }
 
-/// Both writes create their collection. The transaction already holds the
-/// store lock then, and the other one waits for it.
 #[test]
 fn a_transaction_creates_a_collection_beside_another_write() {
     let directory = tempfile::tempdir().expect("directory");
@@ -452,8 +437,6 @@ fn calls_without_sql() {
     ]);
 }
 
-/// The rows of a materialized view go with it, also when a view without rows
-/// takes its name.
 #[test]
 fn a_materialized_view() {
     let case = |name, change| Case {
@@ -476,9 +459,6 @@ fn a_materialized_view() {
     ]);
 }
 
-/// Two clients define the same views while others refresh and read them. The
-/// server stopped when `CREATE VIEW` had the store lock and waited for the
-/// views, and one of the others had the views and waited for the store lock.
 #[test]
 fn views_defined_twice_at_once() {
     const DEFINE: &[&str] = &[
@@ -513,7 +493,6 @@ fn views_defined_twice_at_once() {
             std::thread::spawn(move || {
                 crate::runtime::mvcc::set_current_connection_id(3_000 + client as u64);
                 let (mut done, mut longest) = (0, Duration::ZERO);
-                // Each client starts at another statement.
                 for statement in statements.iter().cycle().skip(client) {
                     let asked = std::time::Instant::now();
                     if asked > end {
@@ -543,8 +522,6 @@ fn views_defined_twice_at_once() {
     }
 }
 
-/// A definition that waits for a long read holds back short reads of the same
-/// table for 0.1 s in each second, and no others.
 #[test]
 fn a_waiting_definition_costs_short_reads_a_tenth() {
     use crate::runtime::lock_manager::LockMode;
@@ -565,8 +542,6 @@ fn a_waiting_definition_costs_short_reads_a_tenth() {
         while runtime.inner.lock_manager.stats().waiting == 0 && !define.is_finished() {
             std::thread::sleep(Duration::from_millis(1));
         }
-        // The definition gives up after 5 s. A read by key takes no lock of its
-        // table, one with a filter does.
         let mut counted = Vec::new();
         for column in ["id", "v"] {
             let waited = runtime.inner.lock_manager.stats().waited;
@@ -592,8 +567,6 @@ fn a_waiting_definition_costs_short_reads_a_tenth() {
         define.join().expect("definition").expect("definition");
         for (column, [same, other], waited, seconds) in counted {
             println!("by {column}: {same} reads of the same table, {other} of another one in 2 s, {waited} held back");
-            // Two seconds touch three of these moments, and each stops the one
-            // reader once. How many reads fit in between depends on the machine.
             assert!(
                 waited <= seconds + 1,
                 "{column}: {waited} reads in {seconds} s"

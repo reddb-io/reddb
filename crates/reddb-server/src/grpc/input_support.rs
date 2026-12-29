@@ -1,7 +1,5 @@
 use super::*;
 
-/// Parse a single JSON-encoded bind value string (e.g. `"42"`, `"\"alice\""`, `"null"`)
-/// into a `Value` for `bind_parameterized_query`.
 pub(crate) fn parse_json_bind_value(s: &str) -> Result<Value, String> {
     let json_val: JsonValue =
         json_from_str(s).map_err(|e| format!("invalid JSON bind value `{s}`: {e}"))?;

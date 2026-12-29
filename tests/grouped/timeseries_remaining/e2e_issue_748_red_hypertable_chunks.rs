@@ -1,24 +1,3 @@
-//! Issue #748 — hypertable + timeseries operational metadata.
-//!
-//! Pins the contract the Red UI maintenance + chart panels depend on:
-//!
-//! 1. `red.hypertable_chunks` exposes per-chunk chunk-shaped columns
-//!    (`hypertable, chunk_start_ms, chunk_end_ms, row_count,
-//!    min_ts_ms, max_ts_ms, sealed, ttl_override_ms,
-//!    effective_ttl_ms, expiry_ms, is_expired, tenant_id`) for each
-//!    hypertable registered with the runtime.
-//! 2. `red.timeseries` is extended with the four maintenance
-//!    indicators (`downsample_policies, continuous_aggregate_count,
-//!    continuous_aggregate_names, last_sweep_ms`). Optional features
-//!    we don't track yet (per-collection sweep time) surface as
-//!    NULL rather than fabricated values — AC #3.
-//! 3. `red.timeseries_writes` buckets the hypertable's data rows by
-//!    1m / 5m / 10m cohort intervals, and accepts `WHERE collection`
-//!    / `WHERE bucket_size_ms` filters. `writes_count` is `NULL`
-//!    today (actual write throughput unavailable until WAL telemetry
-//!    exists), per the thread-discussion decision on this issue —
-//!    event-time row counts must not be labelled as true write rate.
-
 use std::collections::HashSet;
 
 use reddb::runtime::RedDBRuntime;
@@ -93,8 +72,6 @@ fn red_hypertable_chunks_exposes_chunk_shaped_columns_and_ranges() {
         &rt,
         "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '24h'",
     );
-    // Allocate three chunks at hours 0, 1, 2 — `route()` updates the
-    // registry's chunk metadata exactly as the INSERT path would.
     let db = rt.db();
     let reg = db.hypertables();
     reg.route("metrics", 0).expect("route 0");
@@ -121,14 +98,10 @@ fn red_hypertable_chunks_exposes_chunk_shaped_columns_and_ranges() {
 
     for row in &rows {
         assert_eq!(uint(row, "row_count"), 1, "each chunk got one routed ts");
-        // Min/max ts on a single-routed chunk equal that ts.
         assert_eq!(uint(row, "min_ts_ms"), uint(row, "chunk_start_ms"));
         assert_eq!(uint(row, "max_ts_ms"), uint(row, "chunk_start_ms"));
-        // 24h TTL on the hypertable propagates as the effective TTL.
         assert_eq!(uint(row, "effective_ttl_ms"), 24 * HOUR_MS);
-        // No per-chunk override applied at CREATE time.
         assert!(matches!(row.get("ttl_override_ms"), Some(Value::Null)));
-        // expiry = max_ts + effective_ttl.
         let expected_expiry = uint(row, "max_ts_ms") + 24 * HOUR_MS;
         assert_eq!(uint(row, "expiry_ms"), expected_expiry);
     }
@@ -141,7 +114,6 @@ fn red_hypertable_chunks_marks_empty_chunks_with_null_bounds() {
         &rt,
         "CREATE HYPERTABLE empty_ht TIME_COLUMN ts CHUNK_INTERVAL '1h'",
     );
-    // No routes — registry has no chunks at all yet.
     let result = select(
         &rt,
         "SELECT * FROM red.hypertable_chunks WHERE hypertable = 'empty_ht'",
@@ -191,8 +163,6 @@ fn red_timeseries_surfaces_downsample_policies_and_continuous_aggregates() {
         &rt,
         "CREATE TIMESERIES metrics RETENTION 7 d DOWNSAMPLE 1h:5m:avg, 1d:1h:max",
     );
-    // Register two continuous aggregates whose source = metrics, plus
-    // one whose source is unrelated to prove the per-source filter.
     exec(
         &rt,
         "SELECT CA_REGISTER('one_min_load', 'metrics', '1m', 'avg_load', 'avg', 'load') AS ok",
@@ -215,14 +185,12 @@ fn red_timeseries_surfaces_downsample_policies_and_continuous_aggregates() {
         .find(|r| matches!(r.get("name"), Some(Value::Text(t)) if &**t == "metrics"))
         .expect("metrics row");
 
-    // Two declared downsample policies, sorted + comma-joined.
     let policies = match row.get("downsample_policies") {
         Some(Value::Text(t)) => t.to_string(),
         other => panic!("expected text downsample_policies, got {other:?}"),
     };
     assert_eq!(policies, "1d:1h:max,1h:5m:avg");
 
-    // Two CAs target metrics; the third (other_ca) must be excluded.
     assert_eq!(uint(row, "continuous_aggregate_count"), 2);
     let names = match row.get("continuous_aggregate_names") {
         Some(Value::Text(t)) => t.to_string(),
@@ -230,8 +198,6 @@ fn red_timeseries_surfaces_downsample_policies_and_continuous_aggregates() {
     };
     assert_eq!(names, "one_hour_load,one_min_load");
 
-    // Per-collection sweep time isn't tracked yet — explicit NULL,
-    // not a fabricated zero / now() (AC #3).
     assert!(matches!(row.get("last_sweep_ms"), Some(Value::Null)));
 }
 
@@ -264,17 +230,6 @@ fn red_timeseries_writes_buckets_rows_at_canonical_cohort_sizes() {
         &rt,
         "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'",
     );
-    // Insert four rows at known times.
-    //   ts (ns)            ts (ms)   1m bucket   5m bucket   10m bucket
-    //     0                0          0           0           0
-    //     30_000_000_000   30_000     0           0           0
-    //     90_000_000_000   90_000     60_000      60_000      60_000
-    //    400_000_000_000   400_000    360_000     300_000     360_000
-    // (ms=30_000 falls in [0, 60_000) for 1m, in [0, 300_000) for 5m
-    //  and in [0, 600_000) for 10m; ms=90_000 falls in [60_000,
-    //  120_000) for 1m / [0, 300_000) for 5m / [0, 600_000) for 10m;
-    //  ms=400_000 falls in [360_000, 420_000) for 1m, [300_000,
-    //  600_000) for 5m, and [0, 600_000) for 10m.)
     for ts_ns in [0u64, 30_000_000_000, 90_000_000_000, 400_000_000_000] {
         exec(
             &rt,
@@ -282,8 +237,6 @@ fn red_timeseries_writes_buckets_rows_at_canonical_cohort_sizes() {
         );
     }
 
-    // Without filters: rows for all three cohorts, every non-empty
-    // bucket. Pin the contract by counting per-cohort row totals.
     let result = select(&rt, "SELECT * FROM red.timeseries_writes");
     assert_columns(&result.result.columns, &TIMESERIES_WRITES_COLUMNS);
 
@@ -296,19 +249,16 @@ fn red_timeseries_writes_buckets_rows_at_canonical_cohort_sizes() {
         let size = uint(r, "bucket_size_ms");
         let count = uint(r, "events_count");
         *totals_by_cohort.entry(size).or_insert(0) += count;
-        // writes_count must stay NULL (unavailable) — per thread-discussion.
         assert!(
             matches!(r.get("writes_count"), Some(Value::Null)),
             "writes_count must be NULL today, got {:?}",
             r.get("writes_count"),
         );
     }
-    // Every cohort observes all four inserted rows.
     assert_eq!(totals_by_cohort.get(&60_000).copied(), Some(4));
     assert_eq!(totals_by_cohort.get(&300_000).copied(), Some(4));
     assert_eq!(totals_by_cohort.get(&600_000).copied(), Some(4));
 
-    // With WHERE bucket_size_ms = 60_000 we expect 1m buckets only.
     let one_min = select(
         &rt,
         "SELECT * FROM red.timeseries_writes WHERE bucket_size_ms = 60000",
@@ -325,8 +275,6 @@ fn red_timeseries_writes_buckets_rows_at_canonical_cohort_sizes() {
         "WHERE bucket_size_ms = 60000 narrows to that cohort: {bucket_sizes:?}"
     );
 
-    // The 1m cohort should produce three distinct buckets: 0, 60_000,
-    // 360_000 (ms=0 and ms=30_000 collapse into bucket 0).
     let mut one_min_buckets: Vec<(u64, u64)> = one_min
         .result
         .records
@@ -457,9 +405,6 @@ fn red_hypertable_chunks_respects_tenant_scope() {
 #[test]
 fn red_hypertable_chunks_marks_expired_chunks_against_now() {
     let rt = rt();
-    // 1ns TTL means every routed chunk is immediately expired against
-    // current wall-clock time — pins that `is_expired` is computed
-    // dynamically rather than baked at route() time.
     exec(
         &rt,
         "CREATE HYPERTABLE shortlived TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1ms'",

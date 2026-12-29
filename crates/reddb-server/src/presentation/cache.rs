@@ -1,4 +1,3 @@
-//! Shared JSON inputs, limits and result encoding for Blob Cache transports.
 use crate::json::Value as JsonValue;
 use crate::serde_json::JsonDecode;
 use crate::storage::cache::blob::{BlobCachePolicy, L1Admission};
@@ -161,16 +160,13 @@ fn cache_hit_json_at(key: &str, hit: &BlobCacheHit, now_ms: u64) -> JsonValue {
     })
 }
 
-/// Single HTTP GETs can encode directly into the final compact JSON buffer.
 pub(crate) fn cache_hit_body(key: &str, hit: &BlobCacheHit, now_ms: u64) -> String {
-    // Reserve space for the field names, punctuation and four decimal integers.
     let encoded_len = hit.value().len().div_ceil(3) * 4;
     let mut out = String::with_capacity(encoded_len + key.len() + 192);
     write_cache_hit(&mut out, key, hit, now_ms).expect("writing JSON to a String cannot fail");
     out
 }
 
-/// Single HTTP GET misses can encode directly into the final compact JSON buffer.
 pub(crate) fn cache_miss_body(key: &str) -> String {
     let mut out = String::with_capacity(key.len() + 128);
     write_cache_miss(&mut out, key).expect("writing JSON to a String cannot fail");
@@ -185,12 +181,9 @@ pub(crate) fn write_cache_hit(
 ) -> std::fmt::Result {
     use reddb_types::serde_json::{write_quoted_string, write_u64};
 
-    // Reserve for large values in multi-entry batches without reallocating
-    // already-sized single-entry buffers.
     let encoded_len = hit.value().len().div_ceil(3) * 4;
     out.reserve(encoded_len + key.len() + 192);
 
-    // Match the BTreeMap order used by the batch and RPC encoders.
     let [expires_at, ttl_ms, version] = cache_hit_numbers(hit, now_ms);
     out.push_str(r#"{"expires_at_unix_ms":"#);
     expires_at.write_compact_to(out)?;
@@ -203,7 +196,6 @@ pub(crate) fn write_cache_hit(
     out.push_str(r#","ttl_ms":"#);
     ttl_ms.write_compact_to(out)?;
     out.push_str(r#","value":""#);
-    // The standard Base64 alphabet contains no JSON escape characters.
     Base64::Standard.append(hit.value(), out);
     out.push_str(r#"","version":"#);
     version.write_compact_to(out)?;
@@ -214,7 +206,6 @@ pub(crate) fn write_cache_hit(
 pub(crate) fn write_cache_miss(out: &mut String, key: &str) -> std::fmt::Result {
     use reddb_types::serde_json::write_quoted_string;
 
-    // Match the BTreeMap order used by `cache_miss_json`.
     out.push_str(r#"{"expires_at_unix_ms":null,"key":"#);
     write_quoted_string(out, key)?;
     out.push_str(r#","size_bytes":null,"stale":false,"ttl_ms":null,"value":null,"version":null}"#);
@@ -334,7 +325,6 @@ mod tests {
         assert_eq!(miss_allocs.allocs, 1);
         assert_eq!(miss_allocs.allocated_bytes, miss_body.capacity());
 
-        // Mixed hit/miss/stale/duplicate/binary/escaped batch matches JsonValue encoder byte-for-byte.
         let batch_items: Vec<(&str, Option<BlobCacheHit>)> = vec![
             (
                 "k0",
@@ -401,7 +391,6 @@ mod tests {
         direct_batch.push_str("]}");
         assert_eq!(direct_batch, expected_batch);
 
-        // 32 x 64 B batch writes directly into a single response buffer allocation.
         let keys_32: Vec<String> = (0..32).map(|i| format!("item:{i:04}")).collect();
         let hit_64 = BlobCacheHit::new(Arc::from([0xABu8; 64]), None, Some(42), Some(now + 5_000));
         let (buf_32, allocs_32) = measure_allocations(|| {

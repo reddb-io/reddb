@@ -1,13 +1,3 @@
-//! Regression for #2376: concurrent DDL corrupted the system B-trees
-//! (`red.control_events`, `red_index_registry`, `red_stats`) and left
-//! every later CREATE/ALTER TABLE failing.
-//!
-//! Several workers replay the same idempotent migration at once, the
-//! shape that broke the engine in the field: all CREATE TABLEs, then
-//! ALTER TABLE ADD COLUMN, then the indexes. Afterwards new DDL must
-//! still work, and the database must reopen with its rows readable and
-//! DDL still working.
-
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 
@@ -19,9 +9,6 @@ const ALTER_COUNT: usize = 17;
 const WORKER_COUNT: usize = 4;
 const ROUND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// The server's `operational-directory` packaging: a paged store whose
-/// collections (system ones included) live in pager B-trees. The default
-/// embedded single-file packaging has no pager and never raced.
 fn open_paged(path: &Path) -> RedDBRuntime {
     let profile = StorageProfileSelection {
         deploy_profile: DeployProfile::Embedded,
@@ -57,9 +44,6 @@ fn migration() -> Vec<String> {
     statements
 }
 
-/// Replays the migration from `WORKER_COUNT` threads at once and returns
-/// every error that is not the expected idempotency outcome of a racing
-/// `ALTER TABLE ... ADD COLUMN` (only one worker can add column `d`).
 fn replay_concurrently(runtime: &RedDBRuntime) -> Vec<String> {
     let statements = Arc::new(migration());
     let barrier = Arc::new(Barrier::new(WORKER_COUNT));
@@ -144,8 +128,6 @@ fn replay_round(round: u32) {
         runtime.checkpoint().expect("checkpoint after race");
     }
 
-    // Recovery: the file written under concurrent DDL must reopen with
-    // healthy system trees, its rows readable and DDL still working.
     let runtime = open_paged(&db_path);
     assert_rows_intact(&runtime, &format!("round {round} after reopen"));
     assert_ddl_and_reads_work(&runtime, "f", &format!("round {round} after reopen"));
@@ -153,9 +135,6 @@ fn replay_round(round: u32) {
 
 #[test]
 fn concurrent_migration_replay_keeps_system_trees_and_ddl_healthy() {
-    // The round watchdog bounds the whole replay, including catalog waits.
-    // Only this child gets that budget. The separate timeout test below
-    // exercises the normal lock deadline and checks that rejection is atomic.
     const KEY: &str = "REDDB_CONCURRENCY_LOCKING_DEADLOCK_TIMEOUT_MS";
     let budget = ROUND_DEADLINE.as_millis().to_string();
     if std::env::var(KEY).as_ref() != Ok(&budget) {
@@ -172,9 +151,6 @@ fn concurrent_migration_replay_keeps_system_trees_and_ddl_healthy() {
         );
         return;
     }
-    // Two rounds make the regression near-certain to surface. A torn tree
-    // can also send the rebuild into an endless leaf walk (the server
-    // "wedge" in #2376), so each round runs under a watchdog.
     for round in 0..2 {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -184,7 +160,6 @@ fn concurrent_migration_replay_keeps_system_trees_and_ddl_healthy() {
         match done_rx.recv_timeout(ROUND_DEADLINE) {
             Ok(()) => worker.join().expect("round thread"),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                // The round panicked: surface its assertion message.
                 if let Err(panic) = worker.join() {
                     std::panic::resume_unwind(panic);
                 }
@@ -308,8 +283,6 @@ fn create_if_not_exists_does_not_block_on_active_dml() {
         .recv_timeout(Duration::from_secs(5))
         .expect("blocker acquired locks");
 
-    // Existing objects must short-circuit without taking ddl_fence, Collection(X),
-    // or Catalog(X).
     for sql in [
         "CREATE TABLE IF NOT EXISTS busy_table (id TEXT, payload TEXT)",
         "CREATE UNIQUE INDEX IF NOT EXISTS busy_table_id ON busy_table (id)",
@@ -330,7 +303,6 @@ fn create_if_not_exists_does_not_block_on_active_dml() {
         );
     }
 
-    // Validation and write-gate errors must still fire on the fast path.
     assert!(
         runtime
             .execute_query("CREATE TABLE IF NOT EXISTS busy_table (id NOT_A_REAL_TYPE)")

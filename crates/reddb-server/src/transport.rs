@@ -1,9 +1,3 @@
-//! Transport listener descriptors and readiness state.
-//!
-//! These contracts are shared by process bootstrap and the HTTP health
-//! surface. They intentionally live outside both so neither layer imports
-//! the other's implementation details.
-
 pub(crate) mod execution_admission;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod ingress_connection;
@@ -20,16 +14,12 @@ pub use schema_l2_cache::{SchemaL2CacheStats, SharedSchemaL2Cache, DEFAULT_SCHEM
 
 pub(crate) use reddb_wire::grpc_max_message_bytes;
 
-/// Kept free in every WAL stream message for its own fields.
 const WAL_STREAM_ENVELOPE_RESERVE: usize = 64 * 1024;
 
-/// Bytes one WAL stream message can use for replication records.
 pub(crate) fn grpc_wal_stream_budget() -> usize {
     grpc_max_message_bytes().saturating_sub(WAL_STREAM_ENVELOPE_RESERVE)
 }
 
-/// Largest serialized entity a primary accepts. The rest of the budget is for
-/// what its replication record adds: names, metadata and the previous key.
 pub(crate) fn max_replicated_entity_bytes() -> usize {
     let budget = grpc_wal_stream_budget();
     budget - budget / 16
@@ -62,14 +52,9 @@ impl TransportKind {
     }
 }
 
-/// What a listener's exit means for the node that hosts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportRole {
-    /// The shape's own transport. Losing its bind ends the boot and its
-    /// accept loop returning ends the process.
     Primary,
-    /// A listener attached to another shape's node. It is spawned and
-    /// forgotten: its exit is logged and the node keeps serving.
     Secondary,
 }
 
@@ -162,9 +147,6 @@ impl TransportReadiness {
     }
 }
 
-/// Whether `bind_addr` ("host:port", "[v6]:port" or "localhost:port")
-/// names a loopback host. Shared by the PG-wire trust-auth rule and the
-/// plaintext-listener warning at boot.
 pub(crate) fn is_loopback_bind(bind_addr: &str) -> bool {
     let host = bind_addr
         .rsplit_once(':')

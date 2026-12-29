@@ -1,20 +1,3 @@
-// Issue #751 — JSON patch and path helpers for document and KV editors.
-//
-// Pins the structured patch contract that Red UI relies on so it can validate
-// nested edits before mutation, set/delete nested paths in both document rows
-// and JSON-shaped KV values, and surface uniform structured errors with a
-// JSON Pointer location for the failing operation.
-//
-// Acceptance bullets (issue #751):
-//   1. Validate JSON patch / path edits before mutation with structured
-//      errors that carry a pointer-like location.
-//   2. Set and delete nested document paths through a documented contract.
-//   3. Set and delete nested JSON KV value paths when the stored value is
-//      JSON-compatible.
-//   4. Invalid paths, non-JSON values, type conflicts, and authorization
-//      failures produce structured UI-safe errors.
-//   5. Tests cover document and KV happy paths plus validation failures.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -110,9 +93,6 @@ fn fetch_document_body(addr: &str, collection: &str, id: u64) -> JsonValue {
     fetched["data"]["named"]["body"].clone()
 }
 
-// Acceptance 1 — dry_run validates a well-formed patch without mutating the
-// document. The response advertises `ok:true`, `dry_run:true`, and the count
-// of validated operations so Red UI can render a preview confidently.
 #[test]
 fn document_patch_dry_run_validates_without_mutation() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -143,9 +123,6 @@ fn document_patch_dry_run_validates_without_mutation() {
     );
 }
 
-// Acceptance 1 + 4 — a malformed operation surfaces a structured error
-// envelope with the op_index, a JSON Pointer-shaped `pointer`, and a stable
-// `code` Red UI can branch on.
 #[test]
 fn document_patch_invalid_path_returns_structured_error_with_pointer() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -172,9 +149,6 @@ fn document_patch_invalid_path_returns_structured_error_with_pointer() {
     );
 }
 
-// Acceptance 2 — set and unset on nested document paths work through the
-// documented PATCH contract. Set creates intermediates; unset removes the
-// target leaf and leaves siblings untouched.
 #[test]
 fn document_patch_set_then_unset_nested_path() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -222,13 +196,10 @@ fn document_patch_set_then_unset_nested_path() {
     );
 }
 
-// Acceptance 3 — KV nested set updates a JSON-shaped value without
-// rewriting the whole blob. Original siblings survive.
 #[test]
 fn kv_patch_set_nested_path_preserves_siblings() {
     let (_db, _rt, addr) = spawn_http_server();
     ddl(&addr, "CREATE KV issue751_kv");
-    // Seed a JSON object: the HTTP PUT path stores object payloads as JSON.
     let (status, _) = http_request(
         &addr,
         "PUT",
@@ -254,7 +225,6 @@ fn kv_patch_set_nested_path_preserves_siblings() {
     assert_eq!(value["prefs"]["theme"], json!("dark"));
     assert_eq!(value["prefs"]["lang"], json!("en"));
 
-    // GET should reflect the patched value.
     let (status, got) = http_request(
         &addr,
         "GET",
@@ -265,7 +235,6 @@ fn kv_patch_set_nested_path_preserves_siblings() {
     assert_eq!(got["value"]["prefs"]["lang"], json!("en"));
 }
 
-// Acceptance 3 — KV nested unset removes a leaf without touching siblings.
 #[test]
 fn kv_patch_unset_nested_path_removes_leaf() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -291,9 +260,6 @@ fn kv_patch_unset_nested_path_removes_leaf() {
     assert!(body["value"].get("a").is_none(), "{body}");
 }
 
-// Acceptance 4 — KV patch on a non-JSON-compatible value (a stored integer)
-// returns a structured `KV_VALUE_NOT_JSON` error rather than silently
-// replacing the whole value.
 #[test]
 fn kv_patch_rejects_non_json_value_with_structured_error() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -319,9 +285,6 @@ fn kv_patch_rejects_non_json_value_with_structured_error() {
     assert_eq!(body["code"], json!("KV_VALUE_NOT_JSON"));
 }
 
-// Acceptance 4 — KV patch against a missing key returns a structured
-// `KV_KEY_NOT_FOUND` 404 (not a generic 400) so Red UI can route to a
-// distinct empty-state.
 #[test]
 fn kv_patch_missing_key_returns_structured_not_found() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -339,7 +302,6 @@ fn kv_patch_missing_key_returns_structured_not_found() {
     assert_eq!(body["code"], json!("KV_KEY_NOT_FOUND"));
 }
 
-// Acceptance 1 — KV dry_run validates without mutation.
 #[test]
 fn kv_patch_dry_run_validates_without_mutation() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -364,7 +326,6 @@ fn kv_patch_dry_run_validates_without_mutation() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["dry_run"], json!(true));
 
-    // Original value must survive the dry_run.
     let (_, got) = http_request(&addr, "GET", "/collections/issue751_kv_dry/kvs/cfg", None);
     assert_eq!(got["value"]["theme"], json!("dark"));
 }

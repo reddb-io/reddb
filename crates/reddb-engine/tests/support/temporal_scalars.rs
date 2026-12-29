@@ -1,4 +1,3 @@
-//! Canonical time conversion and overflow boundaries in native and WASM.
 use reddb_engine::query::runtime::temporal::*;
 use reddb_types::Value;
 

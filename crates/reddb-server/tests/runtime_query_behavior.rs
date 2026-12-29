@@ -324,7 +324,6 @@ fn inner_join_on_applies_every_condition() {
         ("p.id = 2 AND t.owner = p.id", "t2 t3"),
         ("(t.owner = p.id AND p.id = 2)", "t2 t3"),
         ("t.id = t.owner AND t.owner = p.id", "t1 t2"),
-        // No condition compares the two tables, so every pair is tested.
         ("p.id = 2", "t1 t2 t3 t4"),
         ("t.id = t.owner", "t1 t1 t1 t2 t2 t2"),
         ("1 = 1", "t1 t1 t1 t2 t2 t2 t3 t3 t3 t4 t4 t4"),
@@ -368,7 +367,6 @@ fn inner_join_on_applies_every_condition() {
     assert_eq!(text_at(&result, 0, "name"), "bob");
     assert_eq!(uint_at(&result, 0, "n"), 2);
 
-    // Writes that read a join, or have conditions of their own.
     let left_after = |statement: &str| {
         rt.execute_query(statement)
             .unwrap_or_else(|error| panic!("{statement}: {error}"));
@@ -744,9 +742,6 @@ fn current_time_bare_builtins_are_single_row_scalars_and_work_in_expressions() {
     assert_eq!(time.as_bytes()[2], b':');
     assert_eq!(time.as_bytes()[5], b':');
 
-    // `created_at` is a reserved system-envelope field (ADR 0057) unless the
-    // table opts into managed timestamps; this test only needs an ordinary
-    // timestamp column to exercise CURRENT_TIMESTAMP, so use a non-reserved name.
     rt.execute_query("CREATE TABLE time_t (recorded_at TIMESTAMP_MS, name TEXT)")
         .expect("create time_t");
     rt.execute_query("INSERT INTO time_t (recorded_at, name) VALUES (32503680000000, 'future')")
@@ -993,8 +988,6 @@ fn secret_reference_masks_projection_and_updates_vault_value() {
     drop(rt);
 }
 
-// ── Issue #299 conformance: queue full → DLQ routing ─────────────────────────
-
 #[test]
 fn event_routes_to_outbox_dlq_when_target_queue_full() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
@@ -1003,15 +996,12 @@ fn event_routes_to_outbox_dlq_when_target_queue_full() {
     rt.execute_query("CREATE TABLE users (id INT, name TEXT) WITH EVENTS TO user_events")
         .expect("create table with events");
 
-    // First insert fills the queue (max_size=1).
     rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'Alice')")
         .expect("first insert");
 
-    // Second insert should overflow and route to DLQ.
     rt.execute_query("INSERT INTO users (id, name) VALUES (2, 'Bob')")
         .expect("second insert");
 
-    // DLQ must exist and hold the overflow event.
     let dlq_result = rt
         .execute_query("QUEUE LEN user_events_outbox_dlq")
         .expect("DLQ is queryable");
@@ -1027,8 +1017,6 @@ fn event_routes_to_outbox_dlq_when_target_queue_full() {
 
 #[test]
 fn target_queue_stays_at_max_size_on_overflow() {
-    // Verifies the drain retry path: the original queue is not written past
-    // its max_size — overflow goes to DLQ instead.
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("CREATE QUEUE orders_events MAX_SIZE 1")
         .expect("create queue");
@@ -1042,7 +1030,6 @@ fn target_queue_stays_at_max_size_on_overflow() {
     rt.execute_query("INSERT INTO orders (id) VALUES (3)")
         .expect("third insert");
 
-    // Original queue must not exceed max_size.
     let q_result = rt
         .execute_query("QUEUE LEN orders_events")
         .expect("queue is queryable");
@@ -1055,7 +1042,6 @@ fn target_queue_stays_at_max_size_on_overflow() {
         "target queue must not exceed max_size; overflow routed to DLQ"
     );
 
-    // DLQ must have the 2 overflow events.
     let dlq_result = rt
         .execute_query("QUEUE LEN orders_events_outbox_dlq")
         .expect("DLQ is queryable");
@@ -1068,7 +1054,6 @@ fn target_queue_stays_at_max_size_on_overflow() {
 
 #[test]
 fn dlq_is_auto_created_on_first_overflow() {
-    // Verifies DLQ auto-creation — no explicit CREATE QUEUE for the DLQ.
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("CREATE QUEUE logs_events MAX_SIZE 1")
         .expect("create queue");
@@ -1080,7 +1065,6 @@ fn dlq_is_auto_created_on_first_overflow() {
     rt.execute_query("INSERT INTO logs (msg) VALUES ('second')")
         .expect("second insert → DLQ");
 
-    // DLQ was never explicitly created but must exist now.
     let dlq_check = rt.execute_query("QUEUE LEN logs_events_outbox_dlq");
     assert!(
         dlq_check.is_ok(),
@@ -1093,8 +1077,6 @@ fn dlq_is_auto_created_on_first_overflow() {
     };
     assert_eq!(dlq_len, 1, "one event in auto-created DLQ");
 }
-
-// ── Issue #414: SELECT row-projection must surface graph entities ────────────
 
 #[test]
 fn select_star_returns_graph_entities_inserted_into_collection() {
@@ -1146,9 +1128,6 @@ fn select_star_returns_graph_entities_inserted_into_collection() {
         Some(Value::Text(value)) => assert_eq!(value.as_ref(), "rescues"),
         other => panic!("expected edge label text, got {other:?}"),
     }
-    // #1369 — edges surface their endpoints as canonical rid references
-    // (`from_rid`/`to_rid`), not raw `from`/`to`, keeping the public graph
-    // envelope rid-based.
     assert!(edge.get("from_rid").is_some(), "edge exposes from_rid");
     assert!(edge.get("to_rid").is_some(), "edge exposes to_rid");
     assert!(edge.get("from").is_none(), "edge must not expose raw from");
@@ -1243,7 +1222,6 @@ fn show_collections_reports_declared_models_for_probabilistic_collections() {
              )",
         )
         .expect("show collections");
-    // ADR 0087: standalone probabilistic structures live in `red.sketches`, not `SHOW COLLECTIONS`.
     assert_eq!(rows.result.len(), 6);
 
     for (name, model) in [
@@ -1467,11 +1445,6 @@ fn vector_turbo_collection_searches_with_inner_product_and_cosine() {
     rt.execute_query("CREATE COLLECTION turbo_ip KIND vector.turbo DIM 2 METRIC IP")
         .expect("create vector.turbo collection");
 
-    // Distinct enough angles to survive TurboQuant's 4-bit
-    // quantization: "unit" hugs the X-axis (cosine ≈ 1, small IP),
-    // "wide" sits at 45° with a much larger norm (cosine ≈ 0.707,
-    // big IP), "orthogonal" is on the Y-axis. Under IP the longer
-    // 45° vector wins; under cosine the X-aligned vector wins.
     for (name, x, y) in [
         ("wide", 3.0, 3.0),
         ("unit", 1.0, 0.0),
@@ -1529,13 +1502,6 @@ fn vector_turbo_collection_reopens_without_tv_snapshot() {
     assert!(!path.with_extension("tv").exists());
 }
 
-/// Acceptance check for issue #693 — `vector.turbo` SEARCH must
-/// agree with the scalar oracle (`TurboQuantIndex::search` is the
-/// reference implementation; the runtime SEARCH path goes through
-/// the same scorer via `select_scorer()`). We insert N vectors,
-/// run a query through the SQL surface, recompute the expected
-/// top-k ranking through `TurboQuantIndex` directly with the same
-/// codec seed, and assert order + score agreement.
 #[test]
 fn vector_turbo_search_matches_scalar_oracle_top_k() {
     use reddb_server::runtime::vector_turbo_kind::TURBO_CODEC_SEED;
@@ -1547,11 +1513,6 @@ fn vector_turbo_search_matches_scalar_oracle_top_k() {
     rt.execute_query("CREATE COLLECTION turbo_oracle KIND vector.turbo DIM 8 METRIC cosine")
         .expect("create vector.turbo collection");
 
-    // 32 vectors with deliberately distinct directions so the
-    // 4-bit quantization preserves the top-k ranking against the
-    // FP32 oracle. Each vector lives mostly along one axis with a
-    // small jitter on a second axis — that's plenty of angular
-    // separation for the 8-dim codec.
     let mut dataset: Vec<Vec<f32>> = Vec::with_capacity(32);
     for i in 0..32u32 {
         let axis = (i as usize) % 8;
@@ -1572,8 +1533,6 @@ fn vector_turbo_search_matches_scalar_oracle_top_k() {
         .unwrap_or_else(|err| panic!("insert v{i}: {err:?}"));
     }
 
-    // Query aligned with axis 3 — vectors 3, 11, 19, 27 are the
-    // axis-3 cohort and should occupy the top 4 by cosine.
     let query_vec = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
     let query_lit = query_vec
         .iter()
@@ -1587,10 +1546,6 @@ fn vector_turbo_search_matches_scalar_oracle_top_k() {
         .expect("turbo search");
     assert_eq!(runtime_result.result.len(), 4);
 
-    // Rebuild the same index through TurboQuantIndex with the
-    // canonical codec seed and compare top-k ordering. This is the
-    // scalar-oracle assertion: same dataset → same ordering, no
-    // matter which scorer kernel `select_scorer()` picks at runtime.
     let mut oracle = TurboQuantIndex::new(8, TURBO_CODEC_SEED);
     for (i, vector) in dataset.iter().enumerate() {
         oracle.insert(EntityId::new((i + 1) as u64), vector.clone());
@@ -1614,8 +1569,6 @@ fn vector_turbo_search_matches_scalar_oracle_top_k() {
 #[test]
 fn create_document_creates_a_usable_document_collection() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    // #1364 — CREATE DOCUMENT is supported: it provisions a document-model
-    // collection that accepts DOCUMENT inserts and is queryable end-to-end.
     rt.execute_query("CREATE DOCUMENT docs")
         .expect("CREATE DOCUMENT provisions a document collection");
     rt.execute_query("INSERT INTO docs DOCUMENT VALUES ({\"title\":\"one\"})")
@@ -1747,8 +1700,6 @@ fn aggregate_function_keywords_can_all_be_user_column_names() {
         12.0
     );
 }
-
-// ── Issue #416: GRAPH algorithms must resolve labels to ids ─────────────────
 
 #[test]
 fn graph_traverse_resolves_label_to_node_id() {
@@ -1994,8 +1945,6 @@ fn grimms_showcase_graph_commands_resolve_labels() {
     assert_eq!(centrality.result.len(), 2);
 }
 
-// ── Issue #420: EDGE insert accepts node labels in from/to ─────────────────
-
 fn first_text(rec_field: Option<&Value>) -> String {
     match rec_field {
         Some(Value::Text(s)) => s.as_ref().to_string(),
@@ -2014,7 +1963,6 @@ fn edge_insert_resolves_labels_in_from_to() {
     rt.execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', 'bob')")
         .expect("edge by label must succeed");
 
-    // Verify edge is reachable via TRAVERSE
     let res = rt
         .execute_query("GRAPH TRAVERSE 'alice'")
         .expect("traverse from alice");
@@ -2079,7 +2027,6 @@ fn edge_insert_still_accepts_numeric_ids() {
         .expect("alice");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
         .expect("bob");
-    // First user entity id is 102 (#421). Use TRAVERSE to discover ids.
     let res = rt
         .execute_query("GRAPH TRAVERSE 'alice'")
         .expect("traverse");
@@ -2110,7 +2057,6 @@ fn edge_insert_mixed_label_and_id() {
         Some(Value::Text(s)) => s.as_ref().parse().expect("numeric"),
         other => panic!("{other:?}"),
     };
-    // label for `from`, numeric for `to`
     rt.execute_query(&format!(
         "INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', {bid})"
     ))
@@ -2154,8 +2100,6 @@ fn edge_insert_unknown_label_errors() {
     );
 }
 
-// ── Issue #415: MATCH WHERE / RETURN n.foo on single-node patterns ──────────
-
 #[test]
 fn match_where_filters_nodes_by_label_property() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
@@ -2184,7 +2128,6 @@ fn match_where_filters_nodes_by_label_property() {
 fn match_where_gives_the_same_answer_on_every_run() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     for sql in [
-        // The result cache would repeat the first answer.
         "SET CONFIG runtime.result_cache.enabled = false",
         "INSERT INTO people NODE (label, name, age) VALUES ('p1', 'Zeca', 10)",
         "INSERT INTO people NODE (label, name, age) VALUES ('p2', 'Zelia', 20)",
@@ -2195,7 +2138,6 @@ fn match_where_gives_the_same_answer_on_every_run() {
     }
 
     for (condition, expected) in [
-        // Text conditions, twice in the same form with another value.
         ("n.name STARTS WITH 'Ze'", vec!["Zeca", "Zelia"]),
         ("n.name STARTS WITH 'An'", vec!["Ana"]),
         ("n.name ENDS WITH 'ca'", vec!["Zeca"]),
@@ -2205,7 +2147,6 @@ fn match_where_gives_the_same_answer_on_every_run() {
         ("n.age > 15 AND n.name STARTS WITH 'Ze'", vec!["Zelia"]),
         ("n.name STARTS WITH 'An' OR n.age = 10", vec!["Ana", "Zeca"]),
         ("n.age BETWEEN 15 AND 35", vec!["Ana", "Zelia"]),
-        // Expressions.
         ("LOWER(n.name) = 'zeca'", vec!["Zeca"]),
         ("NOT LOWER(n.name) = 'zeca'", vec!["Ana", "Bia", "Zelia"]),
         ("LENGTH(n.name) > 3", vec!["Zeca", "Zelia"]),
@@ -2213,7 +2154,6 @@ fn match_where_gives_the_same_answer_on_every_run() {
         ("n.name || 'x' = 'Anax'", vec!["Ana"]),
         ("10 = n.age", vec!["Zeca"]),
         ("n.age + 1 > 20", vec!["Ana", "Zelia"]),
-        // Without an age the condition is unknown, also after NOT.
         ("NOT n.age + 1 > 20", vec!["Zeca"]),
         ("COALESCE(n.age, 0) = 0", vec!["Bia"]),
         ("n.age IS DISTINCT FROM 10", vec!["Ana", "Bia", "Zelia"]),
@@ -2295,8 +2235,6 @@ fn match_return_whole_node_surfaces_property_bag() {
         .execute_query("MATCH (n) WHERE n.label = 'cinderella' RETURN n")
         .expect("MATCH RETURN n executes");
     assert_eq!(res.result.len(), 1);
-    // The whole-entity projection should populate at least the node's
-    // user-supplied properties as record fields.
     let rec = &res.result.records[0];
     let name = rec
         .get("n.name")
@@ -2462,8 +2400,6 @@ fn match_limit_caps_edge_expansion_rows() {
         .expect("MATCH edge LIMIT executes");
     assert_eq!(res.result.len(), 1, "LIMIT 1 must cap edge MATCH rows");
 }
-
-// ── Issue #419: INSERT surfaces the engine-assigned entity id ───────────────
 
 fn u64_at(result: &RuntimeQueryResult, row: usize, column: &str) -> u64 {
     match result.result.records[row].get(column) {
@@ -2705,7 +2641,6 @@ fn document_upserts_are_stored_after_earlier_updates() {
         assert_eq!(visits(&runtime), expected);
     }
 
-    // An update can free the key for another document.
     let rename = "UPDATE profiles SET email = 'grace' WHERE email = 'ada'";
     assert_eq!(affected(&runtime, rename), 1);
     assert_eq!(affected(&runtime, visit), 1);
@@ -2743,7 +2678,6 @@ fn concurrent_document_upserts_are_all_stored() {
                           ON CONFLICT (email) DO UPDATE SET visits = visits + EXCLUDED.visits",
                     ) {
                         Ok(result) => return assert_eq!(result.affected_rows, 1),
-                        // The server asks to retry the statement.
                         Err(error) if error.to_string().contains("serialization conflict") => {
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
@@ -3558,18 +3492,6 @@ fn insert_multi_row_edge_failure_is_atomic() {
     assert_eq!(edge_count, 0, "failed batch must leave no graph edges");
 }
 
-// ── Issue #421: first user-inserted entity id is documented & pinned ────────
-//
-// Ids `1..FIRST_USER_ENTITY_ID` are reserved for internal collection-descriptor
-// and config-default entities seeded at boot; the engine bumps the allocator up
-// to `FIRST_USER_ENTITY_ID` after seeding so the first user INSERT always gets
-// that id — stable regardless of how many config defaults the build ships
-// (#1369; previously the offset drifted up by one per config default). The
-// offset is part of the documented contract in `docs/legacy/data-models/graphs.md` and
-// `docs/legacy/engine/file-format.md`. If you change `FIRST_USER_ENTITY_ID`, update the
-// docs in the same commit — the number IS the contract for users computing ids
-// off-thread.
-
 #[test]
 fn first_user_entity_id_is_the_reserved_floor() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
@@ -3609,8 +3531,6 @@ fn first_file_backed_user_entity_id_is_the_reserved_floor() {
         "first file-backed user-inserted entity id must match FIRST_USER_ENTITY_ID (1024)"
     );
 }
-
-// ── Issue #423: GRAPH PROPERTIES '<id-or-label>' per-node lookup ────────────
 
 #[test]
 fn graph_properties_no_arg_returns_graph_wide_stats() {
@@ -3695,8 +3615,6 @@ fn graph_properties_ambiguous_label_errors() {
     );
 }
 
-// ── Issue #422 tracer: GRAPH CENTRALITY LIMIT N ─────────────────────────────
-
 fn seed_centrality_graph(rt: &RedDBRuntime, n: usize) {
     for i in 0..n {
         rt.execute_query(&format!(
@@ -3704,7 +3622,6 @@ fn seed_centrality_graph(rt: &RedDBRuntime, n: usize) {
         ))
         .unwrap_or_else(|e| panic!("seed node {i}: {e}"));
     }
-    // Build a hub-and-spoke so degrees differ — n0 connects to every other node.
     for i in 1..n {
         rt.execute_query(&format!(
             "INSERT INTO net EDGE (label, from, to) VALUES ('e', 'n0', 'n{i}')"
@@ -3739,8 +3656,6 @@ fn graph_centrality_limit_zero_returns_no_rows() {
 
 #[test]
 fn graph_centrality_without_limit_uses_implicit_top_100() {
-    // Sanity: omitted LIMIT keeps the historical implicit cap (verified by
-    // simply executing and producing rows; cap exercised in scale tests).
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     seed_centrality_graph(&rt, 4);
     let res = rt
@@ -3770,8 +3685,6 @@ fn graph_centrality_limit_combined_with_algorithm() {
         "ALGORITHM pagerank LIMIT 2 must cap output rows"
     );
 }
-
-// ── Issue #422 slice: GRAPH COMPONENTS LIMIT N ─────────────────────────────
 
 fn seed_components_graph(rt: &RedDBRuntime) {
     for label in ["a1", "a2", "a3", "b1", "b2", "c1"] {
@@ -3834,7 +3747,6 @@ fn graph_community_return_assignments_emits_per_node_rows() {
     let res = rt
         .execute_query("GRAPH COMMUNITY ALGORITHM louvain RETURN ASSIGNMENTS")
         .expect("community RETURN ASSIGNMENTS parses+executes");
-    // Per-node shape: node_id + community_id, not the aggregate community_id+size.
     assert_eq!(
         res.result.columns,
         vec!["node_id".to_string(), "community_id".to_string()],
@@ -3856,7 +3768,6 @@ fn graph_community_return_assignments_emits_per_node_rows() {
             "every assignment row carries a community_id"
         );
     }
-    // node_id is unique per row (one assignment per node)
     let mut ids: Vec<_> = res
         .result
         .records
@@ -3903,9 +3814,6 @@ fn graph_shortest_path_limit_zero_returns_no_rows() {
     assert_eq!(res.result.records.len(), 0, "LIMIT 0 returns zero rows");
 }
 
-/// A declared column has a position, but only table rows are stored by position.
-/// Nodes and edges keep the value under its name, and a condition used to read it
-/// as NULL: at once for the first added column, after a restart for all of them.
 #[test]
 fn conditions_on_added_columns_work_for_every_kind_of_data() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -3961,7 +3869,6 @@ fn conditions_on_added_columns_work_for_every_kind_of_data() {
     };
 
     let edge = format!("'e', {}, {}, ", ends[0], ends[1]);
-    // How to insert each kind, and the UPDATE when the kind allows one.
     let kinds = [
         ("nodes", "NODE (label, ", "'n', ", Some("nodes NODES")),
         (
@@ -4010,7 +3917,7 @@ fn conditions_on_added_columns_work_for_every_kind_of_data() {
             ] {
                 assert_eq!(marks(name, &condition), expected, "{name}: {condition}");
                 let Some(update) = update else {
-                    continue; // append-only
+                    continue;
                 };
                 let others: Vec<_> = ["a", "b", "c"]
                     .into_iter()
@@ -4038,7 +3945,6 @@ fn conditions_on_added_columns_work_for_every_kind_of_data() {
         }
     }
 
-    // A vector stores only its content, which is right with or without a position.
     let found = run("SELECT content FROM content_vectors WHERE content = 'a'");
     assert_eq!(found.result.records.len(), 1);
     assert_eq!(
@@ -4050,7 +3956,6 @@ fn conditions_on_added_columns_work_for_every_kind_of_data() {
     assert_eq!(text_at(&left, 0, "content"), "b");
 }
 
-/// `c1` used to mean the second value of a row, whatever its column is called.
 #[test]
 fn columns_named_like_a_position_are_read_by_their_name() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
@@ -4158,14 +4063,9 @@ fn columns_named_like_a_position_are_read_by_their_name() {
     }
 }
 
-// ── H3 spatial scalar functions (PRD #1574 slice 1, #1575) ──────────
-
 #[test]
 fn h3_index_encodes_paris_to_known_cell() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    // Paris (Notre-Dame) at resolution 9. The expected cell id is the
-    // value h3o produces for these coordinates — pinned here so a codec
-    // change is caught.
     let res = rt
         .execute_query("SELECT h3_index(48.8566, 2.3522, 9) AS cell")
         .expect("h3_index executes");
@@ -4258,7 +4158,6 @@ fn a_write_that_compares_with_null_changes_nothing() {
         .expect_err("NULL in the text");
     assert!(error.to_string().contains("use IS NULL or IS NOT NULL"));
 
-    // These match no row, as in standard SQL, so they still run.
     for sql in [
         "DELETE FROM stock WHERE n > $1",
         "DELETE FROM stock WHERE n NOT IN (10, $1)",
@@ -4270,7 +4169,6 @@ fn a_write_that_compares_with_null_changes_nothing() {
         assert_eq!(rows(), before, "{sql}");
     }
 
-    // With a value the same statements work as before.
     let result = rt
         .execute_query_with_params("DELETE FROM stock WHERE n <> $1", &[Value::Integer(10)])
         .expect("delete with a value");
@@ -4279,11 +4177,8 @@ fn a_write_that_compares_with_null_changes_nothing() {
     assert!(rows().iter().all(|(id, _)| *id != 2));
 }
 
-/// Dates, decimals and money were compared as text, where `9` comes after
-/// `100` and every day of the 1700000000s before `2025` (B-402).
 #[test]
 fn a_column_compares_by_the_meaning_of_its_type() {
-    // The type, five values in order, and spellings of the third.
     let types: &[(&str, [&str; 5], &[&str])] = &[
         (
             "DECIMAL",
@@ -4481,7 +4376,6 @@ fn a_column_compares_by_the_meaning_of_its_type() {
         let hit = format!("SELECT id FROM {t} WHERE hit = 3 ORDER BY id");
         assert_eq!(ids(&run(&rt, &hit)), [0, 1], "{kind}: ON CONFLICT WHERE");
 
-        // The value arrives as text from a driver.
         let text = Value::text(middle.trim_matches('\''));
         for (condition, expected) in [("v < $1", vec![0, 1]), ("NOT (v < $1)", vec![2, 3, 4])] {
             let result = rt
@@ -4498,7 +4392,6 @@ fn a_column_compares_by_the_meaning_of_its_type() {
         assert_eq!(result.affected_rows, 2, "{kind}: DELETE with $1");
     }
 
-    // The same reads with an index, and again after a restart.
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join("types.rdb");
     let boot =
@@ -4530,7 +4423,6 @@ fn a_column_compares_by_the_meaning_of_its_type() {
         for (position, (kind, values, spellings)) in types.iter().enumerate() {
             for text in *spellings {
                 for (condition, expected) in conditions(text, values) {
-                    // The row without a value is no part of this test.
                     let sql = format!(
                         "SELECT id FROM t{position} WHERE v IS NOT NULL AND {condition} ORDER BY id"
                     );
@@ -4554,12 +4446,9 @@ fn a_column_compares_by_the_meaning_of_its_type() {
     }
 }
 
-/// `UPDATE` and `DELETE` look up a value in an index, where another type has
-/// another key. They have to find the rows that a scan finds (B-402).
 #[test]
 fn writes_find_the_same_rows_with_every_index() {
     let millisecond = ["9000", "999999999000", "1748736000000", "10000000000000"];
-    // The type, four values in order, and spellings of each of them.
     let types: &[(&str, [&str; 4], [&[&str]; 4])] = &[
         (
             "INT",
@@ -4681,7 +4570,6 @@ fn writes_find_the_same_rows_with_every_index() {
                 &["'00000004-0000-4000-8000-00000000000A'"],
             ],
         ),
-        // In the order of the list, not of the alphabet.
         (
             "ENUM('new', 'paid', 'sent', 'lost')",
             ["'new'", "'paid'", "'sent'", "'lost'"],
@@ -4719,7 +4607,6 @@ fn writes_find_the_same_rows_with_every_index() {
             .map(|row| int_at(&result, row, "id"))
             .collect()
     };
-    // The value of a literal as a driver sends it.
     let parameter = |literal: &str| match literal.strip_prefix('\'') {
         Some(text) => Value::text(text.trim_end_matches('\'')),
         None => literal
@@ -4813,7 +4700,6 @@ fn writes_find_the_same_rows_with_every_index() {
     }
 }
 
-/// Noon is no `DATE`, so the index on two columns has no key for it (B-402).
 #[test]
 fn an_index_on_two_columns_answers_only_for_its_own_types() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -4846,13 +4732,10 @@ fn an_index_on_two_columns_answers_only_for_its_own_types() {
     }
 }
 
-/// A driver sends the values of a list as text or as their own type. A `DELETE`
-/// with `NOT IN` took the rows that the list names as well (B-402).
 #[test]
 fn a_list_of_parameters_keeps_the_rows_that_it_names() {
     let id = |last: char| format!("00000000-0000-4000-8000-00000000000{last}");
     let (first, second, third) = (id('a'), id('b'), id('c'));
-    // The type, and the text of three values. The list names the first two.
     let types: &[(&str, [&str; 3])] = &[
         ("INT", ["7", "50", "700"]),
         ("BIGINT", ["7", "9007199254740993", "9007199254740992"]),
@@ -4949,13 +4832,11 @@ fn a_list_of_parameters_keeps_the_rows_that_it_names() {
             let mixed = vec![own[0].clone(), text[1].clone()];
 
             let mut conditions = vec!["v NOT IN ($1, $2)", "NOT (v IN ($1, $2))"];
-            // The name of a variant means nothing without the column.
             if !kind.starts_with("ENUM") {
                 conditions.push("COALESCE(v, v) NOT IN ($1, $2)");
             }
             let cast = format!("v NOT IN (CAST($1 AS {kind}), CAST($2 AS {kind}))");
             for (sent, list) in [("text", &text), ("its own type", &own), ("both", &mixed)] {
-                // The advice for older versions. A TIMESTAMP reads only seconds.
                 if sent == "text" && !kind.starts_with("ENUM") && *kind != "TIMESTAMP" {
                     conditions.push(&cast);
                 } else {
@@ -4979,9 +4860,6 @@ fn a_list_of_parameters_keeps_the_rows_that_it_names() {
     }
 }
 
-/// For these types `=` with text found no row and `<>` selected all of them, so
-/// a `DELETE` emptied the table (B-804). `value_compare.rs` has the list of all
-/// types, and a new type does not compile without a rule.
 #[test]
 fn the_other_types_compare_with_the_text_of_their_values() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -5000,8 +4878,6 @@ fn the_other_types_compare_with_the_text_of_their_values() {
         let error = result.expect_err(sql).to_string();
         assert!(error.contains("cannot be compared"), "{sql}: {error}");
     };
-    // The type, three values as an INSERT takes them, the text of the first two,
-    // text that is no value of the type, and whether a column can have an index.
     type Case = (
         &'static str,
         [&'static str; 3],
@@ -5118,7 +4994,6 @@ fn the_other_types_compare_with_the_text_of_their_values() {
                 ("v NOT IN ($1, $2)".into(), &sent, &[2]),
                 (format!("v NOT IN (SELECT w FROM {t}_names)"), &[], &[2]),
             ];
-            // A list, as a statement or a driver without lists writes it.
             let json = Value::Json(first.as_bytes().to_vec());
             if values[0].starts_with('[') {
                 conditions.push((format!("v = {first}"), &[], &[0]));
@@ -5128,7 +5003,6 @@ fn the_other_types_compare_with_the_text_of_their_values() {
                 conditions.push(("v <> $1".into(), std::slice::from_ref(&json), &[1, 2]));
             }
             if matches!(*kind, "PAGEREF" | "ROWREF" | "VECTORREF" | "DOCREF") {
-                // By number: 9 comes before 10, as in the index.
                 conditions.push((format!("v < '{second}'"), &[], &[0]));
                 conditions.push((format!("v > '{first}'"), &[], &[1, 2]));
                 conditions.push((format!("v BETWEEN '{first}' AND '{second}'"), &[], &[0, 1]));
@@ -5156,18 +5030,15 @@ fn the_other_types_compare_with_the_text_of_their_values() {
                 assert_eq!(ids(&equal, &[]), Vec::<i64>::new(), "{kind} {index}");
             }
 
-            // A join finds the partner of each row that has one.
             if matches!(*kind, "PAGEREF" | "JSON") || kind.starts_with("CRON") {
                 let alone = format!(
                     "SELECT o.id AS id FROM {t} o LEFT JOIN {t}_names n ON o.v = n.w \
                      WHERE n.id IS NULL"
                 );
-                // Text without a time zone is the partner of a rule in any zone.
                 let expected: &[i64] = if kind.starts_with("CRON(") { &[] } else { &[2] };
                 assert_eq!(ids(&alone, &[]), expected, "{kind} {index}, LEFT JOIN");
             }
 
-            // The condition of a row policy follows the same rules.
             run(
                 &format!("CREATE POLICY p_{t} ON {t} USING (v <> '{first}')"),
                 &[],
@@ -5179,7 +5050,6 @@ fn the_other_types_compare_with_the_text_of_their_values() {
     }
 }
 
-/// An `ARRAY` and a `PASSWORD` take no text, so none of their values equals it.
 #[test]
 fn a_write_refuses_text_next_to_a_type_that_takes_none() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -5201,8 +5071,6 @@ fn a_write_refuses_text_next_to_a_type_that_takes_none() {
     }
 }
 
-/// An `ENUM` row holds the place of its value in the list of the type. Compared
-/// with the text of the statement, no row was equal and `<>` found all (B-402).
 #[test]
 fn an_enum_compares_with_the_names_of_its_values() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -5282,8 +5150,6 @@ fn an_enum_compares_with_the_names_of_its_values() {
          ON CONFLICT (status) DO UPDATE SET id = 9 WHERE states.status <> 'paid'");
     assert_eq!(ids("SELECT id FROM states ORDER BY id"), [1, 2, 3]);
 
-    // Without the table of the column nobody knows the names, and a name that is
-    // not in the list has no place in it. Both would match every row.
     for condition in [
         "status <> 'late'",
         "status = 1",
@@ -5315,13 +5181,11 @@ fn an_enum_compares_with_the_names_of_its_values() {
         assert!(rt.execute_query(sql).is_err(), "{sql}");
     }
     assert_eq!(ids("SELECT id FROM orders"), [1, 2, 3]);
-    // A plain view reads its table together with the condition.
     assert_eq!(
         ids("SELECT * FROM all_orders WHERE status <> 'paid'"),
         [1, 3]
     );
 
-    // This `status` is a column of the WITH, not the one of the table.
     let named_alike = "WITH orders AS (SELECT id, CAST(id AS TEXT) AS status FROM orders)";
     for sql in [
         "SELECT id FROM orders WHERE status = '2'",
@@ -5331,8 +5195,6 @@ fn an_enum_compares_with_the_names_of_its_values() {
     }
 }
 
-/// `NOT IN` and an outer join select the rows without a partner. A partner of
-/// another type was not found, so a `DELETE` took every row (B-402).
 #[test]
 fn a_partner_of_another_type_is_found() {
     let numbers: &[(&str, &str, &str)] = &[
@@ -5428,7 +5290,6 @@ fn a_partner_of_another_type_is_found() {
         }
     }
 
-    // Both sides of a full join keep their rows, and NULL finds no partner.
     run("CREATE TABLE a (id INT, v INT)");
     run("CREATE TABLE b (id INT, v DECIMAL)");
     run("INSERT INTO a (id, v) VALUES (1, 7), (2, 8), (3, NULL)");
@@ -5451,8 +5312,6 @@ fn a_partner_of_another_type_is_found() {
     assert_eq!(pairs, [(0, 5), (0, 6), (1, 4), (2, 0), (3, 0)]);
 }
 
-/// An expression has no declared type. A quoted number next to its result is a
-/// number, and a list keeps the rows that it names (B-402).
 #[test]
 fn expressions_compare_quoted_numbers_as_numbers() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -5482,7 +5341,6 @@ fn expressions_compare_quoted_numbers_as_numbers() {
             "COALESCE(day, day) NOT IN ('1985-01-01', '2031-01-01')",
             vec![2],
         ),
-        // The select list wrote the text with its quotes.
         (
             "t NOT IN (SELECT CAST(t AS TEXT) FROM n WHERE id = 1)",
             vec![2, 3],
@@ -5501,13 +5359,10 @@ fn expressions_compare_quoted_numbers_as_numbers() {
         run("DELETE FROM n");
         fill();
     }
-    // Only a write refuses text that is no number.
     let selected = run("SELECT id FROM n WHERE i + 0 < 'many'");
     assert!(selected.result.records.is_empty());
 }
 
-/// Rows, indexes and a `CHECK` rule from v1.62.23, opened by this version. The
-/// file was written by `red-windows-x86_64.exe` of that release (B-402).
 #[test]
 fn typed_columns_of_an_older_version_compare_by_value() {
     let directory = tempfile::tempdir().expect("directory");
@@ -5533,7 +5388,6 @@ fn typed_columns_of_an_older_version_compare_by_value() {
                 .map(|row| int_at(&result, row, "id"))
                 .collect()
         };
-        // The same rows without an index, with BTREE, HASH and UNIQUE.
         for t in ["old_none", "old_btree", "old_hash", "old_unique"] {
             for (condition, expected) in [
                 ("made < '2025-06-01'", vec![1, 2, 3]),
@@ -5562,8 +5416,6 @@ fn typed_columns_of_an_older_version_compare_by_value() {
             let by_day = format!("SELECT id FROM {t} ORDER BY made DESC LIMIT 2");
             assert_eq!(ids(&by_day), [5, 4], "{state}, {t}");
         }
-        // CHECK (n > 9) and CHECK (code NOT IN (10, 100)). The old version took
-        // the code 10 of the first row, because a list did not find decimals.
         assert_eq!(ids("SELECT id FROM old_check WHERE code = 10"), [1]);
         for values in ["(9, 8, 5)", "(9, 50, 100)"] {
             let sql = format!("INSERT INTO old_check (id, n, code) VALUES {values}");
@@ -5622,7 +5474,6 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
         "opens <> 'soon'",
         "opens < 'soon'",
         "opens NOT IN ('soon', '11:00:00')",
-        // A computed value has a type too (B-958).
         "COALESCE(n, 0) <> 'many'",
         "NOT (COALESCE(n, 0) = 'many')",
         "COALESCE(n, 0) NOT IN ('many')",
@@ -5667,12 +5518,10 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
         let result = run(&format!("SELECT id FROM orders WHERE {condition}"));
         assert_eq!(result.result.records.len(), 1, "{condition}");
     }
-    // Nothing equals the text, and a read may say so.
     let result = run("SELECT id FROM orders WHERE created = 'yesterday'");
     assert!(result.result.records.is_empty());
 }
 
-/// With a second table, `NOT IN` changed every row (B-958).
 #[test]
 fn a_joined_write_refuses_text_that_is_no_value_of_the_type() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -5717,7 +5566,6 @@ fn a_joined_write_refuses_text_that_is_no_value_of_the_type() {
     assert_eq!(left(), 1);
 }
 
-/// `COALESCE` can give text of its own, and text can say a value of the type.
 #[test]
 fn a_write_can_compare_a_computed_value_with_text_that_fits() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -5755,12 +5603,10 @@ fn a_write_can_compare_a_computed_value_with_text_that_fits() {
             .collect();
         assert_eq!(left, expected, "{condition}");
     }
-    // A read still says that nothing equals the text.
     let read = run("SELECT id FROM t WHERE COALESCE(n, 0) = 'many'");
     assert!(read.result.records.is_empty());
 }
 
-/// Some drivers send every parameter as text.
 #[test]
 fn a_write_can_compare_a_computed_value_with_a_text_parameter() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -5825,7 +5671,6 @@ fn a_refused_write_in_a_transaction_changes_no_row() {
     }
 }
 
-/// `LIKE` read the backslash as text and `ILIKE` as an escape (B-421).
 #[test]
 fn like_and_ilike_read_a_backslash_the_same_way() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -5843,7 +5688,6 @@ fn like_and_ilike_read_a_backslash_the_same_way() {
         }
         for (pattern, expected) in [
             (r"50\%", vec![1]),
-            // SQL text reads two backslashes as one.
             (r"50\\\\%", vec![2]),
             ("50%", vec![1, 2, 3]),
             (r"a\_b", vec![4]),
@@ -5861,8 +5705,6 @@ fn like_and_ilike_read_a_backslash_the_same_way() {
     }
 }
 
-/// A parameter or a negative number in the list must not hide the text that is
-/// no value: `NOT IN` would select every other row (B-402).
 #[test]
 fn a_list_with_text_that_is_no_value_changes_no_row() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -5964,7 +5806,6 @@ fn built_in_times_compare_with_dates() {
     }
 }
 
-/// Without a rate, one currency is neither more nor less than another.
 #[test]
 fn money_in_another_currency_has_no_order() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -5984,7 +5825,6 @@ fn money_in_another_currency_has_no_order() {
     assert_eq!(ids, [4, 1, 5, 3]);
 }
 
-/// B-418: a text condition was always false where it is evaluated as an expression.
 #[test]
 fn text_conditions_give_the_same_answer_everywhere() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
@@ -6001,7 +5841,6 @@ fn text_conditions_give_the_same_answer_everywhere() {
         ids
     };
     for sql in [
-        // The result cache would repeat the first answer.
         "SET CONFIG runtime.result_cache.enabled = false",
         "CREATE TABLE people (id INTEGER, email TEXT, n INTEGER, pattern TEXT, hit INTEGER)",
         "INSERT INTO people (id, email, n, pattern) VALUES (1, 'Boss@example.com', 7, 'Boss%')",
@@ -6020,7 +5859,6 @@ fn text_conditions_give_the_same_answer_everywhere() {
         ("email LIKE 'Boss%'", vec![1]),
         ("email LIKE '%nn_@%'", vec![2]),
         ("email LIKE 'anna@example.com'", vec![2]),
-        // `_` is one character, and the value can contain a `%` itself.
         ("email LIKE 'jo_o 50%'", vec![3]),
         ("email LIKE 'joão 5_%'", vec![3]),
         ("email LIKE 'joão 50%off'", vec![3]),
@@ -6034,7 +5872,6 @@ fn text_conditions_give_the_same_answer_everywhere() {
             vec![3],
         ),
         ("email IS NOT NULL AND email NOT ILIKE 'BOSS%'", vec![2, 3]),
-        // Without an email the condition is unknown, also after NOT.
         ("LOWER(email) LIKE 'boss%'", vec![1]),
         ("NOT (LOWER(email) LIKE 'boss%')", vec![2, 3]),
         ("LOWER(email) NOT LIKE 'boss%'", vec![2, 3]),
@@ -6043,7 +5880,6 @@ fn text_conditions_give_the_same_answer_everywhere() {
         ("n BETWEEN 6 AND 20", vec![1, 4]),
         ("n IN (5, 7)", vec![1, 3]),
         ("n IS DISTINCT FROM 5", vec![1, 2, 4]),
-        // Not accepted by CASE, so tested in the other places only.
         ("email STARTS WITH 'Boss'", vec![1]),
         ("email ENDS WITH '.com'", vec![1, 2]),
         ("n STARTS WITH '7'", vec![1, 2]),
@@ -6087,7 +5923,6 @@ fn text_conditions_give_the_same_answer_everywhere() {
     }
 }
 
-/// B-418: these removed every row.
 #[test]
 fn a_delete_with_a_text_condition_keeps_the_other_rows() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
@@ -6145,7 +5980,6 @@ fn a_delete_with_a_text_condition_keeps_the_other_rows() {
             vec![example],
             vec![2],
         ),
-        // Unknown for every row, so nothing is removed.
         (
             "DELETE FROM people WHERE email NOT LIKE $1",
             vec![Value::Null],
@@ -6166,7 +6000,6 @@ fn a_delete_with_a_text_condition_keeps_the_other_rows() {
             vec![],
             vec![1, 2],
         ),
-        // NULLIF gives NULL for row 2, so the row stays, as a SELECT says.
         (
             "DELETE FROM people WHERE NULLIF(email, 'x@other.com') NOT LIKE '%.org'",
             vec![],
@@ -6177,7 +6010,6 @@ fn a_delete_with_a_text_condition_keeps_the_other_rows() {
     }
 }
 
-/// Row 3 has no values, so these conditions are unknown for it.
 #[test]
 fn writes_change_only_the_rows_a_select_lists() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
@@ -6278,7 +6110,6 @@ fn joined_writes_read_the_fields_of_documents() {
         ] {
             rt.execute_query(sql).expect(sql);
         }
-        // From here on the documents have a table definition, without columns.
         if events {
             let sql = "ALTER TABLE t ENABLE EVENTS TO sent";
             rt.execute_query(sql).expect(sql);
@@ -6317,7 +6148,6 @@ fn joined_writes_read_the_fields_of_documents() {
             &documents[1..],
             &rows,
         ),
-        // `other` has no column `name`, so it is a field of the documents.
         (
             "DELETE FROM t USING other o WHERE t.id = o.id AND name = 'b'",
             &documents,
@@ -6356,8 +6186,6 @@ fn joined_writes_read_the_fields_of_documents() {
 
     let rt = fresh(true);
     for (sql, reason) in [
-        // `id` can be a field of the documents. Read as `o.id`, the condition
-        // is true for every document.
         ("DELETE FROM t USING other o WHERE id = o.id", "ambiguous"),
         (
             "UPDATE t SET name = 'z' FROM other o WHERE id = o.id",
@@ -6390,7 +6218,6 @@ fn joined_writes_read_the_fields_of_documents() {
     assert_eq!(int_at(&deleted, 0, "id"), 1);
     assert_eq!(display_at(&deleted, 0, "name"), "'a'");
 
-    // Two tables have lists of columns: a name that one of them has is clear.
     for sql in [
         "CREATE TABLE plain (n INT)",
         "INSERT INTO plain (n) VALUES (5)",
@@ -6401,7 +6228,6 @@ fn joined_writes_read_the_fields_of_documents() {
     assert_eq!(shown(&rt, "other", "tag"), ["1x"]);
 }
 
-/// B-713: `NOT BETWEEN` was a syntax error in `WHERE`.
 #[test]
 fn not_between_selects_what_between_leaves_out() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -6437,7 +6263,6 @@ fn not_between_selects_what_between_leaves_out() {
             "{condition}"
         );
     }
-    // Both spellings give the same rows, also without a value.
     run("CREATE TABLE gaps (id INT, n INT, low INT, high INT)");
     run("INSERT INTO gaps (id, n, low, high) VALUES (1, 5, 1, 9), (2, 15, 1, 9), (3, NULL, 1, 9), (4, 5, NULL, 9), (5, 15, NULL, 9), (6, 5, 1, NULL), (7, 0, 1, NULL)");
     for (value, bounds) in [

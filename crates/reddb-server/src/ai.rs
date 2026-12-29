@@ -1,19 +1,9 @@
-//! External AI provider integration primitives.
-//!
-//! This module currently supports OpenAI embeddings and is intended to be
-//! consumed by server handlers and future query/runtime integrations.
-
 use std::io::BufRead;
 use std::time::Duration;
 
 use crate::json::{parse_json, Map, Value as JsonValue};
 use crate::{RedDBError, RedDBResult};
 
-/// Shared HTTP helper for every outbound AI provider call. Centralises
-/// the ureq 3.x builder and error conversion. Returns
-/// `(status, body)` even on 4xx/5xx (via
-/// `http_status_as_error(false)`) so callers can format a
-/// provider-specific error without re-plumbing the 3.x error enum.
 fn http_post_json(
     url: &str,
     api_key: &str,
@@ -116,11 +106,6 @@ pub struct AiPromptResponse {
     pub stop_reason: Option<String>,
 }
 
-/// Provider-neutral chat message used by agentic ASK calls.
-///
-/// Tool calls and results stay structured across rounds instead of being
-/// flattened into prompt text. Provider adapters translate this transcript to
-/// their native wire format.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AiChatMessage {
     System(String),
@@ -150,7 +135,6 @@ pub struct AiToolCall {
     pub arguments: JsonValue,
 }
 
-/// Model-independent request consumed by the OpenAI and Anthropic adapters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AiChatRequest {
     pub messages: Vec<AiChatMessage>,
@@ -285,10 +269,6 @@ pub fn anthropic_prompt(request: AnthropicPromptRequest) -> RedDBResult<AiPrompt
         request.max_output_tokens,
     );
 
-    // Anthropic uses its own `x-api-key` header instead of
-    // `Authorization: Bearer`, so skip the shared helper's default
-    // auth header path — we pass an empty API key and set
-    // `x-api-key` via extra_headers instead.
     let extra = [
         ("x-api-key", request.api_key.as_str()),
         ("anthropic-version", request.anthropic_version.as_str()),
@@ -307,10 +287,6 @@ pub fn anthropic_prompt(request: AnthropicPromptRequest) -> RedDBResult<AiPrompt
     parse_anthropic_prompt_response(&body, &request.model)
 }
 
-/// Async OpenAI-compatible embeddings via [`AiTransport`].
-///
-/// Uses the transport's connection pool and retry policy (429/5xx backoff)
-/// instead of the deprecated one-shot blocking path.
 pub async fn openai_embeddings_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: OpenAiEmbeddingRequest,
@@ -344,10 +320,6 @@ pub async fn openai_embeddings_async(
     parse_openai_embedding_response(&response.body)
 }
 
-/// Async OpenAI chat-completion prompt via [`AiTransport`].
-///
-/// Uses the transport's connection pool and retry policy (429/5xx backoff)
-/// instead of the deprecated one-shot blocking path.
 pub async fn openai_prompt_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: OpenAiPromptRequest,
@@ -389,7 +361,6 @@ pub async fn openai_prompt_async(
     }
 }
 
-/// Async OpenAI-compatible chat with native function tools.
 pub async fn openai_chat_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: OpenAiChatRequest,
@@ -411,11 +382,6 @@ pub async fn openai_chat_async(
     parse_openai_chat_response(&response.body, &request.model)
 }
 
-/// Blocking OpenAI-compatible streaming prompt.
-///
-/// This is used by the socket-level `ASK ... STREAM` path so each provider
-/// `delta.content` can be forwarded to the HTTP client before the provider
-/// body has completed.
 pub fn openai_prompt_streaming(
     request: OpenAiPromptRequest,
     mut on_chunk: impl FnMut(&str) -> RedDBResult<()>,
@@ -582,10 +548,6 @@ pub fn openai_prompt_streaming(
     })
 }
 
-/// Async Anthropic messages-API prompt via [`AiTransport`].
-///
-/// Uses the transport's connection pool and retry policy (429/5xx backoff)
-/// instead of the deprecated one-shot blocking path.
 pub async fn anthropic_prompt_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: AnthropicPromptRequest,
@@ -625,7 +587,6 @@ pub async fn anthropic_prompt_async(
     parse_anthropic_prompt_response(&response.body, &request.model)
 }
 
-/// Async Anthropic messages call with native tools.
 pub async fn anthropic_chat_async(
     transport: &crate::runtime::ai::transport::AiTransport,
     request: AnthropicChatRequest,
@@ -651,12 +612,10 @@ pub async fn anthropic_chat_async(
     parse_anthropic_chat_response(&response.body, &request.model)
 }
 
-/// Build an OpenAI-compatible embedding request payload.
 pub(crate) fn build_embedding_payload(model: &str, inputs: &[String]) -> String {
     build_openai_embedding_payload(model, inputs, None)
 }
 
-/// Parse an OpenAI-compatible embedding response, returning only the vectors.
 pub(crate) fn parse_embedding_vectors(body: &str) -> Result<Vec<Vec<f32>>, String> {
     parse_openai_embedding_response(body)
         .map(|r| r.embeddings)
@@ -1803,8 +1762,6 @@ pub(crate) mod tests {
         let removed_legacy = removed_plaintext_config_key(&provider, alias);
         let new_path = ai_api_secret_path(&provider, alias);
 
-        // Only the removed plaintext config path holds a value: resolution
-        // must reject didactically, naming the new vault path.
         let err = resolve_api_key(&provider, Some(alias), |key| {
             if key == removed_legacy {
                 Ok(Some("stale-plaintext-key".to_string()))
@@ -1851,8 +1808,6 @@ pub(crate) mod tests {
                 Ok(None)
             }
         };
-        // A request naming the `prod` alias resolves the tenant token; a
-        // request naming no credential resolves the implicit `default`.
         assert_eq!(
             resolve_api_key(&provider, Some("prod"), getter).expect("prod"),
             "prod-token"
@@ -1888,18 +1843,12 @@ pub(crate) mod tests {
         assert_eq!(resolved, "default-vault-key");
     }
 
-    // Vault-first credential resolution with env fallback (issue #1270).
-    // Each test uses a unique `Custom` provider token so the derived env
-    // var name (`REDDB_<TOKEN>_API_KEY`) is process-unique and the tests
-    // can set/unset env without racing other tests.
-
     #[test]
     fn resolve_api_key_uses_env_when_no_vault_entry() {
         let provider = AiProvider::Custom("cred1270envonly".to_string());
         let env_name = provider.default_key_env_name();
         std::env::set_var(&env_name, "env-fallback-key");
 
-        // kv_getter returns nothing → no vault/legacy entry exists.
         let resolved = resolve_api_key(&provider, None, |_| Ok(None));
 
         std::env::remove_var(&env_name);
@@ -1913,7 +1862,6 @@ pub(crate) mod tests {
         let secret_path = ai_api_secret_path(&provider, "default");
         std::env::set_var(&env_name, "env-fallback-key");
 
-        // Both the vault secret and the env var are set; vault wins.
         let resolved = resolve_api_key(&provider, None, |key| {
             if key == secret_path {
                 Ok(Some("vault-managed-key".to_string()))
@@ -2149,15 +2097,6 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("prompt cannot be empty"));
     }
 
-    // ========================================================================
-    // openai-compat client tests (issue gh-516)
-    //
-    // Each test spins up a tiny TCP server, hands its base URL to the
-    // new generic client, and asserts on the captured request +
-    // synthesised response. Tests run in parallel-safe fashion (each
-    // server binds to port 0).
-    // ========================================================================
-
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -2224,8 +2163,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Spawn a one-shot HTTP server that replies with `(status, body)`
-    /// to a single request, captures it, and returns `(base_url, captured)`.
     fn spawn_mock(
         status: u16,
         response_body: &'static str,
@@ -2378,7 +2315,6 @@ pub(crate) mod tests {
                     );
                 }
                 "embed" => {
-                    // `SET CONFIG` takes no hyphen in a key.
                     runtime.db().store().set_config_tree(
                         "ai.providers.red-router.models.embeddings",
                         &crate::json!("Gateway/Embedding"),
@@ -2622,7 +2558,6 @@ pub(crate) mod tests {
 
     #[test]
     fn resolve_default_provider_keeps_vendor_when_mode_is_configured() {
-        // A wire protocol must not replace the configured provider identity.
         let kv = |key: &str| -> crate::RedDBResult<Option<String>> {
             match key {
                 "ai.provider" => Ok(Some("anthropic-native".to_string())),
@@ -2669,7 +2604,6 @@ pub(crate) mod tests {
         ] {
             run(sql).expect(sql);
         }
-        // The provider has no address, so every request fails.
         for sql in [
             "SELECT EMBED(body, 'red-router') AS e FROM src",
             "INSERT INTO kb (id, e) SELECT id, EMBED(body, 'red-router') FROM src",
@@ -2685,7 +2619,6 @@ pub(crate) mod tests {
             1,
             "a failed INSERT leaves no rows"
         );
-        // Without text there is nothing to send.
         for text in ["NULL", "''", "' '"] {
             let sql = format!("SELECT EMBED({text}, 'red-router') AS e FROM src");
             let rows = run(&sql).expect(&sql);
@@ -2697,7 +2630,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A provider that gives every request the same answer and counts them.
     fn spawn_counting_embeddings() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         const BODY: &str = r#"{"data":[{"index":0,"embedding":[0.1,0.2]}],"choices":[{"message":{"role":"assistant","content":"hello"}}],"model":"m","usage":{"prompt_tokens":1,"total_tokens":1}}"#;
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2719,8 +2651,6 @@ pub(crate) mod tests {
         (base, count)
     }
 
-    /// A runtime whose provider `venice` is the counting one. No other test
-    /// uses its key, so the variable can stay set.
     pub(crate) fn runtime_with_counting_embeddings(
     ) -> (crate::RedDBRuntime, Arc<std::sync::atomic::AtomicUsize>) {
         let (base, count) = spawn_counting_embeddings();
@@ -2787,7 +2717,6 @@ pub(crate) mod tests {
             let statement = thread::spawn(move || reader.execute_query(sql).map(|_| ()));
             let (mut stream, _) = listener.accept().expect("request");
             parse_http_request(&mut stream);
-            // The provider has the request and has not answered yet.
             let (finished, wait) = std::sync::mpsc::channel();
             let writer = runtime.clone();
             thread::spawn(move || {
@@ -2817,7 +2746,6 @@ pub(crate) mod tests {
         runtime
             .execute_query("CREATE TABLE many (id INT, body TEXT)")
             .expect("table");
-        // Only the first row has a text, so only that one needs a request.
         let rows = (1..=2 * MIN_PARALLEL_ROWS)
             .map(|id| format!("({id}, '{}')", if id == 1 { "hello" } else { "" }))
             .collect::<Vec<_>>()
@@ -2910,7 +2838,6 @@ pub(crate) mod tests {
             .expect("insert");
         let before = requests();
         for (by, result) in [
-            // The scheduler has no user.
             ("scheduler", runtime.execute_query(refresh)),
             ("administrator", run("root", Role::Admin, refresh)),
         ] {
@@ -3041,8 +2968,6 @@ pub(crate) mod tests {
         .expect_err("non-AI secret ref must fail");
         assert!(err.to_string().contains("must reference"));
     }
-
-    // ---- ADR-0068 §5 config schema (issue #1746) --------------------------
 
     #[test]
     fn invalid_provider_selection_does_not_fall_back_to_vendor_credentials() {
@@ -3187,11 +3112,6 @@ pub(crate) mod tests {
 
     #[test]
     fn embeddings_provider_falls_back_to_default_provider_chain() {
-        // With no embeddings-specific override, the embeddings provider
-        // follows the general default-provider chain (here the inference
-        // task pointer). This keeps a single-global-config deployment
-        // routing embeddings through the one provider it named — the
-        // regression the local-vector text-search tests guard against.
         let kv = |key: &str| -> crate::RedDBResult<Option<String>> {
             match key {
                 "ai.inference.provider" => Ok(Some("ollama".to_string())),
@@ -3250,8 +3170,6 @@ pub(crate) mod tests {
             .to_string();
         assert!(err.contains("ai.providers.<provider>.base_url"), "{err}");
 
-        // Global defaults reported by existing databases remain valid,
-        // alongside the task/provider-specific schema.
         assert!(validate_ai_config_key_on_write("ai.default.provider").is_ok());
         assert!(validate_ai_config_key_on_write("ai.default.model").is_ok());
         assert!(validate_ai_config_key_on_write("ai.inference.provider").is_ok());
@@ -3295,11 +3213,6 @@ pub(crate) mod tests {
     }
 }
 
-// ============================================================================
-// Provider & Credential Resolution (shared between HTTP, gRPC, and runtime)
-// ============================================================================
-
-/// AI provider identifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiProvider {
     OpenAi,
@@ -3423,7 +3336,6 @@ impl AiProvider {
         self.default_api_base().to_string()
     }
 
-    /// Resolve and validate the endpoint before any provider credential is read.
     pub fn resolve_api_base_checked<F>(&self, kv_getter: &F) -> crate::RedDBResult<String>
     where
         F: Fn(&str) -> crate::RedDBResult<Option<String>>,
@@ -3449,12 +3361,10 @@ impl AiProvider {
         Ok(endpoint)
     }
 
-    /// Gateways have no trusted built-in endpoint; registration requires the pair.
     pub fn requires_explicit_endpoint(&self) -> bool {
         matches!(self, Self::OpenAiCompat | Self::RedRouter | Self::Custom(_))
     }
 
-    /// Whether this provider uses the OpenAI-compatible API format.
     pub fn is_openai_compatible(&self) -> bool {
         matches!(
             self,
@@ -3472,18 +3382,15 @@ impl AiProvider {
         )
     }
 
-    /// Whether this provider requires an API key (Ollama/Local don't).
     pub fn requires_api_key(&self) -> bool {
         !matches!(self, Self::Ollama | Self::Local)
     }
 
-    /// Embeddings routing and policy validation share one modality matrix.
     pub fn supports_embeddings(&self) -> bool {
         crate::runtime::ai::provider_capabilities::Modalities::for_provider(self.token()).embed
     }
 }
 
-/// Parse a provider string into AiProvider.
 pub fn parse_provider(name: &str) -> crate::RedDBResult<AiProvider> {
     let name = name.trim();
     match name.to_ascii_lowercase().as_str() {
@@ -3501,7 +3408,6 @@ pub fn parse_provider(name: &str) -> crate::RedDBResult<AiProvider> {
         "huggingface" | "hf" => Ok(AiProvider::HuggingFace),
         "local" => Ok(AiProvider::Local),
         other => {
-            // Treat as custom provider if it looks like a URL
             if other.starts_with("http://") || other.starts_with("https://") {
                 validate_custom_provider_url(name)?;
                 Ok(AiProvider::Custom(name.to_string()))
@@ -3515,48 +3421,19 @@ pub fn parse_provider(name: &str) -> crate::RedDBResult<AiProvider> {
     }
 }
 
-// ============================================================================
-// AI config schema (ADR-0068 §5) — clean break
-//
-//   ai.default.{provider,model}       # global fallbacks
-//   ai.ask.{provider,model,planner_model,effort,max_plan_steps}
-//   ai.providers.<provider>.base_url
-//   ai.providers.<provider>.models.{inference,embeddings}
-//   ai.inference.provider   # task pointer: who generates
-//   ai.embeddings.provider  # task pointer: who embeds
-//
-// Resolution order for any AI call:
-//   ASK-specific config -> task pointer -> pointed provider's models block
-//   -> provider built-in default.
-//
-// The old per-alias `ai.<provider>.<alias>.base_url` base-URL shape is
-// removed and rejected on write; there is no deprecation window.
-// ============================================================================
-
-/// Providers that can serve embeddings, listed for didactic errors.
 pub const EMBEDDING_CAPABLE_PROVIDERS: &str =
     "openai, ollama, openrouter, openai-compat, red-router, together, venice, minimax, huggingface, local";
 
-/// KV key for a provider's base URL under the new schema.
 pub fn provider_base_url_key(provider: &AiProvider) -> String {
     format!("ai.providers.{}.base_url", provider.token())
 }
 
-/// KV key for a provider's per-modality model under the new schema.
-/// `modality` is `"inference"` or `"embeddings"`.
 pub fn provider_models_key(provider: &AiProvider, modality: &str) -> String {
     format!("ai.providers.{}.models.{modality}", provider.token())
 }
 
-/// Reject an AI config key that was removed in the ADR-0068 clean break,
-/// naming the replacement key. Called from the `SET CONFIG` write path so
-/// operators cannot silently persist a key nothing reads. Returns `Ok(())`
-/// for every key that is still valid (including non-AI keys).
 pub fn validate_ai_config_key_on_write(key: &str) -> crate::RedDBResult<()> {
     let key = key.trim();
-    // Old per-alias base-URL shape: ai.<provider>.<alias>.base_url
-    // (anything under ai.* ending in .base_url that is NOT the
-    // new ai.providers.<provider>.base_url form).
     if key.starts_with("ai.") && key.ends_with(".base_url") && !key.starts_with("ai.providers.") {
         return Err(crate::RedDBError::Query(format!(
             "AI config key '{key}' uses the removed per-credential base-URL shape; set \
@@ -3566,13 +3443,6 @@ pub fn validate_ai_config_key_on_write(key: &str) -> crate::RedDBResult<()> {
     Ok(())
 }
 
-/// Resolve the inference (generation) provider. Precedence:
-/// 1. `REDDB_AI_PROVIDER` env var.
-/// 2. ASK-specific config `ai.ask.provider`.
-/// 3. Inference task pointer `ai.inference.provider`.
-/// 4. Global default `ai.default.provider`.
-/// 5. Legacy wire-protocol mode selector when no provider was selected.
-/// 6. Falls back to OpenAI.
 pub fn resolve_default_provider<F>(kv_getter: &F) -> crate::RedDBResult<AiProvider>
 where
     F: Fn(&str) -> crate::RedDBResult<Option<String>>,
@@ -3598,32 +3468,22 @@ where
         .unwrap_or(AiProvider::OpenAi))
 }
 
-/// Resolve the inference (generation) model for `provider`. Precedence:
-/// 1. `REDDB_AI_MODEL` env var.
-/// 2. Provider-specific prompt-model env var.
-/// 3. ASK-specific config `ai.ask.model`.
-/// 4. Provider models block `…providers.<p>.models.inference`.
-/// 5. Global default `ai.default.model`.
-/// 6. Provider built-in default prompt model.
 pub fn resolve_default_model<F>(provider: &AiProvider, kv_getter: &F) -> String
 where
     F: Fn(&str) -> crate::RedDBResult<Option<String>>,
 {
-    // 1. Env var
     if let Ok(value) = std::env::var("REDDB_AI_MODEL") {
         let value = value.trim().to_string();
         if !value.is_empty() {
             return value;
         }
     }
-    // 2. Provider-specific env var
     if let Ok(value) = std::env::var(provider.prompt_model_env_name()) {
         let value = value.trim().to_string();
         if !value.is_empty() {
             return value;
         }
     }
-    // 3. ASK-specific config, then 4. provider models block.
     for key in [
         "ai.ask.model".to_string(),
         provider_models_key(provider, "inference"),
@@ -3639,17 +3499,6 @@ where
     provider.default_prompt_model().to_string()
 }
 
-/// Resolve the embeddings provider. Precedence:
-/// 1. `REDDB_AI_EMBEDDINGS_PROVIDER` env var (embeddings-specific override).
-/// 2. `ai.embeddings.provider` task pointer.
-/// 3. Fall back to the general default provider — [`resolve_default_provider`]
-///    honours `REDDB_AI_PROVIDER`, the wire-protocol mode selector, and the
-///    ASK/inference chain — so a deployment that only sets a single global
-///    provider (e.g. `REDDB_AI_PROVIDER=local`) still embeds through it.
-///
-/// Fails with a didactic error — naming the embeddings pointer and the capable
-/// providers — when the resolved provider has no embeddings API, rather than
-/// silently re-routing (ADR-0068 §5; the Anthropic case generalized).
 pub fn resolve_embeddings_provider<F>(kv_getter: &F) -> crate::RedDBResult<AiProvider>
 where
     F: Fn(&str) -> crate::RedDBResult<Option<String>>,
@@ -3666,16 +3515,12 @@ where
     {
         parse_provider(&value)?
     } else {
-        // No embeddings-specific override: follow the general default
-        // provider so the historical global `REDDB_AI_PROVIDER` selector
-        // keeps driving embeddings when the task pointer is unset.
         resolve_default_provider(kv_getter)?
     };
     ensure_provider_supports_embeddings(&provider)?;
     Ok(provider)
 }
 
-/// Fail with a didactic error when `provider` cannot serve embeddings.
 pub fn ensure_provider_supports_embeddings(provider: &AiProvider) -> crate::RedDBResult<()> {
     if provider.supports_embeddings() {
         return Ok(());
@@ -3689,18 +3534,6 @@ pub fn ensure_provider_supports_embeddings(provider: &AiProvider) -> crate::RedD
     )))
 }
 
-/// Resolve the embeddings model for `provider`. Precedence:
-/// 1. Provider-specific `REDDB_<P>_EMBEDDING_MODEL` env var.
-/// 2. `REDDB_OPENAI_EMBEDDING_MODEL` env var (legacy shared override).
-/// 3. Provider models block `…providers.<p>.models.embeddings`.
-/// 4. General `REDDB_AI_MODEL` env var (historical global model selector).
-/// 5. Provider built-in default embedding model.
-///
-/// The embeddings-specific sources (1–3) outrank the general `REDDB_AI_MODEL`
-/// selector so an explicit embeddings model always wins; `REDDB_AI_MODEL`
-/// only fills in for the built-in default, which is what keeps a
-/// single-global-config deployment (`REDDB_AI_PROVIDER`+`REDDB_AI_MODEL`)
-/// routing text embeddings through the named model.
 pub fn resolve_embeddings_model<F>(provider: &AiProvider, kv_getter: &F) -> String
 where
     F: Fn(&str) -> crate::RedDBResult<Option<String>>,
@@ -3735,9 +3568,6 @@ where
     provider.default_embedding_model().to_string()
 }
 
-/// Resolve the ASK planner model (`ai.ask.planner_model`),
-/// falling back to `fallback_model` (typically the resolved ASK model).
-/// Inert until the ASK planner slice consumes it.
 pub fn resolve_ask_planner_model<F>(kv_getter: &F, fallback_model: &str) -> String
 where
     F: Fn(&str) -> crate::RedDBResult<Option<String>>,
@@ -3751,8 +3581,6 @@ where
     fallback_model.to_string()
 }
 
-/// Resolve the ASK planner effort (`ai.ask.effort`) if set.
-/// The planner maps recognized levels to a request under the configured cap.
 pub fn resolve_ask_effort<F>(kv_getter: &F) -> Option<String>
 where
     F: Fn(&str) -> crate::RedDBResult<Option<String>>,
@@ -3766,7 +3594,6 @@ where
     None
 }
 
-/// Resolve default provider + model from runtime KV store.
 pub fn resolve_defaults_from_runtime(
     runtime: &crate::runtime::RedDBRuntime,
 ) -> crate::RedDBResult<(AiProvider, String)> {
@@ -3797,10 +3624,6 @@ pub fn resolve_prompt_model_from_runtime(
     })
 }
 
-/// Resolve the ASK planner model from runtime KV (`ai.ask.planner_model`),
-/// falling back to `fallback_model` — the resolved synthesis/ASK model — when
-/// no planner model is configured (ADR 0068 §3). Lets a cheap/fast model plan
-/// while the user-chosen model synthesizes.
 pub fn resolve_ask_planner_model_from_runtime(
     runtime: &crate::runtime::RedDBRuntime,
     fallback_model: &str,
@@ -3815,7 +3638,6 @@ pub fn resolve_ask_planner_model_from_runtime(
     resolve_ask_planner_model(&kv_getter, fallback_model)
 }
 
-/// Resolve the default provider and model for runtime semantic search.
 pub fn resolve_defaults_from_runtime_port<
     P: crate::application::ports::RuntimeEntityPort + ?Sized,
 >(
@@ -3832,10 +3654,6 @@ pub fn resolve_defaults_from_runtime_port<
     Ok((provider, model))
 }
 
-/// Resolve the embeddings provider for an AUTO EMBED / embeddings call from
-/// a runtime port. `explicit` is the `USING <provider>` override (empty when
-/// none was given); when empty the embeddings task pointer drives selection.
-/// A modality-incapable provider fails didactically (ADR-0068 §5).
 pub fn resolve_embeddings_provider_from_runtime<
     P: crate::application::ports::RuntimeEntityPort + ?Sized,
 >(
@@ -3857,9 +3675,6 @@ pub fn resolve_embeddings_provider_from_runtime<
     resolve_embeddings_provider(&kv_getter)
 }
 
-/// Resolve the embeddings model for `provider` from a runtime port,
-/// honouring an explicit `MODEL '<name>'` override before the config
-/// resolution order (env → provider models block → built-in default).
 pub fn resolve_embeddings_model_from_runtime<
     P: crate::application::ports::RuntimeEntityPort + ?Sized,
 >(
@@ -3879,32 +3694,6 @@ pub fn resolve_embeddings_model_from_runtime<
     resolve_embeddings_model(provider, &kv_getter)
 }
 
-/// Resolve an API key for a provider, **preferring the encrypted vault
-/// over environment variables** (issue #1270). The env vars are a
-/// bootstrap fallback so a fresh deployment can talk to a provider
-/// before any key has been written to the vault.
-///
-/// Resolution order (issue #1745 — clean break, no deprecation window):
-/// 1. Vault token path: `red.secret.ai.providers.<provider>.tokens.<alias>`
-/// 2. Vault token indirected via
-///    `ai.providers.<provider>.tokens.<alias>.secret_ref`
-/// 3. Env fallback: `REDDB_<PROVIDER>_API_KEY[_<ALIAS>]`
-///
-/// With no explicit alias, use `providers.<provider>.credential`, then `default`.
-/// First non-empty source wins per request.
-///
-/// The old vault path shape (`red.secret.ai.<provider>.<alias>.api_key`)
-/// and the legacy plaintext config path (`ai.<provider>.<alias>.key`)
-/// are **removed**: a credential still sitting at either is rejected with a
-/// didactic error naming the new vault path to populate — never silently
-/// read.
-///
-/// `kv_getter` receives either a `red.secret.*` path (routed to the
-/// encrypted vault by [`resolve_api_key_from_runtime`]) or a
-/// canonical content key from `red.config` and returns the value if found. Vault-stored keys
-/// are therefore encrypted at rest and rotatable via the existing vault
-/// KV path; the env vars carry no such guarantees, which is why they are
-/// the fallback rather than the primary source.
 pub fn resolve_api_key<F>(
     provider: &AiProvider,
     credential_alias: Option<&str>,
@@ -3923,18 +3712,13 @@ where
         .map(str::trim)
         .filter(|a| !a.is_empty() && *a != "default")
     {
-        // 1. Vault token path (managed, encrypted at rest).
         if let Some(key) = kv_getter(&ai_api_secret_path(provider, alias))? {
             if !key.trim().is_empty() {
                 return Ok(key);
             }
         }
-        // 2. Vault token reachable through a configured indirection ref.
         if let Some(secret_ref) = kv_getter(&ai_api_secret_ref_config_key(provider, alias))? {
             let secret_ref = secret_ref.trim();
-            // The indirection may only name an AI provider credential.
-            // Pointing it at `red.secret.aes_key` or an IAM blob would send
-            // engine-internal key material as a bearer to the provider URL.
             validate_ai_secret_ref(secret_ref)?;
             if let Some(key) = kv_getter(secret_ref)? {
                 if !key.trim().is_empty() {
@@ -3942,12 +3726,9 @@ where
                 }
             }
         }
-        // 3. Env fallback with alias (bootstrap before vault is populated).
         if let Some(key) = resolve_key_from_env_alias(provider, alias) {
             return Ok(key);
         }
-        // Clean break: a credential still sitting at a removed path is
-        // rejected didactically, never silently read (issue #1745).
         reject_removed_credential_paths(provider, alias, &kv_getter)?;
         return Err(crate::RedDBError::Query(format!(
             "credential '{alias}' not found for {}. Set env {} or store it in the vault at '{}'",
@@ -3957,13 +3738,11 @@ where
         )));
     }
 
-    // 1. Vault token path (managed, encrypted at rest).
     if let Some(key) = kv_getter(&ai_api_secret_path(provider, "default"))? {
         if !key.trim().is_empty() {
             return Ok(key);
         }
     }
-    // 2. Vault token reachable through a configured indirection ref.
     if let Some(secret_ref) = kv_getter(&ai_api_secret_ref_config_key(provider, "default"))? {
         let secret_ref = secret_ref.trim();
         validate_ai_secret_ref(secret_ref)?;
@@ -3974,7 +3753,6 @@ where
         }
     }
 
-    // 3. Env fallback (bootstrap before the vault is populated).
     if let Ok(value) = std::env::var(provider.default_key_env_name()) {
         let value = value.trim().to_string();
         if !value.is_empty() {
@@ -3982,8 +3760,6 @@ where
         }
     }
 
-    // Clean break: reject a credential still sitting at a removed path
-    // instead of silently reading it (issue #1745).
     reject_removed_credential_paths(provider, "default", &kv_getter)?;
     if !provider.requires_api_key() {
         return Ok(String::new());
@@ -4009,7 +3785,6 @@ fn validate_ai_secret_ref(secret_ref: &str) -> crate::RedDBResult<()> {
     Ok(())
 }
 
-/// Vault token path (issue #1745): the sole credential source in the vault.
 pub fn ai_api_secret_path(provider: &AiProvider, alias: &str) -> String {
     format!(
         "red.secret.ai.providers.{}.tokens.{}",
@@ -4018,7 +3793,6 @@ pub fn ai_api_secret_path(provider: &AiProvider, alias: &str) -> String {
     )
 }
 
-/// Config key holding a vault indirection ref for the token (issue #1745).
 pub fn ai_api_secret_ref_config_key(provider: &AiProvider, alias: &str) -> String {
     format!(
         "ai.providers.{}.tokens.{}.secret_ref",
@@ -4027,9 +3801,6 @@ pub fn ai_api_secret_ref_config_key(provider: &AiProvider, alias: &str) -> Strin
     )
 }
 
-/// Removed vault path shape (`red.secret.ai.<provider>.<alias>.api_key`,
-/// issue #1745). Probed ONLY to reject with a migration error — never read
-/// as a credential source.
 fn removed_vault_api_key_path(provider: &AiProvider, alias: &str) -> String {
     format!(
         "red.secret.ai.{}.{}.api_key",
@@ -4038,8 +3809,6 @@ fn removed_vault_api_key_path(provider: &AiProvider, alias: &str) -> String {
     )
 }
 
-/// Removed plaintext config path (`ai.<provider>.<alias>.key`,
-/// issue #1745). Probed ONLY to reject with a migration error.
 fn removed_plaintext_config_key(provider: &AiProvider, alias: &str) -> String {
     format!(
         "ai.{}.{}.key",
@@ -4048,9 +3817,6 @@ fn removed_plaintext_config_key(provider: &AiProvider, alias: &str) -> String {
     )
 }
 
-/// Fail with a didactic error if a credential is still parked at either of
-/// the removed paths (old vault shape or legacy plaintext config). The
-/// clean break forbids silently falling back to them (issue #1745).
 fn reject_removed_credential_paths<F>(
     provider: &AiProvider,
     alias: &str,
@@ -4109,8 +3875,6 @@ fn normalize_alias_token(alias: &str) -> String {
     out.trim_matches('_').to_string()
 }
 
-/// A validated endpoint and its resolved credential. Deliberately has no Debug
-/// implementation because the credential must not appear in diagnostics.
 pub struct AiConnection {
     pub api_base: String,
     pub api_key: String,
@@ -4144,15 +3908,6 @@ pub fn resolve_connection_from_runtime(
     Ok(AiConnection { api_base, api_key })
 }
 
-/// Convenience: resolve API key using a RedDBRuntime's KV store.
-///
-/// Emits an `ai.credential.resolve` audit event so operators can answer
-/// "which principal caused us to read
-/// `red.secret.ai.providers.<provider>.tokens.*`?"
-/// even though the read itself is performed as system (the AI subsystem
-/// must always be able to fetch the key the query needs — denying it
-/// would be denying the query at the wrong layer). The audit record
-/// never contains the secret value.
 pub fn resolve_api_key_from_runtime(
     provider: &AiProvider,
     credential_alias: Option<&str>,
@@ -4226,11 +3981,6 @@ pub fn resolve_api_key_from_runtime(
     result
 }
 
-// ============================================================================
-// HuggingFace Inference API
-// ============================================================================
-
-/// Generate embeddings via HuggingFace Inference API.
 pub fn huggingface_embeddings(
     api_key: &str,
     model: &str,
@@ -4253,7 +4003,6 @@ pub fn huggingface_embeddings(
             crate::RedDBError::Query(format!("HuggingFace response parse error: {e}"))
         })?;
 
-        // HF returns [[f32, ...]] for single input
         let vector: Vec<f32> = match &body {
             JsonValue::Array(outer) => outer
                 .iter()
@@ -4277,7 +4026,6 @@ pub fn huggingface_embeddings(
     })
 }
 
-/// Generate text via HuggingFace Inference API.
 pub fn huggingface_prompt(
     api_key: &str,
     model: &str,
@@ -4337,10 +4085,6 @@ pub fn huggingface_prompt(
     })
 }
 
-// ============================================================================
-// Local model stubs (requires 'local-models' feature flag)
-// ============================================================================
-
 const LOCAL_MODELS_DISABLED_MESSAGE: &str = "local embeddings require the `local-models` feature \
 flag at engine build time. Build with: cargo build --features local-models. Alternatively, use \
 the 'ollama' provider with a local Ollama server.";
@@ -4364,7 +4108,6 @@ pub fn local_prompt_unavailable_error() -> crate::RedDBError {
     crate::RedDBError::Query(LOCAL_PROMPT_OUT_OF_SCOPE_MESSAGE.to_string())
 }
 
-/// Local embedding via candle — requires `local-models` feature.
 pub fn local_embeddings(
     _model_id: &str,
     _texts: &[String],
@@ -4372,23 +4115,10 @@ pub fn local_embeddings(
     Err(local_embeddings_unavailable_error())
 }
 
-/// Local prompt via candle — requires `local-models` feature.
 pub fn local_prompt(_model_id: &str, _prompt: &str) -> crate::RedDBResult<AiPromptResponse> {
     Err(local_prompt_unavailable_error())
 }
 
-// ============================================================================
-// gRPC input collection — parity with HTTP /ai/embeddings
-// ============================================================================
-
-/// Collect embedding inputs from any of the three supported shapes.
-///
-/// * `input: "..."` — single string.
-/// * `inputs: ["...", ...]` — array of strings.
-/// * `source_query: "SELECT ..."` — runs a SQL query and projects
-///   either the named `source_field` from each row (source_mode =
-///   "row", default) or every string cell of every result row
-///   (source_mode = "result").
 fn grpc_collect_embedding_inputs(
     runtime: &crate::runtime::RedDBRuntime,
     payload: &JsonValue,
@@ -4507,33 +4237,10 @@ fn grpc_collect_inputs_from_source_query(
     Ok(out)
 }
 
-// ============================================================================
-// gRPC stubs — delegate to the same logic as HTTP handlers
-// ============================================================================
-
-/// gRPC embeddings — shared entrypoint that mirrors the HTTP handler.
-///
-/// Accepts the same JSON payload shape as `POST /ai/embeddings`:
-///
-/// ```json
-/// { "provider": "openai", "model": "text-embedding-3-small",
-///   "inputs": ["hello", "world"], "credential": "optional-alias" }
-/// ```
-///
-/// Input shapes at parity with HTTP: `input` (single string),
-/// `inputs` (array of strings), and `source_query` (SQL that the
-/// runtime executes to materialise the input texts; `source_mode`
-/// = `row` needs `source_collection` + `source_field`, `result`
-/// uses the projected columns). Returns a JSON object with
-/// `provider`, `model`, `embeddings`, `prompt_tokens`,
-/// `total_tokens`. Non-OpenAI-compatible providers are rejected
-/// with a clear message, matching the HTTP handler.
 pub fn grpc_embeddings(
     runtime: &crate::runtime::RedDBRuntime,
     payload: &JsonValue,
 ) -> crate::RedDBResult<JsonValue> {
-    // An explicit `provider` is honoured verbatim; when absent, the
-    // embeddings task pointer drives selection (ADR-0068 §5).
     let provider = match payload
         .get("provider")
         .and_then(|v| v.as_str())
@@ -4546,10 +4253,6 @@ pub fn grpc_embeddings(
     if matches!(provider, AiProvider::Groq | AiProvider::DeepSeek) {
         ensure_provider_supports_embeddings(&provider)?;
     }
-    // Routing matrix mirrors `handle_ai_embeddings`. See that function
-    // for the rationale; in short: HuggingFace gets its own wire
-    // shape, Anthropic fails fast (no embeddings product), and Local
-    // requires a build-time feature flag.
     match &provider {
         AiProvider::Anthropic => {
             return Err(crate::RedDBError::Query(
@@ -4632,14 +4335,6 @@ pub fn grpc_embeddings(
     Ok(JsonValue::Object(obj))
 }
 
-/// gRPC local-provider embedding path (#680).
-///
-/// Mirrors the HTTP local path: resolves a registered+installed local
-/// model, runs the runtime backend, and returns the same JSON shape
-/// the HTTP handler produces (`provider`, `model`, `model_source`,
-/// `model_revision`, `model_engine`, `dimensions`, `embeddings`).
-/// Save-side behaviour is HTTP-only; gRPC mirrors the OpenAI-compatible
-/// gRPC path which also does not persist.
 fn grpc_embeddings_local(
     runtime: &crate::runtime::RedDBRuntime,
     payload: &JsonValue,
@@ -4701,7 +4396,6 @@ fn grpc_embeddings_local(
     Ok(JsonValue::Object(obj))
 }
 
-/// gRPC stub for AI prompt.
 pub fn grpc_prompt(
     _runtime: &crate::runtime::RedDBRuntime,
     _payload: &JsonValue,
@@ -4711,7 +4405,6 @@ pub fn grpc_prompt(
     ))
 }
 
-/// gRPC stub for AI credentials.
 pub fn grpc_credentials(
     _runtime: &crate::runtime::RedDBRuntime,
     _payload: &JsonValue,
@@ -4721,21 +4414,6 @@ pub fn grpc_credentials(
     ))
 }
 
-// ============================================================================
-// Generic OpenAI-compatible client (issue gh-516)
-//
-// Thin blocking client that targets any `{api_base}/chat/completions`
-// and `{api_base}/embeddings` endpoint with arbitrary auth headers.
-// Existing vendor-native paths (`openai_prompt_async`,
-// `anthropic_prompt_async`) remain unchanged; this exists so callers
-// can talk to non-OpenAI providers that expose an OpenAI-compatible
-// surface (Groq, OpenRouter, Together, Ollama, vLLM, LM Studio, ...)
-// without having to register a new `AiProvider` variant.
-// ============================================================================
-
-/// Normalized usage block. Field names follow the Anthropic shape
-/// (`input_tokens` / `output_tokens`) so downstream cost-accounting
-/// has one canonical schema regardless of the upstream provider.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenAiCompatUsage {
     pub input_tokens: Option<u64>,
@@ -4787,13 +4465,6 @@ fn extra_header_refs(headers: &[(String, String)]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// POST `{api_base}/chat/completions` and return a normalized response.
-///
-/// Errors:
-/// * empty model / prompt → `RedDBError::Query`.
-/// * transport / non-2xx → `RedDBError::Query` carrying the status code
-///   and the provider's parsed `error.message` when available, raw body
-///   otherwise.
 pub fn openai_compat_chat(
     request: OpenAiCompatChatRequest,
 ) -> RedDBResult<OpenAiCompatChatResponse> {
@@ -4851,7 +4522,6 @@ pub fn openai_compat_chat(
     })
 }
 
-/// POST `{api_base}/embeddings` and return a normalized response.
 pub fn openai_compat_embeddings(
     request: OpenAiCompatEmbeddingsRequest,
 ) -> RedDBResult<OpenAiCompatEmbeddingsResponse> {
@@ -4899,24 +4569,10 @@ pub fn openai_compat_embeddings(
     })
 }
 
-// ============================================================================
-// Provider mode selector (issue gh-516)
-//
-// `ai.provider` picks the wire-protocol family that engine
-// consumers (currently AskPipeline) should use. This is intentionally
-// distinct from `ai.default.provider`, which names a
-// concrete vendor (openai, groq, ollama, ...). The mode selector
-// answers the prior question of which HTTP shape to speak.
-// ============================================================================
-
-/// Wire-protocol family used by engine-side AI consumers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiProviderMode {
-    /// Generic OpenAI-compatible client (`POST {api_base}/chat/completions`).
     OpenAiCompat,
-    /// Vendor-native OpenAI client (api.openai.com, default headers).
     OpenAiNative,
-    /// Vendor-native Anthropic client (api.anthropic.com, x-api-key).
     AnthropicNative,
 }
 
@@ -4930,7 +4586,6 @@ impl AiProviderMode {
     }
 }
 
-/// Parse a mode token. Accepts hyphen or underscore spellings.
 pub fn parse_provider_mode(name: &str) -> Option<AiProviderMode> {
     match name.trim().to_ascii_lowercase().as_str() {
         "openai-compat" | "openai_compat" | "openaicompat" => Some(AiProviderMode::OpenAiCompat),
@@ -4942,11 +4597,6 @@ pub fn parse_provider_mode(name: &str) -> Option<AiProviderMode> {
     }
 }
 
-/// Resolve the provider mode. Lookup chain:
-/// 1. `REDDB_AI_PROVIDER_MODE` env var.
-/// 2. `red.config` key `ai.provider`.
-/// 3. Returns `None` so callers can fall back to their existing
-///    vendor-based routing.
 pub fn resolve_provider_mode<F>(kv_getter: &F) -> Option<AiProviderMode>
 where
     F: Fn(&str) -> crate::RedDBResult<Option<String>>,
@@ -4964,8 +4614,6 @@ where
     None
 }
 
-/// Map a mode to the matching [`AiProvider`] variant. `OpenAiCompat`
-/// uses the named gateway provider, which requires an explicit endpoint.
 pub fn provider_mode_to_provider(mode: AiProviderMode) -> AiProvider {
     match mode {
         AiProviderMode::OpenAiNative => AiProvider::OpenAi,
@@ -4974,15 +4622,6 @@ pub fn provider_mode_to_provider(mode: AiProviderMode) -> AiProvider {
     }
 }
 
-/// Egress policy for `AiProvider::Custom` base URLs. The server sends the
-/// resolved provider credential as a bearer to this host, so an arbitrary
-/// URL is a credential-exfiltration / SSRF primitive. Rules:
-///   * plaintext `http://` only for loopback hosts (local OpenAI-compatible
-///     servers), `https://` everywhere else;
-///   * literal private / link-local / multicast IP addresses are refused.
-///
-/// `REDDB_AI_ALLOW_PRIVATE_PROVIDERS=1` lifts both restrictions for
-/// deployments that run providers on a private network.
 pub(crate) fn validate_custom_provider_url(url: &str) -> crate::RedDBResult<()> {
     let uri = url.parse::<http::Uri>().map_err(|_| {
         crate::RedDBError::Query("AI endpoint must be an absolute http(s) URL".to_string())

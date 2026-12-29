@@ -1,5 +1,3 @@
-//! A view that is a JOIN, joined again inside a subquery (B-906).
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -27,7 +25,6 @@ fn runtime() -> RedDBRuntime {
     runtime
 }
 
-/// The first column of `sql`, sorted.
 fn ids(runtime: &RedDBRuntime, sql: &str) -> Result<Vec<i64>, String> {
     let result = runtime
         .execute_query(sql)
@@ -46,8 +43,6 @@ fn ids(runtime: &RedDBRuntime, sql: &str) -> Result<Vec<i64>, String> {
     Ok(ids)
 }
 
-/// Conditions over the view `{}`, and the rows of 1, 2 and 3 that they accept.
-/// Each of these views has the values 1 and 3 in `n`.
 const CONDITIONS: &[(&str, &[i64])] = &[
     ("id IN (SELECT y.n FROM s JOIN {} y ON s.id = y.n)", &[1, 3]),
     ("id IN (SELECT y.n FROM {} y JOIN s ON s.id = y.n)", &[1, 3]),
@@ -90,7 +85,6 @@ const CONDITIONS: &[(&str, &[i64])] = &[
     ),
 ];
 
-/// Reads, updates and deletes the rows of `condition` in a table of its own.
 fn wrong_answers(runtime: &RedDBRuntime, condition: &str, accepted: &[i64]) -> Vec<String> {
     run(runtime, "DROP TABLE IF EXISTS t");
     run(runtime, "CREATE TABLE t (id INT, mark INT)");
@@ -154,7 +148,6 @@ fn assert_view(runtime: &RedDBRuntime, view: &str) {
     assert!(wrong.is_empty(), "{view}:\n{}", wrong.join("\n"));
 }
 
-/// `name` as a view of `select`.
 fn assert_select(name: &str, select: &str) {
     let runtime = runtime();
     run(&runtime, &format!("CREATE VIEW {name} AS {select}"));

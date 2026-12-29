@@ -1,9 +1,3 @@
-//! Chaos test: replica LSN-collision divergence fail-closed
-//! (PLAN.md Phase 11.5 + 8 slice).
-//!
-//! Same LSN, different payload bytes is the strongest signal a replica
-//! has of primary corruption or split-brain. Apply must fail closed.
-
 use reddb::replication::cdc::ChangeRecord;
 use reddb::replication::logical::{
     ApplyMode, ApplyOutcome, LogicalApplyError, LogicalChangeApplier,
@@ -36,7 +30,6 @@ fn replica_applier_fails_closed_on_lsn_collision_diff_payload() {
     );
     assert_eq!(applier.last_applied_lsn(), 7);
 
-    // Same LSN, different payload — corruption / split-brain signal.
     let err = applier
         .apply(&db, &record(7, b"forged"), ApplyMode::Replica)
         .expect_err("divergence must fail closed");
@@ -50,7 +43,6 @@ fn replica_applier_fails_closed_on_lsn_collision_diff_payload() {
         other => panic!("expected Divergence, got {other:?}"),
     }
 
-    // Idempotent path: same payload at same LSN must skip cleanly.
     assert_eq!(
         applier
             .apply(&db, &record(7, b"original"), ApplyMode::Replica)

@@ -1,4 +1,3 @@
-//! Native compatibility path for the canonical shared collection lifecycle.
 pub use reddb_engine::storage::manager::*;
 
 #[cfg(test)]
@@ -11,9 +10,6 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    /// Bulk-load `count` rows into a fresh segment and seal it. Bulk-inserted
-    /// entities land in flat storage, where a tombstone keeps its payload
-    /// resident — which is the memory consolidation reclaims.
     fn seal_bulk_segment(manager: &SegmentManager, count: usize) -> Vec<EntityId> {
         let entities: Vec<UnifiedEntity> = (0..count)
             .map(|i| {
@@ -78,10 +74,6 @@ mod tests {
         assert!(!aggregate_pushdown.contains(".for_each_entity("));
         assert!(!ask.contains("for entity in manager.query_all(|_| true)"));
         assert!(!dml.contains("let entities = manager.query_all(|_| true);"));
-        // The DML target scan keeps raw iteration on purpose: its
-        // visibility is kind-conditional (live table rows at the tip
-        // version, everything else under the snapshot), which the uniform
-        // scan API cannot express. `candidate_visible` is the single gate.
         assert_eq!(
             dml_targets
                 .matches("self.candidate_visible(snapshot.as_ref(), entity)")
@@ -89,8 +81,6 @@ mod tests {
             2,
             "both raw DML iterations must route through candidate_visible"
         );
-        // The event-backfill dedup set is deliberately visibility-free:
-        // it must include consumed messages or backfill re-enqueues them.
         assert_eq!(
             events.matches("manager.query_all(").count(),
             1,
@@ -107,10 +97,6 @@ mod tests {
         assert!(!vector.contains("manager.query_all("));
     }
 
-    /// Strip `#[cfg(test)] mod … { … }` blocks so the raw-iteration gate
-    /// only sees production code. Blocks are matched at column zero and
-    /// closed by brace balance, which is why a file may carry a test
-    /// module in the middle and still keep production code after it.
     fn production_source(src: &str) -> String {
         let mut kept: Vec<&str> = Vec::new();
         let lines: Vec<&str> = src.lines().collect();
@@ -139,7 +125,6 @@ mod tests {
         kept.join("\n")
     }
 
-    /// Count raw (visibility-bypassing) iteration entry points.
     fn raw_iteration_sites(src: &str) -> usize {
         src.matches("query_all(").count()
             + src.matches(".for_each_entity").count()
@@ -174,13 +159,6 @@ mod tests {
 
     #[test]
     fn raw_iteration_confined_to_maintenance_allowlist() {
-        // The query paths migrated by Spec #2107 batches 1 and 2. Inside
-        // this perimeter raw iteration is maintenance-only: it bypasses
-        // MVCC visibility entirely, so every remaining site is either an
-        // internal catalog/bookkeeping read that must observe all physical
-        // versions, or one of the three exceptions the batch reviews
-        // documented. A new raw-iteration site changes the count and fails
-        // this gate — route it through `SegmentManager::scan*` instead.
         let allowlist: &[(&str, &str, usize, &str)] = &[
             (
                 "runtime/query_exec/table.rs",
@@ -394,7 +372,6 @@ mod tests {
     #[test]
     fn explicit_snapshot_scan_ignores_ambient_thread_local() {
         let manager = Arc::new(SegmentManager::new("accounts"));
-        // (xmin, xmax) — mix of committed, in-progress and future writers.
         let versions = [(0, 0), (3, 0), (11, 0), (4, 0), (3, 7), (3, 11), (3, 4)];
         for (index, (xmin, xmax)) in versions.iter().enumerate() {
             let row_id = index as u64 + 1;
@@ -421,8 +398,6 @@ mod tests {
             hidden_writers_only: false,
             serializable_reader: None,
         };
-        // A decoy statement frame that would hide almost everything if the
-        // scan ever consulted ambient state instead of its argument.
         let decoy = SnapshotContext {
             branch: None,
             snapshot: Snapshot {
@@ -464,8 +439,6 @@ mod tests {
         );
         assert_eq!(on_installing_thread, HashSet::from([1, 2, 6, 7]));
 
-        // The raw iterators are the maintenance contract: no visibility
-        // filtering at all, on any thread, regardless of installed frames.
         let raw_manager = Arc::clone(&manager);
         let raw_count = std::thread::spawn(move || raw_manager.query_all(|_| true).len())
             .join()
@@ -509,8 +482,6 @@ mod tests {
             |_| {
                 drain_maintenance(&manager);
                 runtime.refresh_memory_accounting();
-                // Other collections (including the runtime catalog) share this
-                // arena, so derive headroom from the complete runtime sample.
                 held_used = runtime.memory_accounting().total_used_bytes();
                 growth = budget
                     .checked_sub(held_used)

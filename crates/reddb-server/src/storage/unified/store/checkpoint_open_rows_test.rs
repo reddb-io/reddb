@@ -1,7 +1,3 @@
-//! A checkpoint while a transaction is open that replaced or deleted rows
-//! written since the last checkpoint. The file gets those rows as they were
-//! committed, without a copy of the whole table, and whatever the transaction
-//! does next, a kill at any moment leaves what was committed.
 use super::{arm_checkpoint_kill, at_checkpoint_points, take_republished_collections};
 use super::{EntityId, UnifiedStore};
 use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -58,7 +54,6 @@ fn integer(value: Option<&Value>) -> i64 {
     }
 }
 
-/// A full read, the count, and the two indexes give exactly `rows`.
 fn check(store: &RedDBRuntime, rows: &Rows, context: &str) {
     let select = |sql: &str| {
         store
@@ -113,7 +108,6 @@ fn check(store: &RedDBRuntime, rows: &Rows, context: &str) {
     }
 }
 
-/// A published table, and rows changed, added and deleted since.
 fn rows_since_the_last_checkpoint(store: &RedDBRuntime) -> Rows {
     run(
         store,
@@ -147,8 +141,6 @@ fn rows_since_the_last_checkpoint(store: &RedDBRuntime) -> Rows {
     rows
 }
 
-/// Rows of the last checkpoint and rows written since, replaced and deleted,
-/// also inside a savepoint that is kept and one that is rolled back.
 fn transaction(store: &RedDBRuntime) {
     for sql in [
         "BEGIN",
@@ -183,8 +175,6 @@ fn unfinished(store: &RedDBRuntime) -> HashSet<u64> {
     snapshots.checkpoint_excluded_state().1
 }
 
-/// The published tree has no row that a transaction of `unfinished` made and
-/// no mark of its deletions. Answers with the number of marked rows.
 fn nothing_unfinished_is_published(
     store: &RedDBRuntime,
     unfinished: &HashSet<u64>,
@@ -232,7 +222,6 @@ fn copies_of_the_table() -> Vec<String> {
         .collect()
 }
 
-/// What a kill of the process at this moment leaves on the disk.
 fn as_a_kill_leaves_it(from: &Path, to: &Path) {
     std::fs::create_dir(to).expect("directory of a kill");
     for entry in std::fs::read_dir(from).expect("files") {
@@ -246,7 +235,6 @@ fn as_a_kill_leaves_it(from: &Path, to: &Path) {
     }
 }
 
-/// Start, checkpoint, stop and start again, with the same rows each time.
 fn starts_with(directory: &Path, bounded: bool, rows: &Rows, context: &str) {
     let path = directory.join("data.rdb");
     let store = open(&path, bounded);
@@ -264,13 +252,8 @@ fn starts_with(directory: &Path, bounded: bool, rows: &Rows, context: &str) {
     store.graceful_shutdown(false).expect("last stop");
 }
 
-/// Points of a checkpoint in their order. At the first one every row is
-/// compared and no page of the table is written yet.
 const POINTS: [&str; 4] = ["compared:scores", "collections", "published", "cut"];
 
-/// The transaction ends (`end`) while the checkpoint is between the comparison
-/// and the write, or after the checkpoint. The process is killed at every
-/// point and after the end.
 fn a_checkpoint_beside_it(bounded: bool, end: &'static str, during: bool) {
     let context = format!("bounded {bounded}, {end}, during the checkpoint: {during}");
     let base = tempfile::tempdir().expect("temporary directory");
@@ -307,7 +290,6 @@ fn a_checkpoint_beside_it(bounded: bool, end: &'static str, during: bool) {
                 }));
                 std::thread::sleep(Duration::from_millis(300));
             }
-            // The rows compared are the rows written: nobody commits between.
             assert!(
                 end != "COMMIT" || !answered.load(Ordering::Acquire),
                 "a commit was answered inside the checkpoint, at {point}"
@@ -321,11 +303,9 @@ fn a_checkpoint_beside_it(bounded: bool, end: &'static str, during: bool) {
     assert_eq!(copies_of_the_table(), Vec::<String>::new(), "{context}");
     assert_eq!(*seen.borrow(), [0, 1, 2, 3], "{context}: points");
     if !during {
-        // Every row it changed: 10 + 10 + 10 + 5 and, in the savepoint, 5 + 3.
         let marked = nothing_unfinished_is_published(&store, &unfinished, &context);
         assert_eq!(marked, 43, "{context}: rows it changed");
         check(&store, &before, &format!("{context}, checkpoint"));
-        // The same rows again, now published already, and others beside them.
         run(
             &store,
             1,
@@ -340,7 +320,6 @@ fn a_checkpoint_beside_it(bounded: bool, end: &'static str, during: bool) {
         None => run(&store, WRITER, end),
     }
     check(&store, &after, &format!("{context}, after its end"));
-    // Only the log has the end of the transaction.
     as_a_kill_leaves_it(&live, &base.path().join("kill-4"));
     store.checkpoint().expect("checkpoint after its end");
     assert_eq!(copies_of_the_table(), Vec::<String>::new(), "{context}");
@@ -391,11 +370,6 @@ fn a_rollback_after_the_checkpoint_of_a_resident_table() {
     a_checkpoint_beside_it(false, "ROLLBACK", false);
 }
 
-/// Two transactions want the same rows. Whoever commits first has them, also
-/// after a checkpoint between and a kill at any moment.
-///
-/// `late`: the other one tries only after the first one has committed, with a
-/// view of the table from before that.
 fn two_transactions_want_a_row(late: bool, first_end: &str) {
     let context = format!("late {late}, first one: {first_end}");
     let base = tempfile::tempdir().expect("temporary directory");
@@ -416,7 +390,6 @@ fn two_transactions_want_a_row(late: bool, first_end: &str) {
         said
     };
     run(&store, OTHER, "BEGIN");
-    // Its view of the table begins with its first statement at the latest.
     run(&store, OTHER, "SELECT COUNT(*) AS n FROM scores");
     transaction(&store);
     if late {
@@ -491,8 +464,6 @@ fn an_older_transaction_wants_a_row_whose_change_is_committed() {
     two_transactions_want_a_row(true, "COMMIT");
 }
 
-/// The process ends at the kill point of a real checkpoint, not only its files
-/// are copied there.
 #[test]
 fn a_process_killed_inside_the_checkpoint_leaves_what_was_committed() {
     const CHILD: &str = "REDDB_TEST_OPEN_ROWS_DIRECTORY";

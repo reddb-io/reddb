@@ -1,8 +1,3 @@
-//! Issue #576 slice 1 — CREATE TIMESERIES ... WITH SESSION_KEY <col>
-//! SESSION_GAP <duration> persists the pair on the collection contract
-//! and surfaces it through the catalog descriptor (and `red.collections`)
-//! across an engine restart.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -14,9 +9,6 @@ use reddb::RedDBRuntime;
 fn session_clause_persists_across_restart() {
     let path = support::PersistentDbPath::new("timeseries-session");
 
-    // First boot — create a timeseries with the WITH clause. The
-    // explicit checkpoint below is the durability boundary that makes
-    // the collection contract available to the reopened runtime.
     let rt = {
         let rt = path.open_runtime();
         let q = &rt;
@@ -34,14 +26,9 @@ fn session_clause_persists_across_restart() {
         assert_eq!(descriptor.session_key.as_deref(), Some("user_id"));
         assert_eq!(descriptor.session_gap_ms, Some(30 * 60_000));
 
-        // `execute_create_timeseries` already calls `persist_metadata`
-        // at the end of the DDL path; `checkpoint_and_reopen` below
-        // flushes the storage boundary before reopening.
         rt
     };
 
-    // Second boot — descriptor is rehydrated from the persisted
-    // contract; both fields survive the restart.
     {
         let rt = support::checkpoint_and_reopen(&path, rt);
         let snapshot = rt.db().catalog_model_snapshot();
@@ -53,9 +40,6 @@ fn session_clause_persists_across_restart() {
         assert_eq!(descriptor.session_key.as_deref(), Some("user_id"));
         assert_eq!(descriptor.session_gap_ms, Some(30 * 60_000));
 
-        // The runtime view materialised through `red.collections`
-        // exposes the same values — proves the surface that the
-        // demoable SELECT targets is wired end-to-end.
         let q = &rt;
         let result = q
             .execute(ExecuteQueryInput {

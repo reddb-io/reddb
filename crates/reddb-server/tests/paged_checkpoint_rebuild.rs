@@ -1,4 +1,3 @@
-//! A failed checkpoint must leave its published tree generation readable.
 use reddb_server::storage::engine::{BTree, HEADER_SIZE, PAGE_SIZE};
 use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore, UnifiedStoreConfig};
 use reddb_types::Value;
@@ -13,7 +12,6 @@ fn published_file_bytes(store: &UnifiedStore) -> Vec<u8> {
     use reddb_file::VfsFile;
     use std::io::SeekFrom;
 
-    // Read the on-disk image through the handle that owns the file lock.
     store
         .pager()
         .unwrap()
@@ -96,7 +94,6 @@ fn unchanged_checkpoint_reuses_the_published_tree_without_growing_the_file() {
     assert_eq!(root(&store), old_root);
     let stable_length = std::fs::metadata(&path).unwrap().len();
     if stable_length != initial_length {
-        // The first catalog switch can need a page before it can release the old catalog.
         let catalog = store.pager().unwrap().manifest_page_id().unwrap();
         assert_eq!(u64::from(catalog) * PAGE_SIZE as u64, initial_length);
         assert_eq!(stable_length, initial_length + PAGE_SIZE as u64);
@@ -372,8 +369,6 @@ fn failed_checkpoint_preserves_all_previously_committed_rows() {
         let store = open(path);
         insert_unpublished_row(&store);
         let limit = (std::fs::metadata(path).unwrap().len() / 2).max((64 * PAGE_SIZE) as u64);
-        // Apply a file-size bound only in the isolated child. Ignoring SIGXFSZ
-        // turns a partial checkpoint's next growth into a real EFBIG I/O error.
         unsafe {
             libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
             assert_eq!(
@@ -388,7 +383,6 @@ fn failed_checkpoint_preserves_all_previously_committed_rows() {
             );
         }
         let failed = store.persist().is_err();
-        // Do not let destructors or another checkpoint repair this crash image.
         std::process::exit(if failed { 0 } else { 91 });
     }
     let directory = tempfile::tempdir().unwrap();
@@ -521,8 +515,6 @@ fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery()
         }
         rt.execute_query("UPDATE indexed_docs SET score = 200 WHERE name = 'alice'")
             .expect("acknowledged write after the last checkpoint");
-        // Skip all destructors: recovery must use the durable checkpoint + WAL,
-        // rather than an orderly shutdown rebuilding/persisting the indexes.
         std::process::exit(0);
     }
 
@@ -705,8 +697,6 @@ fn legacy_paged_document_definition_survives_exit_without_checkpoint() {
         runtime
             .execute_query("INSERT INTO acknowledged_docs DOCUMENT VALUES ({\"score\":7})")
             .expect("acknowledged document write");
-        // Neither runtime shutdown nor an explicit checkpoint may make the
-        // definition durable on behalf of the acknowledged DDL statement.
         std::process::exit(0);
     }
     let directory = tempfile::tempdir().expect("temporary database");
@@ -792,8 +782,6 @@ fn existing_unique_index_if_not_exists_does_not_revalidate_legacy_duplicates() {
         .expect("initial index");
     let store = rt.db().store();
     let manager = store.get_collection("lease_rows").expect("manager");
-    // Model data retained from an older writer, bypassing today's DML admission.
-    // Reopening deliberately preserves such data instead of discarding rows.
     let mut duplicate = manager.query_all(|_| true).remove(0);
     duplicate.id = EntityId::new(100_000);
     duplicate.set_logical_id(duplicate.id);

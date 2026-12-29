@@ -1,5 +1,3 @@
-//! Reading a row by its ID passes the same checks as any other read, however
-//! the statement is written.
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
@@ -14,9 +12,6 @@ use std::sync::Arc;
 
 const SECRETS: [&str; 6] = ["s3cret", "9000", "theirs", "globex", "bob@", "cfg-value"];
 
-/// `clerk` may read `pay`, `docs`, `net`, `vecs` and `series` without `salary`,
-/// and `notes`, `orders` and `people`.
-/// `stranger` may read nothing but `open`.
 fn runtime() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -66,7 +61,6 @@ fn runtime() -> RedDBRuntime {
         store
             .put_policy(Policy::from_json_str(&policy).expect("policy"))
             .expect("store policy");
-        // With a tenant, the user is the one of that name in the tenant.
         store
             .create_user_in_tenant(Some("acme"), user, "p", Role::Write)
             .expect("user of acme");
@@ -81,8 +75,6 @@ fn runtime() -> RedDBRuntime {
     runtime
 }
 
-/// The row ID of the row that was inserted as number `id`. A scan by the
-/// embedder shows every row, also one that a row policy hides from `SELECT`.
 fn row_id(runtime: &RedDBRuntime, table: &str, id: usize) -> u64 {
     let rows = runtime.scan_collection(table, None, 100).expect(table);
     let mut ids: Vec<u64> = rows.items.iter().map(|row| row.id.raw()).collect();
@@ -90,8 +82,6 @@ fn row_id(runtime: &RedDBRuntime, table: &str, id: usize) -> u64 {
     ids[id - 1]
 }
 
-/// Everything that `user` gets back: the number of rows, and their content in
-/// both forms in which a result leaves the server.
 fn read(runtime: &RedDBRuntime, user: &str, sql: &str) -> Result<(usize, String), String> {
     struct Reset;
     impl Drop for Reset {
@@ -112,7 +102,6 @@ fn read(runtime: &RedDBRuntime, user: &str, sql: &str) -> Result<(usize, String)
     Ok((result.records.len(), content))
 }
 
-/// Every way to write the lookup.
 fn forms(table: &str, rid: u64) -> Vec<String> {
     vec![
         format!("SELECT * FROM {table} WHERE _entity_id = {rid}"),
@@ -179,7 +168,6 @@ fn an_allowed_user_gets_the_row() {
     }
 }
 
-/// The shortcut gave every column under its own name (B-389).
 #[test]
 fn the_lookup_returns_the_selected_columns() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -223,8 +211,6 @@ fn a_denied_column_is_not_shown() {
     assert_eq!(read(&runtime, "clerk", &sql).expect(&sql).0, 1);
 }
 
-/// The rights are checked for the named columns alone, so nothing else of the
-/// row may leave the server, whatever kind of row it is.
 #[test]
 fn only_the_named_columns_leave_the_server() {
     let runtime = runtime();
@@ -238,7 +224,6 @@ fn only_the_named_columns_leave_the_server() {
         ("series", "series"),
     ] {
         let rid = row_id(&runtime, table, 1);
-        // `SELECT *` makes a column of everything that the CTE hands over.
         let cte = format!("WITH c AS (SELECT note FROM {source} WHERE id > 0) SELECT * FROM c");
         let shown = read(&runtime, "clerk", &cte);
         if !matches!(&shown, Ok((1, content)) if !content.contains("9000")) {
@@ -268,8 +253,6 @@ fn only_the_named_columns_leave_the_server() {
     assert!(wrong.is_empty(), "wrong:\n{}", wrong.join("\n"));
 }
 
-/// The names of a row can come in any order. That must not decide what the
-/// server says about it.
 #[test]
 fn every_row_has_the_same_fields() {
     let runtime = runtime();
@@ -313,7 +296,6 @@ fn every_row_has_the_same_fields() {
     }
 }
 
-/// The server reads a row's `rtenant` from its field `tenant_id` or `tenant`.
 #[test]
 fn the_tenant_of_a_row_needs_the_right_to_its_field() {
     let runtime = runtime();

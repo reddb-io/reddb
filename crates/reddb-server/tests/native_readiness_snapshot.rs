@@ -1,4 +1,3 @@
-//! Aggregate readiness must reuse the health observation supplied by its caller.
 use reddb_server::application::{NativeUseCases, RuntimeReadiness};
 use reddb_server::{HealthReport, RedDBOptions, RedDBRuntime, StorageDeployPreset};
 
@@ -79,8 +78,6 @@ fn internal_metadata_keeps_large_registries_queryable() {
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
         .unwrap();
     let runtime = RedDBRuntime::with_options(options).unwrap();
-    // Seed enough user collections to exceed the native registry sample limit (32)
-    // so native_registry_complete is genuinely false while internal_record stays queryable.
     for index in 0..34 {
         runtime
             .execute_query(&format!("CREATE TABLE large_registry_{index} (id INT)"))
@@ -99,7 +96,6 @@ fn internal_metadata_keeps_large_registries_queryable() {
     );
 }
 
-/// A start with a copy of the folder of a running server is a start after a kill.
 #[cfg(not(windows))]
 fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).expect("create folder");
@@ -114,7 +110,6 @@ fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-// Windows doesn't let a server copy its own locked database file.
 #[cfg(not(windows))]
 #[test]
 fn an_export_leaves_the_server_healthy() {
@@ -152,7 +147,6 @@ fn an_export_leaves_the_server_healthy() {
             runtime.execute_query(sql).expect(sql);
         }
 
-        // The third one replaces the first.
         for number in 1..=3 {
             let export = runtime
                 .create_export(format!("copy{number}"))

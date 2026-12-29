@@ -1,65 +1,25 @@
-//! Large-value layout for B-tree leaf cells (slice E of PRD #662).
-//!
-//! Wires the standalone slice modules together at the write/read boundary:
-//!
-//! - [`value_codec`] (slice A, #698) decides whether the bytes are worth
-//!   compressing.
-//! - [`OverflowChain`] (slice B, #699) owns the chain of dedicated overflow
-//!   pages.
-//! - `reddb-file` pins the persisted two-bit `(pointer, compressed)` cell
-//!   shape and pointer payload encoding.
-//!
-//! The function entry points are [`encode`] and [`decode`]. They persist
-//! opaque cell bytes whose on-disk shape is owned by `reddb-file`.
-//!
-//! Decision ladder applied by [`encode`]:
-//!
-//! 1. `value.len() > MAX_VALUE_SIZE` → [`ValueLayoutError::ValueTooLarge`]
-//!    (no allocation, no LZ4 work).
-//! 2. Small values stay inline raw, except single-vector rows below the threshold.
-//! 3. Else try LZ4. If the selected raw/compressed bytes fit the native
-//!    leaf's `OVERFLOW_THRESHOLD` → inline with the matching flag.
-//! 4. Else spill via [`OverflowChain`], storing only the pointer in the
-//!    leaf cell.
-//!
-//! Per ADR 0025 (overflow chain MVCC) the chain identity is anchored at
-//! the leaf cell, so this slice does not add any WAL records of its own
-//! — the overflow page writes go through the existing pager path.
-
 use crate::storage::overflow::{OverflowChain, OverflowError};
 use crate::storage::page_store::PageStore;
 use reddb_file::vector_value_codec as value_codec;
 use reddb_file::BTreeValueCell;
 
-/// Encoded values up to this size share a native leaf, raw or compressed.
-/// Larger values spill via [`OverflowChain`] (ADR 0023).
 pub const OVERFLOW_THRESHOLD: usize = reddb_file::BTREE_VALUE_OVERFLOW_THRESHOLD;
 
-/// Preserve compression above the established 1-KiB raw fast path.
 pub const COMPRESSION_THRESHOLD: usize = reddb_file::BTREE_VALUE_COMPRESSION_THRESHOLD;
 
-/// Hard upper bound on logical value size. Values above this are
-/// rejected before any LZ4 or overflow work runs.
-/// 2^28 = 256 MiB per ADR 0023.
 pub const MAX_VALUE_SIZE: usize = reddb_file::BTREE_VALUE_MAX_SIZE;
 
-/// Total stored bytes for a pointer cell — flag byte + payload.
 pub const POINTER_CELL_LEN: usize = reddb_file::BTREE_VALUE_POINTER_CELL_LEN;
 
-/// Errors returned by [`encode`] and [`decode`].
 #[derive(Debug)]
 pub enum ValueLayoutError {
-    /// Logical value length exceeds [`MAX_VALUE_SIZE`].
     ValueTooLarge(usize),
-    /// Stored cell flag byte sets a reserved bit.
     UnknownFlag(u8),
-    /// Stored bytes ended before the expected pointer payload.
-    TruncatedPointer { got: usize },
-    /// LZ4 decode failed.
+    TruncatedPointer {
+        got: usize,
+    },
     Codec(value_codec::ValueCodecError),
-    /// Overflow chain operation failed.
     Overflow(OverflowError),
-    /// Decode scratch plus output would exceed the read's memory allowance.
     ReadLimitExceeded {
         required_bytes: usize,
         limit_bytes: usize,
@@ -126,20 +86,17 @@ fn try_compression(value: &[u8]) -> bool {
             && single_vector_row(value) == Some(true))
 }
 
-// Only the encoding decision changes for single-column SQL rows;
-// the cell uses the existing compressed flag and ordinary read path.
 fn single_vector_row(value: &[u8]) -> Option<bool> {
     let frame = reddb_file::decode_native_entity_record_frame(value).ok()??;
     let mut pos = 0;
     let mut r = reddb_file::native_value::NativeReader::new(frame.entity, &mut pos);
-    r.variable_u64().ok()?; // entity ID
+    r.variable_u64().ok()?;
     if r.byte().ok()? != 0 {
-        // table row
         return Some(false);
     }
     let name_len = r.variable_u32().ok()?;
     r.take(name_len as usize).ok()?;
-    r.variable_u64().ok()?; // row ID
+    r.variable_u64().ok()?;
     let shape = r.byte().ok()?;
     if !matches!(shape, 0 | 6) || r.variable_u32().ok()? != 1 {
         return Some(false);
@@ -151,7 +108,6 @@ fn single_vector_row(value: &[u8]) -> Option<bool> {
     Some(r.byte().ok()? == reddb_types::DataType::Vector.to_byte())
 }
 
-/// Encode only when the result fits in a leaf, without allocating pages.
 pub(crate) fn encode_inline_without_pages(
     value: &[u8],
 ) -> Result<Option<Vec<u8>>, ValueLayoutError> {
@@ -171,25 +127,17 @@ pub(crate) fn encode_inline_without_pages(
     Ok(None)
 }
 
-/// Apply the decision ladder and return the bytes the B-tree should
-/// persist in the leaf cell value slot. May allocate overflow pages
-/// through `pager`.
 pub fn encode<P: PageStore>(pager: &P, value: &[u8]) -> Result<Vec<u8>, ValueLayoutError> {
     if value.len() > MAX_VALUE_SIZE {
         return Err(ValueLayoutError::ValueTooLarge(value.len()));
     }
 
-    // Keep small non-vector values inline without running LZ4.
     if !try_compression(value) {
         return Ok(reddb_file::encode_btree_inline_raw(value));
     }
 
-    // Step 2: try LZ4. The codec returns Raw when
-    // compression would not shrink the input.
     let (codec_flag, codec_bytes) = value_codec::encode(value);
 
-    // Step 3: share leaf space for either selected representation. Keep the
-    // previous compression trigger even when a medium raw value now fits.
     if codec_bytes.len() <= OVERFLOW_THRESHOLD {
         return Ok(match codec_flag {
             value_codec::ValueFlag::Raw => reddb_file::encode_btree_inline_raw(&codec_bytes),
@@ -197,10 +145,6 @@ pub fn encode<P: PageStore>(pager: &P, value: &[u8]) -> Result<Vec<u8>, ValueLay
         });
     }
 
-    // Step 4: spill. We always store the bytes the codec produced —
-    // either Lz4 (with its 4-byte length header) so the reader can
-    // round-trip via the same codec, or Raw bytes when compression
-    // failed to shrink.
     let is_compressed = codec_flag == value_codec::ValueFlag::Lz4;
     let chain = OverflowChain::new(pager);
     let (head, total_len) = chain.store(&codec_bytes)?;
@@ -212,25 +156,14 @@ pub fn encode<P: PageStore>(pager: &P, value: &[u8]) -> Result<Vec<u8>, ValueLay
     ))
 }
 
-/// Output of [`prewrite_overflow_batch`]: pre-encoded B-tree leaf cells (either
-/// inline or 13-byte overflow pointers) paired with the `(page_id, digest)`
-/// entries of all overflow pages written directly to storage (`B-114b`).
 #[derive(Debug)]
 pub struct PrewrittenOverflowBatch {
-    /// One encoded cell per non-oversize input value, paired with its original
-    /// index in the input slice.
     pub cells: Vec<(usize, Vec<u8>)>,
-    /// `(page_id, image_digest)` for every overflow page allocated and written
-    /// by this batch, ready to register via `BTree::attach_prewritten_page_proofs`
-    /// or free on abort.
     pub overflow_proofs: Vec<(u32, [u8; 32])>,
-    /// First `MAX_VALUE_SIZE` violation encountered, if any.
     pub first_oversize: Option<usize>,
 }
 
 impl PrewrittenOverflowBatch {
-    /// All overflow page IDs allocated by this batch (for clean reclamation if
-    /// an off-lock checkpoint aborts before publishing).
     pub fn overflow_page_ids(&self) -> Vec<u32> {
         self.overflow_proofs.iter().map(|&(id, _)| id).collect()
     }
@@ -263,9 +196,6 @@ fn prepare_value_codec(value: &[u8]) -> PreparedCodecItem {
     }
 }
 
-/// Encode a batch of values through the spill ladder using parallel LZ4 trial
-/// (`feature = "full"`, non-WASM, `>= 64` items) and batched direct-stream
-/// overflow page allocation (`B-114b`).
 pub fn encode_batch<P: PageStore>(
     pager: &P,
     values: &[&[u8]],
@@ -274,9 +204,6 @@ pub fn encode_batch<P: PageStore>(
     Ok((batch.cells, batch.first_oversize))
 }
 
-/// Like [`encode_batch`], additionally collecting every written overflow page's
-/// `(page_id, image_digest)` so off-lock pre-writers (`B-114b-2`) can stream
-/// overflow chains directly to disk before attaching proofs to a live `BTree`.
 pub fn prewrite_overflow_batch<P: PageStore>(
     pager: &P,
     values: &[&[u8]],
@@ -360,14 +287,10 @@ fn encode_batch_inner<P: PageStore>(
     })
 }
 
-/// Inspect leaf-cell flags, follow the pointer if any, concatenate the
-/// chain, decode if compressed, return the materialised value.
 pub fn decode<P: PageStore>(pager: &P, stored: &[u8]) -> Result<Vec<u8>, ValueLayoutError> {
     decode_with_budget(pager, stored, usize::MAX)
 }
 
-/// Bound allocations before reading an overflow chain or expanding compressed bytes.
-/// Compressed overflow retains both the encoded chain and its decoded output.
 pub fn decode_with_budget<P: PageStore>(
     pager: &P,
     stored: &[u8],
@@ -449,18 +372,10 @@ fn check_read_budget(required_bytes: usize, limit_bytes: usize) -> Result<(), Va
     Ok(())
 }
 
-/// Return the head overflow page id when `stored` represents a pointer
-/// cell, else `None`. Returns `None` for inline (raw or compressed)
-/// cells and for empty/malformed cells. Callers use this from the
-/// B-tree delete and shrinking-update paths (slice F of PRD #662) to
-/// free the chain before the leaf cell goes away.
 pub fn pointer_head(stored: &[u8]) -> Option<u32> {
     reddb_file::btree_value_pointer_head(stored)
 }
 
-/// `true` when [`encode`] would emit a spill pointer for a value of
-/// this length (without actually spilling). Used by the leaf-fit check
-/// in `bulk_insert_sorted` to size cells before allocation.
 #[inline]
 #[allow(dead_code)]
 pub fn projected_cell_len(input: &[u8]) -> usize {

@@ -9,8 +9,6 @@ pub fn page_layout_and_corruption() {
     page.set_lsn(0x001f_ffff_ffff_ffff);
     page.update_checksum();
 
-    // The file authority must interpret the engine's bytes identically on
-    // native and WASM targets; no browser-specific page representation.
     let header_bytes = page.as_bytes()[..HEADER_SIZE]
         .try_into()
         .expect("page has a complete header");
@@ -31,7 +29,6 @@ pub fn page_layout_and_corruption() {
         Err(PageError::InvalidSize(_))
     ));
 
-    // Header and payload corruption must both fail checksum verification.
     for offset in [8, PAGE_SIZE - 1] {
         let mut corrupt = restored.clone();
         corrupt.as_bytes_mut()[offset] ^= 1;

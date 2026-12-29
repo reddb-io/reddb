@@ -1,52 +1,27 @@
-//! FlatMap Steps
-//!
-//! Steps that expand traversers 1:N (one input produces N outputs).
-//!
-//! # Steps
-//!
-//! - `out()`: Follow outgoing edges
-//! - `in()`: Follow incoming edges
-//! - `both()`: Follow both directions
-//! - `outE()`: Get outgoing edges
-//! - `inE()`: Get incoming edges
-//! - `bothE()`: Get all adjacent edges
-//! - `outV()`, `inV()`, `bothV()`, `otherV()`: Edge vertex accessors
-
 use super::{Step, StepResult, Traverser, TraverserRequirement, TraverserValue};
 use std::any::Any;
 
-/// Trait for flatmap steps (1:N expansion)
 pub trait FlatMapStep: Step {
-    /// Expand a single traverser to multiple
     fn flat_map(&self, traverser: &Traverser) -> Vec<Traverser>;
 }
 
-/// Direction for edge traversal
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
-    /// Outgoing edges
     Out,
-    /// Incoming edges
     In,
-    /// Both directions
     Both,
 }
 
-/// Generic vertex step - traverses edges to adjacent vertices
 #[derive(Debug, Clone)]
 pub struct VertexStep {
     id: String,
     labels: Vec<String>,
-    /// Direction to traverse
     direction: Direction,
-    /// Edge labels to follow (empty = all)
     edge_labels: Vec<String>,
-    /// Return edges instead of vertices
     return_edges: bool,
 }
 
 impl VertexStep {
-    /// Create out() step
     pub fn out(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("out_{}", edge_labels.join("_")),
@@ -57,7 +32,6 @@ impl VertexStep {
         }
     }
 
-    /// Create in() step
     pub fn in_(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("in_{}", edge_labels.join("_")),
@@ -68,7 +42,6 @@ impl VertexStep {
         }
     }
 
-    /// Create both() step
     pub fn both(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("both_{}", edge_labels.join("_")),
@@ -79,7 +52,6 @@ impl VertexStep {
         }
     }
 
-    /// Create outE() step
     pub fn out_e(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("outE_{}", edge_labels.join("_")),
@@ -90,7 +62,6 @@ impl VertexStep {
         }
     }
 
-    /// Create inE() step
     pub fn in_e(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("inE_{}", edge_labels.join("_")),
@@ -101,7 +72,6 @@ impl VertexStep {
         }
     }
 
-    /// Create bothE() step
     pub fn both_e(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("bothE_{}", edge_labels.join("_")),
@@ -112,22 +82,18 @@ impl VertexStep {
         }
     }
 
-    /// Get direction
     pub fn direction(&self) -> Direction {
         self.direction
     }
 
-    /// Get edge labels
     pub fn edge_labels(&self) -> &[String] {
         &self.edge_labels
     }
 
-    /// Check if returning edges
     pub fn returns_edges(&self) -> bool {
         self.return_edges
     }
 
-    /// Set step ID
     pub fn with_id(mut self, id: String) -> Self {
         self.id = id;
         self
@@ -186,34 +152,25 @@ impl Step for VertexStep {
 
 impl FlatMapStep for VertexStep {
     fn flat_map(&self, _traverser: &Traverser) -> Vec<Traverser> {
-        // In real implementation, this would query the graph store
-        // For now, return empty - execution engine will populate
         Vec::new()
     }
 }
 
-/// Out step - convenience alias
 pub type OutStep = VertexStep;
 
-/// In step - convenience alias
 pub type InStep = VertexStep;
 
-/// Both step - convenience alias
 pub type BothStep = VertexStep;
 
-/// Edge step - get edges from current element
 #[derive(Debug, Clone)]
 pub struct EdgeStep {
     id: String,
     labels: Vec<String>,
-    /// Direction
     direction: Direction,
-    /// Edge labels
     edge_labels: Vec<String>,
 }
 
 impl EdgeStep {
-    /// Create outE() step
     pub fn out(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("outE_{}", edge_labels.join("_")),
@@ -223,7 +180,6 @@ impl EdgeStep {
         }
     }
 
-    /// Create inE() step
     pub fn in_(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("inE_{}", edge_labels.join("_")),
@@ -233,7 +189,6 @@ impl EdgeStep {
         }
     }
 
-    /// Create bothE() step
     pub fn both(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("bothE_{}", edge_labels.join("_")),
@@ -293,22 +248,18 @@ impl Step for EdgeStep {
 
 impl FlatMapStep for EdgeStep {
     fn flat_map(&self, _traverser: &Traverser) -> Vec<Traverser> {
-        // Would query graph store for edges
         Vec::new()
     }
 }
 
-/// Edge vertex accessor - gets vertex from edge
 #[derive(Debug, Clone)]
 pub struct EdgeVertexStep {
     id: String,
     labels: Vec<String>,
-    /// Which vertex to get
     direction: Direction,
 }
 
 impl EdgeVertexStep {
-    /// Create outV() step - get target vertex
     pub fn out_v() -> Self {
         Self {
             id: "outV_0".to_string(),
@@ -317,7 +268,6 @@ impl EdgeVertexStep {
         }
     }
 
-    /// Create inV() step - get source vertex
     pub fn in_v() -> Self {
         Self {
             id: "inV_0".to_string(),
@@ -326,7 +276,6 @@ impl EdgeVertexStep {
         }
     }
 
-    /// Create bothV() step - get both vertices
     pub fn both_v() -> Self {
         Self {
             id: "bothV_0".to_string(),
@@ -335,13 +284,11 @@ impl EdgeVertexStep {
         }
     }
 
-    /// Create otherV() step - get opposite vertex from traversal
     pub fn other_v() -> Self {
-        // otherV is context-dependent - needs path info
         Self {
             id: "otherV_0".to_string(),
             labels: Vec::new(),
-            direction: Direction::Both, // Direction determined at runtime
+            direction: Direction::Both,
         }
     }
 }
@@ -374,7 +321,6 @@ impl Step for EdgeVertexStep {
     }
 
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
-        // Get edge and extract vertex
         if let TraverserValue::Edge {
             id: _,
             source,
@@ -417,7 +363,6 @@ impl Step for EdgeVertexStep {
 
 impl FlatMapStep for EdgeVertexStep {
     fn flat_map(&self, traverser: &Traverser) -> Vec<Traverser> {
-        // Delegate to process_traverser
         match self.process_traverser(traverser.clone()) {
             StepResult::Emit(t) => t,
             _ => Vec::new(),
@@ -425,17 +370,14 @@ impl FlatMapStep for EdgeVertexStep {
     }
 }
 
-/// Properties step - get all properties as map
 #[derive(Debug, Clone)]
 pub struct PropertiesStep {
     id: String,
     labels: Vec<String>,
-    /// Property keys to get (empty = all)
     keys: Vec<String>,
 }
 
 impl PropertiesStep {
-    /// Create properties() step
     pub fn new() -> Self {
         Self {
             id: "properties_0".to_string(),
@@ -444,7 +386,6 @@ impl PropertiesStep {
         }
     }
 
-    /// Create properties(keys) step
     pub fn with_keys(keys: Vec<String>) -> Self {
         Self {
             id: format!("properties_{}", keys.join("_")),
@@ -505,8 +446,6 @@ impl Step for PropertiesStep {
 
 impl FlatMapStep for PropertiesStep {
     fn flat_map(&self, traverser: &Traverser) -> Vec<Traverser> {
-        // Would extract properties from vertex/edge
-        // For now, return single property traverser per key
         if let TraverserValue::Map(map) = traverser.value() {
             let mut result = Vec::new();
             for (key, value) in map {
@@ -567,7 +506,6 @@ mod tests {
         };
         let traverser = Traverser::with_value(edge);
 
-        // outV should return target
         let out_v = EdgeVertexStep::out_v();
         let result = out_v.process_traverser(traverser.clone());
         if let StepResult::Emit(t) = result {
@@ -575,7 +513,6 @@ mod tests {
             assert!(matches!(t[0].value(), TraverserValue::Vertex(id) if id == "v2"));
         }
 
-        // inV should return source
         let in_v = EdgeVertexStep::in_v();
         let result = in_v.process_traverser(traverser.clone());
         if let StepResult::Emit(t) = result {
@@ -583,7 +520,6 @@ mod tests {
             assert!(matches!(t[0].value(), TraverserValue::Vertex(id) if id == "v1"));
         }
 
-        // bothV should return both
         let both_v = EdgeVertexStep::both_v();
         let result = both_v.process_traverser(traverser);
         if let StepResult::Emit(t) = result {

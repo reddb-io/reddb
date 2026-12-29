@@ -1,9 +1,3 @@
-//! Process-level serverless writer and failover drills.
-//!
-//! Each contender owns an independent runtime and local database. They share
-//! only the remote snapshot and the filesystem-backed CAS lease store, matching
-//! separate serverless instances on a shared object backend.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode};
@@ -578,8 +572,6 @@ fn operational_serverless_boot_child() -> ExitCode {
             .with_remote_backend(Arc::new(LocalBackend), remote_key)
             .with_atomic_remote_backend(Arc::new(LocalBackend));
         let boot = prepare_lease_loop_if_required(&mut options).expect("prepare production boot");
-        // The files of this server are kept: no other server has claimed the
-        // store in between.
         assert_eq!(options.data_path.as_ref(), Some(&base_path));
         assert!(options.remote_bootstrap_key.is_none());
         let runtime = RedDBRuntime::with_options(options).expect("open native serverless cache");
@@ -600,8 +592,6 @@ fn operational_serverless_boot_child() -> ExitCode {
             .expect("native writer commits");
         assert!(row_exists(&runtime, id));
         runtime.lifecycle().mark_draining();
-        // The renewal thread must retain ownership while requests drain.
-        // Crossing its ttl/3 refresh boundary used to release the lease here.
         std::thread::sleep(Duration::from_secs(3));
         runtime
             .graceful_shutdown(false)

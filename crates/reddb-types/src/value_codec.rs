@@ -1,54 +1,11 @@
-//! On-disk codec registry for [`Value`].
-//!
-//! This module is the **single source of truth** for the byte layout
-//! of every [`Value`] variant. Adding a new variant means:
-//!
-//! 1. Add the variant to [`Value`].
-//! 2. Add the matching [`DataType`] tag (the on-disk type byte).
-//! 3. Add an arm to [`encode`] and [`decode`] in this file.
-//!
-//! That's it — no other file needs to learn the layout. The inherent
-//! [`Value::to_bytes`] / [`Value::from_bytes`] methods stay as the
-//! public API, but they only delegate here.
-//!
-//! ## Why a registry
-//!
-//! Before this module the encode / decode arms lived inside
-//! `types.rs`, mixed with display / coercion / hashing logic. A
-//! parallel `value_type_tag` helper in `storage::query` carried a
-//! third numbering scheme. The result was that every new variant
-//! required edits in three or more places and the tag spaces were
-//! free to drift.
-//!
-//! With the registry there is exactly one mapping
-//! `Value <-> on-disk bytes`. The wire protocol keeps its own,
-//! independent `VAL_*` tag space (see `wire/protocol.rs`); the two
-//! were never identical and any future unification is out of scope.
-//!
-//! ## On-disk format
-//!
-//! Bytes are unchanged versus the previous in-place implementation.
-//! The pinned-byte regression test [`tests::pinned_bytes`] guards
-//! the layout for the canonical variants (Null, Integer, Text, Bool,
-//! Blob).
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::types::{read_varint, write_varint, DataType, Value, ValueError};
 
 mod limit;
 
-/// Alias kept for callers that prefer the registry's own name. The
-/// on-disk tag space is owned by [`DataType`]; `ValueKind` reads
-/// better in registry contexts where the type name is the schema
-/// label rather than a parser concept.
 pub type ValueKind = DataType;
 
-/// On-disk tag byte for a value.
-///
-/// `Value::Null` uses tag `0` (the same byte the legacy code reserved
-/// as the explicit null marker before the [`DataType`] enum existed).
-/// Every other variant returns `data_type().to_byte()`.
 #[inline]
 pub fn type_tag(value: &Value) -> u8 {
     match value {
@@ -57,8 +14,6 @@ pub fn type_tag(value: &Value) -> u8 {
     }
 }
 
-/// Reverse lookup for [`type_tag`]. Returns `None` for unknown bytes;
-/// `Some(DataType::Nullable)` for the dedicated null marker `0`.
 #[inline]
 pub fn type_for_tag(tag: u8) -> Option<ValueKind> {
     if tag == 0 {
@@ -68,23 +23,14 @@ pub fn type_for_tag(tag: u8) -> Option<ValueKind> {
     }
 }
 
-/// C3 TOAST: minimum byte length to attempt zstd compression. Values
-/// shorter than this are stored uncompressed — compression overhead
-/// (~50 ns + header bytes) outweighs savings for small values.
 pub(super) const TOAST_THRESHOLD: usize = 2048;
 
-/// zstd compression level for TOAST values. Level 3 is PG's default
-/// (balanced speed/ratio).
 pub(super) const TOAST_ZSTD_LEVEL: i32 = 3;
 
-/// Encode a value into `out`, appending its on-disk byte sequence.
-///
-/// The first byte is always [`type_tag`] of `value`; the remainder
-/// is the variant-specific payload.
 pub fn encode(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::Null => {
-            out.push(0); // Null marker
+            out.push(0);
         }
         Value::Integer(v) => {
             out.push(DataType::Integer.to_byte());
@@ -100,15 +46,10 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
         }
         Value::Text(s) => {
             let bytes = s.as_bytes();
-            // C3 TOAST: compress text values larger than the threshold.
-            // Stores with `TextZstd` type byte when compression wins;
-            // falls back to plain `Text` for small values or when zstd
-            // doesn't reduce the size (e.g. already-compressed content).
             if bytes.len() > TOAST_THRESHOLD {
                 if let Ok(compressed) = zstd::bulk::compress(bytes, TOAST_ZSTD_LEVEL) {
                     if compressed.len() < bytes.len() {
                         out.push(DataType::TextZstd.to_byte());
-                        // original length first (needed to pre-allocate decompression buffer)
                         write_varint(out, bytes.len() as u64);
                         write_varint(out, compressed.len() as u64);
                         out.extend_from_slice(&compressed);
@@ -121,7 +62,6 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             out.extend_from_slice(bytes);
         }
         Value::Blob(data) => {
-            // C3 TOAST: same pattern as Text.
             if data.len() > TOAST_THRESHOLD {
                 if let Ok(compressed) = zstd::bulk::compress(data, TOAST_ZSTD_LEVEL) {
                     if compressed.len() < data.len() {
@@ -153,11 +93,11 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             out.push(DataType::IpAddr.to_byte());
             match addr {
                 IpAddr::V4(v4) => {
-                    out.push(4); // IPv4 marker
+                    out.push(4);
                     out.extend_from_slice(&v4.octets());
                 }
                 IpAddr::V6(v6) => {
-                    out.push(6); // IPv6 marker
+                    out.push(6);
                     out.extend_from_slice(&v6.octets());
                 }
             }
@@ -393,14 +333,11 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
-/// Decode a single value from `data`, returning the value and the
-/// number of bytes consumed.
 pub fn decode_with_limit(data: &[u8], limit_bytes: usize) -> Result<(Value, usize), ValueError> {
     let mut remaining_bytes = limit_bytes;
     decode_with_budget(data, &mut remaining_bytes)
 }
 
-/// Consume one conservative allocation allowance across multiple value frames.
 pub fn decode_with_budget(
     data: &[u8],
     remaining_bytes: &mut usize,
@@ -415,7 +352,6 @@ pub fn decode_with_budget(
     Ok((value, consumed))
 }
 
-/// Decode a canonical value without a caller-supplied allocation allowance.
 pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
     if data.is_empty() {
         return Err(ValueError::EmptyData);
@@ -424,7 +360,6 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
     let type_byte = data[0];
     let mut offset = 1;
 
-    // Null marker
     if type_byte == 0 {
         return Ok((Value::Null, 1));
     }
@@ -978,19 +913,8 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             offset += len as usize;
             Value::Password(hash)
         }
-        DataType::Nullable => {
-            // Nullable without inner type means null
-            Value::Null
-        }
-        DataType::Unknown => {
-            // Polymorphic placeholder — never stored on disk.
-            // Reaching here means corrupted data or a bug; treat
-            // as null to stay forward-compatible.
-            Value::Null
-        }
-        // C3 TOAST: zstd-compressed Text — transparent decompression.
-        // Wire: encode writes TextZstd when text > TOAST_THRESHOLD and
-        // compression saves space; decode always materialises as Value::Text.
+        DataType::Nullable => Value::Null,
+        DataType::Unknown => Value::Null,
         DataType::TextZstd => {
             let (orig_len, vs1) = read_varint(&data[offset..])?;
             offset += vs1;
@@ -1010,7 +934,6 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             let s = String::from_utf8(decompressed).map_err(|_| ValueError::InvalidUtf8)?;
             Value::text(s)
         }
-        // C3 TOAST: zstd-compressed Blob — same pattern as TextZstd.
         DataType::BlobZstd => {
             let (orig_len, vs1) = read_varint(&data[offset..])?;
             offset += vs1;
@@ -1040,22 +963,12 @@ mod tests {
     use proptest::prelude::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    /// Pinned on-disk byte layout for the canonical [`Value`]
-    /// variants. **If this test breaks, callers with persisted data
-    /// will fail to read older files** — only update the expected
-    /// bytes when you have intentionally migrated the format. A
-    /// silent rewrite is a corruption bug.
-    ///
-    /// Variants pinned: Null, Integer, Text, Boolean, Blob — the
-    /// minimum five required by the codec registry contract.
     #[test]
     fn pinned_bytes() {
-        // Null: just the null marker (0x00).
         let mut buf = Vec::new();
         encode(&Value::Null, &mut buf);
         assert_eq!(buf, vec![0x00], "Value::Null layout drifted");
 
-        // Integer(-1): tag (Integer = 1) + i64 little-endian.
         let mut buf = Vec::new();
         encode(&Value::Integer(-1), &mut buf);
         assert_eq!(
@@ -1064,7 +977,6 @@ mod tests {
             "Value::Integer layout drifted"
         );
 
-        // Text("hi"): tag (Text = 4) + varint(2) + UTF-8 bytes.
         let mut buf = Vec::new();
         encode(&Value::text("hi"), &mut buf);
         assert_eq!(
@@ -1073,12 +985,10 @@ mod tests {
             "Value::Text layout drifted"
         );
 
-        // Boolean(true): tag (Boolean = 6) + 0x01.
         let mut buf = Vec::new();
         encode(&Value::Boolean(true), &mut buf);
         assert_eq!(buf, vec![0x06, 0x01], "Value::Boolean layout drifted");
 
-        // Blob([0x01, 0x02, 0x03]): tag (Blob = 5) + varint(3) + raw.
         let mut buf = Vec::new();
         encode(&Value::Blob(vec![0x01, 0x02, 0x03]), &mut buf);
         assert_eq!(
@@ -1088,9 +998,6 @@ mod tests {
         );
     }
 
-    /// Sanity check that the registry's [`type_tag`] lines up with
-    /// [`DataType::to_byte`] for every storable variant — this is
-    /// what guarantees the on-disk tag space stays single-source.
     #[test]
     fn type_tag_matches_data_type_byte() {
         let samples: &[Value] = &[
@@ -1117,31 +1024,21 @@ mod tests {
         }
     }
 
-    /// Decoder must reject a type byte it does not recognise rather
-    /// than silently returning a default. Guards against on-disk
-    /// corruption being interpreted as a valid value.
     #[test]
     fn rejects_unknown_type_tag() {
-        // 0xFF is outside the registered DataType range.
         let buf = [0xFFu8];
         let err = decode(&buf).expect_err("unknown tag must error");
         assert!(matches!(err, ValueError::InvalidType(0xFF)));
     }
 
-    /// A buffer truncated mid-payload must surface as
-    /// `TruncatedData`, not panic on a slice index. Covers the
-    /// fixed-width and length-prefixed code paths.
     #[test]
     fn rejects_truncated_buffer() {
-        // Empty buffer.
         assert!(matches!(decode(&[]), Err(ValueError::EmptyData)));
 
-        // Integer tag (0x01) needs 8 payload bytes; supply 3.
         let mut buf = vec![DataType::Integer.to_byte()];
         buf.extend_from_slice(&[0x01, 0x02, 0x03]);
         assert!(matches!(decode(&buf), Err(ValueError::TruncatedData)));
 
-        // Text tag (0x04) with varint len=5 but only 2 payload bytes.
         let mut buf = vec![DataType::Text.to_byte()];
         write_varint(&mut buf, 5);
         buf.extend_from_slice(b"ab");
@@ -1347,8 +1244,6 @@ mod tests {
         );
     }
 
-    /// Round-trip: encode then decode must recover the original
-    /// value, byte for byte.
     #[test]
     fn round_trip_canonical_variants() {
         let cases = vec![

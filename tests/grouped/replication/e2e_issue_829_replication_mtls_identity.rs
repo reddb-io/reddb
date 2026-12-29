@@ -1,5 +1,3 @@
-//! Issue #829 — replication mTLS peer identity and ack attribution.
-
 use std::sync::Arc;
 use std::time::Duration;
 

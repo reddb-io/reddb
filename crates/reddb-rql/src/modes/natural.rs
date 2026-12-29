@@ -1,26 +1,9 @@
-//! Natural Language Query Parser
-//!
-//! Translates natural language queries to graph patterns:
-//! - "find all hosts with ssh open"
-//! - "show me credentials for user admin"
-//! - "what vulnerabilities affect host 10.0.0.1?"
-//! - "list users with weak passwords"
-//!
-//! # Approach
-//!
-//! 1. Intent classification (find, show, list, count, path)
-//! 2. Entity extraction (hosts, users, credentials, vulnerabilities)
-//! 3. Property extraction (ip, name, port, cve)
-//! 4. Relationship inference (connects, has, affects)
-//! 5. Generate equivalent graph query
-
 use crate::ast::{
     CompareOp, EdgeDirection, EdgePattern, FieldRef, Filter, GraphPattern, GraphQuery, NodePattern,
     Projection, PropertyFilter as AstPropertyFilter, QueryExpr,
 };
 use reddb_types::types::Value;
 
-/// Natural language parse error
 #[derive(Debug, Clone)]
 pub struct NaturalError {
     pub message: String,
@@ -34,41 +17,26 @@ impl std::fmt::Display for NaturalError {
 
 impl std::error::Error for NaturalError {}
 
-/// A parsed natural language query
 #[derive(Debug, Clone)]
 pub struct NaturalQuery {
-    /// The detected intent
     pub intent: QueryIntent,
-    /// Primary entity type
     pub primary_entity: Option<EntityType>,
-    /// Secondary entity (for relationships)
     pub secondary_entity: Option<EntityType>,
-    /// Extracted entities with values
     pub entities: Vec<ExtractedEntity>,
-    /// Property filters
     pub filters: Vec<PropertyFilter>,
-    /// Relationship type (if any)
     pub relationship: Option<RelationshipType>,
-    /// Limit on results
     pub limit: Option<u64>,
 }
 
-/// Query intent
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueryIntent {
-    /// Find/list entities
     Find,
-    /// Show details
     Show,
-    /// Count entities
     Count,
-    /// Find path between entities
     Path,
-    /// Check if relationship exists
     Check,
 }
 
-/// Entity types in the security domain
 #[derive(Debug, Clone, PartialEq)]
 pub enum EntityType {
     Host,
@@ -83,7 +51,6 @@ pub enum EntityType {
     Network,
 }
 
-/// An extracted entity mention
 #[derive(Debug, Clone)]
 pub struct ExtractedEntity {
     pub entity_type: EntityType,
@@ -91,7 +58,6 @@ pub struct ExtractedEntity {
     pub alias: String,
 }
 
-/// Property filter from natural language
 #[derive(Debug, Clone)]
 pub struct PropertyFilter {
     pub property: String,
@@ -99,7 +65,6 @@ pub struct PropertyFilter {
     pub value: String,
 }
 
-/// Relationship types
 #[derive(Debug, Clone, PartialEq)]
 pub enum RelationshipType {
     HasService,
@@ -115,11 +80,9 @@ pub enum RelationshipType {
     Exposes,
 }
 
-/// Natural language parser
 pub struct NaturalParser;
 
 impl NaturalParser {
-    /// Parse a natural language query
     pub fn parse(input: &str) -> Result<NaturalQuery, NaturalError> {
         let text = Self::normalize(input);
         let tokens: Vec<&str> = text.split_whitespace().collect();
@@ -130,22 +93,16 @@ impl NaturalParser {
             });
         }
 
-        // Detect intent
         let intent = Self::detect_intent(&tokens);
 
-        // Extract entities
         let entities = Self::extract_entities(&text);
 
-        // Determine primary and secondary entity types
         let (primary, secondary) = Self::determine_entity_types(&entities, &text);
 
-        // Extract property filters
         let filters = Self::extract_filters(&text);
 
-        // Detect relationship
         let relationship = Self::detect_relationship(&text, &primary, &secondary);
 
-        // Extract limit
         let limit = Self::extract_limit(&text);
 
         Ok(NaturalQuery {
@@ -159,9 +116,7 @@ impl NaturalParser {
         })
     }
 
-    /// Normalize input text
     fn normalize(input: &str) -> String {
-        // Remove quotes if present
         let trimmed = input.trim();
         let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
             || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
@@ -171,7 +126,6 @@ impl NaturalParser {
             trimmed
         };
 
-        // Convert to lowercase and remove punctuation (except relevant chars)
         unquoted
             .to_lowercase()
             .chars()
@@ -194,7 +148,6 @@ impl NaturalParser {
             .join(" ")
     }
 
-    /// Detect query intent from tokens
     fn detect_intent(tokens: &[&str]) -> QueryIntent {
         let first = tokens.first().copied().unwrap_or("");
 
@@ -210,20 +163,15 @@ impl NaturalParser {
             }
             "path" | "paths" | "route" | "reach" | "reachable" => QueryIntent::Path,
             "is" | "are" | "does" | "can" | "check" => QueryIntent::Check,
-            "what" | "which" | "where" | "who" => {
-                // Question words usually mean find
-                QueryIntent::Find
-            }
+            "what" | "which" | "where" | "who" => QueryIntent::Find,
             _ => QueryIntent::Find,
         }
     }
 
-    /// Extract entities from text
     fn extract_entities(text: &str) -> Vec<ExtractedEntity> {
         let mut entities = Vec::new();
         let mut alias_counter = 0;
 
-        // Entity patterns with regex-like matching
         let entity_patterns: Vec<(EntityType, &[&str], Option<&str>)> = vec![
             (
                 EntityType::Host,
@@ -304,7 +252,6 @@ impl NaturalParser {
         for (entity_type, keywords, _) in entity_patterns {
             for keyword in keywords.iter() {
                 if text.contains(keyword) {
-                    // Try to extract associated value
                     let value = Self::extract_entity_value(text, keyword);
 
                     entities.push(ExtractedEntity {
@@ -313,12 +260,11 @@ impl NaturalParser {
                         alias: format!("e{}", alias_counter),
                     });
                     alias_counter += 1;
-                    break; // Only add once per entity type
+                    break;
                 }
             }
         }
 
-        // Extract IP addresses
         for word in text.split_whitespace() {
             if Self::is_ip_address(word) {
                 let already_has_host = entities
@@ -335,7 +281,6 @@ impl NaturalParser {
             }
         }
 
-        // Extract CVE IDs
         for word in text.split_whitespace() {
             if word.starts_with("cve-") || word.starts_with("cve:") {
                 let cve = word
@@ -354,16 +299,12 @@ impl NaturalParser {
         entities
     }
 
-    /// Extract value associated with an entity keyword
     fn extract_entity_value(text: &str, keyword: &str) -> Option<String> {
-        // Look for patterns like "host 10.0.0.1" or "user admin"
         let parts: Vec<&str> = text.split_whitespace().collect();
 
         for (i, part) in parts.iter().enumerate() {
             if *part == keyword {
-                // Check next word
                 if let Some(next) = parts.get(i + 1) {
-                    // Skip common words
                     if ![
                         "with", "that", "has", "have", "is", "are", "the", "a", "an", "for", "on",
                         "in",
@@ -372,7 +313,6 @@ impl NaturalParser {
                     {
                         return Some(next.to_string());
                     }
-                    // Check word after that
                     if let Some(next2) = parts.get(i + 2) {
                         if ![
                             "with", "that", "has", "have", "is", "are", "the", "a", "an", "for",
@@ -390,7 +330,6 @@ impl NaturalParser {
         None
     }
 
-    /// Check if a string looks like an IP address
     fn is_ip_address(s: &str) -> bool {
         let parts: Vec<&str> = s.split('.').collect();
         if parts.len() != 4 {
@@ -399,13 +338,11 @@ impl NaturalParser {
         parts.iter().all(|p| p.parse::<u8>().is_ok())
     }
 
-    /// Determine primary and secondary entity types
     fn determine_entity_types(
         entities: &[ExtractedEntity],
         text: &str,
     ) -> (Option<EntityType>, Option<EntityType>) {
         if entities.is_empty() {
-            // Infer from text
             if text.contains("host") || text.contains("server") || text.contains("ip") {
                 return (Some(EntityType::Host), None);
             }
@@ -430,16 +367,13 @@ impl NaturalParser {
         (primary, secondary)
     }
 
-    /// Extract property filters from text
     fn extract_filters(text: &str) -> Vec<PropertyFilter> {
         let mut filters = Vec::new();
 
-        // Port number patterns
         if text.contains("port") {
             for word in text.split_whitespace() {
                 if let Ok(port) = word.parse::<u16>() {
                     if port > 0 {
-                        // u16 already constrains to 0-65535
                         filters.push(PropertyFilter {
                             property: "port".to_string(),
                             op: CompareOp::Eq,
@@ -450,7 +384,6 @@ impl NaturalParser {
             }
         }
 
-        // Common service names
         let services = [
             "ssh", "http", "https", "ftp", "smtp", "mysql", "postgres", "redis", "mongodb", "rdp",
             "vnc",
@@ -465,7 +398,6 @@ impl NaturalParser {
             }
         }
 
-        // Critical/high/medium/low severity
         if text.contains("critical") {
             filters.push(PropertyFilter {
                 property: "severity".to_string(),
@@ -486,7 +418,6 @@ impl NaturalParser {
             });
         }
 
-        // Weak passwords
         if text.contains("weak") && (text.contains("password") || text.contains("credential")) {
             filters.push(PropertyFilter {
                 property: "strength".to_string(),
@@ -495,7 +426,6 @@ impl NaturalParser {
             });
         }
 
-        // Open/exposed
         if text.contains("open") || text.contains("exposed") || text.contains("public") {
             filters.push(PropertyFilter {
                 property: "status".to_string(),
@@ -507,13 +437,11 @@ impl NaturalParser {
         filters
     }
 
-    /// Detect relationship type from text
     fn detect_relationship(
         text: &str,
         primary: &Option<EntityType>,
         secondary: &Option<EntityType>,
     ) -> Option<RelationshipType> {
-        // Explicit relationship keywords
         if text.contains("connects to") || text.contains("connected to") || text.contains("reach") {
             return Some(RelationshipType::ConnectsTo);
         }
@@ -536,7 +464,6 @@ impl NaturalParser {
             return Some(RelationshipType::Exposes);
         }
 
-        // Infer from entity types
         match (primary, secondary) {
             (Some(EntityType::Host), Some(EntityType::Service)) => {
                 Some(RelationshipType::HasService)
@@ -558,7 +485,6 @@ impl NaturalParser {
         }
     }
 
-    /// Extract limit from text
     fn extract_limit(text: &str) -> Option<u64> {
         let patterns = [("top ", 4), ("first ", 6), ("limit ", 6), ("show ", 5)];
 
@@ -577,13 +503,11 @@ impl NaturalParser {
 }
 
 impl NaturalQuery {
-    /// Convert to QueryExpr
     pub fn to_query_expr(&self) -> QueryExpr {
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         let mut filters = Vec::new();
 
-        // Create nodes from extracted entities
         for entity in &self.entities {
             let node_type = match entity.entity_type {
                 EntityType::Host => Some("host".to_string()),
@@ -613,10 +537,6 @@ impl NaturalQuery {
             });
         }
 
-        // Add edges based on relationships. Map the natural-language
-        // relationship enum to the canonical edge label string used by
-        // the legacy reserved range; users can introduce new relationship
-        // types by extending this match.
         if let Some(ref relationship) = self.relationship {
             if nodes.len() >= 2 {
                 let edge_label = Some(
@@ -648,7 +568,6 @@ impl NaturalQuery {
             }
         }
 
-        // Convert property filters
         let current_alias = nodes
             .first()
             .map(|n| n.alias.clone())
@@ -664,7 +583,6 @@ impl NaturalQuery {
             });
         }
 
-        // Build projections based on intent
         let projections = match self.intent {
             QueryIntent::Count => vec![Projection::Field(
                 FieldRef::NodeId {
@@ -677,7 +595,6 @@ impl NaturalQuery {
             })],
         };
 
-        // If no nodes were created, create a default based on primary entity
         if nodes.is_empty() {
             if let Some(ref entity_type) = self.primary_entity {
                 let node_label = match entity_type {
@@ -697,7 +614,6 @@ impl NaturalQuery {
             }
         }
 
-        // Fold multiple filters into nested And
         let combined_filter = if filters.is_empty() {
             None
         } else {

@@ -1,5 +1,3 @@
-//! `WITH name (columns) AS (SELECT …)` gives the columns of the SELECT new
-//! names, by position.
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -16,7 +14,6 @@ fn runtime() -> RedDBRuntime {
     runtime
 }
 
-/// The values of the named columns, one text per row.
 fn answer(runtime: &RedDBRuntime, sql: &str, columns: &[&str]) -> Vec<String> {
     let result = runtime.execute_query(sql).expect(sql).result;
     result
@@ -55,13 +52,11 @@ fn the_column_list_names_the_columns() {
             &["x"],
             &["1", "2", "3"],
         ),
-        // The names of two columns change places.
         (
             "WITH q (name, id) AS (SELECT id, name FROM wa) SELECT name, id FROM q ORDER BY name",
             &["name", "id"],
             &["1 one", "2 two", "3 two"],
         ),
-        // The clauses of the SELECT keep the meaning of their own names.
         (
             "WITH q (name) AS (SELECT id FROM wa ORDER BY name DESC, id DESC LIMIT 1) SELECT name FROM q",
             &["name"],
@@ -77,7 +72,6 @@ fn the_column_list_names_the_columns() {
             &["x"],
             &["11", "12", "13"],
         ),
-        // Fewer names than columns.
         (
             "WITH q (x) AS (SELECT id, name FROM wa) SELECT x, name FROM q ORDER BY x",
             &["x", "name"],

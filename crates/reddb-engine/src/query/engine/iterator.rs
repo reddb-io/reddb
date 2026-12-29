@@ -1,25 +1,8 @@
-//! Query Result Iterators
-//!
-//! Lazy evaluation of query results through binding streams.
-//!
-//! # Design
-//!
-//! - Pull-based iteration (demand-driven)
-//! - Composable iterator wrappers
-//! - Memory-efficient streaming
-//! - Early termination support
-
 use super::binding::{Binding, Value, Var};
 use super::cancel::CancelToken;
 use std::collections::HashSet;
 use std::fmt::Debug;
 
-/// Issue #808 / 750d — cooperative cancellation check shared by every
-/// pull-based operator. Returns [`IterError::Cancelled`] the moment the
-/// stream layer raises the token, so a long-running scan / filter / join
-/// loop stops within one row of the cancel signal rather than running to
-/// completion. A `None` token (the default) never cancels, so operators
-/// built without a token behave exactly as before.
 #[inline]
 fn check_shared_cancel(token: &Option<CancelToken>) -> Result<(), IterError> {
     if let Some(token) = token {
@@ -30,19 +13,13 @@ fn check_shared_cancel(token: &Option<CancelToken>) -> Result<(), IterError> {
     Ok(())
 }
 
-/// Result from iterator operations
 pub type IterResult = Result<Option<Binding>, IterError>;
 
-/// Iterator errors
 #[derive(Debug, Clone)]
 pub enum IterError {
-    /// Execution error
     Execution(String),
-    /// Timeout
     Timeout,
-    /// Cancelled
     Cancelled,
-    /// Resource exhausted
     ResourceExhausted(String),
 }
 
@@ -59,43 +36,32 @@ impl std::fmt::Display for IterError {
 
 impl std::error::Error for IterError {}
 
-/// Core trait for binding iterators
 pub trait BindingIterator: Debug + Send {
-    /// Get next binding
     fn next_binding(&mut self) -> IterResult;
 
-    /// Check if there are more results (optional hint)
     fn has_next(&self) -> bool {
-        true // Default: unknown, caller should try next()
+        true
     }
 
-    /// Get variables produced by this iterator
     fn vars(&self) -> Vec<Var>;
 
-    /// Cancel iteration
     fn cancel(&mut self);
 
-    /// Reset iterator to beginning (if supported)
     fn reset(&mut self) -> bool {
-        false // Default: not supported
+        false
     }
 }
 
-/// Base query iterator wrapping a binding source
 #[derive(Debug)]
 pub struct QueryIterBase {
     bindings: Vec<Binding>,
     index: usize,
     vars: Vec<Var>,
     cancelled: bool,
-    /// Issue #808 / 750d — shared cancel token observed on every pull so a
-    /// scan over a large binding set stops promptly when the stream is
-    /// cancelled. `None` (the default) preserves the legacy behaviour.
     cancel: Option<CancelToken>,
 }
 
 impl QueryIterBase {
-    /// Create from binding list
     pub fn new(bindings: Vec<Binding>) -> Self {
         let vars = if let Some(first) = bindings.first() {
             first.all_vars().into_iter().cloned().collect()
@@ -112,7 +78,6 @@ impl QueryIterBase {
         }
     }
 
-    /// Create empty iterator
     pub fn empty() -> Self {
         Self {
             bindings: Vec::new(),
@@ -123,7 +88,6 @@ impl QueryIterBase {
         }
     }
 
-    /// Create single-result iterator
     pub fn single(binding: Binding) -> Self {
         let vars = binding.all_vars().into_iter().cloned().collect();
         Self {
@@ -135,10 +99,6 @@ impl QueryIterBase {
         }
     }
 
-    /// Issue #808 / 750d — attach a shared cancel token. The scan checks it
-    /// on every `next_binding`, so cancelling the token (from the stream
-    /// layer on disconnect or explicit cancel) halts production within one
-    /// row regardless of how many bindings remain.
     pub fn with_cancel(mut self, token: CancelToken) -> Self {
         self.cancel = Some(token);
         self
@@ -153,10 +113,6 @@ impl BindingIterator for QueryIterBase {
         check_shared_cancel(&self.cancel)?;
 
         if self.index < self.bindings.len() {
-            // Each binding is emitted exactly once, so move it out of the
-            // backing store instead of cloning per row. `reset()` remains
-            // structurally valid (index rewinds); it just re-emits the moved
-            // slots as defaults — and it is never invoked on this iterator.
             let binding = std::mem::take(&mut self.bindings[self.index]);
             self.index += 1;
             Ok(Some(binding))
@@ -184,15 +140,10 @@ impl BindingIterator for QueryIterBase {
     }
 }
 
-/// Filter iterator - applies predicate to upstream
 pub struct QueryIterFilter {
     upstream: Box<dyn BindingIterator>,
     predicate: Box<dyn Fn(&Binding) -> bool + Send + Sync>,
     cancelled: bool,
-    /// Issue #808 / 750d — shared cancel token. A highly selective filter
-    /// can pull many upstream rows before yielding one; the token is
-    /// re-checked on every upstream pull so the rejection loop cannot
-    /// outrun the cancel signal.
     cancel: Option<CancelToken>,
 }
 
@@ -207,7 +158,6 @@ impl std::fmt::Debug for QueryIterFilter {
 }
 
 impl QueryIterFilter {
-    /// Create filter iterator
     pub fn new<F>(upstream: Box<dyn BindingIterator>, predicate: F) -> Self
     where
         F: Fn(&Binding) -> bool + Send + Sync + 'static,
@@ -220,7 +170,6 @@ impl QueryIterFilter {
         }
     }
 
-    /// Issue #808 / 750d — attach a shared cancel token (see [`QueryIterBase::with_cancel`]).
     pub fn with_cancel(mut self, token: CancelToken) -> Self {
         self.cancel = Some(token);
         self
@@ -240,7 +189,6 @@ impl BindingIterator for QueryIterFilter {
                     if (self.predicate)(&binding) {
                         return Ok(Some(binding));
                     }
-                    // Continue to next
                 }
                 None => return Ok(None),
             }
@@ -257,7 +205,6 @@ impl BindingIterator for QueryIterFilter {
     }
 }
 
-/// Join iterator - nested loop join
 pub struct QueryIterJoin {
     left: Box<dyn BindingIterator>,
     right_factory: Box<dyn Fn() -> Box<dyn BindingIterator> + Send + Sync>,
@@ -265,10 +212,6 @@ pub struct QueryIterJoin {
     current_right: Option<Box<dyn BindingIterator>>,
     vars: Vec<Var>,
     cancelled: bool,
-    /// Issue #808 / 750d — shared cancel token. A nested-loop join is the
-    /// worst case for unbounded work (|left| × |right|); the token is
-    /// re-checked on every iteration of the merge loop so a cancel stops
-    /// the join without draining the cross product.
     cancel: Option<CancelToken>,
 }
 
@@ -286,7 +229,6 @@ impl std::fmt::Debug for QueryIterJoin {
 }
 
 impl QueryIterJoin {
-    /// Create join iterator
     pub fn new<F>(left: Box<dyn BindingIterator>, right_factory: F, right_vars: Vec<Var>) -> Self
     where
         F: Fn() -> Box<dyn BindingIterator> + Send + Sync + 'static,
@@ -309,7 +251,6 @@ impl QueryIterJoin {
         }
     }
 
-    /// Issue #808 / 750d — attach a shared cancel token (see [`QueryIterBase::with_cancel`]).
     pub fn with_cancel(mut self, token: CancelToken) -> Self {
         self.cancel = Some(token);
         self
@@ -324,21 +265,17 @@ impl BindingIterator for QueryIterJoin {
 
         loop {
             check_shared_cancel(&self.cancel)?;
-            // Try to get next from current right
             if let Some(ref mut right) = self.current_right {
                 if let Some(right_binding) = right.next_binding()? {
-                    // Merge with current left
                     if let Some(ref left_binding) = self.current_left {
                         if let Some(merged) = left_binding.merge(&right_binding) {
                             return Ok(Some(merged));
                         }
-                        // Conflict, continue to next right
                         continue;
                     }
                 }
             }
 
-            // Need new left binding
             match self.left.next_binding()? {
                 Some(left_binding) => {
                     self.current_left = Some(left_binding);
@@ -362,7 +299,6 @@ impl BindingIterator for QueryIterJoin {
     }
 }
 
-/// Union iterator - concatenates multiple iterators
 #[derive(Debug)]
 pub struct QueryIterUnion {
     iterators: Vec<Box<dyn BindingIterator>>,
@@ -372,7 +308,6 @@ pub struct QueryIterUnion {
 }
 
 impl QueryIterUnion {
-    /// Create union iterator
     pub fn new(iterators: Vec<Box<dyn BindingIterator>>) -> Self {
         let mut vars = Vec::new();
         for iter in &iterators {
@@ -422,7 +357,6 @@ impl BindingIterator for QueryIterUnion {
     }
 }
 
-/// Project iterator - selects subset of variables
 #[derive(Debug)]
 pub struct QueryIterProject {
     upstream: Box<dyn BindingIterator>,
@@ -431,7 +365,6 @@ pub struct QueryIterProject {
 }
 
 impl QueryIterProject {
-    /// Create project iterator
     pub fn new(upstream: Box<dyn BindingIterator>, vars: Vec<Var>) -> Self {
         Self {
             upstream,
@@ -463,7 +396,6 @@ impl BindingIterator for QueryIterProject {
     }
 }
 
-/// Slice iterator - limit and offset
 #[derive(Debug)]
 pub struct QueryIterSlice {
     upstream: Box<dyn BindingIterator>,
@@ -475,7 +407,6 @@ pub struct QueryIterSlice {
 }
 
 impl QueryIterSlice {
-    /// Create slice iterator
     pub fn new(upstream: Box<dyn BindingIterator>, offset: u64, limit: Option<u64>) -> Self {
         Self {
             upstream,
@@ -487,12 +418,10 @@ impl QueryIterSlice {
         }
     }
 
-    /// Create limit-only iterator
     pub fn limit(upstream: Box<dyn BindingIterator>, limit: u64) -> Self {
         Self::new(upstream, 0, Some(limit))
     }
 
-    /// Create offset-only iterator
     pub fn offset(upstream: Box<dyn BindingIterator>, offset: u64) -> Self {
         Self::new(upstream, offset, None)
     }
@@ -504,14 +433,12 @@ impl BindingIterator for QueryIterSlice {
             return Err(IterError::Cancelled);
         }
 
-        // Check limit
         if let Some(limit) = self.limit {
             if self.returned >= limit {
                 return Ok(None);
             }
         }
 
-        // Skip offset
         while self.skipped < self.offset {
             match self.upstream.next_binding()? {
                 Some(_) => {
@@ -521,7 +448,6 @@ impl BindingIterator for QueryIterSlice {
             }
         }
 
-        // Return result
         match self.upstream.next_binding()? {
             Some(binding) => {
                 self.returned += 1;
@@ -541,7 +467,6 @@ impl BindingIterator for QueryIterSlice {
     }
 }
 
-/// Sort iterator - orders results
 #[derive(Debug)]
 pub struct QueryIterSort {
     upstream: Box<dyn BindingIterator>,
@@ -551,17 +476,13 @@ pub struct QueryIterSort {
     cancelled: bool,
 }
 
-/// Sort key specification
 #[derive(Debug, Clone)]
 pub struct SortKey {
-    /// Variable to sort by
     pub var: Var,
-    /// Ascending order
     pub ascending: bool,
 }
 
 impl SortKey {
-    /// Create ascending sort key
     pub fn asc(var: Var) -> Self {
         Self {
             var,
@@ -569,7 +490,6 @@ impl SortKey {
         }
     }
 
-    /// Create descending sort key
     pub fn desc(var: Var) -> Self {
         Self {
             var,
@@ -579,7 +499,6 @@ impl SortKey {
 }
 
 impl QueryIterSort {
-    /// Create sort iterator
     pub fn new(upstream: Box<dyn BindingIterator>, comparators: Vec<SortKey>) -> Self {
         Self {
             upstream,
@@ -590,7 +509,6 @@ impl QueryIterSort {
         }
     }
 
-    /// Materialize and sort all results
     fn materialize(&mut self) -> Result<(), IterError> {
         if self.sorted.is_some() {
             return Ok(());
@@ -601,7 +519,6 @@ impl QueryIterSort {
             bindings.push(b);
         }
 
-        // Sort by comparators
         let comparators = self.comparators.clone();
         bindings.sort_by(|a, b| {
             for key in &comparators {
@@ -654,7 +571,6 @@ impl BindingIterator for QueryIterSort {
     }
 }
 
-/// Compare two optional values
 fn compare_values(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
     match (a, b) {
         (None, None) => std::cmp::Ordering::Equal,
@@ -664,7 +580,6 @@ fn compare_values(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
     }
 }
 
-/// Compare two values
 fn compare_value(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a, b) {
         (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
@@ -675,7 +590,6 @@ fn compare_value(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Edge(a), Value::Edge(b)) => a.cmp(b),
         (Value::Uri(a), Value::Uri(b)) => a.cmp(b),
         (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-        // Cross-type comparison: types differ, so we return a consistent ordering
         _ => {
             let type_order = |v: &Value| -> u8 {
                 match v {
@@ -694,7 +608,6 @@ fn compare_value(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
-/// Distinct iterator - removes duplicates
 #[derive(Debug)]
 pub struct QueryIterDistinct {
     upstream: Box<dyn BindingIterator>,
@@ -703,7 +616,6 @@ pub struct QueryIterDistinct {
 }
 
 impl QueryIterDistinct {
-    /// Create distinct iterator
     pub fn new(upstream: Box<dyn BindingIterator>) -> Self {
         Self {
             upstream,
@@ -712,7 +624,6 @@ impl QueryIterDistinct {
         }
     }
 
-    /// Hash a binding for deduplication
     fn hash_binding(binding: &Binding) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -734,7 +645,6 @@ impl BindingIterator for QueryIterDistinct {
                     if self.seen.insert(hash) {
                         return Ok(Some(binding));
                     }
-                    // Already seen, continue
                 }
                 None => return Ok(None),
             }
@@ -751,23 +661,19 @@ impl BindingIterator for QueryIterDistinct {
     }
 }
 
-/// Wrapper for boxed iterator to implement Iterator trait
 pub struct QueryIter {
     inner: Box<dyn BindingIterator>,
 }
 
 impl QueryIter {
-    /// Create from binding iterator
     pub fn new(inner: Box<dyn BindingIterator>) -> Self {
         Self { inner }
     }
 
-    /// Get variables
     pub fn vars(&self) -> Vec<Var> {
         self.inner.vars()
     }
 
-    /// Cancel iteration
     pub fn cancel(&mut self) {
         self.inner.cancel();
     }
@@ -820,7 +726,6 @@ mod tests {
                 .unwrap_or(false)
         });
 
-        // Should skip 1, return 2 and 3
         let b1 = iter.next_binding().unwrap().unwrap();
         assert_eq!(b1.get(&Var::new("x")), Some(&Value::Integer(2)));
 
@@ -835,7 +740,6 @@ mod tests {
         let bindings: Vec<_> = (1..=10).map(make_binding).collect();
         let base = Box::new(QueryIterBase::new(bindings));
 
-        // Offset 2, limit 3
         let mut iter = QueryIterSlice::new(base, 2, Some(3));
 
         let b1 = iter.next_binding().unwrap().unwrap();
@@ -923,14 +827,11 @@ mod tests {
         let bindings: Vec<_> = (1..=100).map(make_binding).collect();
         let mut iter = QueryIterBase::new(bindings);
 
-        // Read a few
         iter.next_binding().unwrap();
         iter.next_binding().unwrap();
 
-        // Cancel
         iter.cancel();
 
-        // Should return cancelled error
         assert!(matches!(iter.next_binding(), Err(IterError::Cancelled)));
     }
 
@@ -946,12 +847,6 @@ mod tests {
         assert!(results.iter().all(|r| r.is_ok()));
     }
 
-    // ---- Issue #808 / 750d — cooperative shared-token cancellation. ----
-
-    /// An upstream that yields rows forever, so a downstream operator's
-    /// loop only terminates when it observes the shared cancel token. Used
-    /// to pin the latency budget for the cancel signal without depending on
-    /// a finite (and slow-to-build) materialised input.
     #[derive(Debug)]
     struct InfiniteScan {
         n: i64,
@@ -978,8 +873,6 @@ mod tests {
 
         assert!(scan.next_binding().unwrap().is_some());
         token.cancel();
-        // The scan still has hundreds of rows buffered, but the shared
-        // token short-circuits the next pull.
         assert!(matches!(scan.next_binding(), Err(IterError::Cancelled)));
     }
 
@@ -988,8 +881,6 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let token = CancelToken::new();
-        // Always-false predicate: the filter pulls from an infinite scan
-        // forever, never yielding. Only the shared token can stop it.
         let upstream = Box::new(InfiniteScan { n: 0 });
         let mut filter = QueryIterFilter::new(upstream, |_| false).with_cancel(token.clone());
 
@@ -1004,8 +895,6 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(matches!(result, Err(IterError::Cancelled)));
-        // Soft latency budget: the cancel must take effect well within a
-        // second even though the filter would otherwise loop forever.
         assert!(
             elapsed < Duration::from_secs(1),
             "cancel took too long to take effect: {elapsed:?}"
@@ -1017,9 +906,6 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let token = CancelToken::new();
-        // Left side never yields a mergeable row (always-false filter over
-        // an infinite scan), so the join's merge loop spins until the
-        // shared token stops it.
         let left = Box::new(
             QueryIterFilter::new(Box::new(InfiniteScan { n: 0 }), |_| false)
                 .with_cancel(token.clone()),
@@ -1050,18 +936,12 @@ mod tests {
 
     #[test]
     fn cancellation_propagates_through_aggregate_consumer() {
-        // An aggregate (e.g. COUNT) drains its upstream to completion. When
-        // the upstream is cancel-aware, the aggregate's own pull surfaces
-        // the Cancelled error rather than looping forever — i.e. the cancel
-        // signal propagates *through* the aggregate without the aggregate
-        // needing its own token.
         let token = CancelToken::new();
         let upstream: Box<dyn BindingIterator> = Box::new(
             QueryIterFilter::new(Box::new(InfiniteScan { n: 0 }), |_| false)
                 .with_cancel(token.clone()),
         );
 
-        // Simulate an aggregate's drain loop.
         fn count_all(mut it: Box<dyn BindingIterator>) -> Result<u64, IterError> {
             let mut n = 0;
             while it.next_binding()?.is_some() {

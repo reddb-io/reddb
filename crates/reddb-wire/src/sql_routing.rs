@@ -1,5 +1,3 @@
-//! Conservative client classification. Unknown SQL stays on the writer.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqlRoute {
     Replica,
@@ -198,29 +196,14 @@ fn sql_tokens(sql: &str) -> Option<Vec<String>> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KvToken<'a> {
-    /// Unquoted ASCII identifier or keyword: `[A-Za-z_][A-Za-z0-9_]*`.
     Ident(&'a str),
-    /// Single-quoted string literal `'...'` (`''` escape allowed, no `\`, no NUL).
-    /// Carries the raw inner slice between the outer quotes.
     SingleQuoted(&'a str),
-    /// Double-quoted identifier `"..."` (`""` escape allowed, no `\`, no NUL,
-    /// nonempty and without empty or `*` dot-separated segments).
-    /// Carries the raw inner slice between the outer quotes.
     DoubleQuoted(&'a str),
-    /// Non-negative ASCII integer literal `[0-9]+`.
     Uint(&'a str),
-    /// `.`
     Dot,
-    /// `;`
     Semi,
 }
 
-/// Strict raw-input lexer for read-only `KV GET` and `KV LIST` routing (`B-68`).
-///
-/// Unlike [`sql_tokens`], this lexer never drops comments, never folds quoted
-/// literals, never splits multi-digit numbers, and fails closed (`None`) on any
-/// punctuation, placeholder (`$`, `?`), comment (`--`, `/*`), backslash escape,
-/// backtick, NUL byte, or non-ASCII byte outside quoted literals.
 fn kv_read_tokens(sql: &str) -> Option<Vec<KvToken<'_>>> {
     if sql.len() > 1_048_576 {
         return None;
@@ -289,7 +272,6 @@ fn kv_read_tokens(sql: &str) -> Option<Vec<KvToken<'_>>> {
             while index < bytes.len() && bytes[index].is_ascii_digit() {
                 index += 1;
             }
-            // Reject malformed tokens like `10abc`, `1e5`, `10_000`.
             if bytes
                 .get(index)
                 .is_some_and(|next| next.is_ascii_alphabetic() || *next == b'_')
@@ -310,8 +292,6 @@ fn kv_read_tokens(sql: &str) -> Option<Vec<KvToken<'_>>> {
             tokens.push(KvToken::Ident(&sql[start..index]));
             continue;
         }
-        // Fail closed on any comment starter (`--`, `/*`), operator (`=`, `:`),
-        // placeholder (`$`, `?`), wildcard (`*`), bracket, backtick, or non-ASCII.
         return None;
     }
     Some(tokens)
@@ -333,9 +313,6 @@ fn unescape_doubled_quote(raw: &str, quote: char) -> String {
     }
 }
 
-/// Mirror `impl_kv::is_red_config_name` plus the reserved `red.*` system namespace
-/// (`red.config`, `red.vault`, `red.secret`, `red.secrets`, `red_config`) so
-/// reserved system collections always fail closed to the primary.
 fn is_reserved_kv_collection(collection: &str) -> bool {
     let normalized = collection.trim().trim_matches('.').to_ascii_lowercase();
     normalized == "red" || normalized == "red_config" || normalized.starts_with("red.")
@@ -375,12 +352,6 @@ fn is_kv_list_clause_keyword(ident: &str) -> bool {
         || ident.eq_ignore_ascii_case("FORMAT")
 }
 
-/// Exact-grammar allow-list recognizer for strictly read-only `CollectionModel::KV`
-/// commands (`KV GET` and `KV LIST`), matching `crates/reddb-rql/src/parser/kv.rs:50-204`.
-///
-/// Any unknown verb, extra clause, trailing token, comment, placeholder,
-/// multi-statement semicolon, `VAULT` / `CONFIG` / `red.*` target, or ambiguous
-/// syntax returns `false` so [`sql_route`] fails closed to [`SqlRoute::Primary`].
 fn is_strict_readonly_kv_query(sql: &str) -> bool {
     let Some(mut tokens) = kv_read_tokens(sql) else {
         return false;
@@ -402,9 +373,6 @@ fn is_strict_readonly_kv_query(sql: &str) -> bool {
     };
 
     if verb.eq_ignore_ascii_case("GET") {
-        // Grammar (`parse_kv_key` for `CollectionModel::KV`):
-        //   KV GET <segment> ( "." <segment> )*
-        // No trailing tokens, clauses, or space-separated arguments allowed.
         let mut cursor = 2usize;
         let Some(first_tok) = tokens.get(cursor).copied() else {
             return false;
@@ -435,8 +403,6 @@ fn is_strict_readonly_kv_query(sql: &str) -> bool {
     }
 
     if verb.eq_ignore_ascii_case("LIST") {
-        // Grammar (`parse_keyed_list` for `CollectionModel::KV`):
-        //   KV LIST <collection> [PREFIX <prefix>] [LIMIT <n>] [OFFSET <n>] [AS JSON | FORMAT JSON]
         let mut cursor = 2usize;
         let Some(first_tok) = tokens.get(cursor).copied() else {
             return false;
@@ -581,14 +547,12 @@ mod tests {
     #[test]
     fn b68_strict_readonly_kv_get_and_list_grammar_allows_exact_forms() {
         for sql in [
-            // Bare default-collection KV GET forms
             "KV GET my_key",
             "kv get my_key;",
             "KV GET 'a:b'",
             "KV GET 'user:42:profile'",
             "KV GET 'a''b'",
             "KV GET \"my_key\"",
-            // Dotted collection.key KV GET forms
             "KV GET bench_kv.k000001",
             "kv   get   sessions.abc123 ; ",
             "KV GET sessions.'a:b'",
@@ -598,7 +562,6 @@ mod tests {
             "KV GET \"sessions\".'a:b'",
             "KV GET settings.feature.flag",
             "KV GET red_cache.key_1",
-            // Exact-grammar KV LIST forms
             "KV LIST bench_kv",
             "kv list bench_kv;",
             "KV LIST ns.bench_kv",
@@ -625,7 +588,6 @@ mod tests {
     #[test]
     fn b68_kv_mutations_vault_config_watch_and_adversarial_inputs_fail_closed() {
         for sql in [
-            // KV mutations & unsupported verbs
             "KV PUT bench_kv.k1 = 'v1'",
             "KV SET bench_kv.k1 = 'v1'",
             "KV DEL bench_kv.k1",
@@ -641,13 +603,11 @@ mod tests {
             "KV COUNT bench_kv",
             "KV EXPIRE bench_kv.k1 60",
             "KV TOUCH bench_kv.k1",
-            // Watch & streaming verbs
             "KV WATCH bench_kv.k1",
             "KV WATCH bench_kv.*",
             "KV WATCH bench_kv.k1 FROM LSN 10",
             "WATCH bench_kv.k1",
             "WATCH user.*",
-            // VAULT & CONFIG (audit/control side effects or reserved namespace)
             "VAULT GET secrets.api_key",
             "VAULT LIST secrets",
             "VAULT LIST secrets PREFIX api LIMIT 10",
@@ -671,7 +631,6 @@ mod tests {
             "KV LIST \"red\".\"config\"",
             "KV LIST red_config",
             "KV LIST red.vault",
-            // Trailing clauses / unsupported KV GET suffixes / space-separated args
             "KV GET bench_kv.k1 TOUCH",
             "KV GET bench_kv.k1 EXPIRE 60",
             "KV GET bench_kv.k1 SET 'x'",
@@ -687,7 +646,6 @@ mod tests {
             "KV GET bench_kv:k1",
             "KV GET bench_kv.123",
             "KV GET `bench_kv`.k1",
-            // Placeholders & backslash escapes
             "KV GET $1",
             "KV GET bench_kv.$1",
             "KV GET ?",
@@ -695,12 +653,10 @@ mod tests {
             "KV LIST bench_kv LIMIT $1",
             "KV LIST bench_kv PREFIX $1",
             "KV LIST bench_kv OFFSET ?",
-            // Comments hiding or annotating KV commands fail closed
             "/* read */ KV GET bench_kv.k1",
             "KV /* inner */ GET bench_kv.k1",
             "KV GET bench_kv.k1 -- trailing comment",
             "KV LIST bench_kv /* comment */ LIMIT 10",
-            // Malformed or extra KV LIST clauses
             "KV LIST",
             "KV LIST 'bench_kv'",
             "KV LIST bench_kv PREFIX",
@@ -719,9 +675,7 @@ mod tests {
             "KV LIST bench_kv AS JSON FORMAT JSON",
             "KV LIST bench_kv EXTRA",
             "KV LIST bench_kv.* LIMIT 10",
-            // Non-ASCII lookalike verb
             "KV GET bench_kv.k1",
-            // Other model DSLs stay strictly on Primary
             "SEARCH VECTOR docs [0.1, 0.2] LIMIT 5",
             "MATCH (n:User) RETURN n",
             "FIND DOCUMENT orders WHERE total > 10",
@@ -734,7 +688,6 @@ mod tests {
             );
         }
 
-        // Multi-statement strings with interior semicolons must never route to Replica
         for sql in [
             "KV GET bench_kv.k1; DROP TABLE users",
             "KV GET bench_kv.k1; KV PUT bench_kv.k1 = 'x'",

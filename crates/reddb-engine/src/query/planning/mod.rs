@@ -1,4 +1,3 @@
-//! Canonical query-plan construction. Hosts retain catalog/index/statistics decisions.
 pub mod aggregation;
 pub mod helpers;
 pub mod shape;
@@ -9,8 +8,6 @@ use reddb_rql::ast::TableQuery;
 use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
 use std::collections::BTreeMap;
 
-/// Read-only catalog decisions. Universal access selection and operator order
-/// stay canonical; physical availability and cardinality stay in the host.
 pub trait TablePlanningHost {
     fn access_path(&self, query: &TableQuery) -> AccessPathDecision;
     fn scan_cardinality(
@@ -23,8 +20,6 @@ pub trait TablePlanningHost {
     fn is_document_projection(&self, query: &TableQuery) -> bool;
 }
 
-/// Build the native canonical table operator chain from the canonical AST.
-/// The chain has at most six nodes; predicate metadata has a separate depth cap.
 pub fn build_table_plan_with_host<H: TablePlanningHost>(
     host: &H,
     query: &TableQuery,

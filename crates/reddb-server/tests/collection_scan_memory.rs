@@ -1,4 +1,3 @@
-//! Collection pages must clone only the requested payload window, over runtime and HTTP.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17,8 +16,6 @@ static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 static MEASUREMENT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn measurement_lock() -> std::sync::MutexGuard<'static, ()> {
-    // The lock carries no data. Each measurement establishes its own
-    // baseline, so a failed assertion must not fail unrelated measurements.
     MEASUREMENT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -29,8 +26,6 @@ fn account_allocated(bytes: usize) {
     PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
 }
 
-// Test-only accounting delegates every allocation to System with its original
-// layout; it never allocates bookkeeping objects or changes pointer ownership.
 unsafe impl GlobalAlloc for TrackedAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc(layout) };
@@ -421,8 +416,6 @@ fn cold_collection_page_skips_payloads_before_its_requested_window() {
         Some(&Value::text("small"))
     );
 
-    // A logical cursor counts only rows admitted by MVCC, moderation and
-    // RLS. A physical skip cannot prove that an unreadable row was visible.
     for cursor in [None, Some(ScanCursor { offset: 1 })] {
         let error = runtime.scan_collection("skip_scan", cursor, 1).unwrap_err();
         assert!(error.to_string().contains("limit"), "{error}");
@@ -467,8 +460,6 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
     let _measurement = measurement_lock();
     let (_directory, cold) = cold_runtime();
     let resident = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("resident runtime");
-    // File recovery restores records before runtime declares column schemas.
-    // Deliberately use a declaration order different from recovery's order.
     resident.db().store().get_or_create_collection("wire_rows");
     cold.db().store().get_or_create_collection("wire_rows");
     let store = cold.db().store();
@@ -521,8 +512,6 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
             .get_collection("wire_rows")
             .expect("recovered collection")
             .set_column_schema_if_empty(vec!["payload".into(), "id".into()]);
-        // Newly written named records are not recovered file records. Keep
-        // their independently observable native representation unchanged.
         let mut overlay =
             UnifiedEntity::table_row(EntityId::new(1_000_004), "wire_rows", 4, vec![]);
         overlay.data = EntityData::Row(RowData {
@@ -647,7 +636,7 @@ fn cold_config_current_reads_and_writes_do_not_retain_old_payloads() {
         .execute_query("PUT CONFIG cfg_versions seed = 'initial'")
         .expect("declare config");
     let large = Value::text(ascii_noise(1024 * 1024));
-    const VERSIONS: u64 = 16; // Existing Config retention window, unchanged.
+    const VERSIONS: u64 = 16;
     install_native_history(
         &runtime,
         "cfg_versions",

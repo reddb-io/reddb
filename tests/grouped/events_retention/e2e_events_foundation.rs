@@ -217,8 +217,6 @@ fn event_subscription_cycle_is_rejected() {
     );
 }
 
-// ── REDACT conformance ─────────────────────────────────────────────────────
-
 #[test]
 fn redact_flat_field_removed_from_insert_event() {
     let rt = rt();
@@ -285,7 +283,6 @@ fn redact_multiple_fields_all_removed() {
 #[test]
 fn redact_nested_dotted_path() {
     let rt = rt();
-    // body is stored as a JSON document column; we redact body.user.email
     exec(
         &rt,
         "CREATE TABLE docs (id INT, body JSON) WITH EVENTS (INSERT) REDACT (body.user.email)",
@@ -318,7 +315,6 @@ fn redact_nested_dotted_path() {
 #[test]
 fn redact_wildcard_nested_path() {
     let rt = rt();
-    // body.*.email strips email from every sub-object inside body
     exec(
         &rt,
         "CREATE TABLE events_log (id INT, body JSON) WITH EVENTS (INSERT) REDACT (body.*.email)",
@@ -369,7 +365,6 @@ fn redact_applied_to_before_in_delete_event() {
         &rt,
         "INSERT INTO profiles (id, email, role) VALUES (42, 'del@example.com', 'admin')",
     );
-    // drain the insert event
     read_event_payload(&rt, "profiles_events");
 
     exec(&rt, "DELETE FROM profiles WHERE id = 42");
@@ -390,20 +385,15 @@ fn redact_applied_to_before_in_delete_event() {
     );
 }
 
-// ── Tenant isolation conformance ───────────────────────────────────────────
-
-/// Conformance case 1: tenant A INSERT lands in acme__users_events only, not in globex__users_events.
 #[test]
 fn tenant_insert_routes_to_tenant_scoped_queue() {
     let rt = rt();
     exec(&rt, "CREATE TABLE users (id INT, name TEXT) WITH EVENTS");
 
-    // In acme context: event must land in acme__users_events
     set_current_tenant("acme".to_string());
     exec(&rt, "INSERT INTO users (id, name) VALUES (1, 'Alice')");
     clear_current_tenant();
 
-    // Create group and read from scoped queue
     exec(&rt, "QUEUE GROUP CREATE acme__users_events evt_readers");
     let payload = read_event_payload(&rt, "acme__users_events");
     assert_eq!(
@@ -413,7 +403,6 @@ fn tenant_insert_routes_to_tenant_scoped_queue() {
     );
     assert_eq!(payload.get("op").and_then(|v| v.as_str()), Some("insert"));
 
-    // globex__users_events must not exist (no event was inserted under globex)
     let globex_queue = rt.db().collection_contract("globex__users_events");
     assert!(
         globex_queue.is_none(),
@@ -421,13 +410,11 @@ fn tenant_insert_routes_to_tenant_scoped_queue() {
     );
 }
 
-/// Conformance case 2: cross-tenant subscription rejected when tenant context active.
 #[test]
 fn cross_tenant_subscription_rejected_without_capability() {
     let rt = rt();
     exec(&rt, "CREATE TABLE users (id INT) WITH EVENTS");
 
-    // In tenant context, ON ALL TENANTS must be rejected
     set_current_tenant("acme".to_string());
     let err = exec_err(
         &rt,
@@ -441,13 +428,11 @@ fn cross_tenant_subscription_rejected_without_capability() {
     );
 }
 
-/// Conformance case 3: cluster-admin (no tenant) can create all-tenants subscription.
 #[test]
 fn cross_tenant_subscription_allowed_for_cluster_admin() {
     let rt = rt();
     exec(&rt, "CREATE TABLE users (id INT) WITH EVENTS");
 
-    // No tenant set = cluster-admin context: ON ALL TENANTS must succeed
     exec(
         &rt,
         "ALTER TABLE users ENABLE EVENTS TO global_audit ON ALL TENANTS",
@@ -467,8 +452,6 @@ fn cross_tenant_subscription_allowed_for_cluster_admin() {
         "subscription must be all_tenants"
     );
 }
-
-// ── Issue #296: multi-subscription per collection ──────────────────────────
 
 #[test]
 fn add_two_subscriptions_both_receive_insert_event() {
@@ -571,11 +554,9 @@ fn drop_subscription_stops_events_to_that_queue() {
     setup_event_queue_group(&rt, "e3_q2");
     exec(&rt, "INSERT INTO events3 (id, val) VALUES (1, 'x')");
 
-    // e3_q2 must have the event
     let e2 = read_event_payload(&rt, "e3_q2");
     assert_eq!(e2["op"], "insert");
 
-    // e3_q1 must be empty: create a group then verify no records come out
     exec(&rt, "QUEUE GROUP CREATE e3_q1 evt_readers");
     let result = &rt
         .execute(ExecuteQueryInput {

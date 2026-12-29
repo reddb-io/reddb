@@ -1,10 +1,3 @@
-//! Multi-level failure domain model, layout validation, drain feasibility, and
-//! strict fail-closed mirror placement (ADR 0089).
-//!
-//! This module is pure (no filesystem, clock, or network I/O) so cluster layout
-//! admission, collection placement checks, drain safety, and strict spread
-//! mirror selection are evaluated deterministically.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -25,7 +18,6 @@ const _: () = assert!(!FAILURE_DOMAIN_KEY_HOST.is_empty());
 const _: () = assert!(!FAILURE_DOMAIN_KEY_DISK.is_empty());
 const _: () = assert!(MIN_HA_VOTER_COUNT == 3);
 
-/// Canonical failure-domain hierarchy levels plus custom lowercase ASCII keys.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpreadLevel {
@@ -73,7 +65,6 @@ impl fmt::Display for SpreadLevel {
     }
 }
 
-/// Typed parse failure for member failure-domain specs and cluster env strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailureDomainParseError {
     EmptySpec,
@@ -130,14 +121,12 @@ impl fmt::Display for FailureDomainParseError {
 
 impl std::error::Error for FailureDomainParseError {}
 
-/// Multi-level failure domain labels for a single cluster member.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureDomainMap {
     labels: BTreeMap<String, String>,
 }
 
 impl FailureDomainMap {
-    /// Construct a validated [`FailureDomainMap`] from a raw label map.
     pub fn from_map(labels: BTreeMap<String, String>) -> Result<Self, FailureDomainParseError> {
         for (key, value) in &labels {
             if !is_valid_domain_key(key) {
@@ -153,11 +142,6 @@ impl FailureDomainMap {
         Ok(Self { labels })
     }
 
-    /// Parse a single member's failure-domain specification.
-    ///
-    /// Accepts either:
-    /// - structured `key=value,key=value` or `key=value:key=value` (cannot mix `,` and `:`), or
-    /// - backward-compatible shorthand `host` or `host/disk`.
     pub fn parse_member_spec(spec: &str) -> Result<Self, FailureDomainParseError> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -178,16 +162,6 @@ impl FailureDomainMap {
         Ok(map)
     }
 
-    /// Parse `REDDB_CLUSTER_FAILURE_DOMAINS` into per-node [`FailureDomainMap`]s.
-    ///
-    /// Grammar (strictly unambiguous, fail-closed):
-    /// - Empty/whitespace-only input returns an empty map.
-    /// - If `;` is present, entries are `;`-separated `node_id=member_spec` pairs
-    ///   (supporting `region=r1,zone=z1;...`, `region=r1:zone=z1;...`, or `h1/d1;...`).
-    /// - If `;` is absent, entries are `,`-separated `node_id=member_spec` pairs
-    ///   where each `member_spec` is shorthand (`host` or `host/disk`) or colon-structured
-    ///   (`region=r1:zone=z1`); mixing structured `key=value` with `,` without `;`
-    ///   fails closed with [`FailureDomainParseError::AmbiguousDelimiter`].
     pub fn parse_cluster_env(raw: &str) -> Result<BTreeMap<String, Self>, FailureDomainParseError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -427,7 +401,6 @@ fn parse_cluster_env_entry(
     Ok((node_id.to_owned(), domains))
 }
 
-/// Pure member view evaluated by cluster layout, placement, drain, and mirror validators.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberLayoutView {
     pub node_id: String,
@@ -459,7 +432,6 @@ impl MemberLayoutView {
     }
 }
 
-/// Cluster-wide layout invariants enforced by [`validate_cluster_layout`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutConstraint {
     pub replication_factor: usize,
@@ -468,7 +440,6 @@ pub struct LayoutConstraint {
     pub allow_single_node_dev: bool,
 }
 
-/// Exhaustive typed rejection returned by layout, placement, drain, and mirror validators.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayoutRejection {
     ZeroReplicationFactor,
@@ -600,8 +571,6 @@ impl fmt::Display for LayoutRejection {
 
 impl std::error::Error for LayoutRejection {}
 
-/// Validate cluster-wide membership, voter quorum, data availability, shared-disk
-/// isolation, and failure-domain spread invariants.
 pub fn validate_cluster_layout(
     members: &[MemberLayoutView],
     constraint: &LayoutConstraint,
@@ -651,8 +620,6 @@ pub fn validate_cluster_layout(
     Ok(())
 }
 
-/// Validate that a collection with `replication_factor`, optional `spread_key`,
-/// and optional `permitted_regions` can be placed across active data members.
 pub fn validate_collection_placement(
     members: &[MemberLayoutView],
     replication_factor: usize,
@@ -687,8 +654,6 @@ pub fn validate_collection_placement(
     Ok(())
 }
 
-/// Validate that draining `draining_node_id` will not violate `max_placed_rf`,
-/// distinct `spread_key` domains, or minimum control-plane voter quorum.
 pub fn validate_drain_feasibility(
     members: &[MemberLayoutView],
     draining_node_id: &str,
@@ -742,13 +707,6 @@ pub fn validate_drain_feasibility(
     Ok(())
 }
 
-/// Deterministically select `replication_factor - 1` mirrors for `owner_id`.
-///
-/// Excludes `owner_id`, witnesses, inactive members, draining members, and
-/// members outside `permitted_regions`. Strictly prefers distinct `spread_key`,
-/// `host`, and `disk` values, and fails closed with [`LayoutRejection`] when
-/// distinct `spread_key` domains cannot be satisfied (never silently
-/// co-locating).
 pub fn select_strict_spread_mirrors(
     owner_id: &str,
     members: &[MemberLayoutView],
@@ -1135,7 +1093,6 @@ mod tests {
         );
         assert!(SpreadLevel::parse("Zone").is_err());
 
-        // Reject malformed member specs.
         for bad in [
             "",
             "   ",
@@ -1156,7 +1113,6 @@ mod tests {
             );
         }
 
-        // Legacy comma-separated shorthand env.
         let legacy_env = FailureDomainMap::parse_cluster_env("CN=n1=h1/d1,n2=h2/d2")
             .expect("invariant: legacy env parses");
         assert_eq!(legacy_env.len(), 2);
@@ -1165,7 +1121,6 @@ mod tests {
         assert_eq!(legacy_env["n2"].host(), Some("h2"));
         assert_eq!(legacy_env["n2"].disk(), Some("d2"));
 
-        // Structured colon-separated with semicolon entry delimiter.
         let colon_env = FailureDomainMap::parse_cluster_env(
             "n1=region=r1:zone=z1:host=h1:disk=d1;n2=region=r1:zone=z2:host=h2:disk=d2",
         )
@@ -1173,19 +1128,16 @@ mod tests {
         assert_eq!(colon_env["n1"].zone(), Some("z1"));
         assert_eq!(colon_env["n2"].disk(), Some("d2"));
 
-        // Structured comma-separated with semicolon entry delimiter.
         let comma_env =
             FailureDomainMap::parse_cluster_env("n1=region=r1,zone=z1;n2=region=r2,zone=z2")
                 .expect("invariant: comma structured env parses");
         assert_eq!(comma_env["n1"].region(), Some("r1"));
         assert_eq!(comma_env["n2"].zone(), Some("z2"));
 
-        // Empty env returns empty map.
         assert!(FailureDomainMap::parse_cluster_env("   ")
             .expect("invariant: blank env returns empty")
             .is_empty());
 
-        // Reject duplicate node_id, ambiguous delimiters, and malformed env syntax.
         for bad_env in [
             "n1=h1,n1=h2",
             "CN=n1=h1,n1=h2",
@@ -1219,7 +1171,6 @@ mod tests {
         };
         assert_eq!(validate_cluster_layout(&valid_3, &constraint), Ok(()));
 
-        // RF = 0 rejected.
         let rf_zero = LayoutConstraint {
             replication_factor: 0,
             ..constraint.clone()
@@ -1229,7 +1180,6 @@ mod tests {
             Err(LayoutRejection::ZeroReplicationFactor)
         );
 
-        // RF = 3 with 2 data + 1 witness rejected (witness never counts as data member).
         let two_data_one_witness = vec![
             data_voter("n1", 5001, "zone=z1,host=h1,disk=d1"),
             data_voter("n2", 5002, "zone=z2,host=h2,disk=d2"),
@@ -1243,7 +1193,6 @@ mod tests {
             })
         );
 
-        // RF = 3 across only 2 zones rejected.
         let two_zones = vec![
             data_voter("n1", 5001, "zone=z1,host=h1,disk=d1"),
             data_voter("n2", 5002, "zone=z1,host=h2,disk=d2"),
@@ -1258,7 +1207,6 @@ mod tests {
             })
         );
 
-        // Duplicate voter zone rejected even when RF=2 satisfies data spread.
         let rf2_distinct_voters = LayoutConstraint {
             replication_factor: 2,
             ..constraint.clone()
@@ -1272,7 +1220,6 @@ mod tests {
             })
         );
 
-        // Shared disk across distinct hosts rejected.
         let shared_disk = vec![
             data_voter("n1", 5001, "zone=z1,host=h1,disk=san0"),
             data_voter("n2", 5002, "zone=z2,host=h2,disk=san0"),
@@ -1286,7 +1233,6 @@ mod tests {
             })
         );
 
-        // Even voter counts (2 and 4) rejected; single node requires allow_single_node_dev.
         let two_voters = vec![
             data_voter("n1", 5001, "zone=z1,host=h1"),
             data_voter("n2", 5002, "zone=z2,host=h2"),
@@ -1324,7 +1270,6 @@ mod tests {
         };
         assert_eq!(validate_cluster_layout(&single_node, &rf1_dev), Ok(()));
 
-        // Duplicate node_id and duplicate gRPC address rejected.
         let dup_id = vec![
             data_voter("n1", 5001, "zone=z1,host=h1"),
             data_voter("n1", 5002, "zone=z2,host=h2"),
@@ -1349,7 +1294,6 @@ mod tests {
             })
         );
 
-        // Missing spread_key label rejected.
         let missing_label = vec![
             data_voter("n1", 5001, "zone=z1,host=h1"),
             data_voter("n2", 5002, "host=h2"),
@@ -1387,7 +1331,6 @@ mod tests {
             })
         );
 
-        // Region with 3 nodes across only 2 zones must reject RF=3 zone spread.
         let clustered_eu = vec![
             data_voter("eu-1", 5001, "region=eu-west,zone=eu-a,host=h1"),
             data_voter("eu-2", 5002, "region=eu-west,zone=eu-a,host=h2"),
@@ -1412,7 +1355,6 @@ mod tests {
             data_voter("n3", 5003, "zone=z3,host=h3,disk=d3"),
         ];
 
-        // Draining 3rd node with RF=3 fails replication check.
         assert_eq!(
             validate_drain_feasibility(&members, "n3", 3, Some("zone")),
             Err(LayoutRejection::DrainWouldViolateReplication {
@@ -1422,7 +1364,6 @@ mod tests {
             })
         );
 
-        // Even with RF=2, draining 3rd voter breaks minimum voter quorum.
         assert_eq!(
             validate_drain_feasibility(&members, "n3", 2, Some("zone")),
             Err(LayoutRejection::DrainWouldBreakVoterQuorum {
@@ -1431,7 +1372,6 @@ mod tests {
             })
         );
 
-        // Adding a 4th node in the WRONG zone (z1) still leaves only 2 zones if n3 drains.
         let mut wrong_zone_replacement = members.clone();
         wrong_zone_replacement.push(data_voter("n4", 5004, "zone=z1,host=h4,disk=d4"));
         assert_eq!(
@@ -1444,7 +1384,6 @@ mod tests {
             })
         );
 
-        // Once a 4th replacement voter joins in a valid domain (z3), drain succeeds.
         members.push(data_voter("n4", 5004, "zone=z3,host=h4,disk=d4"));
         assert_eq!(
             validate_drain_feasibility(&members, "n3", 3, Some("zone")),
@@ -1468,12 +1407,10 @@ mod tests {
         ];
         let us_only: BTreeSet<String> = ["us-east".to_owned()].into_iter().collect();
 
-        // Must pick n3 (z2) and n5 (z3); never n2 (same zone z1), n4 (draining), w1, or eu-1.
         let mirrors = select_strict_spread_mirrors("n1", &members, 3, Some("zone"), Some(&us_only))
             .expect("invariant: 3 distinct us-east zones available");
         assert_eq!(mirrors, vec!["n3".to_owned(), "n5".to_owned()]);
 
-        // Requesting RF=4 in us-east must fail closed (cannot pick witness w1 or co-locate on n2).
         assert_eq!(
             select_strict_spread_mirrors("n1", &members, 4, Some("zone"), Some(&us_only)),
             Err(LayoutRejection::InsufficientDistinctDomains {
@@ -1483,7 +1420,6 @@ mod tests {
             })
         );
 
-        // Two data nodes in same zone + one witness in another zone fails closed for RF=3.
         let witness_cannot_substitute = vec![
             data_voter("n1", 5001, "zone=z1,host=h1"),
             data_voter("n2", 5002, "zone=z2,host=h2"),
@@ -1500,8 +1436,6 @@ mod tests {
 
     #[test]
     fn failure_domain_validator_rejects_impossible_layouts_after_node_kill() {
-        // 4 data nodes across 3 zones (n1,n2 in z1; n3 in z2; n4 in z3).
-        // 3 voters sit in distinct zones (n1 in z1, n3 in z2, n4 in z3); n2 is a non-voting data node.
         let mut n2 = data_voter("n2", 5002, "region=us-east,zone=z1,host=h2,disk=d2");
         n2.is_voter = false;
         let mut members = vec![
@@ -1528,9 +1462,6 @@ mod tests {
             vec!["n3".to_owned(), "n4".to_owned()]
         );
 
-        // Kill n4 (sole member in zone z3): 3 active data nodes still survive (n1, n2, n3),
-        // but only 2 zones remain. Placement and mirror selection must fail closed instead of
-        // silently co-locating two copies in z1.
         members[3].is_active = false;
 
         assert_eq!(
@@ -1554,8 +1485,6 @@ mod tests {
             })
         );
 
-        // Even if a witness in z3 preserves a 3-voter quorum across 3 zones, killing the sole
-        // data member in z3 still leaves only 2 data zones and must reject RF=3 layout/spread.
         members.push(witness_voter(
             "w3",
             5005,

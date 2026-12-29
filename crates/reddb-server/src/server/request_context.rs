@@ -1,23 +1,3 @@
-//! Per-request `OperationContext` factory.
-//!
-//! Single Adapter every handler calls at request entry to build the
-//! context that flows through the use-case + port stack. Centralises:
-//!   * `X-Request-Id` extraction (or minting when absent).
-//!   * `WriteGate::check_consent` for mutating requests — the only
-//!     site that mints `WriteConsent` outside the gate module.
-//!   * Audit-principal resolution from auth headers (anonymous
-//!     fallback when no auth store is configured).
-//!   * Optional connection / xid binding when the caller supplies
-//!     one (PostgreSQL wire passes its session id, gRPC long-lived
-//!     streams attach a transaction xid).
-//!
-//! The factory deliberately does **not** read tenant overrides from
-//! request headers — tenant routing is a separate piece of the
-//! authn/z stack and shouldn't piggyback on the context.
-//!
-//! All methods are `pub(crate)` so handlers reach them via
-//! `self.build_*_context(...)`; no public surface change.
-
 use crate::api::RedDBResult;
 use crate::application::{OperationContext, OperationContextFactory, OperationContextInput};
 use crate::runtime::write_gate::WriteKind;
@@ -25,8 +5,6 @@ use crate::runtime::write_gate::WriteKind;
 use super::RedDBServer;
 
 impl RedDBServer {
-    /// Build a read-only context bound to the request id supplied by
-    /// the caller (or a freshly minted one).
     pub(crate) fn build_read_context(
         &self,
         request_id: Option<&str>,
@@ -39,14 +17,6 @@ impl RedDBServer {
         })
     }
 
-    /// Build a writing context. Calls `WriteGate::check_consent`,
-    /// which is the only way to mint a `WriteConsent` token outside
-    /// the gate module — port methods that demand the token are
-    /// thereby guaranteed to have passed the gate.
-    ///
-    /// Returns `RedDBError::ReadOnly` when the gate refuses the
-    /// requested write kind; the caller should map it to an HTTP
-    /// 403 / gRPC `failed_precondition`.
     pub(crate) fn build_write_context(
         &self,
         kind: WriteKind,
@@ -85,7 +55,6 @@ mod tests {
 
     #[test]
     fn commit_policy_write_context_rejects_unsupported_configuration() {
-        // Isolate the process-wide configuration from concurrent tests.
         let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",

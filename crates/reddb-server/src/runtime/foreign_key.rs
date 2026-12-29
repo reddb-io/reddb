@@ -1,4 +1,3 @@
-//! Immediate MATCH SIMPLE / NO ACTION foreign keys for declared SQL tables.
 use super::*;
 use crate::physical::CollectionContract;
 use reddb_engine::transaction::read::{entity_visibility_check, SnapshotContext};
@@ -13,7 +12,6 @@ fn keys(contract: &CollectionContract) -> impl Iterator<Item = &Constraint> {
         .filter(|key| key.constraint_type.is_foreign_key())
 }
 
-/// Whether rows that `key` connects belong to the same tenant.
 fn keeps_tenant(key: &Constraint, child: Option<&str>, parent: Option<&str>) -> bool {
     (child.is_none() && parent.is_none())
         || key
@@ -26,8 +24,6 @@ fn keeps_tenant(key: &Constraint, child: Option<&str>, parent: Option<&str>) -> 
             })
 }
 
-/// How to find the rows of `child` whose parent is missing. `NOT EXISTS` also
-/// works when the parent table is empty.
 fn orphan_query(child: &str, key: &Constraint) -> String {
     use reddb_rql::renderer::render_identifier as name;
     let columns = key.columns.iter();
@@ -105,7 +101,6 @@ impl RedDBRuntime {
                         key.name
                     )));
                 }
-                // The key compares the place in the list (B-424).
                 let list = |table: &TableDef, column: &str| {
                     table
                         .get_column(column)
@@ -132,7 +127,6 @@ impl RedDBRuntime {
                     key.name
                 )));
             }
-            // A tenant key must participate in the reference on both sides.
             if let Some(discriminator) = tenant {
                 let parent_tenant = if parent_name == contract.name {
                     Some(discriminator.to_owned())
@@ -167,9 +161,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Whether tenancy on `table` may change to `column`. A reference must stay
-    /// inside one tenant, so the referenced table gets tenancy first and loses
-    /// it last.
     pub(super) fn check_foreign_key_tenancy(
         &self,
         table: &str,
@@ -220,7 +211,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Tables from before `check_foreign_key_tenancy` keep working as they did.
     pub(super) fn warn_about_foreign_key_tenancy(&self) {
         let db = self.db();
         if !db.has_foreign_keys(None) {
@@ -268,8 +258,6 @@ impl RedDBRuntime {
         })
     }
 
-    // The caller holds the publication fence until the proposed writes become visible.
-    // At COMMIT, validate the writer's versions with a fresh snapshot under the same fence.
     pub(crate) fn validate_foreign_key_changes(
         &self,
         changed: Option<&str>,
@@ -289,8 +277,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Check every foreign key once, after [`Self::import_dump_row`]. For each
-    /// key that doesn't hold, an error says which rows, and how to find them.
     pub fn check_imported_references(&self) -> RedDBResult<()> {
         const NAMED: usize = 20;
         if !self.db().has_foreign_keys(None) {
@@ -461,7 +447,6 @@ impl RedDBRuntime {
             })
     }
 
-    /// `table` and all tables that can lose rows with one of its rows, sorted.
     pub(super) fn cascade_tables(&self, table: &str) -> std::collections::BTreeSet<String> {
         let mut tables = std::collections::BTreeSet::from([table.to_owned()]);
         if !self.participates_in_foreign_key(table) {
@@ -536,8 +521,6 @@ impl RedDBRuntime {
         result
     }
 
-    /// Compute the transitive closure before publishing any descendant tombstones.
-    /// Physical IDs deduplicate cycles and multiple paths to the same child.
     pub(super) fn delete_cascade_dependents(
         &self,
         table: &str,

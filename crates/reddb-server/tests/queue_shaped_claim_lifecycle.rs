@@ -1,19 +1,3 @@
-//! Issue #1609 — queue-shaped `CLAIM` routes through `QueueLifecycle`.
-//!
-//! A `UPDATE q CLAIM LIMIT n ...` against a *queue* collection is a
-//! delivery acquisition under the `QueueLifecycle` state machine (ADR
-//! 0020), not a raw UPDATE of the underlying queue rows. These tests
-//! exercise the runtime seam so every transport inherits the behaviour:
-//!
-//! - a queue `CLAIM` acquires up to N pending deliveries (returning the
-//!   opaque `delivery_id`) and locks them so a concurrent claim skips
-//!   them — proving the lifecycle owns delivery state, not a raw mutation;
-//! - the acquired `delivery_id` is a real lifecycle handle: `QUEUE ACK`
-//!   retires it, preserving ACK/NACK/retry/DLQ semantics;
-//! - a `CLAIM` shape the delivery seam cannot express (descending
-//!   `ORDER BY`, or `CLAIM EXACT`) returns a clear `InvalidOperation`
-//!   rather than silently mutating queue storage.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -46,8 +30,6 @@ fn queue_claim_acquires_deliveries_and_locks_them() {
     exec(&rt, "QUEUE PUSH qclaim 'job-2'");
     exec(&rt, "QUEUE PUSH qclaim 'job-3'");
 
-    // Queue-shaped CLAIM: the SET / WHERE are subsumed by delivery
-    // acquisition — the lifecycle transitions the messages to pending.
     let first = rt
         .execute_query(
             "UPDATE qclaim SET status = 'processing' WHERE status = 'pending' \
@@ -62,9 +44,6 @@ fn queue_claim_acquires_deliveries_and_locks_them() {
         "each claimed message carries a delivery_id"
     );
 
-    // The first two deliveries are locked under the lifecycle, so a second
-    // claim skips them and only acquires the one remaining message. A raw
-    // storage mutation would not hold delivery locks this way.
     let second = rt
         .execute_query(
             "UPDATE qclaim SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC",
@@ -93,15 +72,11 @@ fn queue_claim_delivery_id_is_a_real_lifecycle_handle() {
         .next()
         .expect("a delivery was acquired");
 
-    // ACK against the acquired delivery_id retires the message through the
-    // QueueLifecycle — proving the CLAIM produced a genuine delivery, and
-    // that ACK/NACK/retry/DLQ semantics stay under lifecycle authority.
     exec(
         &rt,
         &format!("QUEUE ACK qack WITH delivery_id = '{delivery_id}'"),
     );
 
-    // The queue is now drained: no message remains to claim.
     let empty = rt
         .execute_query(
             "UPDATE qack SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC",

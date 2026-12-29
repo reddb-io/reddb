@@ -1,15 +1,3 @@
-//! Runtime config / secret / KV resolution.
-//!
-//! Extracted verbatim from `impl_core.rs` (impl_core slice 7/10, issue #1628).
-//! Houses the config-tier readers, secret encrypt/decrypt pipeline, and vault
-//! KV accessors:
-//!
-//! - **Free helpers** — `seed_storage_deploy_config`, `show_secrets_allows_key`,
-//!   `secret_sql_value_to_string`, `insert_config_json_path`,
-//!   `insert_config_json_segments`, `show_config_json_result`.
-//! - **Methods** — `vault_kv_get`, `vault_kv_try_set`, `secret_aes_key`,
-//!   `config_bool`, `binary_document_body_enabled`, `config_u64`, `config_f64`,
-//!   `config_string`, `secret_auto_encrypt`.
 use super::*;
 
 pub(crate) fn seed_storage_deploy_config(
@@ -63,8 +51,6 @@ pub(crate) fn secret_sql_value_to_string(value: &Value) -> RedDBResult<String> {
     }
 }
 
-/// The value that `SET CONFIG` stores. A setting is text, so a value that
-/// would become a placeholder, such as `***`, is refused instead of lost.
 pub(crate) fn config_sql_value_to_json(value: &Value) -> RedDBResult<crate::serde_json::Value> {
     fn any(value: &Value, test: fn(&Value) -> bool) -> bool {
         match value {
@@ -223,7 +209,6 @@ mod tests {
         );
         assert_eq!(shown(&runtime), vec![Value::text("saved")]);
 
-        // A value set afterwards is resident and replaces the one on disk.
         runtime
             .execute_query("SET CONFIG probe.string = 'newer'")
             .expect("replace");
@@ -404,7 +389,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Read a vault KV secret from the configured AuthStore, if present.
     pub fn vault_kv_get(&self, key: &str) -> Option<String> {
         self.inner
             .auth_store
@@ -413,8 +397,6 @@ impl RedDBRuntime {
             .and_then(|store| store.vault_kv_get(key))
     }
 
-    /// Write a vault KV secret and fail if the encrypted vault write is
-    /// unavailable or cannot be made durable.
     pub fn vault_kv_try_set(&self, key: String, value: String) -> RedDBResult<()> {
         let store = self.inner.auth_store.read().clone().ok_or_else(|| {
             RedDBError::Query("secret storage requires an enabled, unsealed vault".to_string())
@@ -424,19 +406,11 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Query(err.to_string()))
     }
 
-    /// Returns the vault AES key (`red.secret.aes_key`) if an auth
-    /// store is wired and a key has been generated. Used by the
-    /// `Value::Secret` encrypt/decrypt pipeline.
     pub(crate) fn secret_aes_key(&self) -> Option<[u8; 32]> {
         let guard = self.inner.auth_store.read();
         guard.as_ref().and_then(|s| s.vault_secret_key())
     }
 
-    /// Resolve a boolean flag from `red.config`. Defaults to `default`
-    /// when the key is missing or not coercible. If the same key has
-    /// been written multiple times (SET CONFIG appends new rows), the
-    /// most recent entity wins. Env-var overrides
-    /// (`REDDB_<UP_DOTTED>`) take highest precedence.
     pub(crate) fn config_bool(&self, key: &str, default: bool) -> bool {
         if let Some(raw) = self.inner.env_config_overrides.get(key) {
             if let Some(reddb_types::Value::Boolean(b)) =
@@ -453,10 +427,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Whether DOCUMENT writes should store the body as the native binary
-    /// container (PRD-1398, ADR-0063). On by default after the production
-    /// cutover. Reads decode the container transparently regardless of this
-    /// flag.
     pub(crate) fn binary_document_body_enabled(&self) -> bool {
         self.config_bool("storage.binary_document_body", true)
     }
@@ -502,8 +472,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Whether `SECRET('...')` literals should be encrypted with the
-    /// vault AES key on INSERT. Default `true`.
     pub(crate) fn secret_auto_encrypt(&self) -> bool {
         self.config_bool("secret.auto_encrypt", true)
     }

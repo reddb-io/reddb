@@ -1,4 +1,3 @@
-//! A replica must be able to replay every acknowledged record above its retention pin.
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};

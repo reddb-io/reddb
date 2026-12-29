@@ -68,8 +68,6 @@ fn append_only_retention_deletes_expired_rows_without_external_segments() {
         ))
         .unwrap();
     runtime.flush().expect("live row checkpoint");
-    // Physical counts include MVCC tombstones until compaction. Scan without
-    // the SQL retention filter to prove that the sweeper deleted the row.
     let live_ids = |rt: &RedDBRuntime| {
         let mut ids = Vec::new();
         rt.db()
@@ -91,8 +89,6 @@ fn append_only_retention_deletes_expired_rows_without_external_segments() {
             .unwrap();
         ids
     };
-    // A tick deliberately yields when a background checkpoint owns the
-    // publication fence. Retry bounded work instead of assuming immediate entry.
     for _ in 0..100 {
         runtime.sweep_retention_tick(1000);
         if live_ids(&runtime) == [Value::Integer(2)] {

@@ -17,12 +17,8 @@ pub(super) use reddb_engine::query::records::{
 use reddb_rql::sql_lowering::effective_table_projections;
 use std::rc::Rc;
 
-/// How the rows of one collection are read: every reader and every write that
-/// looks for its rows prepares a stored row here before it looks at a field.
 pub(crate) struct StoredRows {
     store: std::sync::Arc<crate::storage::UnifiedStore>,
-    /// Only a declared DOCUMENT finds its fields in a body kept as JSON text.
-    /// A TABLE with a JSON column named body has exactly the same row shape.
     documents: bool,
 }
 
@@ -42,8 +38,6 @@ impl StoredRows {
         self.documents
     }
 
-    /// The row with everything a statement can name: the tags of a point, and
-    /// the fields of a document in either form of its body.
     pub(crate) fn read<'a>(
         &self,
         entity: &'a UnifiedEntity,
@@ -67,8 +61,6 @@ impl StoredRows {
     }
 }
 
-/// A document whose body is kept as JSON text, with the fields that a condition
-/// can name. `None` for every other row: it can be tested as it is.
 pub(super) fn document_from_text(
     db: &RedDB,
     entity: &UnifiedEntity,
@@ -85,12 +77,8 @@ pub(super) fn document_from_text(
     Ok(binary_body(entity)?.map(|body| with_body(entity.clone(), body)))
 }
 
-/// The body of a document is not JSON, so nobody knows its fields.
 pub(super) struct UnreadableBody;
 
-/// The body of a document kept as JSON text, in the form that every field
-/// lookup reads. `None` for a body that has it already or is no object: a list
-/// or a plain value has no fields.
 fn binary_body(entity: &UnifiedEntity) -> Result<Option<Vec<u8>>, UnreadableBody> {
     let row = entity.data.as_row();
     let Some(Value::Json(bytes)) = row.and_then(|row| row.get_field("body")) else {
@@ -120,8 +108,6 @@ fn with_body(mut entity: UnifiedEntity, body: Vec<u8>) -> UnifiedEntity {
             row.columns[index] = Value::Json(body);
         }
     }
-    // The stored bloom covers the envelope only. Compiled predicates must also
-    // consider the names in the document body.
     entity.field_bloom = reddb_engine::storage::entity::compute_entity_field_bloom(&entity.data);
     entity
 }
@@ -130,9 +116,6 @@ pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str
     let prev_rcollection = record.get("rcollection").cloned();
     let val = Value::text(collection);
     record.set_arc(sys_key_rcollection(), val.clone());
-    // Keep the legacy `collection` alias aligned with `rcollection` whenever it
-    // was populated from the default envelope (e.g. a graph node's `node_type`)
-    // rather than a user-declared column/property.
     let current_collection = record.get("collection");
     if current_collection.is_none()
         || (prev_rcollection.is_some() && current_collection == prev_rcollection.as_ref())
@@ -167,11 +150,6 @@ pub(super) fn scan_runtime_table_source_records(
     scan_runtime_table_source_records_limited(db, table, None)
 }
 
-/// Like `scan_runtime_table_source_records` but stops after `limit`
-/// visible rows when one is supplied. Pushes LIMIT down so that
-/// `SELECT * FROM t LIMIT N` does not materialise the full table
-/// before truncating — the hot case for dashboards and `\d`-style
-/// exploration queries.
 pub(super) fn scan_runtime_table_source_records_limited(
     db: &RedDB,
     table: &str,
@@ -193,10 +171,6 @@ pub(super) fn scan_runtime_table_source_records_limited(
     }
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
 
-    // A5 — parallel scan: for large unfiltered tables, collect entities once
-    // then convert to records in parallel using the thread-pool coordinator.
-    // The threshold guards against spawn overhead dominating on small tables.
-    // Finite windows have already taken the bounded sequential path above.
     use crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
     let entity_count = manager.count();
     let go_parallel = !crate::runtime::function_budget::stored_function_active()
@@ -256,12 +230,6 @@ pub(super) fn scan_runtime_table_source_records_limited(
         return Ok(records);
     }
 
-    // Issue #806 — the unbounded sequential scan flows through the
-    // bounded-memory streaming channel. Collecting the stream reproduces
-    // the previous `Vec` exactly (same materializer, same scan order)
-    // while giving streaming consumers an O(chunk) resident set. The
-    // limited path above keeps its early-stop loop so `SELECT * … LIMIT N`
-    // still stops scanning as soon as it has N rows.
     let records = stream_runtime_table_source_scan(
         db,
         table,
@@ -272,9 +240,6 @@ pub(super) fn scan_runtime_table_source_records_limited(
     Ok(records)
 }
 
-/// Materialize only the requested visible window. Skipped rows are visited in
-/// storage scan order and released before the next row, without buffering a
-/// prefix proportional to OFFSET or reserving the caller's entire LIMIT.
 pub(super) fn scan_runtime_table_source_records_window(
     db: &RedDB,
     table: &str,
@@ -296,7 +261,6 @@ pub(super) fn scan_runtime_table_source_records_window(
     scan_runtime_table_source_records_matching(db, table, offset, limit, |_| Ok(true))
 }
 
-/// Apply the predicate before counting OFFSET and LIMIT.
 pub(super) fn scan_runtime_table_source_records_matching(
     db: &RedDB,
     table: &str,
@@ -357,12 +321,7 @@ pub(super) fn scan_runtime_universal_source_records_limited(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     use crate::runtime::impl_core::capture_current_snapshot;
 
-    // Cross-collection scans may run inside std::thread::scope — capture
-    // the snapshot so worker threads see the same MVCC view instead of
-    // defaulting to "no snapshot" (every row visible).
     let snapshot = capture_current_snapshot();
-    // Each collection is read under the caller's own rights on it, as if the
-    // statement had named it. The scans below stay on this thread.
     let runtime = super::execution_context::begin_universal_source_read().ok_or_else(|| {
         RedDBError::Query("the universal source can only be read inside a statement".into())
     })?;
@@ -430,8 +389,6 @@ pub(super) fn scan_runtime_universal_source_records_limited(
             if !reader.admits_entity(&mut hydrated) {
                 return None;
             }
-            // The owned variant drops the row's column names, which column
-            // policies and masks need.
             let mut record = runtime_any_record_from_entity_ref(&hydrated)?;
             if !reader.admits_columns(&record) {
                 return None;
@@ -448,18 +405,6 @@ pub(super) fn scan_runtime_universal_source_records_limited(
     Ok(records)
 }
 
-/// Issue #806 — bounded-memory streaming scan for the unfiltered
-/// full-table `SELECT *`.
-///
-/// Collects the visible entity *handles* once (the same cheap working
-/// set the parallel scan path already builds), then converts each to a
-/// [`UnifiedRecord`] lazily, so a streaming consumer holds only one
-/// chunk at a time rather than the whole table. The rows are produced by
-/// the same materializer and in the same scan order as the sequential
-/// [`scan_runtime_table_source_records_limited`] path, so collecting the
-/// stream reproduces the previous materialized result byte-for-byte.
-/// Non-row entities that the materializer cannot render are skipped,
-/// matching the sequential path's `if let Some(record)` filter.
 pub(crate) fn stream_runtime_table_source_scan(
     db: &RedDB,
     table: &str,
@@ -550,8 +495,6 @@ pub(crate) fn stream_runtime_table_source_scan(
         },
     )?;
 
-    // Columns mirror `collect_visible_columns`'s uniform-schema fast path:
-    // sample the first materialized row's column set.
     let columns: Vec<String> = entities
         .first()
         .and_then(|entity| {
@@ -714,19 +657,9 @@ fn embed_runtime_vector_text(runtime: &RedDBRuntime, text: &str) -> RedDBResult<
         }
     };
 
-    // Embeddings follow the embeddings task pointer (ADR-0068 §5), not the
-    // inference/ASK provider — a modality-incapable pointer fails loudly.
     let provider = crate::ai::resolve_embeddings_provider(&kv_getter)?;
     let model = crate::ai::resolve_embeddings_model(&provider, &kv_getter);
 
-    // Issue #681 — when the default provider is `local`, route through
-    // the registered local-model backend (registry from #678, cache from
-    // #679, backend dispatch from #680). The resolved embedding flows
-    // into the existing vector-search path; the dimension contract on
-    // the target collection is validated downstream in
-    // `validate_vector_query_shape`. We never silently fall back to a
-    // remote provider on failure — propagating the error keeps the
-    // operator-safe contract documented for `embed_local`.
     if matches!(provider, crate::ai::AiProvider::Local) {
         let response = crate::runtime::ai::local_embedding::embed_local_with_db(
             db,
@@ -1311,8 +1244,6 @@ pub(super) fn merge_hybrid_records(
     let mut merged = structured.cloned().unwrap_or_default();
 
     if let Some(vector_record) = vector {
-        // Collect first to avoid borrowing `merged` while we're
-        // iterating its sibling-record fields.
         let pairs: Vec<(std::sync::Arc<str>, Value)> = vector_record
             .iter_fields()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -1353,9 +1284,6 @@ pub(super) const JOIN_LEFT_AGGREGATE_INPUTS: &str = "_\0join_left_aggregate_inpu
 pub(super) const JOIN_RIGHT_AGGREGATE_INPUTS: &str = "_\0join_right_aggregate_inputs";
 pub(super) const JOIN_ABSENT_RELATION: &str = "_\0join_absent_relation:";
 
-/// Reusable join record merger that avoids recomputing `effective_table_projections`,
-/// formatting `{right_prefix}.{col}` strings on every row, and allocating per-row
-/// `HashMap`s when both sides are columnar SQL records sharing a schema.
 pub(super) struct JoinRecordMerger<'a> {
     left_table_name: &'a str,
     left_table_alias: &'a str,
@@ -1412,7 +1340,6 @@ impl<'a> JoinRecordMerger<'a> {
     ) -> Option<ColumnarJoinPlan> {
         let left_cols = left.columns();
         let right_cols = right.columns();
-        // Check for duplicate column names or special join marker keys on left.
         let mut seen: HashMap<String, usize> =
             HashMap::with_capacity(left_cols.len() + right_cols.len());
         let mut merged_names = Vec::with_capacity(left_cols.len() + right_cols.len());
@@ -1427,8 +1354,6 @@ impl<'a> JoinRecordMerger<'a> {
                 continue;
             }
             if let Some(&existing_pos) = seen.get(k) {
-                // Mirror UnifiedRecord::get last-occurrence-wins semantics
-                // (e.g. system `created_at` followed by user `created_at`).
                 left_indices[existing_pos] = idx;
                 continue;
             }

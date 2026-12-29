@@ -1,20 +1,3 @@
-//! End-to-end tests for `ALTER GRAPH ... ADD|DROP ANALYTICS` (#801).
-//!
-//! Lifecycle management of the `WITH ANALYTICS` configuration declared at
-//! `CREATE GRAPH` time (#800), without recreating the collection. Exercises
-//! the full SQL → parser → catalog → resolver path:
-//!   - `ADD ANALYTICS (...)` parses and mutates `analytics_config` durably (AC1);
-//!   - `DROP ANALYTICS <output>` parses and mutates `analytics_config` durably (AC2);
-//!   - adding an already-enabled output is a no-op (AC3);
-//!   - dropping an output that is not enabled is a clear error (AC4);
-//!   - the integration matrix: create graph without analytics, add `communities`,
-//!     read `g.communities`, drop `communities`, confirm the view no longer
-//!     resolves (AC6).
-//!
-//! Known v0 limitation (shared with #800 / #795-#797): the graph argument is
-//! not scoped — the algorithms run over the whole graph store, so each test
-//! uses a single graph collection.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -24,16 +7,13 @@ use support::PersistentDbPath;
 
 #[test]
 fn add_then_drop_analytics_round_trips_the_view() {
-    // AC6 — the full lifecycle matrix on one graph.
     let db = PersistentDbPath::new("issue_801_add_drop_matrix");
     let rt = db.open_runtime();
 
-    // Create the graph with NO analytics config.
     rt.execute_query("CREATE GRAPH g")
         .expect("create graph without analytics");
     build_two_clusters(&rt);
 
-    // The view does not resolve before the output is enabled.
     let err = rt
         .execute_query("SELECT * FROM g.communities")
         .expect_err("communities not enabled yet");
@@ -42,7 +22,6 @@ fn add_then_drop_analytics_round_trips_the_view() {
         "expected not-enabled error before ADD, got: {err:?}"
     );
 
-    // ADD ANALYTICS enables the output; the next read materializes it.
     rt.execute_query("ALTER GRAPH g ADD ANALYTICS (communities)")
         .expect("add communities analytics");
     assert_eq!(enabled_outputs(&rt), vec![AnalyticsOutput::Communities]);
@@ -51,7 +30,6 @@ fn add_then_drop_analytics_round_trips_the_view() {
     assert_eq!(view.columns, vec!["node_id", "community_id"]);
     assert_eq!(view.records.len(), 6, "all six nodes assigned a community");
 
-    // DROP ANALYTICS removes the output; the view stops resolving.
     rt.execute_query("ALTER GRAPH g DROP ANALYTICS communities")
         .expect("drop communities analytics");
     assert!(enabled_outputs(&rt).is_empty(), "config emptied after drop");
@@ -67,8 +45,6 @@ fn add_then_drop_analytics_round_trips_the_view() {
 
 #[test]
 fn add_analytics_is_idempotent() {
-    // AC3 — adding an already-enabled output is a no-op: no error and no
-    // duplicate state. The first declaration's options are preserved.
     let db = PersistentDbPath::new("issue_801_add_idempotent");
     let rt = db.open_runtime();
     rt.execute_query("CREATE GRAPH g").expect("create graph");
@@ -77,8 +53,6 @@ fn add_analytics_is_idempotent() {
     )
     .expect("add communities");
 
-    // Re-adding the same output must not error and must not duplicate or
-    // overwrite the existing descriptor.
     rt.execute_query("ALTER GRAPH g ADD ANALYTICS (communities (using = label_propagation))")
         .expect("re-add communities is a no-op");
 
@@ -95,8 +69,6 @@ fn add_analytics_is_idempotent() {
 
 #[test]
 fn drop_absent_analytics_is_a_clear_error() {
-    // AC4 — dropping an output that was never enabled is an explicit error,
-    // not a silent no-op.
     let db = PersistentDbPath::new("issue_801_drop_absent");
     let rt = db.open_runtime();
     rt.execute_query("CREATE GRAPH g WITH ANALYTICS (components)")
@@ -111,13 +83,11 @@ fn drop_absent_analytics_is_a_clear_error() {
         "expected not-enabled error, got: {message}"
     );
 
-    // The unrelated, enabled output is untouched.
     assert_eq!(enabled_outputs(&rt), vec![AnalyticsOutput::Components]);
 }
 
 #[test]
 fn analytics_mutations_survive_restart() {
-    // AC1 / AC2 — both ADD and DROP mutate the WAL-backed config durably.
     let db = PersistentDbPath::new("issue_801_durability");
     {
         let rt = db.open_runtime();
@@ -129,7 +99,6 @@ fn analytics_mutations_survive_restart() {
         .expect("add two outputs");
         rt.execute_query("ALTER GRAPH g DROP ANALYTICS components")
             .expect("drop the original output");
-        // Drop the runtime — simulates a crash / restart boundary.
     }
 
     let rt = db.open_runtime();
@@ -149,7 +118,6 @@ fn analytics_mutations_survive_restart() {
 
 #[test]
 fn alter_graph_analytics_rejects_non_graph_collection() {
-    // Analytics lifecycle is graph-only — the op fails loudly on a table.
     let db = PersistentDbPath::new("issue_801_non_graph");
     let rt = db.open_runtime();
     rt.execute_query("CREATE TABLE t (id INT)")
@@ -163,11 +131,6 @@ fn alter_graph_analytics_rejects_non_graph_collection() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// The persisted analytics config on graph `g`, in declared order.
 fn analytics_config(rt: &RedDBRuntime) -> Vec<reddb::catalog::AnalyticsViewDescriptor> {
     rt.db()
         .collection_contracts()
@@ -178,13 +141,10 @@ fn analytics_config(rt: &RedDBRuntime) -> Vec<reddb::catalog::AnalyticsViewDescr
         .clone()
 }
 
-/// The enabled analytics outputs on graph `g`, in declared order.
 fn enabled_outputs(rt: &RedDBRuntime) -> Vec<AnalyticsOutput> {
     analytics_config(rt).iter().map(|v| v.output).collect()
 }
 
-/// Run a `<graph>.<output>` view query and assert it routes through the
-/// analytics-view executor; return the unified result.
 fn run_view(rt: &RedDBRuntime, sql: &str) -> reddb::storage::query::UnifiedResult {
     let result = rt
         .execute_query(sql)
@@ -196,8 +156,6 @@ fn run_view(rt: &RedDBRuntime, sql: &str) -> reddb::storage::query::UnifiedResul
     result.result
 }
 
-/// Two fully-connected triangles with no bridge — two communities, two
-/// components, well-defined centrality (mirrors the #800 fixture).
 fn build_two_clusters(rt: &RedDBRuntime) {
     let a: Vec<String> = (1..=3)
         .map(|n| make_node(rt, "g", &format!("a{n}")))

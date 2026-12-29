@@ -14,8 +14,6 @@ fn freelist_publication_preserves_an_evicted_dirty_page() {
         )
         .unwrap();
         let retired = pager.allocate_page(PageType::Overflow).unwrap().page_id();
-        // cache_size is rounded up to a minimum per shard. Fill the actual
-        // capacity with consecutive IDs so every shard is full.
         for _ in 0..pager.cache_capacity() {
             let mut original = pager.allocate_page(PageType::Overflow).unwrap();
             let id = original.page_id();
@@ -31,7 +29,6 @@ fn freelist_publication_preserves_an_evicted_dirty_page() {
             pager.write_page(id, page).unwrap();
         }
         assert_eq!(pager.dirty_page_count(), pager.cache_capacity());
-        // Publishing a freelist trunk must evict a dirty page from a full shard.
         pager.sync().unwrap();
     }
     let pager = Pager::open_default(&path).unwrap();

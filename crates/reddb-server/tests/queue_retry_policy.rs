@@ -1,16 +1,3 @@
-//! Issue #723 — Queue retry policy and NACK delay override.
-//!
-//! Acceptance through the runtime so all transports inherit the
-//! behaviour by construction:
-//!
-//! - `CREATE QUEUE ... RETRY_DELAY <duration>` persists a default
-//!   retry delay applied to NACK-requeued messages.
-//! - `ALTER QUEUE ... SET RETRY_DELAY <duration>` updates the default.
-//! - `QUEUE NACK ... WITH DELAY <duration>` overrides per-failure.
-//! - The override requires a write-capable role; `Role::Read` is rejected.
-//! - Max-attempts → DLQ / drop semantics are preserved.
-//! - The default retry delay survives a save-then-reload cycle.
-
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::{RedDBOptions, RedDBRuntime};
@@ -47,9 +34,6 @@ fn text_value(record: &reddb_server::storage::query::UnifiedRecord, column: &str
     }
 }
 
-/// Pull the `message_id` of a single delivered record as the textual
-/// form the wire serializer would produce. The runtime stores message
-/// ids as `EntityId`; we only need a stable handle to NACK against.
 fn delivered_message_id(rt: &RedDBRuntime, queue: &str, group: &str) -> String {
     let sql = format!("QUEUE READ {queue} GROUP {group} CONSUMER c1 COUNT 1");
     let result = rt
@@ -157,8 +141,6 @@ fn default_retry_delay_defers_requeue_after_nack() {
         &format!("QUEUE NACK qretry_default GROUP workers '{mid}'"),
     );
 
-    // Immediately after NACK the message must not be redeliverable —
-    // the default RETRY_DELAY pushed its availability into the future.
     let after = rt
         .execute_query("QUEUE READ qretry_default GROUP workers CONSUMER c1 COUNT 1")
         .expect("read");
@@ -168,7 +150,6 @@ fn default_retry_delay_defers_requeue_after_nack() {
         after.result.records
     );
 
-    // After the delay elapses the message is delivered again.
     thread::sleep(Duration::from_millis(650));
     let later = rt
         .execute_query("QUEUE READ qretry_default GROUP workers CONSUMER c1 COUNT 1")
@@ -229,9 +210,6 @@ fn nack_delay_override_takes_precedence_over_queue_default() {
     exec(&rt, "QUEUE PUSH qretry_override 'payload-1'");
 
     let mid = delivered_message_id(&rt, "qretry_override", "workers");
-    // Override with a much larger delay than the queue default. The
-    // override must win: the queue default would let the next read
-    // succeed within ~50ms, but a 1s override must keep it pending.
     exec(
         &rt,
         &format!("QUEUE NACK qretry_override GROUP workers '{mid}' WITH DELAY 1s"),
@@ -270,7 +248,6 @@ fn nack_delay_override_is_rejected_for_read_only_identity() {
         "expected unauthorized error, got: {msg}"
     );
 
-    // Write role succeeds.
     set_current_auth_identity("bob".to_string(), Role::Write);
     let ok = rt.execute_query(&format!(
         "QUEUE NACK qretry_unauth GROUP workers '{mid}' WITH DELAY 30s"
@@ -282,7 +259,6 @@ fn nack_delay_override_is_rejected_for_read_only_identity() {
 #[test]
 fn nack_promotes_to_dlq_once_max_attempts_reached() {
     let rt = runtime();
-    // MAX_ATTEMPTS counts deliveries: read→nack→read→nack uses up two.
     exec(
         &rt,
         "CREATE QUEUE qretry_dlq WITH DLQ qretry_dlq_dead MAX_ATTEMPTS 2 RETRY_DELAY 10ms",
@@ -290,7 +266,6 @@ fn nack_promotes_to_dlq_once_max_attempts_reached() {
     exec(&rt, "QUEUE GROUP CREATE qretry_dlq workers");
     exec(&rt, "QUEUE PUSH qretry_dlq 'payload-1'");
 
-    // First NACK — requeued with the configured retry delay.
     let mid1 = delivered_message_id(&rt, "qretry_dlq", "workers");
     exec(
         &rt,
@@ -298,7 +273,6 @@ fn nack_promotes_to_dlq_once_max_attempts_reached() {
     );
     thread::sleep(Duration::from_millis(50));
 
-    // Second NACK — both deliveries are used up, must move to DLQ.
     let mid2 = delivered_message_id(&rt, "qretry_dlq", "workers");
     assert_eq!(mid1, mid2, "same message must be re-delivered");
     let nack_result = rt
@@ -310,7 +284,6 @@ fn nack_promotes_to_dlq_once_max_attempts_reached() {
         "second NACK should report DLQ promotion, got: {nack_msg}"
     );
 
-    // Source queue empty after DLQ promotion — no available rows.
     let after = rt
         .execute_query("SELECT * FROM QUEUE qretry_dlq")
         .expect("select");
@@ -401,7 +374,6 @@ fn alter_queue_set_retry_delay_persists_to_config() {
         &format!("QUEUE NACK qretry_alter GROUP workers '{mid}'"),
     );
 
-    // ALTER must have taken effect — requeue is deferred.
     let early = rt
         .execute_query("QUEUE READ qretry_alter GROUP workers CONSUMER c1 COUNT 1")
         .expect("read");

@@ -1,13 +1,3 @@
-//! Issue #806 — query streaming, slice 750b: bounded-memory executor.
-//!
-//! The runtime query executor now produces table-query output through a
-//! bounded-memory streaming channel (`RowStream`) and the `/query` path
-//! collects the chunks internally. These end-to-end checks pin the
-//! observable contract through the public runtime API: every pipeline
-//! shape the issue calls out — scan, filter, indexed_scan, join,
-//! aggregate — must preserve its ordering and snapshot guarantees after
-//! the executor was rerouted through the streaming channel.
-
 use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult};
 use reddb_types::Value;
 
@@ -38,9 +28,6 @@ fn seed(n: usize) -> RedDBRuntime {
 
 #[test]
 fn unfiltered_scan_streams_every_row_through_the_channel() {
-    // A large unfiltered scan (well past one chunk) returns the full set
-    // with no rows dropped or duplicated — the collect-from-chunks path
-    // is faithful end to end.
     const N: usize = 300;
     let rt = seed(N);
 
@@ -58,8 +45,6 @@ fn unfiltered_scan_streams_every_row_through_the_channel() {
 
 #[test]
 fn order_by_is_preserved_after_streaming_reroute() {
-    // ORDER BY is inherently materialising; the streaming reroute must
-    // not disturb the sorted slice.
     let rt = seed(50);
     let result = rt
         .execute_query("SELECT * FROM t ORDER BY id DESC LIMIT 5")
@@ -127,9 +112,6 @@ fn join_ordering_is_preserved_after_streaming_reroute() {
 
 #[test]
 fn snapshot_is_stable_across_a_streamed_scan() {
-    // A scan reads a single, consistent snapshot: rows inserted are all
-    // visible, and the count matches the writes — no torn read across
-    // the chunk boundary.
     let rt = seed(200);
     let before = rt.execute_query("SELECT * FROM t").expect("scan ok");
     assert_eq!(before.result.records.len(), 200);

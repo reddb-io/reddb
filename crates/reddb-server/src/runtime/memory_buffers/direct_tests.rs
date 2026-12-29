@@ -119,8 +119,6 @@ fn all_direct_shapes_refuse_under_pressure_then_retry_without_changing_results()
 
 #[test]
 fn direct_shapes_discard_accepted_prefix_when_result_limit_is_exceeded() {
-    // One row fits. Multirow scans must discard their accepted prefix; the
-    // ordered path must also release all individually encoded row owners.
     let runtime = fixture(Some(80 * 1024));
     for sql in QUERIES.iter().filter(|sql| !sql.contains("id = 2")) {
         let response = try_handle_query_binary_direct(&runtime, sql).expect(sql);

@@ -1,22 +1,3 @@
-//! Issue #585 — Analytics slice 8: SESSIONIZE operator.
-//!
-//! Post-scan operator that partitions a row stream by an actor
-//! column and breaks sessions when the gap between consecutive
-//! events from the same actor exceeds a configured threshold.
-//! Each row is annotated with a new `session_id` column whose
-//! value is an opaque base32 fingerprint stable across runs of
-//! the same query.
-//!
-//! Resolution order for the operator's three knobs:
-//!   1. Explicit clause (`SESSIONIZE BY x GAP 30m ORDER BY ts`).
-//!   2. Source collection contract — `SESSION_KEY` / `SESSION_GAP`
-//!      from slice 1; `ORDER BY` falls back to the timestamp
-//!      column resolved by `retention_filter`.
-//!   3. Neither side supplies a value → typed `MissingSessionKey`
-//!      error (returned as `RedDBError::Query` prefixed with
-//!      `MissingSessionKey:` so HTTP / wire surfaces still
-//!      forward a recognisable marker).
-
 use crate::api::RedDBError;
 use crate::physical::CollectionContract;
 use crate::storage::query::unified::UnifiedRecord;
@@ -25,9 +6,6 @@ use reddb_types::Value;
 
 pub(crate) const SESSION_ID_COLUMN: &str = "session_id";
 
-/// Mutate `records` in place: sort by (actor, ts) and tag each row
-/// with `session_id`. Errors when the clause + contract together do
-/// not yield an actor column and a gap duration.
 pub(crate) fn apply(
     records: &mut [UnifiedRecord],
     contract: Option<&CollectionContract>,
@@ -61,10 +39,6 @@ pub(crate) fn apply(
         .clone()
         .or_else(|| contract.and_then(super::retention_filter::resolve_timestamp_column));
 
-    // Negative test (acceptance): if rows carry data but neither the
-    // explicit actor column nor any candidate row exposes it, surface
-    // a typed error rather than silently mis-binding every event to
-    // the same session.
     if !records.is_empty() && records.iter().all(|r| r.get(&actor_col).is_none()) {
         return Err(RedDBError::Query(format!(
             "MissingSessionKey: column {actor_col:?} not present on any row produced by the \
@@ -72,10 +46,6 @@ pub(crate) fn apply(
         )));
     }
 
-    // Stable sort by (actor, order_col). When no order column is
-    // available the records keep their natural arrival order — which
-    // matches the "first event per actor always starts a session"
-    // criterion.
     records.sort_by(|a, b| {
         let ka = a.get(&actor_col).map(value_actor_key).unwrap_or_default();
         let kb = b.get(&actor_col).map(value_actor_key).unwrap_or_default();
@@ -94,7 +64,6 @@ pub(crate) fn apply(
         })
     });
 
-    // Walk and assign session ids.
     let mut last_actor: Option<String> = None;
     let mut last_ts: Option<i64> = None;
     let mut session_start_ts: i64 = 0;
@@ -157,10 +126,6 @@ fn value_as_ms(value: &Value) -> Option<i64> {
     }
 }
 
-/// Opaque base32 (RFC 4648 lowercase, no padding) over the
-/// session-defining bytes. Deterministic for the same (actor,
-/// start_ts) pair so the IDs are stable across reruns of the same
-/// query.
 fn encode_session_id(actor: &str, start_ts: i64) -> String {
     let mut bytes = Vec::with_capacity(actor.len() + 8);
     bytes.extend_from_slice(actor.as_bytes());
@@ -169,8 +134,6 @@ fn encode_session_id(actor: &str, start_ts: i64) -> String {
     base32_encode(&bytes)
 }
 
-/// Minimal RFC 4648 base32 (lowercase a-z2-7, no padding). Used
-/// only here so the slice does not pull in a base32 crate.
 fn base32_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
@@ -276,7 +239,6 @@ mod tests {
 
     #[test]
     fn at_exact_gap_boundary_keeps_session() {
-        // gap = 30s, delta = 30s — `> gap` not `>=`, so still in.
         let mut rows = vec![record_with("u1", 0), record_with("u1", 30_000)];
         apply(&mut rows, None, &explicit_clause(30_000)).unwrap();
         assert_eq!(session_id(&rows[0]), session_id(&rows[1]));
@@ -291,8 +253,6 @@ mod tests {
             record_with("u2", 10_000),
         ];
         apply(&mut rows, None, &explicit_clause(30_000)).unwrap();
-        // After sort: u1@0, u1@6000, u2@5000, u2@10000
-        // u1 first and second share; u2 first and second share; u1 != u2.
         let u1_ids: Vec<_> = rows
             .iter()
             .filter(|r| matches!(r.get("user_id"), Some(Value::Text(s)) if &**s == "u1"))
@@ -317,12 +277,8 @@ mod tests {
 
     #[test]
     fn out_of_order_arrival_is_sorted() {
-        // Same actor, rows arrive reversed: post-sort the older row
-        // anchors the session.
         let mut rows = vec![record_with("u1", 50_000), record_with("u1", 0)];
         apply(&mut rows, None, &explicit_clause(30_000)).unwrap();
-        // First row after sort is ts=0; ts=50000 - 0 > 30000 so new
-        // session starts on the second row.
         assert_ne!(session_id(&rows[0]), session_id(&rows[1]));
     }
 
@@ -332,7 +288,6 @@ mod tests {
         let clause = SessionizeClause::default();
         let contract = descriptor_contract();
         apply(&mut rows, Some(&contract), &clause).unwrap();
-        // gap = 30s from descriptor, both rows in.
         assert_eq!(session_id(&rows[0]), session_id(&rows[1]));
     }
 
@@ -369,8 +324,6 @@ mod tests {
         apply(&mut b, None, &explicit_clause(30_000)).unwrap();
         assert_eq!(session_id(&a[0]), session_id(&b[0]));
         assert_eq!(session_id(&a[1]), session_id(&b[1]));
-        // Use a wrapper variable so the constant doesn't appear in
-        // the generated lint report.
         let _ = Arc::new(());
     }
 }

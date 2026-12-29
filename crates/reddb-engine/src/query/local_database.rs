@@ -1,4 +1,3 @@
-//! Single-owner local SQL. Native formats and publication barriers remain canonical.
 #[cfg(feature = "full")]
 use super::local_read::{query_resident_scoped, ReadScope};
 use super::{
@@ -36,7 +35,6 @@ use strategy::{PagedStrategy, StorageStrategy};
 
 type Result<T> = std::result::Result<T, LocalReadError>;
 
-/// Same positional-parameter count bound as the native wire protocol.
 pub const MAX_QUERY_PARAMETERS: usize = 65_536;
 
 struct Transaction<T> {
@@ -47,16 +45,12 @@ struct Transaction<T> {
     aborted: bool,
 }
 
-/// One exclusively locked database handle is the transaction/session boundary.
-/// Closing drops uncommitted state. Failed I/O fences the controller until reopen.
 #[cfg(feature = "full")]
 pub struct LocalDatabase<F: VfsFile> {
     database: Database<ResidentStrategy<F>>,
     insert_rows: InsertRowBuffers,
 }
 
-/// Bounded-page local SQL over the canonical `.rdb` pager and B-tree.
-/// Transactions and non-append mutations remain explicitly unsupported.
 #[doc(hidden)]
 pub struct PagedLocalDatabase<F: VfsFile + 'static> {
     database: Database<PagedStrategy<F>>,
@@ -88,17 +82,14 @@ impl<F: VfsFile> LocalDatabase<F> {
         self.query_with_params(sql, &[], now_ms)
     }
 
-    /// Reopening an exclusive file must not silently discard staged changes.
     pub fn in_transaction(&self) -> bool {
         self.database.transaction.is_some()
     }
 
-    /// Host-side read operations honor the interrupted-publication fence.
     pub fn check_healthy(&self) -> Result<()> {
         self.database.check_healthy()
     }
 
-    /// Read persisted contracts without inferring schemas from row payloads.
     pub fn catalog(&self) -> Result<ScalarResult> {
         self.database.catalog()
     }
@@ -112,7 +103,6 @@ impl<F: VfsFile> LocalDatabase<F> {
         self.database.query_stream(sql, parameters, visit)
     }
 
-    /// Only SELECT is admitted; callers cannot widen the host's row scope.
     pub fn read_query(
         &self,
         sql: &str,
@@ -160,7 +150,6 @@ impl<F: VfsFile + 'static> PagedLocalDatabase<F> {
         parameters: &[Value],
         now_ms: u64,
     ) -> Result<ScalarResult> {
-        // The bounded pager must not retain a batch of rows between calls.
         self.database
             .query_with_params(sql, parameters, now_ms, None)
     }
@@ -228,13 +217,11 @@ impl<S: StorageStrategy> Database<S> {
         })
     }
 
-    /// Host-side read operations must honor the same interrupted-publication fence.
     fn check_healthy(&self) -> Result<()> {
         self.storage.committed_view()?;
         Ok(())
     }
 
-    /// Read actual persisted contracts without inferring schemas from row payloads.
     fn catalog(&self) -> Result<ScalarResult> {
         self.check_healthy()?;
         if self
@@ -271,7 +258,6 @@ impl<S: StorageStrategy> Database<S> {
         })
     }
 
-    /// Only SELECT is admitted; a caller cannot widen the host's source-row scope.
     #[cfg(feature = "full")]
     fn read_query(
         &self,
@@ -368,7 +354,6 @@ impl<S: StorageStrategy> Database<S> {
         now_ms: u64,
         mut insert_rows: Option<&mut InsertRowBuffers>,
     ) -> Result<ScalarResult> {
-        // Also fence staged reads after an ambiguous durable commit.
         self.check_healthy()?;
         if parameters.len() > MAX_QUERY_PARAMETERS {
             return Err(query_error("local SQL accepts at most 65536 parameters"));
@@ -416,8 +401,6 @@ impl<S: StorageStrategy> Database<S> {
                     if transaction.actions.len().checked_add(count).is_none_or(|count| count > super::local_read::LOCAL_READ_ROWS_MAX) {
                         return Err(LocalReadError::ResourceLimit);
                     }
-                    // An apply error aborts the transaction; provisional state is
-                    // inaccessible until rollback, including through COMMIT.
                     self.storage.apply_transaction(&transaction.store, &actions)?;
                     transaction.actions.extend(actions);
                 } else {

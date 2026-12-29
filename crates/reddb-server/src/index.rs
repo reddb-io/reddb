@@ -1,8 +1,3 @@
-//! Index layer contracts and in-memory index catalogue.
-//!
-//! This is a thin, stable abstraction layer above the concrete index
-//! implementations already present in `storage`.
-
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 

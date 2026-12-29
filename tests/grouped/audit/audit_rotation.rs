@@ -1,11 +1,3 @@
-//! Audit log rotation contract.
-//!
-//! When the active `.audit.log` exceeds `max_bytes`, the writer
-//! renames it to `.audit.log.<ms>.zst`, zstd-compresses it, and
-//! starts a fresh active file. The query endpoint reads across both
-//! the active file and the rotated archives; that is verified in
-//! `audit_query_endpoint.rs`.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -51,7 +43,6 @@ fn rotates_at_threshold_and_compresses() {
         "expected at least one rotated .zst archive"
     );
 
-    // Active file still exists and is fresh (smaller than threshold-ish).
     let active_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     assert!(
         active_size > 0,
@@ -63,11 +54,8 @@ fn rotates_at_threshold_and_compresses() {
 fn query_reads_across_rotated_files() {
     let dir = temp_dir("rot-query");
     let path = dir.join(".audit.log");
-    // Exercise rotation without overflowing the default 16-archive retention
-    // window. The pruning contract has its own dedicated test.
     let logger = AuditLogger::with_max_bytes(path.clone(), 4096);
 
-    // Drop enough events to force at least one rotation.
     for _ in 0..50 {
         logger.record_event(
             AuditEvent::builder("auth/login.ok")
@@ -76,8 +64,6 @@ fn query_reads_across_rotated_files() {
                 .build(),
         );
     }
-    // Tag a few outside-the-tenant events so the filter has
-    // something to reject across rotation boundaries.
     logger.record_event(
         AuditEvent::builder("auth/login.ok")
             .principal("bob")

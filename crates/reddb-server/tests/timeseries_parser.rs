@@ -1,16 +1,3 @@
-//! Parser hardening test suite for the time-series DSL (issue #102).
-//!
-//! Reuses the `tests/support/parser_hardening` harness from #87 and
-//! the time-series strategy module added by this slice. The
-//! time-series parser shares the top-level entry point with the rest
-//! of the SQL grammar, so the shim funnels into `parser::parse` —
-//! what makes this distinct is the strategy + corpus pair feeding
-//! exclusively `CREATE TIMESERIES` / `CREATE HYPERTABLE` /
-//! `CREATE MATERIALIZED VIEW` shapes.
-//!
-//! Phase A constraint: tests-only. Bugs surfaced by the suite are
-//! pinned with `// FIXME(#NN)` markers — no source mods land here.
-
 mod support {
     pub mod parser_hardening;
 }
@@ -22,9 +9,6 @@ use support::parser_hardening::{
     HardenedParser,
 };
 
-/// `HardenedParser` shim around the time-series surface. Identical to
-/// the migration shim — the differentiator is the strategy mix the
-/// proptest blocks below feed in.
 pub struct TimeseriesParser;
 
 impl HardenedParser for TimeseriesParser {
@@ -39,8 +23,6 @@ impl HardenedParser for TimeseriesParser {
         p.parse().map(|_| ())
     }
 }
-
-// ---- panic-safety on adversarial corpus -------------------------
 
 #[test]
 fn timeseries_parser_does_not_panic_on_adversarial_corpus() {
@@ -60,8 +42,6 @@ fn timeseries_parser_does_not_panic_on_adversarial_corpus() {
     handle.join().expect("corpus thread panic");
 }
 
-// ---- property tests ---------------------------------------------
-
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 256,
@@ -69,7 +49,6 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// Generated CREATE TIMESERIES shapes parse cleanly.
     #[test]
     fn proptest_create_timeseries_roundtrips(s in timeseries_grammar::create_timeseries_stmt()) {
         harness::roundtrip_property::<TimeseriesParser>(&s);
@@ -79,7 +58,6 @@ proptest! {
         );
     }
 
-    /// Generated CREATE HYPERTABLE shapes parse cleanly.
     #[test]
     fn proptest_create_hypertable_roundtrips(s in timeseries_grammar::create_hypertable_stmt()) {
         harness::roundtrip_property::<TimeseriesParser>(&s);
@@ -89,7 +67,6 @@ proptest! {
         );
     }
 
-    /// Every supported `CHUNK_INTERVAL '<dur>'` literal parses.
     #[test]
     fn proptest_chunk_interval_units_roundtrip(
         s in timeseries_grammar::chunk_interval_focused_stmt()
@@ -101,7 +78,6 @@ proptest! {
         );
     }
 
-    /// Every supported `RETENTION n unit` clause parses.
     #[test]
     fn proptest_retention_clause_roundtrip(
         s in timeseries_grammar::retention_focused_stmt()
@@ -113,7 +89,6 @@ proptest! {
         );
     }
 
-    /// Continuous-aggregate envelope (CREATE MATERIALIZED VIEW) parses.
     #[test]
     fn proptest_continuous_aggregate_roundtrips(
         s in timeseries_grammar::continuous_aggregate_stmt()
@@ -125,8 +100,6 @@ proptest! {
         );
     }
 
-    /// Arbitrary bytes prefixed with a time-series keyword never
-    /// panic — Err is fine, panic is not.
     #[test]
     fn proptest_timeseries_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -141,7 +114,6 @@ proptest! {
         harness::roundtrip_property::<TimeseriesParser>(&s);
     }
 
-    /// Tighter limits always refuse oversized hypertable bodies.
     #[test]
     fn proptest_timeseries_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {
@@ -154,12 +126,6 @@ proptest! {
         prop_assert!(r.is_err(), "oversized timeseries body must error");
     }
 }
-
-// ---- happy-path regression tests --------------------------------
-//
-// Pin the canonical shapes documented in `parser/timeseries.rs` so a
-// future grammar tweak surfaces as a diff here rather than as a
-// silent behavioural drift downstream of the runtime dispatcher.
 
 use reddb_rql::ast::QueryExpr;
 
@@ -262,8 +228,6 @@ fn create_hypertable_with_ttl_and_retention_parses() {
 
 #[test]
 fn create_hypertable_clause_order_is_unrestricted() {
-    // RETENTION before TTL, CHUNK_INTERVAL last — parser accepts any
-    // permutation as long as required clauses are present.
     let q = parse_query(
         "CREATE HYPERTABLE metrics RETENTION 30 d TIME_COLUMN ts TTL '7d' CHUNK_INTERVAL '1h'",
     );
@@ -293,8 +257,6 @@ fn drop_timeseries_with_if_exists_parses() {
 
 #[test]
 fn create_materialized_view_for_continuous_aggregate_parses() {
-    // The continuous-aggregate surface today rides through the
-    // materialized-view envelope; pin the shape end-to-end.
     let q =
         parse_query("CREATE MATERIALIZED VIEW IF NOT EXISTS cpu_5m AS SELECT id FROM cpu_metrics");
     match q {

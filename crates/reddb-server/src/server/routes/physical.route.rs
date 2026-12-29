@@ -291,11 +291,6 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(PHYSICAL_USER, PHYSICAL_ROUTES);
 }
 
-// Handlers. Each route above binds one of these by fn pointer, so a
-// declared route always has a live handler behind it.
-
-/// The native layout describes files and pages of the whole database, so it is
-/// for platform administrators who may read all of it.
 fn physical_layout_deny(server: &RedDBServer) -> Option<HttpResponse> {
     (!server.runtime.caller_may_see_layout()).then(|| {
         json_error(
@@ -589,14 +584,7 @@ fn physical_stats(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpR
     ))
 }
 
-/// `POST /checkpoint`. A scheduler's periodic checkpoint sends
-/// `{"defer_read_collections": true}`: a large table a scan holds may then be
-/// left for a later checkpoint instead of being copied with every writer
-/// waiting (`RedDBRuntime::checkpoint_deferring_read_collections`). Without
-/// it, as an operator, a backup or a snapshot asks, every change is published.
 fn physical_checkpoint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    // A body that is not JSON carries no flag and is ignored, as before the
-    // flag existed: a scheduler that sent one keeps getting a checkpoint.
     let body = crate::server::request_body::parse_json_body_allow_empty(req.body).ok();
     let defer = match body
         .as_ref()
@@ -628,8 +616,6 @@ fn physical_checkpoint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
                     "message".to_string(),
                     JsonValue::String("checkpoint completed".to_string()),
                 );
-                // A store whose data file is snapshotted after every
-                // checkpoint never defers: say so instead of an empty list.
                 object.insert(
                     "deferral_available".to_string(),
                     JsonValue::Bool(deferred.is_some()),
@@ -887,9 +873,6 @@ mod checkpoint_route_tests {
         runtime
     }
 
-    /// The body is optional; the flag must be a boolean; a scan held across
-    /// the flagged request leaves its table deferred and says so; a body that
-    /// is not JSON is ignored, as before the flag existed.
     #[test]
     fn the_checkpoint_route_defers_a_scanned_table_only_when_asked() {
         let directory = tempfile::tempdir().expect("temporary store");
@@ -900,7 +883,6 @@ mod checkpoint_route_tests {
         let (status, body) = post(&server, r#"{"defer_read_collections": "yes"}"#);
         assert_eq!(status, 400, "{body}");
 
-        // A scan of the table, held on a row of its base.
         let mut resident = std::collections::HashSet::new();
         manager.for_each_entity(|entity| {
             resident.insert(entity.id);
@@ -931,7 +913,6 @@ mod checkpoint_route_tests {
             "{body}"
         );
 
-        // Without the flag, and with an empty body, every change is published.
         let (status, body) = post(&server, "");
         assert_eq!(status, 200, "{body}");
         assert!(!body.contains("deferred_collections"), "{body}");
@@ -939,7 +920,6 @@ mod checkpoint_route_tests {
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(r#""deferred_collections":[]"#), "{body}");
 
-        // A body that is not JSON: an ordinary checkpoint, as before.
         for unparsable in ["{not json", "checkpoint please"] {
             let (status, body) = post(&server, unparsable);
             assert_eq!(status, 200, "{unparsable}: {body}");
@@ -948,8 +928,6 @@ mod checkpoint_route_tests {
         }
     }
 
-    /// A store whose data file is snapshotted after each checkpoint never
-    /// defers, and the answer says deferral is not available.
     #[test]
     fn the_checkpoint_route_says_when_deferral_is_not_available() {
         let directory = tempfile::tempdir().expect("temporary store");

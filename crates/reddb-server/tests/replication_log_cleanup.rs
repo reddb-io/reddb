@@ -1,5 +1,3 @@
-//! B-611: a primary shortens its replication log while its replicas follow,
-//! and never removes a record that one of them still needs.
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -12,7 +10,6 @@ use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntim
 
 const CHILD_ENV: &str = "REDDB_LOG_CLEANUP_CHILD";
 const CRASH_ENV: &str = "REDDB_PRIMARY_REPLICA_CRASH_AT";
-/// Where the child serves a real replica.
 const ADDRESS_ENV: &str = "REDDB_LOG_CLEANUP_ADDRESS";
 
 fn open_primary(directory: &Path) -> RedDBRuntime {
@@ -28,7 +25,6 @@ fn clean_up_small_logs(primary: &RedDBRuntime) {
     replication.set_cleanup_min_bytes_for_test(0);
 }
 
-/// Lets replicas connect to `primary`. Needs a tokio runtime.
 fn serve(primary: &RedDBRuntime, listener: std::net::TcpListener) -> tokio::task::JoinHandle<()> {
     let address = listener.local_addr().expect("address").to_string();
     let server = RedDBGrpcServer::with_options(
@@ -53,7 +49,6 @@ fn open_replica(directory: &Path, address: &str) -> RedDBRuntime {
     .expect("replica")
 }
 
-/// Rows with an `id` below `end`. A table that isn't there yet has none.
 fn rows_below(server: &RedDBRuntime, end: u64) -> u64 {
     server
         .execute_query(&format!("SELECT id FROM items WHERE id < {end}"))
@@ -78,10 +73,8 @@ fn oldest(primary: &RedDBRuntime) -> u64 {
     log.oldest_lsn().expect("oldest record").expect("records")
 }
 
-/// Every record after `since` is in the log file, in order.
 fn assert_kept(primary: &RedDBRuntime, since: u64, head: u64) {
     let replication = primary.primary_replication().expect("primary");
-    // The background worker writes this file after the statement has answered.
     replication
         .sync_durable_projections()
         .expect("write the log file");
@@ -126,7 +119,6 @@ async fn the_log_gets_shorter_while_a_replica_follows() {
     tokio::task::spawn_blocking(move || {
         let replica = open_replica(&folder, &address);
         let log = primary.primary_replication().expect("primary");
-        // A second replica that is away: it has everything up to here.
         let away_since = primary.primary_logical_head_lsn();
         log.ensure_replica_registered("away", away_since);
 
@@ -142,8 +134,6 @@ async fn the_log_gets_shorter_while_a_replica_follows() {
         wait_for("the replica follows", has_all);
         assert_kept(&primary, away_since, primary.primary_logical_head_lsn());
 
-        // The other replica is back and has caught up. Only the confirmations
-        // of the connected replica can start the cleanup from here on.
         let head = primary.primary_logical_head_lsn();
         log.ack_replica_lsn("away", head, head);
         let mut id = 5_000;
@@ -169,8 +159,6 @@ async fn the_log_gets_shorter_while_a_replica_follows() {
     server.abort();
 }
 
-/// Runs until the crash point inside the cleanup, beside a writer. `late`
-/// still needs everything after `base + 9_000`.
 #[test]
 fn child_that_stops_inside_the_cleanup() {
     let Some(directory) = std::env::var_os(CHILD_ENV) else {
@@ -266,7 +254,6 @@ fn a_kill_during_the_cleanup_keeps_what_a_replica_needs() {
         assert_eq!(resumes(), None, "{point}");
         assert_kept(&primary, needed, head);
 
-        // The next cleanup works, and new records follow the kept ones.
         insert_thousand(&primary, 20_000);
         replication.ack_replica_lsn("late", needed + 500, needed + 500);
         let head = primary.primary_logical_head_lsn();
@@ -279,9 +266,6 @@ fn a_kill_during_the_cleanup_keeps_what_a_replica_needs() {
     }
 }
 
-/// A replica is away when the primary is killed inside a cleanup. Every row
-/// that a client got confirmed until then is in the database of the primary,
-/// and the replica gets it from the log, without a new copy.
 #[test]
 fn a_replica_gets_every_confirmed_row_after_a_kill_during_the_cleanup() {
     for point in [
@@ -301,7 +285,6 @@ fn a_replica_gets_every_confirmed_row_after_a_kill_during_the_cleanup() {
             .env(ADDRESS_ENV, &address)
             .spawn()
             .expect("start the child");
-        // A replica does not start without its primary.
         wait_for("the child listens", || {
             std::net::TcpStream::connect(&address).is_ok()
         });
@@ -333,7 +316,6 @@ fn a_replica_gets_every_confirmed_row_after_a_kill_during_the_cleanup() {
         });
         assert_eq!(primary.replication_full_resync_count(), 0, "{point}");
 
-        // A row that is new now arrives too: nothing holds up the log.
         insert_thousand(&primary, 20_000);
         let all = rows_below(&primary, u64::from(u32::MAX));
         wait_for("the replica has the new rows", || {
@@ -343,7 +325,6 @@ fn a_replica_gets_every_confirmed_row_after_a_kill_during_the_cleanup() {
     }
 }
 
-/// Runs `during_upload` once, while the snapshot of a backup is uploaded.
 #[derive(Default)]
 struct BusyBackend {
     during_upload: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -380,7 +361,6 @@ impl RemoteBackend for BusyBackend {
     }
 }
 
-/// Writes 4,000 rows, and the only replica confirms all of them.
 fn write_and_confirm(primary: &RedDBRuntime, first: u64) {
     for thousand in 0..4 {
         insert_thousand(primary, first + thousand * 1_000);
@@ -391,8 +371,6 @@ fn write_and_confirm(primary: &RedDBRuntime, first: u64) {
         .expect("confirm");
 }
 
-/// An online backup continues where the last one ended and fails when records
-/// in between are gone.
 #[test]
 fn a_cleanup_keeps_what_the_next_backup_needs() {
     let directory = tempfile::tempdir().expect("folder");

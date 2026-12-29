@@ -1,13 +1,3 @@
-//! Issue gh-477: fold pager meta into page 1 of the datafile.
-//!
-//! The `fold_pager_meta` toggle is gone — ADR 0038 §4 phase 1 folds the pager
-//! manifest into the `.rdb` unconditionally and retired the `<data>-meta`
-//! sidecar. What remains to pin:
-//!  - page 1 (+ overflow chain when needed) is the sole source of truth;
-//!    `<data>-meta` sidecar is never written;
-//!  - free list overflow works for > N pages (one trunk holds 1014 ids);
-//!  - tests cover massive allocation forcing overflow.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -48,7 +38,6 @@ fn folded_meta_skips_meta_shadow_and_data_round_trips() {
         "<data>-meta shadow must never be written: {shadow:?}",
     );
 
-    // Reopen: catalog and data must survive without the shadow.
     {
         let rt = RedDBRuntime::with_options(pager_meta_options(path))
             .expect("persistent runtime reopens");
@@ -58,17 +47,11 @@ fn folded_meta_skips_meta_shadow_and_data_round_trips() {
     }
 }
 
-/// Forces the metadata blob past a single 4 KiB page so the overflow chain
-/// has to allocate and chain `PageType::Overflow` pages. The reopened
-/// runtime must see every catalog entry.
 #[test]
 fn massive_catalog_forces_meta_overflow_chain() {
     let db = support::temp_db_file("fold_overflow");
     let path = db.path();
 
-    // Each row in the metadata blob is `name_len:u32 | name | root:u32`. A
-    // ~32-char name costs ~40 bytes, so 200 collections clears 4 KiB
-    // comfortably.
     const COLLECTIONS: usize = 200;
     let names: Vec<String> = (0..COLLECTIONS)
         .map(|i| format!("collection_with_a_padded_name_{i:05}"))
@@ -88,7 +71,6 @@ fn massive_catalog_forces_meta_overflow_chain() {
         let rt = RedDBRuntime::with_options(pager_meta_options(path))
             .expect("persistent runtime reopens");
         for name in &names {
-            // SELECT against the catalog: parse must succeed (no truncation).
             let _ = rt
                 .execute_query(&format!("SELECT * FROM {name}"))
                 .unwrap_or_else(|e| panic!("collection {name} missing after reopen: {e}"));
@@ -96,16 +78,11 @@ fn massive_catalog_forces_meta_overflow_chain() {
     }
 }
 
-/// Free list trunk chain must hold many more than `FREE_IDS_PER_TRUNK` ids
-/// (1014 entries per trunk). Drives `flush_to_trunks` past the single-trunk
-/// boundary and walks the chain back through `load_from_trunk`, asserting
-/// no ids are dropped on the round trip.
 #[test]
 fn freelist_trunk_chain_handles_many_pages() {
     use reddb::storage::engine::freelist::{FreeList, FREE_IDS_PER_TRUNK};
     use reddb::storage::engine::page::PageType;
 
-    // > 3× single-trunk capacity ensures we exercise multi-page overflow.
     let total = FREE_IDS_PER_TRUNK * 3 + 7;
 
     let mut fl = FreeList::new();
@@ -129,9 +106,6 @@ fn freelist_trunk_chain_handles_many_pages() {
         assert_eq!(trunk.page_type().unwrap(), PageType::FreelistTrunk);
     }
 
-    // Walk the chain from head and reload every trunk. Use the head we set
-    // last via `flush_to_trunks` (top of the linked list). The chain order is
-    // last-pushed → first-pushed.
     let head = fl.trunk_head();
     let by_id: std::collections::HashMap<u32, _> =
         trunks.iter().map(|t| (t.page_id(), t.clone())).collect();

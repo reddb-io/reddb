@@ -1,4 +1,3 @@
-//! Exercise the public factory with the library compiled without cfg(test).
 use reddb_server::storage::memory_budget::resolve_for_boot;
 use reddb_server::storage::memory_pools::{BudgetShares, MemoryPool};
 use reddb_server::storage::{DeployProfile, RedDB, StoragePackaging};

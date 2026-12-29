@@ -1,5 +1,3 @@
-//! Issue #820 — replication stream/ack capabilities and ack identity binding.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -156,7 +154,6 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         "cluster:replication",
     );
 
-    // A user of one tenant, with a policy that allows everything.
     store
         .create_user_in_tenant(Some("acme"), "wide", "p", Role::Admin)
         .unwrap();
@@ -343,8 +340,6 @@ async fn explicit_no_auth_mode_supports_the_replica_protocol() {
     handle.abort();
 }
 
-/// The pieces of the first copy need the same rights as the whole one, also
-/// when the server accepts requests without a login.
 #[tokio::test]
 async fn pieces_of_the_first_copy_need_the_replication_right() {
     let directory = tempfile::tempdir().expect("test directory");
@@ -444,8 +439,6 @@ async fn pieces_of_the_first_copy_need_the_replication_right() {
     }
 }
 
-/// Exercise the engine's own bootstrap and background follower, rather than
-/// hand-built requests that accidentally supply headers the follower omits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     let directory = tempfile::tempdir().expect("test directory");
@@ -460,7 +453,6 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     primary
         .execute_query("INSERT INTO replication_probe (id, value) VALUES ('before', 1)")
         .expect("seed");
-    // Hex encoding pushes this snapshot beyond tonic's 4 MiB client default.
     primary
         .execute_query("CREATE TABLE snapshot_payload (id TEXT, body TEXT)")
         .expect("payload schema");
@@ -537,7 +529,6 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
         std::env::remove_var("REDDB_REPLICATION_API_KEY_FILE");
     }
 
-    // A rejected bootstrap must not silently create an empty local database.
     unsafe {
         std::env::set_var("REDDB_REPLICATION_API_KEY", "rejected-test-key");
     }

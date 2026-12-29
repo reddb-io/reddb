@@ -6,9 +6,6 @@ use reddb_server::storage::{EntityId, StorageDeployPreset, UnifiedStore, Unified
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
-/// Auto-cleaning temp dir: the returned [`tempfile::TempDir`] guard removes the
-/// directory and the `.rdb` artifact (incl. internal WAL) on drop, including on
-/// panic. The caller keeps the binding alive and reads paths via `dir.path()`.
 fn temp_dir(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-embedded-rdb-{label}-"))
@@ -25,8 +22,6 @@ fn artifact_names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// Artifact names without the writer lock file, which exists only while a
-/// writer holds the store open or after one exited without closing.
 fn data_artifact_names(dir: &Path) -> Vec<String> {
     let lock = reddb_file::embedded_writer_lock_path(&dir.join("data.rdb"));
     let lock = lock.file_name().unwrap().to_string_lossy().to_string();
@@ -104,12 +99,8 @@ fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // The child exited without closing, so its writer lock file may remain;
-    // the OS released the lock itself. Everything durable is in `data.rdb`.
     assert_eq!(data_artifact_names(dir.path()), vec!["data.rdb"]);
     let artifact = EmbeddedRdbArtifact::open(&path).expect("open embedded artifact");
-    // Fresh stores persist the empty native image to pin the WAL codec.
-    // The table and both rows must still come exclusively from replay.
     let empty = reddb_engine::storage::resident_store::ResidentStore::new().snapshot_bytes(
         &Default::default(),
         &Default::default(),
@@ -195,9 +186,6 @@ fn embedded_runtime_checkpoints_expands_and_retries_when_internal_wal_fills() {
     assert!(!frames.is_empty(), "expected retried wal frame");
 }
 
-/// Two writer processes on one embedded store each checkpointed their own
-/// in-memory image on close, so the last one to close silently discarded the
-/// other's acknowledged commits. The second writer must be refused at open.
 #[test]
 fn a_second_writer_process_cannot_open_an_open_embedded_store() {
     if let Ok(path) = std::env::var("REDDB_EMBEDDED_RDB_SECOND_WRITER_PATH") {
@@ -257,9 +245,6 @@ fn a_second_writer_process_cannot_open_an_open_embedded_store() {
     assert_eq!(rows.result.records.len(), 2);
 }
 
-/// Boot re-seeds `system.*` and other config keys. `red.config` used to
-/// append a row per write, so every open added ~22 rows (~2 KB) to the
-/// snapshot even when nothing else changed.
 #[test]
 fn reopening_an_embedded_store_does_not_grow_its_config() {
     let dir = temp_dir("config_reopen");
@@ -630,8 +615,6 @@ fn collection_count_recovers_at_wal_publication() {
         let rows = rt
             .execute_query("SELECT id FROM events ORDER BY id")
             .unwrap();
-        // A complete V3 frame can survive a process exit before sync. Once
-        // synced, both rows are durable even if the caller saw no response.
         let expected = match point {
             "before_commit" => 2,
             "wal_after_frame_write" if rows.result.records.len() == 2 => 2,
@@ -663,7 +646,6 @@ fn replicated_options(path: &Path) -> RedDBOptions {
         .expect("replicated profile")
 }
 
-/// Text that does not compress below a few pages.
 fn note_body(id: i64) -> String {
     let mut seed = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (0..14_000)
@@ -699,7 +681,6 @@ fn assert_notes(rt: &RedDBRuntime, ids: &[i64], context: &str) {
     }
 }
 
-/// The file after each of three commits, all of them still in the WAL.
 fn images_after_three_commits() -> [Vec<u8>; 3] {
     let dir = temp_dir("commit_images");
     let path = dir.path().join("data.rdb");
@@ -737,8 +718,6 @@ fn a_commit_interrupted_by_a_power_loss_does_not_lock_the_file() {
         .collect();
     assert!(pages.len() >= 3, "{pages:?}");
 
-    // `reddb-file` covers every set of pages. Here: none, all, each page
-    // alone and each page missing.
     let all = (1_u32 << pages.len()) - 1;
     let mut cases = vec![0, all];
     for bit in 0..pages.len() {
@@ -773,7 +752,6 @@ fn a_commit_interrupted_by_a_power_loss_does_not_lock_the_file() {
         assert_notes(&rt, &confirmed, &context);
         insert_note(&rt, 4);
         confirmed.push(4);
-        // What a crash right after this commit would leave behind.
         let crashed = dir.path().join("crashed.rdb");
         fs::copy(&path, &crashed).expect("copy live file");
         drop(rt);

@@ -1,4 +1,3 @@
-//! Closed effect boundary for stored RQL bodies.
 use crate::{RedDBError, RedDBResult};
 use reddb_rql::ast::*;
 use reddb_rql::stored_function::{FunctionDefinition, FunctionEffect, FunctionReturn};
@@ -168,7 +167,6 @@ fn validate_projections(projections: &[Projection]) -> RedDBResult<()> {
         match projection {
             Projection::Function(name, arguments) => {
                 let name = name.split_once(':').map_or(name.as_str(), |(name, _)| name);
-                // The legacy projection representation encodes operators as calls.
                 if !matches!(
                     name,
                     "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "||" | "CONCAT" | "CAST" | "CASE"

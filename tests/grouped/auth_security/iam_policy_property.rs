@@ -1,10 +1,3 @@
-//! Property tests for IAM column-policy enforcement.
-//!
-//! These exercise the runtime SQL path with randomized column allow/deny
-//! statements and randomized SELECT projections. The invariant is simple:
-//! a denied projected column must never produce a successful result, and a
-//! successful result must never expose denied columns.
-
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;

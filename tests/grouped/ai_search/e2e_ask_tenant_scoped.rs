@@ -1,11 +1,3 @@
-//! Phase 3 ASK tenant-scoped — RLS-aware SEARCH CONTEXT / ASK corpus.
-//!
-//! When a session binds a tenant (`SET TENANT 'acme'`) and a table
-//! declares `TENANT BY (col)`, the `search_context` pipeline (which
-//! feeds `ASK`) must restrict the corpus to rows that the auto-RLS
-//! policy accepts — identical to the SELECT path, so the LLM never
-//! reasons over data the caller cannot see.
-
 use reddb::application::SearchContextInput;
 use reddb::runtime::mvcc::{
     clear_current_connection_id, set_current_connection_id, set_current_tenant,
@@ -27,13 +19,11 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
 fn ask_corpus_scoped_to_current_tenant() {
     let rt = open_runtime();
 
-    // Tenant-scoped table + RLS auto-policy.
     exec(
         &rt,
         "CREATE TABLE notes (id INT, body TEXT, tenant_id TEXT) TENANT BY (tenant_id)",
     );
 
-    // Seed rows for two tenants in the same table.
     exec(
         &rt,
         "INSERT INTO notes (id, body, tenant_id) VALUES \
@@ -43,7 +33,6 @@ fn ask_corpus_scoped_to_current_tenant() {
 
     set_current_connection_id(100);
 
-    // Acme session: search for 'revenue' (only globex has it) — must be empty.
     set_current_tenant("acme".to_string());
     let result = rt
         .search_context_input(SearchContextInput {
@@ -68,7 +57,6 @@ fn ask_corpus_scoped_to_current_tenant() {
         total_matches(&result)
     );
 
-    // Acme session: search for 'launch' — must surface its own row.
     let result = rt
         .search_context_input(SearchContextInput {
             query: "launch".to_string(),
@@ -91,7 +79,6 @@ fn ask_corpus_scoped_to_current_tenant() {
         "acme session must see its own 'launch' row"
     );
 
-    // Globex session: search for 'launch' — zero (acme only).
     set_current_tenant("globex".to_string());
     let result = rt
         .search_context_input(SearchContextInput {
@@ -116,7 +103,6 @@ fn ask_corpus_scoped_to_current_tenant() {
         total_matches(&result)
     );
 
-    // Globex session: search for 'revenue' — surfaces its own row.
     let result = rt
         .search_context_input(SearchContextInput {
             query: "revenue".to_string(),

@@ -1,5 +1,3 @@
-//! Issue #817 — primary /metrics exports per-replica replication progress.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -147,7 +145,6 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
         .expect("replica_a registers");
-    // The log already holds the access rules of this server.
     let first = client
         .pull_wal_records(pull_request("replica_b", &replica_b_key.key))
         .await

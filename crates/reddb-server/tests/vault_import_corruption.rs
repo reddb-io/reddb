@@ -87,8 +87,6 @@ fn native_vault_import_rejects_truncated_frames_and_every_entity_prefix() {
             "metadata_prefix",
         );
     }
-    // Keep the payload intact and corrupt only the vocabulary. The name
-    // lengths and offsets must be checked before decoding the row.
     assert!(!frame.reference_names.is_empty());
     for names in [&[][..], &[0x80][..], &[1, 0xff][..]] {
         reject(
@@ -129,7 +127,6 @@ fn native_vault_import_bounds_varints_lengths_counts_and_metadata_depth() {
     let mut table_length = vec![0, 0];
     table_length.extend_from_slice(&huge);
     reject(&runtime, framed(&table_length, None), "table_length");
-    // id, TableRow kind, one-byte table, row id, named RowData.
     let header = [0, 0, 1, b'a', 0, 6];
     let mut field_count = header.to_vec();
     field_count.extend_from_slice(&huge);
@@ -165,7 +162,6 @@ fn native_vault_import_bounds_varints_lengths_counts_and_metadata_depth() {
         .expect("frame")
         .expect("native frame");
     for tag in [4, 6, 7, 11] {
-        // One metadata field named k, then a forged string/container count.
         let mut metadata = vec![1, 0, 0, 0, 1, 0, 0, 0, b'k', tag];
         metadata.extend_from_slice(&u32::MAX.to_le_bytes());
         reject(

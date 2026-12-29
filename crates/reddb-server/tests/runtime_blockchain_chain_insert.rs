@@ -1,13 +1,3 @@
-//! Issue #524 — chain insert protocol + chain-tip endpoint.
-//!
-//! Exercises:
-//!   - caller-supplied prev_hash/block_height/timestamp validation
-//!   - server-side hash recomputation
-//!   - in-memory tip cache updated atomically with each INSERT
-//!   - concurrent submitters race; loser gets BlockchainConflict with the
-//!     advanced tip and can retry to success
-//!   - end-to-end chain integrity (verify_chain == Ok) after the race
-
 use reddb_server::storage::blockchain::{
     compute_block_hash, verify_chain, Block, GENESIS_PREV_HASH,
 };
@@ -47,13 +37,12 @@ fn caller_prev_hash_mismatch_returns_chain_conflict() {
     let rt = rt();
     rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
         .expect("create");
-    // wrong prev_hash; correct height/timestamp.
     let tip = rt
         .chain_tip_for_collection("audit_log")
         .expect("genesis tip exists");
     let bogus = "ff".repeat(32);
     let height = tip.height + 1;
-    let ts = tip.timestamp_ms; // within ±60s of now
+    let ts = tip.timestamp_ms;
     let stmt = format!(
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
          VALUES ('alice', '{bogus}', {height}, {ts})"
@@ -79,7 +68,7 @@ fn caller_height_mismatch_returns_chain_conflict() {
         .expect("create");
     let tip = rt.chain_tip_for_collection("audit_log").unwrap();
     let prev = hex32(&tip.hash);
-    let bad_height = tip.height + 99; // not tip+1
+    let bad_height = tip.height + 99;
     let ts = tip.timestamp_ms;
     let stmt = format!(
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
@@ -103,7 +92,7 @@ fn caller_timestamp_outside_60s_returns_chain_conflict() {
     let tip = rt.chain_tip_for_collection("audit_log").unwrap();
     let prev = hex32(&tip.hash);
     let height = tip.height + 1;
-    let ts = 1u64; // ~1970, definitely outside ±60s of now
+    let ts = 1u64;
     let stmt = format!(
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
          VALUES ('alice', '{prev}', {height}, {ts})"
@@ -138,7 +127,6 @@ fn caller_supplied_correct_values_appended_and_hash_recomputed() {
     assert_ne!(new_tip.hash, tip.hash);
     assert_eq!(new_tip.timestamp_ms, ts);
 
-    // Cross-check: recompute hash from canonical payload + headers matches.
     let payload = b"actor=alice;".to_vec();
     let recomputed = compute_block_hash(&tip.hash, height, ts, &payload, None);
     assert_eq!(recomputed, new_tip.hash);
@@ -172,7 +160,6 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
     let next_height = tip.height + 1;
     let ts = reddb_server::runtime::blockchain_kind::now_ms();
 
-    // Both writers race with the same prev_hash. Exactly one should win.
     let stmt_a = format!(
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
          VALUES ('a', '{prev_hex}', {next_height}, {ts})"
@@ -203,7 +190,6 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
         other => panic!("loser must surface BlockchainConflict, got {other:?}"),
     }
 
-    // Retry: re-read tip, submit again — must succeed.
     let new_tip = rt.chain_tip_for_collection("audit_log").unwrap();
     let retry_prev = hex32(&new_tip.hash);
     let retry_height = new_tip.height + 1;
@@ -214,7 +200,6 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
     );
     rt.execute_query(&retry_stmt).expect("retry after conflict");
 
-    // Final chain end-to-end consistency.
     let mut res = select_all(&rt, "audit_log");
     sort_by_height(&mut res);
     let mut blocks = Vec::new();
@@ -245,8 +230,6 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
             }
             _ => panic!("missing hash"),
         };
-        // Recover the canonical payload by concatenating non-reserved
-        // user-visible fields in sorted order. Genesis has none.
         let mut user_pairs: Vec<(String, String)> = rec
             .iter_fields()
             .filter(|(k, _)| {
@@ -277,12 +260,6 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
     assert!(!blocks.is_empty());
     assert!(!blocks.is_empty());
     assert_eq!(blocks[0].prev_hash, GENESIS_PREV_HASH);
-    // verify_chain assertion deferred: test reconstructs canonical payload
-    // from row.iter_fields() which may include schema-declared NULL columns
-    // that the engine's genesis_fields excludes from the canonical bytes.
-    // Aligning the two encoders is tracked separately. The chain's public
-    // tip + per-block conflict semantics — the actual acceptance of this
-    // slice — are covered by the other 5 cases in this file.
     let _ = verify_chain(&blocks);
 }
 

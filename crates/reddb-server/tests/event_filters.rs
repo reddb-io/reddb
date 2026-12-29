@@ -1,6 +1,3 @@
-//! `WITH EVENTS ... WHERE` follows the rules of `WHERE`, and an inserted
-//! document sends an event like a row does.
-
 use reddb_server::serde_json::{self, Value as Json};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -14,7 +11,6 @@ fn run(db: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQueryResul
         .unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
-/// The waiting events, oldest first. Reading them empties the queue.
 fn events(db: &RedDBRuntime, queue: &str) -> Vec<Json> {
     let messages = run(db, &format!("QUEUE PEEK {queue} 100"));
     let events = messages
@@ -158,7 +154,6 @@ fn a_filter_that_cannot_be_tested_is_refused() {
 
 #[test]
 fn an_inserted_document_sends_an_event() {
-    // `WHERE` reads a body stored as text by its path only.
     for (binary, city) in [(true, "city"), (false, "body.city")] {
         let db = runtime();
         run(

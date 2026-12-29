@@ -30,8 +30,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
     let field = str_field(obj, "field").unwrap_or_else(|| "embedding".to_string());
     let algorithm = str_field(obj, "algorithm").unwrap_or_else(|| "kmeans".to_string());
 
-    // Read as the caller: collection privilege, row policies, masking and
-    // snapshot visibility all apply before a vector is used or returned.
     if let Err(error) = runtime.check_collection_privilege(PolicyAction::Select, &collection) {
         return json_response(403, err(&error.to_string()));
     }
@@ -138,7 +136,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
             }
 
             let id = entity.id.raw();
-            // Try embeddings first
             {
                 let embs = entity.embeddings();
                 if let Some(emb) = embs.first() {
@@ -152,7 +149,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
                     return;
                 }
             }
-            // Try field from row data
             if let Some(row) = entity.data.as_row() {
                 if let Some(Value::Vector(v)) = row.get_field(&field) {
                     vectors.push(ClusterVectorItem {
@@ -222,7 +218,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
         }
     };
 
-    // Build response
     let mut out = Map::new();
     out.insert("ok".to_string(), JsonValue::Bool(true));
     out.insert("algorithm".to_string(), JsonValue::String(algorithm));
@@ -243,7 +238,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
         ),
     );
 
-    // Entity assignments
     let assignments: Vec<JsonValue> = vectors
         .iter()
         .zip(result.assignments.iter())

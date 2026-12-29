@@ -1,15 +1,3 @@
-// Regression coverage for issue #550 — Documents: list/filter with pagination.
-//
-// Each test maps to one bullet in the issue's `## Acceptance` list:
-//   - SQL list with WHERE + LIMIT/OFFSET returns the expected slice.
-//   - HTTP list endpoint supports the same filter + pagination.
-//   - Empty pages, beyond-end pages, and filtered pages all behave.
-//
-// User stories: PRD #449 #8 and #17. The SQL surface is
-// `SELECT ... FROM <doc_collection> WHERE ... LIMIT N OFFSET M` and the
-// HTTP surface is `GET /collections/<name>/scan?offset=&limit=` for cursor
-// pagination, with the same `/query` SQL endpoint for the filtered form.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -91,9 +79,6 @@ fn http_request(addr: &str, method: &str, path: &str, body: Option<JsonValue>) -
     (status, parsed)
 }
 
-// Seed N documents into `collection`, half with kind="login", half with
-// kind="logout". `i` is encoded into the body so tests can assert which
-// rows landed in a given page.
 fn seed_documents(rt: &RedDBRuntime, collection: &str, count: usize) {
     rt.execute_query(&format!("CREATE DOCUMENT {collection}"))
         .expect("CREATE DOCUMENT");
@@ -107,14 +92,11 @@ fn seed_documents(rt: &RedDBRuntime, collection: &str, count: usize) {
     }
 }
 
-// Acceptance: SQL list with WHERE + LIMIT/OFFSET returns the expected slice.
 #[test]
 fn sql_select_with_where_limit_offset_returns_expected_slice() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_basic", 10);
 
-    // 10 docs total. seq=0,2,4,6,8 are "login" (5 docs). With LIMIT 2
-    // OFFSET 1 ordered by seq we expect seq=2 and seq=4.
     let page = rt
         .execute_query(
             "SELECT event_type, seq FROM issue550_sql_basic \
@@ -132,8 +114,6 @@ fn sql_select_with_where_limit_offset_returns_expected_slice() {
     assert_eq!(number_field(&page.result.records[1], "seq"), 4.0);
 }
 
-// Acceptance: document top-level body attributes can be indexed through
-// the SQL DDL surface and remain queryable via the same attribute filter.
 #[test]
 fn sql_create_index_on_document_attribute_registers_and_filters() {
     let rt = runtime();
@@ -166,7 +146,6 @@ fn sql_create_index_on_document_attribute_registers_and_filters() {
     assert_eq!(number_field(&page.result.records[1], "seq"), 5.0);
 }
 
-// Acceptance: empty filter (WHERE matches nothing) returns an empty page.
 #[test]
 fn sql_select_with_filter_that_matches_nothing_returns_empty_page() {
     let rt = runtime();
@@ -185,7 +164,6 @@ fn sql_select_with_filter_that_matches_nothing_returns_empty_page() {
     );
 }
 
-// Acceptance: beyond-end OFFSET returns an empty page (not an error).
 #[test]
 fn sql_select_beyond_end_offset_returns_empty_page() {
     let rt = runtime();
@@ -204,13 +182,11 @@ fn sql_select_beyond_end_offset_returns_empty_page() {
     );
 }
 
-// Acceptance: HTTP list endpoint supports pagination (offset + limit).
 #[test]
 fn http_scan_offset_and_limit_paginates_documents() {
     let (_db, rt, addr) = spawn_http_server();
     seed_documents(&rt, "issue550_http_scan", 5);
 
-    // First page: limit=2, offset=0.
     let (status, first) = http_request(
         &addr,
         "GET",
@@ -225,8 +201,6 @@ fn http_scan_offset_and_limit_paginates_documents() {
         "first page should hold 2 items; got {first}"
     );
 
-    // Second page: limit=2, offset=2. Should give 2 more items, with a
-    // disjoint id set vs the first page.
     let (status, second) = http_request(
         &addr,
         "GET",
@@ -257,7 +231,6 @@ fn http_scan_offset_and_limit_paginates_documents() {
     }
 }
 
-// Acceptance: HTTP list endpoint with beyond-end offset returns an empty page.
 #[test]
 fn http_scan_beyond_end_offset_returns_empty_page() {
     let (_db, rt, addr) = spawn_http_server();
@@ -277,16 +250,11 @@ fn http_scan_beyond_end_offset_returns_empty_page() {
     );
 }
 
-// Acceptance: HTTP list endpoint supports the same WHERE filter as SQL by
-// routing the query through POST /query. This is the documented HTTP form
-// of `SELECT ... WHERE ... LIMIT N OFFSET M` on a document collection.
 #[test]
 fn http_query_with_where_limit_offset_filters_and_paginates() {
     let (_db, rt, addr) = spawn_http_server();
     seed_documents(&rt, "issue550_http_filter", 8);
 
-    // seq=0,2,4,6 are "login" (4 docs). LIMIT 2 OFFSET 1 ORDER BY seq →
-    // seq=2 and seq=4.
     let (status, body) = http_request(
         &addr,
         "POST",
@@ -308,7 +276,6 @@ fn http_query_with_where_limit_offset_filters_and_paginates() {
         "filtered page should hold 2 rows; got {body}"
     );
 
-    // POST /query result records put projected fields under `values`.
     let field = |record: &JsonValue, name: &str| -> JsonValue {
         record
             .get("values")

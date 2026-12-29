@@ -2,11 +2,6 @@ use super::*;
 use reddb_types::encoding::hex;
 
 const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
-// Legacy non-stage coalesced WAL-backed relay cap kept small (`8` / `16 KiB`)
-// so fallback callers never suffer quadratic prefix-rewrite amplification.
-// Live `StreamWalBidi` Stage-1/Stage-2 uses O(1) 56-byte `RRP1` bookmarks into
-// the preallocated append-only `wal_stage.bin` and seals 2,048-record / 1 MiB
-// segments cleanly (`B-36` / `B-38`).
 const COALESCED_RELAY_MAX_RECORDS: usize = 8;
 const COALESCED_RELAY_MAX_BYTES: usize = 16 * 1024;
 const STAGE_RELAY_SEAL_RECORDS: u64 = 2_048;
@@ -16,24 +11,17 @@ const STAGE_RELAY_BOOKMARK_LEN: usize = 56;
 const REPLICA_STAGE_WAL_MAGIC: &[u8; 4] = b"RRW1";
 const REPLICA_STAGE_WAL_HEADER_LEN: usize = 28;
 
-/// How many bytes of the stage file a record takes.
 pub(super) fn staged_len(record: &[u8]) -> u64 {
     (REPLICA_STAGE_WAL_HEADER_LEN + record.len()) as u64
 }
 
-/// Preallocated staging ring extent (`4 MiB` — comfortably covers a full
-/// 10,000-row / ~3 MiB bulk burst without extending ext4 `i_size` or triggering
-/// journal metadata commits, while steady-state rewinds at `2 MiB`, `B-39`).
 const REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES: u64 = 4 * 1024 * 1024;
 const REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Why a replica could not get a new copy of its primary's database.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 pub(crate) enum NewCopyError {
-    /// The copy has this version, and only a newer release can read it.
     NeedsUpdate(u32),
-    /// The connection to the primary failed.
     Interrupted(String),
     Failed(RedDBError),
 }
@@ -61,10 +49,6 @@ impl From<RedDBError> for NewCopyError {
     }
 }
 
-/// Compact 56-byte immutable pointer stored in `replication.relay.pending.<id>`
-/// when Stage 1 has already durably `sync_data()`'d raw `RRW1` records into
-/// `wal_stage.bin` (`B-36`). Eliminates O(N^2) growing `ReplicaRelayLogSegment`
-/// re-encoding and per-wave 64-segment manifest rewrites from Stage-2 `.rdb` WAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct StageRelayBookmark {
     pub timeline: u64,
@@ -130,24 +114,8 @@ impl StageRelayBookmark {
     }
 }
 
-/// Preallocated sequential append-only staging WAL written by Stage 1
-/// (`walreceiver`) of the PG-style WAL-first replica loop (`M-07` Part 5 & 7).
-///
-/// Preallocates a fixed zero-filled `4 MiB` file so steady-state `sync_data()`
-/// overwrites in-place without extending ext4/xfs `i_size` or triggering
-/// filesystem journal commits, and trails each write with a 4-byte zero
-/// terminator so recovery stops cleanly at the exact end of valid frames.
-///
-/// Crash & promotion safety: `validate_replica_relay_history` (called on boot
-/// recovery and failover promotion) first seals any pending `RRP1` bookmark
-/// referencing `wal_stage.bin`, then replays any valid `lsn > last_applied_lsn`
-/// frames before opening reads or promoting the replica.
 pub(super) struct ReplicaStageWal {
     file: std::fs::File,
-    /// True on Linux ext4/XFS filesystems where `O_DSYNC` FUA write-through is
-    /// safe (`FsProfile::fua_write_through_safe`), turning `seek + write_all +
-    /// fdatasync` (3 syscalls) into ONE `pwrite` (`write_all_at`) FUA syscall
-    /// for in-place overwrites within `preallocated_bytes` (`B-39`).
     write_through: bool,
     scratch: Vec<u8>,
     write_offset: u64,
@@ -173,8 +141,6 @@ fn scan_stage_wal_valid_end(file: &mut std::fs::File) -> std::io::Result<u64> {
                 .expect("8-byte lsn"),
         );
         if lsn <= prev_lsn {
-            // Stop cleanly at stale lower-LSN tail bytes left from a prior
-            // fixed-extent ring wrap (`B-38`).
             break;
         }
         let term = u64::from_le_bytes(
@@ -229,8 +195,6 @@ fn zero_fill_file_to(file: &mut std::fs::File, target_len: u64) -> std::io::Resu
         file.write_all(&ZERO_CHUNK[..to_write])?;
         remaining -= to_write as u64;
     }
-    // Persist both zero-filled extents AND updated `i_size` before switching to
-    // `O_DSYNC` in-place overwrites so ext4/XFS never needs journal commits.
     file.sync_all()?;
     Ok(target_len)
 }
@@ -242,11 +206,9 @@ impl ReplicaStageWal {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // Use `read + write` with explicit offset seeks instead of `append(true)`
-        // so fixed-extent in-place overwrites and resets work on both Windows and Unix.
         let mut file = std::fs::OpenOptions::new()
             .create(true)
-            .truncate(false) // Recover the valid prefix before resuming in-place writes.
+            .truncate(false)
             .read(true)
             .write(true)
             .open(path)?;
@@ -291,9 +253,6 @@ impl ReplicaStageWal {
         })
     }
 
-    /// Append CRC32-framed `RRW1` records in-place and make them durable.
-    /// Returns `(batch_max_lsn, stage_start_offset, stage_end_offset)` so Stage 2
-    /// can emit an O(1) 56-byte `RRP1` bookmark into these immutable bytes.
     pub(super) fn append_batch_and_sync(
         &mut self,
         records: &[(u64, u64, &[u8])],
@@ -335,8 +294,6 @@ impl ReplicaStageWal {
             batch_max = batch_max.max(lsn);
         }
         let payload_written = self.scratch.len() as u64;
-        // Trailing 4 zero bytes terminate recovery scans inside the preallocated ring
-        // in the same `pwrite` / `write_all` syscall.
         self.scratch.extend_from_slice(&[0u8; 4]);
         let start_offset = self.write_offset;
         let end_offset = start_offset.saturating_add(payload_written);
@@ -378,12 +335,6 @@ impl ReplicaStageWal {
         Ok((batch_max, start_offset, end_offset))
     }
 
-    /// Rewind the preallocated staging ring to offset 0 right before the next
-    /// write ONLY when every previously staged record is BOTH durably applied in
-    /// `.rdb` AND sealed into an immutable `.relay` segment (`safe_reset_lsn >=
-    /// max_staged_lsn`). Performs ZERO extra `sync_data()` or re-zeroing (`B-38`):
-    /// the upcoming `append_batch_and_sync` overwrites offset 0 + trailing
-    /// `[0u8; 4]` atomically, and monotonic-LSN scanning stops at any older tail.
     pub(super) fn rewind_before_write_if_caught_up(&mut self, safe_reset_lsn: u64) -> bool {
         if safe_reset_lsn >= self.max_staged_lsn
             && self.write_offset >= REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES
@@ -406,8 +357,6 @@ impl ReplicaStageWal {
     }
 }
 
-/// Read and CRC32-verify an immutable `[start_offset..end_offset]` byte slice
-/// from `wal_stage.bin` matching an `RRP1` bookmark (`B-36`).
 pub(super) fn read_staged_wal_range(
     path: &std::path::Path,
     start_offset: u64,
@@ -531,7 +480,6 @@ pub(super) fn read_staged_wal_records_after(
     let mut highest = after_lsn;
     while cursor + REPLICA_STAGE_WAL_HEADER_LEN <= bytes.len() {
         if &bytes[cursor..cursor + 4] != REPLICA_STAGE_WAL_MAGIC {
-            // Stop cleanly on any torn/unflushed tail frame after power loss.
             break;
         }
         let lsn = u64::from_le_bytes(
@@ -540,8 +488,6 @@ pub(super) fn read_staged_wal_records_after(
                 .expect("8-byte lsn"),
         );
         if lsn <= prev_lsn {
-            // Stop cleanly at stale lower-LSN tail bytes left behind after a
-            // fixed-extent ring wrap to offset 0 (`B-38`).
             break;
         }
         prev_lsn = lsn;
@@ -587,13 +533,8 @@ pub(super) fn read_staged_wal_records_after(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RelayDeferral {
-    /// Segment file was already written and verified synchronously on disk.
     Synced,
-    /// Segment is durably stored in the embedded WAL (`replication.relay.pending.<id>`)
-    /// and still has room to coalesce subsequent small chunks before sealing a file.
     Buffered,
-    /// Segment is durably stored in the embedded WAL and ready for background
-    /// file materialization after the replica ACK completes.
     SealReady,
 }
 
@@ -714,16 +655,8 @@ impl RedDBRuntime {
         Some(plan.relay_dir(replica_id).join("wal_stage.bin"))
     }
 
-    /// Replay any `durable_lsn`-ACKed records persisted in `wal_stage.bin` past
-    /// `replication.last_applied_lsn` into `.rdb` + relay manifest, then truncate
-    /// the staging WAL. Guarantees zero data loss across crash recovery and
-    /// failover promotion when Stage-1 WAL-first ACKs ran ahead of Stage-2 apply.
     pub(crate) fn recover_replica_stage_wal(&self, replica_id: &str) -> RedDBResult<u64> {
         let _relay = self.inner.replica_relay_materialization.lock();
-        // CRITICAL crash-safety ordering (`B-36`): seal any unmaterialized
-        // `RRP1` stage-backed bookmark from `wal_stage.bin` BEFORE
-        // `recover_replica_stage_wal` replays later frames and truncates
-        // `wal_stage.bin`.
         let _ = self.seal_stage_backed_replica_relay_locked(replica_id)?;
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(self.config_u64("replication.last_applied_lsn", 0));
@@ -888,8 +821,6 @@ impl RedDBRuntime {
             })
     }
 
-    // The manifest and the restart copy of its segment share a durable commit.
-    // Copy them under the publication lock, then write the file outside it.
     pub(super) fn materialize_pending_replica_relay(&self, replica_id: &str) -> RedDBResult<()> {
         let _relay = self.inner.replica_relay_materialization.lock();
         let _ = self.seal_stage_backed_replica_relay_locked(replica_id)?;
@@ -899,10 +830,6 @@ impl RedDBRuntime {
         pending.materialize()
     }
 
-    /// Seal any pending `RRP1` stage-backed bookmark into a verified immutable
-    /// `.relay` segment file on disk + update `replication.relay.<id>` manifest
-    /// and clear the bookmark (`B-36`). Returns the highest sealed LSN (or 0 if
-    /// no `RRP1` bookmark was pending).
     pub(super) fn seal_stage_backed_replica_relay(&self, replica_id: &str) -> RedDBResult<u64> {
         let _relay = self.inner.replica_relay_materialization.lock();
         self.seal_stage_backed_replica_relay_locked(replica_id)
@@ -969,7 +896,6 @@ impl RedDBRuntime {
         let mut pruned_segment_paths = Vec::new();
         {
             let _publication = store.vault_publication_lock.lock();
-            // Verify bookmark was not already cleared or advanced concurrently.
             let current_raw = crate::replication::metadata::read(&store, &pending_key)?;
             if current_raw.as_deref() != Some(&bookmark.encode()[..]) {
                 return Ok(end_lsn);
@@ -995,8 +921,6 @@ impl RedDBRuntime {
             let manifest_bytes = manifest
                 .encode()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            // Fuse manifest update + bookmark retirement into ONE `.rdb` WAL
-            // commit & ONE `sync_control_metadata()` barrier (`B-38`).
             crate::replication::metadata::write_many(
                 &store,
                 &[
@@ -1013,11 +937,6 @@ impl RedDBRuntime {
         Ok(end_lsn)
     }
 
-    /// Stage-2 O(1) commit path for `StreamWalBidi` waves already durably
-    /// `sync_data()`'d into `wal_stage.bin[wave_start_offset..wave_end_offset]`
-    /// (`B-36`). Persists ONLY a 56-byte `RRP1` bookmark + replica cursor +
-    /// user row WAL actions in ONE `.rdb` WAL commit (zero growing segment
-    /// re-encoding and zero per-wave 64-segment manifest rewrites!).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_replica_stage_backed_relay_with_cursor(
         &self,
@@ -1038,9 +957,6 @@ impl RedDBRuntime {
         let pending_key = replica_relay_wal_key(replica_id);
         let force_seal = super::impl_replica_loop::replica_loop_has_relay_crash_injection();
 
-        // Fast path: acquire `vault_publication_lock` ONCE and inspect any
-        // existing `RRP1` bookmark. Only release and pre-seal in the rare
-        // non-contiguous wrap or legacy-blob transition case (`B-38`).
         let mut publication = store.vault_publication_lock.lock();
         let existing_raw = crate::replication::metadata::read(&store, &pending_key)?;
         let (need_pre_seal, mut existing_bm) = match existing_raw.as_deref() {
@@ -1119,8 +1035,6 @@ impl RedDBRuntime {
         let segment = reddb_file::ReplicaRelayLogSegment::decode(&bytes)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let manifest = self.current_replica_relay_manifest(replica_id, plan.timeline)?;
-        // A later synchronous batch can retire the last WAL-backed pending segment.
-        // Never recreate a retired file or ignore a hole inside retained history.
         if segment.timeline == manifest.timeline
             && !segment.records.is_empty()
             && segment.end_lsn < manifest.applied_lsn
@@ -1209,8 +1123,6 @@ impl RedDBRuntime {
         let backup = reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
         let path = plan.basebackup_path(&backup);
         if self.primary_replication().is_some() && path.try_exists()? {
-            // Registering another replica changes local metadata without advancing the
-            // logical WAL. Resume from the bytes already published for this frontier.
             let manifest = reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(&path)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             if (
@@ -1326,7 +1238,6 @@ impl RedDBRuntime {
         Some(reddb_file::layout::rebootstrap_pending_path(data_path))
     }
 
-    /// Fetch the primary's whole database and prepare it for the switch.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn stage_primary_replica_rebootstrap_from_snapshot(
         &self,
@@ -1334,8 +1245,6 @@ impl RedDBRuntime {
         chunk_bytes: usize,
     ) -> Result<Option<u64>, NewCopyError> {
         let staged = self.fetch_and_stage_new_copy(client, chunk_bytes).await;
-        // The pieces of an interrupted transfer are used again. After any other
-        // failure they would only take space, perhaps on a full disk.
         if matches!(
             staged,
             Err(NewCopyError::NeedsUpdate(_) | NewCopyError::Failed(_))
@@ -1447,7 +1356,6 @@ impl RedDBRuntime {
                             "replication snapshot did not include basebackup payload".into(),
                         )
                     })?;
-            // The first piece tells, so don't fetch the others for nothing.
             if let (0, Ok(Some(part))) = (staged.snapshot_offset, payload.basebackup_chunk_part()) {
                 if let Some(version) = reddb_file::version_of_newer_copy(part.bytes) {
                     return Err(NewCopyError::NeedsUpdate(version));
@@ -1645,7 +1553,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// Authoritative history in the database, with read-only legacy import fallback.
     pub fn primary_replica_timeline_history(
         &self,
     ) -> RedDBResult<Option<reddb_file::TimelineHistory>> {
@@ -1800,10 +1707,6 @@ impl RedDBRuntime {
         Ok(result)
     }
 
-    /// Hot-path gRPC replica ACK handler: wakes synchronous commit waiters
-    /// immediately and amortizes slot-catalog persistence. A cleanup of the log
-    /// that is due now runs in the background: it can take seconds, and the
-    /// replica must not wait for it.
     pub(crate) fn ack_primary_replica_lsn_from_rpc(
         &self,
         repl: &crate::replication::primary::PrimaryReplication,
@@ -1836,8 +1739,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// A backup has archived the records up to `archived_lsn`. A fork can still
-    /// need them.
     pub(crate) fn prune_archived_replication_log(&self, archived_lsn: u64) -> RedDBResult<()> {
         let Some(repl) = self.primary_replication() else {
             return Ok(());
@@ -1849,8 +1750,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Removes records from both copies of the replication log that every
-    /// replica, fork and backup has passed.
     pub(crate) fn clean_replication_log(
         &self,
         due: crate::replication::primary::DueLogCleanup,
@@ -1864,8 +1763,6 @@ impl RedDBRuntime {
         }
         if due.spool {
             let mut held_lsns = self.primary_replica_fork_lsns()?;
-            // The next online backup continues where the last one ended, and
-            // fails when records in between are missing.
             let archived_lsn = self.config_u64("timeline.last_archived_lsn", 0);
             if archived_lsn > 0 && self.db().remote_backend.is_some() {
                 held_lsns.push(archived_lsn);
@@ -1890,7 +1787,6 @@ impl RedDBRuntime {
         self.record_verified_failover_timeline_promotion(replica_id, applied_lsn.max(recovered_lsn))
     }
 
-    /// The HTTP promotion path checks the immutable relay before acquiring the writer lease.
     pub(crate) fn record_verified_failover_timeline_promotion(
         &self,
         replica_id: &str,
@@ -1900,7 +1796,6 @@ impl RedDBRuntime {
         let _ = self.seal_stage_backed_replica_relay_locked(replica_id)?;
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        // Replay may have published another WAL-backed segment since validation.
         if let Some(pending) = self.pending_replica_relay(replica_id)? {
             pending.materialize()?;
         }
@@ -1937,9 +1832,6 @@ impl RedDBRuntime {
             let previous_count = catalog.slots.len();
             catalog.slots.retain(|slot| slot.replica_id != replica_id);
             if catalog.slots.len() != previous_count {
-                // The candidate is becoming the writer, not a downstream
-                // consumer of itself. Retire its old slot durably before
-                // publishing the timeline so a crash cannot resurrect the pin.
                 crate::replication::metadata::write(
                     &store,
                     crate::replication::metadata::SLOTS,
@@ -1990,12 +1882,7 @@ impl RedDBRuntime {
         defer_segment: bool,
     ) -> RedDBResult<RelayDeferral> {
         assert!(cursor.is_some() || replay_wal.is_empty());
-        // Without a changed row there is no log record that could carry the segment.
         let defer_segment = defer_segment && !replay_wal.is_empty();
-        // If a prior Stage-2 wave left an unsealed `RRP1` stage-backed bookmark
-        // in `replication.relay.pending.<id>`, seal it cleanly before recording
-        // a non-stage-backed batch (e.g., DDL/Transaction) so relay segments
-        // stay strictly contiguous.
         let _ = self.seal_stage_backed_replica_relay(replica_id)?;
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
@@ -2088,8 +1975,6 @@ impl RedDBRuntime {
                         };
                         coalesced = true;
                     } else if matches_tail {
-                        // Seal the previous WAL-backed segment to disk before
-                        // replacing `replication.relay.pending.<id>`.
                         prev.materialize()?;
                     }
                 }
@@ -2128,8 +2013,6 @@ impl RedDBRuntime {
                     };
                 }
             } else {
-                // Materialize any prior WAL-backed pending tail before appending
-                // a synchronous file-backed segment so retained history stays contiguous.
                 if let Some(prev) = self.pending_replica_relay(replica_id)? {
                     prev.materialize()?;
                 }
@@ -2158,9 +2041,6 @@ impl RedDBRuntime {
         manifest
             .mark_applied(applied_lsn.min(manifest.flushed_lsn))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        // Prune oldest already-applied relay segments above the cap so the
-        // manifest stays bounded and disk usage does not grow without bound.
-        // Files are removed ONLY AFTER the pruned manifest commits durably.
         let max_segments = replica_relay_max_segments();
         let relay_dir = plan.relay_dir(replica_id);
         let mut pruned_segment_paths = Vec::new();
@@ -2190,8 +2070,6 @@ impl RedDBRuntime {
             }
             store.publish_replica_control_values_with_wal(&metadata, cursor, replay_wal)?;
             remove_pruned_relay_segments(&pruned_segment_paths);
-            // Recovery prefers the committed native manifest. A failed cleanup
-            // cannot make the already committed cursor pending again.
             if let Err(error) = crate::replication::metadata::retire_legacy(&path) {
                 tracing::warn!(%error, "failed to retire legacy replica relay manifest");
             }
@@ -2261,8 +2139,6 @@ fn coalesced_wal_backed_relay_batches_and_recovers_via_validate_history() {
     let replica = "replica-coalesced";
     let plan = runtime.primary_replica_file_plan().unwrap();
 
-    // Two consecutive deferred multi-record batches coalesce into a single
-    // WAL-backed pending segment without creating per-chunk files on disk.
     let dummy_action = || {
         let mut actions = crate::storage::unified::DeferredStoreWalActions::default();
         let row = UnifiedEntity::table_row(
@@ -2322,8 +2198,6 @@ fn coalesced_wal_backed_relay_batches_and_recovers_via_validate_history() {
         "buffered WAL-backed relay segment should not create a file before sealing"
     );
 
-    // Crash recovery / promotion validation must materialize and verify the
-    // coalesced multi-record WAL-backed segment cleanly.
     runtime
         .validate_replica_relay_history(replica)
         .expect("validate_replica_relay_history materializes coalesced tail");
@@ -2467,7 +2341,6 @@ mod tests {
         let task = tokio::spawn(async move {
             server.serve_on(listener).await.expect("gRPC server");
         });
-        // The first snapshot creates a basebackup. The second reuses its manifest.
         let mut replicas = Vec::new();
         for name in ["first.rdb", "second.rdb"] {
             let config = ReplicationConfig::replica(format!("http://{address}"));
@@ -2536,7 +2409,6 @@ mod tests {
         runtime.checkpoint().expect("publish the table");
     }
 
-    /// Call `during` while an update of row 8 is logged and not yet committed.
     fn during_a_logged_update(runtime: &RedDBRuntime, during: impl FnOnce()) {
         use crate::runtime::MutationTestPhase;
         use std::sync::{mpsc, Mutex};
@@ -2558,13 +2430,11 @@ mod tests {
             during();
             go_on.send(()).expect("writer waits");
             let result = writer.join().expect("writer").expect("update");
-            // A primary never takes the shorter way of a one-row update.
             assert_eq!((result.engine, result.affected_rows), ("runtime-dml", 1));
         });
         hooks.set_mutation_test_hook(None);
     }
 
-    /// Every row is there once, and each index finds row 8 with one of `allowed`.
     fn check_logged_rows(runtime: &RedDBRuntime, allowed: &[i64], when: &str) {
         for (condition, rows) in [
             ("", 100),
@@ -2599,7 +2469,6 @@ mod tests {
         }
     }
 
-    /// The server ends with the returned tokio runtime.
     fn serve(primary: &RedDBRuntime) -> (tokio::runtime::Runtime, std::net::SocketAddr) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
@@ -2634,8 +2503,6 @@ mod tests {
         }
     }
 
-    /// An older version stored an index on `level` as `LEVEL` (B-500), as
-    /// `("LEVEL")` does now. The primary repairs it at its start.
     #[test]
     fn a_replica_gets_the_repaired_index_of_the_primary() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2675,7 +2542,6 @@ mod tests {
         catch_up(&primary, &replica);
         assert_eq!(columns(&replica), ["LEVEL"]);
 
-        // The same call as at the start of the primary.
         primary.repair_keyword_indexes();
         primary.execute_query(&insert(3, "c")).expect("insert");
         catch_up(&primary, &replica);
@@ -2730,7 +2596,6 @@ mod tests {
         assert!(primary.execute_query(insert).is_err());
     }
 
-    /// The log record is cut by the checkpoint, so the files need the row (B-739).
     #[test]
     fn a_checkpoint_saves_a_logged_update_of_a_primary() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2749,15 +2614,12 @@ mod tests {
         create_logged_rows(&primary);
         during_a_logged_update(&primary, || {
             primary.checkpoint().expect("checkpoint in between");
-            // The files as a kill at this moment would leave them.
             copy_folder(&live, &killed);
         });
         check_logged_rows(&primary, &[1], "running primary");
         check_logged_rows(&open(&killed), &[1], "primary after a kill");
     }
 
-    /// The copy may have the update or not. The log brings it again, or for
-    /// the first time (B-739).
     #[test]
     fn a_replica_made_during_a_logged_update_gets_it_once() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2796,7 +2658,6 @@ mod tests {
         check_logged_rows(&replica, &[2], "replica after its checkpoint");
     }
 
-    /// An online backup exists for a single file only.
     #[test]
     fn a_backup_made_during_a_logged_update_has_every_row() {
         use crate::storage::{backend::LocalBackend, wal::PointInTimeRecovery};
@@ -2845,7 +2706,6 @@ mod tests {
                 .expect("open runtime");
         let store = runtime.db().store();
 
-        // Legacy `Value::Text` hex record must remain readable for upgrades.
         let legacy_key = "replication.test.legacy_hex";
         let payload = b"legacy-hex-payload-bytes";
         store
@@ -2859,7 +2719,6 @@ mod tests {
             Some(payload.to_vec())
         );
 
-        // New `metadata::write` stores raw `Value::Blob` (no hex expansion).
         let blob_key = "replication.test.raw_blob";
         crate::replication::metadata::write(&store, blob_key, payload).expect("write blob");
         assert_eq!(
@@ -2873,8 +2732,6 @@ mod tests {
             Some(payload.to_vec())
         );
 
-        // Coalesced WAL-backed relay commit stores both manifest and pending
-        // segment as raw `Value::Blob`, never hex strings.
         let replica = "replica-blob";
         let cursor = crate::json!({ "last_applied_lsn": 1u64 });
         let mut replay_wal = crate::storage::unified::DeferredStoreWalActions::default();
@@ -2961,9 +2818,6 @@ mod tests {
             .replica_stage_wal_path(&replica_id)
             .expect("stage wal path");
 
-        // Stage all records into wal_stage.bin (simulating Stage-1 durable_lsn ACK
-        // completed right before a crash prior to Stage-2 apply), then append a
-        // corrupt torn tail frame.
         {
             let mut stage_wal = ReplicaStageWal::open(&stage_path, 0).expect("open stage wal");
             let refs: Vec<(u64, u64, &[u8])> = records
@@ -2998,9 +2852,6 @@ mod tests {
             "torn tail must be ignored while all valid CRC frames recover"
         );
 
-        // Calling `validate_replica_relay_history` (exact boot & promotion hook)
-        // must replay all staged records into `.rdb`, materialize relay history,
-        // and truncate `wal_stage.bin`.
         replica
             .validate_replica_relay_history(&replica_id)
             .expect("validate + recover staged WAL");
@@ -3052,7 +2903,6 @@ mod tests {
         let (before, removal) = records.split_at(usize::try_from(applied).expect("records"));
         assert!(!removal.is_empty());
 
-        // The replica has the position after the INSERT, but not the row.
         let start = || {
             open(
                 "replica.rdb",
@@ -3114,7 +2964,6 @@ mod tests {
         primary
             .execute_query("CREATE TABLE rrp_t (id INTEGER PRIMARY KEY, v TEXT)")
             .expect("create table");
-        // The rules of the vault, which a primary sends when it opens, and the table.
         let ddl_lsn = primary.primary_logical_head_lsn();
         for i in 1..=20i64 {
             primary
@@ -3146,8 +2995,6 @@ mod tests {
             .expect("stage wal path");
         let plan = replica.primary_replica_file_plan().expect("plan");
 
-        // Apply DDL first via standard path so table exists on replica. The
-        // replica loop never stages these records.
         let applier = crate::replication::logical::LogicalChangeApplier::new(0);
         for (_, raw) in ddl {
             let ddl_change =
@@ -3178,8 +3025,6 @@ mod tests {
             )
             .expect("record ddl relay");
 
-        // Stage the first 15 DML records in 3 small waves into preallocated `wal_stage.bin`
-        // and commit Stage-2 progress using the O(1) 56-byte `RRP1` bookmark.
         let mut stage_wal = ReplicaStageWal::open(&stage_path, ddl_lsn).expect("open stage wal");
         assert_eq!(
             std::fs::metadata(&stage_path).expect("prealloc meta").len(),
@@ -3231,7 +3076,6 @@ mod tests {
                 )
                 .expect("apply staged wave");
 
-            // Pending relay entry MUST remain strictly 56 bytes (`RRP1`) across every wave!
             let pending_bytes = crate::replication::metadata::read(
                 &replica.inner.db.snapshot().store(),
                 &replica_relay_wal_key(&replica_id),
@@ -3250,9 +3094,6 @@ mod tests {
             assert_eq!(bm.stage_end_offset, end_off);
         }
 
-        // Now simulate a crash where Stage 1 ALREADY durably staged the remaining
-        // 5 DML records into `wal_stage.bin` past the unsealed `RRP1`
-        // bookmark, BEFORE Stage 2 applied them.
         let tail = &dml[15..];
         let tail_refs: Vec<(u64, u64, &[u8])> = tail
             .iter()
@@ -3264,10 +3105,6 @@ mod tests {
         assert_eq!(tail_lsn, head);
         drop(stage_wal);
 
-        // Crash recovery / failover promotion validation MUST:
-        // 1) Seal the `RRP1` bookmark (15 records) from `wal_stage.bin` FIRST,
-        // 2) Replay the remaining 5 staged frames into `.rdb` + relay,
-        // 3) Validate every materialized relay segment on disk with 0 gaps!
         replica
             .validate_replica_relay_history(&replica_id)
             .expect("validate_replica_relay_history must seal RRP1 and replay staged tail");
@@ -3305,7 +3142,6 @@ mod tests {
         let initial_len = std::fs::metadata(&path).expect("meta").len();
         assert_eq!(initial_len, REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES);
 
-        // Fill past `REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES` so wrap triggers.
         let big = vec![b'A'; 512 * 1024];
         for lsn in 1..=5u64 {
             let (staged, _, _) = wal
@@ -3313,9 +3149,7 @@ mod tests {
                 .expect("append before wrap");
             assert_eq!(staged, lsn);
         }
-        // Not caught up yet -> must NOT rewind.
         assert!(!wal.rewind_before_write_if_caught_up(4));
-        // Caught up through LSN 5 -> rewinds write_offset to 0 with ZERO re-zeroing.
         assert!(wal.rewind_before_write_if_caught_up(5));
         assert_eq!(wal.write_offset, 0);
 
@@ -3328,14 +3162,11 @@ mod tests {
         assert!(end < 128);
         drop(wal);
 
-        // Recovery must see ONLY LSN 6 and stop cleanly before any stale
-        // lower-LSN tail bytes from the previous ring generation.
         let recovered = read_staged_wal_records_after(&path, 5).expect("recover after wrap");
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].0, 6);
         assert_eq!(recovered[0].1, small);
 
-        // Re-opening must set `write_offset` to `end` (not scan past wrap).
         let reopened = ReplicaStageWal::open(&path, 6).expect("reopen after wrap");
         assert_eq!(reopened.write_offset, end);
     }

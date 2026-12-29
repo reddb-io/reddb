@@ -1,8 +1,3 @@
-//! KV DSL command execution and KvAtomicOps module.
-//!
-//! Handles `KV PUT key = value [EXPIRE n] [TAGS [...]] [IF NOT EXISTS]`,
-//! `KV GET key`, and `KV DELETE key`.
-
 use crate::application::ports::RuntimeEntityPort;
 use crate::catalog::CollectionModel;
 use crate::storage::unified::{Metadata, MetadataValue};
@@ -30,7 +25,6 @@ pub(super) struct PendingVaultWrite {
     applied: bool,
 }
 
-/// Default collection name for bare-key KV operations.
 pub const KV_DEFAULT_COLLECTION: &str = "kv_default";
 
 fn vault_master_key_ref(collection: &str) -> String {
@@ -96,13 +90,6 @@ impl VaultEntry {
     }
 }
 
-/// Atomic KV operations interface — the seam that transports and drivers depend on.
-///
-/// All three verbs delegate to the runtime's existing `create_kv` / `get_kv` /
-/// `delete_kv` plumbing; this struct adds the auto-create and upsert logic.
-/// The retired `red_config` spelling of `red.config`. Nothing maps it any
-/// more (not even WAL/entity decoding or the boot catalog); every API refuses
-/// it as reserved, and boot reports a physical collection still carrying it.
 pub(crate) fn is_retired_config_alias(collection: &str) -> bool {
     collection
         .trim()
@@ -110,15 +97,11 @@ pub(crate) fn is_retired_config_alias(collection: &str) -> bool {
         .eq_ignore_ascii_case("red_config")
 }
 
-/// Whether `collection` names `red.config` (any case, stray dots), the
-/// retired `red_config`, or the reserved name `red`, which
-/// `KV PUT red.config.x` and `/v1/kv/red.config/x` parse into.
 pub(crate) fn is_red_config_name(collection: &str) -> bool {
     let normalized = collection.trim().trim_matches('.').to_ascii_lowercase();
     normalized == "red" || normalized == "red.config" || is_retired_config_alias(&normalized)
 }
 
-/// The refusal every API gives for the retired `red_config` name.
 pub(crate) fn retired_config_alias_error() -> RedDBError {
     RedDBError::Query(
         "collection name `red_config` is reserved (retired); configuration lives in red.config, read and written through SHOW CONFIG / SET CONFIG or the /config API"
@@ -126,12 +109,6 @@ pub(crate) fn retired_config_alias_error() -> RedDBError {
     )
 }
 
-/// `red.config` holds engine configuration (backup and WAL destinations,
-/// AI egress, secret handling, IAM, login protection). It is read and
-/// written only through `SET CONFIG` / `SHOW CONFIG`, the config API
-/// (`/config`) and the keyed CONFIG commands, which check config
-/// permissions key by key; the generic KV surfaces (REST `kvs`, `/v1/kv`,
-/// `KV PUT/GET/DELETE`) would bypass them, under any spelling of the name.
 pub(crate) fn reject_red_config_kv(collection: &str) -> RedDBResult<()> {
     if is_red_config_name(collection) {
         return Err(RedDBError::Query(
@@ -169,9 +146,6 @@ impl<'a> KvAtomicOps<'a> {
         tenant == self.tenant.as_deref()
     }
 
-    /// Insert or update a KV entry. Auto-creates the collection when needed.
-    ///
-    /// Insert or update a KV entry. Returns `(created: bool, id: EntityId)`.
     pub fn set(
         &self,
         model: crate::catalog::CollectionModel,
@@ -248,10 +222,6 @@ impl<'a> KvAtomicOps<'a> {
         )
     }
 
-    /// Capture store WAL actions inside an explicit transaction when the
-    /// caller has not already opened a deferred WAL capture scope (e.g.
-    /// `execute_kv_command`, `try_fast_kv_command`, or direct REST/gRPC/MCP
-    /// `KvAtomicOps` calls). Autocommit writes run untouched (`B-83`).
     fn with_kv_txn_wal_capture<T>(&self, f: impl FnOnce() -> RedDBResult<T>) -> RedDBResult<T> {
         if self.runtime.current_xid().is_some()
             && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
@@ -274,14 +244,10 @@ impl<'a> KvAtomicOps<'a> {
         metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<(bool, crate::storage::EntityId)> {
         reject_red_config_kv(collection)?;
-        // Direct REST/gRPC/MCP/fast-path KV writes must participate in both
-        // memory-pressure and volume checkpoints before acquiring key locks (`B-46`).
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
         )?;
-        // PUT, INCR and CAS serialize replacement of the same physical key.
         let vault_model = model == crate::catalog::CollectionModel::VAULT;
-        // A vault seals the whole value.
         let value = if vault_model {
             value
         } else {
@@ -313,7 +279,6 @@ impl<'a> KvAtomicOps<'a> {
         )
     }
 
-    /// The caller holds the lock of the key.
     pub(super) fn set_holding_key(
         &self,
         model: crate::catalog::CollectionModel,
@@ -362,7 +327,6 @@ impl<'a> KvAtomicOps<'a> {
         }
     }
 
-    /// Caller holds the key's RMW lock and, for versioned writes, the publication fence.
     fn set_with_tags_and_metadata_unlocked(
         &self,
         model: crate::catalog::CollectionModel,
@@ -404,7 +368,6 @@ impl<'a> KvAtomicOps<'a> {
         }
 
         self.check_key_write(model, collection, key, !if_not_exists)?;
-        // `IF NOT EXISTS` only asks for a row that the caller sees.
         let action = if if_not_exists {
             PolicyAction::Select
         } else {
@@ -432,13 +395,6 @@ impl<'a> KvAtomicOps<'a> {
         };
         let after = Some(reddb_types::Value::to_json(&value));
 
-        // Versioned KV — and ANY explicit transaction (`B-83`) — retains MVCC
-        // history for the active write: the prior visible version is tombstoned
-        // (`set_xmax`) *after* the new version is created so both coexist
-        // physically until COMMIT/VACUUM, and ROLLBACK / ROLLBACK TO SAVEPOINT
-        // restores the prior committed version (and its exact TTL metadata)
-        // without ever destroying it prematurely. Autocommit non-versioned KV
-        // continues to use the single-WAL-batch atomic replacement fast path.
         let in_txn = self.runtime.current_xid().is_some();
         let mvcc_versioned = versioned || in_txn;
         if in_txn {
@@ -450,8 +406,6 @@ impl<'a> KvAtomicOps<'a> {
             self.delete_unlocked(model, collection, key, PolicyAction::Update)?;
             rows.clear();
         }
-        // The new row replaces the newest one. Others are left from a server
-        // that stored a key twice.
         let older_rows = rows.split_off(rows.len().min(1));
         let prior = rows.pop();
         let previous = prior.as_ref().filter(|_| atomic).map(|row| row.id);
@@ -478,11 +432,6 @@ impl<'a> KvAtomicOps<'a> {
             (id, None)
         };
 
-        // Stamp the new version's `xmin` from ONE monotonic xid (the active tx
-        // or savepoint sub-xid, or a committed monotonic xid for versioned
-        // autocommit) and tombstone the prior visible version with that SAME
-        // xid so `old.xmax == new.xmin` and exactly one version is visible to
-        // any snapshot.
         if mvcc_versioned {
             let version_xid = match self.runtime.write_xid(collection) {
                 Some(xid) => xid,
@@ -560,7 +509,6 @@ impl<'a> KvAtomicOps<'a> {
         Ok((!was_present, output_id))
     }
 
-    /// Retrieve a KV value by key. Returns `None` when not found.
     pub fn get(
         &self,
         model: crate::catalog::CollectionModel,
@@ -584,7 +532,6 @@ impl<'a> KvAtomicOps<'a> {
         Ok(result.map(|(v, _)| v))
     }
 
-    /// Delete a KV entry. Returns `true` if the key existed.
     pub fn delete(
         &self,
         model: crate::catalog::CollectionModel,
@@ -683,10 +630,6 @@ impl<'a> KvAtomicOps<'a> {
         Ok(true)
     }
 
-    /// Remove the rows of one key. Versioned KV — and ANY explicit transaction
-    /// (`B-83`) — tombstones the prior visible version (`set_xmax`) instead of
-    /// physically deleting it, so concurrent snapshots stay isolated and
-    /// ROLLBACK / ROLLBACK TO SAVEPOINT restores the original row and TTL intact.
     fn remove_rows(
         &self,
         collection: &str,
@@ -761,11 +704,6 @@ impl<'a> KvAtomicOps<'a> {
         Ok(())
     }
 
-    /// Tombstone a KV version by stamping `xmax = xid` and persisting it.
-    ///
-    /// The physical row stays alive (history); VACUUM reclaims it once no
-    /// snapshot can see it. Used by versioned PUT (old version) and
-    /// versioned DELETE.
     fn tombstone_version(
         &self,
         collection: &str,
@@ -792,17 +730,10 @@ impl<'a> KvAtomicOps<'a> {
         store
             .persist_entities_to_pager(collection, std::slice::from_ref(&entity))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        // The tombstoned version drops out of the live context index but
-        // stays physically resident for AS OF reads until VACUUM.
         store.context_index().remove_entity(id);
         Ok(())
     }
 
-    /// Restamp a freshly-created KV version's `xmin` to a monotonic version
-    /// xid and persist it. `create_kv` stamps a (non-monotonic) autocommit
-    /// pool xid; the versioned write path overrides it so the new version's
-    /// xmin equals the old version's xmax, preserving AS OF ordering against
-    /// commit root_xids.
     fn restamp_xmin(
         &self,
         collection: &str,
@@ -823,11 +754,6 @@ impl<'a> KvAtomicOps<'a> {
         Ok(())
     }
 
-    /// The `_ttl_ms` currently recorded for `key`, if it has one.
-    ///
-    /// Used to carry an existing expiry across the delete-then-create that
-    /// non-versioned KV updates go through, so an operation that does not
-    /// mention TTL does not silently clear it.
     fn existing_ttl_ms(&self, collection: &str, key: &str) -> RedDBResult<Option<u64>> {
         let Some(entity) = self.get_entity(crate::catalog::CollectionModel::KV, collection, key)?
         else {
@@ -844,9 +770,6 @@ impl<'a> KvAtomicOps<'a> {
         Ok(kv_stored_ttl_ms(&metadata))
     }
 
-    // The resident tag index is authoritative for ordinary in-memory KV without
-    // row policies. Under the key lock its selected RID also identifies the TTL
-    // for this mutation.
     fn resident_counter_metadata(
         &self,
         collection: &str,
@@ -874,10 +797,6 @@ impl<'a> KvAtomicOps<'a> {
         Ok((tags, ttl_ms))
     }
 
-    /// Atomically increment (or decrement) a counter key. Returns the new value.
-    ///
-    /// - Missing key initialises at `by` (Redis-compat).
-    /// - Non-integer value returns an error before any mutation.
     pub fn incr(
         &self,
         model: crate::catalog::CollectionModel,
@@ -954,7 +873,6 @@ impl<'a> KvAtomicOps<'a> {
         self.ensure_kv_collection(collection)?;
         self.check_key_write(model, collection, key, true)?;
         let existing = self.runtime.get_kv(collection, key)?;
-        // These texts go to the server log, so they never name the value.
         let overflow = || RedDBError::Internal(format!("INCR overflow in '{collection}'"));
         let current: i64 = match existing.as_ref() {
             None => 0,
@@ -972,12 +890,6 @@ impl<'a> KvAtomicOps<'a> {
 
         let next = current.checked_add(by).ok_or_else(overflow)?;
 
-        // `KV INCR key [BY n] [EXPIRE dur]` has no TAGS clause, and EXPIRE is
-        // optional, so the command cannot restate either. Non-versioned KV
-        // updates by delete-then-create (that is how a TTL gets refreshed),
-        // which drops whatever the previous version carried — so a plain
-        // INCR silently made an expiring key permanent and cleared its tags.
-        // Carry both forward unless the caller asked to change them.
         let resident_id = existing.as_ref().map(|(_, id)| *id).filter(|_| {
             !self
                 .runtime
@@ -1076,9 +988,6 @@ impl<'a> KvAtomicOps<'a> {
         Ok(next)
     }
 
-    /// Publish a chain of contended counter deltas (`KV INCR`, `KV INCR BY n`,
-    /// `KV DECR`) in a single WAL batch while the caller holds the key lock
-    /// (`B-47`). A decline is always before the first durable mutation.
     pub(super) fn try_increment_group(
         &self,
         collection: &str,
@@ -1097,9 +1006,6 @@ impl<'a> KvAtomicOps<'a> {
             .index_store_ref()
             .collection_topology_lock(collection);
         let _topology = topology.read();
-        // Replication, cluster range shipping, and subscription payloads can
-        // inspect each replaced RID after publication. They need the scalar
-        // path to preserve per-operation replacement lineage.
         if !super::kv_write::atomic_available(self.runtime, collection)?
             || self.runtime.primary_replication().is_some()
             || self.runtime.has_cluster_coordinator()
@@ -1132,7 +1038,6 @@ impl<'a> KvAtomicOps<'a> {
         let mut running = start;
         for &delta in deltas {
             let Some(next) = running.checked_add(delta) else {
-                // The valid prefix must still succeed on each caller's scalar path.
                 return Ok(None);
             };
             running = next;
@@ -1224,13 +1129,6 @@ impl<'a> KvAtomicOps<'a> {
         Ok(Some(values))
     }
 
-    /// Compare-and-set: atomically swap `key` from `expected` to `new_value`.
-    ///
-    /// Returns `(ok, current)`:
-    /// - `ok = true`  → swap applied; `current` is the value *before* the swap.
-    /// - `ok = false` → swap skipped; `current` holds the actual current value.
-    ///
-    /// `expected = None` means the caller expects the key to be *absent* (create-if-absent).
     pub fn cas(
         &self,
         model: crate::catalog::CollectionModel,
@@ -1277,10 +1175,6 @@ impl<'a> KvAtomicOps<'a> {
         }
         self.check_key_write(model, collection, key, true)?;
 
-        // `KV CAS key EXPECT <v> SET <v> [EXPIRE dur]` has no TAGS clause and
-        // an optional EXPIRE, so — exactly as with INCR — the delete-then-
-        // create below would drop a TTL and tags the caller never asked to
-        // change. Carry both across the swap.
         let carried_tags = self.try_tags_for_key(collection, key)?;
         let carried_ttl_ms = if ttl_ms.is_none() {
             self.existing_ttl_ms(collection, key)?
@@ -1357,10 +1251,6 @@ impl<'a> KvAtomicOps<'a> {
         Ok((true, current))
     }
 
-    /// Replace the value of `key` by what `change` makes of it, while no other
-    /// writer of the key runs. All else that the key has stays: its tags and
-    /// the end of its lifetime. `None` if there is no such key. An error of
-    /// `change` leaves the key as it is.
     pub(crate) fn change<E>(
         &self,
         collection: &str,
@@ -1394,8 +1284,6 @@ impl<'a> KvAtomicOps<'a> {
         let mut metadata = store
             .try_get_metadata(collection, id, usize::MAX)?
             .unwrap_or_default();
-        // A lifetime without its end counts from the start of the row, and the
-        // new row starts now.
         let end = store.get(collection, id).and_then(|row| {
             reddb_engine::storage::manager::metadata_expiry_deadline_ms(&row, &metadata)
         });
@@ -1423,7 +1311,6 @@ impl<'a> KvAtomicOps<'a> {
         self.runtime
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.runtime.check_kv_invalidate_policy(collection)?;
-        // HTTP, gRPC and MCP come here without a statement.
         self.runtime
             .authorize_statement(&reddb_rql::ast::QueryExpr::KvCommand(
                 reddb_rql::ast::KvCommand::InvalidateTags {
@@ -1441,9 +1328,6 @@ impl<'a> KvAtomicOps<'a> {
             .get_collection(collection)
             .filter(|manager| versioned || manager.has_backing())
         {
-            // The hot tag cache contains resident rows only after a bounded
-            // cold boot. Explicit invalidation must also consult durable rows;
-            // do this on demand, never by materializing the collection at boot.
             let mut keys = std::collections::BTreeSet::new();
             super::function_budget::try_scan(
                 |visit| manager.try_for_each_entity(usize::MAX, visit),
@@ -1565,11 +1449,9 @@ impl<'a> KvAtomicOps<'a> {
         self.try_tags_for_key(collection, key).unwrap_or_default()
     }
 
-    /// Read authoritative tags, propagating cold storage errors to the caller.
     pub fn try_tags_for_key(&self, collection: &str, key: &str) -> RedDBResult<Vec<String>> {
         reject_red_config_kv(collection)?;
         let store = self.runtime.inner.db.snapshot().store();
-        // The tag index holds one row per key, which another tenant may own.
         if !super::rls_injection::rls_is_enabled(self.runtime, collection)
             && !self.is_versioned_collection(CollectionModel::KV, collection)?
             && self.runtime.current_xid().is_none()
@@ -1615,7 +1497,6 @@ impl<'a> KvAtomicOps<'a> {
         )
     }
 
-    /// Auto-create a KV collection if it does not exist yet.
     fn ensure_kv_collection(&self, collection: &str) -> RedDBResult<()> {
         self.ensure_keyed_collection(crate::catalog::CollectionModel::KV, collection)
     }
@@ -1635,7 +1516,6 @@ impl<'a> KvAtomicOps<'a> {
                 keyed_model_name(model)
             )));
         }
-        // Check red.config content key `kv.default_collection` (default = true).
         let auto_create = self.runtime.config_bool("kv.default_collection", true);
         if !auto_create {
             return Err(RedDBError::NotFound(format!(
@@ -1643,12 +1523,8 @@ impl<'a> KvAtomicOps<'a> {
                  (kv.default_collection = false)"
             )));
         }
-        // A refused write leaves no collection behind.
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
-        // Until the kind of the new collection is saved, others would take it
-        // for a table. A lock only for this would have to come before the store
-        // lock, which a transaction holds here.
         let _creating = store.vault_publication_lock.lock();
         let db = self.runtime.inner.db.snapshot();
         if !super::ddl::polymorphic_resolver::create_if_missing(&db, collection, model)? {
@@ -1676,13 +1552,9 @@ impl<'a> KvAtomicOps<'a> {
             .and_then(|record| record.value.map(|value| (value, record.id))))
     }
 
-    /// The caller holds the lock of its key. A command outside of a transaction
-    /// took its view before it waited for that lock. Until the guard is dropped
-    /// it reads what the writer before it stored.
     pub(super) fn read_latest(
         &self,
     ) -> RedDBResult<Option<super::execution_context::CurrentSnapshotGuard>> {
-        // Without a statement view, each read takes a new one.
         let Some(mut view) = super::impl_core::capture_current_snapshot() else {
             return Ok(None);
         };
@@ -1701,23 +1573,14 @@ impl<'a> KvAtomicOps<'a> {
         ))
     }
 
-    /// Whether `collection` retains MVCC history (opted into versioning).
-    ///
-    /// Versioned KV reads must do MVCC version-selection; non-versioned
-    /// collections (config `red.config`, the secrets vault) keep the
-    /// last-writer-wins fast path. Internal `red_*` collections are
-    /// never versioned, so this stays cheap for them.
     fn is_versioned_collection(
         &self,
         model: crate::catalog::CollectionModel,
         collection: &str,
     ) -> RedDBResult<bool> {
-        // Only plain KV ever opts into versioning; the vault and config
-        // tiers are non-versioned by construction.
         super::kv_read::is_versioned(self.runtime, model, collection)
     }
 
-    /// See [`super::kv_read::KvReadResolver::check_write`].
     fn check_key_write(
         &self,
         model: crate::catalog::CollectionModel,
@@ -1729,7 +1592,6 @@ impl<'a> KvAtomicOps<'a> {
             .check_write(key, replaces)
     }
 
-    /// See [`super::kv_read::KvReadResolver::rows_to_remove`].
     fn rows_to_remove(
         &self,
         model: crate::catalog::CollectionModel,
@@ -1776,12 +1638,6 @@ impl<'a> KvAtomicOps<'a> {
         let _publication = manager
             .has_backing()
             .then(|| store.vault_publication_lock.lock());
-        // Versioned KV: per logical key, keep the snapshot-visible
-        // version with the greatest `(xmin, id)`; keys whose every version is
-        // tombstoned drop out. Expiry filtering runs AFTER winner selection and
-        // BEFORE visible `LIMIT`/`OFFSET` pagination via bounded lexicographic
-        // refill (`B-67`), so expired keys never hide subsequent live keys and
-        // never resurrect older unexpired versions.
         let _versioned =
             self.is_versioned_collection(crate::catalog::CollectionModel::KV, collection)?;
         let (snapshot, _retention) =
@@ -1813,8 +1669,6 @@ impl<'a> KvAtomicOps<'a> {
                     if prefix.is_some_and(|prefix| !key.starts_with(prefix)) {
                         return true;
                     }
-                    // Keep only the requested lexicographic prefix of keys. Continue
-                    // scanning so version selection and late read errors stay intact.
                     if entries_max == 0
                         || (entries.len() >= entries_max
                             && entries
@@ -1847,10 +1701,6 @@ impl<'a> KvAtomicOps<'a> {
 
         loop {
             let remaining = entries_max.saturating_sub(live_results.len());
-            // Keep scanning at `entries_max == 0` so storage/decode failures
-            // still propagate identically to non-zero limits. On the initial
-            // pass cap strictly at `remaining` to avoid copying payloads beyond
-            // the requested window; widen only when refilling past expired keys.
             let window_cap = if entries_max == 0 {
                 0
             } else if entries_max == usize::MAX {
@@ -1985,8 +1835,6 @@ impl<'a> KvAtomicOps<'a> {
         Ok(versions)
     }
 
-    /// Point selectors retain only their chosen entry. Explicit history callers
-    /// can collect the same fallible stream; every version remains in storage.
     fn visit_vault_versions(
         &self,
         collection: &str,
@@ -2061,7 +1909,6 @@ impl<'a> KvAtomicOps<'a> {
         collection: &str,
         prefix: Option<&str>,
     ) -> RedDBResult<Vec<VaultEntry>> {
-        // Listing protects the tenant's collection, including absent keys.
         self.record_vault_read(collection, None)?;
         self.ensure_declared_model(crate::catalog::CollectionModel::VAULT, collection)?;
         let store = self.runtime.inner.db.snapshot().store();
@@ -2129,8 +1976,6 @@ impl<'a> KvAtomicOps<'a> {
             if prefix.is_some_and(|prefix| !entry.key.starts_with(prefix)) {
                 return;
             }
-            // Any pending version shadows the base for this tenant/key, even
-            // when an imported base carried a higher version number.
             if pending_keys.insert(entry.key.clone()) {
                 latest.remove(&entry.key);
             }
@@ -2298,8 +2143,6 @@ impl<'a> KvAtomicOps<'a> {
 }
 
 impl RedDBRuntime {
-    /// Offline dump records retain the native encrypted values, tenant markers,
-    /// versions and metadata. They are never formatted as query results.
     pub fn export_vault_collection_records(&self, collection: &str) -> RedDBResult<Vec<String>> {
         let vault_store = self.inner.db.snapshot().store();
         let _vault_guard = vault_store.vault_publication_lock.lock();
@@ -2334,8 +2177,6 @@ impl RedDBRuntime {
         Ok(records.into_iter().map(|(_, encoded)| encoded).collect())
     }
 
-    /// Restore an offline native Vault dump into an empty collection. Validate
-    /// every encrypted row against the imported keys before writing any rows.
     pub fn import_vault_collection_records(
         &self,
         collection: &str,
@@ -2405,8 +2246,6 @@ impl RedDBRuntime {
                 self.unseal_vault_value_for_tenant(collection, &version.value, tenant)?;
             }
             entity.id = crate::storage::EntityId::new(0);
-            // Transaction ids belong to the source runtime. Restored Vault
-            // versions are committed maintenance data in the destination.
             entity.set_xmin(0);
             entity.set_xmax(0);
             entity.kind = crate::storage::EntityKind::TableRow {
@@ -2525,8 +2364,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// SQL references and Vault commands resolve the same entries. Legacy root
-    /// KV entries are a platform-only read fallback until rewritten or deleted.
     pub(crate) fn query_secret_value(&self, path: &str) -> RedDBResult<Option<Value>> {
         let (collection, key) = path.split_once('/').unwrap_or(("red.vault", path));
         let (collection, key, owner_tenant) = if collection == "platform" {
@@ -2573,16 +2410,11 @@ impl RedDBRuntime {
                 None,
                 Vec::new(),
             )?;
-            // SQL references hide denied values as NULL. Audit persistence and
-            // physical read failures still propagate through their fallible paths.
             return Ok(None);
         }
         let entry = ops.get_vault_entry(collection, key)?;
         let value = match entry.as_ref() {
             Some(entry) if entry.tombstone => None,
-            // SQL references retain the nullable policy while Vault is sealed.
-            // Physical reads above and unsealed decode failures below still
-            // propagate; VAULT REVEAL keeps its explicit sealed error.
             Some(_)
                 if !self
                     .inner
@@ -2786,9 +2618,6 @@ impl RedDBRuntime {
                 limit_bytes,
             })
         };
-        // A reveal can retain both the latest entry and its selected version.
-        // Admit those cipher copies plus the plaintext buffer before decrypting.
-        // This is a per-value allowance, not global/transport admission.
         let cipher_bytes = payload.len().saturating_mul(2);
         let crypto_bytes = cipher_bytes.saturating_add(payload.len());
         if crypto_bytes > limit_bytes {
@@ -2825,11 +2654,6 @@ impl RedDBRuntime {
         Ok(value)
     }
 
-    /// Internal peek of a vault entry's unsealed value, bypassing audit and
-    /// policy checks. Used by `SecretRefGuard` to detect chained `secret_ref`
-    /// indirection at config write time without emitting vault read events.
-    /// Returns `Ok(None)` if the entry is absent, tombstoned, or its sealed
-    /// payload cannot be decrypted with the available key material.
     pub(crate) fn peek_vault_unsealed(
         &self,
         collection: &str,
@@ -2913,7 +2737,6 @@ impl RedDBRuntime {
             resource
         };
         let resource = resource_of(key);
-        // A denial holds for every name of the entry, a permission for one.
         let others = super::rule_columns::other_key_names(key);
         let ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
         let denied = !others.is_empty() && {
@@ -2928,9 +2751,6 @@ impl RedDBRuntime {
         let allowed = if denied {
             false
         } else if owner_tenant != tenant.as_deref() {
-            // The legacy admin role is authority inside the tenant that the
-            // statement works for, never an implicit platform or cross-tenant
-            // secret grant.
             auth_store.check_policy_authz(&principal_id, action, &resource, &ctx)
         } else {
             auth_store.check_policy_authz_with_role(&principal_id, action, &resource, &ctx, role)
@@ -3361,9 +3181,6 @@ impl RedDBRuntime {
         true
     }
 
-    /// Validate `collection` as an eligible non-vault KV collection and return a
-    /// DDL-epoch-pinned opaque token `(ddl_epoch, has_manager, token)` for
-    /// repeated typed `GET` / `PUT` / `DELETE` calls (`B-80b`).
     pub fn resolve_typed_kv_collection(
         &self,
         collection: &str,
@@ -3383,14 +3200,6 @@ impl RedDBRuntime {
         Ok((ddl_epoch, has_manager, token))
     }
 
-    /// Authoritative typed KV `GET` bypassing SQL string formatting, AST
-    /// construction, and `RuntimeQueryResult` boxing while enforcing `VAULT`
-    /// exclusion, collection contract validation, `B-83` MVCC visibility,
-    /// `B-67` exact-ms TTL expiry, cancellation, and full security/scope/audit
-    /// delegation (`B-80b`).
-    ///
-    /// Returns `Ok(Some(value))` on hit, `Ok(None)` on miss/expired, or `Err` on
-    /// validation/permission/storage errors.
     pub fn execute_typed_kv_get(
         &self,
         collection: &str,
@@ -3458,12 +3267,6 @@ impl RedDBRuntime {
         Ok(entry.map(|e| e.value.unwrap_or(Value::Null)))
     }
 
-    /// Authoritative typed KV `PUT` dispatching through [`KvAtomicOps`] with full
-    /// `B-83` MVCC transaction/savepoint/rollback preservation, `B-67` exact-ms
-    /// TTL metadata, strict WAL durability, `VAULT` exclusion, and write-gate /
-    /// read-only transaction checks (`B-80b`).
-    ///
-    /// Returns `Ok(true)` if the key was newly created, `Ok(false)` if updated.
     pub fn execute_typed_kv_put(
         &self,
         collection: &str,
@@ -3528,10 +3331,6 @@ impl RedDBRuntime {
         Ok(created)
     }
 
-    /// Authoritative typed KV `DELETE` dispatching through [`KvAtomicOps::delete`]
-    /// with full `B-83` MVCC rollback/savepoint preservation and `VAULT` exclusion.
-    ///
-    /// Returns `Ok(true)` if an existing key was deleted, `Ok(false)` on miss.
     pub fn execute_typed_kv_delete(
         &self,
         collection: &str,
@@ -3583,7 +3382,6 @@ impl RedDBRuntime {
 }
 
 impl RedDBRuntime {
-    /// Dispatch a `KV PUT / GET / DELETE` command.
     pub fn execute_kv_command(
         &self,
         raw_query: &str,
@@ -3591,8 +3389,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::ast::KvCommand;
 
-        // Every KV verb names a collection; none may reach red.config,
-        // whatever branch (row or JSON listing, history, watch) it takes.
         let collection = match cmd {
             KvCommand::Put { collection, .. }
             | KvCommand::InvalidateTags { collection, .. }
@@ -4984,7 +4780,6 @@ pub(super) fn kv_value_from_entity(entity: &crate::storage::UnifiedEntity) -> Op
     None
 }
 
-/// Whether a KV row entity carries the logical `key`.
 fn kv_entity_has_key(entity: &crate::storage::UnifiedEntity, key: &str) -> bool {
     if let crate::storage::EntityData::Row(ref row) = entity.data {
         if let Some(reddb_types::Value::Text(ref k)) = row.get_field("key") {
@@ -5362,9 +5157,6 @@ mod tests {
             let after = crate::storage::EmbeddedRdbArtifact::try_open(&path).expect("after");
             let after_payloads =
                 crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&after).expect("after wal");
-            // Single-barrier V3 embedded WAL publishes value, metadata, and
-            // replacement deletion atomically inside ONE `RDBETXB1` transaction
-            // envelope under ONE durability barrier with zero superblock rewrite.
             assert_eq!(after_fsyncs, before_fsyncs + 1);
             assert_eq!(after_payloads.len(), before_payloads.len() + 1);
             let envelope = after_payloads.last().expect("replacement envelope");
@@ -5507,12 +5299,6 @@ mod tests {
 
     #[test]
     fn concurrent_put_if_not_exists_has_exactly_one_winner() {
-        // `IF NOT EXISTS` is the primitive callers build locks and once-only
-        // initialisation on, so "did I insert it?" must be true for exactly
-        // one racer. It reads the key, decides, then writes — the same
-        // read-modify-write shape as `incr`, and it needs the same per-key
-        // lock; without one, every thread could observe "absent" and claim
-        // the insert.
         const THREADS: usize = 8;
 
         let runtime = std::sync::Arc::new(rt());
@@ -6031,11 +5817,6 @@ mod tests {
 
     #[test]
     fn incr_preserves_ttl_and_tags_it_was_not_asked_to_change() {
-        // `KV INCR key [BY n] [EXPIRE dur]` has no TAGS clause and EXPIRE is
-        // optional, so a plain INCR cannot restate either. It is implemented
-        // as delete-then-create (that is how non-versioned KV refreshes TTL),
-        // which drops whatever the previous version carried — so an INCR
-        // silently made an expiring key permanent and cleared its tags.
         let r = rt();
         let ops = super::KvAtomicOps::new(&r);
 
@@ -6079,9 +5860,6 @@ mod tests {
 
     #[test]
     fn cas_preserves_ttl_and_tags_it_was_not_asked_to_change() {
-        // `KV CAS key EXPECT <v> SET <v> [EXPIRE dur]` has the same shape as
-        // INCR — no TAGS clause, optional EXPIRE — and the same
-        // delete-then-create underneath, so it had the same defect.
         let r = rt();
         let ops = super::KvAtomicOps::new(&r);
 
@@ -6211,7 +5989,6 @@ mod tests {
         assert!(err.to_string().contains("non-integer"));
         assert!(!err.to_string().contains("alice"), "{err}");
 
-        // The server log gets these texts, so they do not name the value.
         let large = i64::MAX - 5;
         for value in [
             reddb_types::Value::Integer(large),
@@ -6234,8 +6011,6 @@ mod tests {
             assert!(!err.contains(&large.to_string()) && !err.contains("4000"));
         }
     }
-
-    // --- CAS tests ---
 
     #[test]
     fn cas_matching_value_succeeds() {
@@ -6262,7 +6037,6 @@ mod tests {
             .unwrap();
         assert!(ok);
         assert_eq!(prev, Some(reddb_types::Value::text("free")));
-        // Value actually changed.
         assert_eq!(
             ops.get(CollectionModel::KV, "kv_default", "lock").unwrap(),
             Some(reddb_types::Value::text("held"))
@@ -6355,7 +6129,6 @@ mod tests {
             .unwrap();
         assert!(!ok);
         assert_eq!(current, Some(reddb_types::Value::text("free")));
-        // Value unchanged.
         assert_eq!(
             ops.get(CollectionModel::KV, "kv_default", "lock").unwrap(),
             Some(reddb_types::Value::text("free"))
@@ -6415,15 +6188,12 @@ mod tests {
     #[test]
     fn cas_via_sql_roundtrip() {
         let r = rt();
-        // Seed value.
         r.execute_query("KV PUT lock = 'free'").unwrap();
-        // CAS: free → held — should succeed.
         let res = r
             .execute_query("KV CAS lock EXPECT 'free' SET 'held'")
             .unwrap();
         let row = &res.result.records[0];
         assert_eq!(row.get("ok"), Some(&reddb_types::Value::Boolean(true)));
-        // CAS: free → held again — should fail (value is now 'held').
         let res2 = r
             .execute_query("KV CAS lock EXPECT 'free' SET 'held'")
             .unwrap();
@@ -6439,7 +6209,6 @@ mod tests {
             .unwrap();
         let row = &res.result.records[0];
         assert_eq!(row.get("ok"), Some(&reddb_types::Value::Boolean(true)));
-        // Second call must fail.
         let res2 = r
             .execute_query("KV CAS singleton EXPECT NULL SET 'second'")
             .unwrap();
@@ -6719,7 +6488,7 @@ mod tests {
 
         let payload_v1 = "v".repeat(4096);
         let payload_v2 = "w".repeat(4096);
-        let total_keys = 10_000usize; // ~40 MiB raw > 32 MiB total budget (3x SegmentArena share)
+        let total_keys = 10_000usize;
 
         {
             let runtime = RedDBRuntime::with_options(options()).expect("runtime");
@@ -6738,7 +6507,6 @@ mod tests {
                 runtime.execute_query(&sql).expect("kv put");
             }
 
-            // Overwrite 3,000 cold keys and delete 500 cold keys.
             let _ = crate::storage::unified::store::take_republished_collections();
             for i in 0..3_000usize {
                 let sql = format!("KV PUT bench_kv.k{i:06} = '{payload_v2}'");
@@ -6748,7 +6516,6 @@ mod tests {
                 let sql = format!("KV DELETE bench_kv.k{i:06}");
                 runtime.execute_query(&sql).expect("kv delete");
             }
-            // Exercise INCR and CAS on cold-backed KV collection.
             runtime
                 .execute_query("KV PUT bench_kv.counter = 10")
                 .expect("seed counter");
@@ -6790,7 +6557,6 @@ mod tests {
             );
             assert_eq!(plan_cache_size, 0, "KV commands must not pollute PlanCache");
 
-            // Verify live reads across untouched, overwritten, deleted, and CAS keys.
             let ops = super::KvAtomicOps::new(&runtime);
             assert_eq!(
                 ops.get(CollectionModel::KV, "bench_kv", "k000042").unwrap(),
@@ -6811,7 +6577,6 @@ mod tests {
             runtime.checkpoint().expect("final checkpoint");
         }
 
-        // Cold reopen verification.
         {
             let reopened = RedDBRuntime::with_options(options()).expect("reopen");
             let ops = super::KvAtomicOps::new(&reopened);
@@ -6887,7 +6652,6 @@ mod tests {
                 "CdcBuffer KV payload bytes must stay within budget"
             );
 
-            // Authoritative cold tag reads and tag invalidation still work via persisted metadata.
             let ops = super::KvAtomicOps::new(&runtime);
             let mut tags = ops.try_tags_for_key("tagged_kv", "k000005").expect("tags");
             tags.sort();
@@ -6914,7 +6678,6 @@ mod tests {
             runtime.checkpoint().expect("checkpoint");
         }
 
-        // Cold reopen preserves remaining keys & authoritative metadata tags.
         {
             let reopened = RedDBRuntime::with_options(options()).expect("reopen");
             let ops = super::KvAtomicOps::new(&reopened);
@@ -6955,18 +6718,12 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("kv_gt_ram_txn.rdb");
-        // 64 MiB budget (resident_max = 25.6 MiB, threshold = 19.2 MiB):
-        // 128 batches x 64 keys x 8 KiB = 64 MiB raw (> 2.5x resident_max, 1x full budget)
-        // Mirrors the exact BEGIN -> INSERT INTO bench_kv KV (64 x 8 KiB) -> COMMIT shape.
         let budget = 64 * 1024 * 1024u64;
         let mut opts = RedDBOptions::persistent(&path)
             .with_memory_budget(budget)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         opts.group_commit.window_us_override = Some(0);
         let mut runtime = RedDBRuntime::with_options(opts.clone()).expect("runtime");
-        // Stop background maintenance/pressure threads so the test proves
-        // foreground transaction-boundary (`COMMIT`/`BEGIN`) residency eviction
-        // works strictly without relying on the 5 s `AllocatorPressure` timer.
         runtime.stop_background_tasks_for_test();
         let store = runtime.db().store();
         assert!(store.is_paged());
@@ -7054,16 +6811,12 @@ mod tests {
             peak_total_bytes <= budget,
             "total_used peak {peak_total_bytes} exceeded budget {budget}"
         );
-        // Only the 4 tiny control statements (`SET CONFIG`, `CREATE KV`, `BEGIN`,
-        // `COMMIT`) may enter the plan cache; zero oversized bulk INSERTs may grow it.
         let plan_cache_final = runtime.inner.query_cache.read().stats().size;
         assert!(
             plan_cache_final <= 4 && plan_cache_final == plan_cache_after_batch0,
             "plan cache grew across bulk KV inserts: after_batch0={plan_cache_after_batch0}, final={plan_cache_final}"
         );
 
-        // Verify both early (paged-out) and late (overlay/paged) keys read back
-        // intact live AND after cold reopen, with a clean pager scrub.
         for sample_id in [1usize, 1024, 4096, batches * batch_size] {
             let key = format!("g_{sample_id:06}");
             let expected = Value::text(incompressible_hex_8k(sample_id));
@@ -7155,7 +6908,6 @@ mod tests {
             "1s TTL must expire once 1000 ms has elapsed"
         );
 
-        // Immediately after write (well inside 1s), all four read surfaces agree it is live.
         assert_eq!(
             runtime
                 .get_kv("exact_ttl", "k1")
@@ -7203,8 +6955,6 @@ mod tests {
         let expired_ms = now_ms.saturating_sub(2_000);
         let store = runtime.db().store();
 
-        // Seed 80 expired keys (`ttl_000`..`ttl_079`, exceeding the 64-key refill
-        // window) ahead of one permanent key (`ttl_z`).
         for i in 0..80usize {
             let key = format!("ttl_{i:03}");
             runtime
@@ -7297,10 +7047,8 @@ mod tests {
             assert_eq!(sql_rows[0].get("value"), Some(&Value::text("keep")));
         };
 
-        // 1. Resident path (no sweeper).
         assert_all_surfaces_only_ttl_z(&runtime, "resident");
 
-        // 2. Backed paged path (no sweeper).
         store.persist().expect("persist");
         let manager = store.get_collection("bench_kv").expect("manager");
         let root = store.collection_root_page("bench_kv").expect("root");
@@ -7317,8 +7065,6 @@ mod tests {
         );
         assert_all_surfaces_only_ttl_z(&runtime, "backed");
 
-        // 3. Rewriting an expired key before sweeper deletes the old row exposes
-        // the new live value across KV GET, KV LIST, and SQL SELECT.
         runtime
             .execute_query("KV PUT bench_kv.ttl_000 = 'reborn'")
             .expect("rewrite expired");
@@ -7355,8 +7101,6 @@ mod tests {
             .execute_query("CREATE KV renew_kv")
             .expect("create kv");
 
-        // 1. Explicit TTL renewal via KV INCR preserves `_ttl_ms` AND re-anchors
-        // authoritative millisecond `_expires_at`.
         runtime
             .execute_query("KV PUT renew_kv.ctr = 1 EXPIRE 2s")
             .expect("put counter with 2s ttl");
@@ -7398,8 +7142,6 @@ mod tests {
             "renewal must advance authoritative _expires_at ({exp1} -> {exp2})"
         );
 
-        // 2. Legacy row carrying only `_ttl_ms` (without `_expires_at`) still
-        // expires cleanly on read via `created_at * 1000 + _ttl_ms`.
         runtime
             .execute_query("KV PUT renew_kv.legacy = 'old'")
             .expect("put legacy");
@@ -7520,7 +7262,6 @@ mod tests {
             rt.execute_query("KV PUT scratch.old_key = 'changed' EXPIRE 3600 s TAGS ['mut_tag']")
                 .expect("overwrite old_key");
 
-            // Read-your-writes inside open txn must agree across SQL, KV GET, KV LIST, SELECT.
             assert_eq!(
                 rt.execute_query("SELECT id FROM tx_control WHERE id = 101")
                     .expect("sql in tx")
@@ -7546,7 +7287,6 @@ mod tests {
 
             rt.execute_query("ROLLBACK").expect("rollback");
 
-            // Immediately after ROLLBACK: SQL row 101 gone, new_key Null, old_key restored with exact TTL & tags.
             assert_eq!(
                 rt.execute_query("SELECT id FROM tx_control WHERE id = 101")
                     .expect("sql after rollback")
@@ -7576,7 +7316,6 @@ mod tests {
             orig_exp
         };
 
-        // Close + reopen: previously committed old_key & exact TTL must survive; new_key & SQL 101 stay absent!
         let reopened = RedDBRuntime::with_options(options).expect("reopen");
         assert_eq!(
             reopened
@@ -7611,7 +7350,6 @@ mod tests {
     fn b83_kv_only_put_del_incr_cas_ttl_savepoint_and_batch_insert_rollback_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
 
-        // Sub-cases 1-5: PUT, DEL, INCR, CAS, and 3600s TTL overwrite rolled back on isolated persistent `.rdb`s.
         for (label, tx_stmt) in [
             ("put", "KV PUT scratch.old_key = 17"),
             ("del", "KV DELETE scratch.old_key"),
@@ -7676,8 +7414,6 @@ mod tests {
             );
         }
 
-        // Sub-case 6: SAVEPOINT + ROLLBACK TO SAVEPOINT + COMMIT preserves pre-savepoint new_key=33
-        // while restoring post-savepoint overwritten old_key=10 and deleted del_key=55 across reopen!
         let sp_opts = crate::RedDBOptions::persistent(dir.path().join("b83_savepoint.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
         {
@@ -7745,8 +7481,6 @@ mod tests {
         assert_eq!(b83_kv_list_pairs(&sp_reopened, "scratch"), expected_sp);
         assert_eq!(b83_sql_select_pairs(&sp_reopened, "scratch"), expected_sp);
 
-        // Sub-cases 7-8: Batch `INSERT INTO scratch KV (key, value) VALUES (...)`
-        // both overwriting an existing key AND inserting brand-new-only keys inside BEGIN..ROLLBACK.
         let batch_opts = crate::RedDBOptions::persistent(dir.path().join("b83_batch.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
         {
@@ -7755,7 +7489,6 @@ mod tests {
             rt.execute_query("KV PUT scratch.old_key = 10")
                 .expect("seed old");
 
-            // 7. Overwrite + new key in one batch: ZERO duplicates in-tx, exact restore on ROLLBACK.
             rt.execute_query("BEGIN").expect("begin batch overwrite");
             rt.execute_query(
                 "INSERT INTO scratch KV (key, value) VALUES ('old_key', 17), ('batch_new', 23)",
@@ -7790,7 +7523,6 @@ mod tests {
             assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected_after);
             assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_after);
 
-            // 8. Brand-new-only batch INSERT inside BEGIN..ROLLBACK must NOT leak via KV GET!
             rt.execute_query("BEGIN").expect("begin batch new-only");
             rt.execute_query("INSERT INTO scratch KV (key, value) VALUES ('only_new', 99)")
                 .expect("batch new-only");
@@ -7858,7 +7590,6 @@ mod tests {
                 .expect("del gone");
             rt.execute_query("COMMIT").expect("commit");
 
-            // Autocommit follow-up after committed txn overwrite must also work cleanly.
             rt.execute_query("KV PUT scratch.auto_key = 'auto_val'")
                 .expect("autocommit put");
 
@@ -7947,7 +7678,6 @@ mod tests {
             let reader = s.spawn(move || {
                 crate::runtime::execution_context::set_current_connection_id(902);
                 wr_r.wait();
-                // Concurrent reader MUST see committed 'before' and MUST NOT see uncommitted 'temp' or 'changed'!
                 assert_eq!(
                     b83_kv_get_value(&rt_r, "scratch", "old_key"),
                     Value::text("before")
@@ -8040,10 +7770,6 @@ mod tests {
     }
 }
 
-/// Under bounded disk residency, once a KV collection has paged backing on
-/// disk its authoritative tags are read directly from persisted entity metadata
-/// (`try_tags_for_key`, `invalidate_tags`). Skipping the resident tag mirror
-/// keeps tagged `>RAM` KV workloads from leaking unbounded keys (`B-46`).
 pub(super) fn kv_tag_index_shed_for_backed(
     store: &crate::storage::UnifiedStore,
     collection: &str,
@@ -8054,8 +7780,6 @@ pub(super) fn kv_tag_index_shed_for_backed(
             .is_some_and(|manager| manager.has_backing())
 }
 
-/// Restore `kv_tag_index` for a revived KV entity after transaction rollback
-/// or savepoint rollback (`B-83`).
 pub(super) fn restore_kv_tag_index_for_entity(
     runtime: &RedDBRuntime,
     store: &crate::storage::UnifiedStore,

@@ -1,5 +1,3 @@
-//! Events of a table `WITH EVENTS`, for writes inside `BEGIN … COMMIT`.
-
 use super::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::json::Value as JsonValue;
 use crate::replication::cdc::ChangeOperation;
@@ -13,9 +11,6 @@ fn run(rt: &RedDBRuntime, connection: u64, sql: &str) -> crate::runtime::Runtime
     result.unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
-/// What another connection finds in the queue: the kind of each event and the
-/// `id` of its row. The event of an update of a table has only the changed
-/// columns.
 fn events(rt: &RedDBRuntime) -> Vec<String> {
     let found = run(rt, 2, "QUEUE PEEK q 100").result.records;
     found
@@ -50,7 +45,6 @@ fn change_log(rt: &RedDBRuntime, since: u64) -> Vec<ChangeOperation> {
         .collect()
 }
 
-/// `t` with the rows 1, 2 and 3, `other` with row 1, and an empty queue `q`.
 fn table(documents: bool, options: RedDBOptions) -> RedDBRuntime {
     let rt = RedDBRuntime::with_options(options).expect("runtime");
     run(&rt, 2, "CREATE TABLE other (id INT)");
@@ -139,8 +133,6 @@ fn a_delete_in_a_transaction_sends_its_events_with_the_commit() {
             ),
         ];
         if !documents {
-            // The server refuses `t.id` here for documents, in and out of a
-            // transaction.
             cases.push((
                 vec!["DELETE FROM t USING other o WHERE t.id = o.id"],
                 vec!["delete 1"],
@@ -176,7 +168,6 @@ fn a_delete_in_a_transaction_sends_its_events_with_the_commit() {
     }
 }
 
-/// A consumer uses `event_id` to notice an event it has already handled.
 #[test]
 fn two_rows_with_the_same_id_have_two_events() {
     let rt = table(false, RedDBOptions::in_memory());
@@ -204,7 +195,6 @@ fn two_rows_with_the_same_id_have_two_events() {
     assert_eq!(ids.len(), 2);
 }
 
-/// The event is stored with the row, not only in memory.
 #[test]
 fn an_event_of_a_delete_in_a_transaction_survives_a_restart() {
     let directory = tempfile::tempdir().expect("directory");

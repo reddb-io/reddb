@@ -1,28 +1,3 @@
-//! Issue #732 / slice G of PRD #718 — gRPC smoke for
-//! `QUEUE READ … WAIT <duration>`.
-//!
-//! The runtime path (#728), telemetry (#729), and HTTP transport
-//! (#730) are already pinned by their own runtime-level / smoke
-//! tests. This file exists only to verify that the four canonical
-//! WAIT outcomes survive a real gRPC round-trip through
-//! `RedDBGrpcServer`:
-//!
-//!   1. Empty queue + WAIT 800ms → reply with `record_count == 0`,
-//!      and the round-trip blocks for ~the budget.
-//!   2. Producer enqueues from a separate gRPC client during the
-//!      waiter's WAIT → the message is delivered to the waiter.
-//!   3. WAIT > server cap → tonic `Status` error whose message
-//!      names the cap key (`queue.max_wait_ms` in `red.config`) and the
-//!      active cap value (60000ms default).
-//!   4. Registry cancellation while a WAIT is parked → tonic
-//!      `Status` error with the explicit `QUEUE READ WAIT cancelled`
-//!      message — not an empty 0-record reply.
-//!
-//! Query executes synchronous runtime work on the blocking pool so WAIT
-//! leaves the async executor free to drive producer requests, even with one
-//! worker. Dropping an RPC cannot interrupt that synchronous work; this
-//! smoke verifies explicit registry cancellation through `cancel_all()`.
-
 use reddb_server::grpc::{proto, GrpcServerOptions, RedDBGrpcServer};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use std::net::TcpListener;
@@ -124,7 +99,6 @@ async fn grpc_wait_returns_empty_after_budget_when_queue_stays_empty() {
     );
 }
 
-// A single worker makes accidental synchronous dispatch fail deterministically.
 #[tokio::test(flavor = "current_thread")]
 async fn grpc_enqueue_during_wait_delivers_message_to_waiter() {
     let h = start_grpc_server().await;
@@ -134,10 +108,6 @@ async fn grpc_enqueue_during_wait_delivers_message_to_waiter() {
     exec_ok(&mut waiter, "CREATE QUEUE qgrpc_wake").await;
     exec_ok(&mut waiter, "QUEUE GROUP CREATE qgrpc_wake workers").await;
 
-    // Push only once the reader has actually parked in WAIT, so the test
-    // exercises the wake path it names rather than racing a fixed 150 ms
-    // sleep against gRPC connection setup under parallel load (the
-    // registry is keyed on (tenant scope, queue); no tenant here).
     let registry = h.runtime.queue_wait_registry();
     let producer_task = tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -213,18 +183,9 @@ async fn grpc_wait_cancellation_returns_explicit_error_not_empty_timeout() {
     exec_ok(&mut client, "CREATE QUEUE qgrpc_cancel").await;
     exec_ok(&mut client, "QUEUE GROUP CREATE qgrpc_cancel workers").await;
 
-    // Trigger cancellation mid-WAIT through the runtime registry —
-    // see the module doc-comment for why per-request tonic
-    // cancellation cannot unwind the parked sync call today.
     let registry = h.runtime.queue_wait_registry();
     let canceler = tokio::spawn(async move {
-        // Wait for the query to actually park in WAIT rather than sleeping a
-        // fixed 150 ms and hoping. Under parallel test load the query had not
-        // always parked by then, so `cancel_all` was a no-op, the WAIT ran its
-        // full 5 s and returned zero rows instead of the expected error.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        // The registry is keyed on (tenant scope, queue); this fixture runs
-        // with no tenant, so the scope is the empty string.
         while registry.live_waiters("", "qgrpc_cancel") == 0
             && tokio::time::Instant::now() < deadline
         {
@@ -247,7 +208,5 @@ async fn grpc_wait_cancellation_returns_explicit_error_not_empty_timeout() {
         "cancellation error should be explicit over gRPC, status={err:?}"
     );
 
-    // Leave the shared registry in a known state in case future cases
-    // share a process-wide counter (none today, cheap insurance).
     h.runtime.queue_wait_registry().reset_cancelled();
 }

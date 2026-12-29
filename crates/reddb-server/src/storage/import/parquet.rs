@@ -1,24 +1,3 @@
-//! Parquet File Importer
-//!
-//! Basic Parquet file reader for importing columnar data into Store.
-//! Implements core Parquet format parsing without external dependencies.
-//!
-//! # Supported Features
-//!
-//! - Schema reading from file footer
-//! - PLAIN encoding for primitive types
-//! - Uncompressed data pages
-//! - INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY (strings)
-//!
-//! # Limitations
-//!
-//! - No compression support (SNAPPY, GZIP, LZ4, ZSTD)
-//! - No dictionary encoding
-//! - No nested types (LIST, MAP, STRUCT)
-//! - No predicate pushdown
-//!
-//! For production use with complex Parquet files, consider converting to JSONL first.
-
 use crate::storage::Store;
 use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
 use reddb_types::types::Value;
@@ -28,23 +7,15 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Parquet magic bytes: "PAR1"
 const PARQUET_MAGIC: [u8; 4] = [b'P', b'A', b'R', b'1'];
 
-/// Parquet import configuration
 #[derive(Debug, Clone)]
 pub struct ParquetConfig {
-    /// Columns to import (None = all)
     pub columns: Option<Vec<String>>,
-    /// Field to use as entity ID
     pub id_field: Option<String>,
-    /// Field containing vector embedding
     pub embedding_field: Option<String>,
-    /// Collection/table name
     pub collection: String,
-    /// Maximum rows to import
     pub max_rows: Option<usize>,
-    /// Batch size for processing
     pub batch_size: usize,
 }
 
@@ -61,7 +32,6 @@ impl Default for ParquetConfig {
     }
 }
 
-/// Import statistics
 #[derive(Debug, Clone, Default)]
 pub struct ParquetImportStats {
     pub rows_imported: usize,
@@ -70,14 +40,13 @@ pub struct ParquetImportStats {
     pub file_size_bytes: u64,
 }
 
-/// Parquet type codes
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(u8)]
 enum ParquetType {
     Boolean = 0,
     Int32 = 1,
     Int64 = 2,
-    Int96 = 3, // Legacy timestamp
+    Int96 = 3,
     Float = 4,
     Double = 5,
     ByteArray = 6,
@@ -100,7 +69,6 @@ impl ParquetType {
     }
 }
 
-/// Column metadata
 #[derive(Debug, Clone)]
 struct ColumnMeta {
     name: String,
@@ -110,23 +78,19 @@ struct ColumnMeta {
     num_values: usize,
 }
 
-/// Parquet file reader
 pub struct ParquetReader {
     config: ParquetConfig,
 }
 
 impl ParquetReader {
-    /// Create a new Parquet reader
     pub fn new(config: ParquetConfig) -> Self {
         Self { config }
     }
 
-    /// Create with default config
     pub fn with_defaults() -> Self {
         Self::new(ParquetConfig::default())
     }
 
-    /// Import from file
     pub fn import_file<P: AsRef<Path>>(
         &self,
         path: P,
@@ -137,7 +101,6 @@ impl ParquetReader {
 
         let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
 
-        // Verify magic bytes at start
         let mut magic_start = [0u8; 4];
         file.read_exact(&mut magic_start)
             .map_err(|e| ParquetError::Io(e.to_string()))?;
@@ -147,7 +110,6 @@ impl ParquetReader {
             ));
         }
 
-        // Verify magic bytes at end
         file.seek(SeekFrom::End(-4))
             .map_err(|e| ParquetError::Io(e.to_string()))?;
         let mut magic_end = [0u8; 4];
@@ -159,7 +121,6 @@ impl ParquetReader {
             ));
         }
 
-        // Read footer length (4 bytes before final magic)
         file.seek(SeekFrom::End(-8))
             .map_err(|e| ParquetError::Io(e.to_string()))?;
         let mut footer_len_bytes = [0u8; 4];
@@ -167,7 +128,6 @@ impl ParquetReader {
             .map_err(|e| ParquetError::Io(e.to_string()))?;
         let footer_len = u32::from_le_bytes(footer_len_bytes) as u64;
 
-        // Read footer (Thrift-encoded metadata)
         let footer_start = file_size - 8 - footer_len;
         file.seek(SeekFrom::Start(footer_start))
             .map_err(|e| ParquetError::Io(e.to_string()))?;
@@ -176,18 +136,15 @@ impl ParquetReader {
         file.read_exact(&mut footer)
             .map_err(|e| ParquetError::Io(e.to_string()))?;
 
-        // Parse footer to get schema and row groups
         let (columns, num_rows) = self.parse_footer(&footer)?;
 
         let columns_read = columns.len();
         let mut rows_imported = 0;
 
-        // Read column data
         let max_rows = self.config.max_rows.unwrap_or(num_rows);
         let rows_to_read = max_rows.min(num_rows);
 
         if rows_to_read > 0 && !columns.is_empty() {
-            // Read each column
             let mut column_data: HashMap<String, Vec<Value>> = HashMap::new();
 
             for col in &columns {
@@ -208,7 +165,6 @@ impl ParquetReader {
                 column_data.insert(col.name.clone(), values);
             }
 
-            // Convert to rows and insert
             for row_idx in 0..rows_to_read {
                 let mut named: HashMap<String, Value> = HashMap::new();
 
@@ -252,33 +208,17 @@ impl ParquetReader {
         })
     }
 
-    /// Parse Thrift-encoded footer (simplified)
     fn parse_footer(&self, data: &[u8]) -> Result<(Vec<ColumnMeta>, usize), ParquetError> {
-        // Parquet footer is Thrift compact protocol
-        // This is a simplified parser that extracts essential info
-
         let mut columns = Vec::new();
         let mut num_rows = 0;
-        // Skip version field (field 1)
         if !data.is_empty() {
             let field_type = data[0] & 0x0F;
-            if field_type == 5 && data.len() >= 5 {
-                // Skip 4 bytes (version); parsing continues via heuristic scan below.
-            }
+            if field_type == 5 && data.len() >= 5 {}
         }
 
-        // Look for schema (field 2) - list of SchemaElement
-        // This is complex Thrift parsing, so we'll use a heuristic approach
-
-        // Scan for recognizable patterns
         let mut i = 0;
         while i + 10 < data.len() {
-            // Look for column metadata patterns
-            // Column names are often preceded by specific byte patterns
-
-            // Check for i64 num_rows pattern (usually at field 4)
             if data[i] == 0x16 || data[i] == 0x26 {
-                // i64 field indicators
                 if i + 9 <= data.len() {
                     let val = read_i64_compact(&data[i + 1..]);
                     if val > 0 && val < 10_000_000_000 {
@@ -290,27 +230,20 @@ impl ParquetReader {
             i += 1;
         }
 
-        // If we couldn't parse the schema, return basic info
         if columns.is_empty() {
-            // Try to extract column info from a simpler scan
-            // Look for string patterns that might be column names
-
             let mut text_start = None;
             for (idx, &b) in data.iter().enumerate() {
                 if (0x20..=0x7E).contains(&b) {
-                    // Printable ASCII
                     if text_start.is_none() {
                         text_start = Some(idx);
                     }
                 } else if let Some(start) = text_start {
                     let len = idx - start;
                     if (2..=50).contains(&len) {
-                        // Possible column name
                         if let Ok(name) = std::str::from_utf8(&data[start..idx]) {
                             if !name.contains(' ')
                                 && name.chars().all(|c| c.is_alphanumeric() || c == '_')
                             {
-                                // Could be a column name
                                 columns.push(ColumnMeta {
                                     name: name.to_string(),
                                     ptype: ParquetType::ByteArray,
@@ -326,15 +259,13 @@ impl ParquetReader {
             }
         }
 
-        // Default to at least returning file info
         if num_rows == 0 {
-            num_rows = 1000; // Default estimate
+            num_rows = 1000;
         }
 
         Ok((columns, num_rows))
     }
 
-    /// Decode column data based on type
     fn decode_column(
         &self,
         data: &[u8],
@@ -424,7 +355,6 @@ impl ParquetReader {
                 }
             }
             ParquetType::ByteArray | ParquetType::FixedLenByteArray => {
-                // Variable length: 4-byte length prefix + data
                 let mut pos = 0;
                 for _ in 0..num_values {
                     if pos + 4 <= data.len() {
@@ -447,11 +377,9 @@ impl ParquetReader {
                 }
             }
             ParquetType::Int96 => {
-                // 12 bytes per value (legacy timestamp)
                 let mut pos = 0;
                 for _ in 0..num_values {
                     if pos + 12 <= data.len() {
-                        // Convert to nanoseconds since epoch (simplified)
                         let nanos = i64::from_le_bytes([
                             data[pos],
                             data[pos + 1],
@@ -473,7 +401,6 @@ impl ParquetReader {
     }
 }
 
-/// Read a compact i64 (Thrift)
 fn read_i64_compact(data: &[u8]) -> i64 {
     if data.len() >= 8 {
         i64::from_le_bytes([
@@ -484,7 +411,6 @@ fn read_i64_compact(data: &[u8]) -> i64 {
     }
 }
 
-/// Parquet import error
 #[derive(Debug)]
 pub enum ParquetError {
     Io(String),
@@ -525,9 +451,7 @@ mod tests {
     fn test_decode_int32() {
         let reader = ParquetReader::with_defaults();
         let data = vec![
-            0x01, 0x00, 0x00, 0x00, // 1
-            0x02, 0x00, 0x00, 0x00, // 2
-            0xFF, 0xFF, 0xFF, 0xFF, // -1
+            0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
         ];
         let col = ColumnMeta {
             name: "test".to_string(),

@@ -1,5 +1,3 @@
-//! `CREATE INDEX` with the name of another index of the table (B-883).
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
@@ -62,7 +60,6 @@ fn an_index_name_can_be_used_once_in_a_table() {
         let runtime = RedDBRuntime::with_options(options()).expect("restart");
         check(&runtime);
 
-        // The name is free on another table, and after the index is dropped.
         run(&runtime, "CREATE TABLE others (email TEXT)");
         run(&runtime, "CREATE INDEX one ON others (email)");
         refused(
@@ -127,7 +124,6 @@ fn the_index_of_the_primary_key_keeps_its_name() {
     );
 }
 
-/// The server makes `idx_id` by itself. An explicit one takes its place.
 #[test]
 fn the_automatic_index_on_id_gives_way() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");

@@ -1,21 +1,3 @@
-//! Row-Level-Security policy injection & foreign-table filtering.
-//!
-//! Extracted verbatim from `impl_core.rs` (impl_core slice 4/10, issue #1625).
-//! Houses the RLS injection family that PRD #1619 keeps out of the central
-//! dispatch file:
-//!
-//! - **Policy-filter free fns** — `rls_policy_filter`,
-//!   `rls_policy_filter_for_kind`, `rls_is_enabled`, `node_passes_rls`,
-//!   `edge_passes_rls`, the query-rewrite injectors (`inject_rls_filters`,
-//!   `inject_rls_into_join`, `collect_join_side_policy`), and
-//!   `apply_foreign_table_filters`.
-//! - **Runtime accessor methods** — `is_rls_enabled`, `matching_rls_policies`,
-//!   `matching_rls_policies_for_kind`, and the coupled FDW accessor
-//!   `foreign_tables`.
-//!
-//! Names, signatures and visibility are preserved so the central dispatch and
-//! sibling-file callers (including `crate::runtime::impl_core::rls_*` paths)
-//! need no edits; `impl_core` re-exports the externally-referenced fns.
 use super::execution_context::{current_auth_identity, current_tenant, row_policies_limit_caller};
 use super::impl_core_outer_scope::{written_table, OuterScope};
 use super::where_subquery::{any_expr, contains_subquery};
@@ -23,12 +5,10 @@ use super::*;
 use reddb_rql::ast::{CreatePolicyQuery, Expr, Filter, PolicyAction, PolicyTargetKind};
 use std::cell::RefCell;
 
-/// A policy whose subqueries already ran, and the caller they ran for.
 struct ResolvedPolicy {
     policy: Arc<CreatePolicyQuery>,
     identity: Option<(String, crate::auth::Role)>,
     tenant: Option<String>,
-    /// The error message, when a subquery failed.
     using: Result<Filter, String>,
 }
 
@@ -37,8 +17,6 @@ thread_local! {
     static RESOLVING: RefCell<Vec<Arc<CreatePolicyQuery>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Keeps the results of policy subqueries for one statement, so that each
-/// subquery runs once and every row is tested against the same result.
 pub(crate) struct RowPolicyScope(());
 
 impl RowPolicyScope {
@@ -57,7 +35,6 @@ impl Drop for RowPolicyScope {
 struct ResolvingPolicy;
 
 impl ResolvingPolicy {
-    /// `None` when this policy is already being resolved on this thread.
     fn enter(policy: &Arc<CreatePolicyQuery>) -> Option<Self> {
         RESOLVING.with(|active| {
             let mut active = active.borrow_mut();
@@ -80,10 +57,6 @@ fn filter_has_subquery(filter: &Filter) -> bool {
     any_expr(filter, &contains_subquery)
 }
 
-/// Decide the lists that a policy's subqueries filled. No rows means nothing
-/// is listed: `NOT IN` is true, so a block list that is still empty does not
-/// stop the table. Rows without a value, as from a misspelled column, are an
-/// error.
 fn settle_lists(expr: Expr) -> RedDBResult<Expr> {
     let settle = |part: Box<Expr>| settle_lists(*part).map(Box::new);
     Ok(match expr {
@@ -120,8 +93,6 @@ fn any_of(policies: Vec<Filter>) -> Option<Filter> {
         .reduce(|acc, f| Filter::Or(Box::new(acc), Box::new(f)))
 }
 
-/// The condition by which a query may read rows of `table`. `None` when no
-/// policy admits this role.
 fn select_policy(
     runtime: &RedDBRuntime,
     table: &str,
@@ -131,8 +102,6 @@ fn select_policy(
         .map(|policy| super::masking::keep_row_policy(table, policy)))
 }
 
-/// The same for a read that runs without a nested statement. `None` too when a
-/// policy has a subquery, which such a read cannot test.
 pub(crate) fn plain_select_policy(
     runtime: &RedDBRuntime,
     table: &str,
@@ -142,8 +111,6 @@ pub(crate) fn plain_select_policy(
     Ok(policy.filter(|policy| !filter_has_subquery(policy)))
 }
 
-/// Whether a condition only tests columns against literals. These conditions also
-/// name the index to use.
 fn is_plain(condition: &Filter) -> bool {
     match condition {
         Filter::And(left, right) | Filter::Or(left, right) => is_plain(left) && is_plain(right),
@@ -161,8 +128,6 @@ fn is_plain(condition: &Filter) -> bool {
     }
 }
 
-/// Join a row policy to the condition of a statement: first the plain conditions
-/// at its start, then the policy, then the rest in the order of the caller.
 pub(crate) fn with_row_policy(condition: Option<Filter>, policy: Filter) -> Filter {
     fn split(filter: Filter, conditions: &mut Vec<Filter>) {
         match filter {
@@ -193,7 +158,6 @@ pub(crate) fn with_row_policy(condition: Option<Filter>, policy: Filter) -> Filt
         .expect("it holds the policy")
 }
 
-/// The caller's role as policies name it.
 fn policy_role() -> Option<String> {
     if super::execution_context::VisitorInsert::active() {
         Some("visitor".to_string())
@@ -202,7 +166,6 @@ fn policy_role() -> Option<String> {
     }
 }
 
-/// For row tests that cannot return an error: hide the rows and say so.
 pub(crate) fn admitted<T: Default>(result: RedDBResult<T>) -> T {
     result.unwrap_or_else(|error| {
         tracing::error!(%error, "row policy could not be checked; its rows are hidden");
@@ -210,13 +173,6 @@ pub(crate) fn admitted<T: Default>(result: RedDBResult<T>) -> T {
     })
 }
 
-/// Combine matching RLS policies for a table + action into a single
-/// `Filter` suitable for AND-ing into a caller's `WHERE` clause.
-///
-/// Returns `None` when RLS is disabled or no policy admits the caller's
-/// role — callers use that to short-circuit the mutation (for DELETE /
-/// UPDATE we simply skip the operation, which PG expresses as "no rows
-/// match the policy + predicate combination").
 pub(crate) fn rls_policy_filter(
     runtime: &RedDBRuntime,
     table: &str,
@@ -230,11 +186,6 @@ pub(crate) fn rls_policy_filter(
     )
 }
 
-/// Kind-aware policy filter combiner (Phase 2.5.5 RLS universal).
-/// Graph / vector / queue / timeseries scans pass the concrete kind;
-/// policies targeting other kinds are ignored. Legacy Table-scoped
-/// policies still apply cross-kind — callers register auto-tenancy
-/// policies as Table today.
 pub(crate) fn rls_policy_filter_for_kind(
     runtime: &RedDBRuntime,
     table: &str,
@@ -249,9 +200,6 @@ pub(crate) fn rls_policy_filter_for_kind(
         .map(any_of)
 }
 
-/// Returns true when the table has RLS enforcement enabled. Convenience
-/// shortcut so DML paths can gate the AND-combine work without reaching
-/// into `runtime.inner.rls_enabled_tables` directly.
 pub(crate) fn rls_is_enabled(runtime: &RedDBRuntime, table: &str) -> bool {
     if runtime
         .inner
@@ -264,9 +212,6 @@ pub(crate) fn rls_is_enabled(runtime: &RedDBRuntime, table: &str) -> bool {
     runtime.inner.rls_enabled_tables.read().contains(table)
 }
 
-/// Whether the caller reads only a part of the rows of `table`. Listings and
-/// plans then leave out what they count or take from all its rows: counting
-/// with the policy would read the whole table each time.
 pub(crate) fn caller_reads_a_part(runtime: &RedDBRuntime, table: &str) -> bool {
     !super::authz::privilege::caller_is_platform_admin() && rls_is_enabled(runtime, table)
 }
@@ -293,7 +238,6 @@ pub(crate) fn entity_passes_rls_action(
     ))
 }
 
-/// Whether a policy lets the caller store this vector with this metadata.
 pub(crate) fn vector_passes_rls(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -319,8 +263,6 @@ pub(crate) fn vector_passes_rls(
     .unwrap_or(false))
 }
 
-/// Whether a policy lets the caller store `entity` as the changed version of
-/// `previous`. `metadata` is the new metadata, if the change touches it.
 pub(crate) fn changed_entity_passes_rls(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -335,7 +277,6 @@ pub(crate) fn changed_entity_passes_rls(
     if !row_policies_limit_caller() || !rls_is_enabled(runtime, collection) {
         return Ok(true);
     }
-    // The store still has the old metadata, under the number of the old version.
     let kept;
     let metadata = match metadata {
         Some(metadata) => metadata,
@@ -423,12 +364,6 @@ pub(crate) fn kv_watch_event_passes_rls(
     Ok(true)
 }
 
-/// Per-entity gate used by the graph materialiser for `GraphNode`
-/// entities. RLS is checked against the source collection with
-/// `kind = Nodes`, which `matching_rls_policies_for_kind` resolves to
-/// either `Nodes`-targeted policies or legacy `Table`-targeted ones
-/// (for back-compat with auto-tenancy declarations). Cached per
-/// collection so big graphs only resolve the policy chain once.
 pub(crate) fn node_passes_rls(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -446,8 +381,6 @@ pub(crate) fn node_passes_rls(
     )
 }
 
-/// Edge counterpart of `node_passes_rls`. Same caching strategy with
-/// `kind = Edges`.
 pub(crate) fn edge_passes_rls(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -493,39 +426,15 @@ fn graph_entity_passes_rls(
     ))
 }
 
-/// RLS policy injection (Phase 2.5.2 PG parity).
-///
-/// Fetch every matching policy for the current thread-local role and
-/// fold them into the query's filter. Semantics mirror PostgreSQL:
-///
-/// * Multiple policies on the same table combine with **OR** — a row is
-///   visible if *any* policy admits it.
-/// * The combined policy predicate is **AND**-ed into the caller's
-///   existing `WHERE` clause so explicit predicates continue to trim
-///   the policy-allowed set.
-/// * No matching policies + RLS enabled = zero rows (PG's
-///   restrictive-default). Callers get `None` and return an empty
-///   `UnifiedResult` without ever dispatching the scan.
-///
-/// This runs only when `RuntimeInner::rls_enabled_tables` already
-/// contains the table name — callers gate the hot path upfront to
-/// avoid the lock acquisition on tables without RLS.
-///
-/// Returns `None` when no policy admits the current role; returns
-/// `Some(mutated_table)` with policy filters folded in otherwise.
 pub(crate) fn inject_rls_filters(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
     mut table: reddb_rql::ast::TableQuery,
 ) -> RedDBResult<Option<reddb_rql::ast::TableQuery>> {
-    // `None` role falls through to policies with no `TO role` clause.
     let role = frame.identity().map(|(_, role)| role);
     let role_str = role.map(|r| r.as_str().to_string());
 
-    // Combine policy predicates with OR (PG's permissive default).
     let Some(combined) = select_policy(runtime, &table.table, role_str.as_deref())? else {
-        // RLS enabled + no policy match = deny everything. Signal the
-        // caller to short-circuit with an empty result set.
         return Ok(None);
     };
 
@@ -534,14 +443,6 @@ pub(crate) fn inject_rls_filters(
 }
 
 fn fold_policy(table: &mut reddb_rql::ast::TableQuery, combined: Filter) {
-    // AND into the caller's existing predicate. The predicate may live
-    // in `where_expr` rather than `filter`: `resolve_table_expr_subqueries`
-    // nulls `filter` whenever `where_expr` is present (the case for a
-    // view body rewritten into `SELECT … WHERE …`). Folding only into
-    // `filter` here would silently drop that `where_expr` predicate at
-    // eval time because `effective_table_filter` prefers `filter` —
-    // e.g. `WITHIN TENANT … SELECT * FROM <view>` would apply the
-    // tenant policy but lose the view's own WHERE (#635).
     use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
     let had_where_expr = table.where_expr.is_some();
     let existing = table
@@ -549,30 +450,12 @@ fn fold_policy(table: &mut reddb_rql::ast::TableQuery, combined: Filter) {
         .take()
         .or_else(|| table.where_expr.as_ref().map(expr_to_filter));
     let new_filter = with_row_policy(existing, combined);
-    // Keep `where_expr` in lock-step with the merged `filter` so
-    // whichever the executor consults sees the full predicate.
     if had_where_expr {
         table.where_expr = Some(filter_to_expr(&new_filter));
     }
     table.filter = Some(new_filter);
 }
 
-/// Apply per-table RLS to a `JoinQuery` by folding each side's policy
-/// predicate into the join's outer filter. Walking the merged record
-/// at the join layer (rather than mutating the per-side scan filter)
-/// keeps the planner's strategy choice and per-side index selection
-/// undisturbed — the policy predicate uses the qualified `t.col` form
-/// that resolves cleanly against the merged record's keys. A policy that
-/// looks for other spellings of a column needs the row of its own table, so
-/// it stays with the scan of that side.
-///
-/// The side of an outer join that may be absent keeps its policy out of the
-/// join: there it would also remove the rows without a match, whose columns of
-/// that side are `NULL`. Every join strategy reads a table with a policy
-/// through that policy, so a hidden row is the same as a missing one.
-///
-/// Returns `None` when a leaf that has to match has RLS enabled and no policy
-/// admits the caller — the join short-circuits to an empty result.
 pub(crate) fn inject_rls_into_join(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
@@ -597,7 +480,6 @@ pub(crate) fn inject_rls_into_join(
     Ok(Some(join))
 }
 
-/// Collect the policies of the sides that must match.
 fn collect_join_policies(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
@@ -617,10 +499,6 @@ fn collect_join_policies(
     )
 }
 
-/// For each `Table` leaf reachable through nested joins, append the
-/// RLS-policy filter (combined with OR across that side's matching
-/// policies) into `out`. Returns `false` when a side has RLS enabled
-/// but no policy admits the caller — the join must short-circuit.
 fn collect_join_side_policy(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
@@ -658,16 +536,6 @@ fn collect_join_side_policy(
     }
 }
 
-/// Foreign-table post-scan filter application (Phase 3.2.2 PG parity).
-///
-/// Phase 3.2 FDW wrappers don't advertise filter pushdown, so the runtime
-/// applies `WHERE` / `ORDER BY` / `LIMIT` / `OFFSET` after the wrapper
-/// materialises all rows. Projections are best-effort — when the query
-/// lists explicit columns we keep only those; a `SELECT *` keeps every
-/// wrapper-emitted field verbatim.
-///
-/// When a wrapper later opts into pushdown (`supports_pushdown = true`)
-/// the runtime will pass the compiled filter down instead of post-filtering.
 pub(crate) fn apply_foreign_table_filters(
     records: Vec<crate::storage::query::unified::UnifiedRecord>,
     query: &reddb_rql::ast::TableQuery,
@@ -678,8 +546,6 @@ pub(crate) fn apply_foreign_table_filters(
     let filter = effective_table_filter(query);
     let projections = effective_table_projections(query);
 
-    // Step 1 — WHERE. Reuse the cross-store evaluator so the semantics
-    // match native-collection queries (same operators, same NULL handling).
     let mut filtered: Vec<_> = records
         .into_iter()
         .filter(|record| match &filter {
@@ -690,7 +556,6 @@ pub(crate) fn apply_foreign_table_filters(
         })
         .collect();
 
-    // Step 2 — LIMIT / OFFSET. Applied after filter to match SQL semantics.
     if let Some(offset) = query.offset {
         let offset = offset as usize;
         if offset >= filtered.len() {
@@ -703,11 +568,7 @@ pub(crate) fn apply_foreign_table_filters(
         filtered.truncate(limit as usize);
     }
 
-    // Step 3 — columns list. `SELECT *` (no explicit projections) keeps
-    // the wrapper's column set; an explicit list trims to those names.
     let columns: Vec<String> = if projections.is_empty() {
-        // The columns of the first row in its order, then those that only
-        // later rows have.
         let first = filtered.first().map(|row| row.column_names());
         let mut columns: Vec<String> = first
             .iter()
@@ -734,8 +595,6 @@ pub(crate) fn apply_foreign_table_filters(
 }
 
 impl RedDBRuntime {
-    /// SELECT and JOIN use the relational AST for both tables and documents.
-    /// Resolve the policy kind from the declared collection model.
     fn select_rls_policies(
         &self,
         table: &str,
@@ -754,9 +613,6 @@ impl RedDBRuntime {
         self.resolved_rls_policies(table, role, PolicyAction::Select, kind, true)
     }
 
-    /// Whether a row policy with a subquery, a secret or an embedding was ever
-    /// loaded. Its result depends on more than the tables that the statement
-    /// names, so results are not cached.
     pub(crate) fn has_subquery_policies(&self) -> bool {
         self.inner
             .rls_subquery_policies
@@ -773,15 +629,11 @@ impl RedDBRuntime {
         }
     }
 
-    /// A scope for a loop that tests rows outside of a SQL statement.
     pub(crate) fn row_policy_scope(&self) -> Option<RowPolicyScope> {
         (self.has_subquery_policies() && RESOLVED.with(|scopes| scopes.borrow().is_empty()))
             .then(RowPolicyScope::enter)
     }
 
-    /// Run the subqueries of the policies that `actions` on `table` will check.
-    /// Call it before taking locks or scanning, and keep the scope until the
-    /// last row is tested.
     pub(crate) fn prepare_row_policies(
         &self,
         table: &str,
@@ -815,8 +667,6 @@ impl RedDBRuntime {
         Ok(scope)
     }
 
-    /// [`Self::prepare_row_policies`] for paths that test rows with
-    /// [`entity_passes_rls_action`], which admits a caller whom no policy limits.
     pub(crate) fn prepare_entity_policies(
         &self,
         table: &str,
@@ -828,10 +678,6 @@ impl RedDBRuntime {
         self.prepare_row_policies(table, actions)
     }
 
-    /// [`Self::prepare_row_policies`] for reads of many collections, as far as
-    /// the caller may read them. A policy that fails is an error when the caller
-    /// named the collection. Otherwise it is an error for the rows it protects,
-    /// so that one table cannot stop every search.
     pub(crate) fn prepare_read_policies(
         &self,
         named: Option<&[String]>,
@@ -862,9 +708,6 @@ impl RedDBRuntime {
         Ok(scope)
     }
 
-    /// The policy's predicate with its subqueries replaced by their results.
-    /// Every enforcement path gets its policies from here. Only a SELECT can
-    /// bind EXISTS to its rows; anywhere else it is an error.
     fn resolved_rls_policy(
         &self,
         policy: &Arc<CreatePolicyQuery>,
@@ -917,9 +760,6 @@ impl RedDBRuntime {
         Ok(using)
     }
 
-    /// Run a policy's subqueries with the permissions and the snapshot of the
-    /// statement that is being checked. They read stored values, also of a
-    /// column that is masked for the caller, like the rest of the policy.
     fn run_policy_subqueries(&self, policy: &Arc<CreatePolicyQuery>) -> RedDBResult<Filter> {
         use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
 
@@ -929,8 +769,6 @@ impl RedDBRuntime {
                 policy.name, policy.table
             )));
         };
-        // A scan can need the exclusive lock, which this thread could then
-        // never get.
         if self
             .db()
             .store()
@@ -960,17 +798,10 @@ impl RedDBRuntime {
             })
     }
 
-    /// Access the shared `ForeignTableRegistry` (Phase 3.2 PG parity).
-    ///
-    /// Callers use this to check whether a table name is a registered
-    /// foreign table (`registry.is_foreign_table(name)`) and, if so, to
-    /// scan it (`registry.scan(name)`). The read-path rewriter consults
-    /// this before dispatching into native-collection lookup.
     pub fn foreign_tables(&self) -> Arc<crate::storage::fdw::ForeignTableRegistry> {
         Arc::clone(&self.inner.foreign_tables)
     }
 
-    /// Is Row-Level Security enabled for this table? (Phase 2.5 PG parity)
     pub fn is_rls_enabled(&self, table: &str) -> bool {
         if self
             .inner
@@ -983,7 +814,6 @@ impl RedDBRuntime {
         self.inner.rls_enabled_tables.read().contains(table)
     }
 
-    /// Whether the tenant column alone decides which rows of `table` can be read.
     pub(super) fn only_the_tenant_limits_reads(&self, table: &str) -> bool {
         !self.inner.rls_requires_policy.read().contains(table)
             && self
@@ -1000,22 +830,12 @@ impl RedDBRuntime {
                 })
     }
 
-    /// Collect the USING predicates that apply to this `(table, role, action)`.
-    ///
-    /// Returned filters should be OR-combined (a row passes RLS when *any*
-    /// matching policy accepts it) and then AND-ed into the query's WHERE.
-    /// When the table has RLS disabled this returns an empty Vec — callers
-    /// can fast-path back to the unfiltered read.
     pub fn matching_rls_policies(
         &self,
         table: &str,
         role: Option<&str>,
         action: reddb_rql::ast::PolicyAction,
     ) -> Vec<reddb_rql::ast::Filter> {
-        // Default kind = Table preserves the pre-Phase-2.5.5 behaviour:
-        // callers that don't name a kind only see Table-scoped
-        // policies (which is what execute SELECT / UPDATE / DELETE
-        // expect).
         self.matching_rls_policies_for_kind(
             table,
             role,
@@ -1024,13 +844,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// Kind-aware variant used by cross-model scans (Phase 2.5.5).
-    ///
-    /// Graph scans request `Nodes` / `Edges`, vector ANN requests
-    /// `Vectors`, queue consumers request `Messages`, and timeseries
-    /// range scans request `Points`. Policies tagged with a
-    /// different kind are skipped so a graph-scoped policy doesn't
-    /// accidentally gate a table SELECT on the same collection.
     pub fn matching_rls_policies_for_kind(
         &self,
         table: &str,
@@ -1044,8 +857,6 @@ impl RedDBRuntime {
         .unwrap_or_default()
     }
 
-    /// [`Self::matching_rls_policies_for_kind`] ready to test rows: their
-    /// subqueries have run.
     fn resolved_rls_policies(
         &self,
         table: &str,
@@ -1055,7 +866,6 @@ impl RedDBRuntime {
         binds_exists: bool,
     ) -> RedDBResult<Vec<Filter>> {
         let policies = self.applicable_rls_policies(table, role, action, kind, |policy| {
-            // The policy can be older than the type of the column.
             if super::text_comparison::refuse_policy(&self.db(), policy, false).is_some() {
                 return Err(RedDBError::Query(format!(
                     "row policy '{}' on '{}' compares a column with a value of another type",
@@ -1064,10 +874,8 @@ impl RedDBRuntime {
             }
             let mut using = self.resolved_rls_policy(policy, binds_exists)?;
             super::rule_columns::with_statement_names(&self.db(), table, &policy.name, &mut using);
-            // With the type of a virtual column, while the policy still names it.
             super::query_exec::bind_typed_filter(&self.db(), table, table, &mut using);
             let mut using = super::virtual_columns::expand_in_policy(self, table, using)?;
-            // Paths that test one row at a time don't know the column types.
             super::query_exec::bind_typed_filter(&self.db(), table, table, &mut using);
             let using = super::policy_objects::with_its_objects(&self.db(), table, using);
             Ok(super::rule_columns::guarded(using))
@@ -1091,7 +899,6 @@ impl RedDBRuntime {
         }
         let mut tenant = None;
         let mut allowed = Vec::new();
-        // Collected first: a policy's subquery reads this map again.
         for ((collection, name), policy) in self.inner.rls_policies.read().iter() {
             if collection != table {
                 continue;
@@ -1131,7 +938,6 @@ mod tests {
     use super::super::masking::tests::{as_user, setup_auth_runtime};
     use crate::auth::Role;
 
-    /// The answer depends only on the rows that the policy admits.
     #[test]
     fn conditions_run_in_a_fixed_order() {
         const CHECK: &str = "{t}note LIKE '{g}%' AND CAST({t}note AS INT) = 1";
@@ -1165,7 +971,6 @@ mod tests {
             ("plain", "org = 'a'"),
             ("indexed", "org = 'a'"),
             ("computed", "LOWER(org) = 'a'"),
-            // Unknown for row 3.
             ("unknown", "NOT closed"),
         ];
         for (table, policy) in policies {
@@ -1200,7 +1005,6 @@ mod tests {
                         wrong.push(format!("{table}, {start}: {statement}: {answered:?}"));
                     }
                 }
-                // Elsewhere a value that cannot be computed counts as NULL.
                 let refused = !["HAVING MIN", "SELECT CASE", "ORDER BY", "(2,", "(3,"]
                     .iter()
                     .any(|part| statement.contains(part));
@@ -1212,7 +1016,6 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join(" || "));
     }
 
-    /// Plain conditions at the start keep their place and still name the index.
     #[test]
     fn plain_conditions_stay_before_the_row_policy() {
         use super::with_row_policy;

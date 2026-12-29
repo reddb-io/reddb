@@ -1,5 +1,3 @@
-//! One page lists the native search artifacts, another one the roots of the
-//! collections. More collections than they hold must not stop the store.
 use reddb_server::api::DurabilityMode;
 use reddb_server::storage::compact::scrub_paged;
 use reddb_server::storage::engine::{Page, PageType, HEADER_SIZE};
@@ -11,24 +9,18 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const CHILD_PATH: &str = "REDDB_TEST_MANY_SMALL_COLLECTIONS";
-/// The page lists the descriptors of fewer than 79 of them.
 const VECTOR_COLLECTIONS: usize = 80;
 
-/// The numbers have no leading zeros, so a new name moves the end of the page to
-/// another part of a descriptor. A cut inside a name made the list unreadable.
 fn vectors(number: usize) -> String {
     format!("vectors_{number}_{}", "x".repeat(67))
 }
 
-/// Here the page always ends inside the numbers of the same descriptor. The list
-/// was cut as well, but nothing reported it.
 fn vectors_of_one_length(number: usize) -> String {
     format!("vectors_{number:03}_{}", "x".repeat(62))
 }
 
 fn open(path: &Path) -> RedDBRuntime {
     RedDBRuntime::with_options(
-        // The rows stay in memory: only those get stored search artifacts.
         RedDBOptions::persistent(path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
             .expect("paged profile")
@@ -82,8 +74,6 @@ fn verify_healthy(runtime: &RedDBRuntime) {
 }
 
 fn close_and_scrub(runtime: RedDBRuntime, path: &Path) {
-    // The last checkpoint of a shutdown keeps vector inserts in the log, which the
-    // scrub refuses. An ordinary checkpoint first writes them elsewhere.
     runtime.checkpoint().expect("checkpoint");
     let report = runtime.graceful_shutdown(false).expect("shutdown");
     assert!(report.final_checkpoint, "the last checkpoint did not run");
@@ -164,7 +154,6 @@ fn survive_a_kill_and_a_stop(test: &str, name: fn(usize) -> String) {
         .read_native_vector_artifact_store(header.vector_artifact_page)
         .expect("readable list");
     assert!(!listed.is_empty() && listed.len() < 2 * VECTOR_COLLECTIONS);
-    // Only what the page lists is called published.
     let published: std::collections::BTreeSet<_> = runtime
         .db()
         .physical_metadata()
@@ -200,7 +189,6 @@ fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
     }
     close_and_scrub(runtime, &path);
 
-    // As v1.62.24 leaves it: 400 entries announced, the page full of them.
     let old_pages: Vec<u32>;
     {
         let store = UnifiedStore::open_with_config(&path, UnifiedStoreConfig::default())
@@ -242,7 +230,6 @@ fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
         .read_native_vector_artifact_store(header.vector_artifact_page)
         .expect("the list is readable again");
     assert_eq!(listed.len(), 8);
-    // Nothing of the unreadable list was given back for reuse.
     let (pending, released) = store
         .pager()
         .expect("pager")

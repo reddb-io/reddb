@@ -1,17 +1,3 @@
-//! Parser hardening test suite for the ASK / AI-extension surface
-//! (issue #101).
-//!
-//! Reuses the `tests/support/parser_hardening` harness from #87 to
-//! cover the `ASK '<question>' [USING …] [MODEL …] [DEPTH n]
-//! [LIMIT n] [COLLECTION col]` and the `SEARCH CONTEXT '<query>' …`
-//! shapes. Both reach the production parser through the standard
-//! `reddb_rql::parser::parse` entry point so
-//! `ParserLimits` cascade automatically.
-//!
-//! Phase A — tests-only. Bugs uncovered here are pinned with
-//! `FIXME(#101): …` in the failing assertion; follow-up issues fix
-//! the parser source without touching this file.
-
 mod support {
     pub mod parser_hardening;
 }
@@ -24,11 +10,6 @@ use support::parser_hardening::{
     HardenedParser,
 };
 
-/// `HardenedParser` shim around the ASK / SEARCH CONTEXT surface.
-/// Both shapes share the top-level entry point with the rest of the
-/// SQL grammar, so the shim simply funnels into `parser::parse` —
-/// the property + snapshot suites below are what concentrate the
-/// coverage on the AI extension subset.
 pub struct AskParser;
 
 impl HardenedParser for AskParser {
@@ -43,8 +24,6 @@ impl HardenedParser for AskParser {
         p.parse().map(|_| ())
     }
 }
-
-// ---- panic-safety on adversarial corpus -------------------------
 
 #[test]
 fn ask_parser_does_not_panic_on_adversarial_corpus() {
@@ -64,8 +43,6 @@ fn ask_parser_does_not_panic_on_adversarial_corpus() {
     handle.join().expect("corpus thread panic");
 }
 
-// ---- property tests ---------------------------------------------
-
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 256,
@@ -73,9 +50,6 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// Strategy 1: full ASK shape with all clauses optional
-    /// (USING excluded — see strategy 2 + FIXME(#101)). Generated
-    /// input must parse cleanly.
     #[test]
     fn proptest_ask_full_shape_roundtrips(s in ask_grammar::ask_stmt()) {
         harness::roundtrip_property::<AskParser>(&s);
@@ -85,10 +59,6 @@ proptest! {
         );
     }
 
-    /// Strategy 2: ASK with the USING-provider clause concentrated.
-    /// Now that #101 / #108 fixed `parse_ask_query` to match `USING`
-    /// via `Token::Using`, this property asserts the generated input
-    /// parses cleanly — same shape as the other strategies.
     #[test]
     fn proptest_ask_using_provider_roundtrips(
         s in ask_grammar::ask_using_provider_stmt(),
@@ -100,8 +70,6 @@ proptest! {
         );
     }
 
-    /// Strategy 3: ASK with the MODEL string-literal clause
-    /// concentrated. Pins the `MODEL '<name>'` slot.
     #[test]
     fn proptest_ask_model_ident_roundtrips(s in ask_grammar::ask_model_ident_stmt()) {
         harness::roundtrip_property::<AskParser>(&s);
@@ -111,8 +79,6 @@ proptest! {
         );
     }
 
-    /// Strategy 4: SEARCH CONTEXT with optional FIELD / COLLECTION /
-    /// LIMIT / DEPTH clauses.
     #[test]
     fn proptest_search_context_roundtrips(s in ask_grammar::search_context_stmt()) {
         harness::roundtrip_property::<AskParser>(&s);
@@ -122,7 +88,6 @@ proptest! {
         );
     }
 
-    /// Strategy 5: ASK with depth + scope (LIMIT) numeric ranges.
     #[test]
     fn proptest_ask_depth_scope_roundtrips(s in ask_grammar::ask_depth_scope_stmt()) {
         harness::roundtrip_property::<AskParser>(&s);
@@ -132,10 +97,6 @@ proptest! {
         );
     }
 
-    /// Clean break (ADR 0068, #1751): the removed `AS RQL` / `EXECUTE`
-    /// clauses must never round-trip — the parser rejects them (didactically)
-    /// rather than accepting the dead grammar. Pins the removal across the
-    /// whole question-string corpus.
     #[test]
     fn proptest_ask_removed_clauses_reject(s in ask_grammar::ask_removed_clause_stmt()) {
         harness::roundtrip_property::<AskParser>(&s);
@@ -145,7 +106,6 @@ proptest! {
         );
     }
 
-    /// Arbitrary-bytes suffix on each AI keyword: never panic.
     #[test]
     fn proptest_ask_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -160,9 +120,6 @@ proptest! {
         harness::roundtrip_property::<AskParser>(&s);
     }
 
-    /// Tighter input-size limit refuses oversized ASK questions. The
-    /// 64-byte ceiling is well below the expanded input length so the
-    /// parser must reject before the lexer gets to the question body.
     #[test]
     fn proptest_ask_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {
@@ -175,13 +132,6 @@ proptest! {
         prop_assert!(r.is_err(), "oversized ASK question must error");
     }
 }
-
-// ---- happy-path regression tests --------------------------------
-//
-// These pin the documented ASK / SEARCH CONTEXT shapes against
-// future grammar drift. The `parse_query` helper unwraps the
-// `QueryWithCte` envelope so each test asserts directly against the
-// AST node.
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
@@ -235,9 +185,6 @@ fn ask_with_depth_limit_collection_parses() {
 
 #[test]
 fn ask_full_chain_without_using_parses() {
-    // `USING <provider>` is omitted here; the dedicated
-    // `ask_using_provider_parses` test pins the USING clause shape
-    // separately. Every other documented clause is exercised here.
     let q = parse_query(
         "ASK 'what happened?' MODEL 'claude-3-5-sonnet' \
          DEPTH 2 LIMIT 50 MIN_SCORE 0.7 COLLECTION events",
@@ -256,11 +203,6 @@ fn ask_full_chain_without_using_parses() {
     }
 }
 
-/// Regression guard for #101 / #108: `parse_ask_query` now matches
-/// `USING` via `Token::Using` (the typed-keyword consumer), so the
-/// optional `USING <provider>` clause on `ASK '…'` parses
-/// end-to-end. Mirrors the #92 fix that flipped `DEPENDS ON` /
-/// `FOR TENANT` / `APPLY MIGRATION` to typed consumers.
 #[test]
 fn ask_using_provider_parses() {
     let q = parse_query("ASK 'who?' USING openai");
@@ -288,8 +230,6 @@ fn search_context_minimal_parses_with_defaults() {
             assert_eq!(query, "find this");
             assert_eq!(field, None);
             assert_eq!(collection, None);
-            // Default limit and depth are documented in
-            // `parse_search_context` (limit=25, depth=1).
             assert_eq!(limit, 25);
             assert_eq!(depth, 1);
         }
@@ -323,8 +263,6 @@ fn search_context_full_clause_chain_parses() {
 
 #[test]
 fn ask_plan_clause_sets_plan_only() {
-    // Clean break (ADR 0068, #1751): `PLAN` returns the typed plan and
-    // candidate query without executing or synthesizing.
     let q = parse_query("ASK 'who owns passport FDD-12313?' PLAN");
     match q {
         QueryExpr::Ask(ask) => {
@@ -346,8 +284,6 @@ fn ask_plan_specified_twice_errors() {
 
 #[test]
 fn ask_as_rql_clause_is_removed_with_didactic_error() {
-    // `AS RQL` was removed: the didactic error must name the `PLAN`
-    // replacement so callers can migrate without reading the changelog.
     let err =
         parser::parse("ASK 'who owns passport FDD-12313?' AS RQL").expect_err("AS RQL was removed");
     assert!(
@@ -358,21 +294,12 @@ fn ask_as_rql_clause_is_removed_with_didactic_error() {
 
 #[test]
 fn ask_execute_clause_is_removed_with_didactic_error() {
-    // `EXECUTE` was removed: read-only candidates auto-execute by default;
-    // the didactic error must name the `PLAN` inspection replacement.
     let err = parser::parse("ASK 'list travelers' EXECUTE").expect_err("EXECUTE was removed");
     assert!(
         err.to_string().contains("EXECUTE was removed") && err.to_string().contains("PLAN"),
         "got: {err}"
     );
 }
-
-// ---- read-only candidate validation seam -------------------------
-//
-// The deterministic `AS RQL` planner and its LLM inference variant were
-// removed in the ADR 0068 clean break (#1751); the planner-first path now
-// owns candidate generation. What survives is the shared parser + read-only
-// classifier seam, exercised here directly.
 
 mod candidate_validation {
     use reddb_server::runtime::ai::ask_rql_planner::{validate_candidate, CandidateDisposition};
@@ -401,10 +328,6 @@ mod candidate_validation {
 
 #[test]
 fn ask_lowercase_keyword_parses() {
-    // The dispatch path uses `eq_ignore_ascii_case("ASK")`, so the
-    // lowercase form must round-trip. Pinning prevents a future
-    // tightening of the dispatcher from breaking case-insensitive
-    // RQL clients.
     let q = parse_query("ask 'q' depth 3");
     match q {
         QueryExpr::Ask(ask) => {

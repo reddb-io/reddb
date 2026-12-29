@@ -1,20 +1,3 @@
-//! Pinned geo / spatial parse-error snapshots (issue #104).
-//!
-//! Mirrors `parser_snapshots.rs` and `migration_parser_snapshots.rs`
-//! for the SEARCH SPATIAL grammar, the RTREE index method, and the
-//! geo scalar functions. Each test in this file calls
-//! `fmt_parse_error` on a hand-crafted bad input; snapshot files
-//! live in `tests/snapshots/`.
-//!
-//! Workflow:
-//!   - First run: `cargo insta accept` records the new outputs.
-//!   - Reviewing changes: `cargo insta review`.
-//!   - CI: snapshots must match exactly.
-//!
-//! Every test installs the shared secret redactor (issue #98) before
-//! the snapshot is written, so even if a fuzzer-found input embeds a
-//! token-shaped substring the resulting `*.snap` file is clean.
-
 mod support {
     pub mod parser_hardening;
 }
@@ -22,9 +5,6 @@ mod support {
 use reddb_rql::parser;
 use support::parser_hardening::secret_redactor;
 
-/// Parse `input` and format the resulting error for snapshotting.
-/// Successful parses render as `UNEXPECTED OK` so a missing error
-/// path is visible in the diff.
 fn fmt_parse_error(input: &str) -> String {
     match parser::parse(input) {
         Ok(_) => format!("UNEXPECTED OK\ninput: {:?}\n", input),
@@ -41,8 +21,6 @@ macro_rules! snap {
         }
     };
 }
-
-// ----- SEARCH SPATIAL RADIUS error scenarios ---------------------
 
 snap!(geo_radius_eof_after_keyword, "SEARCH SPATIAL RADIUS");
 snap!(
@@ -70,8 +48,6 @@ snap!(
     "SEARCH SPATIAL RADIUS NaN 0.0 10.0 COLLECTION c COLUMN col"
 );
 
-// ----- SEARCH SPATIAL NEAREST error scenarios --------------------
-
 snap!(geo_nearest_eof_after_keyword, "SEARCH SPATIAL NEAREST");
 snap!(
     geo_nearest_missing_k_keyword,
@@ -83,20 +59,14 @@ snap!(
     "SEARCH SPATIAL NEAREST 0.0 0.0 K -1 COLLECTION sites COLUMN location"
 );
 
-// ----- SEARCH SPATIAL BBOX error scenarios -----------------------
-
 snap!(geo_bbox_eof_after_keyword, "SEARCH SPATIAL BBOX");
 snap!(geo_bbox_eof_mid_corners, "SEARCH SPATIAL BBOX 0.0 0.0");
-
-// ----- SEARCH SPATIAL dispatcher errors --------------------------
 
 snap!(
     geo_unknown_subcommand,
     "SEARCH SPATIAL POLYGON 0.0 0.0 COLLECTION c COLUMN col"
 );
 snap!(geo_eof_after_search_spatial, "SEARCH SPATIAL");
-
-// ----- RTREE index DDL error scenarios ---------------------------
 
 snap!(
     geo_rtree_unknown_method,
@@ -106,8 +76,6 @@ snap!(
     geo_rtree_no_columns,
     "CREATE INDEX gix ON sites () USING RTREE"
 );
-
-// ----- Distance fn error scenarios -------------------------------
 
 snap!(geo_distance_no_args, "SELECT GEO_DISTANCE() FROM t");
 snap!(

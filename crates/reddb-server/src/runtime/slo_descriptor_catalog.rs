@@ -1,11 +1,3 @@
-//! SLO descriptor catalog persisted in `red.config`.
-//!
-//! Issue #791 — Analytics v0. An SLO is declared over an existing
-//! SLI-role metric descriptor (see `metric_descriptor_catalog`) with a
-//! target (0 < target <= 1) and a window in milliseconds. The catalog
-//! stores descriptor state only — burn-rate / error-budget evaluation
-//! is deferred to later slices.
-
 use super::definition_list;
 use crate::api::{RedDBError, RedDBResult};
 use crate::storage::unified::UnifiedStore;
@@ -42,10 +34,6 @@ pub fn create(
     validate_target(target)?;
     validate_window_ms(window_ms)?;
 
-    // Target metric must exist *and* be role 'sli'. The catalog is the
-    // sole source of truth — looking the metric up via the metric
-    // descriptor catalog keeps the dependency explicit and the error
-    // wording symmetric with CREATE METRIC validation.
     let metric_entries = super::metric_descriptor_catalog::list(store);
     let metric = metric_entries
         .iter()

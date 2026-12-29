@@ -15,7 +15,6 @@ impl RedDB {
         };
         report = report.with_diagnostic("collections", self.collections().len().to_string());
         report = report.with_diagnostic("entities", self.stats().total_entities.to_string());
-        // The header in memory is right by then, the one in the file is not.
         if let Some(error) = self
             .unwritten_header
             .get()
@@ -346,16 +345,12 @@ impl RedDB {
             "catalog.analytics_job_attention_items",
             analytics_job_attention.len().to_string(),
         );
-        // Reads and writes use the rows and their own index entries, not this
-        // state. A rebuild marks the index of an empty collection as stale.
         if stale_indexes > 0 || failed_indexes > 0 || indexes_requiring_rebuild > 0 {
             report.warning(
                 "catalog_indexes",
                 "one or more indexes are stale, failed, or require rebuild before they are safely queryable",
             );
         }
-        // Graph projections and analytics jobs are derived from the data. They
-        // can be old or have failed while every query and write works.
         if graph_projections_requiring_rematerialization > 0 {
             report.warning(
                 "catalog_graph_projection_readiness",
@@ -542,9 +537,6 @@ impl RedDB {
                         "native_vector_artifacts.page_count",
                         vector_artifact_pages.len().to_string(),
                     );
-                    // Health checks inspect metadata only. Full artifact
-                    // decoding belongs to explicit inspection/warmup, where
-                    // its payload-sized memory and I/O cost is requested.
                     report = report.with_diagnostic(
                         "native_vector_artifacts.validation_scope",
                         "metadata-only",
@@ -576,7 +568,6 @@ impl RedDB {
                     );
                 }
                 if let Some(metadata) = metadata_for_native.as_ref() {
-                    // The page holds the first roots that fit.
                     let roots = &metadata.superblock.collection_roots;
                     let listed = reddb_file::native_collection_roots_page_entries(roots);
                     if !native_state

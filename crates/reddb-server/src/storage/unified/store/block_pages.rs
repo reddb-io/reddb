@@ -1,38 +1,24 @@
-//! Pages of blocks that only a row of the catalog names: column blocks of
-//! tables and of sealed time series (B-1000, B-1021).
-//!
-//! The row reaches the log after its pages are taken, and a server that was
-//! killed in between left pages without an owner. Every page is therefore held
-//! in the pager from the moment that takes it until the row is stored. A page
-//! that the row replaces is held before the row forgets it. After a kill the
-//! next start asks the rows who owns what.
-
 use super::*;
 use crate::storage::engine::page::CONTENT_SIZE;
 use crate::storage::engine::{Page, PageLocation, PageType};
 use std::collections::VecDeque;
 
-/// Free pages taken at a time at most. Each time costs a few disk flushes.
 const STOCK_PAGES: usize = 1024;
 
 fn pager_error(error: PagerError) -> StoreError {
     StoreError::Io(std::io::Error::other(error.to_string()))
 }
 
-/// Pages for the blocks of one row. Without [`Self::publish`] nobody has seen
-/// them, and they are free again when this value goes away.
 pub(crate) struct BlockPages<'a> {
     store: &'a UnifiedStore,
     pager: &'a Pager,
     stock: VecDeque<u32>,
     used: Vec<u32>,
     replaced: Vec<u32>,
-    /// The row may exist: only the next start can decide about the pages.
     offered: bool,
 }
 
 impl UnifiedStore {
-    /// `None` without a paged file.
     pub(crate) fn block_pages(&self) -> Option<BlockPages<'_>> {
         Some(BlockPages {
             store: self,
@@ -44,7 +30,6 @@ impl UnifiedStore {
         })
     }
 
-    /// Store a row that no longer names the blocks in `pages`.
     pub(crate) fn forget_blocks<E: From<StoreError>>(
         &self,
         pages: &[u32],
@@ -59,8 +44,6 @@ impl UnifiedStore {
             return blocks.publish(row);
         }
         row()?;
-        // The row is not stored before the COMMIT, so no catalog can be
-        // published here.
         if let Some(pager) = &self.pager {
             for page in pages {
                 if let Err(error) = pager.free_page(*page) {
@@ -71,8 +54,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Decide about the pages that the last run of the server held or had not
-    /// freed yet. Call it when every row is back.
     pub(super) fn settle_held_pages(&self) -> Result<(), StoreError> {
         let Some(pager) = &self.pager else {
             return Ok(());
@@ -86,8 +67,6 @@ impl UnifiedStore {
         pager.release_pages(&held).map_err(pager_error)
     }
 
-    /// A row that can't be read names nothing: its blocks are checked against
-    /// their digests before each use, so nobody reads through it either.
     fn pages_named_by_rows(&self) -> Result<Vec<u32>, StoreError> {
         let Some(metadata) = self.get_collection("red.storage.metadata") else {
             return Ok(Vec::new());
@@ -103,7 +82,6 @@ impl UnifiedStore {
                 let names_pages = &**key == PHYSICAL_METADATA_KEY
                     || key.starts_with(crate::runtime::TABLE_PROJECTION_PREFIX)
                     || key.starts_with(crate::runtime::SEALED_TIMESERIES_PREFIX);
-                // An interrupted write can leave an older row with this key.
                 if names_pages && rows.get(&**key).is_none_or(|(id, _)| *id <= entity.id) {
                     rows.insert(Arc::from(&**key), (entity.id, value.clone()));
                 }
@@ -127,7 +105,6 @@ impl UnifiedStore {
     }
 }
 
-/// The pages of one block: they follow each other.
 pub(crate) fn block_page_range(location: PageLocation) -> std::ops::Range<u32> {
     let pages = (location.length as usize).max(1).div_ceil(CONTENT_SIZE) as u32;
     location.page_id..location.page_id.saturating_add(pages)
@@ -153,8 +130,6 @@ fn hypertable_block_pages(document: &str) -> Vec<u32> {
 }
 
 impl BlockPages<'_> {
-    /// Write `blocks`, each into pages that follow each other. The pages in
-    /// `replaced` belong to the row that [`Self::publish`] replaces.
     pub(crate) fn write<B: AsRef<[u8]>>(
         &mut self,
         blocks: &[B],
@@ -193,10 +168,7 @@ impl BlockPages<'_> {
         Ok(locations)
     }
 
-    /// Take and hold pages in one publication of the catalog. Returns the first
-    /// of `long` pages that follow each other.
     fn take(&mut self, missing: usize, long: usize, replaced: &[u32]) -> Result<u32, StoreError> {
-        // Whoever has written much is likely to write more.
         let wanted = match missing {
             0 => 0,
             missing => missing.max(self.used.len().min(STOCK_PAGES)),
@@ -227,8 +199,6 @@ impl BlockPages<'_> {
         Ok(run.start)
     }
 
-    /// Pages that wait for a publication are better than a longer file: after
-    /// each kill in the same save there are as many of them as it had taken.
     fn next_publication_frees_what_is_missing(&self, wanted: usize) -> Result<bool, StoreError> {
         let free = self.pager.free_page_count().map_err(pager_error)?;
         if free as usize >= wanted {
@@ -244,19 +214,15 @@ impl BlockPages<'_> {
             .any(|page| held.binary_search(page).is_err()))
     }
 
-    /// The blocks are in use although no row names them yet, so an error must
-    /// not free them.
     pub(crate) fn offer(&mut self) {
         self.offered = true;
     }
 
-    /// Store the row that names the blocks.
     pub(crate) fn publish<E: From<StoreError>>(
         mut self,
         row: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
         self.pager.sync().map_err(pager_error)?;
-        // A row whose flush failed can still be in the log.
         self.offered = true;
         row()?;
         let settled = self.pager.name_pages(&self.used).and_then(|()| {
@@ -299,7 +265,6 @@ mod tests {
         RedDBRuntime::with_options(options).expect("open")
     }
 
-    /// The files as they are now: what a kill leaves behind.
     fn killed(directory: &Path) -> tempfile::TempDir {
         let copy = tempfile::tempdir().expect("directory");
         for entry in std::fs::read_dir(directory).expect("files") {
@@ -317,7 +282,6 @@ mod tests {
         locations.flat_map(block_page_range).collect()
     }
 
-    /// A row like the one of a sealed time series.
     fn store_row(store: &UnifiedStore, pages: &[u32]) -> Result<(), StoreError> {
         let checksum = vec!["0"; 32].join(",");
         let row = format!(r#"[{{"pages":{pages:?},"size":1,"checksum":[{checksum}]}}]"#);
@@ -340,7 +304,6 @@ mod tests {
             })
     }
 
-    /// All pages that can be taken now, after the publications that free them.
     fn free_pages(store: &UnifiedStore) -> std::collections::HashSet<u32> {
         for _ in 0..3 {
             store.flush_paged_registry().expect("publication");
@@ -370,7 +333,6 @@ mod tests {
         let new_blocks = [block(4, 2), block(5, 1)];
         let mut writer = store.block_pages().expect("paged");
         let new = writer.write(&new_blocks, &pages(&old)).expect("new blocks");
-        // Whatever is published now must not free the old blocks.
         store.flush_paged_registry().expect("publication");
         rt.checkpoint().expect("checkpoint");
         let before = killed(directory.path());

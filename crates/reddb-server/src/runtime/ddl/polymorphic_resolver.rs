@@ -25,9 +25,6 @@ pub(crate) fn model_name(model: CollectionModel) -> &'static str {
     }
 }
 
-/// Create a collection that RedDB makes by itself. `false` when it exists, also
-/// when another client has created it since the caller looked. A collection of
-/// another kind is an error.
 pub(crate) fn create_if_missing(
     db: &crate::storage::RedDB,
     name: &str,

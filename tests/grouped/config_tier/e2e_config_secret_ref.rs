@@ -205,10 +205,6 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
     assert!(!audit_body.contains(secret));
 }
 
-/// `SecretRefGuard` — depth-2 chains must be rejected at config write time
-/// with a structured error naming both the offending config key and the
-/// vault target it pointed at. Issue #708 acceptance: depth-2 rejected at
-/// write + error message includes both keys.
 #[test]
 fn secret_ref_guard_rejects_depth_two_chain_at_write() {
     let _guard = secret_ref_test_lock().lock().unwrap();
@@ -221,9 +217,6 @@ fn secret_ref_guard_rejects_depth_two_chain_at_write() {
     rt.execute_query(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"))
         .expect("create vault");
 
-    // Plant a vault entry whose unsealed value is itself a secret_ref
-    // JSON object. This is the "legacy / hostile" precondition the guard
-    // exists to catch — a chain link in the store.
     rt.execute_query(&format!(
         r#"VAULT PUT {secrets}.chain = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"api_key"}}"#
     ))
@@ -249,9 +242,6 @@ fn secret_ref_guard_rejects_depth_two_chain_at_write() {
     );
 }
 
-/// `SecretRefGuard` — a cyclic write (vault target points back into a
-/// `secret_ref`) is rejected with the same structured error. Cycle
-/// detection becomes trivial because depth is capped at 1.
 #[test]
 fn secret_ref_guard_rejects_cycle_at_write() {
     let _guard = secret_ref_test_lock().lock().unwrap();
@@ -264,9 +254,6 @@ fn secret_ref_guard_rejects_cycle_at_write() {
     rt.execute_query(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"))
         .expect("create vault");
 
-    // A vault entry whose unsealed value claims to be a secret_ref
-    // pointing back at itself. The write guard treats any secret_ref-shaped
-    // target as a chain — depth-1 cap collapses cycles into the same case.
     rt.execute_query(&format!(
         r#"VAULT PUT {secrets}.loop = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"loop"}}"#
     ))
@@ -289,11 +276,6 @@ fn secret_ref_guard_rejects_cycle_at_write() {
     );
 }
 
-/// `SecretRefGuard` — defence-in-depth at read. If a chain somehow exists
-/// in the store (e.g. vault rotated to a secret_ref shape after the config
-/// write was accepted), the resolver returns the structured error instead
-/// of recursing. Issue #708 acceptance: resolver backstop + integration
-/// coverage through the AI/credential resolution path.
 #[test]
 fn secret_ref_guard_read_backstop_when_store_contains_chain() {
     let _guard = secret_ref_test_lock().lock().unwrap();
@@ -306,8 +288,6 @@ fn secret_ref_guard_read_backstop_when_store_contains_chain() {
     rt.execute_query(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"))
         .expect("create vault");
 
-    // Seed a healthy, depth-1 secret. Config write succeeds because the
-    // target is plaintext at this point.
     rt.execute_query(&format!("VAULT PUT {secrets}.api_key = 'sk-original-708'"))
         .expect("seed plaintext vault");
     rt.execute_query(&format!(
@@ -315,11 +295,6 @@ fn secret_ref_guard_read_backstop_when_store_contains_chain() {
     ))
     .expect("put depth-1 config secret_ref");
 
-    // Mutate vault out from under the config ref so the store contains a
-    // chain. The write-time guard cannot intervene because the config
-    // write predates the rotation; the resolver-side backstop must catch
-    // it. The resolve query has not run yet, so the result cache cannot
-    // mask the outcome.
     rt.execute_query(&format!(
         r#"VAULT ROTATE {secrets}.api_key = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"deeper"}}"#
     ))
@@ -340,9 +315,6 @@ fn secret_ref_guard_read_backstop_when_store_contains_chain() {
     );
 }
 
-/// `SecretRefGuard` — depth-1 references resolve normally and are not
-/// flagged by the new write or read checks. Regression guard against the
-/// guard tripping on healthy inputs.
 #[test]
 fn secret_ref_guard_allows_depth_one_reference() {
     let _guard = secret_ref_test_lock().lock().unwrap();

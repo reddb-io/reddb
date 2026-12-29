@@ -59,12 +59,8 @@ fn create_slo_descriptor_persists_and_reads_from_catalog() {
     assert_eq!(text(row, "path"), "infra.api.availability");
     assert_eq!(text(row, "metric"), "infra.api.success_ratio");
     assert!((float(row, "target") - 0.999).abs() < f64::EPSILON);
-    // 30 days in ms.
     assert_eq!(integer(row, "window_ms"), 30 * 86_400_000);
 
-    // Durable through checkpoint + reopen — the catalog write goes
-    // through `red.config` so it inherits the same WAL behaviour the
-    // metric descriptor catalog has.
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
         &reopened,
@@ -101,9 +97,6 @@ fn create_slo_descriptor_rejects_unknown_metric() {
 #[test]
 fn create_slo_descriptor_rejects_non_sli_metric() {
     let rt = runtime();
-    // Metric exists but its role is operational, not sli — the SLO
-    // contract is only meaningful over SLI metrics, so this is a hard
-    // error rather than a silent cast.
     exec(
         &rt,
         "CREATE METRIC infra.api.qps TYPE counter ROLE operational",
@@ -173,7 +166,6 @@ fn create_slo_descriptor_rejects_duplicate_path() {
 fn create_slo_descriptor_rejects_invalid_path_shape() {
     let rt = runtime();
     exec(&rt, "CREATE METRIC infra.api.success TYPE ratio ROLE sli");
-    // Single-segment path (no dot) should fail like CREATE METRIC.
     let err = rt
         .execute_query("CREATE SLO availability ON infra.api.success TARGET 0.99 WINDOW 7 DAYS")
         .expect_err("single-segment SLO path should fail")

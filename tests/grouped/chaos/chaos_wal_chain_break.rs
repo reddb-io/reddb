@@ -1,10 +1,3 @@
-//! Chaos test: WAL hash chain corruption (PLAN.md Phase 11.3 / 8 slice).
-//!
-//! Archives three logical WAL segments linked by `prev_hash`, then
-//! tampers segment 2's sidecar so its `prev_hash` no longer matches
-//! segment 1's `sha256`. Restore must fail closed with an error that
-//! names the chain — never silently apply a forged tail.
-
 use reddb::storage::backend::LocalBackend;
 use reddb::storage::wal::{
     archive_change_records, load_wal_segment_manifest, publish_snapshot_manifest,
@@ -35,7 +28,6 @@ fn restore_fails_closed_when_wal_chain_is_broken() {
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(&wal_dir).unwrap();
 
-    // Snapshot at LSN 0.
     let snapshot = snapshot_dir.join("1-100.snapshot");
     RedDB::open(&snapshot).unwrap().flush().unwrap();
     publish_snapshot_manifest(
@@ -53,7 +45,6 @@ fn restore_fails_closed_when_wal_chain_is_broken() {
     )
     .unwrap();
 
-    // Archive 3 segments with a clean chain.
     let wal_prefix = format!("{}/", wal_dir.to_string_lossy());
     let mut prev: Option<String> = None;
     let mut metas = Vec::new();
@@ -71,8 +62,6 @@ fn restore_fails_closed_when_wal_chain_is_broken() {
         metas.push(m);
     }
 
-    // Corrupt segment 2's prev_hash to a random sha that doesn't match
-    // segment 1.
     let mut sidecar2 = load_wal_segment_manifest(&LocalBackend, &metas[1].key)
         .unwrap()
         .expect("segment 2 sidecar");

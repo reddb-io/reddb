@@ -19,11 +19,6 @@ fn metadata_qualification_phase(started: &std::time::Instant, name: &str) {
 }
 
 impl RedDB {
-    /// Physical metadata follows the same WAL and checkpoint boundary as data.
-    /// Legacy sidecars are import sources only, never a publication target.
-    ///
-    /// It holds the definitions of every session, so it never waits for the
-    /// `COMMIT` of one. A definition whose rows are not there yet is allowed.
     pub(crate) fn persist_physical_metadata_record(
         &self,
         metadata: &PhysicalMetadataFile,
@@ -121,8 +116,6 @@ impl RedDB {
         )
     }
 
-    /// Called only after the internal record has reached a successful checkpoint.
-    /// Failed imports and read-only opens must leave the legacy source intact.
     pub(crate) fn remove_imported_metadata_sidecars(
         &self,
         path: &Path,
@@ -149,8 +142,6 @@ impl RedDB {
             return Ok(());
         }
 
-        // Export pruning is only meaningful for persistent mode where we
-        // track file-backed export artifacts in the internal metadata record.
         if self.options.mode == StorageMode::Persistent {
             let Some(_) = self.path() else {
                 return Ok(());
@@ -184,8 +175,6 @@ impl RedDB {
                 })
     }
 
-    /// Whether a read may use this stored row: it has not expired, and the row
-    /// policy that a mask took out of the query admits it.
     pub fn entity_visible_at_read(
         &self,
         collection: &str,
@@ -259,21 +248,6 @@ impl RedDB {
             .is_some_and(|deadline_ms| deadline_ms <= now_ms)
     }
 
-    // ========================================================================
-    // Builder Methods - Create Entities
-    // ========================================================================
-
-    /// Start building a graph node
-    ///
-    /// # Example
-    /// ```rust
-    /// use reddb_server::storage::RedDB;
-    /// let db = RedDB::new();
-    /// let host = db.node("hosts", "Host")
-    ///     .property("ip", "192.168.1.1")
-    ///     .save()?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn node(&self, collection: impl Into<String>, label: impl Into<String>) -> NodeBuilder {
         NodeBuilder::new(
             self.store.clone(),
@@ -284,22 +258,6 @@ impl RedDB {
         .with_runtime(self.runtime.get().cloned())
     }
 
-    /// Start building a graph edge
-    ///
-    /// # Example
-    /// ```rust
-    /// use reddb_server::storage::RedDB;
-    /// let db = RedDB::new();
-    /// let host_a = db.node("hosts", "Host").save()?;
-    /// let host_b = db.node("hosts", "Host").save()?;
-    /// let edge = db.edge("connections", "CONNECTS_TO")
-    ///     .from(host_a)
-    ///     .to(host_b)
-    ///     .weight(0.95)
-    ///     .property("protocol", "TCP")
-    ///     .save()?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn edge(&self, collection: impl Into<String>, label: impl Into<String>) -> EdgeBuilder {
         EdgeBuilder::new(
             self.store.clone(),
@@ -310,38 +268,10 @@ impl RedDB {
         .with_runtime(self.runtime.get().cloned())
     }
 
-    /// Start building a vector entry
-    ///
-    /// # Example
-    /// ```rust
-    /// use reddb_server::storage::RedDB;
-    /// let db = RedDB::new();
-    /// let embedding = vec![0.1, 0.2];
-    /// let vec = db.vector("embeddings")
-    ///     .dense(embedding)
-    ///     .content("Original text content")
-    ///     .metadata("source", "document.pdf")
-    ///     .save()?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn vector(&self, collection: impl Into<String>) -> VectorBuilder {
         VectorBuilder::new(self.store.clone(), self.preprocessors.clone(), collection)
     }
 
-    /// Start building a table row
-    ///
-    /// # Example
-    /// ```rust
-    /// use reddb_types::Value;
-    /// use reddb_server::storage::RedDB;
-    /// let db = RedDB::new();
-    /// let row = db.row("scans", vec![
-    ///     ("timestamp", Value::Timestamp(1_700_000_000)),
-    ///     ("target", Value::text("192.168.1.0/24")),
-    ///     ("findings", Value::Integer(42)),
-    /// ]).save()?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn row(&self, table: impl Into<String>, columns: Vec<(&str, Value)>) -> RowBuilder {
         RowBuilder::new(
             self.store.clone(),
@@ -351,41 +281,10 @@ impl RedDB {
         )
     }
 
-    /// Start building a document
-    ///
-    /// Documents are stored as enriched table rows with a full JSON body
-    /// field and flattened top-level keys for filtering.
-    ///
-    /// # Example
-    /// ```rust
-    /// use reddb_server::json::Value;
-    /// use reddb_server::storage::RedDB;
-    /// let db = RedDB::new();
-    /// let doc = db.doc("articles")
-    ///     .field("title", Value::String("Hello World".into()))
-    ///     .field("views", Value::Integer(42))
-    ///     .metadata("source", "web")
-    ///     .save()?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn doc(&self, collection: impl Into<String>) -> DocumentBuilder {
         DocumentBuilder::new(self.store.clone(), self.preprocessors.clone(), collection)
     }
 
-    /// Start building a key-value pair
-    ///
-    /// KV pairs are stored as table rows with named fields `key` and `value`.
-    ///
-    /// # Example
-    /// ```rust
-    /// use reddb_types::Value;
-    /// use reddb_server::storage::RedDB;
-    /// let db = RedDB::new();
-    /// let id = db.kv("config", "theme", Value::text("dark"))
-    ///     .metadata("updated_by", "admin")
-    ///     .save()?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn kv(
         &self,
         collection: impl Into<String>,
@@ -401,10 +300,6 @@ impl RedDB {
         )
     }
 
-    /// Get a key-value pair by key, returning the value and entity id
-    ///
-    /// Clone only the selected value. Legacy positional rows without an
-    /// indexed key use their collection schema in the borrowed fallback scan.
     pub fn get_kv(&self, collection: &str, key: &str) -> Option<(Value, EntityId)> {
         if UnifiedStore::canonical_collection(collection) == "red.config" {
             let entity = self.store.try_get_config_entity(key).ok().flatten()?;
@@ -466,7 +361,6 @@ impl RedDB {
         found
     }
 
-    /// Delete a key-value pair by key, returning whether it was found and removed
     pub fn delete_kv(
         &self,
         collection: &str,
@@ -481,9 +375,6 @@ impl RedDB {
         Ok(true)
     }
 
-    /// Older allocation fences could publish the new header while all native
-    /// summaries still belonged to the previous generation. Only replay a
-    /// fully proven set of derived pages, never a catalog or WAL publication.
     fn recover_stale_native_summaries(
         &self,
         metadata: &PhysicalMetadataFile,
@@ -507,7 +398,6 @@ impl RedDB {
             return Ok(());
         }
 
-        // Never infer artifact descriptors or ownership from the live rows.
         let Some(state) = self.native_physical_state() else {
             return Ok(());
         };
@@ -569,8 +459,6 @@ impl RedDB {
                 ),
             ),
         ];
-        // Validate the whole set before touching a single page. Distinct
-        // summary magics also reject stale pointers aliasing another role.
         for (id, checksum, data) in &summaries {
             if data.len() > PAGE_SIZE - HEADER_SIZE
                 || file::native_store_page_checksum(data) != *checksum
@@ -593,8 +481,6 @@ impl RedDB {
                 page.update_checksum();
                 pager.restore_read_only_page(id, page)?;
             } else {
-                // Keep the old manifest as the retry signal until all other
-                // images are durable, even if recovery itself is interrupted.
                 if id == header.manifest_page {
                     pager.sync()?;
                 }
@@ -610,9 +496,7 @@ impl RedDB {
     pub(crate) fn with_initialized_metadata(self) -> Result<Self, Box<dyn std::error::Error>> {
         let mut boot_metadata = None;
         if self.options.mode == StorageMode::Persistent {
-            // A damaged authoritative record must never fall back to stale sidecars.
             let internal_metadata = self.load_internal_physical_metadata()?;
-            // Load metadata without persisting (avoids blocking catalog snapshot on boot)
             match self.load_or_bootstrap_physical_metadata(false) {
                 Ok(metadata) => {
                     crate::reserved_fields::validate_physical_metadata_contracts(&metadata)
@@ -637,17 +521,8 @@ impl RedDB {
                     }
                 }
             }
-            // Defer a full catalog rebuild to the first explicit persist_metadata() call.
-            // This avoids the recursive catalog_model_snapshot → physical_metadata loop
-            // that caused stack overflow / 12-second hang on startup.
         }
         self.load_collection_ttl_defaults_from_metadata(boot_metadata.as_ref());
-        // Single-file artifact: collection contracts ride the store's binary
-        // dump, not the metadata sidecar (which is never written in this
-        // profile). Seed the contract cache from that blob so each
-        // collection's declared model survives a restart — otherwise recovery
-        // re-infers the model from the stored entities and a KV collection
-        // comes back as a table.
         if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
             && self.options.storage_profile.packaging
                 == crate::storage::StoragePackaging::SingleFile
@@ -655,29 +530,16 @@ impl RedDB {
         {
             self.seed_contract_cache_from_store_aux()?;
         }
-        // Issue #866 — rehydrate the hypertable chunk spine before the
-        // API opens so chunk routing / pruning / TTL work immediately
-        // after a restart.
         if let Some(metadata) = &boot_metadata {
             self.load_hypertables_from_metadata(metadata);
         }
         self.load_registrations();
-        // Pending deliveries retain their persisted lock deadlines on recovery
-        // (ADR 0020). The lifecycle lazily reclaims expired locks on delivery;
-        // deleting every pending row here would redeliver still-owned work.
         if let Some(metadata) = &boot_metadata {
             self.finish_metadata_publication(metadata);
         }
         Ok(self)
     }
 
-    /// A checkpoint logs its metadata first and then writes the header with
-    /// the data. After a kill in between, the log brings the metadata back and
-    /// the header is one checkpoint behind it. Nothing is lost, but the store
-    /// reports itself as degraded until the next checkpoint, which may never
-    /// come by itself. Write the header again from the metadata. A header
-    /// that is ahead of the metadata stays as it is. A failure is no reason
-    /// not to start: the store then stays degraded, and says so.
     fn finish_metadata_publication(&self, metadata: &PhysicalMetadataFile) {
         if self.options.read_only || !self.paged_mode {
             return;
@@ -733,8 +595,6 @@ impl RedDB {
         if self.options.mode != StorageMode::Persistent || self.options.read_only {
             return Ok(());
         }
-        // Default embedded options can reopen an existing paged file. Its
-        // native headers and index artifacts still require publication.
         if self.is_one_file_without_pages() {
             return Ok(());
         }
@@ -760,9 +620,6 @@ impl RedDB {
             .map(|state| self.physical_index_state_from_native_state(&state, previous.as_ref()))
             .unwrap_or_else(|| self.physical_index_state());
         if let Some(previous) = previous.as_ref() {
-            // Paged contract edits publish the internal record first. Do not
-            // resurrect a dropped collection from the older native registry.
-            // Preserve unrelated orphan descriptors without a removal proof.
             let absent = |name: &str| {
                 !collection_roots.contains_key(name)
                     && !previous
@@ -804,9 +661,6 @@ impl RedDB {
             previous.as_ref(),
         );
         metadata.collection_ttl_defaults_ms = self.collection_ttl_defaults_snapshot();
-        // Issue #866 — persist the hypertable chunk spine (specs +
-        // chunk bounds / routing / TTL) onto the same metadata path as
-        // collection contracts so a restart recovers it identically.
         metadata.hypertables = self.hypertable_registry_snapshot();
         #[cfg(test)]
         metadata_qualification_phase(&qualification_started, "metadata-assembled");
@@ -816,10 +670,6 @@ impl RedDB {
         Ok(())
     }
 
-    /// Add the full-text index of document collections.
-    ///
-    /// A document is stored as a table row, so `physical_index_state` can't
-    /// tell from the rows that a collection holds documents.
     fn list_document_indexes(
         &self,
         contracts: &[crate::physical::CollectionContract],
@@ -873,8 +723,6 @@ impl RedDB {
         Ok(true)
     }
 
-    /// Rebuild the external physical metadata view from the native state published in the
-    /// paged database file.
     pub fn rebuild_physical_metadata_from_native_state(
         &self,
     ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -938,9 +786,6 @@ impl RedDB {
         let _publication = self.store.vault_publication_lock.lock();
         let internal_metadata = match self.load_internal_physical_metadata()? {
             Some(metadata) => {
-                // The internal document is authoritative. Only load all native
-                // summaries when their header proves a newer publication needs
-                // reconciliation; ordinary catalog reads need no artifact I/O.
                 if !Self::native_header_is_ahead(self.store.physical_file_header(), &metadata) {
                     return Ok(metadata);
                 }
@@ -982,12 +827,6 @@ impl RedDB {
                 let Some(native_state) = native_state else {
                     return Err(err.into());
                 };
-                // Summary-free paged files predate native registry/catalog/recovery
-                // publication. Their catalog sequence can legitimately advance during
-                // an in-place identity migration, so sequence zero is not a format
-                // discriminator. Admit only the exact legacy shape: every summary
-                // pointer and checksum is zero. A non-zero unreadable pointer remains a
-                // partial/corrupt publication and must fail closed.
                 if !Self::native_state_is_summary_free_legacy(&native_state)
                     && !Self::native_state_is_bootstrap_complete(&native_state)
                 {
@@ -1706,12 +1545,6 @@ impl RedDB {
             return Err("database path is not available".into());
         };
 
-        // #2376: the metadata sidecar and the native header pages are
-        // published read-modify-write. Two unserialised publishers lost each
-        // other's collection contracts and double-freed the header pages
-        // (a freed page came back as a B-tree page). Every publisher takes
-        // the store's reentrant publication lock, which `persist()` already
-        // takes, so this adds no lock-order edge.
         let _publication = self.store.vault_publication_lock.lock();
         let one_file = self.is_one_file_without_pages();
         let mut metadata = match one_file {
@@ -1719,7 +1552,6 @@ impl RedDB {
             false => self.load_or_bootstrap_physical_metadata(true)?,
         };
 
-        // One file without pages keeps no list of tables and indexes here.
         if !one_file {
             if metadata.indexes.is_empty() {
                 metadata.indexes = self
@@ -1737,8 +1569,6 @@ impl RedDB {
         Ok(result)
     }
 
-    /// A new database of a client library. Its definitions of tables are in
-    /// another record, and no checkpoint writes this one.
     fn is_one_file_without_pages(&self) -> bool {
         let profile = &self.options.storage_profile;
         !self.paged_mode
@@ -1746,7 +1576,6 @@ impl RedDB {
             && profile.packaging == crate::storage::StoragePackaging::SingleFile
     }
 
-    /// Begins the record if this is the first definition that needs it.
     fn metadata_of_one_file(&self) -> Result<PhysicalMetadataFile, Box<dyn std::error::Error>> {
         if self.load_internal_physical_metadata()?.is_some()
             || self.has_legacy_metadata_sidecars()?
@@ -1822,8 +1651,6 @@ impl RedDB {
         let (collection_roots_page, collection_roots_checksum) = self
             .store
             .write_native_collection_roots(&metadata.superblock.collection_roots, existing_page)?;
-        // Build payload artifacts once, on the publication path. Observers use
-        // the persisted summaries instead of rebuilding search indexes.
         let build = self.native_vector_artifact_records()?;
         let vector_artifact_records = build.records;
         let mut metadata = metadata.clone();
@@ -1926,9 +1753,6 @@ impl RedDB {
             publish_record()?;
         }
         self.store.update_physical_file_header(header)?;
-        // The checkpoint caller holds the publication fence until persist()
-        // seals the data roots and syncs this header. Detached blob pages need
-        // the earlier durable header before they can enter reclamation.
         if !will_flush_registry {
             return Ok(());
         }
@@ -1983,7 +1807,6 @@ fn current_unix_ms() -> u64 {
 
 #[cfg(test)]
 thread_local! {
-    /// The next start fails to write the header that a kill left behind.
     static FAIL_HEADER_AT_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1991,8 +1814,6 @@ thread_local! {
 mod catalog_observation_tests {
     use super::*;
 
-    /// B-1056. The start repairs a header that is one checkpoint behind. If it
-    /// cannot write it, the database opens all the same.
     #[test]
     #[cfg(unix)]
     fn a_start_goes_on_when_it_cannot_write_the_header_again() {
@@ -2053,8 +1874,6 @@ mod catalog_observation_tests {
         assert_eq!(rows(&repaired), 3);
     }
 
-    /// The version that wrote a database must still open it after this version
-    /// refused it, also when a kill left changes only in the log.
     #[test]
     #[cfg(unix)]
     fn unreadable_collection_models_are_refused_before_recovery_writes() {
@@ -2125,12 +1944,10 @@ mod catalog_observation_tests {
             assert!(model != "mixed" || error.contains("odd"), "{error}");
             let after = files(killed.path());
             for (name, bytes) in &before {
-                // Names the pages to load first. It holds no data.
                 if name.to_string_lossy().ends_with(".warmup") {
                     continue;
                 }
                 let after = after.get(name).expect("a file is gone");
-                // An older version skips the mark that a start adds.
                 let same = if name.to_string_lossy().contains("wal") {
                     use crate::storage::wal::reader::log_up_to_its_last_record;
                     log_up_to_its_last_record(after) == log_up_to_its_last_record(bytes)
@@ -2148,7 +1965,6 @@ mod catalog_observation_tests {
         use reddb_file::VfsFile;
         use std::fs;
 
-        // Windows excludes a second handle while the pager holds the file lock.
         let disk_image = |store: &crate::storage::UnifiedStore| {
             store
                 .pager()
@@ -2199,8 +2015,6 @@ mod catalog_observation_tests {
             let start = id as usize * PAGE_SIZE;
             start..start + PAGE_SIZE
         };
-        // Reproduce the leaked header with the previous, checksummed images.
-        // Also retry a crash after all but the last repair write.
         for stale in [&pages[..], &pages[5..]] {
             let copy = directory.path().join(format!("crash-{}.rdb", stale.len()));
             let mut image = current.clone();
@@ -2225,7 +2039,6 @@ mod catalog_observation_tests {
             }
         }
 
-        // A mismatch in the final checksum must prevent even the first repair.
         let mut inconsistent = header;
         inconsistent.manifest_checksum ^= 1;
         store.update_physical_file_header(inconsistent).unwrap();
@@ -2346,8 +2159,6 @@ mod catalog_observation_tests {
                 .expect("retained row");
             runtime.checkpoint().expect("initial checkpoint");
         }
-        // Managed legacy files also reopen with the default embedded options.
-        // That path edits contracts without rebuilding every native artifact.
         let options = RedDBOptions::persistent(&path).with_memory_budget(64 * 1024 * 1024);
         {
             let runtime =
@@ -2357,7 +2168,6 @@ mod catalog_observation_tests {
                 runtime.db().options().storage_profile.deploy_profile,
                 crate::storage::DeployProfile::Embedded
             );
-            // Exercise both distinct names and recreation after a removal proof.
             for cycle in 0..6 {
                 let table = format!("discarded_source_{}", cycle % 4);
                 runtime
@@ -2394,8 +2204,6 @@ mod catalog_observation_tests {
                     }));
                 }
                 if cycle == 0 {
-                    // Model the consistent sidecar/native pair left by an older
-                    // writer. Its final Remove event is a durable removal proof.
                     let ghost = before
                         .indexes
                         .iter()
@@ -2550,8 +2358,6 @@ mod catalog_observation_tests {
             "catalog reconciliation must not reread artifact pages per index"
         );
 
-        // An undecodable artifact directory must retain the existing fallback,
-        // not reuse the successful observation from the preceding call.
         let page_id = native.header.vector_artifact_page;
         let mut page = pager.read_page(page_id).expect("artifact directory");
         page.as_bytes_mut()[crate::storage::engine::HEADER_SIZE..].fill(0);

@@ -191,13 +191,11 @@ pub fn read_string<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a str, Deco
     std::str::from_utf8(data).map_err(|_| DecodeError("invalid utf8"))
 }
 
-/// Write f64 as little-endian bytes
 #[inline]
 pub fn write_f64(buf: &mut Vec<u8>, value: f64) {
     buf.extend_from_slice(&value.to_le_bytes());
 }
 
-/// Read f64 from little-endian bytes
 #[inline]
 pub fn read_f64(bytes: &[u8], pos: &mut usize) -> Result<f64, DecodeError> {
     if *pos + 8 > bytes.len() {
@@ -209,13 +207,11 @@ pub fn read_f64(bytes: &[u8], pos: &mut usize) -> Result<f64, DecodeError> {
     Ok(f64::from_le_bytes(arr))
 }
 
-/// Write f32 as little-endian bytes
 #[inline]
 pub fn write_f32(buf: &mut Vec<u8>, value: f32) {
     buf.extend_from_slice(&value.to_le_bytes());
 }
 
-/// Read f32 from little-endian bytes
 #[inline]
 pub fn read_f32(bytes: &[u8], pos: &mut usize) -> Result<f32, DecodeError> {
     if *pos + 4 > bytes.len() {
@@ -230,8 +226,6 @@ pub fn read_f32(bytes: &[u8], pos: &mut usize) -> Result<f32, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ==================== VarInt Tests ====================
 
     #[test]
     fn test_varu32_single_byte() {
@@ -351,20 +345,17 @@ mod tests {
 
     #[test]
     fn test_varu32_eof() {
-        let buf = vec![0x80]; // Continuation bit set but no next byte
+        let buf = vec![0x80];
         let mut pos = 0;
         assert!(read_varu32(&buf, &mut pos).is_err());
     }
 
     #[test]
     fn test_varu32_overflow() {
-        // More than 5 bytes with continuation bits
         let buf = vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
         let mut pos = 0;
         assert!(read_varu32(&buf, &mut pos).is_err());
     }
-
-    // ==================== IP Address Tests ====================
 
     #[test]
     fn test_ip_key_ipv4() {
@@ -399,8 +390,8 @@ mod tests {
         let mut buf = Vec::new();
         write_ip(&mut buf, &addr);
 
-        assert_eq!(buf.len(), 5); // 1 tag + 4 octets
-        assert_eq!(buf[0], 0); // IPv4 tag
+        assert_eq!(buf.len(), 5);
+        assert_eq!(buf[0], 0);
 
         let mut pos = 0;
         let decoded = read_ip(&buf, &mut pos).unwrap();
@@ -413,8 +404,8 @@ mod tests {
         let mut buf = Vec::new();
         write_ip(&mut buf, &addr);
 
-        assert_eq!(buf.len(), 17); // 1 tag + 16 octets
-        assert_eq!(buf[0], 1); // IPv6 tag
+        assert_eq!(buf.len(), 17);
+        assert_eq!(buf[0], 1);
 
         let mut pos = 0;
         let decoded = read_ip(&buf, &mut pos).unwrap();
@@ -423,26 +414,24 @@ mod tests {
 
     #[test]
     fn test_read_ip_invalid_tag() {
-        let buf = vec![2, 0, 0, 0, 0]; // Invalid tag
+        let buf = vec![2, 0, 0, 0, 0];
         let mut pos = 0;
         assert!(read_ip(&buf, &mut pos).is_err());
     }
 
     #[test]
     fn test_read_ip_truncated_v4() {
-        let buf = vec![0, 192, 168]; // Only 2 octets
+        let buf = vec![0, 192, 168];
         let mut pos = 0;
         assert!(read_ip(&buf, &mut pos).is_err());
     }
 
     #[test]
     fn test_read_ip_truncated_v6() {
-        let buf = vec![1, 0, 0, 0, 0, 0, 0, 0, 0]; // Only 8 octets
+        let buf = vec![1, 0, 0, 0, 0, 0, 0, 0, 0];
         let mut pos = 0;
         assert!(read_ip(&buf, &mut pos).is_err());
     }
-
-    // ==================== Bytes/String Tests ====================
 
     #[test]
     fn test_write_read_bytes_empty() {
@@ -491,7 +480,7 @@ mod tests {
     fn test_read_string_invalid_utf8() {
         let mut buf = Vec::new();
         write_varu32(&mut buf, 3);
-        buf.extend_from_slice(&[0xFF, 0xFE, 0xFD]); // Invalid UTF-8
+        buf.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
 
         let mut pos = 0;
         assert!(read_string(&buf, &mut pos).is_err());
@@ -500,26 +489,22 @@ mod tests {
     #[test]
     fn test_read_bytes_truncated() {
         let mut buf = Vec::new();
-        write_varu32(&mut buf, 100); // Says 100 bytes follow
-        buf.extend_from_slice(&[1, 2, 3]); // Only 3 bytes
+        write_varu32(&mut buf, 100);
+        buf.extend_from_slice(&[1, 2, 3]);
 
         let mut pos = 0;
         assert!(read_bytes(&buf, &mut pos).is_err());
     }
 
-    // ==================== Multiple Values Tests ====================
-
     #[test]
     fn test_multiple_values_sequential() {
         let mut buf = Vec::new();
 
-        // Write multiple values
         write_varu32(&mut buf, 42);
         write_ip(&mut buf, &IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         write_string(&mut buf, "test");
         write_vari32(&mut buf, -100);
 
-        // Read them back
         let mut pos = 0;
         assert_eq!(read_varu32(&buf, &mut pos).unwrap(), 42);
         assert_eq!(
@@ -528,7 +513,7 @@ mod tests {
         );
         assert_eq!(read_string(&buf, &mut pos).unwrap(), "test");
         assert_eq!(read_vari32(&buf, &mut pos).unwrap(), -100);
-        assert_eq!(pos, buf.len()); // Should have consumed everything
+        assert_eq!(pos, buf.len());
     }
 
     #[test]

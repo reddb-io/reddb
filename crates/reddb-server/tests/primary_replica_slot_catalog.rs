@@ -14,8 +14,6 @@ const SLOT_CRASH_CHILD_ENV: &str = "REDDB_PRIMARY_REPLICA_SLOT_RUNTIME_CRASH_CHI
 const SLOT_CRASH_DATA_PATH_ENV: &str = "REDDB_PRIMARY_REPLICA_SLOT_RUNTIME_CRASH_DATA_PATH";
 const PRIMARY_REPLICA_CRASH_ENV: &str = "REDDB_PRIMARY_REPLICA_CRASH_AT";
 
-/// Auto-cleaning data path: holds the [`tempfile::TempDir`] guard so the temp
-/// directory and all WAL/sidecar artifacts are removed on drop (incl. panic).
 struct TempDataPath {
     _dir: tempfile::TempDir,
     path: PathBuf,
@@ -489,8 +487,6 @@ fn primary_runtime_writes_redwal_to_promoted_timeline() {
     runtime
         .record_failover_timeline_promotion("replica-a", runtime.primary_logical_head_lsn())
         .expect("record promotion timeline");
-    // A primary keeps its timeline while it runs. A promoted node starts as
-    // primary after the new timeline is stored.
     drop(runtime);
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
@@ -652,8 +648,6 @@ fn runtime_prunes_primary_replica_redwal_segments_after_replica_ack() {
     let plan = runtime
         .primary_replica_file_plan()
         .expect("primary-replica file plan");
-    // A primary sends its access rules when it opens, so its first segment
-    // already holds that record.
     let opened = runtime.primary_logical_head_lsn();
     let mut segment_bytes = Vec::new();
     for index in 0..=18 {

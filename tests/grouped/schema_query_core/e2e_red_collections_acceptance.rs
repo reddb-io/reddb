@@ -1,9 +1,3 @@
-//! Issue #244 acceptance tests for `red.collections`.
-//!
-//! These are intentionally written against public execution surfaces only.
-//! They may fail on this branch until the parser/runtime workers land the
-//! `red.collections` implementation and `SHOW COLLECTIONS` parser support.
-
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -30,14 +24,10 @@ const COLLECTION_COLUMNS: [&str; 19] = [
     "queue_mode",
     "dimension",
     "metric",
-    // Timeseries session columns (#576). `red.*` is additive-only per
-    // ADR 0011, so these trail the original #244 surface rather than
-    // replacing it.
     "session_key",
     "session_gap_ms",
     "description",
     "description_generated",
-    // ADR 0087 — model-scoped profile and active composable traits.
     "profile",
     "traits",
 ];

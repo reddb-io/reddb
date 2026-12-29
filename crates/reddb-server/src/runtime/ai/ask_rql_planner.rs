@@ -1,51 +1,27 @@
-//! Read-only RQL candidate validation for the planner-first ASK path.
-//!
-//! The deterministic `ASK ... AS RQL` planner and its LLM inference variant
-//! were removed in the ADR 0068 clean break (#1751): auto-execution of
-//! read-only candidates is now the default and the planner-first path
-//! ([`super::ask_planner`]) owns candidate generation. What survives here is
-//! the shared seam that path depends on — re-validate a candidate RQL string
-//! through the production parser and classify it read-only vs mutating so a
-//! mutating candidate is never auto-executed.
-
 use crate::api::{RedDBError, RedDBResult};
 use reddb_rql::ast::QueryExpr;
 
-/// Read-only vs mutating classification of a parser-validated candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateDisposition {
-    /// The candidate only reads (SELECT / MATCH / vector / search / …) and
-    /// may be auto-executed.
     ReadOnly,
-    /// The candidate writes, drops, alters, or otherwise mutates state and
-    /// is refused for auto-execution under any flag.
     Mutating,
 }
 
-/// A model-generated RQL candidate that has passed the production parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedCandidate {
-    /// The candidate RQL, trimmed, exactly as it parsed.
     pub rql: String,
-    /// Whether the candidate is read-only or mutating.
     pub disposition: CandidateDisposition,
-    /// Canonical statement-type label for the candidate.
     pub statement_type: &'static str,
 }
 
 impl ValidatedCandidate {
-    /// True when the candidate is safe to auto-execute.
     pub fn is_read_only(&self) -> bool {
         matches!(self.disposition, CandidateDisposition::ReadOnly)
     }
 }
 
-/// Re-validate a model-generated RQL candidate through the production
-/// parser and classify it read-only vs mutating. An invalid candidate
-/// surfaces an error and is never returned for execution.
 pub fn validate_candidate(rql: &str) -> RedDBResult<ValidatedCandidate> {
     let trimmed = rql.trim();
-    // A model can terminate its single SQL statement like an interactive client.
     let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
     if trimmed.is_empty() {
         return Err(RedDBError::Query(
@@ -65,10 +41,6 @@ pub fn validate_candidate(rql: &str) -> RedDBResult<ValidatedCandidate> {
     })
 }
 
-/// Classify a parsed query as read-only or mutating. The read-only set is
-/// an explicit allowlist; anything not on it (writes, DDL, migrations,
-/// maintenance, unknown future variants) is treated as mutating so it is
-/// never auto-executed.
 fn classify(query: &QueryExpr) -> (CandidateDisposition, &'static str) {
     use CandidateDisposition::{Mutating, ReadOnly};
     match query {
@@ -87,9 +59,6 @@ fn classify(query: &QueryExpr) -> (CandidateDisposition, &'static str) {
         QueryExpr::Update(_) => (Mutating, "update"),
         QueryExpr::Delete(_) => (Mutating, "delete"),
         QueryExpr::Truncate(_) => (Mutating, "truncate"),
-        // Common DDL / streaming statements get distinct kind labels so the
-        // how-to suggestion envelope and its audit row record what was
-        // proposed. They remain `Mutating` — kept advisory, never executed.
         QueryExpr::CreateTable(_) => (Mutating, "create_table"),
         QueryExpr::CreateCollection(_) => (Mutating, "create_collection"),
         QueryExpr::CreateQueue(_) => (Mutating, "create_queue"),

@@ -1,51 +1,3 @@
-//! A minimal durable-I/O abstraction (DST Fatia, #1355).
-//!
-//! [`SimVfs`] implements [`reddb_file::Vfs`] with an in-memory, seed-driven,
-//! fault-injecting backend that is fast and OS-portable for exhaustive fault
-//! enumeration. The durable-I/O contract and its production [`reddb_file::StdVfs`]
-//! implementation live with the product write paths in `reddb-file`.
-//!
-//! # Fault model ([`SimVfs`])
-//!
-//! Every fault decision is derived from the construction seed, so any discovered
-//! failure reproduces exactly:
-//!
-//! * **Torn writes** — on a power-cut, unsynced writes survive only as the
-//!   longest in-order prefix, with the boundary write possibly torn to a byte
-//!   prefix. A `sync_all` is the only thing that makes a write durable, and the
-//!   independent per-file tearing also models cross-file write reordering.
-//! * **Dropped / reordered `fsync`** — a `sync_all` may fail with `EIO`: the
-//!   flush was dropped, or an unsafe reordering left it incomplete, so
-//!   durability did not happen and a correct writer must stop rather than
-//!   advance its frontier. (Modeled as a loud failure, matching the
-//!   `LD_PRELOAD` shim, so a follower artifact never becomes durable ahead of
-//!   the WAL.)
-//! * **`ENOSPC`** — a `write` may fail with a storage-full error before applying
-//!   any bytes, which a correct writer propagates without advancing its
-//!   frontier.
-//! * **Partial rename** — a `rename` may revert (the directory entry never
-//!   became durable, so the old target survives) or leave a torn target when
-//!   the source was not fully durable. A `sync_dir` after the rename is what
-//!   makes it durable.
-//!
-//! # Named fault classes (#1959, ADR 0074 §1)
-//!
-//! On top of the families above, [`SimVfs`] applies the four modeled storage
-//! fault classes — [`FaultClass::TornWrite`], [`FaultClass::MisdirectedWrite`],
-//! [`FaultClass::BitRot`] and [`FaultClass::LostWrite`] — each armed by name at
-//! its own ppm through [`SimFaultConfig`], each off by default, and each
-//! composing freely with the crash/delay knobs. Write-side classes are rolled on
-//! every `write_all`; `bit_rot` is rolled on the read side ([`VfsFile::read`]
-//! and [`SimVfs::crash_image`], the recovery reader's read) so the original
-//! write path is untouched.
-//!
-//! Every applied injection is appended to the device's [`fault log`](SimVfs::fault_log)
-//! — class, target file, offset, length — and mirrored into the campaign's
-//! [`SimulationContext`](reddb_file::SimulationContext) log when one is
-//! installed. Exactly as with the crash knobs, an installed simulation context
-//! takes over the coin flips (and their probabilities) so `buggify!`-driven
-//! campaigns stay on the seed's single decision stream.
-
 use crate::prng::SplitMix64;
 use reddb_file::dst::{self, FaultClass, FaultDecision, FaultRecord};
 use reddb_file::{OpenMode, Vfs, VfsDirEntry, VfsFile};
@@ -57,48 +9,22 @@ use std::sync::{Arc, Mutex};
 const TURBO_CRASH_INJECT_ENV: &str = "REDDB_TURBO_CRASH_AT";
 const PPM_DENOMINATOR: u64 = 1_000_000;
 
-// --------------------------------------------------------------------------
-// SimVfs — in-memory, seed-driven, fault-injecting backend (test only).
-// --------------------------------------------------------------------------
-
-/// Probabilities (in parts-per-million) and toggles for the fault families.
-/// A `ppm` of `0` disables that fault; `1_000_000` always fires it.
 #[derive(Debug, Clone, Copy)]
 pub struct SimFaultConfig {
-    /// A `write` fails with `ENOSPC` before applying any bytes.
     pub enospc_ppm: u64,
-    /// A `sync_all` fails (`EIO`): the fsync was dropped, so durability did not
-    /// complete and the writer must stop instead of advancing its frontier.
     pub drop_fsync_ppm: u64,
-    /// A `sync_all` fails (`EIO`): an unsafe reordering left the flush
-    /// incomplete at fsync time, so durability did not complete.
     pub reorder_fsync_ppm: u64,
-    /// A `rename` does not become durable (reverts to the old target on crash).
     pub revert_rename_ppm: u64,
-    /// A `rename` leaves a torn (byte-prefix) target on crash.
     pub torn_rename_ppm: u64,
-    /// ADR 0074 §1 `torn_write`: a `write` persists only a prefix of its buffer,
-    /// cut at a simulated sector boundary, then reports the full length.
     pub torn_write_ppm: u64,
-    /// Whether a fired `torn_write` also cuts power instead of reporting the
-    /// full length — the campaign's choice between the two modeled outcomes.
     pub torn_write_crashes: bool,
-    /// ADR 0074 §1 `misdirected_write`: a `write` persists the correct bytes at
-    /// a wrong (seed-derived) offset and reports success.
     pub misdirected_write_ppm: u64,
-    /// ADR 0074 §1 `bit_rot`: stored bytes come back with a flipped bit on a
-    /// later read. Rolled on the read side, so the write path is untouched.
     pub bit_rot_ppm: u64,
-    /// ADR 0074 §1 `lost_write`: the `write` is dropped entirely while success
-    /// is reported.
     pub lost_write_ppm: u64,
-    /// Force a power-cut after this many durability syscalls (`None` = run to
-    /// completion). A power-cut torns the unsynced tail of every file.
     pub power_cut_after: Option<u64>,
 }
 
 impl SimFaultConfig {
-    /// No faults: a faithful in-memory mirror of [`reddb_file::StdVfs`].
     pub fn none() -> Self {
         Self {
             enospc_ppm: 0,
@@ -115,7 +41,6 @@ impl SimFaultConfig {
         }
     }
 
-    /// Arm one named fault class at `ppm`, leaving every other knob alone.
     #[must_use]
     pub fn with_fault_class(mut self, class: FaultClass, ppm: u64) -> Self {
         match class {
@@ -127,7 +52,6 @@ impl SimFaultConfig {
         self
     }
 
-    /// The probability armed for `class`.
     pub fn fault_ppm(&self, class: FaultClass) -> u64 {
         match class {
             FaultClass::TornWrite => self.torn_write_ppm,
@@ -138,17 +62,12 @@ impl SimFaultConfig {
     }
 }
 
-/// The error returned by [`SimVfs`] once a power-cut has been triggered: every
-/// subsequent durable call fails, just as a killed process can do no more I/O.
 pub const POWER_CUT_MESSAGE: &str = "simulated power-cut: device gone";
 
 #[derive(Debug, Clone, Default)]
 struct SimFile {
-    /// Bytes guaranteed to survive a crash (promoted by an honored `sync_all`).
     durable: Vec<u8>,
-    /// Bytes as the writer currently sees them.
     live: Vec<u8>,
-    /// Writes applied since the last honored `sync_all`, in order: `(offset, bytes)`.
     dirty: Vec<(usize, Vec<u8>)>,
 }
 
@@ -157,11 +76,8 @@ struct SimState {
     files: HashMap<PathBuf, SimFile>,
     rng: SplitMix64,
     cfg: SimFaultConfig,
-    /// Durability syscalls (`write` / `sync_all` / `rename` / `sync_dir`) so far.
     syscalls: u64,
-    /// Set once a power-cut fires; all further durable calls fail.
     crashed: bool,
-    /// Every named-fault-class injection applied to this device, in order.
     fault_log: Vec<FaultRecord>,
 }
 
@@ -173,13 +89,6 @@ impl SimState {
         ppm != 0 && self.rng.below(PPM_DENOMINATOR) < ppm
     }
 
-    /// Roll the coin for one named fault class over `[offset, offset + length)`.
-    ///
-    /// An installed [`SimulationContext`](reddb_file::SimulationContext) owns the
-    /// decision (and the probability), mirroring how `fires` defers the crash
-    /// knobs; otherwise the device rolls its own seeded coin against
-    /// [`SimFaultConfig`]. Both paths derive the fault's parameters through the
-    /// same [`dst::derive_fault`], so a class behaves identically either way.
     fn roll(&mut self, class: FaultClass, offset: u64, length: u64) -> Option<FaultDecision> {
         if length == 0 {
             return None;
@@ -197,17 +106,12 @@ impl SimState {
         }))
     }
 
-    /// Log an injection the device actually applied. When several classes fire on
-    /// one call only the applied one is recorded, so the log names exactly the
-    /// durable bytes that were touched.
     fn record(&mut self, path: &Path, offset: u64, length: u64, decision: FaultDecision) {
         let record = FaultRecord::new(path.display().to_string(), offset, length, decision);
         dst::record_fault(record.clone());
         self.fault_log.push(record);
     }
 
-    /// Charge one durability syscall and trip the power-cut once the budget is
-    /// reached. Returns an error if the device is (now) gone.
     fn charge(&mut self) -> io::Result<()> {
         if self.crashed {
             return Err(power_cut_error());
@@ -222,12 +126,6 @@ impl SimState {
         Ok(())
     }
 
-    /// Collapse every file to its post-crash durable image (torn unsynced tail)
-    /// and mark the device gone.
-    ///
-    /// Files are torn in path order: each one draws from the seeded stream, so
-    /// hash iteration order would otherwise make the crash image differ between
-    /// two runs of the same seed.
     fn trip_power_cut(&mut self) {
         let mut paths: Vec<PathBuf> = self.files.keys().cloned().collect();
         paths.sort();
@@ -245,18 +143,13 @@ impl SimState {
     }
 }
 
-/// Reconstruct one file's post-crash durable image: start from the last durable
-/// snapshot and replay the dirty writes in order, keeping the longest prefix and
-/// possibly tearing the boundary write to a byte prefix.
 fn crash_image(file: &SimFile, rng: &mut SplitMix64) -> Vec<u8> {
     let mut image = file.durable.clone();
     let total = file.dirty.len() as u64;
-    // How many dirty writes reached the platter fully (0..=total).
     let survived = as_usize(rng.below(total + 1));
     for (offset, bytes) in file.dirty.iter().take(survived) {
         apply_write(&mut image, *offset, bytes);
     }
-    // The next write (if any) may be torn to a byte prefix.
     if let Some((offset, bytes)) = file.dirty.get(survived) {
         let keep = as_usize(rng.below(bytes.len() as u64 + 1));
         apply_write(&mut image, *offset, &bytes[..keep]);
@@ -264,12 +157,10 @@ fn crash_image(file: &SimFile, rng: &mut SplitMix64) -> Vec<u8> {
     image
 }
 
-/// Saturating `u64` → `usize` (test tooling never addresses past `usize::MAX`).
 fn as_usize(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
-/// Overwrite `image[offset..offset + bytes.len()]`, zero-extending as needed.
 fn apply_write(image: &mut Vec<u8>, offset: usize, bytes: &[u8]) {
     let end = offset + bytes.len();
     if image.len() < end {
@@ -278,13 +169,6 @@ fn apply_write(image: &mut Vec<u8>, offset: usize, bytes: &[u8]) {
     image[offset..end].copy_from_slice(bytes);
 }
 
-/// Apply read-side [`FaultClass::BitRot`] to bytes leaving the device: roll the
-/// class over the served region and, if it fires, flip the chosen bit in the
-/// caller's copy. The stored image is never touched — the corruption is
-/// *observed* on read, exactly as a rotted sector is.
-///
-/// `base` is the absolute file offset the buffer starts at, so the logged offset
-/// names a real durable location.
 fn rot_bits(state: &mut SimState, path: &Path, base: u64, bytes: &mut [u8]) {
     if bytes.is_empty() {
         return;
@@ -308,32 +192,24 @@ fn power_cut_error() -> io::Error {
 }
 
 fn enospc_error() -> io::Error {
-    // `ErrorKind::StorageFull` is unstable; use the raw ENOSPC errno so callers
-    // see a real out-of-space error.
     io::Error::from_raw_os_error(28)
 }
 
 fn fsync_failed_error() -> io::Error {
-    // A dropped / unsafely-reordered fsync did not durably complete. Surface it
-    // as EIO, the same loud failure the `LD_PRELOAD` shim raises on fsync.
     io::Error::from_raw_os_error(5)
 }
 
-/// An in-memory, seed-driven, fault-injecting [`Vfs`]. Cheap to clone — clones
-/// share the same simulated device.
 #[derive(Debug, Clone)]
 pub struct SimVfs {
     state: Arc<Mutex<SimState>>,
 }
 
 impl SimVfs {
-    /// Build a backend seeded by `seed` with the given fault config.
     pub fn new(seed: u64, cfg: SimFaultConfig) -> Self {
         Self {
             state: Arc::new(Mutex::new(SimState {
                 files: HashMap::new(),
-                // Distinct sub-stream from the workload's own PRNG.
-                rng: SplitMix64::new(seed ^ 0x5346_5F46_4C54_5354), // "SF_FLTST"
+                rng: SplitMix64::new(seed ^ 0x5346_5F46_4C54_5354),
                 cfg,
                 syscalls: 0,
                 crashed: false,
@@ -342,13 +218,10 @@ impl SimVfs {
         }
     }
 
-    /// Every named-fault-class injection applied to this device, in order — the
-    /// campaign's machine-readable fault log (class, file, offset, length).
     pub fn fault_log(&self) -> Vec<FaultRecord> {
         self.lock().fault_log.clone()
     }
 
-    /// The fault log as newline-terminated `key=value` lines.
     pub fn fault_log_lines(&self) -> String {
         self.fault_log()
             .iter()
@@ -356,7 +229,6 @@ impl SimVfs {
             .collect()
     }
 
-    /// Trigger a power-cut now (torns every unsynced tail). Idempotent.
     pub fn power_cut(&self) {
         let mut state = self.lock();
         if !state.crashed {
@@ -364,25 +236,14 @@ impl SimVfs {
         }
     }
 
-    /// Whether a power-cut has fired.
     pub fn is_crashed(&self) -> bool {
         self.lock().crashed
     }
 
-    /// Number of durability syscalls charged so far.
     pub fn syscalls(&self) -> u64 {
         self.lock().syscalls
     }
 
-    /// Snapshot every file's post-crash durable image. If no power-cut has
-    /// fired, this is the current durable state; otherwise it is the torn image
-    /// left by the crash. Use this to materialize the device for the oracle.
-    ///
-    /// This is the recovery reader's read of the device, so it is where
-    /// [`FaultClass::BitRot`] surfaces: the stored bytes are handed back with a
-    /// flipped bit while the device itself keeps what the write path put there.
-    /// Files are visited in path order so the seeded fault schedule does not
-    /// depend on hash iteration order.
     pub fn crash_image(&self) -> HashMap<PathBuf, Vec<u8>> {
         let mut state = self.lock();
         let crashed = state.crashed;
@@ -394,8 +255,6 @@ impl SimVfs {
             let image = if crashed {
                 state.files.get(&path).map(|f| f.durable.clone())
             } else {
-                // Compute a torn image without mutating state, so callers can
-                // both inspect and keep simulating.
                 let SimState { files, rng, .. } = &mut *state;
                 files.get(&path).map(|file| crash_image(file, rng))
             };
@@ -410,8 +269,6 @@ impl SimVfs {
         images.into_iter().collect()
     }
 
-    /// Materialize the post-crash device into a real directory so the
-    /// `Path`-based recovery oracle can run against it.
     pub fn materialize(&self, dir: &Path) -> io::Result<()> {
         for (path, bytes) in self.crash_image() {
             let name = path
@@ -427,7 +284,6 @@ impl SimVfs {
     }
 }
 
-/// A handle to one [`SimVfs`] file. Writes mutate the shared device.
 #[derive(Debug)]
 pub struct SimFileHandle {
     state: Arc<Mutex<SimState>>,
@@ -472,15 +328,6 @@ impl VfsFile for SimFileHandle {
         Ok(())
     }
 
-    /// Apply one write, subject to `ENOSPC` and the three write-side named fault
-    /// classes.
-    ///
-    /// All three classes are rolled on every call, in a fixed order, so the seed
-    /// stream never depends on which of them fired. When more than one fires the
-    /// most destructive wins: a `lost_write` persists nothing, so it subsumes a
-    /// misdirected or torn one; a `misdirected_write` moves the whole buffer, so
-    /// it subsumes a tear of the buffer at its requested offset. Only the applied
-    /// class reaches the fault log.
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         let mut state = self.lock();
         state.charge()?;
@@ -498,8 +345,6 @@ impl VfsFile for SimFileHandle {
         let misdirected = state.roll(FaultClass::MisdirectedWrite, offset, length);
         let torn = state.roll(FaultClass::TornWrite, offset, length);
 
-        // The writer is told the full buffer landed in every one of these cases;
-        // only the durable bytes differ. The cursor therefore always advances.
         let (target, persisted, decision) = match (lost, misdirected, torn) {
             (Some(decision), _, _) => (offset, 0, Some(decision)),
             (_, Some(decision @ FaultDecision::MisdirectedWrite { actual_offset }), _) => {
@@ -522,7 +367,6 @@ impl VfsFile for SimFileHandle {
             state.record(&self.path, offset, length, decision);
         }
 
-        // A torn write may also take the power with it, per campaign choice.
         let crashing_tear = state.cfg.torn_write_crashes
             && matches!(decision, Some(FaultDecision::TornWrite { .. }));
         if crashing_tear {
@@ -535,9 +379,6 @@ impl VfsFile for SimFileHandle {
         Ok(())
     }
 
-    /// Read at the cursor. Bytes leaving the device pass through read-side
-    /// [`FaultClass::BitRot`], so a rotted sector is observed here rather than
-    /// having been written wrong.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut state = self.lock();
         let file = state
@@ -576,14 +417,6 @@ impl VfsFile for SimFileHandle {
     fn sync_all(&self) -> io::Result<()> {
         let mut state = self.lock();
         state.charge()?;
-        // A dropped or unsafely-reordered fsync surfaces as a *loud* durability
-        // failure (`EIO`), exactly like the `LD_PRELOAD` shim's fsync fault: the
-        // request did not durably complete, so a correct writer must stop rather
-        // than advance its committed frontier. Modeling it as a silent success
-        // would let a follower artifact (superblock / manifest) become durable
-        // ahead of the WAL — a cross-file inversion the recovery oracle is not
-        // meant to tolerate and that a correct writer cannot defend against.
-        // Both coins are drawn so the seed stream stays stable.
         let (drop_ppm, reorder_ppm) = (state.cfg.drop_fsync_ppm, state.cfg.reorder_fsync_ppm);
         let dropped = state.fires("simvfs_drop_fsync", drop_ppm);
         let reordered = state.fires("simvfs_reorder_fsync", reorder_ppm);
@@ -591,9 +424,6 @@ impl VfsFile for SimFileHandle {
             return Err(fsync_failed_error());
         }
         if let Some(file) = state.files.get_mut(&self.path) {
-            // An honored fsync makes the whole live image durable. Durable
-            // length is therefore monotonic, so previously-committed data is
-            // never lost — only the unsynced tail is ever at risk on a crash.
             file.durable = file.live.clone();
             file.dirty.clear();
         }
@@ -642,14 +472,9 @@ impl Vfs for SimVfs {
         let (revert_ppm, torn_ppm) = (state.cfg.revert_rename_ppm, state.cfg.torn_rename_ppm);
         let revert = state.fires("simvfs_revert_rename", revert_ppm);
         let torn = !revert && state.fires("simvfs_torn_rename", torn_ppm);
-        // POSIX rename is atomic, so the writer's *live* view always sees the
-        // full new contents at `to`. The fault only governs what survives a
-        // crash before a `sync_dir`: a revert keeps the old durable target, and
-        // a torn rename leaves only a byte prefix durable.
         let mut dest = source.clone();
         dest.live = source.live.clone();
         if revert {
-            // Keep whatever was previously durable at `to` (old target / absent).
             let old = state
                 .files
                 .get(to)
@@ -660,8 +485,6 @@ impl Vfs for SimVfs {
             let keep = as_usize(state.rng.below(source.live.len() as u64 + 1));
             dest.durable = source.live[..keep].to_vec();
         } else {
-            // Not yet durable until sync_dir; model the source's durable bytes
-            // carrying over (a clean rename of already-synced data).
             dest.durable = source.durable.clone();
         }
         dest.dirty.clear();
@@ -672,9 +495,6 @@ impl Vfs for SimVfs {
     fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
         let mut state = self.lock();
         state.charge()?;
-        // Directory durability makes the current live view of every file its
-        // durable view at the namespace level — in particular it commits a
-        // prior rename so it can no longer revert.
         for file in state.files.values_mut() {
             file.durable = file.live.clone();
             file.dirty.clear();
@@ -785,13 +605,10 @@ mod tests {
         let mut f = vfs.open(path, OpenMode::create_truncate()).unwrap();
         f.write_all(b"committed").unwrap();
         f.sync_all().unwrap();
-        // This second write is never synced.
         f.write_all(b"-volatile").unwrap();
         vfs.power_cut();
         let image = vfs.crash_image();
         let bytes = image.get(path).unwrap();
-        // The synced prefix always survives; the unsynced tail is at most a
-        // prefix of what was written.
         assert!(bytes.starts_with(b"committed"));
         assert!(bytes.len() <= b"committed-volatile".len());
     }
@@ -820,14 +637,9 @@ mod tests {
         let path = Path::new("d.bin");
         let mut f = vfs.open(path, OpenMode::create_truncate()).unwrap();
         f.write_all(b"data").unwrap();
-        // The fsync is dropped: it fails loudly so the writer cannot mistake the
-        // tail for durable.
         let err = f.sync_all().unwrap_err();
         assert_eq!(err.raw_os_error(), Some(5));
         vfs.power_cut();
-        // The write was never durably synced, so the crash may keep at most a
-        // torn prefix of it — never more than was written, and never promoted
-        // to a durable commit the writer was told it had.
         let bytes = vfs.crash_image().get(path).unwrap().clone();
         assert!(bytes.len() <= b"data".len());
         assert!(b"data".starts_with(bytes.as_slice()));
@@ -843,8 +655,8 @@ mod tests {
         let mut f = vfs
             .open(Path::new("p.bin"), OpenMode::create_truncate())
             .unwrap();
-        f.write_all(b"one").unwrap(); // syscall 1
-        let err = f.write_all(b"two").unwrap_err(); // syscall 2 -> power-cut
+        f.write_all(b"one").unwrap();
+        let err = f.write_all(b"two").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert!(vfs.is_crashed());
         assert!(f.write_all(b"three").is_err());
@@ -857,20 +669,17 @@ mod tests {
             ..SimFaultConfig::none()
         };
         let vfs = SimVfs::new(2, cfg);
-        // Old, durable target.
         let mut old = vfs
             .open(Path::new("dst"), OpenMode::create_truncate())
             .unwrap();
         old.write_all(b"OLD").unwrap();
         old.sync_all().unwrap();
-        // New source, synced, then renamed over the target.
         let mut tmp = vfs
             .open(Path::new("tmp"), OpenMode::create_truncate())
             .unwrap();
         tmp.write_all(b"NEWVALUE").unwrap();
         tmp.sync_all().unwrap();
         vfs.rename(Path::new("tmp"), Path::new("dst")).unwrap();
-        // Crash before sync_dir: the rename reverts to the old durable target.
         vfs.power_cut();
         assert_eq!(
             vfs.crash_image().get(Path::new("dst")).unwrap().as_slice(),
@@ -895,7 +704,6 @@ mod tests {
         );
     }
 
-    /// A device with one named class armed at certainty, and nothing else.
     fn armed(seed: u64, class: FaultClass) -> SimVfs {
         SimVfs::new(
             seed,
@@ -919,10 +727,8 @@ mod tests {
         let vfs = armed(31, FaultClass::LostWrite);
         let path = Path::new("lost.bin");
         let mut f = vfs.open(path, OpenMode::create_truncate()).unwrap();
-        // The writer is told the write landed...
         f.write_all(b"acknowledged").unwrap();
         f.sync_all().unwrap();
-        // ...but nothing reached the platter.
         assert!(vfs.crash_image().get(path).unwrap().is_empty());
 
         let log = vfs.fault_log();
@@ -989,7 +795,6 @@ mod tests {
         let durable = vfs.crash_image().get(path).unwrap().clone();
         let at = as_usize(actual_offset);
         assert_eq!(&durable[at..at + 7], b"PAYLOAD", "right bytes, wrong place");
-        // The requested offset never received the bytes.
         assert_ne!(durable.get(4_096..4_103), Some(&b"PAYLOAD"[..]));
     }
 
@@ -1001,7 +806,6 @@ mod tests {
         let payload = [0u8; 32];
         f.write_all(&payload).unwrap();
         f.sync_all().unwrap();
-        // The write path is untouched: every fault so far is a read-side rot.
         assert!(vfs.fault_log().is_empty());
 
         let served = read_back(&vfs, path);
@@ -1017,8 +821,6 @@ mod tests {
 
     #[test]
     fn a_fired_class_is_the_only_one_logged_for_that_write() {
-        // Every write-side class armed at certainty: `lost_write` dominates, so
-        // the log names exactly the bytes that were (not) touched.
         let mut cfg = SimFaultConfig::none();
         for class in FaultClass::ALL {
             cfg = cfg.with_fault_class(class, 1_000_000);

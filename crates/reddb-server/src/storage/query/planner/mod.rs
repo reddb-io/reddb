@@ -1,14 +1,3 @@
-//! Query Planning Layer
-//!
-//! Multi-pass query rewriting and optimization inspired by Neo4j's planning architecture.
-//!
-//! # Components
-//!
-//! - **rewriter**: Multi-pass query AST transformation
-//! - **cache**: LRU cache for compiled query plans
-//! - **cost**: Cost-based plan selection with cardinality estimation
-//! - **optimizer**: Query optimization strategies
-
 pub mod cache;
 pub mod cache_key;
 pub mod cost;

@@ -177,7 +177,6 @@ fn late_replica_replays_only_writes_after_the_backup_and_reopens() {
         clear_current_tenant();
         created.expect("create table");
     };
-    // The tenant that made a table stays its owner in the copy and in the log.
     let check_owner = |runtime: &RedDBRuntime, name: &str| {
         let db = runtime.db();
         let made = db.collection_contract(name).expect("definition");
@@ -203,7 +202,6 @@ fn late_replica_replays_only_writes_after_the_backup_and_reopens() {
         .expect("backup manifest");
     let plan = primary.primary_replica_file_plan().expect("file plan");
 
-    // No replica exists yet. Both writes must come from replay, not the snapshot.
     for sql in [
         "INSERT INTO recovery_items (id, label) VALUES (3, 'third')",
         "INSERT INTO recovery_items (id, label) VALUES (2, 'second')",

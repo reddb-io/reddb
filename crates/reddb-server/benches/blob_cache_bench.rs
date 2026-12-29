@@ -1,15 +1,3 @@
-/// Blob Cache benchmark suite — issue #190 / #149.
-///
-/// Covers all 8 workloads from bench/blob-cache/scenarios.md.
-/// L1 is scaled to 8 MiB (default 256 MiB) so the suite finishes quickly
-/// on any host; the relative comparisons are host-invariant.
-///
-/// Redis cells require a running Redis 7.4 instance:
-///   export REDIS_NO_PERSIST_ADDR=127.0.0.1:6379
-///   export REDIS_AOF_ADDR=127.0.0.1:6380
-/// See bench/blob-cache/redis-up.sh to start them.
-///
-/// Without those env vars the Redis cells are silently skipped.
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use reddb_server::storage::cache::{
     BlobCache, BlobCacheConfig, BlobCachePut, CacheKey, CachePolicy, L2Compression, ResultCache,
@@ -18,15 +6,9 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-// ── constants ────────────────────────────────────────────────────────────────
-
-/// L1 cap used across all scenarios (scaled down from the 256 MiB default so
-/// the suite is fast on any CI host without invalidating the relative numbers).
-const L1: usize = 8 * 1024 * 1024; // 8 MiB
+const L1: usize = 8 * 1024 * 1024;
 
 const NS: &str = "bench";
-
-// ── helpers ──────────────────────────────────────────────────────────────────
 
 fn make_cache_l1_only(l1_bytes: usize) -> BlobCache {
     make_cache_l1_only_with_shards(l1_bytes, 64)
@@ -278,13 +260,6 @@ fn redis_client(env_var: &str) -> Option<RedisBenchClient> {
     Some(client)
 }
 
-// ── Workload 1 — hot-l1-hit ──────────────────────────────────────────────────
-//
-// 32 × 1 KB keys, warm in L1. Drives Arc<[u8]> clone path.
-// Compares: BlobCache L1 | ResultCache | Redis GET single-shot | pipelined.
-
-// Shared-shard and distributed-shard contention, using persistent workers per
-// sample and prebuilt keys. This measures the cache API, not network throughput.
 fn w1_concurrent_hot_hits(c: &mut Criterion) {
     let mut group = c.benchmark_group("w1-concurrent-hot-hits");
     group.sample_size(20);
@@ -335,7 +310,7 @@ fn w1_concurrent_hot_hits(c: &mut Criterion) {
 
 fn w1_hot_l1_hit(c: &mut Criterion) {
     const KEY_COUNT: usize = 32;
-    const PAYLOAD_SIZE: usize = 1024; // 1 KB
+    const PAYLOAD_SIZE: usize = 1024;
 
     let cache = make_cache_l1_only(L1);
     let p = payload(PAYLOAD_SIZE);
@@ -414,17 +389,11 @@ fn w1_hot_l1_hit(c: &mut Criterion) {
     g.finish();
 }
 
-// ── Workload 2 — cold-l2-miss ────────────────────────────────────────────────
-//
-// L1 evicted, L2 hit. 32K × 16 KB keys (512 MiB working set > L1).
-// Scaled down: 512 × 16 KB = 8 MiB = 1× L1, then narrow L1 to 1 MiB.
-
 fn w2_cold_l2_miss(c: &mut Criterion) {
     let tmp = tempfile::tempdir().unwrap();
     const KEY_COUNT: usize = 512;
-    const PAYLOAD_SIZE: usize = 16 * 1024; // 16 KB
+    const PAYLOAD_SIZE: usize = 16 * 1024;
 
-    // Populate with full-size cache (L1 + L2).
     let full_cache = make_cache_with_l2(L1, &tmp.path().join("cache.rdb"));
     let p = payload(PAYLOAD_SIZE);
     for i in 0..KEY_COUNT {
@@ -434,7 +403,6 @@ fn w2_cold_l2_miss(c: &mut Criterion) {
     }
     drop(full_cache);
 
-    // Reopen with tiny L1 so reads come from L2.
     let cold_cache = make_cache_with_l2(1024, &tmp.path().join("cache.rdb"));
 
     let mut g = c.benchmark_group("w2-cold-l2-miss");
@@ -466,13 +434,8 @@ fn w2_cold_l2_miss(c: &mut Criterion) {
     g.finish();
 }
 
-// ── Workload 3 — cold-absent (synopsis effectiveness) ────────────────────────
-//
-// 100K keys, none written. Synopsis must skip L2 metadata reads.
-
 fn w3_cold_absent(c: &mut Criterion) {
     let tmp = tempfile::tempdir().unwrap();
-    // Populate a few keys so the namespace + synopsis exist.
     let cache = make_cache_with_l2(L1, &tmp.path().join("cache.rdb"));
     let p = payload(64);
     for i in 0..100usize {
@@ -483,7 +446,7 @@ fn w3_cold_absent(c: &mut Criterion) {
     g.throughput(Throughput::Elements(1));
 
     g.bench_function("BlobCache-synopsis-miss", |b| {
-        let mut i = 100usize; // keys that were never inserted
+        let mut i = 100usize;
         b.iter(|| {
             black_box(cache.get(NS, &key(i)));
             i += 1;
@@ -518,7 +481,6 @@ fn w3_cold_absent(c: &mut Criterion) {
 
     g.finish();
 
-    // Synopsis effectiveness: print l2_negative_skips / total misses.
     let s = cache.stats();
     let total_misses = s.misses();
     let synopsis_skips = s.l2_negative_skips();
@@ -533,16 +495,12 @@ fn w3_cold_absent(c: &mut Criterion) {
     );
 }
 
-// ── Workload 4 — large-blob-l2-hit (5 MiB) ──────────────────────────────────
-//
-// 5 MiB blob, L1 cold, L2 warm. Two L1-admission cells.
-
 fn w4_large_blob_l2_hit(c: &mut Criterion) {
     let tmp = tempfile::tempdir().unwrap();
-    const BLOB_SIZE: usize = 5 * 1024 * 1024; // 5 MiB
+    const BLOB_SIZE: usize = 5 * 1024 * 1024;
     const KEY_COUNT: usize = 4;
 
-    let full = make_cache_with_l2(64 * 1024 * 1024, &tmp.path().join("cache.rdb")); // 64 MiB L1
+    let full = make_cache_with_l2(64 * 1024 * 1024, &tmp.path().join("cache.rdb"));
     let p = payload(BLOB_SIZE);
     for i in 0..KEY_COUNT {
         full.put(NS, key(i), BlobCachePut::new(p.clone())).ok();
@@ -595,13 +553,9 @@ fn w4_large_blob_l2_hit(c: &mut Criterion) {
     g.finish();
 }
 
-// ── Workload 5 — namespace-flush ─────────────────────────────────────────────
-//
-// O(1) generation bump on the foreground flush call.
-
 fn w5_namespace_flush(c: &mut Criterion) {
-    const KEY_COUNT: usize = 1000; // scaled from 50K
-    const PAYLOAD_SIZE: usize = 4 * 1024; // 4 KB
+    const KEY_COUNT: usize = 1000;
+    const PAYLOAD_SIZE: usize = 4 * 1024;
 
     let cache = make_cache_l1_only(L1);
     let p = payload(PAYLOAD_SIZE);
@@ -613,7 +567,6 @@ fn w5_namespace_flush(c: &mut Criterion) {
         b.iter_custom(|iters| {
             let mut total = Duration::ZERO;
             for _ in 0..iters {
-                // Repopulate
                 for i in 0..KEY_COUNT {
                     cache.put(NS, key(i), BlobCachePut::new(p.clone())).ok();
                 }
@@ -668,12 +621,8 @@ fn w5_namespace_flush(c: &mut Criterion) {
     g.finish();
 }
 
-// ── Workload 6 — dependency-invalidation ─────────────────────────────────────
-//
-// 25% of entries carry "table:users" dep. Measure invalidate_dependencies.
-
 fn w6_dependency_invalidation(c: &mut Criterion) {
-    const KEY_COUNT: usize = 1000; // scaled from 100K
+    const KEY_COUNT: usize = 1000;
     const PAYLOAD_SIZE: usize = 4 * 1024;
 
     let cache = make_cache_l1_only(L1);
@@ -681,7 +630,6 @@ fn w6_dependency_invalidation(c: &mut Criterion) {
 
     let mut rc = ResultCache::new(L1);
 
-    // Tracks the last observed invalidated-entry count across iter_custom calls.
     let last_invalidated = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let last_inv_ref = last_invalidated.clone();
 
@@ -692,7 +640,6 @@ fn w6_dependency_invalidation(c: &mut Criterion) {
         b.iter_custom(|iters| {
             let mut total = Duration::ZERO;
             for _ in 0..iters {
-                // Repopulate with 25% tagged
                 for i in 0..KEY_COUNT {
                     let put = if i % 4 == 0 {
                         BlobCachePut::new(p.clone()).with_dependencies(["table:users"])
@@ -760,24 +707,18 @@ fn w6_dependency_invalidation(c: &mut Criterion) {
     );
 }
 
-// ── Workload 7 — restart-warm-cache ──────────────────────────────────────────
-//
-// Write 200K × 8 KB keys to L2, drop BlobCache, reopen, measure open + first hit.
-// Scaled: 128 × 8 KB = 1 MiB so the bench doesn't require minutes.
-
 fn w7_restart_warm_cache(c: &mut Criterion) {
     let tmp = tempfile::tempdir().unwrap();
     const KEY_COUNT: usize = 128;
-    const PAYLOAD_SIZE: usize = 8 * 1024; // 8 KB
+    const PAYLOAD_SIZE: usize = 8 * 1024;
 
-    // Populate phase.
     {
         let cache = make_cache_with_l2(L1, &tmp.path().join("cache.rdb"));
         let p = payload(PAYLOAD_SIZE);
         for i in 0..KEY_COUNT {
             cache.put(NS, key(i), BlobCachePut::new(p.clone())).ok();
         }
-    } // drop flushes L2
+    }
 
     let l2_path = tmp.path().join("cache.rdb");
     let check = make_cache_with_l2(L1, &l2_path);
@@ -810,18 +751,7 @@ fn w7_restart_warm_cache(c: &mut Criterion) {
     g.finish();
 }
 
-// ── Workload 8 — mixed-blob admission ────────────────────────────────────────
-//
-// Mix of 1 KB (70%) / 100 KB (25%) / 5 MiB (5%) blobs at WS = 0.5, 1.0, 2.0 × L1.
-// This is the SIEVE vs W-TinyLFU oracle (W-TinyLFU not yet flagged → n/a row).
-
 fn w8_mixed_blob_admission(c: &mut Criterion) {
-    // Key counts sized so total bytes ≈ target WS multiple of L1.
-    // 1 KB × 70% + 100 KB × 25% + 5 MiB × 5% = 0.7 + 25 + 262 ≈ 288 KB avg per slot
-    // We approximate with scaled L1=8 MiB.
-    // WS=0.5: total_bytes = 4 MiB → ops ~14 keys
-    // WS=1.0: total_bytes = 8 MiB → ops ~28 keys
-    // WS=2.0: total_bytes = 16 MiB → ops ~56 keys
     let workloads: &[(&str, usize)] = &[
         ("WS-0.5xL1", L1 / 2),
         ("WS-1.0xL1", L1),
@@ -830,13 +760,12 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
 
     let small_payload = payload(1024);
     let medium_payload = payload(100 * 1024);
-    let large_payload = payload(1024 * 1024); // scaled from 5 MiB → 1 MiB
+    let large_payload = payload(1024 * 1024);
 
     let mut g = c.benchmark_group("w8-mixed-blob-admission");
     g.sample_size(20);
 
     for (label, ws_bytes) in workloads {
-        // Build a mixed key set whose total size ~= ws_bytes.
         let small_count = (ws_bytes * 70 / 100) / 1024;
         let medium_count = (ws_bytes * 25 / 100) / (100 * 1024);
         let large_count = (ws_bytes * 5 / 100) / (1024 * 1024);
@@ -847,7 +776,6 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
             label,
             |b, _| {
                 let cache = make_cache_l1_only(L1);
-                // Warm fill
                 for i in 0..total_keys {
                     let put = if i < small_count {
                         BlobCachePut::new(small_payload.clone())
@@ -860,7 +788,6 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
                 }
                 let mut i = 0usize;
                 b.iter(|| {
-                    // 80/20 read/write mix
                     if i.is_multiple_of(5) {
                         let idx = i % total_keys;
                         let put = if idx < small_count {
@@ -921,8 +848,6 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
 
     g.finish();
 
-    // Hit-rate + eviction measurement (standalone, not folded into criterion timing).
-    // Creates a fresh cache per WS size, runs 50K mixed ops, reads stats.
     eprintln!("\n[w8 hit-rate stats]");
     for (label, ws_bytes) in workloads {
         let small_count = (ws_bytes * 70 / 100) / 1024;
@@ -931,7 +856,6 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
         let total_keys = (small_count + medium_count + large_count).max(1);
 
         let cache = make_cache_l1_only(L1);
-        // Warm fill
         for i in 0..total_keys {
             let put = if i < small_count {
                 BlobCachePut::new(small_payload.clone())
@@ -942,7 +866,6 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
             };
             cache.put(NS, key(i), put).ok();
         }
-        // 50K mixed ops (80/20 read/write)
         for i in 0..50_000usize {
             if i % 5 == 0 {
                 let idx = i % total_keys;
@@ -1023,13 +946,6 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
     }
 }
 
-// ── Workload 9 — shard insert/remove slot-index (#225) ──────────────────────
-//
-// Single-shard insert + exact-key invalidation isolates the Shard::insert /
-// Shard::remove path. Before #225, both operations removed keys from
-// Vec<BlobCacheKey> via order.iter().position(...); this workload is the
-// before/after comparison point for N=10K and N=100K.
-
 fn w9_shard_insert_remove_slot_index(c: &mut Criterion) {
     let mut g = c.benchmark_group("w9-shard-insert-remove-slot-index");
     g.sample_size(10);
@@ -1068,8 +984,6 @@ fn w9_shard_insert_remove_slot_index(c: &mut Criterion) {
 
     g.finish();
 }
-
-// ── criterion wiring ─────────────────────────────────────────────────────────
 
 criterion_group!(
     benches,

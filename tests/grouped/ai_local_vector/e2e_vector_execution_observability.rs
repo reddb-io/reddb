@@ -8,7 +8,6 @@ use reddb_types::Value;
 fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let options = RedDBOptions::persistent(directory.path().join("db.rdb"));
-    // The legacy registry below is published via the old metadata sidecar.
     let options = if turbo {
         options
     } else {
@@ -22,7 +21,6 @@ fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
     })
     .expect("vector collection");
     if !turbo {
-        // Legacy collections predate the TurboQuant strategy installed by CREATE VECTOR.
         let db = rt.db();
         let mut contract = db.collection_contract("template").expect("vector contract");
         contract.name = "embeddings".to_string();
@@ -52,9 +50,6 @@ fn vector_analysis_executes_instead_of_reusing_cached_measurements() {
             .expect("metrics")
             .cache_hit
     );
-    // A background publication can prevent cache admission. Check the live
-    // runtime's counters here. The server test controls the promotion lock
-    // and requires a hit on the second uncontended search.
     let (hits, misses, _) = rt.result_cache_metrics();
     let second = rt.execute_query(sql).expect("second search");
     let hit = second
@@ -121,7 +116,6 @@ fn vector_analysis_keeps_the_target_privilege_gate() {
     auth.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
     auth.create_user("alice", "fixture-password", Role::Read)
         .expect("test user");
-    // IAM evaluation activates when a policy exists; grant an unrelated verb.
     auth.put_policy(reddb::auth::policies::Policy::from_json_str(
         r#"{"id":"read-only","version":1,"statements":[{"effect":"allow","actions":["vector:read"],"resources":["vector:embeddings"]}]}"#,
     ).expect("test policy")).expect("store policy");

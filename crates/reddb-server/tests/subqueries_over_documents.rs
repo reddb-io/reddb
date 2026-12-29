@@ -1,9 +1,5 @@
-//! A subquery over documents, or for each document, gives the same answer as over
-//! a table with the same rows (B-857).
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
-/// `id`, `name`, `shop` and `price` of each item. A document has no field for NULL.
 const ITEMS: [(i64, &str, Option<&str>, Option<i64>); 6] = [
     (1, "ant", Some("a"), Some(1)),
     (2, "bee", Some("a"), Some(9)),
@@ -13,8 +9,6 @@ const ITEMS: [(i64, &str, Option<&str>, Option<i64>); 6] = [
     (6, "fox", Some("c"), None),
 ];
 
-/// `{i}` are the items, `{v}` a view that lists their fields and `{g}` one that
-/// groups them.
 const SELECTS: &[&str] = &[
     "SELECT o.id AS got FROM {i} o WHERE EXISTS (SELECT 1 FROM shops s WHERE s.code = o.shop)",
     "SELECT o.id AS got FROM {i} o WHERE NOT EXISTS (SELECT 1 FROM shops s WHERE s.code = o.shop)",
@@ -179,7 +173,6 @@ fn a_delete_with_a_subquery_removes_documents_like_rows() {
     );
 }
 
-/// A name that two relations can have, or none, must not choose rows.
 #[test]
 fn a_subquery_refuses_a_name_that_is_not_clear() {
     for kind in ["table", "binary", "text"] {
@@ -196,7 +189,6 @@ fn a_subquery_refuses_a_name_that_is_not_clear() {
             }
         }
         if kind != "table" {
-            // A document can have a field `low` too.
             let sql = "DELETE FROM shops WHERE EXISTS (SELECT 1 FROM items d WHERE d.price > low)";
             let error = runtime.execute_query(sql).expect_err(sql).to_string();
             assert!(error.contains("d.low"), "{kind}: {error}");

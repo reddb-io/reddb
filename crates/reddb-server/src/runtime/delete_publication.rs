@@ -1,4 +1,3 @@
-//! Tombstone rollback ownership through the durable autocommit boundary.
 use super::memory_admission::OwnedMemoryReservation;
 use super::*;
 use std::cell::RefCell;
@@ -52,9 +51,6 @@ pub(super) fn event_writer(runtime: &RedDBRuntime) -> Option<u64> {
     })
 }
 
-/// Outbox inserts inherit the DELETE writer, so neither readers nor a
-/// checkpoint can observe a false event from a failed WAL append. The temporary
-/// own-writer context also preserves queue ordering across captured batches.
 pub(super) fn event_context(
     runtime: &RedDBRuntime,
 ) -> Option<super::execution_context::SnapshotContext> {
@@ -70,8 +66,6 @@ pub(super) fn event_context(
     Some(context)
 }
 
-/// Captured callbacks retain earlier batches' locks. Establish one global
-/// order before splitting targets, sharing UPDATE's exact identity key.
 pub(super) fn order_target_ids(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -81,8 +75,6 @@ pub(super) fn order_target_ids(
     let manager = store
         .get_collection(collection)
         .ok_or_else(|| RedDBError::NotFound(collection.into()))?;
-    // A decimal u64 lock key fits in 24 bytes. Allow 64 bytes of capacity
-    // per key plus its slot; reuse the incoming ID vector for the result.
     let bytes =
         (ids.len() as u64).saturating_mul((std::mem::size_of::<(String, EntityId)>() + 64) as u64);
     let _scratch = runtime.admit_non_evictable_growth(
@@ -114,8 +106,6 @@ pub(super) fn order_target_ids(
     Ok(ids)
 }
 
-/// Use UPDATE's same logical-row locks, in the same global order, before
-/// taking the store publication fence. Captured batches retain their locks.
 pub(super) fn lock_delete_rows(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -178,7 +168,6 @@ pub(super) struct DeletePublication {
     branch_epoch: Option<u64>,
     published: usize,
     finished: bool,
-    /// Held until the transaction has ended.
     _admission: super::index_store::MutationAdmission,
 }
 
@@ -192,8 +181,6 @@ impl DeletePublication {
         active_xid: Option<u64>,
         row_locks: DeleteLocks,
     ) -> Self {
-        // Before the transaction opens: a reader of the collection scans for
-        // as long as one it cannot see is open.
         let admission = runtime.index_store_ref().admit_mutation();
         let autocommit_xid = active_xid.is_none().then(|| {
             let manager = runtime.snapshot_manager();
@@ -230,10 +217,6 @@ impl DeletePublication {
         self.branch_epoch = self.runtime.vcs_writer_epoch(&self.collection)?;
         let mut postimages = Vec::with_capacity(self.preimages.len());
 
-        // Fast batch path for uncontested resident growing-segment deletes:
-        // verify predecessor invariants in one read pass, then stamp `xmax` in
-        // place under a single growing-segment write lock (avoiding N clones,
-        // N lock acquires, N column-zone rescans, and N index snapshot diffs).
         let can_fast_stamp = !self.preimages.is_empty()
             && self.preimages.iter().all(|original| {
                 let xmax = self
@@ -371,10 +354,6 @@ impl DeletePublication {
         })
     }
 
-    /// Explicit constant UPDATEs do not retain the row RMW lock. Reject their
-    /// interference before WAL, including an active competitor: this avoids
-    /// acknowledging a DELETE whose stamp has already been replaced. Aborted
-    /// competing stamps may safely be replaced under the publication fence.
     fn prepare(&mut self) -> RedDBResult<()> {
         let snapshots = self.runtime.snapshot_manager();
         for original in &self.preimages[..self.published] {
@@ -436,7 +415,6 @@ impl DeletePublication {
             &self.collection,
             super::index_store::MutationTestPhase::DeleteVisibilityCommitted,
         );
-        // Durable visibility is irreversible even if a later index repair fails.
         self.finished = true;
         let ids: Vec<EntityId> = self.preimages.iter().map(|e| e.id).collect();
         self.manager.remove_metadata_expiry_batch(&ids);
@@ -535,12 +513,6 @@ impl DeletePublicationScope {
         })
     }
 
-    /// Take topology readers only after callbacks finish. Hold them and the
-    /// checkpoint fence through validation, WAL append and visibility/index
-    /// publication. Any failure drops the rollback owner inside that fence, and
-    /// with it the captured updates, so their collections are among them. The
-    /// captured deletions still hold their row locks: the statement has their
-    /// topology already (`with_deferred_store_wal_for_delete`).
     pub(super) fn publish(
         self,
         runtime: &RedDBRuntime,

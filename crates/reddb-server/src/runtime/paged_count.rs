@@ -1,5 +1,3 @@
-//! Exact scalar COUNT over generation-bound visibility projections.
-
 impl super::RedDBRuntime {
     pub(super) fn prepare_paged_counts(&self) -> crate::RedDBResult<()> {
         let store = self.db().store();
@@ -216,8 +214,6 @@ mod tests {
         let (_directory, runtime, options) = fixture();
         let store = runtime.db().store();
         store.unregister_secondary_index("count_rows", "\0reddb/visibility-count-v1");
-        // Recreating topology publishes metadata during boot. It must not
-        // force the unrelated COUNT projection before runtime readiness.
         store.drop_collection("red.topology.cluster").unwrap();
         store.persist().expect("publish missing projection");
         drop(store);
@@ -312,8 +308,6 @@ mod tests {
     #[test]
     fn paged_count_concurrent_readers_writes_and_checkpoints_finish() {
         let (_directory, runtime, _options) = fixture();
-        // Result-cache publication/invalidation has its own lock-order tests.
-        // Keep this window focused on COUNT, writes and checkpoints.
         runtime
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("isolate COUNT concurrency");

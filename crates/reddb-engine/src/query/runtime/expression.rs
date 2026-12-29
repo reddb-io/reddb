@@ -1,13 +1,7 @@
-//! Canonical native scalar traversal with optional and fallible host adapters.
-//! This preserves legacy evaluation rules; it is distinct from the typed evaluator.
 use super::super::evaluator::EvalError;
 use reddb_rql::ast::{BinOp, CompareOp, Expr, FieldRef, UnaryOp};
 use reddb_types::Value;
 
-/// A host binds the source record and retains secret policy, scalar effects,
-/// catalog/context access and value-function dispatch. Special CONFIG/KV/reference
-/// calls receive raw arguments; their evaluated defaults must use the supplied
-/// callback so nesting limits and lazy evaluation remain in the same walk.
 pub trait RuntimeExpressionHost {
     fn document_source(
         &self,
@@ -26,9 +20,6 @@ pub trait RuntimeExpressionHost {
     fn evaluate_function(&self, name: &str, arguments: &[Value]) -> Option<Value>;
 }
 
-/// Fallible traversal for hosts whose scalar resolution performs storage I/O.
-/// A missing value remains distinct from an operating error, including in lazy
-/// defaults, CASE, boolean branches and function arguments.
 pub trait FallibleRuntimeExpressionHost {
     fn document_source(
         &self,
@@ -50,13 +41,7 @@ pub trait FallibleRuntimeExpressionHost {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, Self::Error>;
-    /// The answer when the result of `operation` doesn't fit into its type.
     fn numeric_overflow(&self, operation: &str) -> Result<Option<Value>, Self::Error>;
-    /// Called when something can't be evaluated although none of its inputs is
-    /// NULL: a wrong type, an overflow, a failed CAST. Without an error it has
-    /// no value. A condition must return one: there "no value" would count as
-    /// "not true", and NOT around it would accept the row. `by_value` is false
-    /// when no other stored value could help.
     fn unevaluated(
         &self,
         _by_value: bool,
@@ -258,8 +243,6 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                     value => Ok(value),
                 };
             }
-            // Aggregate and window arguments are lowered to projections, which
-            // keep arithmetic and CAST as calls with these names.
             if let (Some(op), [lhs, rhs]) = (lowered_arithmetic(&upper), args.as_slice()) {
                 let left = evaluate(lhs)?.unwrap_or(Value::Null);
                 let right = evaluate(rhs)?.unwrap_or(Value::Null);
@@ -306,7 +289,6 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             }
             let values = inputs.values;
             let types: Vec<_> = values.iter().map(Value::data_type).collect();
-            // Before the call, because some of these change something.
             if reddb_rql::known_functions::has_wrong_argument(&upper, &types) {
                 host.unevaluated(true, format_args!("{upper} of {types:?}"))?;
             }
@@ -417,7 +399,6 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
     }
 }
 
-/// A failed CAST gives NULL, where that isn't an error.
 fn cast_or_unevaluated<H: FallibleRuntimeExpressionHost>(
     host: &H,
     value: &Value,
@@ -434,8 +415,6 @@ fn cast_or_unevaluated<H: FallibleRuntimeExpressionHost>(
     Ok(failed.or(result))
 }
 
-/// Whether some stored value could make `expression` work. A constant of a
-/// wrong type never does.
 pub fn constants_can_fit(expression: &Expr) -> bool {
     use crate::query::evaluator::{evaluate, EvalError};
     let mut fit = true;
@@ -499,8 +478,6 @@ fn constant_arguments_can_fit(name: &str, arguments: &[Expr]) -> bool {
         })
 }
 
-/// Whether the function has a form for these types. `Unknown` in the catalog
-/// stands for every type.
 fn takes(name: &str, types: &[reddb_types::DataType]) -> bool {
     use reddb_types::DataType::Unknown;
     reddb_types::function_catalog::FUNCTION_CATALOG
@@ -522,8 +499,6 @@ fn takes(name: &str, types: &[reddb_types::DataType]) -> bool {
         })
 }
 
-/// Many functions return NULL for an argument of a type that they don't take,
-/// and also when there is nothing to find. Only the first is a failure.
 fn null_is_a_wrong_type(name: &str, arguments: &[Value], types: &[reddb_types::DataType]) -> bool {
     if matches!(name, "HLL_COUNT" | "TDIGEST_QUANTILE") {
         return !matches!(arguments.first(), Some(Value::Blob(_)));
@@ -544,7 +519,6 @@ pub(super) fn lowered_arithmetic(name: &str) -> Option<BinOp> {
     }
 }
 
-/// `CAST(inner AS type)` is lowered to `CAST(inner, TYPE:type)`.
 fn lowered_cast<'a>(name: &str, args: &'a [Expr]) -> Option<(&'a Expr, reddb_types::DataType)> {
     let ("CAST", [inner, Expr::Column { field, .. }]) = (name, args) else {
         return None;
@@ -559,8 +533,6 @@ fn lowered_cast<'a>(name: &str, args: &'a [Expr]) -> Option<(&'a Expr, reddb_typ
     Some((inner, target))
 }
 
-/// Whether `expression` only calculates with values and columns, so that it can
-/// be evaluated twice.
 pub fn only_calculates(expression: &Expr) -> bool {
     match expression {
         Expr::Literal { .. } | Expr::Column { .. } => true,
@@ -617,7 +589,6 @@ fn compare_values<H: FallibleRuntimeExpressionHost>(
     Ok(false)
 }
 
-/// The result of a calculation doesn't fit into its type.
 #[derive(Debug, PartialEq)]
 pub(crate) struct NumericOverflow;
 
@@ -684,8 +655,6 @@ fn apply_binop<H: FallibleRuntimeExpressionHost>(
     })
 }
 
-/// `Ok(None)` when there is no result: an operand is no number, or the divisor
-/// is zero.
 pub(super) fn arith(op: BinOp, a: Value, b: Value) -> Result<Option<Value>, NumericOverflow> {
     if let Some(value) = timestamp_ms_arith(op, &a, &b) {
         return Ok(Some(value));
@@ -718,8 +687,6 @@ pub(super) fn arith(op: BinOp, a: Value, b: Value) -> Result<Option<Value>, Nume
     Ok(Some(Value::Float(out)))
 }
 
-/// Exact: `f64` loses digits above 2^53. A result above the `i64` range needs an
-/// unsigned operand, otherwise it doesn't fit.
 fn integer_arith(
     op: BinOp,
     a: &Value,
@@ -789,8 +756,6 @@ fn value_as_f64(value: &Value) -> Option<f64> {
     }
 }
 
-/// `CAST`. Text that is no number, and other values without a form in the target
-/// type, give `NULL`.
 pub(crate) fn runtime_cast(
     src: &Value,
     target: reddb_types::DataType,
@@ -802,7 +767,6 @@ pub(crate) fn runtime_cast(
         (Value::Text(text), DT::Json) => {
             reddb_types::coerce::cast_text_to_sql_json(text).unwrap_or(Value::Null)
         }
-        // The display form of a text has quotes.
         (Value::Text(_), DT::Text) => src.clone(),
         (v, DT::Text) => Value::text(
             reddb_types::coerce::sql_timestamp_text(v).unwrap_or_else(|| v.display_string()),

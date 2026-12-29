@@ -1,5 +1,3 @@
-//! Atomic TxCommitBatch WAL recovery for explicit table transactions.
-
 #[allow(dead_code)]
 mod support;
 
@@ -68,7 +66,6 @@ fn truncate_wal_tail(path: &Path, bytes: u64) {
         .write(true)
         .open(path)
         .expect("open wal");
-    // A preallocated WAL can have megabytes of zeros after the commit.
     let mut records = WalReader::open(path).expect("open wal").iter();
     let mut end = None;
     while let Some(record) = records.next() {

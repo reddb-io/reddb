@@ -1,13 +1,3 @@
-//! The single server bootstrap path (issue #2133).
-//!
-//! `red server` / `red replica` used to fan out into eight near-identical
-//! `run_*_server` functions. They collapse here into one shape detection, one
-//! [`TransportSet`] of listener descriptors, and one [`BootedNode`] that binds
-//! and serves them. The per-shape differences that were observable to an
-//! operator stay observable, but as data on the descriptors instead of eight
-//! code paths: which sibling listeners a shape attaches, which listener is
-//! fatal, and when each port opens relative to the DB.
-
 use std::future::Future;
 use std::pin::Pin;
 
@@ -18,9 +8,6 @@ use crate::transport::{
     TransportDescriptor, TransportKind, TransportReadiness, TransportRole, TransportSet,
 };
 
-/// The server shapes `red server` can be asked for. The shape decides which
-/// listeners exist, which one is fatal, and the OS thread name — exactly the
-/// split the eight `run_*_server` functions encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServerShape {
     Router,
@@ -64,20 +51,13 @@ impl ServerShape {
     }
 }
 
-/// How a failed bind is treated, per the pre-#2133 runner that owned it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BindPolicy {
-    /// Losing the port ends the boot whether or not the operator named it.
     Fatal,
-    /// Issue #545: fatal when the operator named the port, degraded when the
-    /// address came from a default.
     ExplicitFatal,
-    /// Sibling listeners that used to bind inside a detached task, where a
-    /// contested port was logged and the node kept serving.
     Degrade,
 }
 
-/// Per-transport TLS material resolved before the bind.
 enum PreparedTransport {
     Plain,
     HttpTls {
@@ -91,15 +71,11 @@ enum PreparedTransport {
 
 struct BoundTransport {
     descriptor: TransportDescriptor,
-    /// `None` only for the Unix-socket RedWire descriptor, whose listener
-    /// binds the socket itself.
     listener: Option<TcpListener>,
     prepared: PreparedTransport,
-    /// Answers `red health` until this port is served.
     starting: Option<StartingPort>,
 }
 
-/// Everything a transport's serve future needs from the booted node.
 struct ServeContext {
     config: ServerCommandConfig,
     runtime: RedDBRuntime,
@@ -107,27 +83,18 @@ struct ServeContext {
     readiness: TransportReadiness,
     rt_config: RuntimeConfig,
     worker_threads: usize,
-    /// Issue #2140: one gRPC server per node, so the plain and TLS gRPC
-    /// listeners share a single `Arc<PreparedRegistry>` and a prepared_id
-    /// minted on one socket resolves on the other. `None` when the node
-    /// carries no gRPC transport.
     grpc_server: Option<RedDBGrpcServer>,
 }
 
 type TransportFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
-/// A fully initialized node whose HTTP / gRPC listeners are already bound.
-/// Calling [`BootedNode::run`] opens the remaining listeners and serves them
-/// all on the same runtime.
 pub struct BootedNode {
     config: ServerCommandConfig,
     http_tls_profile: HttpTlsProfile,
     runtime: RedDBRuntime,
     auth_store: Arc<AuthStore>,
     tokio_runtime: tokio::runtime::Runtime,
-    /// Listeners bound before the DB opened.
     front: Vec<BoundTransport>,
-    /// Descriptors the pre-#2133 runners only bound once the DB was up.
     deferred: Vec<TransportDescriptor>,
     readiness: TransportReadiness,
     rt_config: RuntimeConfig,
@@ -155,9 +122,6 @@ impl BootedNode {
         }
         warn_plaintext_listeners(&config, &transport_set);
 
-        // Phase 1 — the HTTP and gRPC listeners the pre-#2133 runners bound
-        // before opening the DB, so an explicit port collision fails the boot
-        // before any recovery work starts.
         let mut readiness = TransportReadiness::default();
         let mut front = Vec::new();
         let mut deferred = Vec::new();
@@ -201,8 +165,6 @@ impl BootedNode {
             build_runtime_and_auth_store(&config, db_options.clone())?;
         let backup_tasks = spawn_backup_tasks_if_configured(&db_options, &runtime);
 
-        // `RED_ADMIN_BIND` / `RED_METRICS_BIND` serve an HTTP surface, so only
-        // the shapes that already owned one honoured them.
         if matches!(
             shape,
             ServerShape::Router | ServerShape::Dual | ServerShape::Http
@@ -226,8 +188,6 @@ impl BootedNode {
         })
     }
 
-    /// Open the deferred listeners, attach every transport to the node's tokio
-    /// runtime, and park on the shape's primary transport.
     pub fn run(mut self) -> Result<(), String> {
         let signal_runtime = self.runtime.clone();
         let http_tls_profile = self.http_tls_profile;
@@ -247,9 +207,6 @@ impl BootedNode {
         self.tokio_runtime.block_on(async move {
             spawn_lifecycle_signal_handler(signal_runtime).await;
 
-            // Phase 2 — the listeners the pre-#2133 runners opened only once
-            // the DB was up, so an orchestration probe cannot flip ready off a
-            // SYN backlog while recovery is still running.
             let mut transports = front;
             for descriptor in deferred {
                 if let Some(bound) = bind_deferred_transport(
@@ -262,8 +219,6 @@ impl BootedNode {
                 }
             }
 
-            // Every listener is accounted for now, so the HTTP surfaces built
-            // below snapshot a complete `/health` transport view.
             context.readiness = readiness;
             let shared_grpc = build_shared_grpc_server(&context, &transports)?;
             context.grpc_server = shared_grpc;
@@ -292,7 +247,6 @@ impl BootedNode {
     }
 }
 
-/// Build the canonical descriptor set for one server command.
 pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
     let Some(shape) = ServerShape::detect(config) else {
         return TransportSet::default();
@@ -300,8 +254,6 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
 
     let mut descriptors = Vec::new();
     match shape {
-        // Issue #933: the router demuxes HTTP, gRPC and RedWire off one port,
-        // so no sibling listener is attached to this shape.
         ServerShape::Router => push(
             &mut descriptors,
             TransportKind::Router,
@@ -340,7 +292,6 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
                 TransportRole::Secondary,
             );
         }
-        // The gRPC-only shape never looked at `--http-tls-bind`.
         ServerShape::Grpc => {
             push(
                 &mut descriptors,
@@ -358,7 +309,6 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
                 TransportRole::Secondary,
             );
         }
-        // The HTTP-only shape never looked at `--grpc-tls-bind`.
         ServerShape::Http => {
             push(
                 &mut descriptors,
@@ -376,9 +326,6 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
                 TransportRole::Secondary,
             );
         }
-        // The wire shapes carried the PG sibling only. `--http-tls-bind` and
-        // `--grpc-tls-bind` were ignored outright, validation included, and
-        // the plaintext / TLS wire flags never coexisted.
         ServerShape::Wire => {
             push(
                 &mut descriptors,
@@ -422,12 +369,10 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
     TransportSet::new(descriptors)
 }
 
-/// Initialize one node and bind its front transports before serving.
 pub fn bootstrap_server(config: ServerCommandConfig) -> Result<BootedNode, String> {
     BootedNode::boot(config)
 }
 
-/// The only process-level server run path.
 pub fn run_server(config: ServerCommandConfig) -> Result<(), String> {
     if config.role == "witness" {
         return run_witness_server(config);
@@ -462,8 +407,6 @@ fn push(
     }
 }
 
-/// The RedWire and PG-Wire listeners every HTTP/gRPC shape attached to its
-/// node alongside its own transport.
 fn push_wire_family(descriptors: &mut Vec<TransportDescriptor>, config: &ServerCommandConfig) {
     push(
         descriptors,
@@ -488,9 +431,6 @@ fn push_wire_family(descriptors: &mut Vec<TransportDescriptor>, config: &ServerC
     );
 }
 
-/// Apply the pre-#2133 rules for an HTTP/gRPC front bind that degraded away: a
-/// shape whose own listener is gone cannot boot, and the dual shape falls back
-/// to parking on HTTP when only gRPC lost its port.
 fn resolve_degraded_front_binds(
     shape: ServerShape,
     config: &ServerCommandConfig,
@@ -539,16 +479,12 @@ const fn bind_policy(descriptor: &TransportDescriptor) -> BindPolicy {
         return BindPolicy::Fatal;
     }
     match descriptor.kind {
-        // reddb-io/rio-lair#255: an explicit `--wire-tls-bind` must never
-        // degrade into "healthy HTTP, dead TLS".
         TransportKind::WireTls => BindPolicy::Fatal,
         TransportKind::Wire => BindPolicy::ExplicitFatal,
         _ => BindPolicy::Degrade,
     }
 }
 
-/// Resolve a descriptor's TLS material and open its listener, inside the tokio
-/// runtime and after the DB is up.
 fn bind_deferred_transport(
     config: &ServerCommandConfig,
     readiness: &mut TransportReadiness,
@@ -609,8 +545,6 @@ fn bind_deferred_transport(
         _ => PreparedTransport::Plain,
     };
 
-    // A `unix://` or absolute-path RedWire address is a Unix socket; that
-    // listener binds the socket itself.
     #[cfg(unix)]
     if descriptor.kind == TransportKind::Wire
         && (descriptor.bind_addr.starts_with("unix://") || descriptor.bind_addr.starts_with('/'))
@@ -652,8 +586,6 @@ fn bind_deferred_transport(
     }))
 }
 
-/// Bind a listener whose loss ends the boot whether or not the operator named
-/// the port — the shape has nothing left to serve without it.
 fn bind_fatal_listener(
     readiness: &mut TransportReadiness,
     descriptor: &TransportDescriptor,
@@ -665,8 +597,6 @@ fn bind_fatal_listener(
         descriptor.explicit,
     ) {
         Ok(Some(listener)) => Ok(listener),
-        // An implicit default that degraded away: promote the reason the #545
-        // recorder just captured into the fatal error.
         Ok(None) => Err(readiness
             .failed
             .last()
@@ -682,8 +612,6 @@ fn bind_fatal_listener(
     }
 }
 
-/// Bind a sibling listener that pre-#2133 opened inside a detached task: a
-/// contested port is logged and recorded, and the node keeps serving.
 fn bind_degrading_listener(
     readiness: &mut TransportReadiness,
     descriptor: &TransportDescriptor,
@@ -714,11 +642,6 @@ fn bind_degrading_listener(
     }
 }
 
-/// Build the node's single gRPC server, shared by its plain and TLS gRPC
-/// listeners (issue #2140). Constructing one server per listener would give
-/// each its own `PreparedRegistry`, so a prepared_id minted on the plain port
-/// would not resolve on the TLS port. Returns `None` when the node carries no
-/// gRPC transport, so non-gRPC shapes build no server at all.
 fn build_shared_grpc_server(
     context: &ServeContext,
     transports: &[BoundTransport],
@@ -768,8 +691,6 @@ fn attach_env_supervisor(
     let default_advertise = format!("http://{bind_addr}");
     let profile = runtime.db().options().replication.failover_profile;
 
-    // Phase C: Sharded multi-writer cluster mode (`REDDB_TOPOLOGY=cluster` or
-    // `REDDB_CLUSTER_PEERS` configured).
     match crate::cluster::ClusterConfig::from_env(
         &default_node_id,
         &default_advertise,
@@ -899,10 +820,6 @@ fn attach_env_supervisor(
     )
 }
 
-/// Boot a vote-only Witness node (`--role witness`, ADR 0030).
-///
-/// Structurally never constructs [`RedDBRuntime`], never opens a `.rdb` file,
-/// and mounts ONLY `reddb.supervisor.v1.RedDbSupervisor` on the gRPC listener.
 fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
     let bind_addr = config
         .grpc_bind_addr
@@ -993,11 +910,6 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
         .map_err(|err| format!("witness gRPC server: {err}"))
 }
 
-/// Boot a zero-storage stateless cluster router (`--role router` / `REDDB_NODE_ROLE=router`, `B-118e`).
-///
-/// Structurally never constructs [`RedDBRuntime`], never opens a `.rdb` file,
-/// never writes WAL/Raft state, and exposes client-facing HTTP (`5000`) +
-/// RedWire (`5050`) backed by authenticated private gRPC `55055` forwarding.
 fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String> {
     let http_bind_addr = config
         .http_bind_addr
@@ -1023,8 +935,6 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
         .map_err(|err| format!("stateless router tokio runtime: {err}"))?;
 
     let result = tokio_runtime.block_on(async move {
-        // Register before accepting traffic. A container's PID 1 can ignore
-        // SIGTERM by default, and the router never boots the data-node handler.
         #[cfg(unix)]
         let shutdown = router_shutdown_signal()
             .map_err(|err| format!("install stateless router signal handlers: {err}"))?;
@@ -1048,8 +958,6 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
 
         serve_stateless_router(router, http_listener, wire_listener, shutdown).await
     });
-    // The router owns no durable state. Bound teardown even if a blocking
-    // resolver is still looking up a seed that disappeared during shutdown.
     tokio_runtime.shutdown_timeout(Duration::from_secs(2));
     result
 }
@@ -1081,7 +989,6 @@ async fn serve_stateless_router(
         res = router.serve_redwire(wire_listener) => res,
         res = shutdown => res.map_err(|err| format!("stateless router shutdown: {err}")),
     };
-    // Dropping the handle would detach the poller, including any in-flight RPC.
     watcher.abort();
     let _ = watcher.await;
     result
@@ -1102,7 +1009,6 @@ fn require_supervisor_secret(
     Ok(())
 }
 
-/// Build the future that serves one bound transport for the node's lifetime.
 fn serve_transport(
     bound: BoundTransport,
     context: &ServeContext,
@@ -1221,8 +1127,6 @@ fn serve_transport(
             }))
         }
         (TransportKind::GrpcTls, Some(listener), PreparedTransport::GrpcTls(tls)) => {
-            // Issue #2140: the same server instance the plain gRPC listener
-            // serves, so both sockets share one `Arc<PreparedRegistry>`.
             let server =
                 shared_grpc_server(grpc_server)?.with_listener_options(GrpcServerOptions {
                     bind_addr: bind_addr.clone(),
@@ -1261,9 +1165,6 @@ fn serve_transport(
             let wire_runtime = Arc::new(runtime.clone());
             Ok(Box::pin(async move {
                 let listener = into_tokio_listener(listener)?;
-                // `start_redwire_tls_listener_on` does not log for itself, and
-                // issues #1588 / #545 pin this exact line as the wire-TLS
-                // readiness probe.
                 tracing::info!(transport = "redwire+tls", bind = %bind_addr, "listener online");
                 crate::wire::start_redwire_tls_listener_on(listener, wire_runtime, &tls)
                     .await
@@ -1296,15 +1197,12 @@ fn serve_transport(
     }
 }
 
-/// Clone the node's shared gRPC server for one listener. Absent only if a gRPC
-/// transport reached [`serve_transport`] without one being built.
 fn shared_grpc_server(server: &Option<RedDBGrpcServer>) -> Result<RedDBGrpcServer, String> {
     server
         .clone()
         .ok_or_else(|| "gRPC transport served without a bootstrapped gRPC server".to_string())
 }
 
-/// Hand a listener bound during bootstrap over to tokio.
 fn into_tokio_listener(listener: TcpListener) -> Result<tokio::net::TcpListener, String> {
     listener
         .set_nonblocking(true)
@@ -1312,8 +1210,6 @@ fn into_tokio_listener(listener: TcpListener) -> Result<tokio::net::TcpListener,
     tokio::net::TcpListener::from_std(listener).map_err(|err| err.to_string())
 }
 
-/// Park on a background HTTP/HTTPS server thread without holding a tokio
-/// worker.
 async fn join_http_thread(handle: thread::JoinHandle<std::io::Result<()>>) -> Result<(), String> {
     match tokio::task::spawn_blocking(move || handle.join()).await {
         Ok(Ok(Ok(()))) => Err("HTTP server exited unexpectedly".to_string()),
@@ -1323,7 +1219,6 @@ async fn join_http_thread(handle: thread::JoinHandle<std::io::Result<()>>) -> Re
     }
 }
 
-/// Pre-#2133 wording for a sibling listener whose accept loop exited.
 fn log_listener_exit(kind: TransportKind, err: &str) {
     match kind {
         TransportKind::Wire => tracing::error!(err, "redwire listener error"),
@@ -1336,10 +1231,6 @@ fn log_listener_exit(kind: TransportKind, err: &str) {
     }
 }
 
-/// Announce every listener that will accept connections from beyond the
-/// host without TLS. Plaintext is still the default, so an operator who
-/// never configured a certificate has never been told that credentials
-/// and data cross the network in clear.
 fn warn_plaintext_listeners(config: &ServerCommandConfig, transports: &TransportSet) {
     let postgres_tls_configured = config.wire_tls_bind_addr.is_some()
         || (config.wire_tls_cert.is_some() && config.wire_tls_key.is_some());
@@ -1372,21 +1263,12 @@ fn plaintext_listener_needs_warning(
         TransportKind::Router | TransportKind::Http | TransportKind::Grpc | TransportKind::Wire => {
             true
         }
-        // Postgres negotiates TLS on the same bind.
         TransportKind::Postgres => !postgres_tls_configured,
         TransportKind::Https | TransportKind::GrpcTls | TransportKind::WireTls => false,
     };
     plaintext && !crate::transport::is_loopback_bind(&descriptor.bind_addr)
 }
 
-/// Align managed-cluster timing defaults with the strict ordering invariant
-/// enforced by `ClusterConfig::validate_inventory`:
-///   `heartbeat < lease_safety_margin < lease_window < failover_unreachable_ms`
-///   and `election_timeout_base_ms >= lease_window`.
-///
-/// Operator-supplied `REDDB_CLUSTER_FAILOVER_MS` and
-/// `REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS` values are preserved untouched so
-/// invalid explicit configurations continue to fail validation loudly (B-31).
 fn apply_managed_cluster_default_timings(
     cluster_cfg: &mut crate::cluster::ClusterConfig,
     sup_cfg: &mut crate::replication::supervisor::SupervisorConfig,
@@ -1401,16 +1283,12 @@ fn apply_managed_cluster_default_timings(
     }
 }
 
-/// An owner confirms writes until its lease ends. Only after that may the
-/// leader give its ranges to another node.
 fn failover_after_lease_ms(sup_cfg: &crate::replication::supervisor::SupervisorConfig) -> u64 {
     sup_cfg
         .lease_window_ms
         .saturating_add(sup_cfg.lease_safety_margin_ms.max(1_000))
 }
 
-/// Without a leader the members elect a new one after the election timeout. A
-/// longer lease only keeps the ranges of a dead owner closed for longer.
 fn end_lease_with_the_election_timeout(
     sup_cfg: &mut crate::replication::supervisor::SupervisorConfig,
 ) {
@@ -1423,9 +1301,6 @@ fn end_lease_with_the_election_timeout(
         .min(sup_cfg.lease_window_ms / 2);
 }
 
-/// The same limit for a cluster without `REDDB_CLUSTER_VOTERS`. A lower
-/// `REDDB_CLUSTER_FAILOVER_MS` is raised, because such a cluster has no check
-/// that refuses it.
 fn keep_owners_for_their_lease(
     cluster_cfg: &mut crate::cluster::ClusterConfig,
     sup_cfg: &crate::replication::supervisor::SupervisorConfig,
@@ -1466,7 +1341,6 @@ mod tests {
         use crate::cluster::{StatelessRouterConfig, StatelessRouterNode};
         use tokio::net::TcpListener;
 
-        // Never signal the parent test runner or other tests.
         #[cfg(unix)]
         if crate::ran_with_test_env(&[]) {
             return;
@@ -1497,7 +1371,6 @@ mod tests {
         let signal = router_shutdown_signal().expect("install router signal handlers");
         let mut stalled_peer = None;
         let shutdown = async {
-            // Wait for a real poll, then either disappear or never reply.
             let (peer, _) = seed.accept().await?;
             if stop_seed {
                 drop(peer);
@@ -1639,7 +1512,6 @@ mod tests {
             keep_owners_for_their_lease(&mut cfg, &sup_cfg);
             assert_eq!(sup_cfg.lease_window_ms, lease_ms);
             assert_eq!(cfg.failover_unreachable_ms, failover_ms);
-            // Copies are repaired as soon as before.
             assert_eq!(cfg.repair_after_ms, Some(600));
             assert!(sup_cfg.heartbeat_interval_ms * 2 <= sup_cfg.lease_safety_margin_ms);
         }
@@ -1682,7 +1554,6 @@ mod tests {
             let default = limit(None);
             assert!(default >= lease + sup_cfg.heartbeat_interval_ms);
             assert_eq!(limit(Some(lease)), default);
-            // A longer time stays as it was set.
             assert_eq!(limit(Some(lease + 1)), lease + 1);
         }
     }
@@ -1722,7 +1593,6 @@ mod tests {
             assert!(sup_cfg.election_timeout_base_ms >= sup_cfg.lease_window_ms);
         }
 
-        // Explicit invalid operator overrides must NOT be silently rewritten.
         let mut cluster_cfg = ClusterConfig::new(
             "cluster-1",
             "n1",

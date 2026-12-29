@@ -1,6 +1,3 @@
-//! `QUEUE EXTEND` changes one delivery. The deliveries of other queues, also
-//! those that are only in memory, still belong to their consumers.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 

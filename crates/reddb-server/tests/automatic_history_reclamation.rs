@@ -1,4 +1,3 @@
-//! Idle maintenance must reclaim obsolete versions without an explicit VACUUM.
 use std::time::{Duration, Instant};
 
 use reddb_server::{RedDBOptions, RedDBRuntime};

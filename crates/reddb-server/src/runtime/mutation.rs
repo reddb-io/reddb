@@ -1,20 +1,3 @@
-//! Unified row mutation engine.
-//!
-//! All frontends (SQL, HTTP, gRPC, stdio) converge here so that index
-//! maintenance, CDC emission, and result-cache invalidation happen exactly
-//! once per batch regardless of the call site.
-//!
-//! # Kernel selection
-//!
-//! The engine picks a physical write kernel by batch cardinality:
-//!
-//! * `append_one`        — single row; uses `insert_auto` (preprocessors run).
-//! * `append_micro_batch`— 2–128 rows; uses `bulk_insert` (one segment lock).
-//! * `append_bulk`       — >128 rows; same path, batched CDC.
-//!
-//! All kernels share the same semantic steps post-write:
-//! context index → secondary indexes → CDC → one `invalidate_result_cache`.
-
 use reddb_types::encoding::hex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,8 +11,6 @@ use crate::storage::unified::{
 use crate::{RedDBError, RedDBResult};
 use reddb_types::Value;
 
-/// An item too large to replicate is the client's to fix. Any other failure to
-/// store it is internal.
 pub(crate) fn entity_write_error(error: crate::storage::StoreError) -> RedDBError {
     match error {
         crate::storage::StoreError::TooLargeToReplicate { .. } => error.into(),
@@ -37,8 +18,6 @@ pub(crate) fn entity_write_error(error: crate::storage::StoreError) -> RedDBErro
     }
 }
 
-/// One row queued for insertion, already schema-normalised and
-/// validated by the application layer.
 pub(crate) struct MutationRow {
     pub fields: Vec<(String, Value)>,
     pub metadata: Vec<(String, MetadataValue)>,
@@ -46,20 +25,10 @@ pub(crate) struct MutationRow {
     pub vector_links: Vec<VectorRef>,
 }
 
-/// Output of a `MutationEngine::apply` call.
 pub(crate) struct MutationResult {
     pub ids: Vec<EntityId>,
 }
 
-/// Deferred single-row WAL durability handle returned by
-/// [`MutationEngine::apply_with_deferred_wal`].
-///
-/// The entity and its secondary-index entries are already installed under
-/// `row_constraint_lock`, `topology_lock`, and `vault_publication_lock`, and
-/// the WAL batch is enqueued in the group-commit queue. Completing this handle
-/// *after* dropping collection-wide locks lets concurrent single-row writers
-/// (even on `PRIMARY KEY` / `UNIQUE` tables) coalesce into a single durable
-/// `fsync` while preserving strict uniqueness and crash recovery.
 pub(crate) struct PendingSingleRowCommit {
     pub(crate) collection: String,
     pub(crate) id: EntityId,
@@ -71,9 +40,6 @@ pub(crate) struct PendingSingleRowCommit {
     pub(crate) primary_outbox:
         Option<crate::runtime::transactional_replication::PendingPrimaryOutbox>,
     pub(crate) already_durable_primary: Option<(u64, u64)>,
-    /// Present for deferred keyed replacements (`B-48`): replaced entity ID for
-    /// CDC emission on Standalone/Cluster and preimage + index snapshot for
-    /// lossless rollback if group-commit completion fails.
     pub(crate) keyed_previous: Option<EntityId>,
     pub(crate) keyed_rollback_before: Option<crate::storage::unified::store::StoreWalAction>,
     pub(crate) keyed_previous_fields: Option<(EntityId, Vec<(String, Value)>)>,
@@ -85,11 +51,6 @@ impl MutationResult {
     }
 }
 
-/// Central row mutation engine.
-///
-/// Created per-call via `RedDBRuntime::mutation_engine()` and dropped
-/// immediately after `apply` returns. It borrows the runtime rather
-/// than cloning Arcs so there is no allocation overhead on construction.
 pub(crate) struct MutationEngine<'rt> {
     runtime: &'rt crate::RedDBRuntime,
     store: Arc<UnifiedStore>,
@@ -105,9 +66,6 @@ pub(super) enum RowIndexTopologyGuard<'a> {
 }
 
 impl<'a> RowIndexTopologyGuard<'a> {
-    /// Exclusive if the insert has to create the index of the `id` column. A
-    /// caller that already holds the topology shared inserts without it, and
-    /// a later insert creates it.
     pub(super) fn for_insert(
         topology: &'a crate::runtime::lock_order::CollectionTopology,
         needs_id_index: impl Fn() -> bool,
@@ -116,8 +74,6 @@ impl<'a> RowIndexTopologyGuard<'a> {
         if !needs_id_index() {
             return Self::Read(shared);
         }
-        // Never upgrade while retaining a shared guard: another first
-        // writer or DDL may be waiting. Re-estimate under exclusivity.
         drop(shared);
         if topology.shared_by_this_thread() {
             return Self::Read(topology.read());
@@ -137,9 +93,6 @@ impl<'a> RowIndexTopologyGuard<'a> {
     }
 }
 
-/// Internal hints for [`MutationEngine::apply_columnar_with_hints`] allowing
-/// callers that already hold the collection/PK-stripe constraint lock and
-/// resolved DDL-epoch-pinned metadata to skip redundant allocations and locks.
 #[derive(Default)]
 pub(crate) struct ColumnarApplyHints<'a> {
     pub(crate) skip_contract_unique: bool,
@@ -148,13 +101,9 @@ pub(crate) struct ColumnarApplyHints<'a> {
     pub(crate) defer_wal_wait: bool,
     pub(crate) table_arc: Option<Arc<str>>,
     pub(crate) indexed_columns: Option<(&'a [String], &'a [usize])>,
-    /// Columns of the table that the statement leaves out, for several rows.
     pub(crate) left_out: &'a [String],
 }
 
-/// Where each column of the shared list of a table is in `names`; `None` in
-/// the list for one that these rows leave out, which is `NULL` in them. No list
-/// if the rows do not fit into the shared one: they keep their own names.
 pub(crate) fn places_in_shared_columns(
     shared: &[String],
     names: &[String],
@@ -168,7 +117,6 @@ pub(crate) fn places_in_shared_columns(
     (places.iter().flatten().count() == names.len()).then_some(places)
 }
 
-/// The values of one row in the order of the shared list.
 pub(crate) fn put_in_places(mut values: Vec<Value>, places: &[Option<usize>]) -> Vec<Value> {
     let take = |place: &Option<usize>| {
         place.map_or(Value::Null, |at| {
@@ -201,7 +149,6 @@ impl<'rt> MutationEngine<'rt> {
         self
     }
 
-    /// Dispatch to the right kernel by batch size.
     pub(crate) fn apply(
         &self,
         collection: String,
@@ -212,11 +159,6 @@ impl<'rt> MutationEngine<'rt> {
         Ok(result)
     }
 
-    /// Variant of [`Self::apply`] that returns a [`PendingSingleRowCommit`]
-    /// when a single-row insert is eligible to release outer
-    /// `row_constraint_lock` before awaiting the coalesced `WalDurableGrouped`
-    /// `fsync`. Callers MUST drop their outer `row_constraint_lock` and then
-    /// invoke [`crate::RedDBRuntime::complete_pending_single_row_commit`].
     pub(crate) fn apply_with_deferred_wal(
         &self,
         collection: String,
@@ -233,13 +175,6 @@ impl<'rt> MutationEngine<'rt> {
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         let needs_publication_fence = self.runtime.vcs_is_versioned(&collection)?
             || self.runtime.participates_in_foreign_key(&collection);
-        // Public-mutation gate (PLAN.md W1). Every public path that
-        // creates rows funnels through `apply`, so a single check here
-        // covers SQL `INSERT`, gRPC `Insert`/`BulkInsert`, HTTP
-        // `POST /collections/X`, and the native-wire equivalent. The
-        // replica internal apply path uses `LogicalChangeApplier`,
-        // which talks to the store directly and never enters this
-        // method, so legitimate replica catch-up is unaffected.
         self.runtime.admit_row_insert(&collection)?;
         self.enforce_tenant_scope(&collection, &mut rows)?;
         let _row_policies = self
@@ -247,15 +182,6 @@ impl<'rt> MutationEngine<'rt> {
             .prepare_entity_policies(&collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         self.enforce_insert_rls(&collection, &rows)?;
 
-        // Synchronous content-moderation gate (#1274, ADR 0057). For a
-        // collection that declares a `MODERATE (... sync = true)` policy,
-        // every declared text field of every row is screened BEFORE the
-        // durable commit below. A reject refuses the whole write (no row
-        // persists); a provider-down outcome either quarantines the row
-        // (fail-open default — commit hidden, re-moderate async) or blocks
-        // the write (fail-closed opt-in). The gate may inject the reserved
-        // moderation marker field into a row's `fields`, so it runs before
-        // the entity build in the kernels.
         self.runtime
             .apply_sync_moderation_gate(&collection, &mut rows)?;
 
@@ -282,8 +208,6 @@ impl<'rt> MutationEngine<'rt> {
             if constraint_lock.is_none()
                 && self.runtime.index_store_ref().has_unique_index(&collection)
             {
-                // UNIQUE may have appeared while we waited for topology.
-                // Retry in constraint -> topology order before validating keys.
                 drop(topology_guard);
                 continue;
             }
@@ -297,11 +221,6 @@ impl<'rt> MutationEngine<'rt> {
         }
     }
 
-    /// Direct columnar batch insert kernel for uniform pre-normalized table
-    /// batches (PGWire `COPY ... FROM STDIN`). Avoids `Vec<(String, Value)>`
-    /// materialization, full-row `field_snapshots` cloning, and per-row
-    /// `EntityId` atomic increments while upholding all write-gate, privilege,
-    /// lock-order, unique-index, memory-admission, FK, index, and CDC invariants.
     pub(crate) fn apply_columnar(
         &self,
         collection: String,
@@ -314,10 +233,6 @@ impl<'rt> MutationEngine<'rt> {
         Ok(result)
     }
 
-    /// Variant of [`Self::apply_columnar`] for callers that have already
-    /// validated table-contract PK/UNIQUE rules under `constraint_lock` via
-    /// `normalize_and_check_columnar_batch`, avoiding a duplicate hash-index
-    /// probe pass while still enforcing standalone `CREATE UNIQUE INDEX` rules.
     pub(crate) fn apply_columnar_after_contract_unique(
         &self,
         collection: String,
@@ -337,13 +252,6 @@ impl<'rt> MutationEngine<'rt> {
         Ok(result)
     }
 
-    /// Deferred-WAL variant of [`Self::apply_columnar_after_contract_unique`].
-    ///
-    /// When `rows.len() == 1` and `defer_wal_wait` is true (and no FK fence is
-    /// required), enqueues the row into `WalDurableGrouped` via
-    /// `insert_auto_enqueued`, releases `vault_publication_lock`, populates
-    /// secondary indexes, and returns [`PendingSingleRowCommit`] so the caller
-    /// can drop `row_constraint_lock` before awaiting the coalesced `fsync`.
     pub(crate) fn apply_columnar_after_contract_unique_deferred(
         &self,
         collection: String,
@@ -367,8 +275,6 @@ impl<'rt> MutationEngine<'rt> {
         )
     }
 
-    /// Fast-path columnar insert with pre-resolved DDL-epoch-pinned metadata
-    /// and caller-held constraint lock (exclusive or PK-striped).
     pub(crate) fn apply_columnar_with_hints(
         &self,
         collection: String,
@@ -448,7 +354,6 @@ impl<'rt> MutationEngine<'rt> {
         hints: ColumnarApplyHints<'_>,
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         let n = rows.len();
-        // Canonical lock order: constraint_lock -> topology_lock -> vault_publication_lock.
         let _branch_publication = has_fk.then(|| self.store.vault_publication_lock.lock());
 
         if !hints.skip_standalone_unique {
@@ -500,8 +405,6 @@ impl<'rt> MutationEngine<'rt> {
                         slots.push(idx);
                     }
                 }
-                // If an index references a dotted body path or missing column, fall
-                // back to preserving all columns for the index batch.
                 if s.len() < indexed_cols.len() {
                     Some((schema.as_ref().clone(), (0..schema.len()).collect()))
                 } else {
@@ -520,7 +423,6 @@ impl<'rt> MutationEngine<'rt> {
             };
         let has_secondary_indexes = !indexed_slots.is_empty();
 
-        // Align with SegmentManager::column_schema() so every row shares ONE Arc.
         let (target_schema, places): (Arc<Vec<String>>, Option<Vec<Option<usize>>>) = {
             let manager_schema = self.store.get_collection(&collection).and_then(|mgr| {
                 if mgr.column_schema().is_none() {
@@ -638,12 +540,6 @@ impl<'rt> MutationEngine<'rt> {
             .index_store_ref()
             .begin_insert_publication(&collection, current_xid);
         if n == 1 && hints.defer_wal_wait {
-            // Single-row fast path under `WalDurableGrouped`: enqueue the WAL
-            // batch and drop `vault_publication_lock` immediately so concurrent
-            // writers coalesce into a single fsync after releasing collection locks.
-            // On a Primary server, fuse the user data row and its `RBO1`
-            // replication outbox row into ONE atomic `TxCommitBatch` under an
-            // unbroken `vault_publication_lock -> logical_publication` fence.
             let entity = entities.remove(0);
             let (id, deferred_wal, staged_primary) =
                 if self.runtime.can_fuse_autocommit_primary_insert() {
@@ -777,8 +673,6 @@ impl<'rt> MutationEngine<'rt> {
             }
 
             if let Some((wal_pending, wal_actions, _unversioned_before)) = deferred_wal {
-                // Only indexed columns are needed for secondary-index rollback
-                // if group-commit completion fails, avoiding wide payload clones.
                 let rollback_fields: Vec<(String, Value)> = if has_secondary_indexes {
                     indexed_schema
                         .iter()
@@ -942,7 +836,6 @@ impl<'rt> MutationEngine<'rt> {
         topology_guard: RowIndexTopologyGuard<'_>,
         defer_wal_wait: bool,
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
-        // Canonical lock order: constraint_lock -> topology_lock -> vault_publication_lock.
         let _branch_publication =
             needs_publication_fence.then(|| self.store.vault_publication_lock.lock());
         if let Some(previous) = self.keyed_previous {
@@ -968,8 +861,6 @@ impl<'rt> MutationEngine<'rt> {
         );
         let growth_bytes = growth_bytes.saturating_add(index_growth_bytes);
         self.runtime.check_memory_line(&collection, growth_bytes)?;
-        // Reserve rows and every affected index together before either the
-        // single-row or batch kernel can publish data or create idx_id.
         let _reservation = self.runtime.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             &format!("insert into {collection}"),
@@ -981,8 +872,6 @@ impl<'rt> MutationEngine<'rt> {
             hook();
         }
 
-        // Only the exclusive branch can need an automatic index. Publish it
-        // before either kernel writes, then allow ordinary writers to overlap.
         if let Some(first) = rows.first().filter(|_| topology_guard.is_exclusive()) {
             self.maybe_auto_index_id(&collection, &first.fields);
         }
@@ -996,8 +885,6 @@ impl<'rt> MutationEngine<'rt> {
         }
     }
 
-    // ── Kernel: single row ────────────────────────────────────────────────
-
     fn append_one(
         &self,
         collection: String,
@@ -1005,10 +892,6 @@ impl<'rt> MutationEngine<'rt> {
         topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
         defer_wal_wait: bool,
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
-        // Build entity directly in columnar layout when field names are unique
-        // (always true for normalized SQL table rows), avoiding a per-row
-        // HashMap allocation and preserving columnar storage for subsequent
-        // point lookups and UPDATEs.
         let mut entity = build_table_entity_from_ref(
             self.store.as_ref(),
             &collection,
@@ -1018,19 +901,6 @@ impl<'rt> MutationEngine<'rt> {
             &row.vector_links,
         );
 
-        // MVCC xmin stamping (#30).
-        //
-        // Inside a BEGIN-wrapped transaction the writer reuses its
-        // tx xid; outside (autocommit) we draw a "born committed" xid
-        // from the snapshot manager's pool. Pool xids skip the
-        // active-set insert/remove pair entirely — a pool refill costs
-        // one `fetch_add(BATCH)` per `AUTOCOMMIT_POOL_BATCH` writes
-        // instead of two `state.write()` lock acquisitions per write.
-        // Visibility is identical: the legacy `begin()/commit()` pair
-        // also leaves the xid out of `active` and `aborted` by the
-        // time `insert_auto` runs, so concurrent readers see the same
-        // row state either way (see `SnapshotManager::allocate_committed_xid`).
-        // xmin=0 is no longer emitted for freshly-written rows.
         let versioned = self.runtime.vcs_is_versioned(&collection)?;
         let mut branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
         let transaction_xid = if self.keyed_previous.is_some() {
@@ -1061,8 +931,6 @@ impl<'rt> MutationEngine<'rt> {
             )?;
         }
 
-        // Write. `insert_auto` internally runs preprocessors, context index,
-        // and cross-ref indexing — no need to repeat them here.
         let previous_fields = self
             .keyed_previous
             .flatten()
@@ -1081,8 +949,6 @@ impl<'rt> MutationEngine<'rt> {
                     )
                 })
             });
-        // A plain insert only has to cover the window between its row and its
-        // index entries. A keyed write replaces a row and its entries.
         let index_store = self.runtime.index_store_ref();
         let publication = if self.keyed_previous.is_some() {
             index_store.begin_indexed_mutation(&collection)
@@ -1100,13 +966,6 @@ impl<'rt> MutationEngine<'rt> {
             && self.keyed_previous.is_none()
             && row.metadata.is_empty()
             && !versioned;
-        // `write_keyed_row_staged` runs inside `StoreWalCaptureGuard` so zero
-        // pager B-tree pages are dirtied (`dirty_page_count() == 0`). When a
-        // WAL commit coordinator or embedded WAL is active, both
-        // `WalDurableGrouped` and `Strict` modes commit atomically via
-        // `enqueue_deferred_store_wal_actions` (avoiding `flush_paged_state()`
-        // superblock/page-rewrite amplification on every KV op while still
-        // strictly fsyncing the WAL batch in `Strict` mode — `B-48`).
         let can_defer_keyed_wal = defer_wal_wait
             && self.keyed_previous.is_some()
             && !versioned
@@ -1247,7 +1106,6 @@ impl<'rt> MutationEngine<'rt> {
         );
 
         drop(branch_publication);
-        // Secondary indexes (not handled by insert_auto)
         if let Some((previous, ref fields)) = previous_fields {
             self.runtime
                 .index_store_ref()
@@ -1291,7 +1149,6 @@ impl<'rt> MutationEngine<'rt> {
         }
         drop(publication);
 
-        // Callbacks may write again, including to this collection.
         drop(topology_guard);
 
         if let Some(staged) = staged_primary {
@@ -1355,7 +1212,6 @@ impl<'rt> MutationEngine<'rt> {
             ));
         }
 
-        // CDC + cache invalidation (once)
         let lsns = if records.is_some() {
             self.runtime.invalidate_result_cache();
             self.runtime
@@ -1377,9 +1233,6 @@ impl<'rt> MutationEngine<'rt> {
         Ok((MutationResult { ids: vec![id] }, None))
     }
 
-    // ── Kernel: batch (micro and bulk share the same code path) ──────────
-
-    /// Stores all of `entities` or, after an error, none.
     fn store_batch(
         &self,
         collection: &str,
@@ -1412,8 +1265,6 @@ impl<'rt> MutationEngine<'rt> {
             .index_store_ref()
             .indexed_columns_set(&collection);
         let has_secondary_indexes = !indexed_cols.is_empty();
-        // Only copy the indexed columns per row (e.g. `id`/`org_id`) rather
-        // than cloning wide unindexed payload strings for all N rows.
         let filter_indexed_fields =
             has_secondary_indexes && !indexed_cols.iter().any(|col| col.contains('.'));
 
@@ -1422,11 +1273,6 @@ impl<'rt> MutationEngine<'rt> {
         } else {
             Vec::new()
         };
-        // Pre-scan: if no row has metadata, skip the per-row
-        // `metadata_batch` vec (a Vec<(String, MetadataValue)> push +
-        // index accounting for nothing). For OLTP bulk inserts the
-        // common case is "rows without metadata" — the branch skips
-        // 25K zero-length Vec pushes per bench typed_insert batch.
         let any_metadata = rows.iter().any(|r| !r.metadata.is_empty());
         let mut metadata_batch: Vec<Vec<(String, MetadataValue)>> = if any_metadata {
             Vec::with_capacity(n)
@@ -1435,12 +1281,6 @@ impl<'rt> MutationEngine<'rt> {
         };
         let mut entities: Vec<UnifiedEntity> = Vec::with_capacity(n);
 
-        // Resolve the writer xid once — every entity in this batch
-        // shares it. Inside a tx we reuse the active xid; in
-        // autocommit we draw a pool-backed pre-committed xid so every
-        // row in the batch lands with a single coherent xmin (#30
-        // single-statement single-xid invariant). Pool semantics match
-        // the previous `begin()/commit()` pair — see `append_one`.
         let versioned = self.runtime.vcs_is_versioned(&collection)?;
         let branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
         let current_xid = match self.runtime.write_xid_closing(&collection, None) {
@@ -1454,12 +1294,6 @@ impl<'rt> MutationEngine<'rt> {
             None => self.runtime.snapshot_manager().allocate_committed_xid(),
         };
 
-        // If this collection has no context index enabled AND no row
-        // carries node/vector links, the per-row `store.get(id)` in the
-        // post-write maintenance loop below is wasted work — both
-        // downstream indexers would no-op on the entity. Hoisting this
-        // check out of the loop lets us skip N lookups on the default
-        // OLTP insert path.
         let ci_enabled = self
             .store
             .context_index()
@@ -1473,17 +1307,8 @@ impl<'rt> MutationEngine<'rt> {
             rows.first().map(|row| row.fields.as_slice()),
         );
 
-        // Build the `Arc<str>` for the collection name once and clone
-        // it cheaply per row. Before this the per-row path did
-        // `Arc::from(collection: &str)` which allocates each time —
-        // 25 000 heap allocations on a bench bulk.
         let table_arc: Arc<str> = Arc::from(collection.as_str());
 
-        // When every row in the batch carries the same unique column order
-        // (standard for multi-row INSERT and PGWire COPY FROM STDIN), align
-        // with the collection's authoritative `SegmentManager::column_schema()`
-        // (initializing it if empty) so every row shares ONE `Arc<Vec<String>>`
-        // without allocating per-row HashMaps.
         let shared_schema: Option<(Arc<Vec<String>>, Option<Vec<usize>>)> =
             rows.first().and_then(|first| {
                 let mut names = Vec::with_capacity(first.fields.len());
@@ -1596,10 +1421,6 @@ impl<'rt> MutationEngine<'rt> {
             .index_store_ref()
             .begin_insert_publication(&collection, current_xid);
         let add = || {
-            // When any row carries metadata (e.g. `WITH TTL` / `WITH METADATA` on a
-            // multi-row KV or table insert), capture `bulk_insert` and all per-row
-            // `set_metadata` writes into ONE single WAL commit (`B-59`) instead of
-            // issuing `1 + N` separate WAL `fdatasync`s.
             let metadata_wal_capture = if any_metadata
                 && !self.store.is_read_only()
                 && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
@@ -1610,7 +1431,6 @@ impl<'rt> MutationEngine<'rt> {
             } else {
                 None
             };
-            // Single lock acquisition for the entire batch.
             let ids = self.store_batch(&collection, entities)?;
             for (&id, metadata) in ids.iter().zip(metadata_batch) {
                 if !metadata.is_empty() {
@@ -1644,8 +1464,6 @@ impl<'rt> MutationEngine<'rt> {
             add,
         )?;
 
-        // Without a context index and without links (the common OLTP
-        // bulk-insert shape) the whole loop disappears.
         if needs_entity_fetch {
             for &id in &ids {
                 if let Some(entity) = self.store.get(&collection, id) {
@@ -1661,10 +1479,6 @@ impl<'rt> MutationEngine<'rt> {
             }
         }
 
-        // Secondary indexes: fused pass — one registry-lock acquisition
-        // for the whole batch. When the collection has no registered
-        // secondary indexes, we've already skipped the field_snapshots
-        // clone loop above, so there's nothing to hand over.
         if has_secondary_indexes {
             let index_rows: Vec<(EntityId, Vec<(String, Value)>)> = ids
                 .iter()
@@ -1680,9 +1494,6 @@ impl<'rt> MutationEngine<'rt> {
 
         drop(topology_guard);
 
-        // CDC: emit once per entity but only ONE cache invalidation for the batch.
-        // Previous code called cdc_emit() per row which triggered
-        // invalidate_result_cache() N times — one write-lock acquisition per row.
         self.runtime.invalidate_result_cache();
         let lsns = self
             .runtime
@@ -1724,27 +1535,6 @@ impl<'rt> MutationEngine<'rt> {
                 .any(|(name, _)| name.eq_ignore_ascii_case("value"))
     }
 
-    // ── Implicit primary-key index (#112) ────────────────────────────────
-    //
-    // When the first insert into a fresh collection carries a column
-    // named `id`, register a HASH index on it transparently. PG and
-    // Mongo both auto-index `id` (PG via `PRIMARY KEY`, Mongo via
-    // `_id`); RedDB previously did not, so `WHERE id = N` fell through
-    // to a full segment scan. Per the perf research in
-    // `docs/perf/delete-sequential-2026-05-06.md`, this opens a 4× gap
-    // on `delete_sequential` at 10k items.
-    //
-    // Match is **case-sensitive `id`** to start (conservative — does
-    // not auto-index `Id`, `ID`, or `rid`). The hook is a
-    // no-op once any index already covers the `id` column on the
-    // collection (whether auto-created here, or via explicit
-    // `CREATE INDEX ... USING HASH/BTREE`).
-    //
-    // Opt-out: set `UnifiedStoreConfig::auto_index_id = false`.
-    //
-    // Build cost is zero entities here — the hook fires before the
-    // first row is indexed, so the standard
-    // `index_entity_insert{,_batch}` call that follows populates it.
     fn maybe_auto_index_id(&self, collection: &str, fields: &[(String, Value)]) {
         let index_store = self.runtime.index_store_ref();
         if !index_store.needs_auto_id_index(collection, fields, self.store.config().auto_index_id) {
@@ -1762,23 +1552,14 @@ impl<'rt> MutationEngine<'rt> {
     fn create_auto_id_index(&self, collection: &str) {
         let index_store = self.runtime.index_store_ref();
         let columns = vec!["id".to_string()];
-        // Build with no entities — the caller's per-row index pass
-        // (`index_entity_insert` for single, `index_entity_insert_batch`
-        // for batch) is what populates the index. We cannot back-fill
-        // here because the rows haven't reached the segment yet.
         if let Err(err) = index_store.create_index(
             "idx_id",
             collection,
             &columns,
             super::index_store::IndexMethodKind::Hash,
-            /* unique */ false,
+            false,
             &[],
         ) {
-            // Surface the error in tracing but don't fail the insert —
-            // the row still lands; subsequent reads merely fall back to
-            // the scan path. Likely cause: the underlying hash index
-            // already exists from a previous registration that wasn't
-            // cleaned up.
             tracing::debug!(
                 target: "reddb::runtime::auto_index_id",
                 collection = %collection,
@@ -1794,8 +1575,6 @@ impl<'rt> MutationEngine<'rt> {
             method: super::index_store::IndexMethodKind::Hash,
             unique: false,
         };
-        // Use the same durable registry as explicit CREATE INDEX. Without it
-        // the implicit index disappears after reopen or physical restore.
         if let Err(err) = self
             .runtime
             .persist_runtime_index_descriptor(descriptor.clone())
@@ -1810,7 +1589,6 @@ impl<'rt> MutationEngine<'rt> {
             return;
         }
         index_store.register(descriptor);
-        // An optional access path changes planning cost, but leaves prepared SQL valid.
         self.runtime.clear_cached_query_plans();
     }
 }
@@ -1823,7 +1601,6 @@ pub(crate) fn enforce_tenant_fields(
     let Some(tenant_column) = runtime.tenant_column(collection) else {
         return Ok(());
     };
-    // A dumped row keeps what it had.
     if runtime.importing_dump(collection) {
         return Ok(());
     }
@@ -1906,11 +1683,6 @@ pub(crate) fn enforce_tenant_fields(
 }
 
 impl crate::RedDBRuntime {
-    /// Complete a deferred keyed write (`B-48`) after outer per-collection
-    /// locks (`row_constraint_lock`, `topology_lock`, `vault_publication_lock`)
-    /// have been dropped. Awaits the single coalesced `.rdb` WAL `fdatasync`,
-    /// restoring any replaced row + metadata + secondary index entry on error,
-    /// then publishes any fused Primary outbox or emits Standalone/Cluster CDC.
     pub(crate) fn complete_pending_keyed_commit(
         &self,
         mut pending: PendingSingleRowCommit,
@@ -1920,10 +1692,6 @@ impl crate::RedDBRuntime {
             if let Err(error) =
                 store.complete_grouped_actions(&mut wal_pending, &pending.wal_actions)
             {
-                // Canonical lock order for rollback: constraint_lock ->
-                // topology_lock -> vault_publication_lock. Keep `wal_pending`
-                // alive across rollback so embedded checkpoint FIFO fencing
-                // observes the failed ticket while staged rows are restored.
                 let constraint_lock =
                     crate::application::collection_contract_enforcer::row_constraint_lock(
                         self,
@@ -2040,8 +1808,6 @@ impl crate::RedDBRuntime {
         Ok(())
     }
 
-    /// Returns true when `collection` has at least one enabled DELETE subscription.
-    /// Used to decide whether pre-delete snapshots need to be captured.
     pub(crate) fn collection_has_delete_subscriptions(&self, collection: &str) -> bool {
         let Some(contract) = self.db().collection_contract_arc(collection) else {
             return false;
@@ -2054,9 +1820,6 @@ impl crate::RedDBRuntime {
         })
     }
 
-    /// Emit one UPDATE event per applied mutation into each matching subscription queue.
-    /// `before` comes from `applied.pre_mutation_fields` and `after` from the updated entity.
-    /// Only changed fields (`modified_columns`) appear in the payload.
     pub(crate) fn emit_update_events_for_collection(
         &self,
         collection: &str,
@@ -2101,8 +1864,6 @@ impl crate::RedDBRuntime {
         Ok(())
     }
 
-    /// Emit one DELETE event per deleted entity into each matching subscription queue.
-    /// `pre_images` maps entity_id → the row snapshot captured before deletion.
     pub(crate) fn emit_delete_events_for_collection(
         &self,
         collection: &str,
@@ -2158,10 +1919,6 @@ impl crate::RedDBRuntime {
     }
 }
 
-/// Returns the effective queue name for event routing.
-/// Per-tenant subscriptions are namespaced as `{tenant}__{target_queue}` when a
-/// tenant context is active; cluster-wide (`all_tenants`) subscriptions always
-/// use the bare queue name.
 pub(crate) fn effective_queue_name(
     subscription: &crate::catalog::SubscriptionDescriptor,
 ) -> String {
@@ -2344,7 +2101,6 @@ fn table_row_after_json(entity: &UnifiedEntity) -> JsonValue {
     JsonValue::Object(object)
 }
 
-/// Add the fields of a document next to its `body`, as `SELECT *` shows them.
 fn show_document_fields(value: &mut JsonValue) {
     let JsonValue::Object(object) = value else {
         return;
@@ -2356,8 +2112,6 @@ fn show_document_fields(value: &mut JsonValue) {
     }
 }
 
-/// Remove `redact_fields` from one side of an event. A document carries its
-/// fields twice, on their own and inside the body, so a name covers both.
 fn redact_json_object(mut value: JsonValue, redact_fields: &[String], kind: &str) -> JsonValue {
     for field in redact_fields {
         if kind != "document" {
@@ -2375,7 +2129,6 @@ fn redact_json_object(mut value: JsonValue, redact_fields: &[String], kind: &str
         };
         match object.get_mut("body") {
             Some(body) if matches!(body, JsonValue::Object(_)) => redact_path(body, path),
-            // Nothing can be found in a body in any other form.
             Some(body) => *body = redacted_value(),
             None => {}
         }
@@ -2387,8 +2140,6 @@ fn redacted_value() -> JsonValue {
     JsonValue::String("[REDACTED]".to_string())
 }
 
-/// Names match in any case, `*` matches every name, and the elements of a list
-/// are searched like the list itself.
 fn redact_path(value: &mut JsonValue, path: &str) {
     let (key, rest) = match path.split_once('.') {
         Some((key, rest)) => (key, Some(rest)),
@@ -2408,7 +2159,6 @@ fn redact_path(value: &mut JsonValue, path: &str) {
                     redact_child(child);
                 }
             }
-            // The event says that the field is redacted even when it is absent.
             if !found && rest.is_none() {
                 object.insert(key.to_string(), redacted_value());
             }
@@ -2427,7 +2177,6 @@ fn redact_path(value: &mut JsonValue, path: &str) {
     }
 }
 
-/// The `id` field of the item, or its rid when it has none or redacts it.
 fn event_subject_id(after: &JsonValue, redact_fields: &[String], rid: u64) -> JsonValue {
     let redacted = redact_fields
         .iter()
@@ -2446,9 +2195,6 @@ fn current_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-// ── Helper ────────────────────────────────────────────────────────────────
-
-/// Build a `UnifiedEntity` from validated fields, mirroring `BatchBuilder::add_row`.
 pub(super) fn build_table_entity(
     store: &UnifiedStore,
     collection: &str,
@@ -2465,8 +2211,6 @@ pub(super) fn build_table_entity(
     )
 }
 
-/// Build a columnar `UnifiedEntity` sharing an already-built `Arc<Vec<String>>`
-/// schema without allocating a per-row `HashMap`.
 fn build_table_entity_columnar(
     store: &UnifiedStore,
     table: Arc<str>,
@@ -2499,11 +2243,6 @@ fn build_table_entity_columnar(
     entity
 }
 
-/// Build a single-row `UnifiedEntity` from borrowed `(name, value)` pairs.
-/// Reuses the collection's authoritative `SegmentManager::column_schema()`
-/// (initializing it if empty) so single-row INSERTs avoid allocating a per-row
-/// `HashMap` or duplicate `Arc<Vec<String>>` while keeping `Arc::ptr_eq`
-/// invariant across INSERT and UPDATE.
 fn build_table_entity_from_ref(
     store: &UnifiedStore,
     collection: &str,
@@ -2577,9 +2316,6 @@ fn build_table_entity_from_ref(
     build_table_entity_shared(store, table, fields.to_vec(), node_links, vector_links)
 }
 
-/// Variant that takes an already-built `Arc<str>` for the collection
-/// name. Callers that batch-insert share ONE Arc across every row in
-/// the batch rather than paying 25k `Arc::from(&str)` allocations.
 fn build_table_entity_shared(
     store: &UnifiedStore,
     table: Arc<str>,
@@ -2588,19 +2324,8 @@ fn build_table_entity_shared(
     vector_links: &[VectorRef],
 ) -> UnifiedEntity {
     let id = store.next_entity_id();
-    let kind = EntityKind::TableRow {
-        table,
-        row_id: 0, // assigned by SegmentManager::bulk_insert
-    };
+    let kind = EntityKind::TableRow { table, row_id: 0 };
 
-    // Only populate the `named` HashMap — `SegmentManager::bulk_insert`
-    // converts named→columnar for the entire batch under a single
-    // shared schema. The earlier path also cloned every value into
-    // `columns` here, which was 15 Value clones per 15-col row =
-    // 375 000 wasted clones on a 25k typed_insert bulk. Verified
-    // with a follow-up bench that this dedup does NOT regress any
-    // read scenario — the fake "9k select_point" was a stale-binary
-    // illusion, not a real regression caused by this change.
     let mut row = RowData::new(Vec::new());
     row.named = Some(Box::new(fields.into_iter().collect()));
 
@@ -2626,15 +2351,10 @@ fn build_table_entity_shared(
     entity
 }
 
-// ── #293: UPDATE / DELETE event helpers ──────────────────────────────────────
-
-/// Convert any entity's row data to a JSON object.
 pub(crate) fn entity_row_json(entity: &UnifiedEntity) -> JsonValue {
     table_row_after_json(entity)
 }
 
-/// Build the `before` object for an UPDATE event: only columns listed in
-/// `modified_columns` from the pre-mutation snapshot.
 fn build_update_before_json(
     mutation: &crate::application::entity::AppliedEntityMutation,
 ) -> JsonValue {
@@ -2655,8 +2375,6 @@ fn build_update_before_json(
     JsonValue::Object(object)
 }
 
-/// Build the `after` object for an UPDATE event: only changed columns from
-/// the post-mutation entity.
 fn build_update_after_json(modified_columns: &[String], entity: &UnifiedEntity) -> JsonValue {
     if modified_columns.is_empty() {
         return JsonValue::Object(JsonMap::new());
@@ -2671,11 +2389,6 @@ fn build_update_after_json(modified_columns: &[String], entity: &UnifiedEntity) 
                     object.insert(key.clone(), value.to_json());
                 }
             }
-            // Post-cutover (PRD-1398) a document's canonical data lives only in
-            // the binary `body` container, so a document UPDATE reports `body`
-            // as the changed column. Surface the body's top-level fields into
-            // the event `after` image — mirroring the GET presentation derive —
-            // so subscribers see the document projections (e.g. `score`).
             if changed.contains("body") {
                 if let Some(Value::Json(bytes)) = named.get("body") {
                     if let Some(body_fields) = crate::document_body::body_fields(bytes) {
@@ -2749,10 +2462,6 @@ fn update_event_payload(
         .map_err(|err| RedDBError::Internal(format!("encode update event payload: {err}")))
 }
 
-/// Emit exactly one `truncate` event per enabled subscription.
-///
-/// Called from `execute_truncate` before the rows are wiped so the count is
-/// still accurate. Collections without any enabled subscription are a no-op.
 pub(crate) fn emit_truncate_event_for_collection(
     runtime: &crate::RedDBRuntime,
     collection: &str,
@@ -2783,12 +2492,6 @@ pub(crate) fn emit_truncate_event_for_collection(
     Ok(())
 }
 
-/// Emit exactly one `collection_dropped` event per enabled subscription.
-///
-/// Called from the DROP path **before** the collection storage and contract
-/// are removed. The subscription entries are then stripped from the contract
-/// that will be persisted (they cease to be relevant once the source is
-/// gone), but the target queue is preserved so consumers can drain.
 pub(crate) fn emit_collection_dropped_event_for_collection(
     runtime: &crate::RedDBRuntime,
     collection: &str,

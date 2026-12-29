@@ -1,15 +1,3 @@
-//! Catalog AST-leaf descriptors (ADR 0053, RQL Phase 2 S4b).
-//!
-//! These descriptor types are referenced directly by the canonical SQL AST
-//! (`CreateTableQuery.{subscriptions, analytics_config}` and the `ALTER TABLE`
-//! event/analytics operations). Re-homing them into the neutral keystone crate
-//! removes a `QueryExpr -> reddb-server` leaf edge so the AST can later move to
-//! `reddb-io-rql` with no server dependency.
-//!
-//! The server's `crate::catalog` module keeps a re-export shim so existing
-//! call-sites stay untouched (byte-faithful move, same pattern as #1061/#1062).
-
-/// Profile specializing a `Table` collection (ADR 0087).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TableProfile {
     #[default]
@@ -35,7 +23,6 @@ impl TableProfile {
     }
 }
 
-/// Profile specializing a `Kv` collection (ADR 0087).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum KvProfile {
     #[default]
@@ -64,7 +51,6 @@ impl KvProfile {
     }
 }
 
-/// Profile specializing a `Graph` collection (ADR 0087).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GraphProfile {
     #[default]
@@ -90,7 +76,6 @@ impl GraphProfile {
     }
 }
 
-/// Profile specializing a `TimeSeries` collection (ADR 0087).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TimeSeriesProfile {
     #[default]
@@ -116,7 +101,6 @@ impl TimeSeriesProfile {
     }
 }
 
-/// Index/storage strategy for a `Vector` collection (ADR 0087).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum VectorIndexStrategy {
     #[default]
@@ -142,12 +126,6 @@ impl VectorIndexStrategy {
     }
 }
 
-/// The canonical 8-model multi-structure taxonomy (ADR 0087).
-///
-/// Specialized storage/access profiles (`Ledger`, `Config`, `Vault`, `Tree`,
-/// `Metrics`) are represented as model-scoped ADTs rather than flat top-level
-/// models so every core model carries a single compile-time routing, schema,
-/// and replication contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CollectionModel {
     Table(TableProfile),
@@ -191,7 +169,6 @@ impl CollectionModel {
         matches!(self, Self::TimeSeries(_))
     }
 
-    /// Canonical core model name under ADR 0087.
     pub const fn core_name(self) -> &'static str {
         match self {
             Self::Table(_) => "table",
@@ -205,7 +182,6 @@ impl CollectionModel {
         }
     }
 
-    /// Model-scoped profile name under ADR 0087.
     pub const fn profile_name(self) -> &'static str {
         match self {
             Self::Table(profile) => profile.as_str(),
@@ -217,14 +193,6 @@ impl CollectionModel {
     }
 }
 
-/// Schema enforcement mode for a collection contract.
-///
-/// - `Strict`: only declared columns are accepted on write and index creation;
-///   unknown columns fail loudly.
-/// - `SemiStructured` (`FLEXIBLE`): declared columns enforce full SQL types,
-///   nullability, defaults, `CHECK`, `GENERATED`, `UNIQUE`, and `PRIMARY KEY`
-///   constraints while permitting arbitrary extra typed custom fields per row.
-/// - `Dynamic`: schemaless / open fields; absent fields evaluate to `NULL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SchemaMode {
     Strict,
@@ -241,8 +209,6 @@ impl SchemaMode {
         }
     }
 
-    /// Parse SQL DDL schema-mode spelling (`strict`, `flexible`,
-    /// `semi_structured`, `semistructured`, `dynamic`, case-insensitive).
     pub fn from_sql_name(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "strict" => Some(Self::Strict),
@@ -269,8 +235,6 @@ impl SubscriptionOperation {
         }
     }
 
-    // `from_str` returns `Option`, not `Result` — different semantics from the
-    // `std::str::FromStr` trait method, so the trait is intentionally not used.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.to_ascii_uppercase().as_str() {
@@ -284,7 +248,6 @@ impl SubscriptionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionDescriptor {
-    /// Logical name for this subscription. Empty string for legacy unnamed subscriptions.
     pub name: String,
     pub source: String,
     pub target_queue: String,
@@ -292,20 +255,9 @@ pub struct SubscriptionDescriptor {
     pub where_filter: Option<String>,
     pub redact_fields: Vec<String>,
     pub enabled: bool,
-    /// When true, events are routed to the bare `target_queue` regardless of
-    /// the current tenant — a cluster-wide subscription. When false (default),
-    /// events are namespaced as `{tenant}/{target_queue}` whenever a tenant
-    /// context is active, enforcing per-tenant isolation.
     pub all_tenants: bool,
 }
 
-/// A graph-analytics output declared by `CREATE GRAPH ... WITH ANALYTICS (...)`.
-///
-/// Each variant maps to a family of pure graph algorithms (issues #795-#797)
-/// and resolves as a virtual `<graph>.<output>` view returning that family's
-/// native row shape. The `using` option selects the concrete algorithm inside
-/// the family (e.g. `centrality (using = pagerank)`); the remaining options are
-/// algorithm parameters carried verbatim into the executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AnalyticsOutput {
     Communities,
@@ -322,8 +274,6 @@ impl AnalyticsOutput {
         }
     }
 
-    // `from_str` returns `Option`, not `Result` — different semantics from the
-    // `std::str::FromStr` trait method, so the trait is intentionally not used.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
@@ -335,100 +285,50 @@ impl AnalyticsOutput {
     }
 }
 
-/// One enabled analytics output plus its declared options. Persisted in the
-/// parent graph's `CollectionContract` (WAL-backed) and surfaced on the
-/// `CollectionDescriptor` so the resolver can recognise `<graph>.<output>`.
-///
-/// `SHOW COLLECTIONS` behaviour (issue #800 HITL decision): analytics outputs
-/// resolve as virtual `<graph>.<output>` views and are deliberately **not**
-/// registered as top-level collections. They therefore never appear in
-/// `SHOW COLLECTIONS` — not by default and not under `SHOW COLLECTIONS
-/// INCLUDING INTERNAL` — keeping the parent graph's listing clean. Only the
-/// parent graph collection is listed; its enabled outputs are introspectable
-/// through this `analytics_config` on the parent's descriptor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnalyticsViewDescriptor {
     pub output: AnalyticsOutput,
-    /// `using = <algorithm>` — concrete algorithm within the output family.
-    /// `None` resolves to the family default (louvain / connected-components /
-    /// pagerank).
     pub algorithm: Option<String>,
-    /// `resolution = <f64>` — Louvain resolution (γ) for `communities`.
     pub resolution: Option<f64>,
-    /// `max_iterations = <i64>` — iteration cap for iterative centralities.
     pub max_iterations: Option<i64>,
-    /// `tolerance = <f64>` — convergence tolerance for iterative centralities.
     pub tolerance: Option<f64>,
 }
 
-/// Per-collection AI policy declared via DDL `WITH (...)` (PRD #1267,
-/// issue #1271). Each modality block is optional; an absent block means
-/// the collection opts out of that modality. Persisted in the
-/// `CollectionContract` (versioned/migrated with the schema) and surfaced
-/// via introspection.
-///
-/// This slice carries the *declaration* only — no enrichment/gating
-/// behaviour. Provider/model capability validation against the matrix
-/// (#1269) happens at DDL execution time in the server, where the
-/// capability registry lives.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AiPolicy {
-    /// `EMBED (...)` — which fields embed into which provider/model.
     pub embed: Option<EmbedPolicy>,
-    /// `MODERATE (...)` — content moderation gate.
     pub moderate: Option<ModeratePolicy>,
-    /// `VISION (...)` — image-reference understanding.
     pub vision: Option<VisionPolicy>,
 }
 
 impl AiPolicy {
-    /// True when no modality block is declared. Callers treat an empty
-    /// policy the same as an absent one (`None`).
     pub fn is_empty(&self) -> bool {
         self.embed.is_none() && self.moderate.is_none() && self.vision.is_none()
     }
 }
 
-/// `EMBED (fields = (...), provider = '..', model = '..')`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbedPolicy {
-    /// Source fields whose text is embedded.
     pub fields: Vec<String>,
-    /// Provider token (e.g. `openai`).
     pub provider: String,
-    /// Model name as written in the policy.
     pub model: String,
 }
 
-/// `MODERATE (fields = (...), provider, model, sync, degraded, on_reject,
-/// hard_delete)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModeratePolicy {
-    /// Source fields screened by the moderation provider.
     pub fields: Vec<String>,
     pub provider: String,
     pub model: String,
-    /// When true the moderation check is a synchronous gate on the write
-    /// (`sync = true`); when false it runs out-of-band.
     pub sync_gate: bool,
-    /// Behaviour when the moderation provider is unavailable.
     pub degraded_mode: ModerateDegradedMode,
-    /// What happens to content that fails moderation.
     pub reject_action: ModerateRejectAction,
-    /// When true (`hard_delete = true`), a quarantined row that
-    /// re-moderates to a reject is hard-deleted instead of being
-    /// tombstoned-and-retained for audit/appeal (the default). Opt-in
-    /// per-collection because hard-delete forfeits the audit trail.
     pub hard_delete_on_reject: bool,
 }
 
-/// Behaviour when the moderation provider can't be reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModerateDegradedMode {
-    /// Fail open — let the write through unmoderated (default).
     #[default]
     Open,
-    /// Fail closed — reject the write when moderation can't run.
     Closed,
 }
 
@@ -440,8 +340,6 @@ impl ModerateDegradedMode {
         }
     }
 
-    // `from_str` returns `Option`, not `Result` — different semantics from the
-    // `std::str::FromStr` trait method, so the trait is intentionally not used.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -452,15 +350,11 @@ impl ModerateDegradedMode {
     }
 }
 
-/// Disposition applied to content that fails moderation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModerateRejectAction {
-    /// Reject the write outright (default).
     #[default]
     Reject,
-    /// Accept the write but mark it as flagged.
     Flag,
-    /// Accept the write with the offending content redacted.
     Redact,
 }
 
@@ -473,8 +367,6 @@ impl ModerateRejectAction {
         }
     }
 
-    // `from_str` returns `Option`, not `Result` — different semantics from the
-    // `std::str::FromStr` trait method, so the trait is intentionally not used.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -486,51 +378,31 @@ impl ModerateRejectAction {
     }
 }
 
-/// `VISION (image_field = '..', outputs = (...), provider, model)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisionPolicy {
-    /// Field holding the image reference (URL / blob id).
     pub image_field: String,
-    /// Output kinds requested (e.g. `caption`, `tags`, `objects`).
     pub output_kinds: Vec<String>,
     pub provider: String,
     pub model: String,
 }
 
-/// First-class dynamic PII masking function declared on a table column (`M-05`).
-///
-/// Stored values remain intact on disk for privileged readers, updates, and
-/// constraint/index enforcement; unprivileged readers without `UNMASK` observe
-/// masked values dynamically at query read time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ColumnMaskingFunction {
-    /// Type-appropriate default redaction (`"****"`, `0`, `0.0`, `false`, empty blob).
     Default,
-    /// Email masking: preserves first local-part character and domain (`a***@example.com`).
     Email,
-    /// Phone masking: preserves the last 4 digits (`+*-***-***-5309` / `******5309`).
     Phone,
-    /// Partial string masking: keeps `prefix` leading and `suffix` trailing UTF-8
-    /// characters around `padding`. Short strings (`len <= prefix + suffix`) return
-    /// `padding` alone so secrets never leak verbatim.
     Partial {
         prefix: u16,
         padding: String,
         suffix: u16,
     },
-    /// Keeps the last `n` characters prefixed with asterisks (`*******6789`).
-    /// Short strings (`len <= n`) return `"****"`.
     Last(u16),
-    /// Deterministic non-reversible SHA-256 pseudonym (`sha256:<16-hex>`).
     Hash,
-    /// Replaces any non-null value with `NULL`.
     Nullify,
-    /// Replaces text values with `"REDACTED"` and non-text values with type defaults.
     Redact,
 }
 
 impl ColumnMaskingFunction {
-    /// Canonical persisted representation (also accepted by [`Self::from_spec`]).
     pub fn to_spec(&self) -> String {
         match self {
             Self::Default => "default()".to_string(),
@@ -551,8 +423,6 @@ impl ColumnMaskingFunction {
         }
     }
 
-    /// Parse a masking function spec from DDL `MASKED WITH (FUNCTION = '...')`
-    /// or persisted catalog metadata.
     pub fn from_spec(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -597,8 +467,6 @@ impl ColumnMaskingFunction {
         ))
     }
 
-    /// Dynamically mask a single runtime [`crate::Value`]. `Value::Null` is
-    /// always preserved as `Value::Null`.
     pub fn mask_value(&self, value: &crate::Value) -> crate::Value {
         use crate::Value;
         if matches!(value, Value::Null) {
@@ -850,8 +718,6 @@ fn mask_last_str(input: &str, keep: usize) -> String {
     out
 }
 
-/// Minimal FIPS 180-4 SHA-256 returning the first 16 lowercase hex characters
-/// (64-bit collision-resistant deterministic pseudonym, zero dependencies).
 fn sha256_hex_16(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -1066,7 +932,6 @@ mod tests {
             assert_eq!(ColumnMaskingFunction::from_spec(canonical).unwrap(), *func);
             assert_eq!(func.mask_value(&Value::Null), Value::Null);
         }
-        // Single-quoted SQL Server style and shorthand spellings also parse.
         assert_eq!(
             ColumnMaskingFunction::from_spec("partial(2, '****', 2)").unwrap(),
             ColumnMaskingFunction::Partial {
@@ -1081,7 +946,6 @@ mod tests {
         );
         assert!(ColumnMaskingFunction::from_spec("unknown()").is_err());
 
-        // Email masking
         assert_eq!(
             ColumnMaskingFunction::Email.mask_value(&Value::text("alice@example.com")),
             Value::text("a***@example.com")
@@ -1090,7 +954,6 @@ mod tests {
             ColumnMaskingFunction::Email.mask_value(&Value::text("not-an-email")),
             Value::text("***@***.***")
         );
-        // Phone masking
         assert_eq!(
             ColumnMaskingFunction::Phone.mask_value(&Value::text("+1-555-867-5309")),
             Value::text("+*-***-***-5309")
@@ -1103,7 +966,6 @@ mod tests {
             ColumnMaskingFunction::Phone.mask_value(&Value::text("1234")),
             Value::text("****")
         );
-        // Partial & Last anti-leak for short secrets
         let ssn_mask = ColumnMaskingFunction::Partial {
             prefix: 0,
             padding: "***-**-".to_string(),
@@ -1125,13 +987,10 @@ mod tests {
             ColumnMaskingFunction::Last(4).mask_value(&Value::text("4242")),
             Value::text("****")
         );
-        // Deterministic SHA-256 hash matches FIPS 180-4 test vector for "abc"
-        // (ba7816bf8f01cfea414140de5dae2223...)
         assert_eq!(
             ColumnMaskingFunction::Hash.mask_value(&Value::text("abc")),
             Value::text("sha256:ba7816bf8f01cfea")
         );
-        // Default & Nullify & Redact
         assert_eq!(
             ColumnMaskingFunction::Default.mask_value(&Value::BigInt(125_000)),
             Value::BigInt(0)

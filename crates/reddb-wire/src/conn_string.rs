@@ -1,40 +1,12 @@
-//! Connection-string parser shared across `reddb`, `reddb-client`,
-//! `red_client`, and every language driver.
-//!
-//! Pure function over a string; no I/O, no allocation beyond what the
-//! returned [`ConnectionTarget`] needs. The grammar is defined by
-//! `docs/clients/connection-strings.md`; this module is the canonical
-//! parser and is the single source of truth consumed by the rest of
-//! the workspace.
-//!
-//! The parser ports the logic that previously lived in
-//! `drivers/rust/src/connect.rs` (which keeps a thin re-export layer
-//! for backwards compatibility while drivers migrate over). Cluster
-//! URIs (`grpc://primary,replica:port`), default ports per scheme,
-//! and the `?route=primary` override behave identically to the
-//! original.
-
 use std::path::PathBuf;
 
 use url::Url;
 
-/// Stable error code for parser failures.
-///
-/// Mirrors the `ErrorCode` shape used by the language drivers so that
-/// downstream wrappers can map 1:1 without information loss.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseErrorKind {
-    /// The input was empty.
     Empty,
-    /// `url::Url` rejected the string, or a transport-specific
-    /// invariant (missing host, empty cluster entry, bad port…) was
-    /// violated.
     InvalidUri,
-    /// The scheme is not in the documented vocabulary.
     UnsupportedScheme,
-    /// A DoS guardrail in [`ConnStringLimits`] was tripped.
-    /// `message` carries the limit name + the offending value so
-    /// downstream wrappers can surface the structured detail.
     LimitExceeded,
 }
 
@@ -49,7 +21,6 @@ impl ParseErrorKind {
     }
 }
 
-/// Error returned by [`parse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     pub kind: ParseErrorKind,
@@ -73,22 +44,12 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Default port per documented scheme. Centralised so other crates
-/// (the connector, server-side dispatch) can stay consistent.
 pub const DEFAULT_PORT_RED: u16 = 5050;
 pub const DEFAULT_PORT_GRPC: u16 = 55055;
 pub const DEFAULT_PORT_GRPCS: u16 = 55555;
-/// Default ports for `ws://` / `red+ws://` and `wss://` / `red+wss://` — align with the
-/// standard WS / WSS browser defaults (80 and 443) so a hosted endpoint
-/// like `*.db.reddb.io` works without an explicit port.
 pub const DEFAULT_PORT_WS: u16 = 80;
 pub const DEFAULT_PORT_WSS: u16 = 443;
 
-/// URI schemes accepted by the connection-string parser.
-///
-/// This enum is the connection-layer source for generated agent knowledge:
-/// [`crate::knowledge`] iterates [`SUPPORTED_SCHEMES`] instead of carrying a
-/// separate hand-maintained scheme list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionScheme {
     Memory,
@@ -106,7 +67,6 @@ pub enum ConnectionScheme {
     Https,
 }
 
-/// Stable parser-owned list of supported URI schemes.
 pub const SUPPORTED_SCHEMES: &[ConnectionScheme] = &[
     ConnectionScheme::Red,
     ConnectionScheme::Reds,
@@ -226,20 +186,10 @@ impl ConnectionScheme {
     }
 }
 
-/// DoS guardrails applied by [`parse`] before any URI work happens.
-///
-/// The connection-string parser is the only entry point an attacker
-/// can reach BEFORE auth, so every limit here is enforced eagerly
-/// and surfaces as a structured [`ParseErrorKind::LimitExceeded`]
-/// error rather than a panic, hang, or unbounded allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnStringLimits {
-    /// Maximum length of the input URI in bytes. Default `8 KiB`.
     pub max_uri_bytes: usize,
-    /// Maximum number of `key=value` query parameters. Default `32`.
     pub max_query_params: usize,
-    /// Maximum number of comma-separated cluster hosts allowed in a
-    /// `grpc://`/`grpcs://` cluster URI. Default `64`.
     pub max_cluster_hosts: usize,
 }
 
@@ -253,46 +203,36 @@ impl Default for ConnStringLimits {
     }
 }
 
-/// Normalised target produced by [`parse`].
-///
-/// Variants intentionally mirror the public Rust client target shape
-/// so callers can keep a thin compatibility layer without duplicating
-/// parser behavior.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionTarget {
-    /// `memory://` — ephemeral, in-memory backend.
     Memory,
-    /// `tmp://` — ephemeral, file-backed database.
     Temporary,
-    /// `file:///abs/path` — embedded engine on disk.
-    File { path: PathBuf },
-    /// Single remote endpoint over `grpc://` or `grpcs://`. Stored as a
-    /// normalised `http://` or `https://` endpoint for tonic.
-    Grpc { endpoint: String },
-    /// Multi-host gRPC URI: primary + read replicas. Writes hit the
-    /// primary; reads round-robin across replicas unless
-    /// `force_primary` is set.
+    File {
+        path: PathBuf,
+    },
+    Grpc {
+        endpoint: String,
+    },
     GrpcCluster {
         primary: String,
         replicas: Vec<String>,
         force_primary: bool,
     },
-    /// `http://host:port` / `https://host:port` — REST endpoint.
-    Http { base_url: String },
-    /// `red://host:port` (plain TCP) or `reds://host:port` (TLS).
-    /// RedWire binary frame protocol per ADR 0001. The connector
-    /// speaks framed binary directly; it does NOT route through
-    /// tonic.
-    RedWire { host: String, port: u16, tls: bool },
-    /// `red+ws://host:port` / `ws://host:port` (plain WS) or
-    /// `red+wss://host:port` / `wss://host:port` (WSS).
-    /// Browser-native WebSocket transport (ADR 0047 direct-when-reachable).
-    /// The UI connects directly — no local RedWire-over-TCP bridge needed.
-    WsNative { host: String, port: u16, tls: bool },
+    Http {
+        base_url: String,
+    },
+    RedWire {
+        host: String,
+        port: u16,
+        tls: bool,
+    },
+    WsNative {
+        host: String,
+        port: u16,
+        tls: bool,
+    },
 }
 
-/// Authentication material derived from a connection string or adjacent CLI
-/// fallback. `Debug` deliberately redacts every caller-supplied credential.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ConnectionAuth {
     Anonymous,
@@ -326,7 +266,6 @@ impl ConnectionAuth {
     }
 }
 
-/// Connection target plus URL-derived auth metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionSpec {
     pub target: ConnectionTarget,
@@ -334,25 +273,10 @@ pub struct ConnectionSpec {
     pub redacted_uri: String,
 }
 
-/// Parse a connection URI into a [`ConnectionTarget`] under the
-/// default DoS limits.
-///
-/// Pure function, no side effects. Behaviour matches
-/// `drivers/rust/src/connect.rs::parse` 1:1 with two additions:
-///   - Mixed-case schemes (e.g. `Red://`, `REDS://`) are normalised
-///     to lowercase before dispatch.
-///   - Inputs exceeding [`ConnStringLimits`] return a structured
-///     [`ParseErrorKind::LimitExceeded`] error instead of being
-///     processed.
 pub fn parse(uri: &str) -> Result<ConnectionTarget, ParseError> {
     parse_with_limits(uri, ConnStringLimits::default())
 }
 
-/// Parse a connection URI and derive auth from RFC 3986 userinfo.
-///
-/// The existing [`parse`] function remains target-only for compatibility.
-/// New client-mode entry points should use this richer shape so credentials
-/// are identified and redacted before transport connectors are built.
 pub fn parse_with_auth(uri: &str) -> Result<ConnectionSpec, ParseError> {
     let normalised = normalise_scheme(uri);
     let redacted_uri = redact_connection_uri(&normalised);
@@ -380,12 +304,6 @@ fn redact_parse_error(
     err
 }
 
-/// Return true for documented embedded aliases that must not resolve to
-/// a remote transport target.
-///
-/// This is intentionally separate from [`parse`]: legacy clients may need
-/// to reject embedded targets before mapping `red://host` onto a remote
-/// compatibility transport.
 pub fn is_embedded_connection_uri(uri: &str) -> bool {
     let trimmed = uri.trim();
     matches!(
@@ -394,10 +312,6 @@ pub fn is_embedded_connection_uri(uri: &str) -> bool {
     ) || trimmed.starts_with("red:///")
 }
 
-/// Same as [`parse`] but with caller-supplied DoS guardrails.
-/// Useful for tests that need tighter limits or for callers (a
-/// future admin tool, an offline validator) that need to relax the
-/// defaults.
 pub fn parse_with_limits(
     uri: &str,
     limits: ConnStringLimits,
@@ -420,10 +334,6 @@ pub fn parse_with_limits(
         ));
     }
 
-    // Lowercase the scheme so `Red://Host`, `REDS://Host`, etc.
-    // dispatch identically to the canonical lowercase forms. The
-    // host and path retain original casing — host is downcased by
-    // `url::Url` for IDN per spec, path stays verbatim.
     let normalised = apply_tls_param(normalise_scheme(uri))?;
     let uri = normalised.as_str();
 
@@ -450,11 +360,6 @@ pub fn parse_with_limits(
         return Ok(cluster);
     }
 
-    // Before `Url::parse`, because a multi-host authority like
-    // `red://a:1,b:2` fails URL parsing with "invalid port number" — a
-    // message that hides the real problem. `red://` no longer folds to
-    // gRPC (#2159), and RedWire has no multi-host form, so a cluster URI
-    // has to name the transport that supports one.
     if let Some(rest) = uri
         .strip_prefix("red://")
         .or_else(|| uri.strip_prefix("reds://"))
@@ -563,9 +468,6 @@ fn file_uri_path(path: &str) -> PathBuf {
     #[cfg(windows)]
     {
         let bytes = path.as_bytes();
-        // RFC 8089 spells a Windows drive path as file:///C:/path. After
-        // removing `file://`, discard only the URI separator before a drive
-        // letter; retaining it produces the invalid Windows path `\C:\...`.
         if bytes.len() >= 4
             && bytes[0] == b'/'
             && bytes[1].is_ascii_alphabetic()
@@ -578,19 +480,10 @@ fn file_uri_path(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Lowercase only the scheme portion (everything before the first
-/// `:`), leaving host/path/query untouched. Returns the original
-/// string when no scheme separator is present so the downstream
-/// `Url::parse` path produces the canonical "missing scheme" error
-/// instead of being masked here.
 pub(crate) fn normalise_scheme(uri: &str) -> String {
     match uri.find(':') {
         Some(i) => {
             let scheme = &uri[..i];
-            // Only ASCII alphanumerics + `+ . -` are valid scheme
-            // bytes per RFC 3986. If the prefix violates that we
-            // leave it alone so `Url::parse` can produce the
-            // structured error.
             if scheme.is_empty()
                 || !scheme
                     .bytes()
@@ -607,15 +500,6 @@ pub(crate) fn normalise_scheme(uri: &str) -> String {
     }
 }
 
-/// Reads the parameters that decide about TLS, so that an address that asks for
-/// TLS never leads to a connection without it:
-///
-/// - `red://host?proto=https` is the same as `https://host`.
-/// - `tls=true` (or `1`) and every `sslmode` except `disable` are the same as the
-///   TLS scheme of the address. TLS always checks the certificate and the host name.
-/// - `ca`, `cert` and `key` need TLS.
-///
-/// An unknown value is an error.
 pub(crate) fn apply_tls_param(uri: String) -> Result<String, ParseError> {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return Ok(uri);
@@ -688,8 +572,6 @@ fn auth_from_uri_userinfo(uri: &str) -> Result<ConnectionAuth, ParseError> {
     if matches!(uri, "memory://" | "memory:" | "tmp://" | "tmp:") || uri.starts_with("file://") {
         return Ok(ConnectionAuth::Anonymous);
     }
-    // URL parsers cannot parse multiple independently ported authorities.
-    // Authentication belongs to the entire seed list, not its first host.
     let mut auth_seed = uri.to_string();
     if uri.starts_with("grpc://") || uri.starts_with("grpcs://") {
         if let Some((scheme, rest)) = uri.split_once("://") {
@@ -849,8 +731,6 @@ fn enforce_query_param_limit(url: &Url, limits: &ConnStringLimits) -> Result<(),
     Ok(())
 }
 
-/// Try to parse a multi-host gRPC URI. `Ok(None)` means "this is a
-/// single-host URI — fall through to the standard parser".
 fn try_parse_grpc_cluster(
     uri: &str,
     limits: &ConnStringLimits,
@@ -896,7 +776,6 @@ fn try_parse_grpc_cluster(
                 "grpc cluster URI has an empty host entry",
             ));
         }
-        // Bracketed IPv6 literal: `[::1]:5050` or `[::1]`.
         let (host, port) = if let Some(after_bracket) = raw.strip_prefix('[') {
             let end = after_bracket.find(']').ok_or_else(|| {
                 ParseError::new(

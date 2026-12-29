@@ -1,15 +1,3 @@
-//! Boot-time hardware envelope detection, proactive auto-tuning, and OS
-//! background-priority isolation.
-//!
-//! Combines:
-//! - Container/host CPU quota (`cgroup_cpu`: cgroup v2 `cpu.max`, v1 CFS quota, host fallback)
-//! - Process memory budget (`storage::memory_budget`: ADR 0073)
-//! - Storage tier, hardware queue count, free disk capacity, and `fdatasync` latency
-//!   (`reddb_file::fs_probe::StorageHardwareProbe`)
-//!
-//! Produces one immutable [`HardwareEnvelope`] and one derived [`AutoTuningPlan`]
-//! consumed across the storage/WAL, queue, replication, and cluster lanes.
-
 use std::path::Path;
 use std::sync::Once;
 
@@ -22,29 +10,17 @@ use crate::storage::profile::DeployProfile;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
-/// Minimum row count before morsel-driven parallel HTAP execution activates
-/// (`M-14` Pillar 5 / `B-14`). Smaller scans stay single-threaded to avoid
-/// thread wakeups and protect OLTP p99 latency.
 pub const HTAP_MIN_PARALLEL_ROWS: usize = 8_192;
 
-/// Default L2-cache-resident morsel width (`2,048` rows × 8 B = 16 KiB/column).
 pub const HTAP_DEFAULT_MORSEL_ROWS: usize = 2_048;
 
-/// Expanded L2-cache-resident morsel width on big-RAM / high-core servers
-/// (`4,096` rows × 8 B = 32 KiB/column).
 pub const HTAP_MAX_MORSEL_ROWS: usize = 4_096;
 
-/// Upper bound on concurrent morsel HTAP workers per analytical query.
 pub const HTAP_MAX_PARALLEL_WORKERS: usize = 32;
 
-/// Independent env rollback switch (`REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET=1`)
-/// reverting boot-time `PageCache` construction sizing from Big-RAM adaptive
-/// `HardwareEnvelope` budgets (`45%` / `65%`) back to the legacy fixed
-/// `BudgetShares::resolve` share (`20%` default / `2.5%` serverless).
 pub const DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET_ENV: &str =
     "REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET";
 
-/// Parse an env toggle string into `true` (`1 | true | yes | on`).
 #[inline]
 pub(crate) fn parse_env_truthy(raw: &str) -> bool {
     matches!(
@@ -53,21 +29,12 @@ pub(crate) fn parse_env_truthy(raw: &str) -> bool {
     )
 }
 
-/// Returns `true` when [`DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET_ENV`] is set truthy.
 pub fn autotuned_page_cache_budget_disabled() -> bool {
     std::env::var(DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET_ENV)
         .ok()
         .is_some_and(|v| parse_env_truthy(&v))
 }
 
-/// Resolve the boot-time [`crate::storage::memory_pools::BudgetShares`] honoring
-/// [`DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET_ENV`].
-///
-/// - Normal mode calls `BudgetShares::resolve_adaptive`. Serverless and budgets
-///   below 4 GiB keep their fixed shares. Page cache grows to at most 45% in
-///   the middle tier and 65% in the large tier after the arena floor is met.
-/// - Rollback mode (`REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET=1`): calls
-///   `BudgetShares::resolve` (`20%` default / `2.5%` serverless).
 pub fn resolve_boot_memory_shares(
     budget: MemoryBudget,
     profile: DeployProfile,
@@ -87,22 +54,6 @@ pub(crate) fn resolve_boot_memory_shares_with_flag(
     }
 }
 
-/// Resolve the exact `PageCache` slot capacity passed at **`PageCache::new`
-/// construction time** (NOT merely `retarget`, which cannot grow above initial
-/// `shard.capacity`!).
-///
-/// Precedence & safety caps:
-/// 1. If the caller supplied an explicit `cache_pages` override (`Some(pages)`),
-///    preserve it while enforcing the system/profile memory ceiling
-///    (`SERVERLESS_POLICY` cap on Serverless; `95%` of resolved process budget
-///    on dedicated profiles so ADR 0073 §1 boundedness can never be bypassed).
-/// 2. If `disable_autotune` is `true` (`REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET=1`),
-///    fall back to the legacy fixed `BudgetShares::resolve(budget, profile).page_cache_slots()`.
-/// 3. Otherwise, size `PageCache` at the `HardwareEnvelope` `AutoTuningPlan`
-///    `Greedy` ceiling (`plan.page_cache_capacity_pages(HardwareGreedMode::Greedy)`),
-///    allowing live `HardwareGovernor` / `AllocatorPressure` retargeting to scale
-///    smoothly across `100% (Greedy) <-> 85% (Balanced) <-> 50% (Yielding)`
-///    without ever hitting a stunted construction-time `shard.capacity`.
 pub fn resolve_page_cache_construction_slots(
     budget: MemoryBudget,
     profile: DeployProfile,
@@ -120,7 +71,6 @@ pub fn resolve_page_cache_construction_slots(
     let system_cap_slots = match profile {
         DeployProfile::Serverless => legacy_shares.page_cache_slots(),
         DeployProfile::Embedded | DeployProfile::PrimaryReplica | DeployProfile::Cluster => {
-            // Preserve at least 5% unnamed reserve (matching ADR 0073 policies).
             let max_bytes =
                 (budget.resolved_bytes / u64::from(BASIS_POINTS_PER_WHOLE)).saturating_mul(9_500);
             usize::try_from(max_bytes / PAGE_CACHE_PAGE_SIZE_BYTES)
@@ -139,20 +89,14 @@ pub fn resolve_page_cache_construction_slots(
         .clamp(MIN_CACHE_CAPACITY, system_cap_slots)
 }
 
-/// Resolved per-query morsel-driven HTAP execution plan coupled to
-/// [`HardwareEnvelope`] and live [`crate::utils::hardware_governor::HardwareGreedMode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MorselExecutionPlan {
-    /// Active worker count (`1` = run inline on caller thread with zero spawns).
     pub workers: usize,
-    /// Fixed L2-resident morsel size in rows (`2,048..=4,096`).
     pub morsel_rows: usize,
-    /// Minimum row threshold below which parallel fan-out stays disabled.
     pub min_parallel_rows: usize,
 }
 
 impl MorselExecutionPlan {
-    /// Single-threaded inline execution plan (zero thread spawn overhead).
     pub const fn single_threaded() -> Self {
         Self {
             workers: 1,
@@ -161,7 +105,6 @@ impl MorselExecutionPlan {
         }
     }
 
-    /// Construct a deterministic plan for tests or explicit caller overrides.
     pub const fn new(workers: usize, morsel_rows: usize, min_parallel_rows: usize) -> Self {
         let clamped_workers = if workers == 0 {
             1
@@ -182,94 +125,47 @@ impl MorselExecutionPlan {
         }
     }
 
-    /// Whether parallel worker fan-out should activate for `row_count`.
     pub const fn should_parallelize(&self, row_count: usize) -> bool {
         self.workers > 1 && row_count >= self.min_parallel_rows
     }
 }
 
-/// Immutable snapshot of the host/container hardware envelope resolved at boot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HardwareEnvelope {
-    /// Effective CPU cores available to this process (cgroup quota clamped to host CPUs).
     pub effective_vcpus: f64,
-    /// Where [`Self::effective_vcpus`] was detected from (`"cgroup_v2"`, `"cgroup_v1"`, `"host"`).
     pub cpu_quota_source: CpuQuotaSource,
-    /// Physical logical CPU count reported by the host OS.
     pub physical_cpus: usize,
-    /// Resolved process memory budget (ADR 0073 §1).
     pub memory_budget: MemoryBudget,
-    /// Convenience mirror of `memory_budget.resolved_bytes`.
     pub memory_budget_bytes: u64,
-    /// Classified storage medium tier (`Nvme`, `Ssd`, `SdOrNetwork`, `Tmpfs`).
     pub storage_tier: StorageTier,
-    /// Median boot-probed preallocated 4 KiB `sync_data()` latency in microseconds (`0` for in-memory/tmpfs).
     pub baseline_fsync_us: u64,
-    /// Detected backing block device multi-queue count (`>= 1`).
     pub hw_queues: usize,
-    /// Available free bytes on the backing volume (`0` if undetectable or in-memory).
     pub available_disk_bytes: u64,
-    /// Probed filesystem family.
     pub fs_kind: FsKind,
 }
 
-/// Hardware-derived concurrency, WAL, replication, and background-priority plan.
-///
-/// Every explicit CLI flag / env var continues to override these derived defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoTuningPlan {
-    /// Tokio multi-thread runtime worker threads.
     pub tokio_workers: usize,
-    /// Concurrent synchronous execution permits for network transports.
     pub io_execution_workers: usize,
-    /// Total concurrent HTTP/wire handlers (active + queued).
     pub http_max_handlers: usize,
-    /// Striped parallel WAL ring lanes (`1` on SD/HDD/<=2 vCPU, `2..=4` on multi-queue NVMe).
     pub wal_lanes: usize,
-    /// Initial preallocated WAL segment size in bytes.
     pub wal_prealloc_bytes: u64,
-    /// Adaptive group-commit coalescing window in microseconds (`0` = caller-thread leader election).
     pub group_commit_window_us: u64,
-    /// Dirty WAL byte threshold before triggering background checkpoint.
     pub checkpoint_wal_trigger_bytes: u64,
-    /// Concurrent cluster snapshot applies allowed without risking OOM / disk thrash.
     pub snapshot_apply_concurrency: usize,
-    /// In-memory primary/cluster replication WAL catch-up buffer in bytes
-    /// (scales up to `10%` of RAM / `2 GiB` cap on `>= 4 GiB` servers).
     pub replication_wal_buffer_bytes: usize,
-    /// Target `PageCache` memory budget in bytes (`M-14` Pillar 4 Big-RAM
-    /// auto-scaling: `2.5%` serverless, `20%` on `< 4 GiB`, `45%` on `4–16 GiB`,
-    /// `65%` on `>= 16 GiB` — strictly bounded by cgroup `memory.max`).
     pub page_cache_budget_bytes: u64,
-    /// Target query/L2 schema & result cache budget in bytes (`5%–15%` of RAM).
     pub query_l2_cache_budget_bytes: u64,
-    /// Parallel shard/range replication shipper concurrency.
     pub cluster_shipper_concurrency: usize,
-    /// Cold-scan asynchronous lookahead distance in pages (PG 19 split read stream).
-    ///
-    /// Auto-tuned from [`StorageTier`], `hw_queues`, and memory budget:
-    /// NVMe `16..=32`, SSD `8..=16`, SD/network `4..=8`, serverless/tmpfs `4`.
     pub readahead_distance: usize,
-    /// Maximum contiguous pages coalesced into one `io_uring` / `preadv` /
-    /// `posix_fadvise` batch (further capped at `128 KiB / page_size`).
     pub combine_distance: usize,
-    /// Maximum morsel-driven parallel HTAP workers for analytical scans and
-    /// `GROUP BY` aggregations (`1` on Serverless, `clamp(effective_vcpus, 1, 32)`
-    /// on dedicated/cluster profiles).
     pub htap_parallel_workers: usize,
-    /// L2-cache-resident morsel width in rows (`2,048` default, `4,096` on
-    /// big-RAM `>= 8 GiB` / `>= 8 vCPU` hosts).
     pub htap_morsel_rows: usize,
-    /// Whether background maintenance threads (checkpoint, compaction, backfill) should
-    /// request reduced OS CPU & I/O scheduling priority.
     pub bg_maintenance_low_priority: bool,
 }
 
 impl AutoTuningPlan {
-    /// Resolve the live cold-scan `readahead_distance` under the current
-    /// [`crate::utils::hardware_governor::HardwareGreedMode`]: halves lookahead
-    /// (down to `>= 2`) while [`crate::utils::hardware_governor::HardwareGreedMode::Yielding`]
-    /// to avoid thrashing shared storage under Linux PSI contention.
     pub const fn effective_readahead_distance(
         &self,
         mode: crate::utils::hardware_governor::HardwareGreedMode,
@@ -293,8 +189,6 @@ impl AutoTuningPlan {
         }
     }
 
-    /// Build a [`reddb_file::read_stream::ReadStreamConfig`] for `page_size`
-    /// under `mode`.
     pub const fn read_stream_config(
         &self,
         page_size: usize,
@@ -307,10 +201,6 @@ impl AutoTuningPlan {
         )
     }
 
-    /// Resolve the live `PageCache` byte budget under `mode`:
-    /// - `Greedy`: `100%` of [`Self::page_cache_budget_bytes`] (up to `65%` of RAM)
-    /// - `Balanced`: `85%` of [`Self::page_cache_budget_bytes`]
-    /// - `Yielding`: `50%` of [`Self::page_cache_budget_bytes`] (sheds pressure cleanly)
     pub const fn effective_page_cache_budget_bytes(
         &self,
         mode: crate::utils::hardware_governor::HardwareGreedMode,
@@ -328,8 +218,6 @@ impl AutoTuningPlan {
         }
     }
 
-    /// Convert [`Self::effective_page_cache_budget_bytes`] into a `PageCache`
-    /// slot count (`>= 1`).
     pub const fn page_cache_capacity_pages(
         &self,
         mode: crate::utils::hardware_governor::HardwareGreedMode,
@@ -345,13 +233,6 @@ impl AutoTuningPlan {
         }
     }
 
-    /// Resolve live morsel-driven HTAP worker count for a scan of `row_count`
-    /// rows under the current [`crate::utils::hardware_governor::HardwareGreedMode`]:
-    /// - Small scans (`< 8,192` rows) or [`HardwareGreedMode::Yielding`]: returns `1`
-    ///   (single-threaded inline execution so OLTP tail latency is never disturbed).
-    /// - [`HardwareGreedMode::Balanced`] / [`HardwareGreedMode::Greedy`]: scales
-    ///   smoothly across [`Self::htap_parallel_workers`] (`1..=32` `effective_vcpus`),
-    ///   never spawning more workers than morsels.
     pub const fn effective_htap_workers(
         &self,
         row_count: usize,
@@ -390,7 +271,6 @@ impl AutoTuningPlan {
         }
     }
 
-    /// Build a resolved [`MorselExecutionPlan`] for `row_count` under `mode`.
     pub const fn morsel_execution_plan(
         &self,
         row_count: usize,
@@ -410,15 +290,10 @@ impl AutoTuningPlan {
 }
 
 impl HardwareEnvelope {
-    /// Stable string label for [`Self::cpu_quota_source`].
     pub const fn cpu_quota_source_str(&self) -> &'static str {
         self.cpu_quota_source.as_str()
     }
 
-    /// Detect live host/container CPU, RAM, and storage characteristics at boot.
-    ///
-    /// When `data_path` is `None` (in-memory runtime) or `run_fsync_probe` is `false`,
-    /// no disk writes are performed.
     pub fn detect(
         memory_budget: MemoryBudget,
         data_path: Option<&Path>,
@@ -439,7 +314,6 @@ impl HardwareEnvelope {
         )
     }
 
-    /// Deterministic constructor for unit tests and simulations.
     pub fn from_parts(
         effective_vcpus: f64,
         cpu_quota_source: CpuQuotaSource,
@@ -467,8 +341,6 @@ impl HardwareEnvelope {
         }
     }
 
-    /// Derive a balanced [`AutoTuningPlan`] that saturates available hardware
-    /// safely without triggering OOMKills or flash-controller thrashing.
     pub fn derive_tuning_plan(&self, profile: DeployProfile) -> AutoTuningPlan {
         let is_serverless = matches!(profile, DeployProfile::Serverless);
         let vcpus_ceil = self.effective_vcpus.ceil().max(1.0) as usize;
@@ -487,13 +359,6 @@ impl HardwareEnvelope {
 
         let http_max_handlers = (io_execution_workers.saturating_mul(4)).clamp(64, 512);
 
-        // Single-device mounts (NVMe/SSD/SD/network) default to 1 WAL lane so
-        // concurrent commits coalesce into fewer 4 KiB FUA writes instead of
-        // splitting batching across multiple O_DSYNC files (empirical Lab A
-        // NVMe io.stat proof: K=1 delivers +32% throughput and -31% disk wIO
-        // vs K=2..4 on a single NVMe mount). Operators on multi-device RAID or
-        // extreme fan-in topologies can opt into K=2..4 striped WAL lanes via
-        // `REDDB_WAL_LANES` or `RedDBOptions::with_wal_lanes`.
         let wal_lanes = 1;
 
         let tight_disk = self.available_disk_bytes > 0 && self.available_disk_bytes < 512 * MIB;
@@ -508,9 +373,6 @@ impl HardwareEnvelope {
             }
         };
 
-        // Fast NVMe (<800µs) benefits from 0µs caller-thread leader election
-        // without sleeping; slow microSD/network mounts amortize multiple commits
-        // across one fsync with a bounded 500–2000µs adaptive window.
         let group_commit_window_us = match self.storage_tier {
             StorageTier::Tmpfs => 0,
             StorageTier::Nvme => 0,
@@ -554,8 +416,6 @@ impl HardwareEnvelope {
         let replication_wal_buffer_bytes = if is_serverless {
             (4 * MIB) as usize
         } else if self.memory_budget_bytes >= 4 * GIB {
-            // Big-RAM auto-scaling (`M-14` Pillar 4): up to 10% of RAM (capped at
-            // 2 GiB) so large-memory primaries/clusters serve deep WAL deltas from RAM.
             let scaled = (self.memory_budget_bytes / 10).clamp(128 * MIB, 2 * GIB);
             usize::try_from(scaled).unwrap_or((2 * GIB) as usize)
         } else {
@@ -580,9 +440,6 @@ impl HardwareEnvelope {
                 .min(self.hw_queues.max(4).saturating_mul(2))
         };
 
-        // PG 19 split `readahead_distance` / `combine_distance` cold-scan tuning:
-        // scale lookahead concurrency with storage queue depth while capping
-        // coalesced I/O runs cleanly on small-RAM / microSD / serverless tiers.
         let low_ram = self.memory_budget_bytes < 512 * MIB;
         let readahead_distance = if is_serverless || low_ram {
             4
@@ -641,7 +498,6 @@ impl HardwareEnvelope {
         }
     }
 
-    /// Log the resolved hardware envelope and derived tuning plan once per process.
     pub fn log_once(&self, plan: &AutoTuningPlan) {
         static LOGGED: Once = Once::new();
         LOGGED.call_once(|| {
@@ -676,18 +532,9 @@ impl HardwareEnvelope {
     }
 }
 
-/// Best-effort OS priority isolation for background maintenance threads
-/// (checkpoints, compaction, vacuum, snapshot backfill) so background disk and
-/// CPU bursts do not starve foreground write/read p99 latency.
-///
-/// Safe to call inside unprivileged containers; unsupported or blocked syscalls
-/// are silently ignored and return `false`.
 pub fn apply_background_thread_priority() -> bool {
     #[cfg(target_os = "linux")]
     {
-        // Lower thread scheduling niceness (+10) and request Linux IOPRIO_CLASS_IDLE
-        // on the current kernel task (tid = 0). On Linux, `setpriority(PRIO_PROCESS, 0, ...)`
-        // adjusts the calling thread's nice value.
         let nice_ok = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) } == 0;
         const IOPRIO_WHO_PROCESS: libc::c_int = 1;
         const IOPRIO_CLASS_IDLE: libc::c_int = 3;
@@ -709,7 +556,6 @@ pub fn apply_background_thread_priority() -> bool {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
         };
-        // SAFETY: `GetCurrentThread()` returns a pseudo-handle valid for the calling thread.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0 }
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -787,7 +633,6 @@ mod tests {
             plan.replication_wal_buffer_bytes,
             ((16 * GIB) / 10) as usize
         );
-        // 65% and 15%, less the room that new rows keep from below 16 GiB.
         assert_eq!(plan.page_cache_budget_bytes, 9_964_318_800);
         assert_eq!(plan.query_l2_cache_budget_bytes, 1_717_986_000);
         assert_eq!(plan.cluster_shipper_concurrency, 16);
@@ -804,7 +649,7 @@ mod tests {
             crate::utils::hardware_governor::HardwareGreedMode::Greedy,
         );
         assert_eq!(stream_cfg.readahead_distance, 24);
-        assert_eq!(stream_cfg.effective_combine_pages(), 8); // 128 KiB / 16 KiB
+        assert_eq!(stream_cfg.effective_combine_pages(), 8);
     }
 
     #[test]
@@ -873,11 +718,7 @@ mod tests {
             plan32.page_cache_budget_bytes,
             ((32 * GIB) / 10_000) * 6_500
         );
-        assert_eq!(
-            plan32.query_l2_cache_budget_bytes,
-            // 15%, less the room that new rows keep from below 16 GiB.
-            4_466_765_900
-        );
+        assert_eq!(plan32.query_l2_cache_budget_bytes, 4_466_765_900);
         assert_eq!(plan32.replication_wal_buffer_bytes, (2 * GIB) as usize);
         assert_eq!(
             plan32.effective_page_cache_budget_bytes(
@@ -928,7 +769,6 @@ mod tests {
             available_disk_bytes: 500 * GIB,
         };
 
-        // 64-vCPU server clamps cleanly to 32 HTAP workers with 4096-row L2 morsels.
         let env64 = HardwareEnvelope::from_parts(
             64.0,
             CpuQuotaSource::Host,
@@ -939,17 +779,14 @@ mod tests {
         let plan64 = env64.derive_tuning_plan(DeployProfile::Cluster);
         assert_eq!(plan64.htap_parallel_workers, 32);
         assert_eq!(plan64.htap_morsel_rows, HTAP_MAX_MORSEL_ROWS);
-        // Small scan (< 8,192 rows) stays single-threaded even in Greedy mode.
         assert_eq!(
             plan64.effective_htap_workers(HTAP_MIN_PARALLEL_ROWS - 1, HardwareGreedMode::Greedy),
             1
         );
-        // Yielding posture always stays single-threaded even on huge scans.
         assert_eq!(
             plan64.effective_htap_workers(1_000_000, HardwareGreedMode::Yielding),
             1
         );
-        // Large scan in Greedy/Balanced scales to full 32 workers, and caps by morsel count.
         assert_eq!(
             plan64.effective_htap_workers(1_000_000, HardwareGreedMode::Greedy),
             32
@@ -958,7 +795,6 @@ mod tests {
             plan64.effective_htap_workers(1_000_000, HardwareGreedMode::Balanced),
             32
         );
-        // 16,384 rows / 4,096 rows per morsel = 4 morsels -> caps workers at 4.
         assert_eq!(
             plan64.effective_htap_workers(16_384, HardwareGreedMode::Greedy),
             4
@@ -968,7 +804,6 @@ mod tests {
         assert_eq!(morsel_plan.morsel_rows, HTAP_MAX_MORSEL_ROWS);
         assert!(morsel_plan.should_parallelize(200_000));
 
-        // 4-vCPU container uses 4 workers and 2048-row morsels.
         let env4 = HardwareEnvelope::from_parts(
             4.0,
             CpuQuotaSource::CgroupV2,
@@ -984,7 +819,6 @@ mod tests {
             4
         );
 
-        // Serverless profile stays single-threaded for HTAP.
         let plan_sv = env4.derive_tuning_plan(DeployProfile::Serverless);
         assert_eq!(plan_sv.htap_parallel_workers, 1);
         assert_eq!(
@@ -1066,7 +900,6 @@ mod tests {
             available_disk_bytes: 512 * GIB,
         };
 
-        // 1. Serverless (256 MiB): strictly bounded even with oversized explicit override.
         let b_sv = budget(256 * MIB);
         let env_sv =
             HardwareEnvelope::from_parts(2.0, CpuQuotaSource::CgroupV2, 8, b_sv, storage.clone());
@@ -1104,7 +937,6 @@ mod tests {
             "serverless cap must never be exceeded by explicit override"
         );
 
-        // 2. Small node (< 4 GiB, e.g. 3 GiB Pi 4): matches legacy 20% identically.
         let b_pi = budget(3 * GIB);
         let env_pi =
             HardwareEnvelope::from_parts(4.0, CpuQuotaSource::Host, 4, b_pi, storage.clone());
@@ -1121,7 +953,6 @@ mod tests {
             legacy_pi
         );
 
-        // 3. Big-RAM mid tier (8 GiB): scales to 45% (2.25x legacy), rollback switch reverts to 20%.
         let b8 = budget(8 * GIB);
         let env8 =
             HardwareEnvelope::from_parts(8.0, CpuQuotaSource::CgroupV2, 16, b8, storage.clone());
@@ -1143,8 +974,6 @@ mod tests {
             "REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET rollback must restore legacy 20% slots"
         );
 
-        // 4. Big-RAM large tier (32 GiB): scales to 65% (3.25x legacy), explicit override honored,
-        //    huge override strictly capped at 95% process budget.
         let b32 = budget(32 * GIB);
         let env32 = HardwareEnvelope::from_parts(16.0, CpuQuotaSource::CgroupV2, 32, b32, storage);
         let plan32 = env32.derive_tuning_plan(DeployProfile::Cluster);
@@ -1188,7 +1017,6 @@ mod tests {
             "oversized explicit override must stay strictly inside process memory budget"
         );
 
-        // 5. Adaptive boot shares switch cleanly with rollback flag.
         let shares_auto = resolve_boot_memory_shares_with_flag(b32, DeployProfile::Cluster, false);
         let shares_legacy = resolve_boot_memory_shares_with_flag(b32, DeployProfile::Cluster, true);
         assert!(

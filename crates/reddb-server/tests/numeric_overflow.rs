@@ -1,10 +1,6 @@
-//! A result that doesn't fit into its type is an error, wherever it is
-//! calculated, and never the largest number (B-744).
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
-/// `t.` stands before every column, so that joins can use them too.
 const TOO_LARGE: &[&str] = &[
     "t.big + 1",
     "1 + t.big",
@@ -49,7 +45,6 @@ fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
     }
 }
 
-/// One row with the largest and the smallest number.
 fn runtime() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -130,7 +125,6 @@ fn constants_and_float_results_that_do_not_fit_are_refused() {
     assert_eq!(huge, [Value::Float(1e300)]);
 }
 
-/// `SUM` and `AVG` count on above the largest whole number, as before.
 #[test]
 fn sums_above_the_largest_number_are_decimal_numbers() {
     let runtime = runtime();
@@ -174,7 +168,6 @@ fn counters_unsigned_and_identity_columns_stop_at_their_end() {
         "CREATE TABLE s (id SMALLINT GENERATED ALWAYS AS IDENTITY, n INT)",
     );
     let rows = |count: usize| format!("INSERT INTO s (n) VALUES {}", vec!["(1)"; count].join(", "));
-    // A statement has room for 8,192 tokens.
     for count in [2_000; 16].into_iter().chain([767]) {
         run(&runtime, &rows(count));
     }
@@ -186,7 +179,6 @@ fn counters_unsigned_and_identity_columns_stop_at_their_end() {
 
 const MANY: usize = 5_000;
 
-/// A table and a collection of documents where only the last row overflows.
 fn many() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -248,7 +240,6 @@ const LAST_ROW_FAILS: &[&str] = &[
     "INSERT INTO many (id, a) VALUES (4999, 1) ON CONFLICT (id) DO UPDATE SET a = a + excluded.a",
 ];
 
-/// An `UPDATE` of more than 2,048 rows is written in parts.
 #[test]
 fn an_overflow_in_the_last_of_many_rows_changes_nothing() {
     let runtime = many();
@@ -259,7 +250,6 @@ fn an_overflow_in_the_last_of_many_rows_changes_nothing() {
         assert!(error.contains("numeric overflow"), "{sql}: {error}");
         assert!(everything(&runtime) == before, "{sql} changed rows");
     }
-    // Without the last row, the same statements work.
     run(&runtime, "UPDATE many SET v = a + 1 WHERE id < 4999");
     let changed = run(&runtime, "SELECT COUNT(*) AS v FROM many WHERE v > 0");
     assert_eq!(changed, [Value::Integer(MANY as i64 - 1)]);
@@ -267,7 +257,6 @@ fn an_overflow_in_the_last_of_many_rows_changes_nothing() {
 
 #[test]
 fn a_transaction_goes_on_after_an_overflow_as_after_every_error() {
-    // What still works after `failing`, and which rows are there at the end.
     let after = |runtime: &RedDBRuntime, failing: &str| {
         run(runtime, "BEGIN");
         run(runtime, "INSERT INTO copied (id, v) VALUES (-1, 7)");

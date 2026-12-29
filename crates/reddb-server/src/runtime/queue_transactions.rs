@@ -1,6 +1,3 @@
-//! Deliveries, attempts and retry delays of a queue inside a transaction.
-//! COMMIT keeps the changes. ROLLBACK puts every row back as it was before.
-//! VERSIONED queues keep old rows instead, see `vcs_queue`.
 use super::execution_context::current_connection_id;
 use super::RedDBRuntime;
 use crate::storage::transaction::snapshot::{SnapshotManager, Xid};
@@ -16,7 +13,6 @@ const META: &str = super::queue_storage_index::META_COLLECTION;
 pub(crate) enum QueueChange {
     Added(EntityId),
     Removed(EntityId),
-    /// The retry delay of a message is part of its metadata.
     Metadata {
         queue: String,
         id: EntityId,
@@ -28,7 +24,6 @@ thread_local! {
     static RUNTIME: RefCell<Option<RedDBRuntime>> = const { RefCell::new(None) };
 }
 
-/// A command on a queue that is not VERSIONED, until dropped.
 pub(super) struct Operation(Option<RedDBRuntime>);
 
 impl Operation {
@@ -55,14 +50,12 @@ fn runtime(store: &UnifiedStore) -> Option<RedDBRuntime> {
     })
 }
 
-/// The open transaction, which changes `collection` now.
 fn open_transaction(store: &UnifiedStore, collection: &str) -> Option<(RedDBRuntime, Xid)> {
     let runtime = runtime(store)?;
     let xid = runtime.write_xid(collection)?;
     Some((runtime, xid))
 }
 
-/// Which deliveries count for the running command.
 pub(super) struct Deliveries(Option<(Arc<SnapshotManager>, HashSet<Xid>)>);
 
 impl Deliveries {
@@ -73,8 +66,6 @@ impl Deliveries {
         )
     }
 
-    /// A transaction can end a delivery that another consumer must still find:
-    /// until COMMIT the message is in work, and ROLLBACK keeps it there.
     pub(super) fn count(&self, row: &UnifiedEntity) -> bool {
         let Some((transactions, own)) = &self.0 else {
             return SegmentManager::scan_entity_visible(None, row);
@@ -85,13 +76,11 @@ impl Deliveries {
                     && (transactions.is_active(row.xmax) || transactions.is_aborted(row.xmax))))
     }
 
-    /// Rows without a transaction follow the rules of every other row.
     pub(super) fn decide(&self, row: &UnifiedEntity) -> bool {
         self.0.is_some() && (row.xmin != 0 || row.xmax != 0)
     }
 }
 
-/// Stamp a new row of [`META`], so that a checkpoint leaves it out until COMMIT.
 pub(super) fn stamp(store: &UnifiedStore, row: &mut UnifiedEntity) {
     if let Some((_, xid)) = open_transaction(store, META) {
         row.set_xmin(xid);
@@ -104,7 +93,6 @@ pub(super) fn added(store: &UnifiedStore, id: EntityId) {
     }
 }
 
-/// Keep what the retry delay of a message replaces.
 pub(super) fn before_delay(store: &UnifiedStore, queue: &str, id: EntityId) {
     if let Some((runtime, xid)) = open_transaction(store, queue) {
         let change = QueueChange::Metadata {
@@ -116,7 +104,6 @@ pub(super) fn before_delay(store: &UnifiedStore, queue: &str, id: EntityId) {
     }
 }
 
-/// Returns false outside a transaction: the caller deletes the row at once.
 pub(super) fn remove(store: &UnifiedStore, id: EntityId) -> RedDBResult<bool> {
     let Some((runtime, xid)) = open_transaction(store, META) else {
         return Ok(false);
@@ -135,7 +122,6 @@ pub(super) fn remove(store: &UnifiedStore, id: EntityId) -> RedDBResult<bool> {
         )));
     }
     row.set_xmax(xid);
-    // COMMIT writes this removal to the log and takes the row out of memory.
     store.log_row_removal(META, id)?;
     store
         .get_collection(META)
@@ -156,7 +142,6 @@ impl RedDBRuntime {
             .push((xid, change));
     }
 
-    /// COMMIT: the log has the removals, so take the rows out of memory.
     pub(super) fn keep_queue_changes(&self, conn_id: u64) {
         let Some(changes) = self.inner.pending_queue_changes.write().remove(&conn_id) else {
             return;
@@ -171,7 +156,6 @@ impl RedDBRuntime {
         self.forget_delivery_rows(&removed);
     }
 
-    /// ROLLBACK, or ROLLBACK TO a savepoint whose changes start at `since`.
     pub(super) fn undo_queue_changes(&self, conn_id: u64, since: Xid) {
         let undone = {
             let mut pending = self.inner.pending_queue_changes.write();

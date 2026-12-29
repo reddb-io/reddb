@@ -3,7 +3,6 @@ use crate::{RedDBOptions, RedDBRuntime};
 use std::sync::atomic::Ordering;
 
 fn primary(directory: &tempfile::TempDir) -> RedDBRuntime {
-    // The files of a server, not the single one of an embedded database.
     let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
         .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("profile")
@@ -17,7 +16,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> usize {
     result.result.records.len()
 }
 
-/// The new rows that replicas get after `from`.
 fn sent_after(runtime: &RedDBRuntime, from: u64) -> Vec<(String, u64)> {
     let mut rows = changes_after(runtime, from);
     rows.retain(|record| record.operation == ChangeOperation::Insert);
@@ -27,7 +25,6 @@ fn sent_after(runtime: &RedDBRuntime, from: u64) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// The records of `t` that replicas get after `from`.
 fn changes_after(runtime: &RedDBRuntime, from: u64) -> Vec<ChangeRecord> {
     let primary = runtime.primary_replication().expect("primary");
     primary.sync_durable_projections().expect("sent");
@@ -50,7 +47,6 @@ fn changes_after(runtime: &RedDBRuntime, from: u64) -> Vec<ChangeRecord> {
     rows
 }
 
-/// The setup of a table `t`, and a statement that adds rows to it.
 const STATEMENTS: &[(&[&str], &str)] = &[
     (
         &["CREATE TABLE t (id INT, n INT)"],
@@ -118,11 +114,9 @@ fn a_statement_whose_write_fails_leaves_nothing() {
             .to_string();
         assert!(error.contains("injected"), "{statement}: {error}");
         assert!(!fail.load(Ordering::Acquire));
-        // The next start needs the lock of the files.
         drop(store);
         nothing(&runtime, "after the error");
 
-        // The server goes on, and the same keys are free.
         run(&runtime, statement);
         let rows = run(&runtime, "SELECT id FROM t");
         assert_eq!(rows, statement.matches("), (").count() + 1, "{statement}");
@@ -153,7 +147,6 @@ fn rows_of_a_transaction_reach_the_replicas_once() {
     let mut sent = sent_after(&runtime, from);
     sent.dedup();
     assert_eq!(sent.len(), 2, "{sent:?}");
-    // More rows than are read at once for their records, in their order.
     let from = runtime
         .primary_replication()
         .expect("primary")
@@ -166,7 +159,6 @@ fn rows_of_a_transaction_reach_the_replicas_once() {
     assert!(sent.windows(2).all(|pair| pair[0].1 < pair[1].1));
 }
 
-/// A node that comes with edges to other nodes: a replica gets them all.
 #[test]
 fn the_edges_of_a_new_node_reach_the_replicas() {
     use crate::application::{CreateNodeGraphLinkInput, CreateNodeInput};
@@ -252,7 +244,6 @@ fn the_edges_of_a_new_node_reach_the_replicas() {
     assert_eq!((labelled("c"), edges), (1, 2));
 }
 
-/// Rows that leave for good, by each command that removes them itself.
 #[test]
 fn removed_rows_reach_the_replicas_once() {
     use crate::application::{DeleteEntityInput, RuntimeEntityPort};

@@ -119,16 +119,12 @@ impl RedDB {
             self.options.memory_budget_bytes,
         )?
         .resolved_bytes;
-        // These optional derived snapshots share a small, conservative slice
-        // of the process budget. Their builders amplify source memory through
-        // tokens, postings and encoded frames, so bound input before copying.
         let source_limit = usize::try_from((budget / 256).clamp(1024, 2 * 1024 * 1024))
             .expect("bounded source allowance");
         let output_limit = usize::try_from((budget / 128).min(8 * 1024 * 1024))
             .expect("bounded artifact allowance");
         let mut artifacts = Vec::new();
         let mut retained_bytes = 0usize;
-        // One page lists the artifacts. What it cannot list is not built.
         let mut list_room = reddb_file::NATIVE_VECTOR_ARTIFACT_STORE_ENTRY_CAPACITY;
         let mut unlisted_collections = Vec::new();
         let mut deferred_collections = std::collections::HashSet::new();
@@ -1082,16 +1078,13 @@ impl RedDB {
     }
 
     pub(crate) fn physical_index_state(&self) -> Vec<PhysicalIndexState> {
-        // Use a lightweight catalog snapshot that does NOT call physical_metadata()
-        // to avoid infinite recursion: physical_metadata → metadata_from_native_state
-        // → physical_index_state → catalog_model_snapshot → physical_metadata → ...
         let catalog = self.runtime_index_catalog();
         let snapshot = crate::catalog::snapshot_store_with_declarations(
             "reddb",
             self.store.as_ref(),
             Some(&catalog),
-            None, // No declarations — breaks the recursive cycle
-            None, // No contracts — avoids pulling physical metadata during bootstrap
+            None,
+            None,
         );
         let mut metrics_by_name = std::collections::BTreeMap::new();
         for metric in &snapshot.indices {
@@ -1100,12 +1093,6 @@ impl RedDB {
 
         let mut states = Vec::new();
         for collection in snapshot.collections {
-            // This infallible snapshot only observes resident entities. A cold
-            // base, including one with a resident overlay, cannot supply an
-            // inferred model here. The caller reconciles its durable index
-            // descriptors from the native registry and physical metadata.
-            // Treating an unobserved base as Mixed invents graph/search indexes
-            // on ordinary tables each time metadata is republished.
             if self
                 .store
                 .get_collection(&collection.name)
@@ -1139,8 +1126,6 @@ impl RedDB {
         states
     }
 
-    /// A number per collection that differs from the last one if the collection
-    /// changed. Every checkpoint takes it while writers wait, so it reads no rows.
     pub(crate) fn physical_collection_roots(&self) -> BTreeMap<String, u64> {
         let mut roots = BTreeMap::new();
 
@@ -1167,46 +1152,27 @@ impl RedDB {
         roots
     }
 
-    // ========================================================================
-    // Reference Helpers - For Metadata Linking
-    // ========================================================================
-
-    /// Create a reference to a table row
     pub fn table_ref(&self, table: impl Into<String>, row_id: u64) -> TableRef {
         TableRef::new(table, row_id)
     }
 
-    /// Create a reference to a graph node
     pub fn node_ref(&self, collection: impl Into<String>, node_id: EntityId) -> NodeRef {
         NodeRef::new(collection, node_id)
     }
 
-    /// Create a reference to a vector
     pub fn vector_ref(&self, collection: impl Into<String>, vector_id: EntityId) -> VectorRef {
         VectorRef::new(collection, vector_id)
     }
 
-    // ========================================================================
-    // Query API
-    // ========================================================================
-
-    /// Start building a query
     pub fn query(&self) -> QueryBuilder {
         QueryBuilder::new(self.store.clone())
     }
 
-    /// Quick vector similarity search.
-    ///
-    /// For collections with >= 100 vectors a lazily-built HNSW index is used
-    /// for fast approximate nearest-neighbor lookup.  Smaller collections fall
-    /// back to an exact brute-force scan so that the overhead of building an
-    /// index is avoided when it would not pay off.
     pub fn similar(&self, collection: &str, vector: &[f32], k: usize) -> Vec<SimilarResult> {
         if self.store.get_collection(collection).is_none() {
             return Vec::new();
         }
 
-        // Try the HNSW fast path for collections with enough vectors.
         if let Some(index) = self.get_or_build_hnsw_index(collection, vector.len()) {
             let hnsw = index.read().unwrap_or_else(|e| e.into_inner());
             let results = hnsw.search(vector, k);
@@ -1216,11 +1182,9 @@ impl RedDB {
             }
         }
 
-        // Fallback: brute-force scan (small / mixed-type collections).
         self.similar_brute_force(collection, vector, k)
     }
 
-    /// Brute-force cosine similarity scan (exact results, O(n)).
     fn similar_brute_force(
         &self,
         collection: &str,
@@ -1267,15 +1231,6 @@ impl RedDB {
         results
     }
 
-    /// Return (or lazily build) a per-collection HNSW index.
-    ///
-    /// Returns `None` when the collection has fewer than 100 dense vectors
-    /// (the brute-force path is cheaper for tiny collections) or when there
-    /// is a dimension mismatch with the query vector.
-    ///
-    /// The cached index is automatically invalidated when the live entity
-    /// count in the collection changes, so inserts and deletes are picked up
-    /// transparently without requiring explicit invalidation calls.
     fn get_or_build_hnsw_index(
         &self,
         collection: &str,
@@ -1284,7 +1239,6 @@ impl RedDB {
         let manager = self.store.get_collection(collection)?;
         let live_count = manager.count();
 
-        // Fast path: check if a fresh index already exists.
         {
             let indexes = self
                 .vector_indexes
@@ -1297,7 +1251,6 @@ impl RedDB {
             }
         }
 
-        // Either no cached index exists or it is stale -- (re)build it.
         let entities = manager.query_all(|_| true);
 
         let vectors: Vec<(u64, Vec<f32>)> = entities
@@ -1310,13 +1263,11 @@ impl RedDB {
             })
             .collect();
 
-        // Only build the HNSW index when there are enough vectors to justify it.
         const MIN_VECTORS_FOR_HNSW: usize = 100;
         if vectors.len() < MIN_VECTORS_FOR_HNSW {
             return None;
         }
 
-        // Build the HNSW index with cosine distance (matching the brute-force path).
         let config = crate::storage::engine::HnswConfig::with_m(16)
             .with_metric(crate::storage::engine::DistanceMetric::Cosine)
             .with_ef_construction(100)
@@ -1329,12 +1280,10 @@ impl RedDB {
 
         let index = Arc::new(RwLock::new(hnsw));
 
-        // Store in the cache (double-check pattern to avoid duplicate builds).
         let mut indexes = self
             .vector_indexes
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        // Re-check under write lock: another thread may have built in the meantime.
         if let Some(cached) = indexes.get(collection) {
             if cached.entity_count == live_count {
                 return Some(Arc::clone(&cached.index));
@@ -1350,7 +1299,6 @@ impl RedDB {
         Some(index)
     }
 
-    /// Convert HNSW `DistanceResult`s back to the DevX `SimilarResult` type.
     fn hnsw_results_to_similar(
         &self,
         collection: &str,
@@ -1361,7 +1309,6 @@ impl RedDB {
             .filter_map(|dr| {
                 let entity_id = EntityId::new(dr.id);
                 let entity = self.store.get(collection, entity_id)?;
-                // Cosine distance = 1 - similarity.
                 let score = (1.0 - dr.distance).max(0.0);
                 if score > 0.0 {
                     Some(SimilarResult {
@@ -1377,10 +1324,6 @@ impl RedDB {
             .collect()
     }
 
-    /// Invalidate the cached HNSW index for a collection.
-    ///
-    /// Called after vector inserts / deletes so the next search lazily rebuilds
-    /// a fresh index that includes the new data.
     pub(crate) fn invalidate_vector_index(&self, collection: &str) {
         let mut indexes = self
             .vector_indexes
@@ -1389,36 +1332,23 @@ impl RedDB {
         indexes.remove(collection);
     }
 
-    /// Get entity by ID from any collection
     pub fn get(&self, id: EntityId) -> Option<UnifiedEntity> {
         self.store.get_any(id).map(|(_, e)| e)
     }
 
-    /// Get entity with its collection name
     pub fn get_with_collection(&self, id: EntityId) -> Option<(String, UnifiedEntity)> {
         self.store.get_any(id)
     }
 
-    // ========================================================================
-    // Batch Operations - Performance
-    // ========================================================================
-
-    /// Batch get multiple entities by ID. More efficient than N individual get() calls.
     pub fn batch_get(&self, ids: &[EntityId]) -> Vec<Option<UnifiedEntity>> {
         ids.iter().map(|id| self.get(*id)).collect()
     }
 
-    /// Start a batch operation for bulk inserts
     pub fn batch(&self) -> BatchBuilder {
         BatchBuilder::new(self.store.clone(), self.preprocessors.clone())
             .with_runtime(self.runtime.get().cloned())
     }
 
-    // ========================================================================
-    // Preprocessing
-    // ========================================================================
-
-    /// Add a preprocessor hook
     pub fn add_preprocessor(&mut self, preprocessor: Box<dyn Preprocessor>) {
         let mut preprocessors = self
             .preprocessors
@@ -1427,11 +1357,6 @@ impl RedDB {
         preprocessors.push(Arc::from(preprocessor));
     }
 
-    // ========================================================================
-    // Cross-Reference Navigation
-    // ========================================================================
-
-    /// Get all entities linked FROM the given entity
     pub fn linked_from(&self, id: EntityId) -> Vec<LinkedEntity> {
         self.store
             .get_refs_from(id)
@@ -1448,7 +1373,6 @@ impl RedDB {
             .collect()
     }
 
-    /// Get all entities linked TO the given entity
     pub fn linked_to(&self, id: EntityId) -> Vec<LinkedEntity> {
         self.store
             .get_refs_to(id)
@@ -1465,16 +1389,10 @@ impl RedDB {
             .collect()
     }
 
-    /// Get the underlying store (for advanced operations)
     pub fn store(&self) -> Arc<UnifiedStore> {
         self.store.clone()
     }
 
-    /// Per-process registry of `vector.turbo` collection state (issue
-    /// #693). Lazily allocated on first access; the inner map holds an
-    /// `Arc<TurboCollectionState>` per turbo collection so concurrent
-    /// SEARCHers and INSERTers can share the in-memory index without
-    /// holding the outer map lock for the whole operation.
     pub(crate) fn turbo_collections(
         &self,
     ) -> &Arc<
@@ -1489,8 +1407,6 @@ impl RedDB {
             .get_or_init(|| Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())))
     }
 
-    /// Tell the vector index of `collection` about an entity that was stored
-    /// without `create_vector`: on a replica or by a change.
     pub(crate) fn refresh_turbo_vector(&self, collection: &str, entity: &UnifiedEntity) {
         let EntityData::Vector(vector) = &entity.data else {
             return;
@@ -1504,15 +1420,6 @@ impl RedDB {
         }
     }
 
-    /// Look up (or lazily create) the runtime state for a turbo
-    /// collection. Returns `None` for collections that are not marked
-    /// `turbo` in the catalog.
-    ///
-    /// Lazy creation matters for two reasons: (a) a fresh process
-    /// reopens a persistent DB without any turbo state in memory; (b)
-    /// the contract (dim + metric) is read here instead of being
-    /// stored separately, which keeps the catalog as the single source
-    /// of truth.
     pub(crate) fn turbo_state(
         &self,
         collection: &str,
@@ -1534,8 +1441,6 @@ impl RedDB {
             .unwrap_or(crate::storage::engine::distance::DistanceMetric::Cosine);
         let state =
             Arc::new(crate::runtime::vector_turbo_kind::TurboCollectionState::new(dim, metric));
-        // Native artifacts belong to the .rdb checkpoint. Leave the optional
-        // standalone snapshot sink unset instead of creating a .tv sidecar.
         let mut guard = map.lock();
         let inserted_now = !guard.contains_key(collection);
         let entry = guard
@@ -1543,12 +1448,6 @@ impl RedDB {
             .or_insert_with(|| Arc::clone(&state));
         let handle = Arc::clone(entry);
         drop(guard);
-        // Issue #673 — first materialisation of this collection's
-        // state kicks off a background rebuild worker. Non-vector
-        // traffic is unaffected (it never reaches `turbo_state`);
-        // vector SEARCH/INSERT observes the readiness flag via
-        // `wait_until_ready` instead of blocking inline on the
-        // synchronous lazy populate.
         #[cfg(target_family = "wasm")]
         if inserted_now {
             crate::runtime::vector_turbo_kind::rebuild_and_publish(
@@ -1569,24 +1468,14 @@ impl RedDB {
         Some(handle)
     }
 
-    /// Lazily-initialised ML runtime. First caller wins; subsequent
-    /// callers observe the same instance. The active version of each
-    /// model is stored by `save_model` and loaded at the start.
     pub fn ml_runtime(&self) -> &crate::storage::ml::MlRuntime {
         self.ml_runtime.get_or_init(|| {
-            crate::storage::ml::MlRuntime::in_memory(std::sync::Arc::new(
-                // No-op work fn — the SQL scalars call predict
-                // synchronously; async training jobs come in a later
-                // sprint alongside `CREATE MODEL`.
-                |_handle| Ok(String::new()),
-            ))
+            crate::storage::ml::MlRuntime::in_memory(std::sync::Arc::new(|_handle| {
+                Ok(String::new())
+            }))
         })
     }
 
-    /// Semantic cache for `SEMANTIC_CACHE_*` scalars. All users share its
-    /// size limit, but each finds only their own entries. Uses
-    /// default config until a `SET SEMANTIC_CACHE` admin surface
-    /// lands.
     pub fn semantic_cache(&self) -> &Arc<crate::storage::ml::SemanticCache> {
         self.semantic_cache.get_or_init(|| {
             Arc::new(crate::storage::ml::SemanticCache::new(
@@ -1595,21 +1484,16 @@ impl RedDB {
         })
     }
 
-    /// Lazily-initialised hypertable registry. Populated by `CREATE
-    /// HYPERTABLE` DDL; consumed by chunk routing + retention.
     pub fn hypertables(&self) -> &Arc<crate::storage::timeseries::HypertableRegistry> {
         self.hypertables
             .get_or_init(|| Arc::new(crate::storage::timeseries::HypertableRegistry::new()))
     }
 
-    /// Lazily-initialised Frozen RDOC Document Bitmap-Cache registry.
     pub fn doc_bitmap_cache(&self) -> &Arc<crate::storage::doc_bitmap_cache::DocBitmapCache> {
         self.doc_bitmap_cache
             .get_or_init(|| Arc::new(crate::storage::doc_bitmap_cache::DocBitmapCache::new()))
     }
 
-    /// Lock-free exact byte footprint of cached document bitmaps without
-    /// initialising the lazy registry when unused.
     #[inline]
     pub fn doc_bitmap_cache_bytes_in_use(&self) -> u64 {
         self.doc_bitmap_cache
@@ -1617,8 +1501,6 @@ impl RedDB {
             .map_or(0, |cache| cache.bytes_in_use())
     }
 
-    /// Live number of cached document bitmap entries without initialising the
-    /// lazy registry when unused.
     #[inline]
     pub fn doc_bitmap_cache_entries(&self) -> u64 {
         self.doc_bitmap_cache
@@ -1626,22 +1508,17 @@ impl RedDB {
             .map_or(0, |cache| cache.entries_count())
     }
 
-    /// Gracefully shed document bitmap tiers under memory pressure without
-    /// initialising the lazy registry when unused.
     pub fn shed_doc_bitmap_cache_under_pressure(&self, quarters: u64) -> usize {
         self.doc_bitmap_cache
             .get()
             .map_or(0, |cache| cache.shed_under_pressure(quarters))
     }
 
-    /// Lazily-initialised `SQ8` quantized vector index cache.
     pub fn vector_sq8_cache(&self) -> &Arc<crate::storage::engine::vector_sq8::VectorSq8Cache> {
         self.vector_sq8_cache
             .get_or_init(|| Arc::new(crate::storage::engine::vector_sq8::VectorSq8Cache::new()))
     }
 
-    /// Resident payload bytes retained by cached `SQ8` vector indexes without
-    /// initialising the lazy registry when unused.
     #[inline]
     pub fn vector_sq8_cache_bytes_in_use(&self) -> u64 {
         self.vector_sq8_cache
@@ -1649,8 +1526,6 @@ impl RedDB {
             .map_or(0, |cache| cache.bytes_in_use())
     }
 
-    /// Number of collections with an active cached `SQ8` vector index without
-    /// initialising the lazy registry when unused.
     #[inline]
     pub fn vector_sq8_cache_entries(&self) -> u64 {
         self.vector_sq8_cache
@@ -1658,8 +1533,6 @@ impl RedDB {
             .map_or(0, |cache| cache.entries_count())
     }
 
-    /// Total quantized vectors retained in `VectorSq8Cache` without
-    /// initialising the lazy registry when unused.
     #[inline]
     pub fn vector_sq8_cache_vectors(&self) -> u64 {
         self.vector_sq8_cache
@@ -1667,16 +1540,12 @@ impl RedDB {
             .map_or(0, |cache| cache.vectors_count())
     }
 
-    /// Gracefully shed cached `SQ8` vector indexes under memory pressure without
-    /// initialising the lazy registry when unused.
     pub fn shed_vector_sq8_cache_under_pressure(&self, quarters: u64) -> usize {
         self.vector_sq8_cache
             .get()
             .map_or(0, |cache| cache.shed_under_pressure(quarters))
     }
 
-    /// Lazily-initialised continuous-aggregate engine. Populated by
-    /// `CA_REGISTER` and read by `CA_REFRESH` / `CA_STATE` scalars.
     pub fn continuous_aggregates(
         &self,
     ) -> &Arc<crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine> {
@@ -1735,7 +1604,6 @@ mod artifact_memory_tests {
         runtime.graceful_shutdown(false).expect("close");
         drop(runtime);
 
-        // The same first change after two openings must not look like none.
         let mut first_changes = Vec::new();
         for n in [1, 2] {
             let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("reopen");

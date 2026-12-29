@@ -1,5 +1,3 @@
-//! The counters of `SERIAL` columns after a time as a replica.
-
 use reddb_types::Value;
 
 use crate::api::RedDBOptions;
@@ -12,7 +10,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
     }
 }
 
-/// `id` and `x` of every row, sorted by `id`.
 fn rows(runtime: &RedDBRuntime) -> Vec<(i64, String)> {
     let answer = runtime.execute_query("SELECT id, x FROM t").expect("rows");
     let records = answer.result.records.iter();
@@ -29,7 +26,6 @@ fn rows(runtime: &RedDBRuntime) -> Vec<(i64, String)> {
     rows
 }
 
-/// The rows reach a replica, the counter does not (B-1188).
 #[test]
 fn after_a_time_as_a_replica_the_numbers_go_on_above_the_rows() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -53,19 +49,16 @@ fn after_a_time_as_a_replica_the_numbers_go_on_above_the_rows() {
     );
     run(&runtime, "ROLLBACK");
     applied(7);
-    // A dump takes the right number too, also on a replica.
     let last = |runtime: &RedDBRuntime| runtime.identity_values("t").expect("numbers");
     assert_eq!(last(&runtime), [("id".to_string(), 70)]);
     assert_eq!(new_number("first"), 71);
 
-    // Only the first number compares the counter with the rows.
     run(&runtime, "INSERT INTO t (id, x) VALUES (80, 'given later')");
     assert_eq!(new_number("second"), 72);
     assert_eq!(last(&runtime), [("id".to_string(), 72)]);
     applied(9);
     assert_eq!(new_number("a replica again"), 81);
 
-    // A given value at the end of the type doesn't end the numbers.
     let end = i32::MAX;
     run(
         &runtime,
@@ -75,7 +68,6 @@ fn after_a_time_as_a_replica_the_numbers_go_on_above_the_rows() {
     assert_eq!(new_number("beside the end"), 82);
 }
 
-/// A `BTREE` index ends with the highest number, so nobody reads the table.
 #[test]
 fn an_index_gives_the_highest_number() {
     let directory = tempfile::tempdir().expect("directory");
@@ -105,7 +97,6 @@ fn an_index_gives_the_highest_number() {
         assert_eq!(highest(&runtime, "big"), Some(3_000_000_000_000));
         assert_eq!(highest(&runtime, "x"), None);
         if on_disk {
-            // On disk, after a restart, and newer than the save.
             runtime.checkpoint().expect("checkpoint");
             assert_eq!(highest(&runtime, "id"), Some(300));
             drop(runtime);
@@ -115,7 +106,6 @@ fn an_index_gives_the_highest_number() {
         }
         run(&runtime, "INSERT INTO t (id, x) VALUES (301, 'later')");
         assert_eq!(highest(&runtime, "id"), Some(301));
-        // Only the table tells if an entry can be missing.
         let store = runtime.db().store();
         store.set_config_tree("replication", &crate::json!({ "last_applied_lsn": 3 }));
         runtime.index_store_ref().mark_collection_incomplete("t");

@@ -17,8 +17,6 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<Fields> {
         .collect()
 }
 
-/// The rows of one answer share the work of dropping the columns that nobody
-/// asked for. Each has the fields that it has in an answer of its own.
 #[test]
 fn a_row_has_the_same_fields_alone_and_among_others() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -30,8 +28,6 @@ fn a_row_has_the_same_fields_alone_and_among_others() {
     run("CREATE DOCUMENT docs");
     run("CREATE TABLE cells (id INTEGER, a INTEGER, b INTEGER, kind TEXT)");
     for id in 0..40 {
-        // Some documents lack a field, and some have one named like a field
-        // of the server.
         let b = if id % 5 == 3 {
             String::new()
         } else {

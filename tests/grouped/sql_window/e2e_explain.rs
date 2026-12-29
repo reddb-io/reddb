@@ -1,13 +1,3 @@
-//! EXPLAIN clause end-to-end tests (T2 / PG gap item #13).
-//!
-//! Covers the plain `EXPLAIN <stmt>` surface: the runtime intercepts
-//! before SQL parsing, runs the planner on the inner statement
-//! without executing it, and returns the CanonicalLogicalNode tree
-//! as rows. Columns: op, source, estimated_rows, estimated_cost, depth.
-//!
-//! `EXPLAIN ALTER FOR CREATE TABLE ...` is a separate schema-diff
-//! command and stays on the regular SQL path.
-
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -89,7 +79,6 @@ fn explain_select_returns_plan_tree_rows() {
     assert_eq!(result.statement_type, "select");
     assert_eq!(result.affected_rows, 0);
 
-    // Column contract — HTTP/gRPC surface depends on this shape.
     assert_eq!(result.result.columns, EXPLAIN_PLAN_COLUMNS);
 
     assert!(
@@ -97,7 +86,6 @@ fn explain_select_returns_plan_tree_rows() {
         "plan must have at least a root node"
     );
 
-    // Root node: depth=0, op populated.
     let root = &result.result.records[0];
     match root.get("depth") {
         Some(Value::Integer(0)) => {}
@@ -107,7 +95,6 @@ fn explain_select_returns_plan_tree_rows() {
         Some(Value::Text(op)) => assert!(!op.is_empty(), "root op must be non-empty"),
         other => panic!("root op must be Text, got {other:?}"),
     }
-    // Planner row counts and costs must be explicitly labeled as estimates.
     assert!(matches!(root.get("estimated_rows"), Some(Value::Float(_))));
     assert!(matches!(root.get("estimated_cost"), Some(Value::Float(_))));
 }
@@ -289,10 +276,6 @@ fn explain_analyze_dml_error_path_aborts_staged_writes() {
 fn explain_alter_still_routes_to_schema_diff() {
     let rt = rt();
     exec(&rt, "CREATE TABLE diffable (id INT, name TEXT)");
-    // The schema-diff command preserves its existing shape (non-empty
-    // text-y result, no panic). Just confirm it still parses and
-    // returns something — the dedicated DDL tests exercise the
-    // diff semantics in more detail.
     let result =
         rt.execute_query("EXPLAIN ALTER FOR CREATE TABLE diffable (id INT, name TEXT, email TEXT)");
     assert!(
@@ -301,10 +284,6 @@ fn explain_alter_still_routes_to_schema_diff() {
         result.err()
     );
     let r = result.unwrap();
-    // Both generic EXPLAIN and the existing EXPLAIN ALTER set
-    // statement="explain", so distinguish by the column shape: the
-    // schema-diff command reports ["table","format","diff"], while
-    // the plan-tree shape is ["op","source","estimated_rows","estimated_cost","depth"].
     assert_eq!(
         r.result.columns,
         vec!["table", "format", "diff"],

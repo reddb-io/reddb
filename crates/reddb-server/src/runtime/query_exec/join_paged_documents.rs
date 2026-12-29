@@ -1,4 +1,3 @@
-//! Use the published HASH join projection before reading any document bodies.
 use super::*;
 use crate::catalog::CollectionModel;
 use crate::runtime::impl_core::capture_current_snapshot;
@@ -21,8 +20,6 @@ use std::time::{Duration, Instant};
 type JoinInputs = (Vec<UnifiedRecord>, Vec<UnifiedRecord>);
 type PagedJoinInputs = (JoinInputs, Option<QueryBufferReservation>);
 
-// Preserve the previous outer workspace ceiling while charging small records
-// by their retained size. Reserve scratch for one decoded/projected row.
 const ROW_SCRATCH_BYTES: usize = PROBE_ROW_BYTES_MAX * 3;
 const DOCUMENT_WORKSPACE_MAX: usize = 48 * 1024 * 1024;
 
@@ -123,7 +120,6 @@ pub(super) fn try_inputs(
                 probe_table.alias.as_deref(),
             ) {
                 None | Some(Value::Null) => {}
-                // The index of the document has the keys of numbers and text.
                 Some(
                     Value::Decimal(_)
                     | Value::DecimalText(_)
@@ -156,8 +152,6 @@ pub(super) fn try_inputs(
     };
     let mut documents = None;
     if let Some(mut candidates) = candidates {
-        // Match the physical scan order before the existing join loop.
-        // A seal can move a segment between the growing and sealed scans.
         candidates
             .postings
             .sort_unstable_by_key(|(key, rid)| (*rid, *key));
@@ -208,8 +202,6 @@ fn required_document_fields(
     if projections.is_empty() {
         return None;
     }
-    // Both sides share the joined namespace. Keep requested names even when
-    // they are qualified to the table, so collisions still resolve as before.
     let mut names = vec![key.to_owned()];
     for projection in &projections {
         let column = match projection {
@@ -248,7 +240,6 @@ fn required_document_fields(
 }
 
 fn has_numeric_identity(record: &UnifiedRecord) -> bool {
-    // ORDER BY ties may fingerprint every field when no identity is available.
     let numeric = |value: &Value| matches!(value, Value::Integer(_) | Value::UnsignedInteger(_));
     record.get("rid").is_some_and(numeric) && record.get("entity_id").is_none_or(numeric)
 }

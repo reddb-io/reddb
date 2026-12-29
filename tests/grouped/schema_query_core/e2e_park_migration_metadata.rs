@@ -52,8 +52,6 @@ fn park_migration_implicit_index_survives_reopen_without_another_insert() {
             .unwrap();
     }
     let reopened = RedDBRuntime::with_options(options).unwrap();
-    // Declared primary keys already have a unique index. A plain id
-    // column uses the separate implicit non-unique hash index.
     for (table, name) in [
         ("transfer_data", "__pk_idx_transfer_data"),
         ("ordinary_data", "idx_id"),

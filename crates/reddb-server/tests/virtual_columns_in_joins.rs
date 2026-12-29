@@ -1,10 +1,5 @@
-//! A join and a nested SELECT read a VIRTUAL generated column as they read a
-//! STORED one (B-1171).
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
-/// `twice` and `tw` have the same value in every row of `v`, and `vw` shows
-/// some of its rows.
 fn database() -> RedDBRuntime {
     let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -23,7 +18,6 @@ fn database() -> RedDBRuntime {
     db
 }
 
-/// The rows of `sql`, sorted, each with the names and values of its columns.
 fn run(db: &RedDBRuntime, sql: &str) -> Vec<String> {
     let result = db
         .execute_query(sql)
@@ -124,7 +118,6 @@ fn a_delete_removes_the_rows_that_a_nested_select_finds() {
     }
 }
 
-/// `10 / n` fails for the row with `n = 0`.
 #[test]
 fn a_join_computes_only_the_columns_that_it_names() {
     let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");

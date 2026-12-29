@@ -13,7 +13,6 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
 }
 
 fn ingest_fixture(rt: &RedDBRuntime) -> i64 {
-    // Keep every sample inside the retention window, including during a sweep.
     let start = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

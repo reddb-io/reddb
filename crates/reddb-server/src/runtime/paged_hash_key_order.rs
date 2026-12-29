@@ -1,22 +1,10 @@
-//! The order in which a HASH index stores its keys.
-//!
-//! A stored key has 32 bytes. As a hash of the column's value alone it lies
-//! anywhere in the tree, whatever order the rows arrive in, so a load writes
-//! nearly every page of a large index again and again. In the order of the
-//! values, new keys that follow each other share a few pages (B-992).
-//!
-//! The front keeps the order and the rest stays a hash. Readers compare the
-//! whole value with the row, so keys that share both cannot give a wrong row.
 use super::*;
 use crate::catalog::CollectionModel;
 use crate::physical::CollectionContract;
 use reddb_types::DataType;
 
-/// Bytes of a stored key that can hold the start of the value.
 const FRONT_BYTES: usize = 16;
 
-/// How the bytes of a column's value are ordered. The numbers are stored on
-/// disk as a part of the index's identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum KeyOrder {
@@ -27,8 +15,6 @@ pub(super) enum KeyOrder {
 }
 
 impl KeyOrder {
-    /// Only types whose rows already hold the value as it is. A secret, a
-    /// password and every type that is not named here keep the hash.
     fn of(ty: DataType) -> Option<Self> {
         match ty {
             DataType::Integer | DataType::BigInt => Some(Self::Signed),
@@ -39,8 +25,6 @@ impl KeyOrder {
         }
     }
 
-    /// Writes the start of `value` to `front`. `false` if the value is not of
-    /// the declared type: such a key keeps the hash.
     fn write(self, value: &[u8], front: &mut [u8]) -> bool {
         match self {
             Self::Signed | Self::Unsigned => {
@@ -49,7 +33,6 @@ impl KeyOrder {
                 };
                 let mut number = u64::from_le_bytes(number);
                 if self == Self::Signed {
-                    // -1 comes before 0.
                     number ^= 1 << 63;
                 }
                 front[..8].copy_from_slice(&number.to_be_bytes());
@@ -67,8 +50,6 @@ impl KeyOrder {
     }
 }
 
-/// The orders of the first columns of an index, up to the first column without
-/// one. Empty: the index keeps the hash.
 pub(super) fn of_columns(
     contract: Option<&CollectionContract>,
     columns: &[String],
@@ -86,9 +67,6 @@ pub(super) fn of_columns(
         .collect()
 }
 
-/// The identity of an index whose keys are stored in `order`, from the one it
-/// has with hashes alone. A program that does not know the order does not know
-/// the identity either, and builds its own index instead of searching this one.
 pub(super) fn identity(
     hashed: &SecondaryIndexIdentity,
     order: &[KeyOrder],
@@ -106,8 +84,6 @@ pub(super) fn identity(
     }
 }
 
-/// Puts the start of `raw`, the canonical bytes of the index's columns, in
-/// front of its hash. The result depends on `order` and `raw` alone.
 pub(super) fn put_in_front(
     order: &[KeyOrder],
     composite: bool,
@@ -121,7 +97,6 @@ pub(super) fn put_in_front(
     };
     for (column, front) in order.iter().zip(key[..FRONT_BYTES].chunks_exact_mut(width)) {
         let value = if composite {
-            // The length of every column's bytes stands before them.
             let Some((length, rest)) = raw.split_first_chunk::<4>() else {
                 return;
             };
@@ -210,7 +185,6 @@ mod tests {
             .collect();
         assert!(pairs.is_sorted_by(|a, b| a < b));
 
-        // `no_index_leaves_a_secret_in_plain_text` searches for this many letters.
         let pair = [Value::Integer(1), Value::text("zq901secret")];
         let key = stored(&[KeyOrder::Signed, KeyOrder::Text], &pair);
         assert_eq!(&key[8..16], b"zq901sec");
@@ -222,7 +196,6 @@ mod tests {
         let (short, long) = (text("customer-0001231"), text("customer-00012312"));
         assert_eq!(short[..16], long[..16]);
         assert_ne!(short, long);
-        // An empty end is not the same as a zero byte.
         assert_ne!(text("a"), text("a\0"));
     }
 
@@ -244,7 +217,6 @@ mod tests {
         }
     }
 
-    /// The index must not show more of a value than the row does.
     #[test]
     fn only_types_that_are_stored_as_they_are_get_an_order() {
         let ordered: Vec<DataType> = (0..=u8::MAX)

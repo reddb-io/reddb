@@ -1,4 +1,3 @@
-//! A small committed update must not reread an entire unchanged payload history.
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 
 #[test]
@@ -153,7 +152,6 @@ fn sparse_checkpoint_with_pending_writer_survives_process_exit() {
         runtime.checkpoint().expect("durable projection");
         let after = pager.cache_stats();
         assert!(after.hits + after.misses - before.hits - before.misses < 128);
-        // Bypass every runtime/session destructor while the first writer is open.
         std::process::exit(73);
     }
     let directory = tempfile::tempdir().expect("crash fixture");
@@ -236,21 +234,6 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     runtime
         .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
         .expect("isolate checkpoint");
-    // What the bound catches is a checkpoint that reads the history again:
-    // 1,000 rows of 4 KiB are at least 333 pages. A warm checkpoint here reads
-    // 43 to 63 pages. The first one after the reopen also pays for opening
-    // the file, 125 pages on a developer machine, and that count moves by a
-    // few pages with what touched the table before it: 130 on some CI runs,
-    // 132 here after one SELECT over the table, with the same twelve cache
-    // misses. Neither fsync or read latency, CPU count, memory, the
-    // filesystem, parallel tests nor pauses anywhere in this test change it
-    // locally, so the first checkpoint gets a bound of its own instead of one
-    // three pages above its usual count. Since a checkpoint publishes data and
-    // metadata together, the trees a publication retires are reclaimed by the
-    // next one: the first checkpoint after the reopen reclaims those of the
-    // last two publications before it (six small system trees, 46 pages), and
-    // a debug build also walks each retired tree to check its proof. It reads
-    // about 275 pages; history read again would add at least 333.
     let bounded_checkpoint = |phase: &str, limit: u64| {
         let pager = runtime.db().store().pager().expect("pager").clone();
         let before = pager.cache_stats();
@@ -494,8 +477,6 @@ fn sparse_root_crash_worker() {
             .expect("acknowledged update");
         std::fs::write(path.with_extension("expected"), revision.to_string())
             .expect("acknowledged value");
-        // Earlier checkpoints can split other trees or publish this tree's first root.
-        // Interrupt only this table's checkpoint after recording the acknowledged update.
         const CRASH: &str = "REDDB_TEST_CHECKPOINT_EXIT_AFTER_SPARSE_ROOT_CHANGE";
         std::env::set_var(CRASH, "checkpoint_payload");
         runtime.checkpoint().expect("checkpoint before root split");
@@ -622,7 +603,6 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
     ] {
         runtime.execute_query(query).expect("schema");
     }
-    // Repeated text compresses heavily and hides the physical amplification.
     let mut seed = 0x7b3d_5961_a902_4c85_u64;
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-";
     for batch in 0..40 {
@@ -669,8 +649,6 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
         }
         panic!("payload tree missing");
     };
-    // An incremental upsert may split the root. Check the reachable leaves
-    // themselves so a root split passes but a full rewrite cannot.
     let leaves = || {
         use reddb_server::storage::engine::{BTree, PageType};
         let db = runtime.db();
@@ -707,8 +685,6 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
         .iter()
         .filter(|(id, bytes)| after.get(*id) == Some(*bytes))
         .count();
-    // Only 1,100 of 4,000 contiguous keys changed. Even allowing for splits,
-    // a majority of the original leaves must remain byte-for-byte intact.
     assert!(
         retained > before.len() / 2,
         "checkpoint retained {retained} of {} original payload leaves",
@@ -734,9 +710,6 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
     }
 }
 
-/// A transaction left open (or just committed) when the process dies, after
-/// checkpoints that deferred its rows instead of copying the table: recovery
-/// shows exactly the committed rows, by a walk, by key and by index.
 #[test]
 fn deferred_rows_of_an_open_transaction_survive_process_exit() {
     use reddb_server::runtime::mvcc::set_current_connection_id;
@@ -793,7 +766,6 @@ fn deferred_rows_of_an_open_transaction_survive_process_exit() {
             set_current_connection_id(61);
             runtime.execute_query("COMMIT").expect("commit");
         }
-        // Bypass every runtime/session destructor.
         std::process::exit(73);
     }
     for commits in [false, true] {

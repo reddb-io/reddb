@@ -1,17 +1,3 @@
-//! Issue #1571: VCS working-set verbs through RQL.
-//!
-//! CHECKPOINT / CHECKOUT / RESET / MERGE / CHERRY PICK / REVERT /
-//! RESOLVE CONFLICT all route through `ReddbVcsPort` with the
-//! connection id resolved implicitly from the executing connection
-//! (`current_connection_id()`), and are verifiable through the slice-1
-//! read surface (`red.commits` / `red.status`).
-//!
-//! Genuine data-body merge-conflict materialisation (the `red.vcs.conflicts`
-//! rows a non-trivial merge would produce) is Phase 6 of the VCS engine
-//! and is exercised at the port layer in `e2e_vcs_phase5`; here the
-//! RESOLVE CONFLICT verb is verified by confirming it reaches the port
-//! (which reports `not found` when no conflict exists for the key).
-
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, VcsUseCases,
 };
@@ -35,8 +21,6 @@ fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
     VcsUseCases::new(rt)
 }
 
-/// Seed a commit on `conn` through the port (mirrors the read-surface
-/// helper) so the RQL verbs have a working set / history to act on.
 fn commit(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
     vcs(rt)
         .commit(CreateCommitInput {
@@ -152,7 +136,6 @@ fn rql_merge_fast_forward_then_checkpoint_round_trip() {
     rt.execute_query("CHECKOUT main").expect("checkout main");
     rt.execute_query("MERGE 'feature'").expect("merge via rql");
 
-    // Fast-forward advances main to the feature tip.
     assert_eq!(head_field(&rt, "head_ref"), "refs/heads/main");
     assert_eq!(head_field(&rt, "head_commit"), feat);
 
@@ -210,9 +193,6 @@ fn rql_resolve_conflict_reaches_port() {
     set_current_connection_id(7);
     commit(&rt, 7, "root");
 
-    // No conflict exists for the key, so the port reports it as missing —
-    // proving the RQL verb parses, dispatches, and calls the VCS port for
-    // both resolution strategies.
     let theirs = rt
         .execute_query("RESOLVE CONFLICT 'missing/1' USING THEIRS")
         .expect_err("no such conflict");

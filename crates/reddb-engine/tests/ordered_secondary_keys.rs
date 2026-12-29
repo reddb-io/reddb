@@ -109,7 +109,6 @@ fn ordered_secondary_encoding_numeric_boundaries_and_random_bits() {
             CanonicalKeyFamily::UnsignedInteger,
             state,
         ));
-        // The wire order follows total_cmp even for raw NaN bit patterns.
         keys.push(CanonicalKey::Float(state));
     }
     keys.sort();

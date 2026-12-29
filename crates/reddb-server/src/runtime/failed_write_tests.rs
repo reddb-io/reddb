@@ -1,12 +1,9 @@
-//! A statement whose log write fails changes nothing that a query can see (B-933).
-
 use super::*;
 use crate::api::DurabilityMode;
 use crate::replication::ReplicationConfig;
 use crate::storage::profile::StorageDeployPreset;
 use crate::RedDBOptions;
 
-/// The setup of a collection `t`, and a statement that writes to it.
 const STATEMENTS: &[(&[&str], &str)] = &[
     (
         &["CREATE TABLE t (id INT, n INT)"],
@@ -146,7 +143,6 @@ fn open(role: &str) -> (tempfile::TempDir, RedDBRuntime) {
 }
 
 fn start(path: &std::path::Path, role: &str) -> RedDBRuntime {
-    // The log is a file of its own here, as in the server.
     let mut options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("profile")
@@ -198,8 +194,6 @@ fn a_write_that_the_log_refuses_changes_nothing() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A write that is too large for the disk (B-1151). Unlike after a failure, the
-/// same server goes on.
 #[test]
 fn a_write_that_does_not_fit_changes_nothing_and_can_be_repeated() {
     let mut wrong = Vec::new();
@@ -234,7 +228,7 @@ fn a_write_that_does_not_fit_changes_nothing_and_can_be_repeated() {
             store.refuse_rows_for_test(false);
             if let Err(error) = refused {
                 if error.to_string().contains("INVALID_OPERATION") {
-                    continue; // Refused with any disk.
+                    continue;
                 }
                 if !error.to_string().contains("the disk is almost full") {
                     note("refused", error.to_string());
@@ -278,11 +272,9 @@ fn a_write_that_does_not_fit_changes_nothing_and_can_be_repeated() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The new rows of `t` that a primary sent to its replicas.
 fn sent_rows(runtime: &RedDBRuntime) -> usize {
     use crate::replication::cdc::{ChangeOperation, ChangeRecord};
     let primary = runtime.primary_replication().expect("primary");
-    // A worker of its own writes the records to this file.
     primary.sync_durable_projections().expect("written");
     let records = primary.logical_wal_spool.as_ref().expect("records");
     let records = records.read_since(0, 10_000).expect("records");
@@ -293,7 +285,6 @@ fn sent_rows(runtime: &RedDBRuntime) -> usize {
     records.iter().filter(|record| is_row(record)).count()
 }
 
-/// The rows before a wrong one are not stored either, and no replica gets them.
 #[test]
 fn a_wrong_row_stops_the_whole_insert() {
     let cases = [
@@ -329,14 +320,12 @@ fn a_wrong_row_stops_the_whole_insert() {
     }
 }
 
-/// A `value` that is no number was stored as 1 (B-983).
 #[test]
 fn a_point_in_time_takes_only_a_number() {
     let (_directory, runtime) = open("single server");
     let run = |sql: &str| runtime.execute_query(sql);
     run("CREATE TIMESERIES t").expect("series");
     run("CREATE TABLE f (value FLOAT)").expect("table");
-    // A time series refuses DELETE.
     let empty = || {
         run("DROP TIMESERIES t").expect("drop");
         run("CREATE TIMESERIES t").expect("series");
@@ -378,7 +367,6 @@ fn a_point_in_time_takes_only_a_number() {
             assert!(error.contains("metric 'load'"), "{value}: {error}");
         }
     }
-    // NULL is no number either. Only a point that names no value counts as 1.
     empty();
     let error = run("INSERT INTO t (metric, value) VALUES ('load', NULL)").map(|_| ());
     let error = error.expect_err("NULL").to_string();
@@ -388,7 +376,6 @@ fn a_point_in_time_takes_only_a_number() {
     assert_eq!(stored("t").as_deref(), Some("1"));
 }
 
-/// A log can refuse one write and accept the next one.
 #[test]
 fn a_refused_insert_can_be_repeated() {
     use std::sync::atomic::Ordering::SeqCst;

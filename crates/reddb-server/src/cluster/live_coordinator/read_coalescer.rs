@@ -1,26 +1,3 @@
-//! Linearizable double-buffered single-flight read coalescer (`B-24`, `B-66`).
-//!
-//! Collapses hot-key read storms on remote forwarded single-key RPCs (and
-//! opt-in local coalescing when `REDDB_CLUSTER_LOCAL_READ_COALESCING=1`)
-//! without sacrificing strict linearizability, while executing cheap local
-//! range-owner reads directly by default (`B-66`):
-//!
-//! - When no wave is active for a [`SingleFlightKey`], the caller executes
-//!   immediately with zero added wait and zero result cloning.
-//! - Callers arriving while Wave `N` is already in flight do **not** share
-//!   Wave `N`'s potentially earlier MVCC snapshot (which could predate a write
-//!   committed on any node before the new caller arrived). Instead, the first
-//!   waiting caller becomes the designated leader of Wave `N + 1`, and up to
-//!   [`MAX_COALESCED_FOLLOWERS`] concurrent waiters attach to Wave `N + 1`.
-//! - When Wave `N` completes, Wave `N + 1`'s leader seals the follower set and
-//!   starts execution **strictly after** every follower in Wave `N + 1` arrived,
-//!   guaranteeing strict linearizability with every write committed before any
-//!   coalesced reader began.
-//! - Errors and `Ok(None)` retry signals are never cached or shared across
-//!   callers: followers receive [`CoalescedOutcome::Fallback`] and execute
-//!   their own path cleanly so typed redirects and failover retries remain
-//!   exact.
-
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -36,10 +13,6 @@ const SHARD_COUNT: usize = 64;
 const MAX_COALESCED_FOLLOWERS: usize = 256;
 const TELEMETRY_STRIPES: usize = 16;
 
-/// Environment opt-in (`REDDB_CLUSTER_LOCAL_READ_COALESCING=1|true|yes|on`) to
-/// re-enable single-flight coalescing on local eligible reads for A/B rollback.
-/// Defaults to `false` (direct local execution, `B-66`) while preserving
-/// next-wave coalescing on remote forwarded reads.
 pub(super) const LOCAL_READ_COALESCING_ENV: &str = "REDDB_CLUSTER_LOCAL_READ_COALESCING";
 
 fn parse_env_truthy(raw: &str) -> bool {
@@ -72,11 +45,6 @@ pub(super) enum ReadPath {
     Forward,
 }
 
-/// Shadow telemetry snapshot for [`SingleFlightReadCoalescer`] (`B-66`).
-///
-/// Separates local vs remote-forward direct and coalesced counts, wave fanout,
-/// queue-wait buckets, and service-cost buckets so cluster A/B measurements can
-/// verify direct local execution gains alongside forward wave coalescing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReadCoalescerTelemetry {
     pub local_coalescing_enabled: bool,
@@ -187,8 +155,6 @@ struct ActiveLeaderGuard<'a> {
 
 impl Drop for ActiveLeaderGuard<'_> {
     fn drop(&mut self) {
-        // Panic-safe fallback: if the leader panicked before completing its
-        // wave, wake all waiting followers so they can execute independently.
         if let Some(wave) = self.wave.take() {
             wave.complete(CoalescedOutcome::Fallback);
         }
@@ -206,18 +172,12 @@ impl Drop for ActiveLeaderGuard<'_> {
     }
 }
 
-/// 64-byte cache-line-aligned shard wrapper so concurrent readers hitting
-/// distinct shards never bounce each other's L1 cache lines (M-08).
 #[repr(align(64))]
 struct CachePaddedShard(Mutex<HashMap<SingleFlightKey, Arc<KeySlot>>>);
 
-/// 64-byte cache-line-aligned atomic counter preventing false sharing between
-/// `waves_executed`, `reads_coalesced`, and adjacent shard locks.
 #[repr(align(64))]
 struct CachePaddedCounter(AtomicU64);
 
-/// Per-lane cache-line-aligned counters for the hot direct local read path so
-/// concurrent readers on distinct threads never bounce a shared counter line.
 #[repr(align(64))]
 struct LocalDirectStripe {
     local_direct: AtomicU64,
@@ -288,7 +248,6 @@ pub(super) struct SingleFlightReadCoalescer {
     queue_wait: CoalescerLatencyBuckets,
     local_coalesced_service: CoalescerLatencyBuckets,
     forward_service: CoalescerLatencyBuckets,
-    /// `0` = inherit `REDDB_CLUSTER_LOCAL_READ_COALESCING`, `1` = direct, `2` = coalesced.
     local_coalescing_override: AtomicU8,
 }
 
@@ -478,8 +437,6 @@ impl SingleFlightReadCoalescer {
         }
     }
 
-    /// Execute a single-key read through the double-buffered coalescer
-    /// (defaults to [`ReadPath::Forward`] telemetry).
     #[cfg(test)]
     pub(super) fn execute<F>(
         &self,
@@ -492,12 +449,6 @@ impl SingleFlightReadCoalescer {
         self.execute_path(ReadPath::Forward, key, exec)
     }
 
-    /// Execute a single-key read through the double-buffered coalescer, tagging
-    /// shadow telemetry by [`ReadPath`].
-    ///
-    /// Returns `Ok(Some(res))` for a completed read (either led or coalesced),
-    /// `Ok(None)` when the underlying read requests a route retry, or `Err(e)`
-    /// on failure.
     pub(super) fn execute_path<F>(
         &self,
         path: ReadPath,
@@ -581,9 +532,6 @@ impl SingleFlightReadCoalescer {
                 res
             }
             Role::LeadNext(slot, wave) => {
-                // Wait for Wave N to finish, then seal Wave N+1 by detaching
-                // `next_wave` before starting execution so every follower in
-                // `wave` is guaranteed to have arrived prior to our MVCC read.
                 let wait_started = Instant::now();
                 {
                     let mut st = slot.state.lock();
@@ -680,7 +628,6 @@ mod tests {
         let wave1_started = Arc::new(Barrier::new(2));
         let wave1_release = Arc::new(Barrier::new(2));
 
-        // Thread 0 starts Wave 1 while version == 1 and holds it open.
         let c0 = Arc::clone(&coalescer);
         let v0 = Arc::clone(&version);
         let e0 = Arc::clone(&exec_calls);
@@ -698,12 +645,8 @@ mod tests {
             .expect("t0 some")
         });
 
-        // Wait until Wave 1 has snapped version == 1.
         wave1_started.wait();
 
-        // Now a write commits version == 2 BEFORE threads 1..=32 even start!
-        // Strict linearizability REQUIRES every one of threads 1..=32 to observe 2,
-        // never Wave 1's stale snapshot 1.
         version.store(2, Ordering::SeqCst);
 
         let mut followers = Vec::new();
@@ -722,8 +665,6 @@ mod tests {
             }));
         }
 
-        // Wait until all 32 callers (1 Wave-2 leader + 31 followers) have
-        // queued onto Wave 2 behind Wave 1 before releasing Wave 1.
         coalescer
             .wait_for_next_wave_readers(&sample_key("SELECT v FROM accounts WHERE id = 1"), 32);
         wave1_release.wait();
@@ -771,8 +712,6 @@ mod tests {
         });
         wave1_started.wait();
 
-        // Thread 1 becomes Wave 2 leader and returns an error; Thread 2 follows
-        // Wave 2 and must fall back cleanly to its own execution returning 42.
         let key = sample_key("SELECT 1");
         let c1 = Arc::clone(&coalescer);
         let t1 = thread::spawn(move || {
@@ -817,11 +756,9 @@ mod tests {
     #[test]
     fn b66_local_direct_vs_coalesced_telemetry_and_forward_wave_coalescing() {
         let coalescer = Arc::new(SingleFlightReadCoalescer::new());
-        // Default B-66 pilot: direct execution on local eligible reads.
         assert!(!coalescer.local_coalescing_enabled());
         assert!(!coalescer.telemetry().local_coalescing_enabled);
 
-        // 1. Striped direct local telemetry across 8 threads (all 3 service buckets).
         let barrier = Arc::new(Barrier::new(8));
         let mut workers = Vec::new();
         for tid in 0..8usize {
@@ -852,8 +789,6 @@ mod tests {
         assert_eq!(t_local.forward_waves_executed, 0);
         assert_eq!(t_local.forward_reads_coalesced, 0);
 
-        // 2. Forward path STILL coalesces next-wave bursts and populates
-        //    wave fanout, queue wait, and forward service buckets.
         let version = Arc::new(AtomicU64::new(10));
         let wave1_started = Arc::new(Barrier::new(2));
         let wave1_release = Arc::new(Barrier::new(2));
@@ -899,7 +834,6 @@ mod tests {
         }
         let fwd_key = sample_key("SELECT v FROM accounts WHERE id = 9");
         coalescer.wait_for_next_wave_readers(&fwd_key, 16);
-        // Hold Wave 1 briefly after followers attach so queue wait crosses 1ms deterministically.
         thread::sleep(Duration::from_millis(3));
         wave1_release.wait();
 
@@ -936,8 +870,6 @@ mod tests {
             (t_fwd.forward_waves_executed, t_fwd.forward_reads_coalesced)
         );
 
-        // 3. Explicit rollback toggle (`set_local_coalescing_override(Some(true))`)
-        //    re-enables local coalescing cleanly for A/B comparisons.
         coalescer.set_local_coalescing_override(Some(true));
         assert!(coalescer.local_coalescing_enabled());
         assert!(coalescer.telemetry().local_coalescing_enabled);

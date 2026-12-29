@@ -1,6 +1,3 @@
-//! A field that a policy lets the caller not write stays as it is, also when a
-//! statement writes it without its name: in a new `body`, or in the object that
-//! holds it. And only the server sets the moderation mark of a row.
 use reddb_server::application::entity::{
     CreateDocumentInput, CreateRowInput, PatchEntityInput, PatchEntityOperation,
     PatchEntityOperationType,
@@ -18,14 +15,12 @@ use reddb_types::{document_body_codec::decode_container_to_json, Value};
 use std::sync::Arc;
 
 const REFUSED: &str = "permission denied: a policy denies you to write ";
-/// The same two denials, written in every way.
 const USERS: [(&str, &str); 3] = [
     (
         "named",
         r#""column:docs.salary","column:docs.home.city","column:pay.salary","column:pay.home.city""#,
     ),
     ("pattern", r#""column:*.salary","column:*.city""#),
-    // A field of a document has two names.
     (
         "inside",
         r#""column:docs.body.salary","column:docs.body.home.city","column:pay.salary","column:pay.home.city""#,
@@ -36,7 +31,6 @@ fn json(text: &str) -> JsonValue {
     reddb_server::json::from_str(text).expect("json")
 }
 
-/// One document and one row with the same fields, and the users.
 fn runtime() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     let fields = r#"{"id":1,"note":"a","salary":10,"home":{"city":"Rio","zip":1}}"#;
@@ -87,7 +81,6 @@ fn run(runtime: &RedDBRuntime, user: &str, sql: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// Every row of `collection` with all its values, as the server sees it.
 fn stored(runtime: &RedDBRuntime, collection: &str) -> Vec<String> {
     let answer = runtime
         .execute_query(&format!("SELECT * FROM {collection}"))
@@ -122,7 +115,6 @@ fn id(runtime: &RedDBRuntime, collection: &str) -> EntityId {
     rows[0].logical_id()
 }
 
-/// With `path`, one operation sets it to `payload`.
 fn patch(
     runtime: &RedDBRuntime,
     user: &str,
@@ -154,17 +146,14 @@ fn patch(
 #[test]
 fn sql_writes_no_denied_field_without_its_name() {
     let refused = [
-        // The new body has the field, or leaves it out.
         r#"UPDATE docs SET body = {"id":1,"note":"a","salary":99} WHERE id = 1"#,
         r#"UPDATE docs SET body = '{"id":1,"note":"a","salary":99}' WHERE id = 1"#,
         r#"UPDATE docs SET body = {"id":1,"note":"b"} WHERE id = 1"#,
         r#"UPDATE docs SET home = {"city":"Lima"} WHERE id = 1"#,
         r#"UPDATE docs SET home = {"zip":2} WHERE id = 1"#,
-        // The value is calculated.
         r#"UPDATE docs SET home = CAST('{"city":"Lima"}' AS JSON) WHERE id = 1"#,
         "UPDATE docs SET home = 5 WHERE id = 1",
         "UPDATE docs SET note = 'b', home = NULL WHERE id = 1",
-        // The same for a row that does not exist.
         "UPDATE docs SET home = 5 WHERE id = 7",
         r#"UPDATE pay SET home = {"city":"Lima"} WHERE id = 1"#,
         r#"UPDATE pay SET home = {} WHERE id = 1"#,
@@ -198,7 +187,6 @@ fn sql_writes_no_denied_field_without_its_name() {
                 other => wrong.push(format!("{user}: {sql}\n    {other:?}")),
             }
         }
-        // An older check can refuse these first, in its own words.
         for sql in named {
             match run(&runtime, user, sql) {
                 Err(error) if error.contains("denied") => {}
@@ -214,8 +202,6 @@ fn sql_writes_no_denied_field_without_its_name() {
     );
 }
 
-/// Only a pattern denies a field that no row has yet. A text with JSON in it
-/// has fields as well: `extra.city` reads them.
 #[test]
 fn a_pattern_also_looks_into_calculated_values() {
     let runtime = runtime();
@@ -270,7 +256,6 @@ fn the_other_fields_stay_free() {
             assert!(!rows.contains("Lima"), "{user}: {collection}: {rows}");
         }
     }
-    // A denial for another collection changes nothing here.
     let runtime = runtime();
     for sql in [
         r#"UPDATE docs SET home = {"city":"Lima"} WHERE id = 1"#,
@@ -308,7 +293,6 @@ fn a_change_by_row_id_writes_no_denied_field_either() {
     for (user, _) in USERS {
         for (collection, payload, path) in [
             ("docs", r#"{"note":"b"}"#, ""),
-            // A merge patch goes into the object that is there.
             ("docs", r#"{"home":{"zip":2}}"#, ""),
             ("docs", r#"{"body":{"home":{"zip":3}}}"#, ""),
             (
@@ -328,7 +312,6 @@ fn a_change_by_row_id_writes_no_denied_field_either() {
     assert!(rows.contains("Rio"), "{rows}");
 }
 
-/// Rows and documents that do not come through SQL.
 #[test]
 fn new_rows_without_sql_hold_no_denied_field() {
     let runtime = runtime();
@@ -388,7 +371,6 @@ fn only_the_server_sets_the_moderation_mark() {
     ] {
         for error in [
             run(&runtime, "free", sql).expect_err(sql),
-            // Neither does an administrator, or a program that embeds the server.
             runtime.execute_query(sql).expect_err(sql).to_string(),
         ] {
             assert!(error.contains(mark), "{sql}: {error}");
@@ -412,7 +394,6 @@ fn only_the_server_sets_the_moderation_mark() {
         .result
         .records;
     assert_eq!(rows.len(), 1, "the row is still there");
-    // A copy of a row that passed its review.
     run(
         &runtime,
         "free",

@@ -1,7 +1,3 @@
-//! An index on a name that is a keyword (`B-500`): new ones, and those that an
-//! older version stored in capitals. `("LEVEL")` in quotes stores the same
-//! definition as `(level)` did there.
-
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,7 +34,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
 }
 
-/// The numbers `no` of the rows that `condition` finds.
 fn found(runtime: &RedDBRuntime, condition: &str) -> Vec<i64> {
     let sql = format!("SELECT no FROM t WHERE {condition}");
     let result = runtime
@@ -171,7 +166,6 @@ fn queries_use_an_index_on_a_keyword() {
     }
 }
 
-/// A folder of an older version, with an index on `level` stored as `LEVEL`.
 fn old_folder(path: &Path, on_disk: bool, index: &str, method: &str, levels: &[&str]) {
     let runtime = open(path, on_disk);
     run(&runtime, "CREATE DOCUMENT t");
@@ -198,7 +192,6 @@ fn an_index_stored_in_capitals_is_repaired_at_the_start() {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let path = dir.path().join("data.rdb");
                 old_folder(&path, on_disk, index, method, &["a", "b", "c"]);
-                // The second start finds a right index.
                 for start in 1..=2 {
                     let runtime = open(&path, on_disk);
                     assert_eq!(columns(&runtime), name, "{what}, start {start}");
@@ -247,7 +240,6 @@ fn an_old_index_is_repaired_once_its_duplicates_are_gone() {
     }
 }
 
-/// `"LEVEL"` in quotes is a name like any other.
 #[test]
 fn an_index_on_a_field_in_capitals_stays() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -262,7 +254,6 @@ fn an_index_on_a_field_in_capitals_stays() {
         "CREATE UNIQUE INDEX i ON t (\"LEVEL\") USING HASH",
     );
     drop(runtime);
-    // No row says which name is right.
     let runtime = open(&path, true);
     assert_eq!(columns(&runtime), ["LEVEL"]);
     run(&runtime, &insert(1, "level"));
@@ -287,7 +278,6 @@ fn copy_folder(from: &Path, to: &Path) {
     }
 }
 
-/// The files as a kill during the repair would leave them.
 #[test]
 fn a_kill_during_the_repair_loses_no_index() {
     for method in METHODS {
@@ -402,7 +392,6 @@ fn a_table_without_the_column_asks_for_quotes() {
         &runtime,
         "CREATE UNIQUE INDEX i ON t (\"level\") USING HASH",
     );
-    // A script that ran before must run again.
     run(&runtime, "CREATE INDEX IF NOT EXISTS i ON t (level)");
     assert_eq!(columns(&runtime), ["level"]);
 }

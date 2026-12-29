@@ -1,7 +1,3 @@
-//! Combine compatible waiters already blocked on the same RMW lock. An idle
-//! key never enters the queue. The group leader holds the same key fence
-//! as PUT, DELETE and CAS through publication.
-
 use super::{execution_context, RmwRowLock};
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
 use std::sync::mpsc::{self, Sender};
@@ -80,8 +76,6 @@ mod tests {
         assert_eq!(runtime.primary_logical_head_lsn(), base + 9);
     }
 
-    /// While a transaction is open anywhere, a command that waits for its key
-    /// has a view from before the writer in front of it stored the value.
     #[test]
     fn a_command_that_waited_for_its_key_reads_what_was_stored_meanwhile() {
         let commands: [(&str, &str, fn(i64) -> Option<i64>); 8] = [
@@ -110,7 +104,6 @@ mod tests {
             let runtime = RedDBRuntime::with_options(options).expect("open");
             runtime.execute_query("CREATE KV counts").expect("catalog");
             let ops = KvAtomicOps::new(&runtime);
-            // The key is new in the first round and known in the second.
             for round in 1..=2 {
                 for (key, command, expected) in commands {
                     if round == 2 {
@@ -258,7 +251,6 @@ mod tests {
     #[test]
     fn contended_increments_keep_each_result_and_watch_event_and_rollback_together() {
         let dir = tempfile::tempdir().expect("database directory");
-        // The counter queue groups requests only on the embedded WAL path.
         let options = crate::RedDBOptions::persistent(dir.path().join("rate.rdb"))
             .with_bounded_disk_residency(false);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
@@ -384,12 +376,10 @@ mod tests {
             )
             .expect("seed counter");
 
-            // Hold the per-key RMW lock so 8 concurrent writers (plain INCR
-            // without TTL, INCR BY 5, DECR) queue and coalesce into ONE batch.
             let lock = runtime.inner.rmw_locks.lock_for("counters", "hot");
             for fail in [true, false] {
                 let gate = lock.lock();
-                let deltas = [1i64, 1, 5, -1, 1, 2, 1, -2]; // net = +8
+                let deltas = [1i64, 1, 5, -1, 1, 2, 1, -2];
                 let mut writers = Vec::new();
                 for delta in deltas {
                     let rt = runtime.clone();
@@ -490,8 +480,6 @@ struct ReplicatedWaiters {
     pending: parking_lot::Mutex<Vec<Sender<Result<(), String>>>>,
 }
 
-/// Each writer runs its own authorized mutation and persists its own outbox.
-/// Only projection of these durable bytes is handed off under the key lock.
 pub(super) fn replicated_increment(
     runtime: &RedDBRuntime,
     row: &RmwRowLock,
@@ -514,7 +502,6 @@ fn replicated_increment_with_limit<const LIMIT: usize>(
     waiters.entering.fetch_add(1, Ordering::Relaxed);
     let guard = row.lock();
     waiters.entering.fetch_sub(1, Ordering::Relaxed);
-    // Own the senders while executing: unwinding disconnects every waiter.
     let mut pending = std::mem::take(&mut *waiters.pending.lock());
     let receipt = CommitReceiptScope::begin(runtime);
     receipt.defer_counter_projection();
@@ -565,8 +552,6 @@ pub(super) fn increment(
     let config = store.config();
     let limit = config.group_commit.max_statements.min(MAX_REQUESTS);
     let backed_wal = store.wal_lane_count() > 0 || config.embedded_wal_path.is_some();
-    // Expiry is stored relative to whole-second entity timestamps. With a
-    // subsecond TTL the predecessor may already be expired at creation.
     if ttl_ms.is_some_and(|ms| ms < 1000)
         || limit < 2
         || !backed_wal
@@ -577,8 +562,6 @@ pub(super) fn increment(
     {
         return Ok(None);
     }
-    // Authorize every participant on its own thread. Keep identities and
-    // tenants distinct even when two calls resolve to the same physical key.
     runtime.check_write(super::write_gate::WriteKind::Dml)?;
     runtime.check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)?;
     runtime.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
@@ -648,7 +631,6 @@ pub(super) fn increment(
             }
         }
         Ok(None) => {
-            // Only an explicit pre-write decline permits a scalar fallback.
             for reply in replies {
                 let _ = reply.send(Ok(None));
             }

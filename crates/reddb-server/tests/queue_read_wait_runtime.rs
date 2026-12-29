@@ -1,24 +1,3 @@
-//! Issue #728 / slice C of PRD #718 — runtime acceptance for
-//! `QUEUE READ … WAIT <duration>`.
-//!
-//! These tests pin the five guarantees the brief calls out:
-//!
-//!   1. Immediate-available read returns without parking.
-//!   2. Empty queue + `WAIT <ms>` returns empty after ~the budget.
-//!   3. Enqueue + COMMIT during the wait wakes the parked reader;
-//!      ROLLBACK does not (rolled-back enqueues never deliver).
-//!   4. Five concurrent waiters on the same queue + a single enqueue:
-//!      normal delivery arbitration assigns the message to exactly
-//!      one reader (the others re-park or time out).
-//!   5. `QueueWaitRegistry::cancel_all()` during a wait surfaces an
-//!      explicit cancellation error to the parked caller.
-//!
-//! The runtime path under test is `RedDBRuntime::execute_query` →
-//! `QueueCommand::GroupRead { wait_ms: Some(_) }` →
-//! `group_read_with_optional_wait`. Every transport (HTTP, gRPC,
-//! redwire, postgres-wire) dispatches through this same parser entry
-//! point — pinning behaviour here pins it for all four.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use std::sync::Arc;
 use std::thread;
@@ -90,12 +69,6 @@ fn commit_during_wait_wakes_reader_but_rollback_does_not() {
     exec(&rt, "CREATE QUEUE qwait_commit");
     exec(&rt, "QUEUE GROUP CREATE qwait_commit workers");
 
-    // ------------------------------------------------------------------
-    // First: rollback must NOT wake — we exercise that the read still
-    // sees the queue as empty even though a producer pushed and rolled
-    // back inside the WAIT window. The reader's WAIT budget elapses
-    // and we get an empty projection.
-    // ------------------------------------------------------------------
     let producer_rt = rt.clone();
     let producer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(60));
@@ -121,10 +94,6 @@ fn commit_during_wait_wakes_reader_but_rollback_does_not() {
         "rollback should not short-circuit the WAIT (elapsed={elapsed:?})"
     );
 
-    // ------------------------------------------------------------------
-    // Now COMMIT: the post-commit notify wakes the parked reader and
-    // we get the message back well before the WAIT budget elapses.
-    // ------------------------------------------------------------------
     let producer_rt = rt.clone();
     let producer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(80));
@@ -207,7 +176,5 @@ fn shutdown_during_wait_returns_explicit_cancellation_error() {
         "cancellation error should be explicit, got {msg:?}"
     );
 
-    // Reset for any test running afterwards so a shared process-wide
-    // counter (none today, but cheap insurance) doesn't smear state.
     rt.queue_wait_registry().reset_cancelled();
 }

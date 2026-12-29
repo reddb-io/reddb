@@ -1,26 +1,3 @@
-//! Issue #840 — auto-rollback of a deposed primary to the common point,
-//! preserving the divergent tail (PRD #819, ADR 0030).
-//!
-//! Models a deposed primary rejoining after a failover while still
-//! holding a *divergent tail* — writes above the point its log last
-//! agreed with the new primary. The [`RollbackCoordinator`] recovers the
-//! node to the common point (bounded by the commit watermark), preserves
-//! the discarded tail to a rollback file, fires a loud operator event,
-//! and rejoins the node as a replica. The test asserts the four
-//! acceptance criteria:
-//!
-//! 1. recover to the common point + rejoin without operator surgery;
-//! 2. the discarded tail is persisted to a rollback file *and* surfaced
-//!    via a real `OperatorEvent` written to the tamper-evident audit log;
-//! 3. nothing at or below the commit watermark is rolled back;
-//! 4. the rollback boundary, tail preservation, and event emission hold.
-//!
-//! The full "induce a live failover with a divergent tail" end-to-end
-//! exercise depends on the election (#834) and stale-term fencing (#835)
-//! being live; those are informational dependencies for this slice, so
-//! the cluster here is a deterministic in-memory model that drives the
-//! recover-to-LSN mechanism exactly as the live wiring will.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -36,21 +13,11 @@ use reddb::replication::rollback::{
 use reddb::runtime::audit_log::AuditLogger;
 use reddb::telemetry::operator_event::OperatorEvent;
 
-/// A modelled deposed-primary node. Its `timeline` is the ordered list of
-/// LSNs currently materialised on the live store; recover-to-LSN truncates
-/// it to the common point. A real [`AuditLogger`] receives the operator
-/// event so the test proves the *loud* event wiring, not just a captured
-/// struct.
 struct DeposedPrimary {
-    /// LSNs currently on the live timeline (sorted ascending).
     timeline: Vec<u64>,
-    /// Term each LSN was written under (parallel to `timeline`).
     term_of: Vec<u64>,
-    /// Directory rollback files are written to.
     rollback_dir: PathBuf,
-    /// Real audit logger the operator event is emitted through.
     audit: AuditLogger,
-    /// Live role of the node; flips to Replica on rejoin.
     role: Option<NodeRole>,
 }
 
@@ -88,8 +55,6 @@ impl RollbackTransport for DeposedPrimary {
             "rollback-lsn-{}-{}.rbk",
             tail.common_point_lsn, tail.to_lsn
         ));
-        // Persist one line per discarded record so an operator can
-        // reconcile them later.
         let mut body = format!(
             "# divergent tail discarded on rejoin: common_point={} to={}\n",
             tail.common_point_lsn, tail.to_lsn
@@ -107,8 +72,6 @@ impl RollbackTransport for DeposedPrimary {
     }
 
     fn recover_to_lsn(&mut self, target_lsn: u64) -> Result<(), String> {
-        // Drop every materialised version strictly above the target — the
-        // live timeline now ends at the common point.
         let keep: Vec<usize> = self
             .timeline
             .iter()
@@ -122,8 +85,6 @@ impl RollbackTransport for DeposedPrimary {
     }
 
     fn emit_rollback_event(&mut self, event: RollbackEvent) {
-        // Forward to the REAL operator event bus (tamper-evident audit
-        // log first), exactly as the production transport will.
         OperatorEvent::DeposedPrimaryRollback {
             common_point_lsn: event.common_point_lsn,
             tail_to_lsn: event.tail_to_lsn,
@@ -161,9 +122,6 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
     let (_dir, audit, audit_path) = make_audit();
     let rollback_dir = audit_path.parent().unwrap().join("rollback");
 
-    // The deposed primary's timeline: committed history up to 200 (term 7)
-    // then a divergent tail 210/220/230 it wrote alone before being
-    // deposed and never replicated to quorum.
     let mut node = DeposedPrimary::new(
         vec![(180, 7), (200, 7), (210, 7), (220, 7), (230, 7)],
         rollback_dir.clone(),
@@ -171,8 +129,6 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
     );
     assert_eq!(node.frontier(), 230);
 
-    // The election (#834) produced common point 200, and the commit
-    // watermark (#822) is 200 — everything at/below 200 reached quorum.
     let req = RollbackRequest {
         local_frontier: node.frontier(),
         common_point: 200,
@@ -183,8 +139,6 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
 
     let outcome = RollbackCoordinator::run(&req, &mut node).expect("auto-rollback succeeds");
 
-    // (1) Recovered to the common point and rejoined as a replica — no
-    // operator surgery.
     assert_eq!(outcome.recovered_to_lsn, 200);
     assert_eq!(
         node.role,
@@ -194,8 +148,6 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
         }),
     );
 
-    // (3) Nothing at or below the watermark (200) was rolled back; the
-    // divergent tail above it is gone.
     assert_eq!(
         node.timeline,
         vec![180, 200],
@@ -204,7 +156,6 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
     assert_eq!(node.frontier(), 200);
     assert_eq!(outcome.tail_lsns, 30);
 
-    // (2) The discarded tail is persisted to a rollback file...
     let file = outcome.rollback_file.expect("rollback file written");
     let saved = std::fs::read_to_string(&file).expect("rollback file readable");
     assert!(saved.contains("lsn=210"));
@@ -215,8 +166,6 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
         "committed LSN must not be in the rollback file"
     );
 
-    // ...and surfaced via a real operator event on the tamper-evident
-    // audit log.
     assert!(outcome.event_fired);
     assert!(
         node.audit.wait_idle(Duration::from_secs(2)),
@@ -241,17 +190,13 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
 
 #[test]
 fn rollback_refuses_to_cross_the_commit_watermark() {
-    // A pathological common point BELOW the watermark would discard
-    // committed data. The coordinator must refuse and change nothing —
-    // the invariant "nothing at/below the watermark is ever rolled back"
-    // is enforced even against a bad election result.
     let (_dir, audit, audit_path) = make_audit();
     let rollback_dir = audit_path.parent().unwrap().join("rollback");
     let mut node = DeposedPrimary::new(vec![(150, 7), (200, 7), (250, 7)], rollback_dir, audit);
 
     let req = RollbackRequest {
         local_frontier: 250,
-        common_point: 150, // below the watermark!
+        common_point: 150,
         commit_watermark: 200,
         new_primary_addr: "http://node-b:55055".to_string(),
         new_term: 8,
@@ -260,12 +205,10 @@ fn rollback_refuses_to_cross_the_commit_watermark() {
     let err = RollbackCoordinator::run(&req, &mut node).expect_err("must refuse");
     assert!(matches!(err, RollbackError::WatermarkViolation { .. }));
 
-    // Nothing changed: timeline intact, no rejoin, no event.
     assert_eq!(node.timeline, vec![150, 200, 250]);
     assert!(node.role.is_none());
     assert!(
         !std::path::Path::new(&audit_path).exists() || {
-            // Audit file may exist but must carry no rollback event.
             let body = std::fs::read_to_string(&audit_path).unwrap_or_default();
             !body.contains("deposed_primary_rollback")
         }
@@ -274,9 +217,6 @@ fn rollback_refuses_to_cross_the_commit_watermark() {
 
 #[test]
 fn caught_up_ex_primary_rejoins_without_a_rollback() {
-    // An ex-primary whose frontier equals the common point has no
-    // divergent tail: it rejoins cleanly, with no rollback file and no
-    // operator event.
     let (_dir, audit, audit_path) = make_audit();
     let rollback_dir = audit_path.parent().unwrap().join("rollback");
     let mut node = DeposedPrimary::new(vec![(180, 7), (200, 7)], rollback_dir, audit);

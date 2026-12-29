@@ -1,5 +1,3 @@
-//! Issue #2134 — the live logical apply path uses `TermFence`.
-
 use reddb::replication::cdc::{ChangeOperation, ChangeRecord};
 use reddb::replication::logical::{ApplyMode, LogicalApplyError, LogicalChangeApplier};
 use reddb::{RedDBOptions, RedDBRuntime};

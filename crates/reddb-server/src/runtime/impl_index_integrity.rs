@@ -1,6 +1,5 @@
 use super::*;
 
-/// A derived checkpoint index which does not match its authoritative source.
 #[derive(Debug)]
 pub struct IndexIntegrityFinding {
     pub index: String,
@@ -8,12 +7,6 @@ pub struct IndexIntegrityFinding {
 }
 
 impl RedDBRuntime {
-    /// Verify HASH/BTREE checkpoint postings against persisted source rows.
-    ///
-    /// This explicit, potentially expensive pass does not modify data or repair
-    /// indexes. It checks the checkpoint generation, not uncheckpointed WAL or
-    /// resident index overlays, and does not replace the offline physical scrub.
-    /// Other index methods are rejected rather than reported as verified.
     pub fn verify_persisted_indexes(
         &self,
         collection: &str,

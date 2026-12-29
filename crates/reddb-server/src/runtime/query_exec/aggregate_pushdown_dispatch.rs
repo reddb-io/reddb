@@ -1,24 +1,3 @@
-//! Glue between [`super::aggregate::execute_aggregate_query`] and
-//! the new [`super::aggregate_planner::AggregateQueryPlanner`].
-//!
-//! Lives in its own file so the legacy aggregate executor in
-//! `aggregate.rs` stays untouched apart from one early-return —
-//! issue #161 explicitly carves out the legacy path as untouchable
-//! while Lane A is rewriting `UnifiedRecord` call sites.
-//!
-//! Eligibility check is intentionally narrow:
-//!
-//! - Single column GROUP BY by a simple `Expr::Column` (no
-//!   functions, no expressions, no `TIME_BUCKET`).
-//! - Every aggregate projection is `COUNT(*)`, `COUNT(col)`, `SUM`,
-//!   `AVG`, `MIN`, `MAX` over a simple column reference.
-//! - No HAVING, no ORDER BY, no aliasing the GROUP BY column
-//!   through arbitrary expressions, no WITH EXPAND.
-//!
-//! Anything outside this envelope returns `Ok(None)` and the
-//! caller continues into the legacy path. False negatives are
-//! always safe; false positives would be incorrect.
-
 use super::aggregate_planner::{
     AggregateExpr, AggregateOp, AggregateQueryAst, AggregateQueryPlanner, PlanError,
 };
@@ -38,15 +17,10 @@ use std::sync::Arc;
 
 use super::TableQuery;
 
-/// Try to execute `query` via the push-down planner. Returns
-/// `Ok(None)` when the AST shape is outside the supported envelope
-/// — the caller (`execute_aggregate_query`) then runs the legacy
-/// materialise-all path.
 pub(super) fn try_execute_pushdown_aggregate(
     db: &RedDB,
     query: &TableQuery,
 ) -> RedDBResult<Option<UnifiedResult>> {
-    // ── Eligibility gate ─────────────────────────────────────────
     if query.expand.is_some() {
         return Ok(None);
     }
@@ -70,7 +44,6 @@ pub(super) fn try_execute_pushdown_aggregate(
         return Ok(None);
     };
 
-    // ── Build resolver kinds ────────────────────────────────────
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
 
@@ -95,21 +68,17 @@ pub(super) fn try_execute_pushdown_aggregate(
             if !is_fast_kind(&kind) {
                 return Ok(None);
             }
-            // COUNT(*) consumes no input slot. Other aggregates index only resolved columns.
             piece.expr.input_index = input_kinds.len();
             input_kinds.push(kind);
         }
         aggregates.push(piece.expr);
     }
 
-    // ── Build the AST the planner consumes ──────────────────────
     let ast = AggregateQueryAst {
         group_by_output_name: group_column.to_owned(),
         aggregates,
     };
 
-    // Fold each input while scanning: O(groups * aggregate slots) retained
-    // state instead of O(rows * aggregate slots) temporary input storage.
     let manager = db
         .store()
         .get_collection(query.table.as_str())
@@ -130,9 +99,6 @@ pub(super) fn try_execute_pushdown_aggregate(
     let mut agg_inputs = Vec::with_capacity(input_kinds.len());
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
 
-    // Stage 2 Elastic Journal-Repaired Narrow SQL Projection (`M-14`):
-    // Accelerates repeated unfiltered backed pushdown aggregates (e.g., MIN/MAX,
-    // COUNT(col), OFFSET/LIMIT shapes) with exact `i64`/`f64`/`NULL` parity.
     let mut elastic_handled = false;
     if manager.has_backing()
         && compiled_filter.is_none()
@@ -155,9 +121,6 @@ pub(super) fn try_execute_pushdown_aggregate(
                         .and_then(|cols| cols.iter().position(|c| c == name))
                 };
                 if let Some(g_name) = row_col_name(&group_kind) {
-                    // Deduplicate projected value columns so queries like
-                    // `COUNT(x), MIN(x), MAX(x), SUM(x)` share one slot and hit
-                    // the same cached projection generation as `SUM(x)`.
                     let mut agg_names: Vec<&str> = Vec::with_capacity(input_kinds.len());
                     let mut agg_indices: Vec<Option<usize>> = Vec::with_capacity(input_kinds.len());
                     let mut input_to_slot: Vec<usize> = Vec::with_capacity(input_kinds.len());
@@ -264,7 +227,6 @@ pub(super) fn try_execute_pushdown_aggregate(
                         return Ok(true);
                     }
                 }
-                // A row without the column holds NULL in it: the NULL group.
                 let group_key = match resolve_kind(&group_kind, entity) {
                     Some(v) => v.into_owned(),
                     None => Value::Null,
@@ -285,15 +247,12 @@ pub(super) fn try_execute_pushdown_aggregate(
         )?;
     }
 
-    // ── Project planner output back into UnifiedRecord ──────────
     let mut columns: Vec<String> = Vec::with_capacity(1 + ast.aggregates.len());
     columns.push(group_column.to_owned());
     for agg in &ast.aggregates {
         columns.push(agg.output_name.clone());
     }
 
-    // An aggregate with the same label overwrites the group key in the record.
-    // Keep the original column list for the SQL result in either case.
     let key_shadowed = columns[1..].iter().any(|column| column == group_column);
     let schema = Arc::new(
         columns[usize::from(key_shadowed)..]
@@ -310,7 +269,6 @@ pub(super) fn try_execute_pushdown_aggregate(
         UnifiedRecord::with_schema(Arc::clone(&schema), values)
     });
 
-    // OFFSET / LIMIT applied here so the planner can stay narrow.
     if let Some(offset) = query.offset {
         let offset = offset as usize;
         if offset >= records.len() {
@@ -331,8 +289,6 @@ pub(super) fn try_execute_pushdown_aggregate(
     }))
 }
 
-/// Per-projection lowering result. `input_column` is `None` for
-/// `COUNT(*)` since there is no source column.
 struct LoweredPiece {
     expr: AggregateExpr,
     input_column: Option<String>,
@@ -342,21 +298,12 @@ struct LoweredPlan {
     aggregates: Vec<LoweredPiece>,
 }
 
-/// Walk the SELECT list. Each item must be either:
-///
-/// - the GROUP BY column itself (passes through unchanged), or
-/// - a supported aggregate function over either `*` or a simple
-///   column reference.
-///
-/// Anything else returns `None` to signal "not eligible".
 fn lower_projections(projections: &[Projection], group_column: &str) -> Option<LoweredPlan> {
     let mut aggregates: Vec<LoweredPiece> = Vec::new();
     let mut saw_group_column = false;
 
     for proj in projections {
         match proj {
-            // GROUP BY pass-through — labelled either by the
-            // canonical column name or by an explicit alias.
             Projection::Column(name) if name == group_column => {
                 saw_group_column = true;
             }
@@ -385,9 +332,6 @@ fn lower_projections(projections: &[Projection], group_column: &str) -> Option<L
     }
 
     if !saw_group_column {
-        // SELECT must include the GROUP BY column for this slice —
-        // staying conservative keeps the projection conversion
-        // boring.
         return None;
     }
     if aggregates.is_empty() {
@@ -397,8 +341,6 @@ fn lower_projections(projections: &[Projection], group_column: &str) -> Option<L
     Some(LoweredPlan { aggregates })
 }
 
-/// Lower one `Projection::Function(name, args)` into an aggregate
-/// piece, or return `None` if the shape is unsupported.
 fn lower_aggregate_function(name: &str, args: &[Projection]) -> Option<LoweredPiece> {
     if reddb_rql::sql_lowering::aggregate_filter_projection(args).is_some() {
         return None;
@@ -424,7 +366,6 @@ fn lower_aggregate_function(name: &str, args: &[Projection]) -> Option<LoweredPi
         _ => simple_column_arg(args.first()?)?,
     };
     if matches!(op, AggregateOp::CountColumn) {
-        // CountColumn also needs a simple column.
         input_column.as_ref()?;
     }
 
@@ -435,7 +376,6 @@ fn lower_aggregate_function(name: &str, args: &[Projection]) -> Option<LoweredPi
     Some(LoweredPiece {
         expr: AggregateExpr {
             op,
-            // The caller assigns a slot when this aggregate reads a column.
             input_index: 0,
             output_name,
         },
@@ -443,9 +383,6 @@ fn lower_aggregate_function(name: &str, args: &[Projection]) -> Option<LoweredPi
     })
 }
 
-/// Returns `Some(column)` if `arg` is a simple column reference.
-/// `Some(None)` is reserved for `*` — but only `COUNT(*)` uses
-/// that and we route it before reaching here.
 fn simple_column_arg(arg: &Projection) -> Option<Option<String>> {
     match arg {
         Projection::Column(c) if c != "*" && !c.starts_with("LIT:") => Some(Some(c.clone())),
@@ -454,10 +391,6 @@ fn simple_column_arg(arg: &Projection) -> Option<Option<String>> {
     }
 }
 
-/// Build the user-facing aggregate column name. `COUNT(*)` →
-/// `"COUNT(*)"`, `SUM(amount)` → `"SUM(amount)"`. Mirrors the
-/// labels the legacy `aggregate.rs` path produces, so functional
-/// parity tests see the same column names.
 fn render_aggregate_label(name: &str, args: &[Projection]) -> String {
     let arg_str = match args.first() {
         None => "*".to_string(),
@@ -469,7 +402,6 @@ fn render_aggregate_label(name: &str, args: &[Projection]) -> String {
     format!("{name}({arg_str})")
 }
 
-/// The column name is also the output label. Other shapes use the legacy path.
 fn simple_column_group_by(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Column {
@@ -487,7 +419,6 @@ fn is_fast_kind(kind: &EntityFieldKind) -> bool {
     )
 }
 
-/// Preserve the public named admission error, including the first rejected group.
 fn planner_error(error: PlanError) -> RedDBError {
     match error {
         PlanError::GroupLimitExceeded { limit, current } => {

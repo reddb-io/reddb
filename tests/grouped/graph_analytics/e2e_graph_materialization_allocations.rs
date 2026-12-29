@@ -55,8 +55,6 @@ fn mixed_graph_fixture(sealed: bool, vector_count: usize) -> RedDBRuntime {
     ] {
         runtime.execute_query(query).expect("graph fixture");
     }
-    // Fixture installation uses real IDs in the same unified collection as the graph.
-    // The measured operation is the public MATCH/CALL read, not vector ingestion.
     let store = runtime.db().store();
     for _ in 0..vector_count {
         let id = store.next_entity_id();
@@ -122,8 +120,6 @@ fn measured_query(
 #[test]
 fn graph_reads_do_not_copy_vector_payloads_from_mixed_collections() {
     let mut measurements = Vec::new();
-    // At most one sealed segment keeps the scan on the calling thread, so the
-    // thread-local allocator observes the entire scan without counting other tests.
     for sealed in [false, true] {
         let runtime = mixed_graph_fixture(sealed, 64);
         for query in [GRAPH_QUERY, GRAPH_CALL, "GRAPH PROPERTIES 'bob'"] {
@@ -136,7 +132,6 @@ fn graph_reads_do_not_copy_vector_payloads_from_mixed_collections() {
         }
     }
     for (allocated_bytes, largest) in measurements {
-        // Each unrelated vector occupies 64 KiB; copying all 64 twice costs 8 MiB.
         assert!(
             largest < 64 * 1024,
             "copied unrelated payload: {largest} bytes"
@@ -272,8 +267,6 @@ fn graph_pruning_rebuilds_after_reopen_and_versioned_rollback() {
                 runtime.execute_query(query).expect("persistent graph");
             }
         }
-        // Non-versioned graph PATCH/UPDATE uses in-place last-writer-wins.
-        // Opt into physical versions for the transaction restoration check.
         reddb::application::VcsUseCases::new(&runtime)
             .set_versioned("mixed_graph", true)
             .expect("versioned graph");
@@ -433,8 +426,6 @@ fn search_graph_index_cost_does_not_grow_with_unreachable_graph() {
         }
         request.global_scan = Some(false);
         request.reindex = Some(false);
-        // No graph-query warmup after insertion/sealing: maintained indexes must
-        // avoid a query-sized rebuild even on the first read after these writes.
         ALLOCATED_BYTES.with(|total| total.set(0));
         TRACK_ALLOCATIONS.with(|enabled| enabled.set(true));
         let result = runtime.search_context_input(request);

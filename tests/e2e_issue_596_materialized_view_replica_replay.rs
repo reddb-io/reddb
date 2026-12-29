@@ -1,30 +1,3 @@
-//! Issue #596 — slice 9d of #575.
-//!
-//! Wires the `RefreshCollection` WAL action (issue #595) into
-//! `LogicalChangeApplier` so a replica deterministically replays a
-//! primary `REFRESH MATERIALIZED VIEW v` and ends up with the same
-//! backing-collection contents as the primary.
-//!
-//! Three contracts, three tests:
-//!
-//! 1. **Replay is row-for-row deterministic.** A primary runtime
-//!    creates a materialized view, inserts rows, and refreshes it.
-//!    The serialized record bytes the primary writes into the
-//!    `RefreshCollection` WAL action are fed to a fresh replica
-//!    database through `LogicalChangeApplier::apply` — the replica's
-//!    backing collection has exactly the same entities afterwards.
-//!
-//! 2. **Replay is idempotent.** Re-applying the same `Refresh`
-//!    change record on an already-up-to-date replica is a no-op
-//!    (`ApplyOutcome::Idempotent`), not a divergence and not a
-//!    re-execution.
-//!
-//! 3. **Primary REFRESH emits a `Refresh` CDC event.** The runtime
-//!    surfaces a `ChangeOperation::Refresh` event on the CDC ring
-//!    after `REFRESH MATERIALIZED VIEW v` so downstream consumers
-//!    (and the replica fetcher) see the boundary explicitly instead
-//!    of having to infer it from a flurry of inserts.
-
 #[allow(dead_code)]
 mod support;
 
@@ -46,8 +19,6 @@ fn temp_path(prefix: &str) -> support::TempDbFile {
     support::temp_db_file(prefix)
 }
 
-/// Build an entity in the same shape as the runtime's REFRESH path
-/// would: a table row with `id` already allocated by the caller.
 fn table_row(id: u64, status: &str, total: i64) -> UnifiedEntity {
     UnifiedEntity::new(
         EntityId::new(id),
@@ -66,16 +37,6 @@ fn table_row(id: u64, status: &str, total: i64) -> UnifiedEntity {
     )
 }
 
-/// Sorted (entity_id, status, total) tuples — the per-row shape we
-/// use to compare primary vs. replica backing-collection contents
-/// row-for-row. Sorted because `query_all` doesn't promise an order
-/// and we only care about set equality between the two sides.
-/// Build a comparable per-row snapshot of a collection. Each row is
-/// keyed by entity id and carries the named-field projection — a
-/// content comparison that's stable regardless of the in-memory
-/// column ordering the segment manager normalises to (the named
-/// map is the surface SQL reads through, so equality here is what
-/// the user-visible contract guarantees).
 fn snapshot(store: &Arc<UnifiedStore>, collection: &str) -> Vec<(u64, Vec<(String, String)>)> {
     let Some(manager) = store.get_collection(collection) else {
         return Vec::new();
@@ -129,9 +90,6 @@ fn replica_replay_of_refresh_collection_matches_primary_row_for_row_impl() {
     let primary_path = temp_path("primary-rowforrow");
     let replica_path = temp_path("replica-rowforrow");
 
-    // ---- Primary side: open with primary replication config so the
-    // refresh path takes the same code branch the wire fetcher
-    // would observe, then publish a 2-row refresh.
     let primary_rt = {
         let opts =
             RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary());
@@ -153,8 +111,6 @@ fn replica_replay_of_refresh_collection_matches_primary_row_for_row_impl() {
     let primary_snapshot = snapshot(&primary_store, BACKING);
     assert_eq!(primary_snapshot.len(), 2);
 
-    // ---- Replica side: independent storage instance. Apply the
-    // refresh through the same code path the wire replica uses.
     let replica = RedDB::open(&replica_path).expect("open replica");
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -222,9 +178,6 @@ fn replica_replay_of_refresh_collection_is_idempotent_impl() {
         ApplyOutcome::Applied
     );
 
-    // Re-apply the same WAL frame — primary network burped, replica
-    // re-fetched. Must NOT replay (which would be a side-effect-free
-    // rebuild but still a wasted refresh) and must NOT diverge.
     assert_eq!(
         applier
             .apply(&replica, &refresh_record, ApplyMode::Replica)
@@ -277,11 +230,6 @@ fn primary_refresh_materialized_view_emits_refresh_cdc_event_impl() {
     rt.execute_query("REFRESH MATERIALIZED VIEW mv_596")
         .expect("REFRESH");
 
-    // The runtime must surface a Refresh CDC event on the backing
-    // collection — that's the boundary marker the replica fetcher
-    // hands to `LogicalChangeApplier::apply` with a Refresh
-    // ChangeRecord. Downstream CDC consumers also rely on this to
-    // distinguish "atomic swap" from a burst of row inserts.
     let events = rt.cdc_poll(cdc_before, 64);
     let refresh_events: Vec<_> = events
         .iter()

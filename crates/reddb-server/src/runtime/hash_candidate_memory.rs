@@ -1,5 +1,3 @@
-//! Shared owned admission for resident index candidates and intersection workspaces.
-
 use super::memory_admission::QueryBufferReservation;
 use super::{RedDBRuntime, RuntimeInner};
 use crate::storage::unified::hash_index::{HashCandidateAdmission, HashIndexError};
@@ -85,9 +83,6 @@ mod tests {
                 .unwrap();
         }
         runtime.flush().expect("settle fixture WAL");
-        // These tests control the exact headroom between a storage sample and
-        // candidate admission. Keep background maintenance from changing the
-        // sampled resident footprint inside that deliberately narrow window.
         drop(runtime.background_tasks.take());
         runtime.refresh_memory_accounting();
         runtime
@@ -203,7 +198,6 @@ mod tests {
                     .into_iter()
             })
             .collect::<Vec<_>>();
-        // Each posting list fits independently; the combined allocation does not.
         let filter = in_filter(vec![Value::Integer(7), Value::UnsignedInteger(8)]);
         let held = leave_headroom(&runtime, 34 * 1024);
         let baseline = query_bytes(&runtime);

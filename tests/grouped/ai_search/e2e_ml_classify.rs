@@ -1,9 +1,3 @@
-//! End-to-end: ML_CLASSIFY / ML_PREDICT_PROBA / SEMANTIC_CACHE_* via SQL.
-//!
-//! Proves the AI-first claim: ML models trained in Rust are callable
-//! from SQL scalars, and the semantic cache is reachable from a
-//! user session.
-
 use reddb::application::ExecuteQueryInput;
 use reddb::storage::ml::classifier::{
     IncrementalClassifier, LogisticRegression, LogisticRegressionConfig, TrainingExample,
@@ -18,9 +12,6 @@ fn rt() -> PersistentRuntime {
     super::support::persistent_test_runtime("ml-classify")
 }
 
-/// Train a tiny 2-feature, 2-class logistic regression that separates
-/// points by the sign of x[0] - x[1]. Register it with the runtime's
-/// `ModelRegistry` under `model_name` and return the runtime handle.
 fn train_and_register(rt: &RedDBRuntime, model_name: &str) {
     let mut model = LogisticRegression::new(LogisticRegressionConfig {
         learning_rate: 0.1,
@@ -29,7 +20,6 @@ fn train_and_register(rt: &RedDBRuntime, model_name: &str) {
         shuffle_seed: 42,
     });
 
-    // Class 0: x0 > x1. Class 1: x1 > x0. Linearly separable.
     let mut examples = Vec::new();
     for i in 0..40 {
         let a = (i as f32) * 0.1;
@@ -61,7 +51,7 @@ fn train_and_register(rt: &RedDBRuntime, model_name: &str) {
     };
     db.ml_runtime()
         .registry()
-        .register_version(model_name.to_string(), version, /*make_active=*/ true)
+        .register_version(model_name.to_string(), version, true)
         .expect("register model version");
 }
 
@@ -71,7 +61,6 @@ fn ml_classify_returns_predicted_class_from_sql() {
     train_and_register(&rt, "xor_toy");
     let q = rt.runtime();
 
-    // Class 0: first feature bigger. The scalar takes an   literal.
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT ML_CLASSIFY('xor_toy', [3.0, 0.1]) AS cls".into(),
@@ -83,7 +72,6 @@ fn ml_classify_returns_predicted_class_from_sql() {
         "expected class 0, got {cls:?}"
     );
 
-    // Class 1: second feature bigger.
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT ML_CLASSIFY('xor_toy', [0.1, 3.0]) AS cls".into(),
@@ -121,7 +109,6 @@ fn ml_predict_proba_returns_normalised_probabilities() {
         (sum - 1.0).abs() < 0.01,
         "probs should sum to ~1.0, got {sum}"
     );
-    // First class should dominate.
     let p0 = match &arr[0] {
         Value::Float(f) => *f,
         other => panic!("expected Float, got {other:?}"),
@@ -147,7 +134,6 @@ fn semantic_cache_roundtrip_via_sql() {
     let rt = rt();
     let q = rt.runtime();
 
-    // PUT then GET — same embedding should hit.
     q.execute(ExecuteQueryInput {
         query: "SELECT SEMANTIC_CACHE_PUT('qa', 'what is redb?', \
                 'AI-first multi-model db', \
@@ -174,8 +160,6 @@ fn embed_reports_a_missing_provider_key() {
 }
 
 fn check_missing_provider() {
-    // EMBED needs a provider with a key. Without one it says so, before it
-    // opens a connection.
     let rt = rt();
     let error = rt
         .runtime()
@@ -189,11 +173,7 @@ fn check_missing_provider() {
 
 #[test]
 fn model_register_then_classify_roundtrip() {
-    // Register a pre-trained classifier via SQL and classify against
-    // it without touching the Rust API. Exercises MODEL_REGISTER +
-    // ML_CLASSIFY in one session.
     let rt = rt();
-    // First train a local classifier so we have real weights.
     let mut model = LogisticRegression::new(LogisticRegressionConfig {
         learning_rate: 0.1,
         l2_penalty: 0.0,
@@ -229,7 +209,6 @@ fn model_register_then_classify_roundtrip() {
         "expected version id >= 1, got {v:?}"
     );
 
-    // Now classify against the registered model.
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT ML_CLASSIFY('sql_reg_model', [0.1, 3.0]) AS cls".into(),
@@ -252,7 +231,6 @@ fn model_drop_archives_versions() {
     })
     .expect("drop ok");
 
-    // After drop, classification should return Null (no active version).
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT ML_CLASSIFY('drop_me', [1.0, 2.0]) AS cls".into(),

@@ -1,11 +1,3 @@
-//! Chaos test: replica LSN gap fail-closed (PLAN.md Phase 11.5 + 8 slice).
-//!
-//! Drives a `LogicalChangeApplier` end-to-end with records that skip an
-//! LSN. The first record is accepted (anchors the chain); the second
-//! must return `LogicalApplyError::Gap` so the replica fetcher marks
-//! the instance unhealthy instead of silently advancing past missing
-//! records.
-
 use reddb::replication::cdc::ChangeRecord;
 use reddb::replication::logical::{
     ApplyMode, ApplyOutcome, LogicalApplyError, LogicalChangeApplier,
@@ -30,7 +22,6 @@ fn replica_applier_returns_gap_when_record_skips_lsn() {
     let db = RedDB::open(&path).unwrap();
     let applier = LogicalChangeApplier::new(0);
 
-    // Anchor the chain at LSN 1.
     assert_eq!(
         applier
             .apply(&db, &record(1, b"a"), ApplyMode::Replica)
@@ -39,7 +30,6 @@ fn replica_applier_returns_gap_when_record_skips_lsn() {
     );
     assert_eq!(applier.last_applied_lsn(), 1);
 
-    // Skip LSN 2 — fetcher hands LSN 5 directly. Must fail closed.
     let err = applier
         .apply(&db, &record(5, b"e"), ApplyMode::Replica)
         .expect_err("gap must fail closed");
@@ -51,7 +41,6 @@ fn replica_applier_returns_gap_when_record_skips_lsn() {
         other => panic!("expected Gap, got {other:?}"),
     }
 
-    // Critical invariant: state must NOT advance on Gap.
     assert_eq!(
         applier.last_applied_lsn(),
         1,

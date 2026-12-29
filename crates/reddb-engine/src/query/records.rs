@@ -1,5 +1,3 @@
-//! Canonical entity-to-query-record materialization. Callers apply visibility,
-//! authorization, tenant and secret policy before/after these representation helpers.
 use super::unified::*;
 use crate::storage::entity::{EntityData, EntityKind, RefType, UnifiedEntity};
 use reddb_types::Value;
@@ -19,26 +17,8 @@ mod document_body {
     }
 }
 
-/// Marker prepended to JSON-encoded tag values written through the
-/// SQL `INSERT INTO <ts> (tags, ...)` path. The character is `\x01`
-/// (Start-of-Heading) — invalid as a leading byte in well-formed
-/// JSON, never used by Prometheus label values, and small enough to
-/// keep storage overhead at one byte per tag. See
-/// `impl_dml::json_tag_value_to_string` and `decode_stored_tag_value`
-/// below for the read/write pair.
 pub const TIMESERIES_TAG_JSON_PREFIX: char = '\u{1}';
 
-/// Decode a stored tag value back into a JSON value (issue #543).
-///
-/// Values written through the SQL INSERT path carry a
-/// [`TIMESERIES_TAG_JSON_PREFIX`] marker and a compact JSON suffix;
-/// we strip the marker and parse the suffix so numbers, booleans,
-/// nulls, arrays, and nested objects come back as their native JSON
-/// kinds rather than stringified placeholders. Values without the
-/// marker — Prometheus remote-write labels, internal `__tenant_id` /
-/// `__namespace` / `__reddb_kind` tags, and any pre-#543 on-disk
-/// rows — are passed through as `JsonValue::String(raw)` so the
-/// Prometheus and metrics surfaces keep their plain-string contract.
 pub fn decode_stored_tag_value(stored: &str) -> crate::json::Value {
     if let Some(suffix) = stored.strip_prefix(TIMESERIES_TAG_JSON_PREFIX) {
         crate::json::from_str(suffix)
@@ -48,11 +28,6 @@ pub fn decode_stored_tag_value(stored: &str) -> crate::json::Value {
     }
 }
 
-/// Per-thread cache of composite schemas `[<user columns…>, rid, collection,
-/// kind, tenant, optional envelope timestamps]`, keyed on the `Arc<Vec<String>>`
-/// identity of the underlying row schema. A 4.5k-row scan hits this
-/// cache on every row after the first, so the Arc<Vec<Arc<str>>>
-/// result is refcount-cloned instead of rebuilt.
 fn sys_schema_with_row_columns(
     schema: &std::sync::Arc<Vec<String>>,
 ) -> std::sync::Arc<Vec<std::sync::Arc<str>>> {
@@ -75,9 +50,6 @@ fn sys_schema_with_row_columns(
     })
 }
 
-/// The layout that rows with all of `columns` share, so that a row costs one
-/// list of values and not a map. `None` if a name is one of the server's own
-/// or is there twice: then the order of the writes decides.
 fn shared_layout(columns: &[String]) -> Option<std::sync::Arc<Vec<std::sync::Arc<str>>>> {
     use std::cell::RefCell;
     use std::sync::Arc;
@@ -105,22 +77,17 @@ fn shared_layout(columns: &[String]) -> Option<std::sync::Arc<Vec<std::sync::Arc
     })
 }
 
-/// Shared layout for scans and compiled index projections.
 pub fn projected_row_schema(schema: &[String]) -> std::sync::Arc<Vec<std::sync::Arc<str>>> {
     let mut out: Vec<std::sync::Arc<str>> = Vec::with_capacity(11 + schema.len());
     for name in schema.iter() {
         out.push(std::sync::Arc::from(name.as_str()));
     }
-    // Canonical r* system envelope (reserved everywhere, never collides).
     out.push(sys_key_rid());
     out.push(sys_key_rcollection());
     out.push(sys_key_rkind());
     out.push(sys_key_rtenant());
     out.push(sys_key_rcreated_at());
     out.push(sys_key_rupdated_at());
-    // Legacy unprefixed envelope aliases only when NOT declared by the user
-    // table (declared columns `collection`, `kind`, `tenant`, `created_at`,
-    // `updated_at` always take precedence!).
     if !schema.iter().any(|name| name == "collection") {
         out.push(sys_key_collection());
     }
@@ -139,15 +106,11 @@ pub fn projected_row_schema(schema: &[String]) -> std::sync::Arc<Vec<std::sync::
     std::sync::Arc::new(out)
 }
 
-/// How many lists of names a thread remembers. Documents of one collection can
-/// have a few different shapes.
 const KNOWN_NAMES: usize = 8;
 
-/// The names that some record was written with, and the layout that follows.
 struct WrittenNames {
     written: Vec<std::sync::Arc<str>>,
     layout: std::sync::Arc<Vec<std::sync::Arc<str>>>,
-    /// The places whose name comes again later, highest first.
     overwritten: Vec<usize>,
 }
 
@@ -173,18 +136,12 @@ impl WrittenNames {
 }
 
 thread_local! {
-    /// The latest one is first.
     static WRITTEN_NAMES: std::cell::RefCell<Vec<std::sync::Arc<WrittenNames>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Builds the record of a whole row. Rows with the same names share one list
-/// of them, so that a row costs one list of values, not a map with a copy of
-/// each name. As in a map, the last value of a name counts.
 pub struct RowRecordBuilder {
-    /// The names of the row before. Most rows have the same ones.
     guess: Option<std::sync::Arc<WrittenNames>>,
-    /// The names of this row, once they are not those of `guess`.
     names: Option<Vec<std::sync::Arc<str>>>,
     values: Vec<Value>,
 }
@@ -246,7 +203,6 @@ fn remember_names(names: Vec<std::sync::Arc<str>>) -> std::sync::Arc<WrittenName
     })
 }
 
-/// The server's own fields of a row.
 struct RowEnvelope {
     logical_id: u64,
     collection: Value,
@@ -257,8 +213,6 @@ struct RowEnvelope {
 }
 
 impl RowEnvelope {
-    /// The fields without `r`. They are written first, because a field of the
-    /// row with the same name counts more.
     fn push_aliases(&self, record: &mut RowRecordBuilder) {
         record.push("collection", self.collection.clone());
         record.push("kind", self.kind.clone());
@@ -302,7 +256,6 @@ pub fn query_document_body(bytes: &[u8], numbers: &mut Vec<(String, Value)>) -> 
     crate::json::to_vec(&json).ok().map(Value::Json)
 }
 
-/// The record of a whole table row or document.
 fn whole_row_record(
     entity: &UnifiedEntity,
     row: std::borrow::Cow<'_, crate::storage::entity::RowData>,
@@ -322,7 +275,6 @@ fn whole_row_record(
     let mut record = RowRecordBuilder::with_capacity(12 + count);
     envelope.push_aliases(&mut record);
 
-    // An owned row gives its values away, a borrowed one gives copies.
     let schema = row.schema.clone().or_else(|| fallback_schema.cloned());
     let (named, columns) = match row {
         Cow::Owned(row) => {
@@ -350,7 +302,6 @@ fn whole_row_record(
         }
     };
     if let Some(mut named) = named {
-        // A map has no order, and two rows share their names only in the same one.
         named.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         for (name, value) in named {
             record.push(&name, value);
@@ -366,7 +317,6 @@ fn whole_row_record(
     }
     envelope.push(&mut record);
 
-    // The fields of a document are in its body.
     let Some(body) = body else {
         return record.finish();
     };
@@ -382,7 +332,6 @@ fn whole_row_record(
     row
 }
 
-/// Append the public envelope after the selected values, preserving user aliases.
 pub fn projected_table_row(
     entity: &UnifiedEntity,
     row: &crate::storage::entity::RowData,
@@ -431,15 +380,12 @@ fn apply_public_row_envelope_parts(
     created_at: u64,
     updated_at: u64,
 ) {
-    // Canonical r* system envelope (always present, reserved namespace).
     record.set_arc(sys_key_rid(), Value::UnsignedInteger(logical_id));
     record.set_arc(sys_key_rcollection(), collection.clone());
     record.set_arc(sys_key_rkind(), kind.clone());
     record.set_arc(sys_key_rtenant(), tenant.clone());
     record.set_arc(sys_key_rcreated_at(), Value::UnsignedInteger(created_at));
     record.set_arc(sys_key_rupdated_at(), Value::UnsignedInteger(updated_at));
-    // Legacy unprefixed aliases: only filled when the user's table/document did
-    // NOT declare a column/field with that name.
     record.set_arc_if_absent(sys_key_collection(), collection);
     record.set_arc_if_absent(sys_key_kind(), kind);
     record.set_arc_if_absent(sys_key_tenant(), tenant);
@@ -484,26 +430,10 @@ fn public_row_kind(row: &crate::storage::entity::RowData) -> &'static str {
     }
 }
 
-/// Lean materialization for the index scan hot path.
-///
-/// Emits `rid`, `created_at`, `updated_at`, plus the raw user data
-/// columns. Skips the heavier red_* metadata fields (collection, kind, type,
-/// capabilities, sequence_id, row_id). Each skipped field is one fewer string
-/// clone and one fewer HashMap insert per entity.
-///
-/// Used when the caller already knows the collection name and doesn't need
-/// the full metadata in the result (e.g. SELECT * range/filtered scans).
-/// Borrow-based variant of `runtime_table_record_lean` — used by scan
-/// hot paths (via `SegmentManager::for_each_id`) that can't afford the
-/// full `UnifiedEntity::clone`. Copies only the field values that land
-/// in the output record.
 #[inline]
 pub fn runtime_table_record_lean_ref(entity: &UnifiedEntity) -> Option<UnifiedRecord> {
     let row = match &entity.data {
         EntityData::Row(row) => row,
-        // Issue #414: graph/vector/queue/etc. entities must surface in
-        // SELECT scans. Lean path can't construct a "pure row" for them,
-        // so delegate to the universal materializer.
         _ => return runtime_any_record_from_entity_ref(entity),
     };
     let is_document = matches!(
@@ -511,9 +441,6 @@ pub fn runtime_table_record_lean_ref(entity: &UnifiedEntity) -> Option<UnifiedRe
         Some(Value::Json(bytes)) if document_body::is_binary_container(bytes)
     );
     if let (None, Some(schema), false) = (&row.named, &row.schema, is_document) {
-        // Columnar fast-path: build the record with the schema-shared
-        // Vec<Arc<str>> side-channel so 4.5k rows × N fields deallocate
-        // as one contiguous Vec each instead of a HashMap per record.
         let sys_schema = sys_schema_with_row_columns(schema);
         let mut values: Vec<Value> = Vec::with_capacity(sys_schema.len());
         values.extend(row.columns.iter().cloned());
@@ -529,14 +456,12 @@ pub fn runtime_table_record_lean_ref(entity: &UnifiedEntity) -> Option<UnifiedRe
 
 #[inline]
 pub fn runtime_table_record_lean(entity: UnifiedEntity) -> Option<UnifiedRecord> {
-    // Issue #414: surface graph/vector/queue/etc. entities in SELECT scans.
     if !matches!(entity.data, EntityData::Row(_)) {
         return runtime_any_record_from_entity(entity);
     }
     whole_row_record_owned(entity)
 }
 
-/// `None` if the entity is no row.
 fn whole_row_record_owned(mut entity: UnifiedEntity) -> Option<UnifiedRecord> {
     let row = match &mut entity.data {
         EntityData::Row(row) => {
@@ -572,11 +497,6 @@ pub fn runtime_table_record_lean_in_collection(
 }
 
 #[inline(never)]
-/// Clone a row's stored binary document `body` bytes, if any.
-///
-/// Sourced from the row rather than the record because a projection that does
-/// not SELECT `body` would never place it on the record — yet the promoted
-/// fields still have to be read out of it.
 fn document_row_body_bytes(row: &crate::storage::entity::RowData) -> Option<Vec<u8>> {
     match row.get_field("body") {
         Some(Value::Json(bytes)) if document_body::is_binary_container(bytes) => {
@@ -586,11 +506,6 @@ fn document_row_body_bytes(row: &crate::storage::entity::RowData) -> Option<Vec<
     }
 }
 
-/// Fill a single-source document's top-level fields into `record` by reading
-/// them from the binary `body` (`body` = the row's container bytes).
-///
-/// `columns = None` expands every top-level body field (SELECT *); `Some(cols)`
-/// offset-reads only the requested fields. A no-op when `body` is `None`.
 pub fn fill_document_body_fields(
     record: &mut UnifiedRecord,
     columns: Option<&[String]>,
@@ -622,7 +537,6 @@ pub fn fill_document_body_fields(
 }
 
 pub fn runtime_table_record_from_entity(entity: UnifiedEntity) -> Option<UnifiedRecord> {
-    // Issue #414: surface graph/vector/queue/etc. entities in SELECT scans.
     match &entity.data {
         EntityData::Row(_) => whole_row_record_owned(entity),
         EntityData::TimeSeries(ts) => Some(time_series_row(&entity, ts)),
@@ -630,7 +544,6 @@ pub fn runtime_table_record_from_entity(entity: UnifiedEntity) -> Option<Unified
     }
 }
 
-/// A point of a time series as a row of a scan.
 fn time_series_row(
     entity: &UnifiedEntity,
     ts: &crate::storage::entity::TimeSeriesData,
@@ -654,8 +567,6 @@ fn time_series_row(
     record.finish()
 }
 
-/// Borrowed version of `runtime_table_record_from_entity` — avoids cloning the full entity.
-/// Only the field values inserted into the record are cloned, not the entity struct itself.
 #[inline(never)]
 pub fn runtime_table_record_from_entity_ref(entity: &UnifiedEntity) -> Option<UnifiedRecord> {
     runtime_table_record_from_entity_ref_with_schema(entity, None)
@@ -665,7 +576,6 @@ pub fn runtime_table_record_from_entity_ref_with_schema(
     entity: &UnifiedEntity,
     fallback_schema: Option<&std::sync::Arc<Vec<String>>>,
 ) -> Option<UnifiedRecord> {
-    // Issue #414: surface graph/vector/queue/etc. entities in SELECT scans.
     if !matches!(&entity.data, EntityData::Row(_) | EntityData::TimeSeries(_)) {
         return runtime_any_record_from_entity_ref(entity);
     }
@@ -680,8 +590,6 @@ pub fn runtime_table_record_from_entity_ref_with_schema(
     }
 }
 
-/// Projected version — only materializes requested columns for better performance.
-/// Falls back to full materialization if columns is empty (SELECT *).
 #[inline(never)]
 pub fn runtime_table_record_from_entity_projected(
     entity: UnifiedEntity,
@@ -690,9 +598,6 @@ pub fn runtime_table_record_from_entity_projected(
     if columns.is_empty() {
         return runtime_table_record_from_entity(entity);
     }
-    // Issue #414: graph/vector/queue/etc. — produce a full record so SELECT
-    // can project named graph properties. Extra fields are harmless; the
-    // outer projection layer keeps only the requested ones.
     if !matches!(entity.data, EntityData::Row(_) | EntityData::TimeSeries(_)) {
         return runtime_any_record_from_entity(entity);
     }
@@ -700,7 +605,6 @@ pub fn runtime_table_record_from_entity_projected(
 
     match entity.data {
         EntityData::Row(row) => {
-            // Capture the document body before `named` is consumed below.
             let doc_body = document_row_body_bytes(&row);
             let mut record = UnifiedRecord::with_capacity(6 + columns.len());
             let collection = entity.kind.collection().to_string();
@@ -708,16 +612,12 @@ pub fn runtime_table_record_from_entity_projected(
             let kind = public_row_kind(&row).to_string();
 
             if let Some(named) = row.named {
-                // Named path (single-insert entities): O(1) HashMap lookup per column.
                 for col in columns {
                     if let Some(value) = named.get(col) {
                         record.set(col, value.clone());
                     }
                 }
             } else if let Some(ref schema) = row.schema {
-                // Columnar path (bulk-insert entities): resolve column name → index
-                // in schema, then access row.columns[idx]. O(n_schema * n_projected)
-                // but n_projected is small (explicit SELECT list).
                 for col in columns {
                     if let Some(idx) = schema.iter().position(|s| s == col) {
                         if let Some(value) = row.columns.get(idx) {
@@ -726,7 +626,6 @@ pub fn runtime_table_record_from_entity_projected(
                     }
                 }
             } else {
-                // Positional-only (no schema, no names): map c0/c1/... or fallback
                 for col in columns {
                     if let Some(idx) = col.strip_prefix('c').and_then(|s| s.parse::<usize>().ok()) {
                         if let Some(value) = row.columns.get(idx) {
@@ -745,8 +644,6 @@ pub fn runtime_table_record_from_entity_projected(
                 entity.updated_at,
             );
 
-            // Single-source document: offset-read just the projected fields
-            // from the body.
             fill_document_body_fields(&mut record, Some(columns), doc_body.as_deref());
 
             Some(record)
@@ -781,15 +678,6 @@ pub fn runtime_table_record_from_entity_projected(
     }
 }
 
-/// Ref-based projected materialization — avoids cloning the whole entity.
-/// Only clones the K projected field values, not the N-K ignored ones.
-/// Pre-computed index path for columnar (bulk-inserted) entities.
-///
-/// `idx_map` is `&[(col_pos_in_columns, schema_idx)]` — precomputed once
-/// before the scan loop so every row does O(k) direct indexed access instead
-/// of O(schema_len × k) linear searches.
-///
-/// Returns `None` when the entity is not a columnar Row (schema = None).
 pub fn runtime_table_record_with_col_indices(
     entity: &UnifiedEntity,
     columns: &[String],
@@ -799,9 +687,6 @@ pub fn runtime_table_record_with_col_indices(
         return None;
     }
     let row = entity.data.as_row()?;
-    // Applies to columnar entities. After a persistent reopen, rows written in
-    // compact positional form may not carry row.schema; callers can still pass
-    // an idx_map derived from the persisted collection contract.
     if row.named.is_some() || row.columns.is_empty() {
         return None;
     }
@@ -809,7 +694,6 @@ pub fn runtime_table_record_with_col_indices(
         let moved = idx_map
             .iter()
             .any(|&(ci, si)| schema.get(si) != columns.get(ci));
-        // A row written after `ADD COLUMN` can hold a column that the map lacks.
         let holds_unmapped = || {
             columns.iter().enumerate().any(|(ci, column)| {
                 !idx_map.iter().any(|&(mapped, _)| mapped == ci) && schema.contains(column)
@@ -835,7 +719,6 @@ pub fn runtime_table_record_with_col_indices(
     let mut record = UnifiedRecord::with_capacity(6 + idx_map.len());
     for &(ci, si) in idx_map {
         if let Some(value) = row.columns.get(si) {
-            // Use set_owned to skip the hidden to_string() clone.
             record.set_owned(columns[ci].clone(), value.clone());
         }
     }
@@ -843,19 +726,13 @@ pub fn runtime_table_record_with_col_indices(
     Some(record)
 }
 
-/// Used by the fast-path scan when `select_cols` is non-empty.
-///
-/// Returns `None` for non-Row entities (caller falls back to owned path).
 pub fn runtime_table_record_from_entity_ref_projected(
     entity: &UnifiedEntity,
     columns: &[String],
 ) -> Option<UnifiedRecord> {
     if columns.is_empty() {
-        return None; // caller should use full materialization for SELECT *
+        return None;
     }
-    // Issue #414: non-Row entities (graph/vector/queue) must be surfaced in
-    // SELECT scans. Fall back to the universal materializer; the outer
-    // projection layer keeps only the requested columns.
     if !matches!(&entity.data, EntityData::Row(_)) {
         return runtime_any_record_from_entity_ref(entity);
     }
@@ -870,8 +747,6 @@ pub fn runtime_table_record_from_entity_ref_projected(
     Some(record)
 }
 
-/// Materialize requested top-level fields and the regular row envelope from
-/// a native document. The column list is sorted and excludes the whole body.
 pub fn runtime_document_record_from_entity_ref_projected(
     entity: &UnifiedEntity,
     columns: &[String],
@@ -896,7 +771,6 @@ pub fn runtime_document_record_from_entity_ref_projected(
             },
         )
         .ok()?;
-        // A field that is not in the document can be beside it.
         let complete = columns.iter().enumerate().all(|(index, column)| {
             found & (1 << index) != 0
                 || row
@@ -946,7 +820,6 @@ fn projected_row_fields(
     row_fields_by_name(entity, row, columns)
 }
 
-/// The same record for a row that lacks one of `columns`.
 fn row_fields_by_name(
     entity: &UnifiedEntity,
     row: &crate::storage::entity::RowData,
@@ -1028,7 +901,6 @@ pub fn runtime_any_record_from_entity_ref(entity: &UnifiedEntity) -> Option<Unif
     Some(record)
 }
 
-/// The record of a node, edge, vector, point of a time series or message.
 fn model_record(entity: &UnifiedEntity) -> Option<UnifiedRecord> {
     let mut record = RowRecordBuilder::with_capacity(24);
     let envelope = |kind: &str| RowEnvelope {
@@ -1041,7 +913,6 @@ fn model_record(entity: &UnifiedEntity) -> Option<UnifiedRecord> {
     };
     let in_a_graph = matches!(entity.data, EntityData::Node(_) | EntityData::Edge(_));
     if !in_a_graph {
-        // Written first, because a field of a point with the same name counts more.
         record.push("created_at", Value::UnsignedInteger(entity.created_at));
         record.push("updated_at", Value::UnsignedInteger(entity.updated_at));
     }
@@ -1056,10 +927,6 @@ fn model_record(entity: &UnifiedEntity) -> Option<UnifiedRecord> {
             ("graph_node", "graph,graph_node")
         }
         (EntityKind::GraphEdge(kind), EntityData::Edge(edge)) => {
-            // #1369 — graph edges surface their endpoints as `from_rid`/`to_rid`
-            // (the canonical rid references), NOT raw `from`/`to`, so the public
-            // envelope stays rid-based and never leaks the internal endpoint text
-            // the INSERT stored in properties.
             let envelope = envelope("edge");
             envelope.push_aliases(&mut record);
             record.push("label", Value::text(kind.label.as_str()));
@@ -1085,11 +952,6 @@ fn model_record(entity: &UnifiedEntity) -> Option<UnifiedRecord> {
             ("timeseries", "document,metric,temporal,timeseries")
         }
         (EntityKind::QueueMessage { position, .. }, EntityData::QueueMessage(msg)) => {
-            // Phase 2.5.5 RLS universal: queue messages surface their
-            // `payload` Value, priority, attempts, ack state, and
-            // position so policies like
-            // `USING (payload.tenant = CURRENT_TENANT())` can reach
-            // the JSON payload via the dotted-path resolver.
             record.push("position", Value::UnsignedInteger(*position));
             record.push("payload", msg.payload.clone());
             record.push("attempts", Value::UnsignedInteger(msg.attempts as u64));
@@ -1102,9 +964,6 @@ fn model_record(entity: &UnifiedEntity) -> Option<UnifiedRecord> {
         _ => return None,
     };
     if !in_a_graph {
-        // #1369 — every entity model exposes its entity-id as `rid`
-        // (vector / time-series / queue rows). `rid` is mandatory for
-        // every model, never optional.
         record.push("rid", Value::UnsignedInteger(entity.logical_id().raw()));
         record.push("red_collection", Value::text(entity.kind.collection()));
         record.push("red_kind", Value::text(entity.kind.storage_type()));
@@ -1120,7 +979,6 @@ fn model_record(entity: &UnifiedEntity) -> Option<UnifiedRecord> {
     Some(record)
 }
 
-/// A map has no order, and two records share their names only in the same one.
 fn push_sorted(record: &mut RowRecordBuilder, fields: &std::collections::HashMap<String, Value>) {
     let mut fields: Vec<_> = fields.iter().collect();
     fields.sort_unstable_by_key(|(name, _)| *name);
@@ -1212,8 +1070,6 @@ pub fn runtime_row_capabilities(row: &crate::storage::entity::RowData) -> BTreeS
     capabilities
 }
 
-/// Fast capability string for table rows — avoids BTreeSet allocation.
-/// Returns a pre-computed comma-separated capabilities string.
 pub fn runtime_row_capabilities_str(row: &crate::storage::entity::RowData) -> &'static str {
     let is_kv = row.has_kv_shape();
     let is_doc = runtime_row_has_document_capability(row);

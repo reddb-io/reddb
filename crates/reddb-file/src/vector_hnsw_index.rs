@@ -1,58 +1,8 @@
-//! Persisted HNSW vector-index payload codec.
-//!
-//! The vector engine owns graph construction, search, and layer assignment.
-//! This module owns only the durable byte layout of a serialized HNSW index:
-//! magic + version, the flat config block, index state, and the per-node
-//! record stream. Distance-metric semantics stay in the engine, which maps its
-//! `DistanceMetric` enum to/from the on-disk `metric` byte.
-//!
-//! Byte layout (little-endian) — DO NOT change order/width; these bytes live in
-//! existing `.rdb` artifacts:
-//!
-//! ```text
-//! "HNSW"                 4 bytes magic
-//! version                u32 (== 1)
-//! dimension              u32
-//! m                      u32
-//! m_max0                 u32
-//! ef_construction        u32
-//! ef_search              u32
-//! ml                     f64
-//! metric                 u8  (engine-defined: 0=L2, 1=Cosine, 2=InnerProduct)
-//! max_layer              u32
-//! entry_point            u64 (u64::MAX encodes "no entry point")
-//! node_count             u64
-//! repeated node_count times:
-//!   id                   u64
-//!   node_max_layer       u32
-//!   vector               f32 * dimension   (no length prefix)
-//!   repeated (node_max_layer + 1) times:
-//!     conn_count         u32
-//!     conn               u64 * conn_count
-//! ```
-
-/// Magic prefix for a serialized HNSW index payload.
 pub const HNSW_INDEX_MAGIC: [u8; 4] = *b"HNSW";
-/// Only supported on-disk version.
 pub const HNSW_INDEX_VERSION_V1: u32 = 1;
-/// Sentinel `entry_point` value meaning "no entry point".
 pub const HNSW_INDEX_NO_ENTRY_POINT: u64 = u64::MAX;
-/// Length of the fixed header preceding the node stream.
-pub const HNSW_INDEX_HEADER_LEN: usize = 4  // magic
-    + 4  // version
-    + 4  // dimension
-    + 4  // m
-    + 4  // m_max0
-    + 4  // ef_construction
-    + 4  // ef_search
-    + 8  // ml
-    + 1  // metric
-    + 4  // max_layer
-    + 8  // entry_point
-    + 8; // node_count
+pub const HNSW_INDEX_HEADER_LEN: usize = 4 + 4 + 4 + 4 + 4 + 4 + 4 + 8 + 1 + 4 + 8 + 8;
 
-/// A decoded HNSW node record. The vector length is implied by the frame
-/// `dimension`; `connections` carries `node_max_layer + 1` adjacency lists.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HnswNodeFrame {
     pub id: u64,
@@ -61,8 +11,6 @@ pub struct HnswNodeFrame {
     pub connections: Vec<Vec<u64>>,
 }
 
-/// A decoded HNSW index payload. Plain data only — the engine owns algorithm
-/// state (RNG, derived `next_id`) and reconstructs it from these fields.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HnswIndexFrame {
     pub dimension: u32,
@@ -73,12 +21,10 @@ pub struct HnswIndexFrame {
     pub ml: f64,
     pub metric: u8,
     pub max_layer: u32,
-    /// `None` is encoded on disk as [`HNSW_INDEX_NO_ENTRY_POINT`].
     pub entry_point: Option<u64>,
     pub nodes: Vec<HnswNodeFrame>,
 }
 
-/// Errors decoding an HNSW index payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HnswIndexFrameError {
     TooShort,
@@ -102,7 +48,6 @@ impl std::fmt::Display for HnswIndexFrameError {
 
 impl std::error::Error for HnswIndexFrameError {}
 
-/// Serialize an HNSW index payload to bytes.
 pub fn encode_hnsw_index_frame(frame: &HnswIndexFrame) -> Vec<u8> {
     let mut bytes = Vec::new();
 
@@ -146,7 +91,6 @@ pub fn encode_hnsw_index_frame(frame: &HnswIndexFrame) -> Vec<u8> {
     bytes
 }
 
-/// Deserialize an HNSW index payload from bytes.
 pub fn decode_hnsw_index_frame(bytes: &[u8]) -> Result<HnswIndexFrame, HnswIndexFrameError> {
     if bytes.len() < 8 {
         return Err(HnswIndexFrameError::TooShort);
@@ -359,7 +303,6 @@ mod tests {
         let encoded = encode_hnsw_index_frame(&frame);
         let decoded = decode_hnsw_index_frame(&encoded).unwrap();
         assert_eq!(decoded, frame);
-        // Re-encode must be byte-identical.
         assert_eq!(encode_hnsw_index_frame(&decoded), encoded);
     }
 
@@ -367,12 +310,9 @@ mod tests {
     fn hnsw_index_frame_pins_byte_layout() {
         let frame = sample_frame();
         let encoded = encode_hnsw_index_frame(&frame);
-        // magic + version
         assert_eq!(&encoded[0..4], b"HNSW");
         assert_eq!(&encoded[4..8], &1u32.to_le_bytes());
-        // dimension
         assert_eq!(&encoded[8..12], &3u32.to_le_bytes());
-        // metric byte sits after the 5 u32 config words + the f64 ml.
         let metric_off = 8 + 4 * 5 + 8;
         assert_eq!(encoded[metric_off], 1);
     }
@@ -383,7 +323,7 @@ mod tests {
         frame.entry_point = None;
         frame.nodes.clear();
         let encoded = encode_hnsw_index_frame(&frame);
-        let ep_off = HNSW_INDEX_HEADER_LEN - 8 - 8; // entry_point precedes node_count
+        let ep_off = HNSW_INDEX_HEADER_LEN - 8 - 8;
         assert_eq!(
             &encoded[ep_off..ep_off + 8],
             &HNSW_INDEX_NO_ENTRY_POINT.to_le_bytes()

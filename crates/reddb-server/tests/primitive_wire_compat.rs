@@ -1,5 +1,3 @@
-//! Exercise the public protocol adapters with independently specified bytes.
-//! A matching encoder and decoder bug must not make these tests pass.
 use reddb_server::runtime::query_request::ParamValue;
 use reddb_server::wire::postgres::types::{pg_param_to_param_value, value_to_pg_wire_bytes, PgOid};
 use reddb_types::{serde_json, Value};
@@ -106,7 +104,6 @@ fn wal_stream_accepts_mixed_case_and_rejects_a_damaged_second_record() {
 
 #[test]
 fn redwire_v1_hello_ack_emits_padding_and_reads_legacy_unpadded_topology() {
-    // V1 little-endian fields encoded independently with Python struct and base64.
     let field = "AR4AAAD//////////wYAAABwOjUwNTAEAAAAc8OjbwAAAAA=";
     let topology = Topology {
         epoch: u64::MAX,
@@ -217,7 +214,6 @@ fn released_database_recovers_commits_but_not_open_transactions() {
         db.execute_query("BEGIN").unwrap();
         db.execute_query(PENDING).unwrap();
         assert_eq!(db.execute_query(LOOKUP).unwrap().result.records.len(), 3);
-        // Skip all database destructors. A child that ran zero tests must not pass.
         std::process::exit(77);
     }
 
@@ -242,15 +238,12 @@ fn released_database_recovers_commits_but_not_open_transactions() {
             String::from_utf8_lossy(&child.stderr)
         );
 
-        // First recover without a clean close, then reopen the checkpointed result.
         for _ in 0..2 {
             let db = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
             let rows = db.execute_query(LOOKUP).unwrap().result.records;
             assert_eq!(rows.len(), 2, "{mode}");
             assert_eq!(rows[0].get("id"), Some(&Value::Integer(7)));
             assert_eq!(rows[1].get("id"), Some(&Value::Integer(8)));
-            // 1.46 stored uppercase hex text. New inserts use a native UUID.
-            // The index must find both without rewriting the old column.
             assert_eq!(
                 rows[0].get("uid"),
                 Some(&Value::text("00112233445566778899AABBCCDDEEFF"))

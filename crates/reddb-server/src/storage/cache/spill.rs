@@ -1,61 +1,3 @@
-//! Graph Spill Manager
-//!
-//! Manages memory limits for large graphs by spilling cold data to disk.
-//! Provides transparent access to spilled data by reloading on demand.
-//!
-//! # Architecture
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────┐
-//! │                   SpillManager                          │
-//! ├─────────────────────────────────────────────────────────┤
-//! │  ┌──────────┐   ┌──────────┐   ┌──────────────────┐    │
-//! │  │MemTracker│   │AccessLog │   │  SpillDirectory  │    │
-//! │  │(current) │   │(LRU/LFU) │   │  (temp files)    │    │
-//! │  └────┬─────┘   └────┬─────┘   └────────┬─────────┘    │
-//! │       │              │                   │              │
-//! │  ┌────▼──────────────▼───────────────────▼─────────┐   │
-//! │  │              Spill Policy Engine                 │   │
-//! │  │  - Threshold detection (80% memory limit)        │   │
-//! │  │  - Cold segment identification (LRU + freq)      │   │
-//! │  │  - Async spill/reload operations                 │   │
-//! │  └──────────────────────────────────────────────────┘   │
-//! └─────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! # Example
-//!
-//! ```rust
-//! use reddb_server::storage::cache::spill::{SpillManager, SpillConfig};
-//!
-//! let config = SpillConfig::new()
-//!     .max_memory(512 * 1024 * 1024)  // 512MB
-//!     .spill_threshold(0.8)            // 80%
-//!     .spill_dir(reddb_file::default_spill_dir());
-//!
-//! let mut manager = SpillManager::new(config);
-//!
-//! // Register a graph segment
-//! manager.register_segment("hosts", 50_000_000);  // 50MB
-//!
-//! // Track access
-//! manager.access("hosts");
-//!
-//! // Check if spill needed
-//! if let Some(segments) = manager.needs_spill() {
-//!     for seg in segments {
-//!         let data = b"segment data".to_vec();
-//!         manager.spill(&seg, &data)?;
-//!     }
-//! }
-//!
-//! // Reload spilled data
-//! if let Some(data) = manager.reload("hosts")? {
-//!     assert_eq!(data, b"segment data");
-//! }
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
@@ -96,65 +38,48 @@ fn write_guard_or_err<'a, T>(
     lock.write().map_err(|_| spill_lock_error(context))
 }
 
-// ============================================================================
-// Configuration
-// ============================================================================
-
-/// Configuration for the spill manager
 #[derive(Debug, Clone)]
 pub struct SpillConfig {
-    /// Maximum memory limit in bytes
     pub max_memory: usize,
-    /// Threshold (0.0-1.0) at which to start spilling
     pub spill_threshold: f64,
-    /// Directory for spill files
     pub spill_dir: PathBuf,
-    /// Target memory after spill (0.0-1.0)
     pub target_after_spill: f64,
-    /// Minimum segment size to consider for spilling (bytes)
     pub min_spill_size: usize,
-    /// Access weight decay factor (0.0-1.0)
     pub access_decay: f64,
 }
 
 impl SpillConfig {
-    /// Create a new config with reasonable defaults
     pub fn new() -> Self {
         Self {
-            max_memory: 512 * 1024 * 1024, // 512MB default
-            spill_threshold: 0.80,         // Spill at 80%
+            max_memory: 512 * 1024 * 1024,
+            spill_threshold: 0.80,
             spill_dir: reddb_file::default_spill_dir(),
-            target_after_spill: 0.60,    // Target 60% after spill
-            min_spill_size: 1024 * 1024, // 1MB minimum
-            access_decay: 0.95,          // 5% decay per check cycle
+            target_after_spill: 0.60,
+            min_spill_size: 1024 * 1024,
+            access_decay: 0.95,
         }
     }
 
-    /// Set maximum memory
     pub fn max_memory(mut self, bytes: usize) -> Self {
         self.max_memory = bytes;
         self
     }
 
-    /// Set spill threshold
     pub fn spill_threshold(mut self, threshold: f64) -> Self {
         self.spill_threshold = threshold.clamp(0.1, 0.99);
         self
     }
 
-    /// Set spill directory
     pub fn spill_dir<P: AsRef<Path>>(mut self, path: P) -> Self {
         self.spill_dir = path.as_ref().to_path_buf();
         self
     }
 
-    /// Set target memory after spill
     pub fn target_after_spill(mut self, target: f64) -> Self {
         self.target_after_spill = target.clamp(0.1, 0.9);
         self
     }
 
-    /// Set minimum spill size
     pub fn min_spill_size(mut self, size: usize) -> Self {
         self.min_spill_size = size;
         self
@@ -167,26 +92,14 @@ impl Default for SpillConfig {
     }
 }
 
-// ============================================================================
-// Segment Tracking
-// ============================================================================
-
-/// Information about a tracked memory segment
 #[derive(Debug)]
 struct SegmentInfo {
-    /// Segment name/identifier
     name: String,
-    /// Current size in bytes
     size: AtomicUsize,
-    /// Access count (weighted by recency)
     access_score: AtomicU64,
-    /// Raw access count
     access_count: AtomicU64,
-    /// Last access time
     last_access: RwLock<Instant>,
-    /// Whether segment is currently spilled
     is_spilled: RwLock<bool>,
-    /// Spill file path (if spilled)
     spill_path: RwLock<Option<PathBuf>>,
 }
 
@@ -195,7 +108,7 @@ impl SegmentInfo {
         Self {
             name,
             size: AtomicUsize::new(size),
-            access_score: AtomicU64::new(100), // Initial score
+            access_score: AtomicU64::new(100),
             access_count: AtomicU64::new(0),
             last_access: RwLock::new(Instant::now()),
             is_spilled: RwLock::new(false),
@@ -205,7 +118,6 @@ impl SegmentInfo {
 
     fn touch(&self) {
         self.access_count.fetch_add(1, Ordering::Relaxed);
-        // Boost score on access
         self.access_score.fetch_add(10, Ordering::Relaxed);
         *recover_write_guard(&self.last_access) = Instant::now();
     }
@@ -217,45 +129,27 @@ impl SegmentInfo {
     }
 
     fn coldness_score(&self) -> u64 {
-        // Lower score = colder (more likely to spill)
-        // Invert access score and factor in size
         let access = self.access_score.load(Ordering::Relaxed).max(1);
         let size = self.size.load(Ordering::Relaxed) as u64;
 
-        // Larger segments with low access are coldest
         size / access
     }
 }
 
-// ============================================================================
-// Spill Statistics
-// ============================================================================
-
-/// Statistics about spill operations
 #[derive(Debug, Clone, Default)]
 pub struct SpillStats {
-    /// Current memory usage in bytes
     pub current_memory: usize,
-    /// Maximum memory limit
     pub max_memory: usize,
-    /// Number of segments tracked
     pub segment_count: usize,
-    /// Number of segments currently spilled
     pub spilled_count: usize,
-    /// Total bytes spilled to disk
     pub bytes_spilled: u64,
-    /// Total bytes reloaded from disk
     pub bytes_reloaded: u64,
-    /// Number of spill operations
     pub spill_operations: u64,
-    /// Number of reload operations
     pub reload_operations: u64,
-    /// Total spill file size on disk
     pub disk_usage: u64,
 }
 
 impl SpillStats {
-    /// Calculate memory utilization (0.0-1.0)
     pub fn utilization(&self) -> f64 {
         if self.max_memory == 0 {
             0.0
@@ -264,32 +158,19 @@ impl SpillStats {
         }
     }
 
-    /// Check if at spill threshold
     pub fn at_threshold(&self, threshold: f64) -> bool {
         self.utilization() >= threshold
     }
 }
 
-// ============================================================================
-// Spill Manager
-// ============================================================================
-
-/// Error types for spill operations
 #[derive(Debug)]
 pub enum SpillError {
-    /// IO error during spill/reload
     Io(io::Error),
-    /// Segment not found
     SegmentNotFound(String),
-    /// Segment not spilled (for reload)
     NotSpilled(String),
-    /// Segment already spilled
     AlreadySpilled(String),
-    /// Directory creation failed
     DirectoryCreation(io::Error),
-    /// Invalid checksum on reload
     ChecksumMismatch,
-    /// Segment name contains path-traversal characters
     InvalidName(String),
 }
 
@@ -307,7 +188,6 @@ impl std::fmt::Display for SpillError {
     }
 }
 
-/// Reject names that could escape the spill directory when used as a filename component.
 fn sanitize_spill_name(name: &str) -> Result<(), SpillError> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         return Err(SpillError::InvalidName(name.to_string()));
@@ -323,24 +203,16 @@ impl From<io::Error> for SpillError {
     }
 }
 
-/// Manages memory limits by spilling cold data to disk
 pub struct SpillManager {
-    /// Configuration
     config: SpillConfig,
-    /// Tracked segments
     segments: RwLock<HashMap<String, SegmentInfo>>,
-    /// Current total memory usage
     current_memory: AtomicUsize,
-    /// Statistics
     stats: RwLock<SpillStats>,
-    /// Access history for LRU ordering
     access_history: RwLock<VecDeque<String>>,
-    /// Spilled segment names
     spilled_segments: RwLock<HashSet<String>>,
 }
 
 impl SpillManager {
-    /// Create a new spill manager
     pub fn new(config: SpillConfig) -> Self {
         let max_memory = config.max_memory;
 
@@ -357,7 +229,6 @@ impl SpillManager {
         }
     }
 
-    /// Ensure spill directory exists
     fn ensure_spill_dir(&self) -> Result<(), SpillError> {
         if !self.config.spill_dir.exists() {
             fs::create_dir_all(&self.config.spill_dir).map_err(SpillError::DirectoryCreation)?;
@@ -365,13 +236,11 @@ impl SpillManager {
         Ok(())
     }
 
-    /// Register a memory segment for tracking
     pub fn register_segment(&self, name: &str, size: usize) {
         let info = SegmentInfo::new(name.to_string(), size);
 
         {
             let mut segments = recover_write_guard(&self.segments);
-            // If replacing, subtract old size
             if let Some(old) = segments.get(name) {
                 let old_size = old.size.load(Ordering::Relaxed);
                 self.current_memory.fetch_sub(old_size, Ordering::Relaxed);
@@ -384,7 +253,6 @@ impl SpillManager {
         self.update_stats();
     }
 
-    /// Unregister a segment
     pub fn unregister_segment(&self, name: &str) {
         {
             let mut segments = recover_write_guard(&self.segments);
@@ -392,7 +260,6 @@ impl SpillManager {
                 let size = info.size.load(Ordering::Relaxed);
                 self.current_memory.fetch_sub(size, Ordering::Relaxed);
 
-                // Clean up spill file if exists
                 let path = recover_read_guard(&info.spill_path);
                 if let Some(p) = path.as_ref() {
                     let _ = fs::remove_file(p);
@@ -405,7 +272,6 @@ impl SpillManager {
         self.update_stats();
     }
 
-    /// Update segment size
     pub fn update_size(&self, name: &str, new_size: usize) {
         {
             let segments = recover_read_guard(&self.segments);
@@ -423,23 +289,19 @@ impl SpillManager {
         self.update_stats();
     }
 
-    /// Record access to a segment
     pub fn access(&self, name: &str) {
         let segments = recover_read_guard(&self.segments);
         if let Some(info) = segments.get(name) {
             info.touch();
         }
 
-        // Update access history
         let mut history = recover_write_guard(&self.access_history);
         history.push_back(name.to_string());
-        // Keep limited history
         while history.len() > 10000 {
             history.pop_front();
         }
     }
 
-    /// Check if spilling is needed, return segments to spill
     pub fn needs_spill(&self) -> Option<Vec<String>> {
         let current = self.current_memory.load(Ordering::Relaxed);
         let threshold = (self.config.max_memory as f64 * self.config.spill_threshold) as usize;
@@ -448,10 +310,8 @@ impl SpillManager {
             return None;
         }
 
-        // Apply decay to all segments
         self.decay_all_scores();
 
-        // Calculate how much we need to free
         let target = (self.config.max_memory as f64 * self.config.target_after_spill) as usize;
         let to_free = current.saturating_sub(target);
 
@@ -459,12 +319,10 @@ impl SpillManager {
             return None;
         }
 
-        // Find coldest segments to spill
         let mut candidates: Vec<(String, u64, usize)> = Vec::new();
 
         let segments = recover_read_guard(&self.segments);
         for (name, info) in segments.iter() {
-            // Skip already spilled segments
             if *recover_read_guard(&info.is_spilled) {
                 continue;
             }
@@ -478,10 +336,8 @@ impl SpillManager {
             candidates.push((name.clone(), coldness, size));
         }
 
-        // Sort by coldness (descending - higher = colder)
         candidates.sort_by_key(|b| std::cmp::Reverse(b.1));
 
-        // Select segments until we've freed enough
         let mut freed = 0usize;
         let mut to_spill = Vec::new();
 
@@ -500,7 +356,6 @@ impl SpillManager {
         }
     }
 
-    /// Spill a segment to disk
     pub fn spill(&self, name: &str, data: &[u8]) -> Result<PathBuf, SpillError> {
         self.ensure_spill_dir()?;
 
@@ -510,26 +365,21 @@ impl SpillManager {
             .get(name)
             .ok_or_else(|| SpillError::SegmentNotFound(name.to_string()))?;
 
-        // Check if already spilled
         if *read_guard_or_err(&info.is_spilled, "spill manager segment flag")? {
             return Err(SpillError::AlreadySpilled(name.to_string()));
         }
 
-        // Validate name before using it as a filename component
         sanitize_spill_name(name)?;
 
-        // Generate spill file path
         let filename = reddb_file::spill_file_name(name, reddb_file::host::instance_id());
         let path = self.config.spill_dir.join(&filename);
 
-        // Paranoia check: path must stay within spill dir
         if !path.starts_with(&self.config.spill_dir) {
             return Err(SpillError::InvalidName(name.to_string()));
         }
 
         fs::write(&path, reddb_file::encode_spill_file_frame(data))?;
 
-        // Update segment state
         drop(segments);
 
         let segments = read_guard_or_err(&self.segments, "spill manager segments")?;
@@ -539,14 +389,11 @@ impl SpillManager {
                 Some(path.clone());
         }
 
-        // Update memory tracking
         self.current_memory.fetch_sub(data.len(), Ordering::Relaxed);
 
-        // Track in spilled set
         write_guard_or_err(&self.spilled_segments, "spill manager spilled set")?
             .insert(name.to_string());
 
-        // Update stats
         let mut stats = write_guard_or_err(&self.stats, "spill manager stats")?;
         stats.spill_operations += 1;
         stats.bytes_spilled += data.len() as u64;
@@ -559,7 +406,6 @@ impl SpillManager {
         Ok(path)
     }
 
-    /// Reload a spilled segment from disk
     pub fn reload(&self, name: &str) -> Result<Option<Vec<u8>>, SpillError> {
         let segments = read_guard_or_err(&self.segments, "spill manager segments")?;
 
@@ -567,7 +413,6 @@ impl SpillManager {
             .get(name)
             .ok_or_else(|| SpillError::SegmentNotFound(name.to_string()))?;
 
-        // Check if actually spilled
         if !*read_guard_or_err(&info.is_spilled, "spill manager segment flag")? {
             return Ok(None);
         }
@@ -583,7 +428,6 @@ impl SpillManager {
         let data =
             reddb_file::decode_spill_file_frame(&raw).map_err(|_| SpillError::ChecksumMismatch)?;
 
-        // Update segment state
         drop(segments);
 
         let segments = read_guard_or_err(&self.segments, "spill manager segments")?;
@@ -592,16 +436,12 @@ impl SpillManager {
             *write_guard_or_err(&info.spill_path, "spill manager segment spill path")? = None;
         }
 
-        // Update memory tracking
         self.current_memory.fetch_add(data.len(), Ordering::Relaxed);
 
-        // Remove from spilled set
         write_guard_or_err(&self.spilled_segments, "spill manager spilled set")?.remove(name);
 
-        // Delete spill file
         let _ = fs::remove_file(&path);
 
-        // Update stats
         let mut stats = write_guard_or_err(&self.stats, "spill manager stats")?;
         stats.reload_operations += 1;
         stats.bytes_reloaded += data.len() as u64;
@@ -614,22 +454,18 @@ impl SpillManager {
         Ok(Some(data))
     }
 
-    /// Check if a segment is spilled
     pub fn is_spilled(&self, name: &str) -> bool {
         recover_read_guard(&self.spilled_segments).contains(name)
     }
 
-    /// Get current statistics
     pub fn stats(&self) -> SpillStats {
         recover_read_guard(&self.stats).clone()
     }
 
-    /// Get current memory usage
     pub fn memory_usage(&self) -> usize {
         self.current_memory.load(Ordering::Relaxed)
     }
 
-    /// Get memory utilization (0.0-1.0)
     pub fn utilization(&self) -> f64 {
         let current = self.current_memory.load(Ordering::Relaxed);
         if self.config.max_memory == 0 {
@@ -639,7 +475,6 @@ impl SpillManager {
         }
     }
 
-    /// List all tracked segments
     pub fn list_segments(&self) -> Vec<(String, usize, bool)> {
         let segments = recover_read_guard(&self.segments);
         segments
@@ -654,7 +489,6 @@ impl SpillManager {
             .collect()
     }
 
-    /// Clean up all spill files
     pub fn cleanup(&self) -> io::Result<()> {
         if self.config.spill_dir.exists() {
             for entry in fs::read_dir(&self.config.spill_dir)? {
@@ -666,7 +500,6 @@ impl SpillManager {
             }
         }
 
-        // Clear spilled state
         let segments = recover_read_guard(&self.segments);
         for info in segments.values() {
             *recover_write_guard(&info.is_spilled) = false;
@@ -678,7 +511,6 @@ impl SpillManager {
         Ok(())
     }
 
-    /// Decay all segment scores (called periodically)
     fn decay_all_scores(&self) {
         let segments = recover_read_guard(&self.segments);
         for info in segments.values() {
@@ -686,7 +518,6 @@ impl SpillManager {
         }
     }
 
-    /// Update stats from current state
     fn update_stats(&self) {
         let mut stats = recover_write_guard(&self.stats);
         stats.current_memory = self.current_memory.load(Ordering::Relaxed);
@@ -708,27 +539,17 @@ impl Default for SpillManager {
 
 impl Drop for SpillManager {
     fn drop(&mut self) {
-        // Clean up spill files on drop
         let _ = self.cleanup();
     }
 }
 
-// ============================================================================
-// Memory-Limited Graph Wrapper
-// ============================================================================
-
-/// A graph wrapper that automatically spills to disk when memory limit is reached
 pub struct SpillableGraph<G> {
-    /// The underlying graph
     pub graph: G,
-    /// Spill manager
     pub spill_manager: SpillManager,
-    /// Segment name for this graph
     segment_name: String,
 }
 
 impl<G> SpillableGraph<G> {
-    /// Create a new spillable graph wrapper
     pub fn new(graph: G, segment_name: &str, config: SpillConfig) -> Self {
         Self {
             graph,
@@ -737,27 +558,20 @@ impl<G> SpillableGraph<G> {
         }
     }
 
-    /// Get the segment name
     pub fn segment_name(&self) -> &str {
         &self.segment_name
     }
 
-    /// Check memory and spill if needed
     pub fn check_memory(&mut self, current_size: usize) -> bool {
         self.spill_manager
             .update_size(&self.segment_name, current_size);
         self.spill_manager.needs_spill().is_some()
     }
 
-    /// Get spill manager stats
     pub fn stats(&self) -> SpillStats {
         self.spill_manager.stats()
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -772,7 +586,7 @@ mod tests {
             .tempdir()
             .unwrap();
         let config = SpillConfig::new()
-            .max_memory(1024 * 1024) // 1MB for testing
+            .max_memory(1024 * 1024)
             .spill_threshold(0.5)
             .target_after_spill(0.3)
             .min_spill_size(100)
@@ -811,14 +625,11 @@ mod tests {
     fn test_needs_spill() {
         let (_dir, manager) = test_manager();
 
-        // Below threshold
-        manager.register_segment("seg1", 400_000); // 40%
+        manager.register_segment("seg1", 400_000);
         assert!(manager.needs_spill().is_none());
 
-        // Above threshold (50%)
-        manager.register_segment("seg2", 200_000); // Now 60%
+        manager.register_segment("seg2", 200_000);
 
-        // Access seg1 more to make seg2 colder
         for _ in 0..100 {
             manager.access("seg1");
         }
@@ -851,13 +662,11 @@ mod tests {
     fn test_checksum_validation() {
         let (_dir, manager) = test_manager();
 
-        // Use unique segment name to avoid conflicts
         manager.register_segment("checksum_test_seg", 100);
 
         let data = b"test data for checksum validation";
         manager.spill("checksum_test_seg", data).unwrap();
 
-        // Should reload successfully
         let reloaded = manager.reload("checksum_test_seg").unwrap();
         assert!(reloaded.is_some());
         assert_eq!(&reloaded.unwrap()[..], data);
@@ -937,7 +746,6 @@ mod tests {
         let data = b"hello world mutation test data!!";
         let path = manager.spill("mut_seg", data).unwrap();
 
-        // Flip a byte in the data section
         let mut raw = std::fs::read(&path).unwrap();
         raw[reddb_file::SPILL_FILE_HEADER_LEN] ^= 0xFF;
         std::fs::write(&path, &raw).unwrap();
@@ -952,14 +760,11 @@ mod tests {
 
     #[test]
     fn test_byte_permutation_detected() {
-        // The old fold checksum is commutative — swapping two bytes leaves the
-        // sum unchanged. CRC-32 is not commutative, so v2 catches this.
         let (_dir, manager) = test_manager();
         manager.register_segment("perm_seg", 100);
-        let data = b"abcdefghij"; // all distinct bytes
+        let data = b"abcdefghij";
         let path = manager.spill("perm_seg", data).unwrap();
 
-        // Swap two bytes in the data section
         let mut raw = std::fs::read(&path).unwrap();
         raw.swap(
             reddb_file::SPILL_FILE_HEADER_LEN,

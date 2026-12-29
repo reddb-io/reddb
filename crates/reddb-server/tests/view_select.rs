@@ -1,6 +1,3 @@
-//! A SELECT over a view gives the rows that it gives over a table with the same
-//! rows (B-350).
-
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
@@ -11,11 +8,9 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use std::sync::Arc;
 
-/// The rows that `base` holds, and the one that a test hides.
 const ROWS: &str = "(7, 'c', 1, 'h1'), (8, 'a', 2, 'h2'), (9, 'b', 3, 'h3')";
 const LAST_ROW: &str = "(10, 'b', 3, 'h4')";
 
-/// A name, the columns and rows of the table to compare with, and the view.
 const VIEWS: &[(&str, &str, &str, &str)] = &[
     ("plain", "o_id INT, note TEXT, n INT", "(8, 'a', 2), (9, 'b', 3), (10, 'b', 3)", "SELECT o_id, note, n FROM base WHERE o_id > 7"),
     ("star", "o_id INT, note TEXT, n INT, hidden TEXT", "(7, 'c', 1, 'h1'), (8, 'a', 2, 'h2'), (9, 'b', 3, 'h3'), (10, 'b', 3, 'h4')", "SELECT * FROM base"),
@@ -40,7 +35,6 @@ const VIEWS: &[(&str, &str, &str, &str)] = &[
     ("union", "o_id INT, n INT", "(7, 1), (10, 3)", "SELECT o_id, n FROM base WHERE o_id = 7 UNION ALL SELECT o_id, n FROM base WHERE o_id = 10"),
 ];
 
-/// `{}` is the view or the table.
 const SELECTS: &[&str] = &[
     "SELECT * FROM {}",
     "SELECT * FROM {} y",
@@ -120,7 +114,6 @@ const JOINS: &[&str] = &[
     "SELECT * FROM {} y JOIN s ON s.id = y.n",
 ];
 
-/// More joins for a SELECT that is written after JOIN (B-858).
 const MORE_JOINS: &[&str] = &[
     "SELECT s.id, y.n FROM s RIGHT JOIN {} y ON s.id = y.n",
     "SELECT s.id, y.n FROM s FULL JOIN {} y ON s.id = y.n",
@@ -136,7 +129,6 @@ const MORE_JOINS: &[&str] = &[
     "SELECT id FROM s WHERE id IN (SELECT y.n FROM {} y JOIN s ON s.id = y.n)",
 ];
 
-/// `select` over a join, with the SELECT of the view `name` in its place.
 fn written(select: &str, name: &str, view: &str) -> String {
     let own = format!("d_{name}");
     select
@@ -164,7 +156,6 @@ fn runtime() -> RedDBRuntime {
     runtime
 }
 
-/// The views of a `base` with these rows, where `note` is of the type `note`.
 fn views_of(note: &str, rows: &str) -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -183,7 +174,6 @@ fn views_of(note: &str, rows: &str) -> RedDBRuntime {
     runtime
 }
 
-/// What the user `reader` gets, who may only read.
 fn reader(runtime: &RedDBRuntime, select: &str, sql: &str) -> Result<Vec<String>, String> {
     struct Reset;
     impl Drop for Reset {
@@ -196,7 +186,6 @@ fn reader(runtime: &RedDBRuntime, select: &str, sql: &str) -> Result<Vec<String>
     answer(runtime, select, sql, &[])
 }
 
-/// Lets `reader` read everything but the `denied` resource.
 fn add_reader(runtime: &RedDBRuntime, denied: &str) {
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("reader", "p", Role::Read).expect("user");
@@ -216,7 +205,6 @@ fn add_reader(runtime: &RedDBRuntime, denied: &str) {
     runtime.set_auth_store(store);
 }
 
-/// Without ORDER BY, LIMIT may keep any rows.
 fn same_rows(select: &str, right: &[String], got: &[String]) -> bool {
     let any_rows =
         (select.contains("LIMIT") || select.contains("OFFSET")) && !select.contains("ORDER BY");
@@ -229,8 +217,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
     }
 }
 
-/// The rows without the columns that every table has, in order if `select` asks
-/// for one.
 fn answer(
     runtime: &RedDBRuntime,
     select: &str,
@@ -269,7 +255,6 @@ fn answer(
     Ok(rows)
 }
 
-/// The names of the columns in each row.
 fn count(rows: &[String]) -> Vec<String> {
     let names = |row: &String| {
         let fields = row.split(' ').map(|field| field.split('=').next());
@@ -278,7 +263,6 @@ fn count(rows: &[String]) -> Vec<String> {
     rows.iter().map(names).collect()
 }
 
-/// Runs `select` over each view and over its table, and lists what differs.
 fn differences(runtime: &RedDBRuntime, selects: &[&str], params: &[Value]) -> Vec<String> {
     let mut wrong = Vec::new();
     for (name, _, _, view) in VIEWS {
@@ -292,7 +276,6 @@ fn differences(runtime: &RedDBRuntime, selects: &[&str], params: &[Value]) -> Ve
                     select.replace("{}", &format!("c_{name}"))
                 ),
             ];
-            // A join reads the SELECT of a WITH as it did before.
             let sources = if select.contains("JOIN") {
                 &sources[..1]
             } else {
@@ -392,7 +375,6 @@ fn a_view_does_not_give_the_columns_it_leaves_out() {
                 .any(|row| row.contains("=h") || select.contains("WHERE hidden") && row != "c=0");
             assert!(!found, "{sql}: {rows:?}");
         }
-        // Not by a nested SELECT that reads the row around it, nor by a JOIN.
         for select in [
             "SELECT n FROM {} WHERE EXISTS (SELECT 1 FROM s2 WHERE s2.x = hidden)",
             "SELECT n FROM {} WHERE EXISTS (SELECT 1 FROM s2 WHERE s2.x = base.hidden)",
@@ -420,8 +402,6 @@ fn a_view_does_not_give_the_columns_it_leaves_out() {
     }
 }
 
-/// The policy tests a column that most views leave out and one that a view
-/// gives to another column.
 #[test]
 fn a_view_shows_only_the_rows_that_a_policy_allows() {
     let allowed = views_of("TEXT", ROWS);
@@ -443,8 +423,6 @@ fn a_view_shows_only_the_rows_that_a_policy_allows() {
             }
         }
         for select in SELECTS.iter().chain(JOINS) {
-            // With a policy, a table gives an unknown column as missing and not
-            // as NULL, and its LEFT JOIN loses the rows without a partner (B-814).
             if select.contains("nope") || select.contains("LEFT JOIN") {
                 continue;
             }
@@ -464,7 +442,6 @@ fn a_view_shows_only_the_rows_that_a_policy_allows() {
     assert_none(wrong);
 }
 
-/// Statements that show or test a text column, `{c}`, of a view.
 const PROBES: &[&str] = &[
     "SELECT * FROM {}",
     "SELECT {c} AS x FROM {}",
@@ -483,10 +460,8 @@ const GUESSES: &[&str] = &[
     "SELECT n FROM {} WHERE CASE WHEN {c} = '{g}' THEN 1 ELSE 0 END = 1",
 ];
 
-/// `column` of `base` holds `values`, and `reader` must not learn them.
 fn assert_unreadable(runtime: &RedDBRuntime, column: &str, values: &[&str]) {
     for (name, _, _, view) in VIEWS {
-        // Over the view, and in a join also over its SELECT.
         let statements = |select: &&str| {
             let over_view = select.replace("{}", &format!("v_{name}"));
             let is_join = select.contains(" JOIN ");
@@ -505,7 +480,6 @@ fn assert_unreadable(runtime: &RedDBRuntime, column: &str, values: &[&str]) {
         }
         for sql in GUESSES.iter().flat_map(statements).flatten() {
             let right = reader(runtime, &sql, &sql.replace("{g}", values[0]));
-            // As long as the right one: an error can tell its place in the text.
             let wrong = "z".repeat(values[0].len());
             let wrong = reader(runtime, &sql, &sql.replace("{g}", &wrong));
             assert_eq!(right, wrong, "{sql}");
@@ -525,7 +499,6 @@ fn a_view_does_not_show_a_denied_column() {
     let runtime = views_of("TEXT", &format!("{ROWS}, {LAST_ROW}"));
     add_reader(&runtime, "column:base.hidden");
     assert_unreadable(&runtime, "hidden", &["h3", "h1", "h2", "h4"]);
-    // A view without the column can be read.
     for name in ["plain", "alias", "computed", "sorted", "group", "join"] {
         for select in [
             "SELECT n FROM {}",
@@ -536,7 +509,6 @@ fn a_view_does_not_show_a_denied_column() {
             assert!(!rows.is_empty(), "{sql}");
         }
     }
-    // The SELECT may name every column that the reader has a right to.
     for (name, _, _, view) in VIEWS {
         if view.contains('*') && !view.contains("(*)") {
             continue;
@@ -583,8 +555,6 @@ fn a_write_reads_the_rows_of_the_view() {
     assert_eq!(kept, ["n=1"]);
 }
 
-/// The `rid`, `o_id` and `n` of each row of `source`. Rows without a `rid`, such
-/// as groups, are left out.
 fn row_ids(runtime: &RedDBRuntime, start: &str, source: &str) -> Vec<(u64, String, String)> {
     let sql = format!("{start}SELECT rid, o_id, n FROM {source}");
     let Ok(found) = runtime.execute_query(&sql) else {
@@ -600,7 +570,6 @@ fn row_ids(runtime: &RedDBRuntime, start: &str, source: &str) -> Vec<(u64, Strin
     found.result.records.iter().filter_map(row).collect()
 }
 
-/// `docs` with the numbers of `base`, and a view that leaves out its row 7.
 fn add_documents(runtime: &RedDBRuntime) {
     for sql in [
         "CREATE DOCUMENT docs",
@@ -611,8 +580,6 @@ fn add_documents(runtime: &RedDBRuntime) {
     }
 }
 
-/// A condition on `rid` gives the same row as a look at all rows of the view:
-/// it does not change what LIMIT, a window function or a group sees.
 #[test]
 fn a_view_finds_a_row_by_its_rid() {
     let runtime = runtime();
@@ -652,7 +619,6 @@ fn a_view_finds_a_row_by_its_rid() {
             (format!("({view})"), String::new()),
             (format!("c_{name}"), format!("WITH c_{name} AS ({view}) ")),
         ] {
-            // The rows that the same source shows without the condition.
             let rows = row_ids(&runtime, &start, &format!("{source} y"));
             for rid in &every {
                 let here = || rows.iter().filter(|row| row.0 == *rid);
@@ -685,7 +651,6 @@ fn a_view_finds_a_row_by_its_rid() {
                             });
                         let same = match &got {
                             Ok(got) => got.iter().collect::<Vec<_>>() == *right,
-                            // A group has no `rid` to ask for.
                             Err(_) => rows.is_empty(),
                         };
                         if !same {
@@ -718,7 +683,6 @@ fn a_join_reads_the_rid_of_a_view() {
     }
 }
 
-/// An empty answer of the nested SELECT would lose the change without an error.
 #[test]
 fn a_write_finds_the_row_of_a_view_by_its_rid() {
     let runtime = runtime();
@@ -731,7 +695,6 @@ fn a_write_finds_the_row_of_a_view_by_its_rid() {
     ] {
         let every = format!("{table} ORDER BY o_id");
         let before = row_ids(&runtime, "", &every);
-        // Row 7 is not in most of the views, row 8 is in all of them.
         for (row, found) in [(0, view == "v_computed"), (1, true)] {
             let rid = before[row].0;
             let nested = format!("rid IN (SELECT rid FROM {view} WHERE rid = {rid})");
@@ -853,8 +816,6 @@ fn a_view_of_a_document_collection_keeps_its_paths() {
     }
 }
 
-/// "Users without orders": with a JOIN that ignored the view, a DELETE removed
-/// every user.
 #[test]
 fn a_join_finds_the_rows_that_a_view_has_and_those_it_has_not() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");

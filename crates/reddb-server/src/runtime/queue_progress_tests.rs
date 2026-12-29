@@ -1,8 +1,3 @@
-//! A consumer group of a FANOUT queue stores the last position that it has
-//! finished, and never gets a message at or before it. So new messages must come
-//! after it (B-848), and it must stop in front of a message that others cannot
-//! see yet.
-
 use super::mvcc::{clear_current_connection_id, set_current_connection_id};
 use super::request_connection::RequestConnection;
 use crate::{RedDBOptions, RedDBRuntime};
@@ -11,7 +6,6 @@ use std::time::Duration;
 
 const LEASES: [&str; 2] = ["DURABLE", "VOLATILE"];
 
-/// The rows of the answer, each as `id|payload`.
 fn run(rt: &RedDBRuntime, connection: u64, sql: &str) -> Vec<String> {
     set_current_connection_id(connection);
     let result = rt.execute_query(sql);
@@ -36,7 +30,6 @@ fn run(rt: &RedDBRuntime, connection: u64, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Everything that `group` can read now, acknowledged one by one.
 fn take(rt: &RedDBRuntime, queue: &str, group: &str) -> Vec<String> {
     let read = format!("QUEUE READ {queue} GROUP {group} CONSUMER c COUNT 100");
     let mut payloads = Vec::new();
@@ -58,7 +51,6 @@ fn push(rt: &RedDBRuntime, connection: u64, queue: &str, texts: &[&str]) {
     }
 }
 
-/// ACKs that are stored one by one, because the progress is behind them.
 fn single_acks(rt: &RedDBRuntime, queue: &str) -> usize {
     let Some(rows) = rt.db().store().get_collection("red.queue.meta") else {
         return 0;
@@ -135,7 +127,6 @@ fn a_group_gets_new_messages_when_the_finished_ones_are_gone() {
             ));
             rt = open();
         } else {
-            // What another command does at any time.
             rt.queue_hot_index().invalidate_messages("q");
         }
         push(&rt, 2, "q", &["new"]);
@@ -149,8 +140,6 @@ fn a_group_gets_new_messages_when_the_finished_ones_are_gone() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Every end of a transaction frees the progress, and the next ACK takes the
-/// single ACKs into it. Another queue isn't held.
 #[test]
 fn a_group_waits_for_the_messages_of_an_open_transaction() {
     let mut wrong = Vec::new();
@@ -250,7 +239,6 @@ fn a_group_gets_the_events_and_moved_messages_of_a_transaction() {
                 ));
             }
         }
-        // Without a transaction, nothing stays held.
         for statement in [
             "INSERT INTO t (id) VALUES (2)",
             "UPDATE t SET id = 3 WHERE id = 2",
@@ -267,8 +255,6 @@ fn a_group_gets_the_events_and_moved_messages_of_a_transaction() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// With LPUSH every group gets the message, as with RPUSH. Only the order can
-/// differ: behind the others as soon as one group has finished a message.
 #[test]
 fn every_group_gets_a_message_that_was_pushed_to_the_front() {
     for lease in LEASES {

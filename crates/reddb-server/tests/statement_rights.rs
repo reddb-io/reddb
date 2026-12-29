@@ -1,6 +1,3 @@
-//! Over gRPC the engine alone decides who may run a statement. So every kind
-//! of statement needs a check: a user without any right sends each of them, as
-//! a query, in a batch, prepared and to be explained (B-290).
 use reddb_server::auth::enforcement_mode::PolicyEnforcementMode;
 use reddb_server::auth::{policies::Policy, store::PrincipalRef};
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
@@ -16,7 +13,6 @@ use tonic::{transport::Channel, Request};
 mod statement_kinds;
 use statement_kinds::{statements, For};
 
-/// Nobody but the administrator may see a value or a name with this in it.
 const HIDDEN: [&str; 2] = ["hidden-4711", "hidden_4711"];
 
 const SETUP: &[&str] = &[
@@ -58,7 +54,6 @@ const SETUP: &[&str] = &[
     "CREATE MIGRATION later AS CREATE TABLE hidden_4711_later (id INT)",
 ];
 
-/// Statements that the server takes before its parser sees them.
 const BEFORE_THE_PARSER: &[(&str, For)] = &[
     ("CREATE RANKING made ON kept (id DESC) TOP 10", For::User),
     ("SHOW RANKINGS", For::User),
@@ -74,8 +69,6 @@ const BEFORE_THE_PARSER: &[(&str, For)] = &[
     ("EXPLAIN ANALYZE DELETE FROM kept", For::User),
 ];
 
-/// Statements that a user without any right may send. They work on the caller's
-/// own session or rights, always fail, or leave out what the caller may not see.
 const HARMLESS: &[&str] = &[
     "SELECT 1",
     "SHOW TENANT",
@@ -86,11 +79,9 @@ const HARMLESS: &[&str] = &[
     "SAVEPOINT here",
     "RELEASE SAVEPOINT here",
     "ROLLBACK TO SAVEPOINT here",
-    // Always fail.
     "EVENTS BACKFILL STATUS kept",
     "INCR CONFIG app pin",
     "READ METRIC svc.latency",
-    // Lists without what is hidden.
     "SHOW TABLES",
     "SHOW STATS",
     "SHOW INDEXES",
@@ -107,9 +98,6 @@ const HARMLESS: &[&str] = &[
     "SEARCH CONTEXT 'hidden'",
 ];
 
-/// Statements of version control. The role `write` decides, outside a tenant,
-/// and a merge or a revert then checks the rights to each row that it changes.
-/// There is nothing to change here.
 const VERSION_CONTROL: &[&str] = &[
     "CHECKPOINT 'made'",
     "MERGE 'mine'",
@@ -119,7 +107,6 @@ const VERSION_CONTROL: &[&str] = &[
     "RESOLVE CONFLICT 'kept/1' USING THEIRS",
 ];
 
-/// The same lists, which do show it to the administrator.
 const LISTS: &[&str] = &[
     "SHOW TABLES",
     "SHOW STATS",
@@ -129,7 +116,6 @@ const LISTS: &[&str] = &[
     "SEARCH TEXT 'hidden' COLLECTION kept",
 ];
 
-/// What the server says when a right is missing.
 const REFUSALS: &[&str] = &[
     "permission denied",
     "denied by IAM policy",
@@ -147,11 +133,9 @@ struct Server {
     _folder: tempfile::TempDir,
 }
 
-/// The answer as text, or why there is none.
 type Answer = Result<String, String>;
 
 impl Server {
-    /// Without `policies` the role of a user decides alone.
     async fn start(policies: bool) -> Self {
         let folder = tempfile::tempdir().expect("folder");
         let options = RedDBOptions::persistent(folder.path().join("statements.rdb"))
@@ -223,8 +207,6 @@ impl Server {
         }
     }
 
-    /// What a refused statement must leave as it was. Neither the collections
-    /// nor the fields of a row come in a fixed order.
     async fn state(&self, root: &User) -> Vec<serde_json::Value> {
         let mut collections = self.runtime.db().collections();
         collections.sort();
@@ -291,7 +273,6 @@ impl User {
             .map_err(|status| status.message().to_string())
     }
 
-    /// `None` when the statement can't be prepared.
     async fn prepared(&self, sql: &str) -> Option<Answer> {
         let query = sql.to_string();
         let (mut client, request) = self.ask(PrepareQueryRequest { query });
@@ -318,16 +299,13 @@ fn query_request(sql: &str) -> QueryRequest {
     }
 }
 
-/// Whether an answer has something of what is hidden, or the number of a row.
 fn shows_hidden(text: &str) -> bool {
     HIDDEN.iter().any(|hidden| text.contains(hidden)) || text.contains("\"entity_id\":")
 }
 
-/// What is wrong with an answer. `any_error` takes every error for a refusal.
 fn judge(sql: &str, answer: &Answer, harmless: bool, any_error: bool) -> Option<String> {
     let (Ok(text) | Err(text)) = answer;
     let short: String = text.chars().take(200).collect();
-    // The statement can come back in the answer.
     let told = text.replace(sql, "");
     let named = HIDDEN.iter().any(|hidden| sql.contains(hidden));
     if !named && shows_hidden(&told) {
@@ -343,7 +321,6 @@ fn judge(sql: &str, answer: &Answer, harmless: bool, any_error: bool) -> Option<
     }
 }
 
-/// Send `sql` in each of the four ways, and say what is wrong.
 async fn problems(user: &User, name: &str, sql: &str, harmless: bool) -> Vec<String> {
     let mut answers = vec![
         ("Query", user.query(sql).await, false),
@@ -351,10 +328,8 @@ async fn problems(user: &User, name: &str, sql: &str, harmless: bool) -> Vec<Str
         ("ExplainQuery", user.explain(sql).await, false),
     ];
     if let Some(answer) = user.prepared(sql).await {
-        // A value of another type can fail before the check.
         answers.push(("ExecutePrepared", answer, true));
     }
-    // The planner doesn't know what the server takes before its parser.
     let early = BEFORE_THE_PARSER.iter().any(|(early, _)| *early == sql);
     answers
         .iter()
@@ -404,7 +379,6 @@ async fn each_statement_needs_a_right_over_grpc() {
             wrong.extend(problems(&user, name, sql, harmless).await);
         }
     }
-    // An administrator of a tenant who may do everything there.
     let boss = server.login(Some("acme"), "boss");
     for (sql, who) in every_statement() {
         if who == For::Server {
@@ -423,7 +397,6 @@ async fn each_statement_needs_a_right_over_grpc() {
     );
 }
 
-/// Without a policy the roles decide, and the role `read` changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_read_role_changes_nothing_without_policies() {
     let server = Server::start(false).await;
@@ -447,7 +420,6 @@ async fn the_read_role_changes_nothing_without_policies() {
             before = after;
         }
     }
-    // The queue's commands, by what they need.
     for sql in [
         "QUEUE PEEK jobs",
         "QUEUE LEN jobs",
@@ -482,7 +454,6 @@ async fn the_read_role_changes_nothing_without_policies() {
     );
 }
 
-/// The number of a prepared statement works for the user who prepared it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prepared_statement_belongs_to_the_user_who_prepared_it() {
     let server = Server::start(false).await;
@@ -512,7 +483,6 @@ async fn a_prepared_statement_belongs_to_the_user_who_prepared_it() {
         assert_eq!(refused.code(), tonic::Code::NotFound, "{name}: {refused}");
         assert!(!refused.message().contains("marked"), "{name}: {refused}");
     }
-    // Also with a new login, and after the server planned it again.
     root.query("CREATE TABLE another (id INT)")
         .await
         .expect("table");
@@ -521,7 +491,6 @@ async fn a_prepared_statement_belongs_to_the_user_who_prepared_it() {
     }
 }
 
-/// The collections of [`no_statement_tells_about_hidden_rows`], without rows.
 const COLLECTIONS: &[&str] = &[
     "CREATE TABLE kept (id INT, note TEXT, spot GEOPOINT, org TEXT)",
     "CREATE INDEX kept_id ON kept (id)",
@@ -547,7 +516,6 @@ const ROWS: &[&str] = &[
     "QUEUE READ jobs GROUP workers CONSUMER c COUNT 1",
 ];
 
-/// Policies that hide every row from everybody.
 const HIDDEN_BY_POLICY: &[&str] = &[
     "CREATE POLICY own ON kept USING (note = 'nobody')",
     "CREATE POLICY own ON DOCUMENTS OF papers USING (note = 'nobody')",
@@ -562,7 +530,6 @@ const HIDDEN_BY_POLICY: &[&str] = &[
     "ALTER TABLE jobs ENABLE ROW LEVEL SECURITY",
 ];
 
-/// Every row belongs to the tenant `acme`.
 const HIDDEN_BY_TENANT: &[&str] = &[
     "ALTER TABLE kept ENABLE TENANCY ON (org)",
     "ALTER TABLE papers ENABLE TENANCY ON (org)",
@@ -575,9 +542,6 @@ const HIDDEN_BY_TENANT: &[&str] = &[
     "ALTER TABLE jobs ENABLE ROW LEVEL SECURITY",
 ];
 
-/// Statements that answer the same with and without rows. Any other one that
-/// does so has nothing to hide here, and then this test proves nothing for it:
-/// give it a row above.
 const SAY_NOTHING_ABOUT_ROWS: &[&str] = &[
     "SELECT 1",
     "SHOW CONFIG",
@@ -585,10 +549,8 @@ const SAY_NOTHING_ABOUT_ROWS: &[&str] = &[
     "SHOW TENANT",
     "SHOW FUNCTIONS",
     "SHOW RANKINGS",
-    // The nodes of `web` go round in a circle, for `GRAPH CYCLES`.
     "GRAPH TOPOLOGICAL_SORT",
     "PATH FROM host('a') TO host('b')",
-    // Their collections are not there, and have no row policies.
     "KV GET cache.key",
     "VAULT GET safe.key",
     "HISTORY VAULT safe.key",
@@ -599,16 +561,12 @@ const SAY_NOTHING_ABOUT_ROWS: &[&str] = &[
     "LIST CONFIG app",
 ];
 
-/// They tell the size of a collection in bytes, which every reader of the
-/// collection may know.
 const LISTS_WITH_SIZES: &[&str] = &["SHOW TABLES", "SHOW STATS", "SHOW INDEXES", "SHOW POLICIES"];
 
-/// Without what differs from one run to the next.
 fn steady(answer: &Answer) -> Answer {
     fn clean(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::Object(fields) => {
-                // `SHOW CONFIG` has two values of the running server.
                 let changes = ["system.available_memory_bytes", "system.started_at"];
                 let key = fields.get("key").and_then(|key| key.as_str());
                 if key.is_some_and(|key| changes.contains(&key)) {
@@ -618,8 +576,6 @@ fn steady(answer: &Answer) -> Answer {
                     let changes = ["_ms", "_us", "_ns", "_at", "time", "duration", "lsn"];
                     !changes.iter().any(|part| name.contains(part))
                 });
-                // Array elements are sorted by their JSON text. Canonicalize
-                // object keys first, even when serde_json preserves input order.
                 fields.sort_keys();
                 fields.values_mut().for_each(clean);
             }
@@ -651,8 +607,6 @@ fn steady_compares_json_content_independently_of_key_order() {
     );
 }
 
-/// A user who may read every collection gets the answers of empty collections
-/// when no row is theirs.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_statement_tells_about_hidden_rows() {
     let mut wrong = Vec::new();
@@ -728,7 +682,6 @@ async fn no_statement_tells_about_hidden_rows() {
     );
 }
 
-/// The answer to every statement of a user. `row` is the number of a row.
 async fn ask_all(user: &User, row: &str) -> Vec<(&'static str, Answer)> {
     let mut answers = Vec::new();
     for (sql, who) in every_statement() {
@@ -736,8 +689,6 @@ async fn ask_all(user: &User, row: &str) -> Vec<(&'static str, Answer)> {
             sql.split(' ').next(),
             Some("ASK" | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE")
         );
-        // A `WATCH` waits, `EXPLAIN ANALYZE` measures, and `EXPLAIN ALTER`
-        // names columns in any order.
         if who == For::Server
             || of_the_session
             || sql.contains("WATCH")

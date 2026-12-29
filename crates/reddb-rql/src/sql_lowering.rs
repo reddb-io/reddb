@@ -8,8 +8,6 @@ use reddb_types::vector_metadata::MetadataFilter;
 
 pub const PARAMETER_PROJECTION_PREFIX: &str = "__user_param_projection__:";
 
-// A trailing argument carried by the compatibility AST. Keeping the predicate
-// as an Expr retains ordinary parameter binding and column authorization.
 pub const AGGREGATE_FILTER: &str = "__AGG_FILTER";
 pub const ARRAY_AGG_DISTINCT: &str = "__ARRAY_AGG_DISTINCT";
 const ARRAY_AGG_ORDERS: [[&str; 2]; 2] = [
@@ -56,7 +54,6 @@ pub fn aggregate_filter_projection(args: &[Projection]) -> Option<(&[Projection]
     Some((inputs, condition_projection_expr(condition)?))
 }
 
-/// SUM(DISTINCT) retains its typed input through legacy projection lowering.
 pub fn sum_distinct_input(projection: &Projection) -> Option<&Expr> {
     let Projection::Function(name, args) = projection else {
         return None;
@@ -132,8 +129,6 @@ pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Pro
         || is_sql_json_function(name)
         || is_sql_temporal_function(name)
     {
-        // These functions need empty and numeric-looking text to stay text,
-        // and their arguments can contain ordinary SQL expressions.
         return Some(
             args.iter()
                 .map(|arg| {
@@ -165,9 +160,6 @@ pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Pro
         .collect()
 }
 
-/// Recursively check whether `expr` contains any `Expr::Parameter` node.
-/// Used by the INSERT parser to know when to defer literal folding to
-/// the user_params binder.
 pub fn expr_contains_parameter(expr: &Expr) -> bool {
     match expr {
         Expr::Parameter { .. } => true,
@@ -298,8 +290,6 @@ pub fn expr_to_projection(expr: &Expr) -> Option<Projection> {
     }
 }
 
-/// Recognize the conditional maximum used to project an existence flag.
-/// Its inputs are always 0 or 1, including when the condition is NULL.
 pub(crate) fn conditional_max_condition(expr: &Expr) -> Option<&Expr> {
     let Expr::BinaryOp {
         op: BinOp::Gt,
@@ -357,8 +347,6 @@ pub fn select_item_to_projection(item: &SelectItem) -> Option<Projection> {
         SelectItem::Wildcard => Some(Projection::All),
         SelectItem::Expr { expr, alias } => {
             if let Some(condition) = conditional_max_condition(expr) {
-                // MAX over false/true is equivalent to the final > 0 comparison,
-                // and retains the existing MAX result of NULL on empty input.
                 let flag = Expr::Case {
                     branches: vec![(condition.clone(), Expr::lit(Value::Boolean(true)))],
                     else_: Some(Box::new(Expr::lit(Value::Boolean(false)))),
@@ -373,14 +361,6 @@ pub fn select_item_to_projection(item: &SelectItem) -> Option<Projection> {
                 ));
             }
             let projection = expr_to_projection(expr)?;
-            // Attach ONLY an explicit alias here. The previous
-            // `.or_else(|| Some(render_expr_label(expr)))` synthesized an implicit
-            // output label from the expression text and baked it into the legacy
-            // Projection — mangling function names (`CAST` → `CAST:CAST(.. AS ..)`),
-            // wrapping bare columns in a redundant `Alias(name, name)`, and thereby
-            // breaking render→parse→render idempotency. The default output-column
-            // label for an un-aliased projection is derived at render time from the
-            // SelectItem (which keeps `alias: None`), not from this lowering.
             Some(attach_projection_alias(projection, alias.clone()))
         }
     }
@@ -388,7 +368,6 @@ pub fn select_item_to_projection(item: &SelectItem) -> Option<Projection> {
 
 pub fn effective_table_projections(query: &TableQuery) -> Vec<Projection> {
     if !query.select_items.is_empty() {
-        // Group bindings compare qualified field identities before reading a row.
         if !query.group_by.is_empty() || !query.group_by_exprs.is_empty() {
             return query
                 .select_items
@@ -400,7 +379,6 @@ pub fn effective_table_projections(query: &TableQuery) -> Vec<Projection> {
             .select_items
             .iter()
             .filter_map(|item| {
-                // Ordinary row slots are keyed by the bare column name.
                 if let SelectItem::Expr {
                     expr:
                         Expr::Column {
@@ -433,7 +411,7 @@ pub fn effective_table_filter(query: &TableQuery) -> Option<Filter> {
         .filter
         .clone()
         .or_else(|| query.where_expr.as_ref().map(expr_to_filter))
-        .map(|f| f.optimize()) // OR-of-Eq → In; AND/OR flatten; constant fold
+        .map(|f| f.optimize())
 }
 
 pub fn effective_table_group_by_exprs(query: &TableQuery) -> Vec<Expr> {
@@ -473,7 +451,6 @@ pub fn is_insert_current_timestamp(expr: &Expr) -> bool {
         if args.is_empty() && (name.eq_ignore_ascii_case("CURRENT_TIMESTAMP") || name.eq_ignore_ascii_case("NOW")))
 }
 
-/// The expression tree retains the clock until the executor has a transaction.
 pub fn fold_insert_template_value(expr: Expr) -> Result<Value, String> {
     if is_insert_current_timestamp(&expr) {
         Ok(Value::Null)
@@ -833,17 +810,6 @@ pub fn expr_to_filter(expr: &Expr) -> Filter {
             op: CompareOp::Eq,
             rhs: Expr::lit(Value::Boolean(true)),
         },
-        // Reverse-lower the string-predicate FunctionCall forms emitted by
-        // `filter_to_expr` (`LIKE`, `STARTS_WITH`, `ENDS_WITH`, `CONTAINS`)
-        // back to the typed `Filter` variants. The runtime filter
-        // evaluators (`runtime::join_filter`, virtual `red.*` reads) only
-        // understand the typed variants; without this round-trip step a
-        // `WHERE path STARTS WITH 'infra'` clause survives the parser as
-        // `Filter::StartsWith` but is reduced to a `where_expr`-only
-        // `FunctionCall` after subquery resolution clears `table.filter`,
-        // and `effective_table_filter` would then fall through to a
-        // generic `CompareExpr(FunctionCall, =, true)` that no virtual
-        // table can evaluate. Refs #785.
         Expr::FunctionCall { name, args, .. } => string_predicate_from_function_call(name, args)
             .unwrap_or_else(|| Filter::CompareExpr {
                 lhs: expr.clone(),
@@ -928,8 +894,6 @@ pub(crate) fn strict_boolean_predicate(operand: Expr) -> Filter {
     }
 }
 
-/// A strict boolean predicate encoded as a comparison so it survives
-/// both the Filter and Expr query representations without implicit coercion.
 pub fn boolean_column_test(filter: &Filter) -> Option<(&Expr, bool)> {
     let Filter::CompareExpr {
         lhs,
@@ -1120,8 +1084,6 @@ pub fn filter_to_expr(filter: &Filter) -> Expr {
 
 pub fn projection_from_literal(value: &Value) -> Option<Projection> {
     match value {
-        // Scalar subqueries return typed encrypted values. Carry the literal
-        // in the existing expression payload instead of rendering it as text.
         Value::Secret(_) => Some(Projection::Function(
             "__SECRET_LITERAL".into(),
             vec![case_condition_projection(Expr::lit(value.clone()))],
@@ -1194,11 +1156,6 @@ pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
                     .collect::<Result<Vec<_>, _>>()?;
                 return reddb_types::cron::construct(&arguments);
             }
-            // ADR 0067 (#1721): `JSON_PARSE('{…}')` is the sanctioned escape
-            // hatch for writing JSON from a runtime string. Fold a literal
-            // string argument to a `Value::Json` here so it is accepted in
-            // INSERT VALUES positions, using the same parse+canonicalize
-            // pipeline as an inline JSON literal.
             if name.eq_ignore_ascii_case("JSON_PARSE") && args.len() == 1 {
                 let raw = match fold_expr_to_value(args.into_iter().next().unwrap())? {
                     Value::Text(text) => text,
@@ -1259,9 +1216,6 @@ pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
     }
 }
 
-/// [`fold_expr_to_value`] for a caller that only asks whether `expr` is a
-/// constant. The error of the other one prints the whole expression, which
-/// costs more than the rest of a one-row `UPDATE t SET n = n + 1`.
 pub fn constant_value(expr: &Expr) -> Option<Value> {
     match expr {
         Expr::Literal { value, .. } => Some(value.clone()),
@@ -1272,7 +1226,6 @@ pub fn constant_value(expr: &Expr) -> Option<Value> {
     }
 }
 
-/// Why the constant of a `CAST` can't have the type. `None` for everything else.
 pub fn failed_constant_cast(expr: &Expr) -> Option<String> {
     let Expr::Cast { inner, .. } = expr else {
         return None;
@@ -1289,7 +1242,6 @@ fn cast_constant(value: Value, target: DataType) -> Result<Value, String> {
     let number = match (&value, target) {
         (Value::Null, _) => return Ok(Value::Null),
         (Value::Array(_), DT::Vector) => None,
-        // These need the column: its variants, its key, the type of its items.
         (
             Value::Secret(_)
             | Value::Password(_)
@@ -1315,7 +1267,6 @@ fn cast_constant(value: Value, target: DataType) -> Result<Value, String> {
         }
         (Value::Integer(n), DT::Boolean) => return Ok(Value::Boolean(*n != 0)),
         (Value::Boolean(yes), _) if whole => Some(Value::Integer(i64::from(*yes))),
-        // Cut off the fraction. The text of the number has no exponent.
         (Value::Float(number), _) if whole => Some(Value::text(format!("{:.0}", number.trunc()))),
         _ => None,
     };
@@ -1331,7 +1282,6 @@ fn projection_binop_name(op: BinOp) -> &'static str {
         BinOp::Mul => "MUL",
         BinOp::Div => "DIV",
         BinOp::Mod => "MOD",
-        // The operator propagates NULL. The variadic CONCAT function skips it.
         BinOp::Concat => "||",
         BinOp::Eq
         | BinOp::Ne
@@ -1348,9 +1298,6 @@ fn projection_binop_name(op: BinOp) -> &'static str {
     }
 }
 
-// SQL-text label rendering for projection expressions. Retained verbatim from
-// the pre-move module (no live caller today); kept for the upcoming Fase 2
-// projection-aliasing work rather than dropped during the byte-faithful move.
 #[allow(dead_code)]
 pub fn render_expr_label(expr: &Expr) -> String {
     render_expr_label_prec(expr, 0)
@@ -1628,10 +1575,6 @@ pub(crate) fn render_projection_literal(value: &Value) -> String {
         Value::Text(v) => v.to_string(),
         Value::Boolean(true) => "true".to_string(),
         Value::Boolean(false) => "false".to_string(),
-        // Composite values (arrays, vectors, blobs) would lose fidelity
-        // going through `Display` — `Vec<Value>` turns into
-        // "<vector dim=N>". Use a JSON sentinel so the reader in
-        // `eval_projection_value` can round-trip the exact Value.
         Value::Array(_) | Value::Vector(_) | Value::Json(_) | Value::Blob(_) => {
             format!("@RL:{}", serialize_value_json(value))
         }
@@ -1640,7 +1583,6 @@ pub(crate) fn render_projection_literal(value: &Value) -> String {
 }
 
 fn serialize_value_json(value: &Value) -> String {
-    // Uses `crate::serde_json` which is already a workspace dep.
     match value {
         Value::Array(items) => {
             let mut out = String::from("[");
@@ -1689,12 +1631,6 @@ fn try_specialized_compare_filter(lhs: &Expr, op: BinOp, rhs: &Expr) -> Option<F
             Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("LIKE") => {
                 return string_predicate_from_function_call(name, args);
             }
-            // Parameterized `col BETWEEN $1 AND $2` and `col IN ($1, $2)` are
-            // carried through the parser as `CompareExpr(Expr::Between / InList, =, TRUE)`
-            // so `filter_to_expr` emits `BinaryOp(Eq, Expr::Between / InList, TRUE)`.
-            // Once parameter binding substitutes concrete non-null literals, unwrap
-            // back to typed `Filter::Between` / `Filter::In` / `Filter::IsNull` so
-            // B-Tree, composite, Hash-IN, and compiled entity filters all fire.
             Expr::Between {
                 target,
                 low,
@@ -1784,7 +1720,6 @@ fn flipped_compare_op(op: CompareOp) -> CompareOp {
 fn literal_expr_value(expr: &Expr) -> Option<Value> {
     match expr {
         Expr::Literal { value, .. } => Some(value.clone()),
-        // `IN (-5)` is a list of values like `IN (5)`.
         Expr::UnaryOp {
             op: UnaryOp::Neg,
             operand,

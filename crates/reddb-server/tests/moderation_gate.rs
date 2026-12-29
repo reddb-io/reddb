@@ -1,22 +1,3 @@
-//! #1274 — synchronous moderation gate + quarantine + tombstone, end-to-end
-//! (PRD #1267, ADR 0057).
-//!
-//! A collection that declares a `MODERATE (... sync = true)` policy over
-//! declared text fields gets:
-//!   * a **synchronous pre-commit gate**: a reject fails the write (no row
-//!     persists); a provider-down outcome either quarantines the row
-//!     (fail-open default) or blocks the write (fail-closed opt-in);
-//!   * **read-path hiding**: quarantine-pending and rejected-tombstone rows
-//!     are excluded from normal SELECT/scan reads;
-//!   * **async re-moderation** over the CDC enrichment lane: a quarantined
-//!     row that re-moderates clean becomes visible, and one that
-//!     re-moderates to a reject is tombstoned (hidden, retained for audit)
-//!     or hard-deleted when the policy opts in.
-//!
-//! These tests install a deterministic mock moderation provider (no model
-//! download, no network) whose verdict is a pure function of the screened
-//! text plus a process-global "provider down" switch the test flips.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -28,17 +9,10 @@ use reddb_server::runtime::ai::moderation::{
 };
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
-/// Sentinel substring: any screened text containing it is rejected by the
-/// mock provider. Lets a single backend cover allow and reject in one test.
 const TOXIC_MARKER: &str = "TOXIC";
 
-/// Process-global switch: while true the mock reports the provider as down
-/// so the degraded-mode (quarantine / fail-closed) paths are exercised.
 static PROVIDER_DOWN: AtomicBool = AtomicBool::new(false);
 
-/// Deterministic mock moderation provider. Rejects text containing
-/// [`TOXIC_MARKER`], reports the provider down while [`PROVIDER_DOWN`] is
-/// set, and otherwise allows.
 struct MockModerationProvider;
 
 impl LocalModerationBackend for MockModerationProvider {
@@ -60,10 +34,6 @@ impl LocalModerationBackend for MockModerationProvider {
     }
 }
 
-/// The mock backend and [`PROVIDER_DOWN`] are process-global, so the tests
-/// in this file (run in parallel threads of one binary) must not interleave
-/// their provider-down toggling. Each test holds this guard for its whole
-/// body, serialising them.
 fn test_guard() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -71,9 +41,6 @@ fn test_guard() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Acquire the serialising guard, reset the provider-down switch, and
-/// install the mock backend. The returned guard must be held for the whole
-/// test body.
 #[must_use]
 fn install_mock() -> MutexGuard<'static, ()> {
     let guard = test_guard();
@@ -99,21 +66,16 @@ fn create_moderated_table(rt: &RedDBRuntime, name: &str, extra: &str) {
     .unwrap_or_else(|e| panic!("create {name}: {e}"));
 }
 
-/// Acceptance: a reject fails the write — the row never persists (normal
-/// path, provider up).
 #[test]
 fn reject_blocks_write() {
     let _guard = install_mock();
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     create_moderated_table(&rt, "posts", "");
 
-    // Clean content commits and is visible.
     rt.execute_query("INSERT INTO posts (id, body) VALUES (1, 'a friendly hello')")
         .expect("clean insert commits");
     assert_eq!(row_count(&rt, "SELECT * FROM posts"), 1);
 
-    // Toxic content is rejected at the synchronous gate: the write errors
-    // and the row never persists.
     let err = rt
         .execute_query(&format!(
             "INSERT INTO posts (id, body) VALUES (2, 'this is {TOXIC_MARKER} content')"
@@ -124,7 +86,6 @@ fn reject_blocks_write() {
         "reject error should mention moderation: {err}"
     );
 
-    // Still exactly one row — the rejected write left nothing behind.
     assert_eq!(
         row_count(&rt, "SELECT * FROM posts"),
         1,
@@ -132,29 +93,22 @@ fn reject_blocks_write() {
     );
 }
 
-/// Acceptance: provider-down default = fail-open + quarantine. The row
-/// commits but is excluded from all normal reads, then is re-moderated
-/// asynchronously via the CDC enrichment consumer; a clean re-moderation
-/// makes it visible.
 #[test]
 fn provider_down_quarantine_then_clear_on_remoderation() {
     let _guard = install_mock();
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    create_moderated_table(&rt, "msgs", ""); // degraded defaults to open
+    create_moderated_table(&rt, "msgs", "");
 
-    // Provider is down at write time → fail-open quarantine.
     PROVIDER_DOWN.store(true, Ordering::SeqCst);
     rt.execute_query("INSERT INTO msgs (id, body) VALUES (1, 'benign while provider down')")
         .expect("quarantined insert still commits");
 
-    // Excluded from all normal reads while quarantine-pending.
     assert_eq!(
         row_count(&rt, "SELECT * FROM msgs"),
         0,
         "quarantine-pending row must be hidden from normal reads"
     );
 
-    // The ordinary mutation API cannot stand in for the review worker.
     use reddb_server::application::entity::{DeleteEntityInput, PatchEntityInput};
     use reddb_server::application::ports::RuntimeEntityPort;
     let store = rt.db().store();
@@ -174,7 +128,6 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
         patch(r#"{"fields":{"body":"changed"}}"#),
         Err(reddb_server::RedDBError::NotFound(_))
     ));
-    // Refused for every row, so the answer does not tell that this one waits.
     let error = patch(r#"{"fields":{"__moderation_status":""}}"#).err();
     let error = error.expect("the mark is refused").to_string();
     assert!(error.contains("reserved system field"), "{error}");
@@ -186,7 +139,6 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
         .unwrap();
     assert!(!deleted.deleted);
 
-    // Provider recovers; CDC re-moderation runs and clears the quarantine.
     PROVIDER_DOWN.store(false, Ordering::SeqCst);
     let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
         max_attempts: 1,
@@ -201,7 +153,6 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
     );
     assert_eq!(consumer.pending_len(), 0);
 
-    // Re-moderated clean → now visible.
     assert_eq!(
         row_count(&rt, "SELECT * FROM msgs"),
         1,
@@ -209,22 +160,16 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
     );
 
     assert!(rt.get_collection_entity("msgs", id).unwrap().is_some());
-    // Re-ticking must not re-enqueue the now-cleared row (the clear write-
-    // back touches only the reserved marker, never a declared field).
     let again = consumer.tick(&rt, 2_000).expect("second tick");
     assert_eq!(again.ingested, 0, "cleared row must not re-enqueue");
 }
 
-/// Acceptance: a quarantined row that re-moderates to reject is tombstoned
-/// + hidden by default (retained for audit/appeal).
 #[test]
 fn quarantine_then_remoderation_reject_tombstones() {
     let _guard = install_mock();
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    create_moderated_table(&rt, "notes", ""); // degraded=open, hard_delete=false
+    create_moderated_table(&rt, "notes", "");
 
-    // Toxic content, but provider is down → fail-open quarantine (the gate
-    // could not screen it yet).
     PROVIDER_DOWN.store(true, Ordering::SeqCst);
     rt.execute_query(&format!(
         "INSERT INTO notes (id, body) VALUES (1, 'sneaky {TOXIC_MARKER} note')"
@@ -236,8 +181,6 @@ fn quarantine_then_remoderation_reject_tombstones() {
         "quarantine-pending row hidden"
     );
 
-    // Provider recovers; re-moderation now sees the toxic content and
-    // rejects → the row is tombstoned (hidden, retained).
     PROVIDER_DOWN.store(false, Ordering::SeqCst);
     let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
         max_attempts: 1,
@@ -251,7 +194,6 @@ fn quarantine_then_remoderation_reject_tombstones() {
         consumer.dead_letters()
     );
 
-    // Rejected-tombstone row stays hidden from normal reads.
     assert_eq!(
         row_count(&rt, "SELECT * FROM notes"),
         0,
@@ -268,13 +210,10 @@ fn quarantine_then_remoderation_reject_tombstones() {
             .get_field("__moderation_status"),
         Some(&reddb_types::Value::text("rejected"))
     );
-    // Re-ticking must not re-enqueue the tombstoned row.
     let again = consumer.tick(&rt, 2_000).expect("second tick");
     assert_eq!(again.ingested, 0, "tombstoned row must not re-enqueue");
 }
 
-/// Acceptance: per-collection opt-in hard-delete. A quarantined row that
-/// re-moderates to reject under `hard_delete = true` is removed entirely.
 #[test]
 fn quarantine_reject_hard_delete_removes_row() {
     let _guard = install_mock();
@@ -299,7 +238,6 @@ fn quarantine_reject_hard_delete_removes_row() {
         consumer.dead_letters()
     );
 
-    // Hard-deleted → hidden, and a second tick finds nothing to do.
     assert_eq!(row_count(&rt, "SELECT * FROM ephemeral"), 0);
     let ephemeral = rt.db().store().get_collection("ephemeral").unwrap();
     assert_eq!(ephemeral.count(), 0, "hard delete must remove the row");
@@ -307,8 +245,6 @@ fn quarantine_reject_hard_delete_removes_row() {
     assert_eq!(again.ingested, 0);
 }
 
-/// Acceptance: per-collection opt-in fail-closed. Provider-down blocks the
-/// write instead of quarantining it.
 #[test]
 fn fail_closed_blocks_write_when_provider_down() {
     let _guard = install_mock();
@@ -325,7 +261,6 @@ fn fail_closed_blocks_write_when_provider_down() {
         "fail-closed error should explain the block: {err}"
     );
 
-    // Nothing persisted, and nothing to re-moderate.
     PROVIDER_DOWN.store(false, Ordering::SeqCst);
     assert_eq!(
         row_count(&rt, "SELECT * FROM strict"),
@@ -336,14 +271,11 @@ fn fail_closed_blocks_write_when_provider_down() {
     let stats = consumer.tick(&rt, 1_000).expect("tick");
     assert_eq!(stats.ingested, 0, "no quarantined row exists to ingest");
 
-    // Sanity: with the provider up, the same write commits and is visible.
     rt.execute_query("INSERT INTO strict (id, body) VALUES (2, 'now it is fine')")
         .expect("provider-up write commits");
     assert_eq!(row_count(&rt, "SELECT * FROM strict"), 1);
 }
 
-/// The EnrichmentKind::Moderate variant is what the CDC lane queues for
-/// quarantined rows; guard that the public surface exposes it.
 #[test]
 fn moderate_enrichment_kind_is_public() {
     let kind = EnrichmentKind::Moderate;

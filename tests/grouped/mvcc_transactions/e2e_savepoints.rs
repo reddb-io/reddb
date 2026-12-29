@@ -1,9 +1,3 @@
-//! Savepoints end-to-end tests (T5 / PG gap item #8a).
-//!
-//! Exercises SAVEPOINT / RELEASE / ROLLBACK TO across one embedded
-//! connection. Savepoint state lives on `tx_contexts[conn_id]`, so
-//! each test pins a deterministic connection id for the duration.
-
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -144,9 +138,7 @@ fn nested_savepoints_release_pops_inner() {
     exec(&rt, "INSERT INTO sp_nested (id) VALUES (1)");
     exec(&rt, "SAVEPOINT b");
     exec(&rt, "INSERT INTO sp_nested (id) VALUES (2)");
-    // RELEASE a also pops b (PG semantics — nested released together).
     exec(&rt, "RELEASE SAVEPOINT a");
-    // b must no longer be addressable.
     let err =
         try_exec(&rt, "ROLLBACK TO SAVEPOINT b").expect_err("b should be gone after release a");
     assert!(
@@ -194,7 +186,6 @@ fn rollback_to_outer_savepoint_drops_inner_nested() {
 fn savepoint_outside_transaction_is_noop() {
     let rt = rt();
     set_current_connection_id(1005);
-    // Should not error; runtime treats it as a no-op.
     exec(&rt, "SAVEPOINT orphan");
     exec(&rt, "RELEASE SAVEPOINT orphan");
     clear_current_connection_id();

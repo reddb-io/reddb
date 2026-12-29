@@ -1,4 +1,3 @@
-//! Private resident reconstruction using the canonical native snapshot semantics.
 #![deny(
     clippy::unwrap_used,
     clippy::too_many_lines,
@@ -14,8 +13,6 @@ use super::snapshot::{visit_snapshot, SnapshotVisitor};
 use std::collections::{HashMap, HashSet};
 
 impl ResidentStore {
-    /// Graph records hidden by a checkpoint projection cannot be referenced
-    /// by another persisted entity or by the persisted cross-reference index.
     pub fn snapshot_excluded_graph_ids(
         &self,
         pending_versions: &HashSet<EntityId>,
@@ -25,9 +22,6 @@ impl ResidentStore {
             .expect("resident projection does not read pages")
     }
 
-    /// The collections with a record this projection persists that references
-    /// one of the `hidden` graph records it does not: the only collections
-    /// whose references it has to filter.
     pub fn collections_referencing_excluded(
         &self,
         hidden: &HashSet<EntityId>,
@@ -77,16 +71,12 @@ impl ResidentStore {
             if include_backing && manager.has_backing() {
                 manager.try_for_each_physical_with_metadata(|entity, _| visit(entity))?;
             } else {
-                // Checkpoints ask with the writers held, and any open
-                // transaction gets here: do not visit every row of every table.
                 manager.for_each_entity_near_graph(visit);
             }
         }
         Ok(hidden)
     }
 
-    /// Return a complete recovery target only after decoding succeeds. Hosts
-    /// retain format upgrades, writer fencing and durable publication policy.
     pub fn from_snapshot(
         bytes: &[u8],
         manager_config: &ManagerConfig,
@@ -312,8 +302,6 @@ impl ResidentStore {
         let kind = RefType::from_byte(cross_ref.ref_type);
         let target_collection =
             super::system_collection_names::canonical_or_self(&cross_ref.target_collection);
-        // The dump also lists references stored on individual entities. Only skip
-        // replay when restoring that same source has already indexed this link.
         let source_collection = match self.get_any(source) {
             Some((name, entity)) => {
                 if auto_index_refs
@@ -345,10 +333,6 @@ impl ResidentStore {
 }
 
 impl ResidentStore {
-    /// Serialize the native committed snapshot projection. The host holds its
-    /// publication fence and supplies pending/aborted xid exclusions. The
-    /// format-publication hook retains the native position before the footer,
-    /// while collection/reference read guards still protect the captured image.
     pub fn snapshot_bytes(
         &self,
         pending_versions: &HashSet<EntityId>,
@@ -363,8 +347,7 @@ impl ResidentStore {
         )
     }
 
-    /// Resolve optional compression once per collection, before scanning rows.
-    #[allow(clippy::cast_possible_truncation)] // Preserve native count encoding.
+    #[allow(clippy::cast_possible_truncation)]
     pub fn snapshot_bytes_with_compression(
         &self,
         pending_versions: &HashSet<EntityId>,
@@ -381,8 +364,6 @@ impl ResidentStore {
         .expect("resident snapshots have no fallible page reads")
     }
 
-    /// Hosts with disk-backed collections must propagate read errors before
-    /// publishing the snapshot or changing its advertised format.
     #[allow(clippy::cast_possible_truncation)]
     pub fn try_snapshot_bytes_with_compression(
         &self,
@@ -400,7 +381,6 @@ impl ResidentStore {
         )
     }
 
-    /// Include optional snapshot-only metadata without mutating the live WAL catalog.
     #[allow(clippy::cast_possible_truncation)]
     pub fn try_snapshot_bytes_with_aux(
         &self,
@@ -414,13 +394,10 @@ impl ResidentStore {
         let hidden_graph_ids =
             self.try_excluded_graph_ids(pending_versions, excluded_xids, true)?;
 
-        // Version 9 includes explicit table-row logical identity plus MVCC
-        // xmin/xmax alongside the V7 metadata envelope.
         buf.extend_from_slice(&reddb_file::encode_native_store_header(
             reddb_file::STORE_VERSION_CURRENT,
         ));
 
-        // Get all collections
         let collections = self.collections.read();
         reddb_file::encode_native_dump_count(&mut buf, collections.len() as u32);
 
@@ -433,7 +410,6 @@ impl ResidentStore {
             let name = super::system_collection_names::canonical_or_self(name);
             let signature = manager.verified_uuid();
             let dense_rows = select(name);
-            // Keep the first-use dictionary and record order stable across reconstruction.
             let mut names = reddb_file::native_store::SnapshotNamesWriter::default();
             let schema = manager.column_schema();
             let mut records = Vec::new();
@@ -494,7 +470,6 @@ impl ResidentStore {
             }
         }
 
-        // Write cross-references
         let cross_refs = self.cross_refs.read();
         let total_refs: usize = cross_refs
             .iter()
@@ -530,9 +505,6 @@ impl ResidentStore {
             }
         }
 
-        // V10+: trailing opaque auxiliary-metadata blob (collection contracts
-        // for the single-file artifact). Always written — empty when unused —
-        // so the read side can unconditionally expect it for V10 dumps.
         {
             let aux = self.aux_metadata.read();
             reddb_file::encode_native_dump_entity_record(&mut buf, auxiliary.unwrap_or(&aux));
@@ -583,7 +555,6 @@ mod tests {
         graph.insert(node(3, 5)).expect("committed node");
         graph.seal_current().expect("seal");
         graph.insert(node(4, OPEN)).expect("growing node");
-        // A collection may hold more than one model.
         rows.bulk_insert(vec![
             UnifiedEntity::table_row(EntityId::new(5), "rows", 5, vec![]),
             node(6, OPEN),
@@ -696,8 +667,6 @@ mod tests {
         let store = ResidentStore::new();
         let config = ManagerConfig::default();
 
-        // Non-alphabetical declared column order to verify direct columnar
-        // decoding eliminates post-load permutation.
         let declared = Arc::new(vec![
             "z_id".to_owned(),
             "a_grp".to_owned(),
@@ -707,8 +676,6 @@ mod tests {
         let bench = store.get_or_create_collection("bench", &config);
         bench.set_column_schema_if_empty((*declared).clone());
 
-        // Gapped ascending IDs (1..=30, 60..=90) exercise multi-run flat adoption
-        // plus high MVCC XIDs and per-entity TTL metadata.
         let ids: Vec<u64> = (1..=30).chain(60..=90).collect();
         for &id in &ids {
             let mut entity = UnifiedEntity::table_row(EntityId::new(id), "bench", id, vec![]);
@@ -735,7 +702,6 @@ mod tests {
             .set_metadata(EntityId::new(10), ttl_meta)
             .expect("ttl meta");
 
-        // Internal `red.*` collection must retain `row.named.is_some()`.
         let sys = store.get_or_create_collection("red.config", &config);
         let mut cfg_named = HashMap::new();
         cfg_named.insert("key".to_owned(), Value::text("k1"));
@@ -818,7 +784,6 @@ mod tests {
             restored_bench.metadata_expiry_deadline(EntityId::new(10)),
             Some(4_102_444_800_000)
         );
-        // Already aligned to declared column order -> O(1) 0-row compaction.
         assert_eq!(restored_bench.compact_recovered_rows(), 0);
         let col_schema = restored_bench.column_schema().expect("declared schema");
         assert_eq!(col_schema.as_slice(), declared.as_slice());
@@ -873,7 +838,6 @@ mod tests {
             "corrupted snapshot must fail validation"
         );
 
-        // Duplicate EntityId inside a batch must be rejected by restore_private_snapshot_batch.
         let dup_mgr = SegmentManager::with_config("dups", config);
         let e1 = UnifiedEntity::table_row(EntityId::new(42), "dups", 1, vec![Value::Integer(1)]);
         let e2 = UnifiedEntity::table_row(EntityId::new(42), "dups", 2, vec![Value::Integer(2)]);

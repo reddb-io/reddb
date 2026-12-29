@@ -49,7 +49,6 @@ fn check_reference_join(
                 reference("tenant:items".into(), max - 1),
                 reference(table.into(), max),
             ];
-            // Same name and ID across the colon and document namespaces must never match.
             if table == "lhs" {
                 keys[3] = if kind == "DOCREF" {
                     Value::VectorRef("tenant:items".into(), max)
@@ -57,7 +56,6 @@ fn check_reference_join(
                     Value::DocRef("tenant:items".into(), max)
                 };
             }
-            // Mixed persisted rows exercise the transition after a native bucket already exists.
             if mixed_side == Some(table) {
                 keys[1] = equivalent.clone();
             }

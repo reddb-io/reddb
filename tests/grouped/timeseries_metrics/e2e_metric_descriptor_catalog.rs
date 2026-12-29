@@ -77,13 +77,10 @@ fn alter_metric_descriptor_updates_role_and_persists() {
     );
     assert_eq!(updated.result.records.len(), 1);
     let row = &updated.result.records[0];
-    // Path and kind survive a role update unchanged.
     assert_eq!(text(row, "path"), "infra.api.latency");
     assert_eq!(text(row, "kind"), "histogram");
     assert_eq!(text(row, "role"), "sli");
 
-    // The update is durable through a checkpoint/reopen cycle —
-    // it landed in red.config like every other WAL-backed catalog write.
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
         &reopened,
@@ -113,8 +110,6 @@ fn alter_metric_descriptor_rejects_immutable_kind() {
         "expected error to surface the attempted value, got {err}"
     );
 
-    // TYPE is the alias the parser accepts on CREATE — make sure it is
-    // also rejected at ALTER time, not silently ignored.
     let err = rt
         .execute_query("ALTER METRIC infra.db.qps SET TYPE gauge")
         .expect_err("type change should fail")
@@ -124,7 +119,6 @@ fn alter_metric_descriptor_rejects_immutable_kind() {
         "expected SET TYPE to map onto the kind immutability rule, got {err}"
     );
 
-    // The descriptor still reads back unchanged.
     let row_count = exec(
         &rt,
         "SELECT kind FROM red.analytics.metrics WHERE path = 'infra.db.qps'",

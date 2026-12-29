@@ -49,7 +49,6 @@ fn failed_internal_slot_publication_blocks_wal_pruning_until_durable_retry() {
     primary.ack_replica_lsn("replica-a", 10, 8);
     assert_eq!(primary.retention_floor_lsn(), Some(8));
     {
-        // An independent ACK must never be swallowed by a user transaction.
         let _capture = StoreWalCaptureGuard::begin(None);
         primary.ack_replica_lsn("replica-a", 100, 80);
         assert!(primary.ensure_slot_metadata_durable().is_err());
@@ -189,11 +188,6 @@ fn logical_wal_spool_roundtrip_and_prune() {
     let _ = fs::remove_file(spool_path);
 }
 
-// Issue #991 — a logical record stamped with range identity and ownership
-// epoch must survive derivation through the logical-WAL spool: the primary
-// appends the encoded ChangeRecord, and a replica/recovery read decodes the
-// range authority unchanged. The binary v3 envelope carries the payload
-// opaquely, so no format bump is needed for the range metadata to flow.
 #[test]
 fn logical_wal_spool_preserves_range_authority() {
     let data_path = temp_data_path("logical_spool_range");
@@ -822,21 +816,18 @@ fn wal_buffer_bounded_eviction_binary_search_and_ram_coverage() {
     assert_eq!(buffer.oldest_lsn(), Some(3));
     assert_eq!(buffer.current_lsn(), 6);
 
-    // Caught-up replica (since_lsn = 2 -> next is 3 == oldest) is covered in RAM.
     let covered = buffer
         .read_since_shared_bounded_if_covered(2, 10, usize::MAX)
         .expect("since_lsn=2 must be covered when oldest=3");
     let lsns: Vec<u64> = covered.iter().map(|(lsn, _)| *lsn).collect();
     assert_eq!(lsns, vec![3, 4, 5, 6]);
 
-    // Mid-ring binary search lookup returns exact suffix.
     let mid = buffer
         .read_since_shared_bounded_if_covered(4, 10, usize::MAX)
         .expect("since_lsn=4 must be covered");
     let mid_lsns: Vec<u64> = mid.iter().map(|(lsn, _)| *lsn).collect();
     assert_eq!(mid_lsns, vec![5, 6]);
 
-    // Lagging replica (since_lsn = 1 -> needs LSN 2, evicted) must return None to trigger spool fallback.
     assert!(
         buffer
             .read_since_shared_bounded_if_covered(1, 10, usize::MAX)
@@ -856,21 +847,18 @@ fn logical_wal_spool_append_batch_is_idempotent_and_windows_safe_on_prune() {
         .collect();
     let refs: Vec<(u64, &[u8])> = owned.iter().map(|(l, b)| (*l, b.as_slice())).collect();
     spool.append_batch(&refs).expect("append batch 1..=32");
-    // Re-appending an overlapping batch must skip LSNs <= current_lsn cleanly.
     spool
         .append_batch(&refs[..16])
         .expect("idempotent overlapping batch");
     assert_eq!(spool.current_lsn(), 32);
     assert_eq!(spool.read_since(0, usize::MAX).expect("read").len(), 32);
 
-    // Pruning while the spool holds a cached writer handle must close it and succeed cleanly.
     spool.prune_through(20).expect("prune through 20");
     assert_eq!(spool.oldest_lsn().expect("oldest"), Some(21));
     let remaining = spool.read_since(0, usize::MAX).expect("read after prune");
     assert_eq!(remaining.len(), 12);
     assert_eq!(remaining[0].0, 21);
 
-    // Further appends after prune re-open the writer cleanly.
     spool
         .append_batch(&[(33, b"after-prune".as_slice())])
         .expect("append after prune");
@@ -897,13 +885,11 @@ fn a_part_of_a_record_is_removed_before_the_next_append() {
     ];
     let record = reddb_file::encode_logical_wal_v3(1, None, 2, 0, b"two").expect("record");
     for (name, append) in appends {
-        // The part can also be shorter than the first field of a record.
         for part in [2, 20, record.len() - 1] {
             let data_path = temp_data_path(&format!("spool_part_{name}_{part}"));
             let spool_path = LogicalWalSpool::path_for(&data_path);
             let spool = LogicalWalSpool::open(&data_path).expect("open spool");
             spool.append(1, b"first").expect("first record");
-            // The part that arrived, and a handle that makes the write fail.
             OpenOptions::new()
                 .append(true)
                 .open(&spool_path)
@@ -1007,13 +993,11 @@ fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
         .expect("append 3500 records");
     primary.ack_replica_lsn("r1", 3_500, 3_500);
 
-    // Fork pinned at LSN 1500 must cap pruning: 476 records could go, 3,024 would be written again.
     let blocked_by_fork = primary
         .maybe_prune_logical_wal_spool(&[1_500])
         .expect("prune check with fork");
     assert_eq!(blocked_by_fork, None);
 
-    // Without the fork pin, floor=3500 -> prunes through 3500-1024=2476.
     let pruned = primary
         .maybe_prune_logical_wal_spool(&[])
         .expect("prune check without fork");
@@ -1032,7 +1016,6 @@ fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
 }
 
-/// Writes one short record for each number, 512 with one call.
 fn append_short_records(primary: &PrimaryReplication, lsns: std::ops::RangeInclusive<u64>) {
     let (mut first, last) = (*lsns.start(), *lsns.end());
     while first <= last {
@@ -1045,8 +1028,6 @@ fn append_short_records(primary: &PrimaryReplication, lsns: std::ops::RangeInclu
     }
 }
 
-/// A replica comes back and confirms, and the log is long. Writers go on while
-/// the half that another confirmation has to wait for is copied (B-1097).
 #[test]
 fn writers_do_not_wait_for_the_cleanup_of_a_long_log() {
     use crate::storage::unified::UnifiedStore;
@@ -1098,14 +1079,10 @@ fn writers_do_not_wait_for_the_cleanup_of_a_long_log() {
         .into_iter()
         .map(|(lsn, _)| lsn)
         .eq(removable + 1..=last));
-    // Several hundred on any machine, and one or two if writers had to wait.
-    // The longest wait depends on the disk, so it is only printed.
     assert!(written >= 50, "{written} records in {took:?}");
 }
 
 thread_local! {
-    /// Runs in the cleanups of this thread as often as the number says, each
-    /// time after a copy and before the cleanup takes its locks.
     static KEPT_RECORDS_COPIED: std::cell::Cell<Option<(u32, fn(&PrimaryReplication))>> =
         const { std::cell::Cell::new(None) };
 }
@@ -1117,8 +1094,6 @@ pub(super) fn kept_records_copied(primary: &PrimaryReplication) {
     }
 }
 
-/// While a cleanup copies, a replica claims a position whose records aren't in
-/// the copy. This cleanup removes nothing then, and the next one works.
 #[test]
 fn a_cleanup_gives_up_when_a_replica_needs_more_than_was_copied() {
     let data_path = temp_data_path("cleanup_older_claim");
@@ -1142,7 +1117,6 @@ fn a_cleanup_gives_up_when_a_replica_needs_more_than_was_copied() {
     assert_eq!(removed, None);
     assert!(kept().into_iter().eq(1..=9_100));
 
-    // A second cleanup beside a running one does nothing, and it doesn't wait.
     primary.ack_replica_lsn("older", 9_100, 9_100);
     primary.ack_replica_lsn("fast", 9_100, 9_100);
     KEPT_RECORDS_COPIED.set(Some((1, |primary| {
@@ -1158,7 +1132,6 @@ fn a_cleanup_gives_up_when_a_replica_needs_more_than_was_copied() {
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
 }
 
-/// A small log stays as it is: a cleanup costs syncs and a stop of the writers.
 #[test]
 fn a_cleanup_waits_until_it_removes_enough() {
     let data_path = temp_data_path("cleanup_enough");
@@ -1169,7 +1142,6 @@ fn a_cleanup_waits_until_it_removes_enough() {
     let clean_up_at = |lsn: u64| {
         append_short_records(&primary, primary.current_logical_lsn() + 1..=lsn);
         primary.ack_replica_lsn("fast", lsn, lsn);
-        // The log segments have their own turn; that one is not looked at here.
         let due = primary.begin_due_log_cleanup(lsn)?;
         due.spool
             .then(|| primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup"))
@@ -1177,7 +1149,6 @@ fn a_cleanup_waits_until_it_removes_enough() {
     assert_eq!(clean_up_at(20_000), Some(None), "64 MB are not reached");
     primary.set_cleanup_min_bytes_for_test(6_000_000);
     assert_eq!(clean_up_at(20_100), None, "looked a moment ago");
-    // A record takes more than 300 bytes.
     assert_eq!(clean_up_at(24_000), Some(Some(24_000 - 1_024)));
     let (mut number, mut at) = (0, 24_000);
     while at < 124_000 {
@@ -1192,8 +1163,6 @@ fn a_cleanup_waits_until_it_removes_enough() {
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
 }
 
-/// A backup has archived everything, but a replica is far behind. The cleanup
-/// would write nearly the whole log again to remove a few records.
 #[test]
 fn a_cleanup_after_a_backup_waits_until_it_is_worth_it() {
     let data_path = temp_data_path("cleanup_archived");
@@ -1218,7 +1187,6 @@ fn a_cleanup_after_a_backup_waits_until_it_is_worth_it() {
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
 }
 
-/// Two backups run at once. The end of one doesn't release what the other needs.
 #[test]
 fn each_backup_holds_the_log_for_itself() {
     let primary = PrimaryReplication::new(None);
@@ -1233,9 +1201,6 @@ fn each_backup_holds_the_log_for_itself() {
     assert_eq!(primary.retention_floor_lsn(), None);
 }
 
-/// Too much to copy while writers wait was written meanwhile. The cleanup goes
-/// on with what it has. If that happens every time, it gives up, and the next
-/// one waits until the log is twice as long.
 #[test]
 fn a_cleanup_goes_on_when_the_writers_are_faster() {
     let data_path = temp_data_path("cleanup_fast_writers");
@@ -1284,8 +1249,6 @@ fn a_cleanup_goes_on_when_the_writers_are_faster() {
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
 }
 
-/// B-611: replica `late` catches up. `late` may never lose its place for being
-/// behind, and a cleanup must not write more than it removes.
 #[test]
 fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
     let data_path = temp_data_path("cleanup_late_replica");
@@ -1302,7 +1265,6 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
         .expect("append");
     primary.ack_replica_lsn("fast", 9_000, 9_000);
 
-    // 2,976 records could go, but 6,024 would have to be written again.
     primary.ack_replica_lsn("late", 4_000, 4_000);
     let pruned = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
     assert_eq!(pruned, None);
@@ -1325,7 +1287,6 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
     let spool = primary.logical_wal_spool.as_ref().expect("spool");
     assert_eq!(spool.oldest_lsn().expect("oldest"), Some(5_077));
 
-    // The turned down cleanup did not mark its segments as done.
     let due = primary.begin_due_log_cleanup(2 * segment_bytes);
     assert!(due.expect("a cleanup").segments);
 
@@ -1334,8 +1295,6 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
 }
 
-/// B-611: replica `lost` must be rebuilt. While it gets its snapshot, the
-/// primary keeps everything that follows the snapshot, also after a restart.
 #[test]
 fn a_cleanup_keeps_what_follows_the_snapshot_of_a_rebuilt_replica() {
     use crate::storage::unified::UnifiedStore;
@@ -1412,8 +1371,6 @@ fn b554_assert_both_files(primary: &PrimaryReplication, last: u64) {
     assert_eq!(written, expected);
 }
 
-/// B-554: both files only grow at their end. A record that is written after a
-/// failed batch leaves a gap that no repair can fill.
 #[test]
 fn nothing_is_written_after_a_failed_background_write_until_the_repair() {
     let directory = tempfile::tempdir().expect("fixture");
@@ -1423,8 +1380,6 @@ fn nothing_is_written_after_a_failed_background_write_until_the_repair() {
     primary.sync_durable_projections().unwrap();
     assert_eq!(primary.durable_projection_lsn(), 1);
     {
-        // The next batch arrives while the worker has one that the segment
-        // refuses.
         let _busy = primary.primary_replica_wal_lock.lock().unwrap();
         b554_send(&primary, &[2, 2]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1433,7 +1388,6 @@ fn nothing_is_written_after_a_failed_background_write_until_the_repair() {
     assert!(primary.sync_durable_projections().is_err());
     assert!(primary.needs_boot_projection_reconcile());
     assert!(primary.projection_failures_total() > 0);
-    // The error is reported once. A later sync must not count what is missing.
     primary.sync_durable_projections().unwrap();
     assert_eq!(primary.durable_projection_lsn(), 1);
     b554_assert_both_files(&primary, 1);
@@ -1453,8 +1407,6 @@ fn nothing_is_written_after_a_failed_background_write_until_the_repair() {
     b554_assert_both_files(&primary, 5);
 }
 
-/// B-866: the records are safe in the log, so a statement does not wait for
-/// the two files, with a connected replica or without one.
 #[test]
 fn a_statement_waits_for_the_files_only_when_much_is_waiting() {
     let directory = tempfile::tempdir().expect("fixture");
@@ -1484,8 +1436,6 @@ fn a_statement_waits_for_the_files_only_when_much_is_waiting() {
     assert_eq!(primary.projection_failures_total(), 0);
 }
 
-/// B-554: some records are written directly. Earlier ones can still wait for
-/// the background worker.
 #[test]
 fn a_direct_write_waits_for_the_records_in_the_background() {
     let directory = tempfile::tempdir().expect("fixture");
@@ -1504,7 +1454,6 @@ fn a_direct_write_waits_for_the_records_in_the_background() {
         drop(busy);
         direct.join().unwrap().unwrap();
     });
-    // Nothing waits any more, so the next direct write goes on at once.
     let waiting = || {
         primary
             .waiting_projections
@@ -1517,7 +1466,6 @@ fn a_direct_write_waits_for_the_records_in_the_background() {
     b554_assert_both_files(&primary, 5);
 }
 
-/// B-554: the outbox may forget a record only when both files have it.
 #[test]
 fn a_sync_does_not_count_records_that_still_wait_in_the_background() {
     let directory = tempfile::tempdir().expect("fixture");
@@ -1565,7 +1513,6 @@ fn only_a_few_snapshots_are_kept_and_those_in_use_stay() {
     assert!(!primary.has_room_for_snapshot());
     assert!(!pin("one-more"), "all copies are in use");
 
-    // The time counts from the last piece, not from the start of the copy.
     for _ in 0..3 {
         age("copy-1", 400);
         let piece = primary.read_pinned_snapshot_chunk("copy-1", "replica", 0, 1);

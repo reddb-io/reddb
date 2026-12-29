@@ -1,10 +1,3 @@
-//! Replication protocol payload contracts.
-//!
-//! These structs describe the transport-agnostic payloads used by
-//! primary/replica exchange. Applying WAL, creating base backups,
-//! staging rebootstrap, and failover policy stay in `reddb-server`
-//! and `reddb-file`.
-
 mod util;
 
 pub mod basebackup;

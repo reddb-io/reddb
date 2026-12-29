@@ -1,5 +1,3 @@
-//! Regression coverage for shared candidate admission during index intersections.
-
 #[cfg(test)]
 mod tests {
     use crate::wire::query_direct::try_handle_query_binary_direct;
@@ -39,8 +37,6 @@ mod tests {
         runtime
             .execute_query("CREATE INDEX intersection_a_hash ON intersection_budget (a) USING HASH")
             .unwrap();
-        // b runs in the opposite direction to id. A range-index prefix is
-        // therefore not a valid LIMIT window for ORDER BY id.
         for predicate in [
             "a = 7 AND b BETWEEN 0 AND 4095",
             "b BETWEEN 0 AND 4095 AND a = 7",
@@ -359,7 +355,6 @@ mod tests {
                 .filter(|id| id % 3 == 0)
                 .map(|id| EntityId::new(id << shift))
                 .collect();
-            // Keep pre-scope candidate owners alive while measuring AND scratch.
             let mut left = store.candidate_bitmap(left.into()).unwrap();
             let right = store.candidate_bitmap(right.into()).unwrap();
             let (_, allocations) = measure_allocations(|| left.intersect_with(&right));

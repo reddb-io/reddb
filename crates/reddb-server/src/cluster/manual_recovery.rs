@@ -1,12 +1,3 @@
-//! Manual cross-region recovery orchestrator for strict durability ranges
-//! (ADR 0089 Step 4 Increment 1).
-//!
-//! Decoupled from gRPC via [`RecoveryProbeClient`], this state machine freshly
-//! probes every eligible surviving `FullDurable` remote replica, proves recovery
-//! quorum intersection (across both old and joint-new specs when applicable),
-//! discovers the highest committed prefix, emits a [`TailCopyDirective`] when
-//! the chosen successor lags behind the donor, and builds a fenced [`EpochSeal`].
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -14,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use super::strict_durability::{ReplicaDurabilityClass, StrictQuorumError, StrictQuorumSpec};
 
-/// Fresh cursor state reported by one remote replica during manual recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicaCursorProbe {
     pub node_id: String,
@@ -29,13 +19,10 @@ pub struct ReplicaCursorProbe {
     pub gap_free: bool,
 }
 
-/// Transport-agnostic probe interface used to fetch fresh durable cursors from
-/// surviving replicas (never trusting cached heartbeats).
 pub trait RecoveryProbeClient {
     fn probe_replica(&self, node_id: &str, range_id: u64) -> Result<ReplicaCursorProbe, String>;
 }
 
-/// Fenced epoch seal produced after proving recovery quorum intersection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochSeal {
     pub range_id: u64,
@@ -49,8 +36,6 @@ pub struct EpochSeal {
     pub participating_nodes: Vec<String>,
 }
 
-/// WAL tail copy (or local replay) required before the successor may activate
-/// in `new_epoch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailCopyDirective {
     pub from_node_id: String,
@@ -59,7 +44,6 @@ pub struct TailCopyDirective {
     pub through_lsn: u64,
 }
 
-/// One eligible replica that could not contribute to recovery quorum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnreachableReplica {
     pub node_id: String,
@@ -67,7 +51,6 @@ pub struct UnreachableReplica {
     pub reason: String,
 }
 
-/// Audit evidence captured during manual recovery planning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryEvidence {
     pub probed_nodes: Vec<ReplicaCursorProbe>,
@@ -81,7 +64,6 @@ pub struct RecoveryEvidence {
     pub recovery_quorum_satisfied: bool,
 }
 
-/// Validated, fail-closed manual recovery plan ready for tail copy and epoch sealing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManualRecoveryPlan {
     pub epoch_seal: EpochSeal,
@@ -89,7 +71,6 @@ pub struct ManualRecoveryPlan {
     pub evidence: RecoveryEvidence,
 }
 
-/// Typed fail-closed rejection returned by [`plan_manual_strict_recovery`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManualRecoveryRejection {
     InvalidQuorumSpec {
@@ -210,14 +191,6 @@ impl fmt::Display for ManualRecoveryRejection {
 
 impl std::error::Error for ManualRecoveryRejection {}
 
-/// Plans a fail-closed manual cross-region recovery after loss of the owning region.
-///
-/// Freshly probes every eligible `FullDurable` remote replica in `spec` (and in
-/// `joint_new_spec` during membership changes), verifies recovery quorum
-/// intersection, detects WAL gaps and conflicting tail hashes, discovers the
-/// highest `(term, durable_lsn)` prefix, emits a [`TailCopyDirective`] if the
-/// successor needs WAL catch-up or local replay, and builds [`EpochSeal`] for
-/// `old_epoch + 1`.
 pub fn plan_manual_strict_recovery(
     range_id: u64,
     old_epoch: u64,
@@ -439,8 +412,6 @@ fn probe_eligible_remotes(
                         observed_region: probe.region,
                     });
                 }
-                // Non-FullDurable probes (witness/archive/relay/in-memory/async-wal)
-                // are strictly ignored and cannot satisfy recovery quorum.
                 if !probe.durability_class.is_strict_data_eligible() {
                     unreachable.push(UnreachableReplica {
                         node_id: expected_node_id.clone(),
@@ -773,13 +744,11 @@ mod tests {
         assert!(plan.evidence.recovery_quorum_satisfied);
         assert_eq!(plan.evidence.highest_discovered_lsn, 42);
 
-        // Promoting b1 directly requires no tail copy when applied_lsn == durable_lsn == 42.
         let plan_b = plan_manual_strict_recovery(10, 3, &spec, None, Some("b1"), &client)
             .expect("invariant: promoting b1 succeeds");
         assert_eq!(plan_b.tail_copy_needed, None);
         assert_eq!(plan_b.epoch_seal.successor_node_id, "b1");
 
-        // If b1 is durable at 42 but only applied through 40, emit local catch-up directive.
         client.insert_ok(probe(
             "b1",
             "region-b",
@@ -863,7 +832,6 @@ mod tests {
             );
         }
 
-        // Spec containing an explicit witness also rejects promoting that witness.
         let mut spec_with_witness = three_region_spec();
         spec_with_witness
             .remote_replicas
@@ -885,7 +853,6 @@ mod tests {
     fn conflicting_tail_hash_gap_and_epoch_mismatch_fail_closed() {
         let spec = three_region_spec();
 
-        // Conflicting BLAKE3 tail hash at same (term=7, lsn=42).
         let mut conflict_client = MockProbeClient::new();
         let mut b_probe = probe(
             "b1",
@@ -921,7 +888,6 @@ mod tests {
             })
         );
 
-        // Non-gap-free WAL fails closed with GapDetected.
         let mut gap_client = MockProbeClient::new();
         let mut gapped = probe(
             "b1",
@@ -951,7 +917,6 @@ mod tests {
             })
         );
 
-        // Stale/mismatched epoch fails closed with OldEpochMismatch.
         let mut epoch_client = MockProbeClient::new();
         epoch_client.insert_ok(probe(
             "b1",
@@ -983,7 +948,7 @@ mod tests {
 
     #[test]
     fn joint_membership_manual_recovery_requires_both_old_and_new_recovery_quorums() {
-        let old_spec = three_region_spec(); // remote: {b1, c1}, r=2
+        let old_spec = three_region_spec();
         let new_spec = StrictQuorumSpec {
             owner_id: "a1".to_owned(),
             owner_region: "region-a".to_owned(),
@@ -1000,7 +965,6 @@ mod tests {
             remote_recovery_quorum_min: 2,
         };
 
-        // Only {b1, c1} reachable -> satisfies old_spec, fails new_spec (missing d1).
         let mut partial = MockProbeClient::new();
         partial.insert_ok(probe(
             "b1",
@@ -1030,8 +994,6 @@ mod tests {
             })
         );
 
-        // Once d1 is also reachable, BOTH old and new recovery quorums are satisfied and
-        // b1's LSN 50 is discovered and copied to c1.
         partial.insert_ok(probe(
             "d1",
             "region-d",
@@ -1285,7 +1247,6 @@ mod tests {
 
         let mut sim = SimCluster::new_three_region_with_witness();
 
-        // 1. Strict write #1 (op-1, LSN 1): durable on all FullDurable regions -> ConfirmedStrict.
         let d1 = sim.replicate_and_evaluate(
             &spec,
             "op-1",
@@ -1299,8 +1260,6 @@ mod tests {
             sim.node_mut(target).known_committed_lsn = 1;
         }
 
-        // 2. Strict write #2 (op-2, LSN 2): delayed flush on c1 (stays at LSN 1), while region-a
-        //    and b1 fsync LSN 2 -> ConfirmedStrict! Client reply lost -> client marks Uncertain.
         let d2 = sim.replicate_and_evaluate(
             &spec,
             "op-2",
@@ -1311,8 +1270,6 @@ mod tests {
         );
         assert_eq!(d2, WriteDurabilityDecision::ConfirmedStrict);
 
-        // 3. WAN cut before op-3 (LSN 3): 3/3 local copies persist LSN 3, remotes fail -> MUST
-        //    fail closed (Impossible), never confirming on local majority alone.
         let d3 = sim.replicate_and_evaluate(
             &spec,
             "op-3",
@@ -1323,12 +1280,10 @@ mod tests {
         );
         assert!(matches!(d3, WriteDurabilityDecision::Impossible { .. }));
 
-        // 4. Immediate owner-region kill destroys region-a before c1 ever receives LSN 2.
         for dead in ["a1", "a2", "a3"] {
             sim.node_mut(dead).alive = false;
         }
 
-        // 5. Hidden covering mirror control: while b1 is hidden, recovery refuses stale c1.
         sim.node_mut("b1").reachable_for_recovery = false;
         assert_eq!(
             plan_manual_strict_recovery(1, 1, &spec, None, Some("c1"), &sim),
@@ -1339,7 +1294,6 @@ mod tests {
             })
         );
 
-        // 6. Both surviving FullDurable remotes reachable -> discover LSN 2 and emit tail copy.
         sim.node_mut("b1").reachable_for_recovery = true;
         let plan = plan_manual_strict_recovery(1, 1, &spec, None, Some("c1"), &sim)
             .expect("invariant: manual recovery succeeds across intersecting quorum");
@@ -1358,7 +1312,6 @@ mod tests {
             })
         );
 
-        // 7. Execute tail copy from b1 to c1 and seal epoch 2.
         sim.apply_tail_copy_and_seal(&plan);
         let successor = sim.node("c1");
         assert_eq!(
@@ -1366,7 +1319,6 @@ mod tests {
             plan.epoch_seal.sealed_tail_hash_blake3
         );
 
-        // 8. Verify zero acknowledged write loss and exact op-ID retry resolution on c1.
         let op1_id = OperationId::new("op-1", 10_000).expect("invariant: valid op-1");
         let op1_fp = compute_request_fingerprint("ledger", 1, b"credit:+100");
         assert!(matches!(

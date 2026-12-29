@@ -1,68 +1,3 @@
-//! Encrypted vault for auth state persistence.
-//!
-//! Stores users and API keys in **a chained set of reserved pages** inside
-//! the main `.rdb` database file instead of a separate `_vault.rdb` file.
-//! The vault header lives at a fixed page id (`VAULT_HEADER_PAGE = 2`)
-//! using `PageType::Vault` and points to a chain of overflow pages
-//! allocated dynamically as the payload grows. The contents are
-//! encrypted with a separate key derived from the certificate supplied
-//! through `REDDB_CERTIFICATE`.
-//!
-//! # On-disk format (v2)
-//!
-//! Header page content (inside the 4 KiB page, after the 32-byte
-//! page header — i.e. the bytes returned by `page.content()`):
-//!
-//! ```text
-//!   [ 4 bytes: magic "RDVT"             ]
-//!   [ 1 byte : version = 2              ]
-//!   [16 bytes: salt (key derivation)    ]
-//!   [ 4 bytes: total_payload_len u32 LE ]   // == NONCE_SIZE + ciphertext_len
-//!   [12 bytes: nonce                    ]
-//!   [ 4 bytes: chain_count u32 LE       ]   // number of data pages
-//!   [ 4 bytes: first_data_page_id u32 LE]   // 0 if no chain (single page)
-//!   [ N bytes: ciphertext fragment      ]   // first slice of the GCM ciphertext+tag
-//! ```
-//!
-//! Each data page (also `PageType::Vault`, allocated by the pager):
-//!
-//! ```text
-//!   [ 4 bytes: magic "RDVD"          ]
-//!   [ 4 bytes: next_page_id u32 LE   ]   // 0 if this is the last
-//!   [ N bytes: ciphertext fragment   ]
-//! ```
-//!
-//! The total ciphertext (with the 16-byte AES-GCM authentication tag at
-//! the end) is the concatenation of every fragment in chain order. We
-//! only call `aes256_gcm_decrypt` after the whole chain is reassembled,
-//! so a partial / corrupted chain produces a clean `Decryption` error
-//! instead of leaking unauthenticated bytes.
-//!
-//! # Plaintext payload format
-//!
-//! Newline-separated records:
-//!
-//! ```text
-//!   MASTER_SECRET:<hex>\n
-//!   SEALED:<true|false>\n
-//!   USER:<username>\t<password_hash>\t<role>\t<enabled>\t<created_at>\t<updated_at>\t<scram_verifier?>\n
-//!   KEY:<username>\t<key_string>\t<name>\t<role>\t<created_at>\n
-//!   KV:<key>\t<hex_value>\n
-//! ```
-//!
-//! # Crash safety
-//!
-//! Save order: encrypt → write all data pages first → finally rewrite
-//! the header page in place. The header page is the commit point: its
-//! `chain_count` + `first_data_page_id` describe whichever chain is
-//! actually usable on the next open. Crashing mid-save leaves the
-//! previous header (and its chain) untouched, so the old vault remains
-//! readable.
-//!
-//! When the new payload is *smaller* than the existing one, the surplus
-//! pages from the old chain are returned to the freelist via
-//! `Pager::free_page` so the file does not grow unbounded.
-
 use crate::crypto::aes_gcm::{aes256_gcm_decrypt, aes256_gcm_encrypt};
 use crate::crypto::hmac::hmac_sha256;
 use crate::crypto::os_random;
@@ -75,30 +10,18 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{ApiKey, AuthError, Role, User, UserId};
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 const VAULT_MAGIC: &[u8; 4] = b"RDVT";
 const VAULT_DATA_MAGIC: &[u8; 4] = b"RDVD";
 
-/// Current on-disk vault format. v1 was the legacy fixed two-page
-/// format (pages 2 + 3); v2 introduces the dynamic chain.
 const VAULT_VERSION: u8 = 2;
 const VAULT_PASSPHRASE_VERSION: u8 = 3;
 
-/// Last legacy version. Pre-1.0 we refuse to migrate it — operators
-/// re-bootstrap with `red bootstrap` to upgrade.
 const VAULT_LEGACY_VERSION: u8 = 1;
 
 const VAULT_AAD: &[u8] = b"reddb-vault";
 
-// The logical-export envelope framing (`RDVX` magic + version + salt + nonce +
-// ciphertext, hex-encoded) lives in `reddb-file`. Key derivation and AES-GCM
-// stay here; we only borrow the AAD, which is part of the frozen wire contract.
 use reddb_file::VAULT_LOGICAL_EXPORT_AAD;
 
-/// Header content layout sizes (after the page's own 32-byte header).
 const VAULT_MAGIC_SIZE: usize = 4;
 const VAULT_VERSION_SIZE: usize = 1;
 const VAULT_SALT_SIZE: usize = 16;
@@ -106,53 +29,24 @@ const VAULT_PAYLOAD_LEN_SIZE: usize = 4;
 const VAULT_CHAIN_COUNT_SIZE: usize = 4;
 const VAULT_FIRST_PAGE_ID_SIZE: usize = 4;
 
-/// AES-256-GCM nonce size.
 const NONCE_SIZE: usize = 12;
 
-/// Header preamble (everything up to and including `total_payload_len`).
 const VAULT_HEADER_PREAMBLE_SIZE: usize =
-    VAULT_MAGIC_SIZE + VAULT_VERSION_SIZE + VAULT_SALT_SIZE + VAULT_PAYLOAD_LEN_SIZE; // 25
+    VAULT_MAGIC_SIZE + VAULT_VERSION_SIZE + VAULT_SALT_SIZE + VAULT_PAYLOAD_LEN_SIZE;
 
-/// Total fixed metadata at the start of the header page's content area:
-/// preamble + nonce + chain_count + first_data_page_id.
 const VAULT_HEADER_META_SIZE: usize =
-    VAULT_HEADER_PREAMBLE_SIZE + NONCE_SIZE + VAULT_CHAIN_COUNT_SIZE + VAULT_FIRST_PAGE_ID_SIZE; // 25 + 12 + 4 + 4 = 45
+    VAULT_HEADER_PREAMBLE_SIZE + NONCE_SIZE + VAULT_CHAIN_COUNT_SIZE + VAULT_FIRST_PAGE_ID_SIZE;
 
-/// Fixed prefix on every data page (magic + next_page_id).
-const VAULT_DATA_PREFIX_SIZE: usize = VAULT_MAGIC_SIZE + 4; // 8 bytes
+const VAULT_DATA_PREFIX_SIZE: usize = VAULT_MAGIC_SIZE + 4;
 
-/// Reserved page id for the vault header (entry point of the chain).
-/// Data pages are allocated dynamically and may live anywhere in the file.
 const VAULT_HEADER_PAGE: u32 = 2;
 
-/// Bytes of ciphertext that fit alongside the metadata in the header page.
-/// CONTENT_SIZE (4064) − VAULT_HEADER_META_SIZE (45) = 4019.
 const VAULT_HEADER_CIPHER_CAPACITY: usize = CONTENT_SIZE - VAULT_HEADER_META_SIZE;
 
-/// Bytes of ciphertext that fit in a single overflow page.
-/// CONTENT_SIZE (4064) − VAULT_DATA_PREFIX_SIZE (8) = 4056.
 const VAULT_DATA_CIPHER_CAPACITY: usize = CONTENT_SIZE - VAULT_DATA_PREFIX_SIZE;
 
-// ---------------------------------------------------------------------------
-// KeyPair -- certificate-based vault seal
-// ---------------------------------------------------------------------------
-
-/// RedDB cryptographic keypair for vault seal and token signing.
-///
-/// At bootstrap time a random `master_secret` is generated.  The
-/// `certificate` is derived from the master secret via HMAC-SHA256 and
-/// given to the admin.  The admin uses the certificate to unseal the
-/// vault on subsequent restarts.
-///
-/// ```text
-/// master_secret  = random_bytes(32)                            // lives in vault
-/// certificate    = HMAC-SHA256(master_secret, "reddb-certificate-v1")  // admin keeps this
-/// vault_key      = Argon2id(certificate, "reddb-vault-seal")   // AES-256-GCM key for vault
-/// ```
 pub struct KeyPair {
-    /// 32-byte master secret (stays encrypted inside the vault).
     pub master_secret: Vec<u8>,
-    /// 32-byte certificate derived from master secret (admin keeps this).
     pub certificate: Vec<u8>,
 }
 
@@ -164,7 +58,6 @@ impl Drop for KeyPair {
 }
 
 impl KeyPair {
-    /// Generate a fresh keypair at bootstrap time.
     pub fn generate() -> Self {
         let mut master_secret = vec![0u8; 32];
         os_random::fill_bytes(&mut master_secret).expect("CSPRNG failed during keypair generation");
@@ -175,8 +68,6 @@ impl KeyPair {
         }
     }
 
-    /// Re-derive a keypair from a known master secret (used when
-    /// restoring state from the decrypted vault).
     pub fn from_master_secret(master_secret: Vec<u8>) -> Self {
         let certificate = hmac_sha256(&master_secret, b"reddb-certificate-v1");
         Self {
@@ -185,56 +76,37 @@ impl KeyPair {
         }
     }
 
-    /// Derive the vault encryption key from a certificate.
-    ///
-    /// This is the only operation that does NOT require the master
-    /// secret -- anyone holding the certificate can unseal the vault.
     pub fn vault_key_from_certificate(certificate: &[u8]) -> SecureKey {
         let key_bytes = derive_key(certificate, b"reddb-vault-seal", &vault_argon2_params());
         SecureKey::new(&key_bytes)
     }
 
-    /// Sign arbitrary data with the master secret (HMAC-SHA256).
     pub fn sign(&self, data: &[u8]) -> Vec<u8> {
         hmac_sha256(&self.master_secret, data).to_vec()
     }
 
-    /// Verify a signature produced by [`sign`](Self::sign).
     pub fn verify(&self, data: &[u8], signature: &[u8]) -> bool {
         let expected = self.sign(data);
         constant_time_eq(&expected, signature)
     }
 
-    /// Certificate as a hex string (what the admin saves).
     pub fn certificate_hex(&self) -> String {
         hex::encode(&self.certificate)
     }
 }
 
-/// Constant-time byte comparison — one implementation for the crate.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     crate::crypto::constant_time_eq(a, b)
 }
 
-// ---------------------------------------------------------------------------
-// VaultError
-// ---------------------------------------------------------------------------
-
-/// Errors produced by vault operations.
 #[derive(Debug)]
 pub enum VaultError {
-    /// No certificate available.
     NoKey,
     InvalidCredential(String),
-    /// Encryption failed.
     Encryption,
-    /// Decryption failed (wrong key or corrupt data).
     Decryption,
-    /// IO error reading/writing vault pages.
     Io(std::io::Error),
-    /// The vault data is structurally corrupt.
     Corrupt(String),
-    /// Pager error during page I/O.
     Pager(String),
 }
 
@@ -273,28 +145,12 @@ fn decode_certificate_hex(certificate_hex: &str) -> Result<Zeroizing<Vec<u8>>, V
     Ok(certificate)
 }
 
-// ---------------------------------------------------------------------------
-// VaultState
-// ---------------------------------------------------------------------------
-
-/// Serializable snapshot of all auth state (users, api keys, bootstrap seal,
-/// the master secret for the certificate-based seal, and a key-value store
-/// for arbitrary encrypted secrets).
 #[derive(Default)]
 pub struct VaultState {
     pub users: Vec<User>,
-    /// `(owner UserId, api_key)` pairs. The owner carries tenant scope
-    /// so an API key under `(acme, alice)` reattaches to the correct
-    /// user when a same-named user exists in another tenant.
     pub api_keys: Vec<(UserId, ApiKey)>,
     pub bootstrapped: bool,
-    /// The 32-byte master secret stored inside the encrypted vault.
-    /// Present after bootstrap; `None` for legacy vaults that pre-date
-    /// the certificate seal system.
     pub master_secret: Option<Vec<u8>>,
-    /// Arbitrary encrypted key-value store for secrets.
-    /// Keys use dot-notation with `red.secret.*` prefix (e.g., "red.secret.aes_key").
-    /// Values are hex-encoded bytes or UTF-8 strings.
     pub kv: std::collections::HashMap<String, String>,
 }
 
@@ -314,30 +170,15 @@ impl std::fmt::Debug for VaultState {
 }
 
 impl VaultState {
-    /// Serialize the vault state to the text payload format.
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = String::new();
 
-        // Master secret (if present from certificate-based seal).
         if let Some(ref secret) = self.master_secret {
             out.push_str(&format!("MASTER_SECRET:{}\n", hex::encode(secret)));
         }
 
-        // SEALED line.
         out.push_str(&format!("SEALED:{}\n", self.bootstrapped));
 
-        // Users.
-        //
-        // USER line tabs: <username> <pw_hash> <role> <enabled>
-        // <created_at> <updated_at> <scram_verifier?> <tenant_id?>
-        //
-        // Field counts accepted on read:
-        //   * 7 fields — pre-tenant USER line (any prior v2 vault
-        //     written before tenant scoping landed).
-        //   * 8 fields — current USER line. The 8th field is the
-        //     tenant id; empty string = platform tenant (`None`).
-        //
-        // Verifier encoding: `<salt_hex>:<iter>:<stored_hex>:<server_hex>`.
         for user in &self.users {
             let scram_field = match &user.scram_verifier {
                 Some(v) => format!(
@@ -363,10 +204,6 @@ impl VaultState {
             ));
         }
 
-        // API keys: `KEY:<username>\t<key_id>\t<name>\t<role>\t<created_at>\t<tenant_id?>\t<expires_at?>`.
-        // The 6th tenant field is empty for platform users and disambiguates
-        // owners when the same username appears under multiple tenants; the
-        // 7th is empty for keys that never expire.
         for (owner, key) in &self.api_keys {
             let tenant_field = owner.tenant.clone().unwrap_or_default();
             let expires_field = key
@@ -385,7 +222,6 @@ impl VaultState {
             ));
         }
 
-        // KV entries (hex-encoded values to avoid newline/tab collisions).
         for (k, v) in &self.kv {
             out.push_str(&format!("KV:{}\t{}\n", k, hex::encode(v.as_bytes())));
         }
@@ -393,7 +229,6 @@ impl VaultState {
         out.into_bytes()
     }
 
-    /// Deserialize the vault state from the text payload format.
     pub fn deserialize(data: &[u8]) -> Result<Self, VaultError> {
         let text = std::str::from_utf8(data)
             .map_err(|_| VaultError::Corrupt("payload is not valid UTF-8".into()))?;
@@ -418,9 +253,6 @@ impl VaultState {
                 bootstrapped = rest == "true";
             } else if let Some(rest) = line.strip_prefix("USER:") {
                 let parts: Vec<&str> = rest.split('\t').collect();
-                // 7 fields = pre-tenant v2 USER line; 8 fields = with
-                // tenant id appended; 9 fields = legacy ownership field,
-                // accepted for old vaults and ignored.
                 if !(7..=9).contains(&parts.len()) {
                     return Err(VaultError::Corrupt(format!(
                         "USER line has {} fields, expected 7, 8, or 9",
@@ -454,14 +286,13 @@ impl VaultState {
                     password_hash: parts[1].to_string(),
                     scram_verifier,
                     role,
-                    api_keys: Vec::new(), // API keys are attached separately below
+                    api_keys: Vec::new(),
                     created_at,
                     updated_at,
                     enabled,
                 });
             } else if let Some(rest) = line.strip_prefix("KEY:") {
                 let parts: Vec<&str> = rest.split('\t').collect();
-                // 5 fields = pre-tenant; 6 = with tenant id; 7 = with expiry.
                 if !(5..=7).contains(&parts.len()) {
                     return Err(VaultError::Corrupt(format!(
                         "KEY line has {} fields, expected 5 to 7",
@@ -506,13 +337,9 @@ impl VaultState {
                     }
                 }
             } else {
-                // Unknown line prefix -- skip gracefully for forward compat.
             }
         }
 
-        // Re-attach API keys to their owning users. Match on the full
-        // `(tenant, username)` so a key for `(acme, alice)` doesn't
-        // accidentally attach to `(globex, alice)`.
         for (owner, key) in &api_keys {
             if let Some(user) = users
                 .iter_mut()
@@ -532,27 +359,15 @@ impl VaultState {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Vault
-// ---------------------------------------------------------------------------
-
-/// Encrypted vault for persisting auth state inside reserved pager pages.
-///
-/// The vault key is derived from the certificate supplied via
-/// `REDDB_CERTIFICATE` (or its `_FILE` companion, expanded at process
-/// start). A random salt is generated on first write and persisted inside
-/// the vault page for format continuity.
 pub struct Vault {
     key: SecureKey,
     salt: [u8; 16],
     version: u8,
 }
 
-/// Argon2id parameters tuned for vault key derivation.
-/// Lighter than the default (16 MB vs 64 MB) so vault open is quick.
 fn vault_argon2_params() -> Argon2Params {
     Argon2Params {
-        m_cost: 16 * 1024, // 16 MB
+        m_cost: 16 * 1024,
         t_cost: 3,
         p: 1,
         tag_len: 32,
@@ -560,7 +375,6 @@ fn vault_argon2_params() -> Argon2Params {
 }
 
 impl Vault {
-    /// Return true when the pager contains a written vault header.
     pub fn has_saved_state(pager: &Pager) -> bool {
         pager
             .read_page_no_checksum(VAULT_HEADER_PAGE)
@@ -572,14 +386,6 @@ impl Vault {
             .unwrap_or(false)
     }
 
-    /// Open or prepare a vault backed by reserved pager pages.
-    ///
-    /// Key derivation requires `REDDB_CERTIFICATE`. If it is not set,
-    /// returns `NoKey`.
-    ///
-    /// If vault pages already exist in the pager, the salt is read from
-    /// the existing page content.  Otherwise a fresh salt is generated
-    /// and will be written on the first `save()` call.
     pub fn open(pager: &Pager) -> Result<Self, VaultError> {
         match (
             crate::utils::env_with_file_fallback("REDDB_CERTIFICATE"),
@@ -594,18 +400,15 @@ impl Vault {
         }
     }
 
-    /// Whether this key was made for the vault that `pager` holds.
     pub(crate) fn opens(&self, pager: &Pager) -> bool {
         Self::check_credential_format(pager, self.version).is_ok()
             && read_vault_salt_from_pager(pager).is_ok_and(|salt| salt == self.salt)
     }
 
     fn salt_for_open(pager: &Pager) -> Result<[u8; 16], VaultError> {
-        // Try to read the salt from an existing vault page.
         match read_vault_salt_from_pager(pager) {
             Ok(s) => Ok(s),
             Err(_) => {
-                // No vault pages yet -- generate a fresh salt.
                 let mut salt = [0u8; 16];
                 let mut buf = [0u8; 16];
                 os_random::fill_bytes(&mut buf)
@@ -616,11 +419,6 @@ impl Vault {
         }
     }
 
-    /// Open a vault using a certificate hex string (from bootstrap).
-    ///
-    /// The certificate is used to derive the vault encryption key via
-    /// Argon2id.  This is the primary unseal mechanism introduced by the
-    /// certificate-based seal system.
     pub fn with_certificate(pager: &Pager, certificate_hex: &str) -> Result<Self, VaultError> {
         Self::check_credential_format(pager, VAULT_VERSION)?;
         let certificate = decode_certificate_hex(certificate_hex)?;
@@ -636,8 +434,6 @@ impl Vault {
         })
     }
 
-    /// Passphrases use RFC 9106 Argon2id and the persisted random salt.
-    /// Format v3 distinguishes them from the legacy random-certificate KDF.
     pub fn with_passphrase(pager: &Pager, passphrase: &str) -> Result<Self, VaultError> {
         Self::check_credential_format(pager, VAULT_PASSPHRASE_VERSION)?;
         let salt = Self::salt_for_open(pager)?;
@@ -677,17 +473,10 @@ impl Vault {
         Ok(())
     }
 
-    /// Open a vault from environment variables.
-    ///
-    /// Requires `REDDB_CERTIFICATE`.
     pub fn from_env(pager: &Pager) -> Result<Self, VaultError> {
         Self::open(pager)
     }
 
-    /// Create a vault keyed by a certificate (raw bytes, not hex).
-    ///
-    /// Used during bootstrap when the certificate is freshly generated
-    /// and not yet hex-encoded.
     pub fn with_certificate_bytes(pager: &Pager, certificate: &[u8]) -> Result<Self, VaultError> {
         Self::check_credential_format(pager, VAULT_VERSION)?;
         if certificate.len() != 32 {
@@ -714,11 +503,6 @@ impl Vault {
         })
     }
 
-    /// Encrypt a vault state into a self-contained logical export blob.
-    ///
-    /// The source salt is embedded for envelope framing. Certificate-based
-    /// imports derive the same wrapping key from `REDDB_CERTIFICATE`.
-    /// The blob is hex-encoded so it can live inside JSONL dumps.
     pub fn seal_logical_export(&self, state: &VaultState) -> Result<String, VaultError> {
         let plaintext = Zeroizing::new(state.serialize());
         let mut nonce = [0u8; NONCE_SIZE];
@@ -729,8 +513,6 @@ impl Vault {
         let key_arr: &[u8; 32] = key_bytes.try_into().map_err(|_| VaultError::Encryption)?;
         let ciphertext = aes256_gcm_encrypt(key_arr, &nonce, VAULT_LOGICAL_EXPORT_AAD, &plaintext);
 
-        // Envelope framing (magic + version + salt + nonce + ciphertext, hex)
-        // lives in reddb-file; we only supply the encrypted parts.
         Ok(reddb_file::encode_vault_logical_export(
             &self.salt,
             &nonce,
@@ -738,8 +520,6 @@ impl Vault {
         ))
     }
 
-    /// Decrypt a logical export blob using the same certificate env var as
-    /// normal vault open.
     pub fn unseal_logical_export(blob_hex: &str) -> Result<VaultState, VaultError> {
         match (
             crate::utils::env_with_file_fallback("REDDB_CERTIFICATE"),
@@ -758,7 +538,6 @@ impl Vault {
         }
     }
 
-    /// Deterministic helper path that ignores vault env vars.
     pub fn unseal_logical_export_with_certificate(
         blob_hex: &str,
         certificate_hex: &str,
@@ -781,8 +560,6 @@ impl Vault {
     fn decode_logical_export(
         blob_hex: &str,
     ) -> Result<([u8; VAULT_SALT_SIZE], [u8; NONCE_SIZE], Vec<u8>), VaultError> {
-        // Envelope parsing lives in reddb-file; map its framing error onto our
-        // operator-facing VaultError::Corrupt with the same message text.
         let env = reddb_file::decode_vault_logical_export(blob_hex)
             .map_err(|e| VaultError::Corrupt(e.to_string()))?;
         Ok((env.salt, env.nonce, env.ciphertext))
@@ -802,36 +579,19 @@ impl Vault {
         VaultState::deserialize(&plaintext)
     }
 
-    /// Save the given auth state to the encrypted vault pages.
-    ///
-    /// Order of operations is the only thing keeping this crash-safe:
-    ///   1. Encrypt the serialized state under a fresh nonce.
-    ///   2. Allocate (or reuse) the data-page chain and write every
-    ///      data page to disk.
-    ///   3. Free any surplus pages that the previous chain owned.
-    ///   4. Rewrite the header page in place — this is the commit
-    ///      point. After it lands, `load()` will follow the new chain.
-    ///
-    /// A crash anywhere before step 4 leaves the existing header (and
-    /// its chain) intact, so the previous vault snapshot is still
-    /// readable on the next open.
     pub fn save(&self, pager: &Pager, state: &VaultState) -> Result<(), VaultError> {
         self.seal(state)?.write(pager)
     }
 
-    /// Encrypt the state exactly as `save` stores it.
     pub(crate) fn seal(&self, state: &VaultState) -> Result<SealedVault, VaultError> {
         let plaintext = Zeroizing::new(state.serialize());
 
-        // Fresh nonce per write — required for AES-GCM.
         let mut nonce = [0u8; NONCE_SIZE];
         os_random::fill_bytes(&mut nonce)
             .map_err(|e| VaultError::Corrupt(format!("CSPRNG failed: {e}")))?;
 
         let key_bytes: &[u8] = self.key.as_bytes();
         let key_arr: &[u8; 32] = key_bytes.try_into().map_err(|_| VaultError::Encryption)?;
-        // The 16-byte GCM tag is appended to `ciphertext` already; we
-        // treat the whole vector as one opaque blob.
         Ok(SealedVault {
             version: self.version,
             salt: self.salt,
@@ -840,11 +600,7 @@ impl Vault {
         })
     }
 
-    /// Load auth state from the encrypted vault pages.
-    ///
-    /// Returns `Ok(None)` if the vault pages do not exist yet (fresh DB).
     pub fn load(&self, pager: &Pager) -> Result<Option<VaultState>, VaultError> {
-        // Header page is the entry point.
         let page = match pager.read_page_no_checksum(VAULT_HEADER_PAGE) {
             Ok(p) => p,
             Err(_) => return Ok(None),
@@ -856,14 +612,11 @@ impl Vault {
             return Ok(None);
         }
         if &page_content[0..VAULT_MAGIC_SIZE] != VAULT_MAGIC {
-            return Ok(None); // Slot is reserved but never written.
+            return Ok(None);
         }
 
         let version = page_content[4];
         if version == VAULT_LEGACY_VERSION {
-            // Pre-1.0: no migration shim. Fail loudly with operator
-            // guidance so this gets surfaced during upgrade and not
-            // hidden behind a generic decryption error.
             return Err(VaultError::Corrupt(
                 "vault was bootstrapped with the legacy 2-page format \
                  (pre-RedDB v0.3); re-bootstrap with `red bootstrap` to upgrade"
@@ -877,7 +630,6 @@ impl Vault {
             )));
         }
 
-        // Decode header preamble.
         let payload_len = u32::from_le_bytes(
             page_content[21..25]
                 .try_into()
@@ -928,7 +680,6 @@ impl Vault {
             ));
         }
 
-        // ---- Reassemble ciphertext fragments. ----------------------
         let mut cipher = Vec::new();
         cipher
             .try_reserve_exact(cipher_total)
@@ -939,11 +690,7 @@ impl Vault {
             &page_content[header_cipher_start..header_cipher_start + header_chunk_len],
         );
 
-        // Walk the data-page chain.
         let mut hops = 0usize;
-        // Bound the walk: chain_count from the header is the source of
-        // truth. We tolerate next_id pointers but trust chain_count to
-        // avoid getting trapped in a corrupt loop.
         while cipher.len() < cipher_total {
             if hops >= chain_count {
                 return Err(VaultError::Corrupt(format!(
@@ -998,7 +745,6 @@ impl Vault {
             )));
         }
 
-        // ---- Decrypt the reassembled blob in one shot. -------------
         let key_bytes: &[u8] = self.key.as_bytes();
         let key_arr: &[u8; 32] = key_bytes.try_into().map_err(|_| VaultError::Decryption)?;
         let plaintext = Zeroizing::new(
@@ -1011,8 +757,6 @@ impl Vault {
     }
 }
 
-/// The vault as it is stored: encrypted, plus what is needed to write it into
-/// another data file. It holds no key, so a replica can store it unread.
 pub(crate) struct SealedVault {
     version: u8,
     salt: [u8; VAULT_SALT_SIZE],
@@ -1052,7 +796,6 @@ impl SealedVault {
         })
     }
 
-    /// Write the vault pages. The header page comes last and commits them.
     pub(crate) fn write(&self, pager: &Pager) -> Result<(), VaultError> {
         let nonce = self.nonce;
         let ciphertext = &self.ciphertext;
@@ -1060,28 +803,10 @@ impl SealedVault {
         let payload_len = u32::try_from(NONCE_SIZE.saturating_add(cipher_total))
             .map_err(|_| VaultError::Corrupt("vault payload exceeds on-disk format".into()))?;
 
-        // ---- 1. Plan the chain --------------------------------------
-        //
-        // The header page absorbs the first `VAULT_HEADER_CIPHER_CAPACITY`
-        // bytes of ciphertext; everything after spills into a chain of
-        // data pages with `VAULT_DATA_CIPHER_CAPACITY` bytes each.
         let header_chunk_len = cipher_total.min(VAULT_HEADER_CIPHER_CAPACITY);
         let overflow = cipher_total.saturating_sub(header_chunk_len);
         let chain_count = overflow.div_ceil(VAULT_DATA_CIPHER_CAPACITY);
 
-        // ---- 2. Reserve VAULT_HEADER_PAGE on a fresh DB -------------
-        //
-        // The pager hands out ids from `page_count` upward. On a brand
-        // new file `page_count == 1` (only the database header at id
-        // 0), so without this dance the next call to `allocate_page`
-        // would happily return id 1 and then id 2 — colliding with our
-        // fixed VAULT_HEADER_PAGE. Burn allocations until `page_count`
-        // is past the header so future `allocate_page(Vault)` calls
-        // for the data chain return ids >= VAULT_HEADER_PAGE + 1.
-        //
-        // We pass `PageType::Vault` so anyone scanning page types sees
-        // the right tag for these reserved slots; the header-page
-        // contents get overwritten below in any case.
         while pager
             .page_count()
             .map_err(|e| VaultError::Pager(e.to_string()))?
@@ -1092,23 +817,8 @@ impl SealedVault {
                 .map_err(|e| VaultError::Pager(format!("reserve vault slot: {e}")))?;
         }
 
-        // ---- 3. Snapshot the previous chain (if any) for later cleanup.
-        //
-        // We do NOT reuse these ids — overwriting an old data page
-        // before the header is rewritten would corrupt the live vault
-        // mid-save (the still-valid header would point at a page that
-        // now has the *new* ciphertext but the *old* nonce). Allocating
-        // fresh pages means the old chain stays byte-identical until
-        // the header commit, so `load()` keeps working through any
-        // crash before step 7.
         let old_chain = Self::read_existing_chain_ids(pager).unwrap_or_default();
 
-        // ---- 4. Allocate fresh data-page ids for the new chain.
-        //
-        // The pager pulls from the freelist first, so successive
-        // saves recycle ids without growing the file — the old chain
-        // is freed at step 6 below and becomes available the *next*
-        // time we save.
         let mut new_chain = Vec::new();
         new_chain
             .try_reserve_exact(chain_count)
@@ -1120,12 +830,6 @@ impl SealedVault {
             new_chain.push(page.page_id());
         }
 
-        // ---- 5. Write data pages. We already know every page id up
-        // front (allocated in step 4), so each page can record its
-        // successor's id directly — no second pass needed. The header
-        // is *not* updated yet, so a crash here leaves `load()`
-        // looking at the previous chain (which is still on disk and
-        // valid because we did not touch its pages).
         let mut cursor = header_chunk_len;
         for i in 0..chain_count {
             let next_id = if i + 1 < chain_count {
@@ -1140,13 +844,6 @@ impl SealedVault {
         }
         debug_assert_eq!(cursor, cipher_total, "ciphertext spill accounting mismatch");
 
-        // ---- 6. (Deferred) The old chain pages are freed *after* the
-        // header commit so the freelist doesn't hand them back out
-        // before we've finished swapping over.
-
-        // ---- 7. Rewrite the header page. This is the commit point —
-        // after this write the new chain is authoritative and any
-        // future load() will follow it.
         let first_data_page = new_chain.first().copied().unwrap_or(0);
         self.write_header_page(
             pager,
@@ -1158,18 +855,10 @@ impl SealedVault {
             &ciphertext[..header_chunk_len],
         )?;
 
-        // ---- 8. Flush so a process crash after return doesn't lose
-        // the write. We flush *before* freeing old pages so the new
-        // header is durable on disk before we tell the pager those
-        // old ids are reusable.
         pager
             .flush()
             .map_err(|e| VaultError::Pager(e.to_string()))?;
 
-        // ---- 9. Now safe to free the old chain. The freelist update
-        // makes those page ids reclaimable on the *next* allocation,
-        // which is exactly what we want — the old data is no longer
-        // referenced by the (just-flushed) header.
         for &id in old_chain.iter() {
             pager
                 .free_page(id)
@@ -1179,12 +868,6 @@ impl SealedVault {
         Ok(())
     }
 
-    /// Walk the existing chain (if any) and collect the data-page ids,
-    /// so `save()` can reuse / free them. Returns an error or empty
-    /// vector if the chain isn't intact — callers must treat that as
-    /// "no reusable chain" rather than failing the save outright,
-    /// because a partially-corrupt chain is exactly the case where we
-    /// most want a fresh write to land cleanly.
     fn read_existing_chain_ids(pager: &Pager) -> Result<Vec<u32>, VaultError> {
         let header = pager
             .read_page_no_checksum(VAULT_HEADER_PAGE)
@@ -1198,9 +881,6 @@ impl SealedVault {
         }
         let version = content[4];
         if version != VAULT_VERSION && version != VAULT_PASSPHRASE_VERSION {
-            // v1 (legacy) had its overflow at fixed page 3; we don't
-            // know if that page is "ours" to free. Safer to leak it
-            // — the operator is re-bootstrapping anyway.
             return Ok(Vec::new());
         }
         let nonce_start = VAULT_HEADER_PREAMBLE_SIZE;
@@ -1231,8 +911,6 @@ impl SealedVault {
         let mut hops = 0usize;
         while id != 0 && hops < chain_count {
             out.push(id);
-            // Peek next_id off the data page. Soft-fail on read errors
-            // — we'd rather leak a page than refuse to save.
             match pager.read_page_no_checksum(id) {
                 Ok(dp) => {
                     let dc = dp.content();
@@ -1254,9 +932,6 @@ impl SealedVault {
         Ok(out)
     }
 
-    /// Write the vault header page (magic + version + chain metadata +
-    /// nonce + first ciphertext fragment). This is the commit point —
-    /// callers must have flushed every data page first.
     fn write_header_page(
         &self,
         pager: &Pager,
@@ -1303,7 +978,6 @@ impl SealedVault {
         Ok(())
     }
 
-    /// Write a data page (magic + next_page_id + ciphertext fragment).
     fn write_data_page(
         pager: &Pager,
         page_id: u32,
@@ -1331,12 +1005,6 @@ impl SealedVault {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Decode a SCRAM verifier field of the form
-/// `<salt_hex>:<iter>:<stored_hex>:<server_hex>` into a `ScramVerifier`.
 fn parse_scram_field(field: &str) -> Result<crate::auth::scram::ScramVerifier, VaultError> {
     let parts: Vec<&str> = field.split(':').collect();
     if parts.len() != 4 {
@@ -1375,12 +1043,6 @@ fn parse_scram_field(field: &str) -> Result<crate::auth::scram::ScramVerifier, V
     })
 }
 
-/// Read the 16-byte salt from an existing vault page in the pager.
-///
-/// Works against both v1 (legacy) and v2 layouts because the salt sits at
-/// the same offset (5..21) in both — we only need the salt to re-derive
-/// the key, not to interpret the rest of the page. Callers that intend
-/// to actually load() will hit the version check there if it's legacy.
 fn read_vault_salt_from_pager(pager: &Pager) -> Result<[u8; 16], VaultError> {
     let page = pager
         .read_page_no_checksum(VAULT_HEADER_PAGE)
@@ -1398,10 +1060,6 @@ fn read_vault_salt_from_pager(pager: &Pager) -> Result<[u8; 16], VaultError> {
     salt.copy_from_slice(&content[5..21]);
     Ok(salt)
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1458,7 +1116,6 @@ mod tests {
         }
     }
 
-    /// Helper to create a temporary pager for testing.
     fn temp_pager() -> (Pager, std::path::PathBuf) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1588,13 +1245,11 @@ mod tests {
         let serialized = state.serialize();
         let text = std::str::from_utf8(&serialized).unwrap();
 
-        // Verify text format contains expected markers.
         assert!(text.contains("SEALED:true"));
         assert!(text.contains("USER:alice\t"));
         assert!(text.contains("USER:bob\t"));
         assert!(text.contains("KEY:alice\trk_abc123\t"));
 
-        // Deserialize and verify.
         let restored = VaultState::deserialize(&serialized).unwrap();
         assert!(restored.bootstrapped);
         assert_eq!(restored.users.len(), 2);
@@ -1674,15 +1329,12 @@ mod tests {
         let certificate = kp.certificate_hex();
         let vault = Vault::with_certificate(&pager, &certificate).unwrap();
 
-        // Initially no vault pages.
         let loaded = vault.load(&pager).unwrap();
         assert!(loaded.is_none());
 
-        // Save state.
         let state = sample_state();
         vault.save(&pager, &state).unwrap();
 
-        // Load back.
         let restored = vault.load(&pager).unwrap().unwrap();
         assert!(restored.bootstrapped);
         assert_eq!(restored.users.len(), 2);
@@ -1696,13 +1348,11 @@ mod tests {
         assert_eq!(alice.role, Role::Admin);
         assert_eq!(alice.api_keys.len(), 1);
 
-        // Re-open vault with same certificate and load again (salt read from page).
         let vault2 = Vault::with_certificate(&pager, &certificate).unwrap();
         let restored2 = vault2.load(&pager).unwrap().unwrap();
         assert!(restored2.bootstrapped);
         assert_eq!(restored2.users.len(), 2);
 
-        // Clean up.
         drop(pager);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -1712,7 +1362,6 @@ mod tests {
         let (source, _) = temp_pager();
         let vault = Vault::with_passphrase(&source, "local-test-passphrase").unwrap();
         let mut state = sample_state();
-        // Long enough to need more pages than the header.
         state.kv.insert("long".into(), "x".repeat(20_000));
         let bytes = vault.seal(&state).unwrap().to_bytes();
         assert!(SealedVault::from_bytes(&bytes[..20]).is_err());
@@ -1756,7 +1405,6 @@ mod tests {
     fn test_vault_wrong_key_fails_decryption() {
         let (pager, tmp_dir) = temp_pager();
 
-        // Save with one certificate.
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
         let state = VaultState {
@@ -1768,14 +1416,12 @@ mod tests {
         };
         vault.save(&pager, &state).unwrap();
 
-        // Try to load with a different certificate.
         let wrong = KeyPair::generate();
         let vault2 = Vault::with_certificate_bytes(&pager, &wrong.certificate).unwrap();
         let result = vault2.load(&pager);
 
         assert!(result.is_err());
 
-        // Clean up.
         drop(pager);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -1796,7 +1442,6 @@ mod tests {
         restore_env_var("REDDB_CERTIFICATE_FILE", old_file);
         assert!(matches!(result, Err(VaultError::NoKey)));
 
-        // Clean up.
         drop(pager);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -1814,7 +1459,6 @@ mod tests {
             std::env::remove_var("REDDB_CERTIFICATE_FILE");
         }
 
-        // Open from REDDB_CERTIFICATE.
         let vault = Vault::open(&pager).unwrap();
         let state = VaultState {
             users: vec![],
@@ -1825,7 +1469,6 @@ mod tests {
         };
         vault.save(&pager, &state).unwrap();
 
-        // Re-open from the same env certificate.
         let vault2 = Vault::open(&pager).unwrap();
         let loaded = vault2.load(&pager).unwrap().unwrap();
         assert!(!loaded.bootstrapped);
@@ -1871,17 +1514,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
-    // ---------------------------------------------------------------
-    // KeyPair and certificate-based seal tests
-    // ---------------------------------------------------------------
-
     #[test]
     fn test_keypair_generate_deterministic_certificate() {
         let kp = KeyPair::generate();
         assert_eq!(kp.master_secret.len(), 32);
         assert_eq!(kp.certificate.len(), 32);
 
-        // Re-deriving from the same master secret gives the same certificate.
         let kp2 = KeyPair::from_master_secret(kp.master_secret.clone());
         assert_eq!(kp.certificate, kp2.certificate);
     }
@@ -1893,10 +1531,8 @@ mod tests {
         let sig = kp.sign(data);
         assert!(kp.verify(data, &sig));
 
-        // Wrong data fails.
         assert!(!kp.verify(b"session:wrong", &sig));
 
-        // Wrong signature fails.
         let mut bad_sig = sig.clone();
         bad_sig[0] ^= 0xFF;
         assert!(!kp.verify(data, &bad_sig));
@@ -1906,7 +1542,7 @@ mod tests {
     fn test_keypair_certificate_hex() {
         let kp = KeyPair::generate();
         let hex_str = kp.certificate_hex();
-        assert_eq!(hex_str.len(), 64); // 32 bytes = 64 hex chars
+        assert_eq!(hex_str.len(), 64);
         let decoded = hex::decode(&hex_str).unwrap();
         assert_eq!(decoded, kp.certificate);
     }
@@ -1915,11 +1551,9 @@ mod tests {
     fn test_vault_certificate_seal_roundtrip() {
         let (pager, tmp_dir) = temp_pager();
 
-        // Generate a keypair and create a vault sealed by its certificate.
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
 
-        // Save state including the master secret.
         let state = VaultState {
             users: vec![],
             api_keys: vec![],
@@ -1929,13 +1563,11 @@ mod tests {
         };
         vault.save(&pager, &state).unwrap();
 
-        // Re-open using the certificate hex string (simulates admin unseal).
         let vault2 = Vault::with_certificate(&pager, &kp.certificate_hex()).unwrap();
         let loaded = vault2.load(&pager).unwrap().unwrap();
         assert!(loaded.bootstrapped);
         assert_eq!(loaded.master_secret, Some(kp.master_secret.clone()));
 
-        // Verify the master secret can reconstruct the same keypair.
         let kp2 = KeyPair::from_master_secret(loaded.master_secret.unwrap());
         assert_eq!(kp.certificate, kp2.certificate);
 
@@ -1947,7 +1579,6 @@ mod tests {
     fn test_vault_certificate_wrong_cert_fails() {
         let (pager, tmp_dir) = temp_pager();
 
-        // Seal with one keypair.
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
         let state = VaultState {
@@ -1959,7 +1590,6 @@ mod tests {
         };
         vault.save(&pager, &state).unwrap();
 
-        // Try to unseal with a different certificate.
         let kp2 = KeyPair::generate();
         let vault2 = Vault::with_certificate_bytes(&pager, &kp2.certificate).unwrap();
         let result = vault2.load(&pager);
@@ -1991,7 +1621,6 @@ mod tests {
 
     #[test]
     fn test_vault_state_no_master_secret_backward_compat() {
-        // Legacy vault format without MASTER_SECRET line.
         let data = b"SEALED:true\n";
         let restored = VaultState::deserialize(data).unwrap();
         assert!(restored.master_secret.is_none());
@@ -2043,9 +1672,6 @@ mod tests {
 
     #[test]
     fn test_vault_state_pre_tenant_user_line_still_parses() {
-        // 7-field pre-tenant USER line (no trailing tenant id). Must
-        // keep working since vaults written before tenant scoping
-        // landed have this shape.
         let now = now_ms();
         let line = format!(
             "USER:dave\targon2id$x$y\tread\ttrue\t{}\t{}\t\nSEALED:false\n",
@@ -2115,7 +1741,6 @@ mod tests {
         };
         let bytes = state.serialize();
         let text = std::str::from_utf8(&bytes).unwrap();
-        // New vault payloads stop writing the legacy ownership field.
         assert!(text.contains("\tacme\n"));
 
         let restored = VaultState::deserialize(&bytes).unwrap();
@@ -2129,8 +1754,6 @@ mod tests {
 
     #[test]
     fn test_vault_state_key_line_with_tenant_reattaches_correctly() {
-        // Two same-named users in different tenants. Each owns one
-        // API key. Reattachment must respect tenant scope.
         let now = now_ms();
         let state = VaultState {
             users: vec![
@@ -2185,8 +1808,6 @@ mod tests {
         };
         let bytes = state.serialize();
         let restored = VaultState::deserialize(&bytes).unwrap();
-        // The api_keys vector retains both entries with the right
-        // owners.
         assert_eq!(restored.api_keys.len(), 2);
         let acme_key = restored
             .api_keys
@@ -2205,9 +1826,6 @@ mod tests {
     #[test]
     fn test_vault_state_scram_iter_below_min_rejected() {
         let now = now_ms();
-        // 33 hex pairs = 33 bytes, but the parse_scram_field iter check
-        // fires before length validation. Stored/server are 32 hex bytes
-        // (64 chars) here so we exercise the iter floor specifically.
         let stored_hex = "00".repeat(32);
         let server_hex = "11".repeat(32);
         let line = format!(

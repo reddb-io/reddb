@@ -1,52 +1,32 @@
-//! Core Queue / Deque implementation
-//!
-//! Uses a BTreeMap keyed by monotonically increasing sequence numbers
-//! for FIFO ordering. For priority mode, keys are (Reverse(priority), sequence)
-//! to ensure highest-priority messages are dequeued first.
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use reddb_types::Value;
 
-/// Which end of the queue to push/pop from
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueSide {
-    Left,  // front (head)
-    Right, // back (tail) — default for push
+    Left,
+    Right,
 }
 
-/// A message in the queue
 #[derive(Debug, Clone)]
 pub struct QueueMessage {
-    /// Monotonic sequence number
     pub seq: u64,
-    /// Message payload
     pub payload: Value,
-    /// Optional priority (higher = more urgent)
     pub priority: Option<i32>,
-    /// Enqueue timestamp (nanoseconds)
     pub enqueued_at_ns: u64,
-    /// Delivery attempts
     pub attempts: u32,
 }
 
-/// Core queue data structure supporting FIFO, LIFO, and priority modes.
 pub struct QueueStore {
-    /// Messages keyed by sequence number
     messages: BTreeMap<u64, QueueMessage>,
-    /// Next sequence number
     next_seq: AtomicU64,
-    /// Maximum queue size (0 = unlimited)
     max_size: usize,
-    /// Whether this is a priority queue
     priority_mode: bool,
-    /// Priority index: (Reverse(priority), seq) for priority ordering
     priority_index: Option<BTreeMap<(std::cmp::Reverse<i32>, u64), u64>>,
 }
 
 impl QueueStore {
-    /// Create a new FIFO queue
     pub fn new(max_size: usize) -> Self {
         Self {
             messages: BTreeMap::new(),
@@ -57,7 +37,6 @@ impl QueueStore {
         }
     }
 
-    /// Create a priority queue
     pub fn new_priority(max_size: usize) -> Self {
         Self {
             messages: BTreeMap::new(),
@@ -68,7 +47,6 @@ impl QueueStore {
         }
     }
 
-    /// Push a message to the back (RPUSH). Returns the sequence number.
     pub fn push_back(&mut self, payload: Value, priority: Option<i32>) -> Result<u64, QueueError> {
         if self.max_size > 0 && self.messages.len() >= self.max_size {
             return Err(QueueError::Full);
@@ -92,9 +70,7 @@ impl QueueStore {
         Ok(seq)
     }
 
-    /// Push a message to the front (LPUSH). Returns the sequence number.
     pub fn push_front(&mut self, payload: Value, priority: Option<i32>) -> Result<u64, QueueError> {
-        // LPUSH uses seq=0 trick — we assign a sequence below the current minimum
         if self.max_size > 0 && self.messages.len() >= self.max_size {
             return Err(QueueError::Full);
         }
@@ -123,7 +99,6 @@ impl QueueStore {
         Ok(seq)
     }
 
-    /// Pop from the front (LPOP) — FIFO dequeue. For priority queues, pops highest priority.
     pub fn pop_front(&mut self) -> Option<QueueMessage> {
         if self.priority_mode {
             if let Some(ref mut idx) = self.priority_index {
@@ -140,7 +115,6 @@ impl QueueStore {
         Some(msg)
     }
 
-    /// Pop from the back (RPOP) — LIFO dequeue
     pub fn pop_back(&mut self) -> Option<QueueMessage> {
         let seq = *self.messages.keys().next_back()?;
         let msg = self.messages.remove(&seq)?;
@@ -150,7 +124,6 @@ impl QueueStore {
         Some(msg)
     }
 
-    /// Peek at the front message without removing it
     pub fn peek_front(&self, count: usize) -> Vec<&QueueMessage> {
         if self.priority_mode {
             if let Some(ref idx) = self.priority_index {
@@ -164,22 +137,18 @@ impl QueueStore {
         self.messages.values().take(count).collect()
     }
 
-    /// Number of messages in the queue
     pub fn len(&self) -> usize {
         self.messages.len()
     }
 
-    /// Whether the queue is empty
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
 
-    /// Whether the queue is full
     pub fn is_full(&self) -> bool {
         self.max_size > 0 && self.messages.len() >= self.max_size
     }
 
-    /// Remove all messages
     pub fn purge(&mut self) -> usize {
         let count = self.messages.len();
         self.messages.clear();
@@ -189,12 +158,10 @@ impl QueueStore {
         count
     }
 
-    /// Get a message by sequence number (for ack/nack)
     pub fn get(&self, seq: u64) -> Option<&QueueMessage> {
         self.messages.get(&seq)
     }
 
-    /// Remove a specific message by sequence (for ack)
     pub fn remove(&mut self, seq: u64) -> Option<QueueMessage> {
         let msg = self.messages.remove(&seq)?;
         if let Some(ref mut idx) = self.priority_index {
@@ -203,7 +170,6 @@ impl QueueStore {
         Some(msg)
     }
 
-    /// Increment attempt count for a message
     pub fn increment_attempts(&mut self, seq: u64) -> Option<u32> {
         if let Some(msg) = self.messages.get_mut(&seq) {
             msg.attempts += 1;
@@ -213,12 +179,10 @@ impl QueueStore {
         }
     }
 
-    /// Whether this is a priority queue
     pub fn is_priority(&self) -> bool {
         self.priority_mode
     }
 
-    /// Approximate memory usage
     pub fn memory_bytes(&self) -> usize {
         let mut size = std::mem::size_of::<Self>();
         size += self.messages.len() * (std::mem::size_of::<QueueMessage>() + 48);
@@ -229,12 +193,9 @@ impl QueueStore {
     }
 }
 
-/// Queue errors
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueError {
-    /// Queue is at maximum capacity
     Full,
-    /// Message not found
     NotFound(u64),
 }
 
@@ -303,7 +264,6 @@ mod tests {
         q.push_back(Value::text("high"), Some(10)).unwrap();
         q.push_back(Value::text("medium"), Some(5)).unwrap();
 
-        // Highest priority should come first
         let msg = q.pop_front().unwrap();
         assert_eq!(msg.payload, Value::text("high"));
         let msg = q.pop_front().unwrap();
@@ -321,7 +281,7 @@ mod tests {
 
         let peeked = q.peek_front(2);
         assert_eq!(peeked.len(), 2);
-        assert_eq!(q.len(), 3); // not removed
+        assert_eq!(q.len(), 3);
     }
 
     #[test]

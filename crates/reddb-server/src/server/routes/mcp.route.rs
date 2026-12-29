@@ -1,17 +1,3 @@
-//! Streamable HTTP MCP endpoint (`POST /mcp`, canonical alias `POST /v1/mcp`).
-//!
-//! Exposes the same JSON-RPC 2.0 Model Context Protocol surface as `red mcp`
-//! over HTTP so remote AI agents (RedDB Cloud, Claude, Cursor, custom agent
-//! runners) can connect directly with a standard Bearer token or API key.
-//!
-//! Security boundary: the HTTP router authenticates the caller first and
-//! installs the verified identity into the request context. This route derives
-//! [`McpCapability`] strictly from that verified role (`Admin` -> `Admin`,
-//! `Write` -> `Write`, `Read` -> `ReadOnly`) and defaults unauthenticated
-//! open/dev listeners to `ReadOnly`. The role only decides which tools the
-//! caller sees. Each tool then applies the same permission rules as the
-//! statement or HTTP route that does the same thing.
-
 use std::sync::Arc;
 
 use crate::auth::store::AuthStore;
@@ -28,7 +14,6 @@ use crate::server::route_catalog::{
 use crate::server::routes::common::STANDARD_MIDDLEWARE;
 use crate::server::*;
 
-/// Upper bound on JSON-RPC batch items accepted in a single HTTP `/mcp` POST.
 const MAX_MCP_HTTP_BATCH: usize = 64;
 
 const MCP_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public];
@@ -68,8 +53,6 @@ fn capability_for_http_caller() -> McpCapability {
     }
 }
 
-/// The answer to one JSON-RPC request of an HTTP request that left a
-/// transaction open: nothing it wrote in there was saved.
 fn left_open_error(request: &JsonValue, error: &RedDBError) -> Option<String> {
     let id = request.get("id")?;
     let message = error.to_string();
@@ -119,8 +102,6 @@ fn mcp_rpc(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse>
                     body: response.into_bytes().into(),
                     extra_headers: Vec::new(),
                 }),
-                // JSON-RPC notifications (e.g. `notifications/initialized`) return
-                // 202 Accepted per MCP Streamable HTTP 2025-03-26.
                 None => Some(HttpResponse {
                     status: 202,
                     content_type: "application/json",
@@ -235,7 +216,6 @@ mod tests {
     fn http_mcp_enforces_role_capabilities_and_supports_v1_alias() {
         let (server, read_tok, write_tok, admin_tok) = authed_server();
 
-        // Unauthenticated caller gets 401 when auth is required.
         let unauth = post_mcp(
             &server,
             "/mcp",
@@ -244,7 +224,6 @@ mod tests {
         );
         assert_eq!(unauth.status, 401);
 
-        // Notification returns 202 Accepted per MCP Streamable HTTP 2025-03-26.
         let notif = post_mcp(
             &server,
             "/v1/mcp",
@@ -253,7 +232,6 @@ mod tests {
         );
         assert_eq!(notif.status, 202);
 
-        // Initialize negotiates 2025-03-26 when requested.
         let init = post_mcp(
             &server,
             "/v1/mcp",
@@ -267,7 +245,6 @@ mod tests {
             Some("2025-03-26")
         );
 
-        // Read role: tools/list omits write/admin tools, SELECT works, DDL is refused.
         let list_read = post_mcp(
             &server,
             "/mcp",
@@ -299,7 +276,6 @@ mod tests {
         assert_eq!(read_ddl.status, 200);
         assert!(String::from_utf8_lossy(&read_ddl.body).contains("\"isError\":true"));
 
-        // Write role: DDL works, vault/admin tools remain hidden & refused.
         let write_ddl = post_mcp(
             &server,
             "/mcp",
@@ -319,7 +295,6 @@ mod tests {
         assert!(list_write_body.contains("reddb_vcs_branch_create"));
         assert!(!list_write_body.contains("reddb_vault_unseal"));
 
-        // Admin role: full tool catalog visible.
         let list_admin = post_mcp(
             &server,
             "/mcp",
@@ -329,7 +304,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&list_admin.body).contains("reddb_vault_unseal"));
     }
 
-    /// The text of a tool call, `Err` when the tool refused it.
     fn call_tool(
         server: &RedDBServer,
         token: &str,
@@ -399,7 +373,6 @@ mod tests {
         .expect("own tenant");
         call_tool(&server, &root, "reddb_auth_bootstrap", login).expect_err("bootstrap");
 
-        // A platform admin still creates platform users and sees everyone.
         call_tool(&server, &root, "reddb_auth_create_user", user).expect("platform user");
         assert!(store.get_user(None, "ann").is_some());
         call_tool(&server, &root, "reddb_auth_create_api_key", &key("ann")).expect("key");

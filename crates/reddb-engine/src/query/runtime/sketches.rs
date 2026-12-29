@@ -1,8 +1,3 @@
-//! Portable statistical sketches backing Tier B SQL analytics (ADR 0087):
-//! - [`HyperLogLog`]: constant-memory approximate distinct count + mergeable HLL state.
-//! - [`TDigest`]: Dunning-Ertl merging approximate quantiles + mergeable binary state.
-//! - [`SpaceSavingTopK`]: bounded-memory heavy-hitter frequency sketch for `APPROX_TOP_K`.
-
 use std::collections::HashMap;
 use std::fmt;
 
@@ -15,7 +10,6 @@ const TDIGEST_MAGIC: &[u8; 4] = b"RTD1";
 const TOPK_MAGIC: &[u8; 4] = b"RTK1";
 const DEFAULT_TOPK_CAPACITY: usize = 256;
 
-/// Error returned when two sketches cannot be merged safely.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SketchMergeError {
     IncompatiblePrecision {
@@ -40,7 +34,6 @@ impl fmt::Display for SketchMergeError {
 
 impl std::error::Error for SketchMergeError {}
 
-/// HyperLogLog cardinality estimator (binary-compatible with `reddb-server` standalone HLLs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HyperLogLog {
     precision: u8,
@@ -107,7 +100,6 @@ impl HyperLogLog {
         raw_estimate as u64
     }
 
-    /// Fail-closed HLL merge: rejects mismatched precision instead of silently ignoring updates.
     pub fn try_merge(&mut self, other: &Self) -> Result<(), SketchMergeError> {
         if self.precision != other.precision {
             return Err(SketchMergeError::IncompatiblePrecision {
@@ -170,7 +162,6 @@ struct Centroid {
     weight: f64,
 }
 
-/// Merging T-Digest approximate quantile estimator with compact binary serialization.
 #[derive(Debug, Clone)]
 pub struct TDigest {
     compression: f64,
@@ -303,7 +294,6 @@ impl TDigest {
         Some(snapshot.max)
     }
 
-    /// Encode flushed digest state to a portable binary blob (`RTD1` framing).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut snapshot = self.clone();
         snapshot.flush();
@@ -322,7 +312,6 @@ impl TDigest {
         out
     }
 
-    /// Decode a binary T-Digest blob produced by [`Self::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 40 || &bytes[0..4] != TDIGEST_MAGIC {
             return None;
@@ -384,7 +373,6 @@ fn compact_centroids(sorted: &[Centroid], compression: f64, total: f64) -> Vec<C
     out
 }
 
-/// Bounded-memory Space-Saving heavy-hitter frequency sketch backing `APPROX_TOP_K`.
 #[derive(Debug, Clone)]
 pub struct SpaceSavingTopK {
     capacity: usize,
@@ -421,7 +409,6 @@ impl SpaceSavingTopK {
             self.counts.insert(item, count);
             return;
         }
-        // Evict the minimum-count entry and carry over its count (Space-Saving).
         if let Some((min_key, min_val)) = self
             .counts
             .iter()
@@ -579,13 +566,11 @@ mod tests {
         single_plus_empty.merge(&empty);
         assert_eq!(single_plus_empty, single);
 
-        // Precision bounds: [4..=18]
         assert!(HyperLogLog::with_precision(3).is_none());
         assert!(HyperLogLog::with_precision(19).is_none());
         assert_eq!(HyperLogLog::with_precision(4).unwrap().precision(), 4);
         assert_eq!(HyperLogLog::with_precision(18).unwrap().precision(), 18);
 
-        // Mismatched precision merge is a safe no-op.
         let mut p10 = HyperLogLog::with_precision(10).unwrap();
         p10.add(b"a");
         let before = p10.clone();
@@ -594,11 +579,10 @@ mod tests {
         p10.merge(&p12);
         assert_eq!(p10, before);
 
-        // Corrupt / truncated / non-power-of-two byte buffers return None cleanly.
         assert!(HyperLogLog::from_bytes(Vec::new()).is_none());
-        assert!(HyperLogLog::from_bytes(vec![0u8; 8]).is_none()); // precision 3 (< MIN)
-        assert!(HyperLogLog::from_bytes(vec![0u8; 100]).is_none()); // not power of two
-        assert!(HyperLogLog::from_bytes(vec![0u8; 1 << 19]).is_none()); // precision 19 (> MAX)
+        assert!(HyperLogLog::from_bytes(vec![0u8; 8]).is_none());
+        assert!(HyperLogLog::from_bytes(vec![0u8; 100]).is_none());
+        assert!(HyperLogLog::from_bytes(vec![0u8; 1 << 19]).is_none());
     }
 
     #[test]
@@ -616,14 +600,12 @@ mod tests {
             c.add(format!("u-{i}").as_bytes());
         }
 
-        // Commutativity: merge(a, b) == merge(b, a)
         let mut ab = a.clone();
         ab.merge(&b);
         let mut ba = b.clone();
         ba.merge(&a);
         assert_eq!(ab, ba);
 
-        // Associativity: merge(merge(a, b), c) == merge(a, merge(b, c))
         let mut ab_c = ab.clone();
         ab_c.merge(&c);
 
@@ -633,7 +615,6 @@ mod tests {
         a_bc.merge(&bc);
         assert_eq!(ab_c, a_bc);
 
-        // Idempotence: merge(a, a) == a
         let mut aa = a.clone();
         aa.merge(&a);
         assert_eq!(aa, a);
@@ -648,7 +629,6 @@ mod tests {
         assert!(decoded_empty.is_empty());
         assert_eq!(decoded_empty.quantile(0.5), None);
 
-        // Non-finite values and non-positive weights are ignored.
         let mut filtered = TDigest::new();
         filtered.add(f64::NAN);
         filtered.add(f64::INFINITY);
@@ -657,7 +637,6 @@ mod tests {
         filtered.add_weighted(10.0, -2.5);
         assert!(filtered.is_empty());
 
-        // Single element + empty merge identity.
         let mut single = TDigest::new();
         single.add(42.5);
         assert!(!single.is_empty());
@@ -675,15 +654,14 @@ mod tests {
         single_plus_empty.merge(&empty);
         assert_eq!(single_plus_empty.quantile(0.5), Some(42.5));
 
-        // Corrupt / truncated binary blobs return None cleanly.
         assert!(TDigest::from_bytes(&[]).is_none());
         assert!(TDigest::from_bytes(b"NOPE").is_none());
         let valid = single.to_bytes();
-        assert!(TDigest::from_bytes(&valid[..20]).is_none()); // truncated header
-        assert!(TDigest::from_bytes(&valid[..valid.len() - 4]).is_none()); // truncated centroid
+        assert!(TDigest::from_bytes(&valid[..20]).is_none());
+        assert!(TDigest::from_bytes(&valid[..valid.len() - 4]).is_none());
         let mut trailing = valid.clone();
         trailing.push(0xAA);
-        assert!(TDigest::from_bytes(&trailing).is_none()); // trailing byte
+        assert!(TDigest::from_bytes(&trailing).is_none());
 
         let mut bad_magic = valid.clone();
         bad_magic[0] = b'X';
@@ -721,7 +699,6 @@ mod tests {
             direct.add(i as f64);
         }
 
-        // Commutativity: merge(a, b) vs merge(b, a)
         let mut ab = a.clone();
         ab.merge(&b);
         let mut ba = b.clone();
@@ -735,7 +712,6 @@ mod tests {
             );
         }
 
-        // Associativity: merge(merge(a, b), c) vs merge(a, merge(b, c)) vs direct
         let mut ab_c = ab.clone();
         ab_c.merge(&c);
 
@@ -772,7 +748,6 @@ mod tests {
         let decoded_empty = SpaceSavingTopK::from_bytes(&empty.to_bytes()).unwrap();
         assert!(decoded_empty.top_k(5).is_empty());
 
-        // Single element + tie-breaking (lexicographical ascending on equal counts).
         let mut tied = SpaceSavingTopK::new();
         tied.add("charlie".into(), 10);
         tied.add("alpha".into(), 10);
@@ -786,7 +761,6 @@ mod tests {
             ]
         );
 
-        // Associativity and commutativity for merges within capacity.
         let mut a = SpaceSavingTopK::new();
         a.add("x".into(), 5);
         a.add("y".into(), 3);
@@ -819,7 +793,6 @@ mod tests {
             ]
         );
 
-        // Bounded eviction preserves heavy hitters when distinct items exceed capacity.
         let mut bounded = SpaceSavingTopK::with_capacity(16);
         bounded.add("heavy_1".into(), 500);
         bounded.add("heavy_2".into(), 300);
@@ -833,19 +806,18 @@ mod tests {
             vec!["heavy_1", "heavy_2", "heavy_3"]
         );
 
-        // Corrupt / truncated binary blobs return None cleanly.
         assert!(SpaceSavingTopK::from_bytes(&[]).is_none());
         assert!(SpaceSavingTopK::from_bytes(b"BAD!").is_none());
         let valid = tied.to_bytes();
-        assert!(SpaceSavingTopK::from_bytes(&valid[..8]).is_none()); // truncated header
-        assert!(SpaceSavingTopK::from_bytes(&valid[..valid.len() - 4]).is_none()); // truncated entry
+        assert!(SpaceSavingTopK::from_bytes(&valid[..8]).is_none());
+        assert!(SpaceSavingTopK::from_bytes(&valid[..valid.len() - 4]).is_none());
         let mut bad_utf8 = Vec::new();
         bad_utf8.extend_from_slice(TOPK_MAGIC);
-        bad_utf8.extend_from_slice(&16u32.to_le_bytes()); // capacity
-        bad_utf8.extend_from_slice(&1u32.to_le_bytes()); // len = 1
-        bad_utf8.extend_from_slice(&2u32.to_le_bytes()); // slen = 2
-        bad_utf8.extend_from_slice(&[0xFF, 0xFE]); // invalid UTF-8
-        bad_utf8.extend_from_slice(&1u64.to_le_bytes()); // count
+        bad_utf8.extend_from_slice(&16u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        bad_utf8.extend_from_slice(&1u64.to_le_bytes());
         assert!(SpaceSavingTopK::from_bytes(&bad_utf8).is_none());
     }
 
@@ -885,7 +857,6 @@ mod tests {
         assert!(err.to_string().contains("left=10"));
         assert!(err.to_string().contains("right=12"));
 
-        // Even empty sketches with mismatched precision must fail closed.
         let mut empty_p10 =
             HyperLogLog::with_precision(10).expect("invariant: precision 10 is valid");
         let empty_p12 = HyperLogLog::with_precision(12).expect("invariant: precision 12 is valid");

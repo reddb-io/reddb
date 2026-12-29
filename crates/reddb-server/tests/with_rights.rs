@@ -1,5 +1,3 @@
-//! A `WITH` query needs the same rights and gives the same rows as the query
-//! with a subquery in `FROM`, over HTTP, gRPC and PostgreSQL (B-435).
 use reddb_server::auth::enforcement_mode::PolicyEnforcementMode;
 use reddb_server::auth::{policies::Policy, store::PrincipalRef};
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
@@ -24,21 +22,18 @@ const SETUP: &[&str] = &[
     "INSERT INTO secrets (id) VALUES (77)",
     "CREATE TABLE target (id INT)",
 ];
-/// `alice` has rights on single tables, and none on `secrets`.
 const RIGHTS: &str = r#"{"id":"alice","version":1,"statements":[
     {"effect":"allow","actions":["select"],
      "resources":["table:letters","table:card","table:people","command:client:query.execute"]},
     {"effect":"allow","actions":["select","insert","update","delete"],"resources":["table:target"]},
     {"effect":"deny","actions":["select"],"resources":["column:people.salary"]}]}"#;
 
-/// The values of each row, sorted, or the error.
 type Answer = Result<Vec<String>, String>;
 
 fn rows(result: &serde_json::Value) -> Vec<String> {
     let records = result["records"].as_array().cloned().unwrap_or_default();
     let mut rows: Vec<String> = records
         .iter()
-        // HTTP puts the values into an object of their own, gRPC does not.
         .map(|row| row.get("values").unwrap_or(row).to_string())
         .collect();
     rows.sort();
@@ -49,7 +44,6 @@ struct Server {
     runtime: RedDBRuntime,
     http: SocketAddr,
     grpc: SocketAddr,
-    /// One connection for all queries: logins are limited.
     postgres: Mutex<TcpStream>,
     token: String,
 }
@@ -183,7 +177,6 @@ impl Server {
         ]
     }
 
-    /// The IDs in `table`, read without a login by the embedder.
     fn ids(&self, table: &str) -> Vec<String> {
         let sql = format!("SELECT id FROM {table}");
         let result = self.runtime.execute_query(&sql).expect("read").result;
@@ -234,7 +227,6 @@ fn read_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
 }
 
 fn refused(answer: &Answer) -> bool {
-    // Over HTTP a refusal does not name the table.
     let refusal = |error: &String| error.contains("denie") || error.contains("forbidden");
     answer.as_ref().is_err_and(refusal)
 }
@@ -242,10 +234,7 @@ fn refused(answer: &Answer) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn with_gives_what_a_subquery_in_from_gives() {
     let server = Server::start().await;
-    // The query in the `WITH`, the one that reads it, and what has to be in the
-    // answer. `None` is a refusal.
     for (name, inner, outer, shown) in [
-        // The row policy hides the other letter.
         (
             "q",
             "SELECT id, phrase FROM letters",
@@ -265,7 +254,6 @@ async fn with_gives_what_a_subquery_in_from_gives() {
             None,
         ),
         ("q", "SELECT id FROM secrets", "id", None),
-        // The name of a table that the user may not read.
         (
             "secrets",
             "SELECT id, phrase FROM letters",
@@ -282,7 +270,6 @@ async fn with_gives_what_a_subquery_in_from_gives() {
     }
 }
 
-/// Both queries give one row with `shown`, or both are refused if it is `None`.
 async fn compare(server: &Server, with: &str, from: &str, shown: Option<&str>) {
     let with_answers = server.everywhere(with).await;
     let from_answers = server.everywhere(from).await;
@@ -303,12 +290,9 @@ async fn compare(server: &Server, with: &str, from: &str, shown: Option<&str>) {
     }
 }
 
-/// The new names of a column list change no right, policy or mask (B-436).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_column_list_gives_what_aliases_in_from_give() {
     let server = Server::start().await;
-    // The `WITH` up to its query, that query, the same with aliases, and what
-    // the outer query reads. The first new name is always that of the ID.
     for (list, inner, aliased, outer, shown) in [
         (
             "q (a, b)",
@@ -324,7 +308,6 @@ async fn a_column_list_gives_what_aliases_in_from_give() {
             "b",
             Some(""),
         ),
-        // The masked column gets the name of another one.
         (
             "q (pin, id)",
             "SELECT id, pin FROM card",
@@ -346,7 +329,6 @@ async fn a_column_list_gives_what_aliases_in_from_give() {
             "b",
             None,
         ),
-        // The denied column gets the name of an allowed one.
         (
             "q (id, name)",
             "SELECT id, salary FROM people",
@@ -361,7 +343,6 @@ async fn a_column_list_gives_what_aliases_in_from_give() {
             "a",
             None,
         ),
-        // The name of a table that the user may not read.
         (
             "secrets (a, b)",
             "SELECT id, phrase FROM letters",
@@ -394,7 +375,6 @@ async fn with_before_a_write_needs_the_rights_of_the_write_and_of_the_query() {
             assert!(answer.is_ok(), "{over}: {sql}: {answer:?}");
         }
     }
-    // One row from each request, and never the letter that a policy hides.
     let stored = server.ids("target");
     assert_eq!(stored.len(), 6, "{stored:?}");
     assert!(stored.iter().all(|id| id.contains('2')), "{stored:?}");

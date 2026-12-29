@@ -1,118 +1,51 @@
-//! Reverse-index from tokens to schema entities (issue #120).
-//!
-//! `SchemaVocabulary` holds a `token → Vec<VocabHit>` map. Lookups are
-//! O(1) average per token (HashMap probe + slice return). The index is
-//! kept current incrementally via `on_ddl(event)` calls from the DDL
-//! execution paths in [`super::impl_ddl`], [`super::impl_timeseries`],
-//! [`super::impl_queue`], [`super::impl_tree`], and the policy /
-//! migration dispatch in [`super::impl_core`].
-//!
-//! The AskPipeline (slice C, issue #121) uses this index in its Stage 2
-//! candidate-narrowing pass *before* spending embedding compute, so the
-//! API exposes only the read path that the pipeline needs:
-//! `lookup(token) -> &[VocabHit]`. Catalog ownership (mutating writes)
-//! stays internal to the runtime.
-//!
-//! ## Token sources
-//!
-//! - Collection names
-//! - Column names (declared in `CollectionContract`)
-//! - Doc-shape `type` / `kind` discriminator values, when surfaced via
-//!   the contract's enum metadata
-//! - Index names
-//! - Policy names
-//! - Operator-supplied descriptions when present in the catalog
-//!
-//! ## Token normalisation
-//!
-//! 1. Unicode NFKD decomposition.
-//! 2. Strip combining marks (accent-fold).
-//! 3. Lowercase.
-//! 4. Strip surrounding non-alphanumerics.
-//!
-//! `passport`, `PASSPORT`, and `pässpört` all normalise to `passport`.
-//! Pinned by `tests::normalisation_*`.
-
 use std::collections::{HashMap, HashSet};
 
-/// Stable identifier alias used by issue #120's public API. Matches the
-/// `String`-keyed collections used elsewhere in the runtime.
 pub type CollectionId = String;
-/// Column name alias.
 pub type ColumnName = String;
 
-/// One hit returned by a vocabulary lookup.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VocabHit {
     pub collection: CollectionId,
-    /// `None` when the token matched the collection name itself rather
-    /// than one of its columns.
     pub column: Option<ColumnName>,
-    /// Doc-shape `type` / `kind` discriminator value, when applicable.
     pub type_tag: Option<String>,
 }
 
-/// Catalog-shaped DDL events the index reacts to.
-///
-/// One enum per issue #120 acceptance row. The variants stay flat so
-/// the dispatch sites in `impl_ddl` etc. don't need to share AST types.
 #[derive(Debug, Clone)]
 pub enum DdlEvent {
-    /// CREATE TABLE / CREATE collection of any kind. `columns` is the
-    /// list of declared column names (may be empty for dynamic
-    /// collections); `type_tags` carries any catalog-known discriminator
-    /// values (enum variants on a `type` / `kind` column).
     CreateCollection {
         collection: CollectionId,
         columns: Vec<ColumnName>,
         type_tags: Vec<String>,
         description: Option<String>,
     },
-    /// ALTER TABLE — replaces the column / discriminator set for the
-    /// collection. Implemented as a drop+recreate of the collection's
-    /// entries to guarantee invalidation completeness.
     AlterCollection {
         collection: CollectionId,
         columns: Vec<ColumnName>,
         type_tags: Vec<String>,
         description: Option<String>,
     },
-    /// DROP TABLE / DROP collection. Removes every entry whose
-    /// `collection` field equals the dropped collection's name,
-    /// including index / policy entries scoped to it.
-    DropCollection { collection: CollectionId },
-    /// CREATE INDEX. The token feed is the index name; `columns`
-    /// captures the indexed columns so a token match can disambiguate
-    /// between the index hit and the column hits.
+    DropCollection {
+        collection: CollectionId,
+    },
     CreateIndex {
         collection: CollectionId,
         index: String,
         columns: Vec<ColumnName>,
     },
-    /// DROP INDEX. Removes the index-name token entry.
     DropIndex {
         collection: CollectionId,
         index: String,
     },
-    /// CREATE POLICY. Policy names are token sources for the AskPipeline
-    /// when an operator asks "show me the rls policy that..." —
-    /// matching `PolicyName` should resolve back to the table.
     CreatePolicy {
         collection: CollectionId,
         policy: String,
     },
-    /// DROP POLICY.
     DropPolicy {
         collection: CollectionId,
         policy: String,
     },
 }
 
-/// Reverse index `token -> Vec<VocabHit>`.
-///
-/// `lookup` is O(token count): one HashMap probe to retrieve the slice,
-/// then the caller iterates the (typically small) slice. Empty when the
-/// token has no match.
 #[derive(Debug, Clone, Default)]
 pub struct SchemaVocabulary {
     inverted: HashMap<String, Vec<VocabHit>>,
@@ -123,9 +56,6 @@ impl SchemaVocabulary {
         Self::default()
     }
 
-    /// Lookup a token. The caller is expected to pass the *raw* token;
-    /// we normalise before probing so callers don't have to remember
-    /// the rule.
     pub fn lookup(&self, token: &str) -> &[VocabHit] {
         let key = match normalise(token) {
             Some(k) => k,
@@ -134,7 +64,6 @@ impl SchemaVocabulary {
         self.inverted.get(&key).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
-    /// Apply a DDL event to the index.
     pub fn on_ddl(&mut self, event: DdlEvent) {
         match event {
             DdlEvent::CreateCollection {
@@ -151,9 +80,6 @@ impl SchemaVocabulary {
                 type_tags,
                 description,
             } => {
-                // Drop+recreate is the simplest way to keep
-                // invalidation complete: stale columns / discriminators
-                // never linger after an ALTER ... DROP COLUMN.
                 self.purge_collection_entries(&collection);
                 self.insert_collection(&collection, &columns, &type_tags, description.as_deref());
             }
@@ -234,7 +160,6 @@ impl SchemaVocabulary {
         type_tags: &[String],
         description: Option<&str>,
     ) {
-        // Collection-name-only hit.
         self.insert_token(
             collection,
             VocabHit {
@@ -243,7 +168,6 @@ impl SchemaVocabulary {
                 type_tag: None,
             },
         );
-        // One hit per column.
         for column in columns {
             self.insert_token(
                 column,
@@ -254,7 +178,6 @@ impl SchemaVocabulary {
                 },
             );
         }
-        // One hit per type tag, attached to the collection (no column).
         for tag in type_tags {
             self.insert_token(
                 tag,
@@ -265,7 +188,6 @@ impl SchemaVocabulary {
                 },
             );
         }
-        // Description tokens fan into individual word entries.
         if let Some(text) = description {
             for word in tokenise_description(text) {
                 self.insert_token(
@@ -290,10 +212,6 @@ impl SchemaVocabulary {
             },
         );
         for column in columns {
-            // Surface the column too so a token match still leads back
-            // to the collection even if the column wasn't declared in
-            // the CollectionContract (e.g. CREATE INDEX over a dynamic
-            // doc shape).
             self.insert_token(
                 column,
                 VocabHit {
@@ -313,8 +231,6 @@ impl SchemaVocabulary {
         }
     }
 
-    /// Remove every entry whose `collection` matches. Empty buckets are
-    /// pruned so the HashMap stays compact.
     fn purge_collection_entries(&mut self, collection: &str) {
         let mut empty_keys: Vec<String> = Vec::new();
         for (key, bucket) in self.inverted.iter_mut() {
@@ -328,8 +244,6 @@ impl SchemaVocabulary {
         }
     }
 
-    /// Remove the entries under one token whose hit predicate matches
-    /// for the given collection.
     fn remove_token_for<F>(&mut self, raw: &str, collection: &str, predicate: F)
     where
         F: Fn(&VocabHit) -> bool,
@@ -344,13 +258,11 @@ impl SchemaVocabulary {
         }
     }
 
-    /// Number of distinct tokens currently indexed. Test helper.
     #[cfg(test)]
     pub(crate) fn token_count(&self) -> usize {
         self.inverted.len()
     }
 
-    /// Distinct collections covered. Test helper.
     #[cfg(test)]
     pub(crate) fn collections(&self) -> HashSet<String> {
         self.inverted
@@ -360,23 +272,12 @@ impl SchemaVocabulary {
     }
 }
 
-// `HashSet` is used by test-only helpers; the import has to stay
-// outside the `cfg(test)` block so doc-builds do not trip an unused
-// import warning when tests are off.
 #[allow(dead_code)]
 fn _force_hashset_use(_: HashSet<String>) {}
 
-/// Normalise a raw token to its index key. Returns `None` when the
-/// resulting string would be empty (e.g. caller passed `"---"`).
 pub fn normalise(raw: &str) -> Option<String> {
     let mut buf = String::with_capacity(raw.len());
     for ch in nfkd_decompose(raw) {
-        // Strip Unicode combining marks (accents / diacritics). The
-        // common Latin set we care about (`U+0300..=U+036F`) covers
-        // every diacritic that the issue's test corpus exercises;
-        // wider blocks (`U+1AB0..U+1AFF`, `U+1DC0..U+1DFF`,
-        // `U+20D0..U+20FF`, `U+FE20..U+FE2F`) are also stripped so
-        // exotic inputs don't smuggle invisible marks through.
         if is_combining_mark(ch) {
             continue;
         }
@@ -392,22 +293,12 @@ pub fn normalise(raw: &str) -> Option<String> {
     }
 }
 
-/// Lazy NFKD decomposition without pulling a new crate. The runtime
-/// already lives without `unicode-normalization`, so we hand-roll a
-/// minimal pre-composed-Latin folder. It covers every accented letter
-/// the issue's `passaporte`/`pässäpörte` test exercises plus the
-/// common European diacritics. Anything outside the table passes
-/// through unchanged.
 fn nfkd_decompose(input: &str) -> impl Iterator<Item = char> + '_ {
     input.chars().flat_map(decompose_char)
 }
 
 fn decompose_char(ch: char) -> Vec<char> {
-    // Map of pre-composed → (base, combining mark). Only the marks we
-    // need for accent-folding common European text. Anything else is
-    // emitted verbatim.
     let pair: Option<(char, char)> = match ch {
-        // Lowercase a
         'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => Some((
             'a',
             match ch {
@@ -420,7 +311,6 @@ fn decompose_char(ch: char) -> Vec<char> {
                 _ => unreachable!(),
             },
         )),
-        // Uppercase A
         'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => Some((
             'A',
             match ch {
@@ -433,7 +323,6 @@ fn decompose_char(ch: char) -> Vec<char> {
                 _ => unreachable!(),
             },
         )),
-        // Lowercase e
         'è' | 'é' | 'ê' | 'ë' => Some((
             'e',
             match ch {
@@ -546,7 +435,6 @@ fn is_combining_mark(ch: char) -> bool {
         | 0xFE20..=0xFE2F)
 }
 
-/// Split a description into normalised word tokens.
 fn tokenise_description(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter_map(normalise)
@@ -574,14 +462,12 @@ mod tests {
 
     #[test]
     fn normalisation_strips_accents() {
-        // Pin: passport ≡ PASSPORT ≡ pässpört.
         let lowered = normalise("passport").unwrap();
         let upper = normalise("PASSPORT").unwrap();
         let accented = normalise("pässpört").unwrap();
         assert_eq!(lowered, "passport");
         assert_eq!(upper, "passport");
         assert_eq!(accented, "passport");
-        // Portuguese passaporte vs PASSAPORTE vs pässäpörte all collapse.
         let pt = normalise("passaporte").unwrap();
         let pt_upper = normalise("PASSAPORTE").unwrap();
         let pt_accented = normalise("pässäpörte").unwrap();
@@ -594,7 +480,6 @@ mod tests {
     fn normalisation_strips_surrounding_punctuation() {
         assert_eq!(normalise("---email---").as_deref(), Some("email"));
         assert_eq!(normalise("?id?").as_deref(), Some("id"));
-        // Inner punctuation is preserved (single-token rule).
         assert_eq!(normalise("snake_case").as_deref(), Some("snake_case"));
     }
 
@@ -631,8 +516,6 @@ mod tests {
     fn lookup_is_accent_fold_aware() {
         let mut vocab = SchemaVocabulary::new();
         vocab.on_ddl(create_event("passaporte", &["id"]));
-        // Hits arrive even when the caller passes a different
-        // accent / case form than the one the DDL declared.
         let via_accents = vocab.lookup("PÄSSÄPÖRTE");
         assert_eq!(via_accents.len(), 1);
         assert_eq!(via_accents[0].collection, "passaporte");
@@ -647,10 +530,8 @@ mod tests {
         vocab.on_ddl(DdlEvent::DropCollection {
             collection: "users".to_string(),
         });
-        // No stale entries.
         assert!(vocab.lookup("users").is_empty());
         assert!(vocab.lookup("email").is_empty());
-        // Other collection still resolves.
         let id_hits = vocab.lookup("id");
         assert_eq!(id_hits.len(), 1);
         assert_eq!(id_hits[0].collection, "orders");
@@ -666,9 +547,7 @@ mod tests {
             type_tags: Vec::new(),
             description: None,
         });
-        // Old column dropped.
         assert!(vocab.lookup("email").is_empty());
-        // New column visible.
         let username_hits = vocab.lookup("username");
         assert_eq!(username_hits.len(), 1);
         assert_eq!(username_hits[0].column.as_deref(), Some("username"));
@@ -768,16 +647,9 @@ mod tests {
         assert!(!vocabulary.lookup("current").is_empty());
     }
 
-    // -- Property test (issue #120 acceptance row) --
-    //
-    // For 256 random (schema, query) pairs: every token the lookup
-    // returns must point at a collection that *actually* contains the
-    // referenced column. No phantom hits.
     use proptest::prelude::*;
 
     fn ascii_ident() -> impl Strategy<Value = String> {
-        // Compact alphabetic identifier so the property test stays
-        // deterministic and bounded.
         "[a-z][a-z0-9_]{0,8}".prop_map(|s| s)
     }
 
@@ -798,9 +670,6 @@ mod tests {
             schema in schema_strategy(),
             query_tokens in prop::collection::vec(ascii_ident(), 1..8),
         ) {
-            // Build the fixture from the random schema. Disambiguate
-            // collection names so two CREATE TABLE events on the same
-            // name don't double-count.
             let mut seen = HashSet::new();
             let mut deduped: Vec<(String, Vec<String>)> = Vec::new();
             for (collection, columns) in schema {
@@ -822,7 +691,6 @@ mod tests {
                     description: None,
                 });
             }
-            // Index for verification.
             let by_collection: HashMap<String, HashSet<String>> = deduped
                 .iter()
                 .map(|(c, cols)| (c.clone(), cols.iter().cloned().collect()))
@@ -843,10 +711,6 @@ mod tests {
                             );
                         }
                         None => {
-                            // Collection-name hit: token must normalise
-                            // to the collection name itself (or be a
-                            // type_tag, but the schema strategy doesn't
-                            // emit type_tags).
                             let normalised_collection = normalise(&hit.collection)
                                 .unwrap_or_default();
                             let normalised_token = normalise(&token).unwrap_or_default();

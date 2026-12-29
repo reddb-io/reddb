@@ -5,16 +5,10 @@ use reddb_types::Value;
 use std::cell::{Cell, RefCell};
 
 thread_local! {
-    /// Statements this thread answered from one end of an index.
     pub(super) static READS: Cell<u64> = const { Cell::new(0) };
-    /// Read as before, and how many statements did.
     pub(super) static OFF: Cell<bool> = const { Cell::new(false) };
     pub(super) static FULL_READS: Cell<u64> = const { Cell::new(0) };
-    /// Give up early while hardly any row matches, as the server does. `open`
-    /// turns it off, so that small tables reach every interval.
     pub(super) static STOP_WITHOUT_MATCHES: Cell<bool> = const { Cell::new(true) };
-    /// Read the pages after one that was looked up in vain as before, as the
-    /// server does.
     pub(super) static REMEMBERS: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -34,7 +28,6 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<(Option<Value>, Option<Value>)
     let answer = runtime
         .execute_query(sql)
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
-    // Keep the actual scan counters separate from the forced reference read.
     if !OFF.get() {
         TRACE.with_borrow_mut(|trace| {
             if let Some(trace) = trace {
@@ -49,8 +42,6 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<(Option<Value>, Option<Value>)
         .collect()
 }
 
-/// The answer, checked against the one of the full read, and whether it came
-/// from the end of the index.
 fn same(
     runtime: &RedDBRuntime,
     sql: &str,
@@ -59,7 +50,6 @@ fn same(
     let before = READS.with(Cell::get);
     let answer = rows(runtime, sql);
     let used = READS.with(Cell::get) != before;
-    // Written another way, so that no stored answer is repeated.
     let full_reads = FULL_READS.with(Cell::get);
     OFF.with(|off| off.set(true));
     let expected = rows(runtime, &sql.replace("SELECT id, at", "SELECT  id,  at"));
@@ -79,7 +69,6 @@ impl Random {
     }
 }
 
-/// How `at` is written for a row: `None` leaves the column out.
 type Writes = fn(&mut Random, u64) -> Option<String>;
 
 fn insert(runtime: &RedDBRuntime, random: &mut Random, ids: std::ops::Range<u64>, at: Writes) {
@@ -142,8 +131,6 @@ fn compare(runtime: &RedDBRuntime, random: &mut Random, middle: &str, state: &st
     used
 }
 
-// One test for each kind of column, so that they run side by side and each has
-// its own time limit.
 #[test]
 fn an_index_end_answers_as_the_full_read_does_for_numbers() {
     index_end_answers_as_the_full_read("every row", "INTEGER", "2500", |random, _| {
@@ -256,7 +243,6 @@ fn table_with_times(directory: &tempfile::TempDir, rows: u64) -> RedDBRuntime {
         "CREATE TABLE t (id INTEGER, kind INTEGER, at INTEGER)",
     );
     run(&runtime, "CREATE INDEX t_at ON t (at) USING BTREE");
-    // Batches with one time each.
     insert(&runtime, &mut Random(7), 0..rows, |_, id| {
         Some((id / 300).to_string())
     });
@@ -269,7 +255,6 @@ const NEWEST: &str = "SELECT id, at FROM t ORDER BY at DESC LIMIT 10";
 #[test]
 fn many_equal_values_at_the_border_keep_their_order() {
     let directory = tempfile::tempdir().expect("directory");
-    // The two reads across a border take all 600 rows of both values.
     let runtime = table_with_times(&directory, 24_000);
     let (newest, used) = same(&runtime, NEWEST, "equal values");
     assert!(used, "300 equal values are few of 24,000 rows");
@@ -365,7 +350,6 @@ fn a_cursor_after_reopen_tracks_commits_and_rollbacks() {
         runtime
     };
     let runtime = open_again();
-    // The stored keys end at 79, with 300 rows sharing each key.
     let cursor = "SELECT id, at FROM t WHERE at < 81 ORDER BY at DESC LIMIT 10";
     let check = |db: &RedDBRuntime, sql: &str, first: i64, state: &str| {
         let (page, used) = same(db, sql, state);
@@ -443,8 +427,6 @@ type AfterTwo = Box<dyn FnOnce(&super::OrderedEnd)>;
 
 #[derive(Default)]
 struct Trace {
-    // Only the optimized candidate path reports here. A subsequent full read
-    // is an intentional fallback, never counted as a repeated interval.
     spent: Vec<usize>,
     batches: Vec<Vec<EntityId>>,
     hits: Vec<usize>,
@@ -473,8 +455,6 @@ pub(super) fn seen_growth_request(previous: usize, bytes: usize) -> usize {
         let Some(trace) = trace else { return bytes };
         trace.growth.push(previous);
         if trace.deny_growth_at == Some(previous) {
-            // A live reservation cannot grow by this amount. Exercise the real
-            // refusal before try_reserve, without changing process-wide limits.
             usize::MAX
         } else {
             bytes
@@ -575,8 +555,6 @@ fn reverse_pages_stop_at_the_limit_with_and_without_a_cursor() {
     run(&db, "SET CONFIG runtime.result_cache.enabled = false");
     run(&db, "CREATE TABLE orders (id INT PRIMARY KEY, created INT)");
     run(&db, "CREATE INDEX orders_created ON orders (created)");
-    // Insertion order differs from index order. Build the oracle independently
-    // of both the candidate scan and the SQL sorter.
     let mut orders: Vec<_> = (1..=4_000_i64)
         .map(|id| (id, id * 7_919 % 100_000))
         .collect();
@@ -645,7 +623,6 @@ fn reverse_cursor_keeps_the_entire_last_group() {
     let (page, used) = same(&db, sql, "cursor stops inside the last key");
     let trace = finish();
     assert!(used);
-    // Eight higher keys followed by the complete eight-row tie.
     assert_disjoint(&trace, &[16]);
     assert_eq!(trace.hits, [16]);
     assert_eq!(page[8].0, Some(Value::Integer(4_080)));
@@ -660,8 +637,6 @@ fn reverse_cursor_breaks_ties_by_scan_position_even_when_user_ids_decrease() {
     run(&db, "SET CONFIG runtime.result_cache.enabled = false");
     run(&db, "CREATE TABLE t (id INTEGER, at INTEGER)");
     run(&db, "CREATE INDEX t_at ON t (at) USING BTREE");
-    // The first two physical rows tie. Neither the smaller user ID nor the
-    // first posting encountered walking backwards determines the winner.
     run(
         &db,
         "INSERT INTO t (id, at) VALUES (99, 8), (2, 8), (3, 9), (4, 7)",
@@ -768,9 +743,6 @@ fn disjoint_all_equal_cannot_bypass_the_posting_limit() {
     assert_disjoint(&trace, &[]);
 }
 
-/// Nothing matches, so every part of the index is read in vain. The server stops
-/// after one row in 512. The limit for any page, one row in 32 or 64 rows and
-/// 1,024 rows beyond the page, holds without that rule too.
 #[test]
 fn a_reverse_page_without_a_match_stops_at_its_limit() {
     let parts: [(i64, &[usize], &[usize]); 4] = [
@@ -805,7 +777,6 @@ fn a_reverse_page_without_a_match_stops_at_its_limit() {
     }
 }
 
-/// Without that, every such page paid for its lookups.
 #[test]
 fn a_page_without_a_match_spares_the_next_ones_the_lookup() {
     let dir = tempfile::tempdir().unwrap();
@@ -825,7 +796,6 @@ fn a_page_without_a_match_spares_the_next_ones_the_lookup() {
             assert!(!page(&format!("kind = {value}"), &[]));
         }
     }
-    // Other conditions, and none, are not affected.
     assert!(!page("kind = 5", &[18, 39]));
     assert!(!page("kind = 5 AND id > 0", &[18, 39]));
     assert!(
@@ -849,13 +819,11 @@ fn a_page_with_matches_reads_beyond_the_early_stop() {
     run(&db, "SET CONFIG runtime.result_cache.enabled = false");
     run(&db, "CREATE TABLE t (id INTEGER, kind INTEGER, at INTEGER)");
     run(&db, "CREATE INDEX t_at ON t (at) USING BTREE");
-    // `kind` is one of 20 values.
     insert(&db, &mut Random(7), 0..36_000, |_, id| Some(id.to_string()));
     db.flush().expect("publish fixture");
     STOP_WITHOUT_MATCHES.set(true);
     let cases: [(&str, &[usize], &[usize]); 3] = [
         ("kind <> 3", &[18], &[17]),
-        // Three rows match within the first 70, which promises the page.
         ("kind = 5", &[18, 70, 74, 522], &[0, 3, 0, 19]),
         ("kind = 99", &[18, 70], &[0, 0]),
     ];
@@ -869,8 +837,6 @@ fn a_page_with_matches_reads_beyond_the_early_stop() {
         assert_eq!(trace.hits, hits, "{condition}");
     }
 
-    // A step beyond the last row that may be read ends there. Without that, the
-    // first 74 were read in vain.
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(&dir);
     db.stop_background_tasks_for_test();
@@ -888,8 +854,6 @@ fn a_page_with_matches_reads_beyond_the_early_stop() {
     assert_disjoint(&trace, &[9, 18, 74, 156]);
     assert_eq!(trace.hits, [2, 0, 6, 7]);
 
-    // Every row of the range meets a condition on the ordered column alone, so
-    // this table is not too small.
     let small_dir = tempfile::tempdir().unwrap();
     let small = fixture(&small_dir, 512, |id| id);
     STOP_WITHOUT_MATCHES.set(true);
@@ -954,13 +918,10 @@ fn disjoint_limits_apply_to_the_whole_page_including_the_last_tie() {
             id
         }
     });
-    // The last interval alone would fit (570 <= 625), but 650 would not.
     start(Trace::default());
     assert!(!same(&db, PAGE, "last group exceeds the remaining posting budget").1);
     assert_disjoint(&finish(), &[24, 80]);
 
-    // Start at the opposite end. The last interval alone would fit the sort
-    // guard, yet 24 + 56 + 448 exceeds it. The full read sorts only 26 hits.
     let reverse = PAGE.replace("ASC", "DESC");
     run(
         &db,
@@ -992,8 +953,6 @@ fn disjoint_nulls_and_strict_bounds_require_a_complete_answer() {
     assert_disjoint(&trace, &[16]);
     assert_eq!(trace.hits, [5]);
     assert!(!same(&db, &sql.replace("LAST", "FIRST"), "leading nulls").1);
-    // A nullable index with explicit NULL postings can conservatively refuse
-    // a homogeneous numeric range. Check the indexed bounds on a clean tree.
     let clean_dir = tempfile::tempdir().unwrap();
     let clean = fixture(&clean_dir, 512, |id| id);
     let bounded = sql.replace("kind = 1", "kind = 1 AND at > 1 AND at < 5");
@@ -1079,9 +1038,6 @@ fn disjoint_cancellation_after_two_intervals_is_an_error() {
     assert!(error.contains("query_cancelled"), "{error}");
 }
 
-// A range on id also names the implicit HASH index. The ordered planner
-// requires a BTREE range for every competing index, so the default must
-// decline before the first interval. Check the plan and actual read separately.
 fn id_range_read(
     db: &RedDBRuntime,
     sql: &str,
@@ -1145,7 +1101,6 @@ fn disjoint_late_hit_admits_ids_even_with_no_earlier_matches() {
         let dir = tempfile::tempdir().unwrap();
         let db = fixture(&dir, 20_000, |id| id);
         let baseline = db.memory_accounting().used_bytes(MemoryPool::QueryBuffers);
-        // The same table can still use t_at when id is not in the predicate.
         start(Trace::default());
         assert!(same(&db, NEWEST, "default one interval").1);
         let trace = finish();
@@ -1188,7 +1143,6 @@ fn disjoint_late_hit_admits_ids_even_with_no_earlier_matches() {
     );
     assert_eq!(charged(), baseline);
 
-    // Deny the third interval only, after the retained set grew successfully.
     let (fallback, used, trace) = id_range_read(
         &db,
         sql,
@@ -1228,8 +1182,6 @@ fn disjoint_touched_disk_posting_and_replacement_both_count() {
     let dir = tempfile::tempdir().unwrap();
     let db = without_id_index(&dir, 2_560);
     run(&db, update);
-    // The table admits 80 postings. The replacement and its superseded
-    // disk entry both fall in the second interval. Only one is a candidate.
     let (page, used, trace) = id_range_read(&db, sql, false, Trace::default());
     assert_eq!(page, control);
     assert_eq!(page, consecutive(31));
@@ -1239,8 +1191,6 @@ fn disjoint_touched_disk_posting_and_replacement_both_count() {
     assert_eq!(trace.batches[1].len(), 56);
     assert_eq!(trace.hits, [0, 54]);
 
-    // With one more offset row the last interval by itself would fit,
-    // but 24 earlier postings plus 57 raw postings exceed the limit.
     let (page, used, trace) = id_range_read(&db, &over, false, Trace::default());
     assert_eq!(page, control_over);
     assert_eq!(page, consecutive(32));

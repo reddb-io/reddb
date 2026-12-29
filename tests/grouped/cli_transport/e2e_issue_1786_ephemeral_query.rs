@@ -1,10 +1,3 @@
-//! End-to-end CLI tests for the ephemeral-store tracer (issues #1786, #1792).
-//!
-//! Spawns the real `red` binary via `CARGO_BIN_EXE_red` so the full
-//! `main()` path is exercised: `red query <file.csv|file.tsv|file.json|file.ndjson> <sql>`
-//! materializes the file into a throwaway in-memory store, runs the
-//! query, prints the result, and leaves nothing durable behind.
-
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -71,7 +64,6 @@ fn red_query_csv_file_no_server_no_store() {
     fs::write(&path, "id,name,age\n1,Alice,30\n2,Bob,9\n").expect("write fixture");
     let path_str = path.display().to_string();
 
-    // Query by the positional alias, JSON so the assertion is byte-stable.
     let (code, stdout, stderr) = run_query(&path_str, "SELECT count(*) AS n FROM t", &["--json"]);
     assert_eq!(code, 0, "exit != 0; stderr: {stderr}");
     assert!(stdout.contains("\"ok\":true"), "stdout: {stdout}");
@@ -80,8 +72,6 @@ fn red_query_csv_file_no_server_no_store() {
         "expected count 2; stdout: {stdout}"
     );
 
-    // Query by the sanitized file-stem name, numeric filter proves typed
-    // columns (only the age-30 row survives `age > 26`).
     let (code, stdout, stderr) = run_query(
         &path_str,
         "SELECT name FROM people WHERE age > 26",
@@ -91,7 +81,6 @@ fn red_query_csv_file_no_server_no_store() {
     assert!(stdout.contains("\"Alice\""), "stdout: {stdout}");
     assert!(!stdout.contains("\"Bob\""), "Bob leaked: {stdout}");
 
-    // The ephemeral store leaves no durable artifacts next to the file.
     let mut names: Vec<String> = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

@@ -9,11 +9,6 @@ use super::cache::{BlobCacheHit, BlobCacheKey};
 use super::entry::Entry;
 use crate::storage::cache::extended_ttl::{EffectiveExpiry, ExpiryDecision, ExtendedTtlPolicy};
 
-/// Blob Cache L1 shard.
-///
-/// Decision #218 documents this as the tiered-cache exception to the
-/// page-cache SIEVE invariant: priority may bias victim choice, but the shard
-/// still falls back to the normal `visited` sweep.
 #[derive(Debug)]
 pub(super) struct Shard {
     entries: IndexMap<BlobCacheKey, Entry>,
@@ -39,8 +34,6 @@ struct ExpiryRecord {
 
 impl Ord for ExpiryRecord {
     fn cmp(&self, other: &Self) -> CmpOrdering {
-        // BinaryHeap is a max-heap. Reverse deadline/sequence ordering so the
-        // earliest deadline is at the top without requiring BlobCacheKey: Ord.
         other
             .deadline_unix_ms
             .cmp(&self.deadline_unix_ms)
@@ -81,8 +74,6 @@ impl Shard {
         self.get_by_parts(&key.namespace, &key.key, now_ms, namespace_generation)
     }
 
-    /// Common hot hits only touch SIEVE's advisory visited bit. Idle/stale
-    /// policies and removal still require the exclusive, revalidated path.
     pub(super) fn shared_hit(
         &self,
         namespace: &str,
@@ -98,8 +89,6 @@ impl Shard {
             return None;
         }
         entry.visited.store(true, Ordering::Relaxed);
-        // last_access is used only by immutable extended-TTL policies. An
-        // ordinary hit need not mutate it while holding a shared shard guard.
         Some(entry.hit())
     }
 
@@ -391,8 +380,6 @@ impl Shard {
         Some((key, entry))
     }
 
-    /// Remove due entries from the deadline index. Stale heap records are
-    /// validated against the current entry and discarded lazily.
     pub(super) fn sweep_expired(
         &mut self,
         now_ms: u64,
@@ -456,9 +443,6 @@ impl Shard {
         sweep
     }
 
-    /// Reclaim entries hidden by an O(1) namespace generation flush. This is
-    /// deliberately separate from TTL expiry so ordinary sweeps do not scan
-    /// the cache when no namespace flush is pending.
     pub(super) fn sweep_stale_generations(
         &mut self,
         namespace_generations: &HashMap<String, u64>,
@@ -638,9 +622,6 @@ pub(super) enum Lookup {
     Hit(BlobCacheHit),
     Present,
     Expired(Entry),
-    /// Entry was killed by the idle TTL gate of an `ExtendedTtlPolicy`.
-    /// Distinguished from [`Expired`] so the cache-level counter for
-    /// idle evictions stays separate from hard-TTL expirations.
     IdleEvicted(Entry),
     Stale(Entry),
     Miss,

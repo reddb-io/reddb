@@ -1,6 +1,3 @@
-//! Text operations shared by command and configuration suggestions.
-
-/// Edit distance in Unicode scalar values. Keep one row for the shorter input.
 pub fn levenshtein(a: &str, b: &str) -> usize {
     if a == b {
         return 0;
@@ -56,8 +53,6 @@ mod tests {
 
     #[test]
     fn short_unicode_strings_match_exhaustive_edits() {
-        // Try all possible first edits. No prefix optimization, byte indexing
-        // or row reuse from the production implementation.
         fn edits(a: &[char], b: &[char]) -> usize {
             match (a, b) {
                 ([], _) => b.len(),
@@ -69,7 +64,6 @@ mod tests {
             }
         }
         let mut words = vec![String::new()];
-        // Include characters with shared leading bytes and combining marks.
         let mut start = 0;
         for _ in 0..3 {
             let end = words.len();

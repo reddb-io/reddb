@@ -1,5 +1,3 @@
-//! Stable Config keyed command execution.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -100,10 +98,6 @@ impl RedDBRuntime {
                 ));
             }
         }
-        // `red.config` written through the keyed CONFIG surface (`PUT
-        // CONFIG red.config …`, `/v1/config/red.config/…`, the MCP config
-        // tools) takes the same gate as `SET CONFIG`: admin-only
-        // namespaces, login-protection bounds, and a reload afterwards.
         let red_config_key = match cmd {
             ConfigCommand::Put {
                 collection,
@@ -117,8 +111,6 @@ impl RedDBRuntime {
                 value,
                 ..
             } if is_red_config_collection(collection) => {
-                // The parser keeps the single quotes of `'app.color'`, so that
-                // key would be a new one that no setting reads.
                 if key.contains('\'') {
                     let name = key.trim_matches('\'');
                     return Err(RedDBError::Query(format!(
@@ -141,8 +133,6 @@ impl RedDBRuntime {
         {
             self.reload_login_settings();
         }
-        // Reads of red.config redact sensitive values for non-admins, like
-        // SHOW CONFIG.
         let red_config_read = match cmd {
             ConfigCommand::Get { collection, .. }
             | ConfigCommand::Resolve { collection, .. }
@@ -466,10 +456,6 @@ impl RedDBRuntime {
             );
             return Err(err);
         }
-        // #712 / S5A: reject invalid values for the enforcement-mode
-        // config key before any storage mutation. The allowlist lives
-        // on PolicyEnforcementMode::parse so it stays in lockstep with
-        // the evaluator's understanding of the modes.
         if is_enforcement_mode_config(collection, key) {
             if let Err(err) = validate_enforcement_mode_value(&value) {
                 let _ = self.emit_config_mutation_event(
@@ -605,9 +591,6 @@ impl RedDBRuntime {
             self.invalidate_result_cache();
             return Err(err);
         }
-        // #712 / S5A: now that the write is durable and audited, push
-        // the new mode into the live AuthStore so subsequent IAM
-        // decisions honour it without waiting for a restart.
         if is_enforcement_mode_config(collection, key) {
             if let Some(auth_store) = self.inner.auth_store.read().clone() {
                 if let Value::Text(text) =
@@ -1029,7 +1012,6 @@ impl RedDBRuntime {
             )?;
             return Ok(());
         }
-        // Two first values at once make one contract, with one creator.
         let _publication = store.vault_publication_lock.lock();
         if self.db().collection_contract(collection).is_some() {
             return Ok(());
@@ -1234,8 +1216,6 @@ impl RedDBRuntime {
         if self.vcs_is_versioned(collection)? {
             return Ok(());
         }
-        // Keep the existing retention policy and stable version ordering; the
-        // decision needs identities, not every retained value's payload.
         let mut versions = Vec::new();
         self.visit_config_versions(collection, Some(key), true, |version| {
             versions.push((version.version, version.id));
@@ -1590,11 +1570,6 @@ impl RedDBRuntime {
         event
     }
 
-    /// `SecretRefGuard` write-side enforcement. When the inbound config
-    /// value is a `secret_ref`, peek the vault target without auditing and
-    /// reject the write if the target already resolves to another
-    /// `secret_ref` (depth ≥ 2 or a self/mutual cycle). Returns `Some(err)`
-    /// when the write must be refused; `None` otherwise.
     fn secret_ref_guard_write_check(
         &self,
         collection: &str,
@@ -1686,7 +1661,6 @@ impl RedDBRuntime {
     }
 }
 
-/// Whether `collection` names `red.config` (any spelling of it).
 fn is_red_config_collection(collection: &str) -> bool {
     reddb_engine::storage::system_collection_names::canonical_or_self(
         &collection.to_ascii_lowercase(),
@@ -1706,10 +1680,6 @@ pub(super) fn validate_red_config_content_key(collection: &str, key: &str) -> Re
     Ok(())
 }
 
-/// `SecretRefGuard` — returns `true` when the storage value carries the
-/// canonical `secret_ref` JSON shape (`{"type":"secret_ref", …}`). Drives
-/// the depth-1 invariant: a value that looks like a secret_ref is treated
-/// as indirection, never as terminal plaintext.
 fn value_looks_like_secret_ref(value: &Value) -> bool {
     let Value::Json(bytes) = value else {
         return false;
@@ -1878,17 +1848,10 @@ fn validate_config_value_type(value: &Value, value_type: ConfigValueType) -> Red
     }
 }
 
-/// `true` when `(collection, key)` addresses the policy enforcement
-/// mode flag (#712 / S5A). The flag lives under `red.config` so the
-/// rest of the config infrastructure (managed-config registry, audit,
-/// history) governs it for free.
 fn is_enforcement_mode_config(collection: &str, key: &str) -> bool {
     collection == "red.config" && key == "policy.enforcement_mode"
 }
 
-/// Reject any value the policy evaluator does not understand. Surfaced
-/// as `InvalidConfig` so the SQL error path mirrors how other config
-/// validation failures are reported.
 fn validate_enforcement_mode_value(value: &Value) -> RedDBResult<()> {
     let text = match value {
         Value::Text(text) => text.as_ref(),

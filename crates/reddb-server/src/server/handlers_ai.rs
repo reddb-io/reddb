@@ -35,10 +35,7 @@ struct AiPromptSaveOptions {
 }
 
 impl RedDBServer {
-    /// GET /config — export all red.config KV pairs as a nested JSON tree.
     pub(crate) fn handle_config_export(&self) -> HttpResponse {
-        // The same read gate as `SHOW CONFIG`, with sensitive values
-        // redacted for non-admins.
         if let Err(err) = self.runtime.check_config_read_privilege() {
             return json_error(403, err.to_string());
         }
@@ -93,7 +90,6 @@ impl RedDBServer {
                     _ => JsonValue::String(value.to_string()),
                 };
 
-                // Build nested tree from dot-notation key
                 let parts: Vec<&str> = key.split('.').collect();
                 insert_nested(&mut root, &parts, json_val);
             }
@@ -109,7 +105,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(wrapper))
     }
 
-    /// GET /config/{key} — get a single config value or subtree.
     pub(crate) fn handle_config_get_key(&self, key_path: &str) -> HttpResponse {
         let prefix = key_path.trim_matches('.');
         if prefix.starts_with("red.") {
@@ -216,7 +211,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(obj))
     }
 
-    /// PUT /config/{key} — set a single config value.
     pub(crate) fn handle_config_set_key(&self, key_path: &str, body: Vec<u8>) -> HttpResponse {
         let key = key_path.trim_matches('.').to_string();
         if key.is_empty() {
@@ -236,15 +230,11 @@ impl RedDBServer {
             Err(resp) => return resp,
         };
 
-        // Accept {"value": X} or just X directly
         let value = match payload.get("value") {
             Some(v) => v.clone(),
             None => payload.clone(),
         };
 
-        // The same gate as `SET CONFIG` for every leaf written (admin-only
-        // namespaces, IAM, managed keys), login-protection bounds, and an
-        // audit event per key.
         let mut leaves = Vec::new();
         flatten_json(&key, &value, &mut leaves);
         let writes: Vec<(String, Option<Value>)> = leaves
@@ -255,7 +245,6 @@ impl RedDBServer {
             return config_write_error(err);
         }
 
-        // If value is an object, set as subtree
         if let JsonValue::Object(_) = &value {
             let count = match self.runtime.change_setting(&key, &value) {
                 Ok(count) => count,
@@ -270,8 +259,6 @@ impl RedDBServer {
             return json_response(200, JsonValue::Object(obj));
         }
 
-        // Through the config store, like `SET CONFIG`: red.config is not
-        // reachable through the KV surfaces.
         match self
             .runtime
             .change_setting(&key, &config_scalar_json(&value))
@@ -289,7 +276,6 @@ impl RedDBServer {
         }
     }
 
-    /// DELETE /config/{key} — delete a config key.
     pub(crate) fn handle_config_delete_key(&self, key_path: &str) -> HttpResponse {
         let key = key_path.trim_matches('.').to_string();
         if key.starts_with("red.") {
@@ -304,8 +290,6 @@ impl RedDBServer {
         if let Err(err) = self.runtime.check_red_config_writes(&writes) {
             return config_write_error(err);
         }
-        // red.config keeps a versioned history per key and has no delete;
-        // this route used to go through the KV surface, which refused it.
         json_error(
             400,
             format!(
@@ -314,7 +298,6 @@ impl RedDBServer {
         )
     }
 
-    /// POST /config — import a JSON tree as flat dot-notation KV pairs into red.config.
     pub(crate) fn handle_config_import(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
             Ok(payload) => payload,
@@ -348,8 +331,6 @@ impl RedDBServer {
             );
         }
 
-        // An exported configuration can hold the mode of the policies. It has no
-        // effect here, and the other settings must still arrive.
         let mut left_out = None;
         let mut index = 0;
         while index < pairs.len() {
@@ -434,7 +415,6 @@ impl RedDBServer {
             return json_error(status, message);
         }
 
-        // Search context
         let context_input = crate::application::SearchContextInput {
             query: question.clone(),
             field: json_string_field(&payload, "field"),
@@ -504,7 +484,6 @@ impl RedDBServer {
             && context_input.field.is_none()
             && context_input.collections.is_none();
         let scope = self.runtime.ask_retrieval_scope();
-        // Threaded turns retrieve their own grounded sources after checking the continuation.
         let context_result = match if thread.is_some()
             || use_planner
                 && scope
@@ -529,7 +508,6 @@ impl RedDBServer {
             Err(err) => return json_error(400, err.to_string()),
         };
 
-        // Build context for LLM
         let context_json =
             crate::presentation::query_json::context_search_result_json(&context_result);
         let explicit_model = json_string_field(&payload, "model");
@@ -581,8 +559,6 @@ impl RedDBServer {
                     crate::presentation::entity_json::storage_value_to_json(value),
                 );
             }
-            // The HTTP Ask client renders each cited source as text. Factual
-            // rows carry structured payloads, while retrieval hits carry metadata.
             if let Some(JsonValue::Array(sources)) = response.get_mut("sources_flat") {
                 for source in sources {
                     let evidence = source
@@ -707,8 +683,6 @@ impl RedDBServer {
             Err(response) => return response,
         };
 
-        // An explicit `provider` is honoured verbatim; when absent, the
-        // embeddings task pointer drives selection (ADR-0068 §5).
         let provider = if json_string_field(&payload, "provider").is_some() {
             match parse_ai_provider(&payload) {
                 Ok(provider) => provider,
@@ -729,20 +703,6 @@ impl RedDBServer {
                 return json_error(400, err.to_string());
             }
         }
-        // Provider routing for embeddings:
-        //
-        // * OpenAI-compatible embedding providers (Ollama, OpenRouter,
-        //   Together, Venice, RedRouter, Custom, OpenAI itself) all
-        //   speak the same `POST /embeddings` shape, so they go
-        //   through the shared transport below.
-        // * HuggingFace has its own wire shape — feature-extraction
-        //   pipeline endpoint per model, payload `{"inputs": "..."}`.
-        //   Routed via `huggingface_embeddings()` below.
-        // * Anthropic has no embeddings product. We fail fast with a
-        //   clear, operator-actionable message rather than silently
-        //   re-routing — silent fallback would mask config bugs and
-        //   produce surprising bills against the wrong provider.
-        // * Local needs the `local-models` feature flag.
         match &provider {
             crate::ai::AiProvider::Anthropic => {
                 return json_error(
@@ -758,17 +718,11 @@ impl RedDBServer {
                 );
             }
             crate::ai::AiProvider::Local => {
-                // Local provider has its own end-to-end path: it
-                // resolves a registered+installed local model through
-                // the runtime's swappable backend and short-circuits
-                // before the OpenAI-compatible transport code below.
                 return self.handle_ai_embeddings_local(&payload);
             }
             _ => {}
         }
 
-        // Explicit `model` wins; otherwise resolve via env → provider models
-        // block → built-in default (ADR-0068 §5).
         let model = crate::ai::resolve_embeddings_model_from_runtime(
             &self.runtime,
             &provider,
@@ -850,8 +804,6 @@ impl RedDBServer {
 
         let mut saved = Vec::new();
         if let Some(save) = save_options {
-            // The provider request is already batched. Persist sequentially so
-            // collection/index maintenance stays deterministic and safe.
             for (index, embedding) in response.embeddings.iter().cloned().enumerate() {
                 let mut metadata = save.metadata.clone();
                 metadata.push((
@@ -961,14 +913,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// Local-provider embedding path (#680).
-    ///
-    /// Routes through the runtime's swappable backend after resolving a
-    /// registered+installed local model. Mirrors the OpenAI-compatible
-    /// response shape (`provider`, `model`, `count`, `embeddings`,
-    /// `saved`) so existing clients stay source-compatible, and adds
-    /// `model_source`, `model_revision`, `model_engine`, `dimensions`
-    /// fields that the local catalog publishes.
     fn handle_ai_embeddings_local(&self, payload: &JsonValue) -> HttpResponse {
         if let Err(err) = crate::runtime::ai::local_embedding::ensure_local_embedding_available() {
             let (status, msg) = crate::server::transport::map_runtime_error(&err);
@@ -1423,14 +1367,10 @@ impl RedDBServer {
             return json_error(400, "at least 'api_key' or 'api_base' must be provided");
         }
 
-        // Still validated, though red.config rows carry no metadata.
         if let Err(err) = parse_metadata_entries(payload.get("metadata")) {
             return json_error(400, err);
         }
 
-        // The settings below live under `ai.`, an admin-only config
-        // namespace: the same gate as `SET CONFIG`, before anything is
-        // stored (vault included).
         let gate_key = format!("ai.providers.{}.credential", provider.token());
         if let Err(err) = self.runtime.authorize_red_config_write(&gate_key) {
             return config_write_error(err);
@@ -1438,7 +1378,6 @@ impl RedDBServer {
 
         let mut saved_keys = Vec::new();
 
-        // Save API key
         if let Some(api_key) = &api_key {
             let secret_path = crate::ai::ai_api_secret_path(&provider, alias);
             if let Err(err) = self
@@ -1455,7 +1394,6 @@ impl RedDBServer {
             }
         }
 
-        // Save API base URL (ADR-0068 §5: per-provider, no credential alias).
         if let Some(api_base) = &api_base {
             let base_key = crate::ai::provider_base_url_key(&provider);
             match self.write_red_config_text(&base_key, api_base) {
@@ -1494,17 +1432,11 @@ impl RedDBServer {
             ),
         );
 
-        // If "default": true, save this provider+model as the global default
         let is_default = payload
             .get("default")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
         if is_default {
-            // ADR-0068 §5 clean break: point the inference task pointer at
-            // this provider and pin its inference model in the provider
-            // models block. When the provider can embed, aim the embeddings
-            // task pointer at it too so it becomes the default for both
-            // modalities; otherwise leave the embeddings pointer untouched.
             let set_pointer = |key: String, value: String| {
                 self.write_red_config_text(&key, &value)
                     .map_err(|err| err.to_string())
@@ -1550,8 +1482,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// Read one `red.config` value through the config store, shaped like a
-    /// KV read (red.config is not reachable through the KV surfaces).
     fn red_config_kv(&self, key: &str) -> crate::RedDBResult<Option<(Value, ())>> {
         self.runtime
             .db()
@@ -1561,9 +1491,6 @@ impl RedDBServer {
             .map_err(crate::RedDBError::from)
     }
 
-    /// Store one text value in `red.config` the way `SET CONFIG` does:
-    /// the config-write gate for the key, the config store (red.config is
-    /// not reachable through the KV surfaces), and an audit event.
     fn write_red_config_text(&self, key: &str, value: &str) -> Result<(), crate::RedDBError> {
         self.runtime.authorize_red_config_write(key)?;
         self.runtime
@@ -1834,7 +1761,6 @@ impl RedDBServer {
         }
     }
 
-    /// POST /ai/models — register a local AI embedding model.
     pub(crate) fn handle_ai_model_register(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
             Ok(payload) => payload,
@@ -1872,7 +1798,6 @@ impl RedDBServer {
         json_response(201, JsonValue::Object(object))
     }
 
-    /// PUT /ai/models/{name} — update an already-registered local AI model.
     pub(crate) fn handle_ai_model_update(&self, name: &str, body: Vec<u8>) -> HttpResponse {
         if name.trim().is_empty() {
             return json_error(400, "model name path segment cannot be empty");
@@ -1885,8 +1810,6 @@ impl RedDBServer {
             Ok(spec) => spec,
             Err(err) => return json_error(400, err),
         };
-        // The path name is authoritative; reject a body whose `name` field
-        // disagrees rather than silently picking one.
         if let Some(body_name) = json_string_field(&payload, "name") {
             if body_name.trim() != name {
                 return json_error(
@@ -1931,7 +1854,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// GET /ai/models — list all registered local AI models.
     pub(crate) fn handle_ai_model_list(&self) -> HttpResponse {
         let entries = self.collect_ai_model_entries();
         let mut models: Vec<JsonValue> = entries.into_iter().map(|(_, v)| v).collect();
@@ -1947,7 +1869,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// GET /ai/models/{name} — inspect one registered local AI model.
     pub(crate) fn handle_ai_model_get(&self, name: &str) -> HttpResponse {
         if name.trim().is_empty() {
             return json_error(400, "model name path segment cannot be empty");
@@ -2009,10 +1930,6 @@ const AI_MODEL_TASK_EMBEDDING: &str = "embedding";
 const AI_MODEL_ENGINE_CANDLE: &str = "candle";
 const AI_MODEL_PROVIDER_LOCAL: &str = "local";
 const AI_MODEL_STATUS_REGISTERED: &str = "registered";
-/// Canonical pull policy names. The operator-facing contract uses
-/// `never` / `if_missing` / `always`; the legacy alternative names
-/// (`manual` / `on_demand` / `eager`) are accepted by `from_payload`
-/// and normalised through [`normalize_pull_policy`] before storage.
 pub(crate) const AI_MODEL_PULL_POLICY_NEVER: &str = "never";
 pub(crate) const AI_MODEL_PULL_POLICY_IF_MISSING: &str = "if_missing";
 pub(crate) const AI_MODEL_PULL_POLICY_ALWAYS: &str = "always";
@@ -2021,10 +1938,6 @@ const AI_MODEL_PULL_POLICIES: &[&str] = &[
     AI_MODEL_PULL_POLICY_IF_MISSING,
     AI_MODEL_PULL_POLICY_ALWAYS,
 ];
-/// Fields that must never be accepted at the model-registration boundary
-/// because they would lead to plaintext secrets being persisted into the
-/// model registry. Callers must use `credential_alias` plus the vault
-/// path conventions instead.
 const AI_MODEL_REJECTED_PLAINTEXT_FIELDS: &[&str] = &[
     "api_key",
     "apikey",
@@ -2039,9 +1952,6 @@ const AI_MODEL_REJECTED_PLAINTEXT_FIELDS: &[&str] = &[
     "huggingface_api_key",
 ];
 
-/// Map a raw `pull_policy` string (canonical name or legacy alias) to
-/// its canonical name. Returns `None` if the input is not a recognised
-/// policy. Matching is case-insensitive.
 pub(crate) fn normalize_pull_policy(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "never" | "manual" => Some(AI_MODEL_PULL_POLICY_NEVER),
@@ -2078,18 +1988,11 @@ struct LocalAiModelSpec {
     dimensions: u32,
     pull_policy: String,
     trust_policy: String,
-    /// Vault alias used to resolve provider credentials for the pull
-    /// (currently HuggingFace). Resolves via
-    /// `red.secret.ai.providers.{provider}.tokens.{alias}` per the shared
-    /// `resolve_api_key` contract. Plaintext secrets are never accepted at
-    /// this boundary.
     credential_alias: Option<String>,
 }
 
 impl LocalAiModelSpec {
     fn from_payload(payload: &JsonValue) -> Result<Self, String> {
-        // Reject any plaintext-credential field at this boundary. The
-        // registry is read by query-time code and must not carry secrets.
         for field in AI_MODEL_REJECTED_PLAINTEXT_FIELDS {
             if payload.get(field).is_some() {
                 return Err(format!(
@@ -2219,8 +2122,6 @@ impl LocalAiModelSpec {
             ));
         }
         if trust_policy == AI_MODEL_TRUST_ALLOW_REMOTE_CODE {
-            // The contract requires an explicit acknowledgement; reject
-            // unless the caller passes `acknowledge_remote_code_risk: true`.
             let acked = payload
                 .get("acknowledge_remote_code_risk")
                 .and_then(JsonValue::as_bool)
@@ -2363,8 +2264,6 @@ fn embedding_source_row_ref(
     let row_id = record
         .get("entity_id")
         .or_else(|| record.get("_entity_id"))
-        // The row rid envelope exposes the logical row identity under the
-        // canonical `rid` key, so fall back to `rid` for query-sourced rows.
         .or_else(|| record.get("rid"))
         .and_then(|value| match value {
             Value::UnsignedInteger(id) => Some(*id),
@@ -2556,7 +2455,6 @@ where
     output
 }
 
-/// Insert a value into a nested Map following dot-separated path segments.
 fn insert_nested(root: &mut Map<String, JsonValue>, parts: &[&str], value: JsonValue) {
     if parts.is_empty() {
         return;
@@ -2573,9 +2471,6 @@ fn insert_nested(root: &mut Map<String, JsonValue>, parts: &[&str], value: JsonV
     }
 }
 
-/// Flatten a nested JSON object into dot-notation key-value pairs.
-/// The JSON an HTTP config write stores for a leaf: scalars as they are,
-/// arrays as their JSON text (as the KV-based writer used to store them).
 fn config_scalar_json(value: &JsonValue) -> JsonValue {
     match value {
         JsonValue::Array(_) => JsonValue::String(crate::json::to_string(value).unwrap_or_default()),
@@ -2589,7 +2484,6 @@ fn insert_warning(answer: &mut Map<String, JsonValue>, warning: Option<String>) 
     }
 }
 
-/// The `red.config` value an HTTP config write stores for a JSON scalar.
 fn config_json_to_value(value: &JsonValue) -> Value {
     match value {
         JsonValue::String(s) => Value::text(s.clone()),
@@ -2607,8 +2501,6 @@ fn config_json_to_value(value: &JsonValue) -> Value {
     }
 }
 
-/// `403` for a caller who may not write the key, `400` for a value out of
-/// bounds.
 fn config_write_error(err: crate::RedDBError) -> HttpResponse {
     let message = err.to_string();
     let status = if message.contains("permission denied") {
@@ -2818,8 +2710,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// The embeddings and the prompt call ask a provider directly, without a
-    /// statement.
     #[test]
     fn the_http_calls_ask_only_the_providers_a_user_may_use() {
         use crate::auth::policies::Policy;
@@ -2978,30 +2868,11 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // ====================================================================
-    // Local AI embedding routing (#680).
-    //
-    // Drives both HTTP (`handle_ai_embeddings`) and gRPC
-    // (`crate::ai::grpc_embeddings`) through the same scenarios so the
-    // two surfaces stay aligned. The deterministic fake backend lives
-    // in `runtime::ai::local_embedding` and is installed per-test;
-    // every test that exercises the success path explicitly installs
-    // it, and the `disabled_feature_*` tests clear it so the cfg gate
-    // is the only signal left.
-    // ====================================================================
-
     use crate::runtime::ai::local_embedding::{
         clear_local_embedding_backend_for_tests, install_local_embedding_backend,
         DeterministicFakeBackend, LocalEmbeddingBackend,
     };
 
-    // The local embedding backend lives in a process-global OnceLock,
-    // so any test that touches it must serialize against the rest of
-    // the local-embedding suite. Without this lock the parallel test
-    // runner interleaves `install` and `clear`, and the disabled-feature
-    // path either disappears or leaks into the success tests.
-    /// Serializes the tests that set or clear the HuggingFace credential
-    /// environment variables, which are process-wide.
     fn hf_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static L: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         L.get_or_init(|| std::sync::Mutex::new(()))
@@ -3061,10 +2932,6 @@ mod tests {
     }
 
     fn stamp_installed_in_registry(server: &RedDBServer, name: &str) {
-        // Promote the registry entry to `installed` directly. The cache
-        // pull path (#679) writes the on-disk artifacts; this test
-        // doesn't exercise pull, only the embeddings surface, so we
-        // edit the registry KV in place.
         let key = format!("ai.models.{name}");
         let entry = server
             .red_config_kv(&key)
@@ -3090,10 +2957,6 @@ mod tests {
             .expect("stamp installed");
     }
 
-    /// Take the backend lock and install the deterministic fake.
-    /// Callers bind the returned guard to `_g` so the lock is held for
-    /// the whole test body; dropping it lets the next backend test
-    /// claim the slot.
     fn install_fake_backend() -> std::sync::MutexGuard<'static, ()> {
         let guard = lock_backend();
         let backend: std::sync::Arc<dyn LocalEmbeddingBackend> =
@@ -3102,9 +2965,6 @@ mod tests {
         guard
     }
 
-    /// Take the backend lock and clear the installed slot. The
-    /// disabled-feature tests rely on this to make `cfg!(feature =
-    /// "local-models")` the only signal left.
     fn clear_backend_for_test() -> std::sync::MutexGuard<'static, ()> {
         let guard = lock_backend();
         clear_local_embedding_backend_for_tests();
@@ -3155,7 +3015,6 @@ mod tests {
             let row = row.as_array().expect("row");
             assert_eq!(row.len(), 8);
         }
-        // Determinism: replay returns the same bytes.
         let response2 = server.handle_ai_embeddings(
             br#"{"provider":"local","model":"mini","inputs":["hello"]}"#.to_vec(),
         );
@@ -3200,7 +3059,6 @@ mod tests {
         let _g = install_fake_backend();
         let (server, path) = make_server("http_not_installed");
         register_local_model(&server, "mini", 4);
-        // Skip the install stamp on purpose.
         let body = br#"{"provider":"local","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
         assert_eq!(response.status, 404);
@@ -3228,14 +3086,7 @@ mod tests {
 
     #[test]
     fn http_local_embeddings_501_when_feature_disabled_and_no_backend() {
-        // The cfg-feature gate only fires when no backend was installed.
-        // Tests run with the default cargo feature set (no `local-models`),
-        // so clearing the backend is enough to surface FeatureNotEnabled.
         if cfg!(feature = "local-models") {
-            // When the feature flag is on the gate falls back to the
-            // deterministic fake; the disabled-feature error is not
-            // reachable. Skip the assertion (the dedicated coverage
-            // lives in the no-feature CI matrix).
             return;
         }
         let _g = clear_backend_for_test();
@@ -3256,16 +3107,10 @@ mod tests {
 
     #[test]
     fn http_local_embeddings_response_does_not_leak_into_huggingface_path() {
-        // Remote HuggingFace stays distinct: local routing only fires
-        // when provider="local", so a provider="huggingface" request
-        // hits the huggingface_embeddings transport (which 4xxs here
-        // for lack of API key) and never touches the local backend.
         let _g = install_fake_backend();
         let (server, path) = make_server("http_hf_distinct");
         register_local_model(&server, "mini", 4);
         stamp_installed_in_registry(&server, "mini");
-        // Drop the env API key so the HF path 400s on auth, not on
-        // accidental local routing.
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
         let body = br#"{"provider":"huggingface","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
@@ -3275,8 +3120,6 @@ mod tests {
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        // Whatever the failure mode (missing key, network), the message
-        // must not name the local provider or the local backend.
         assert!(
             !err.to_ascii_lowercase().contains("local model"),
             "HF path leaked local routing: {err}"
@@ -3381,10 +3224,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    // ====================================================================
-    // #683 — credential resolution + pull-policy enforcement
-    // ====================================================================
-
     fn register_local_model_with(
         server: &RedDBServer,
         name: &str,
@@ -3451,8 +3290,6 @@ mod tests {
             raw.contains("\"credential_alias\":\"hf_prod\""),
             "alias not stored: {raw}"
         );
-        // The persisted entry must never contain any of the rejected
-        // plaintext credential field names.
         for forbidden in &[
             "api_key",
             "hf_token",
@@ -3471,7 +3308,6 @@ mod tests {
     #[test]
     fn registration_accepts_canonical_and_legacy_pull_policies() {
         let (server, path) = make_server("reg_policies");
-        // Canonical names.
         for canonical in &["never", "if_missing", "always"] {
             let extra = format!(r#", "pull_policy":"{canonical}""#);
             let body = format!(
@@ -3485,7 +3321,6 @@ mod tests {
                 String::from_utf8_lossy(&resp.body)
             );
         }
-        // Legacy aliases.
         for (legacy, canonical) in &[
             ("manual", "never"),
             ("on_demand", "if_missing"),
@@ -3552,7 +3387,6 @@ mod tests {
         let (server, path) = make_server("policy_never");
         register_local_model(&server, "mini", 4);
         stamp_policy_on_entry(&server, "mini", "never");
-        // Skip install stamp — model is registered but not installed.
         let body = br#"{"provider":"local","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
         assert_eq!(response.status, 404, "expected 404 missing-artifact");
@@ -3565,8 +3399,6 @@ mod tests {
             err.contains("pull_policy='never'") && err.contains("forbids"),
             "policy not surfaced: {err}"
         );
-        // The error must point the operator at the explicit pull
-        // endpoint and must NOT mention any remote-provider fallback.
         assert!(
             err.contains("POST /ai/models/mini/pull"),
             "no remediation: {err}"
@@ -3624,19 +3456,14 @@ mod tests {
 
     #[test]
     fn embed_local_no_silent_remote_fallback_when_local_not_installed() {
-        // Confirm that even with valid HF env credentials set, a
-        // provider=local request that fails locally is NOT routed to
-        // the remote HuggingFace transport.
         let _g = install_fake_backend();
         let _env = hf_env_lock();
         let (server, path) = make_server("no_silent_fb");
         register_local_model(&server, "mini", 4);
-        // Don't stamp installed.
         std::env::set_var("REDDB_HUGGINGFACE_API_KEY", "hf_test_key");
         let body = br#"{"provider":"local","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
-        // 4xx, not 200; and the error must not name a remote provider.
         assert!(
             (400..500).contains(&response.status),
             "unexpected success-or-5xx status: {}",
@@ -3672,16 +3499,11 @@ mod tests {
 
     #[test]
     fn pull_with_unset_credential_alias_errors_with_vault_remediation() {
-        // The model entry has credential_alias=hf_prod but no secret has
-        // been stored at red.secret.ai.providers.huggingface.tokens.hf_prod,
-        // so the pull must fail before touching the cache and the error must
-        // point the operator at the vault path.
         let _env = hf_env_lock();
         let (server, path) = make_server("pull_alias_unset");
         let resp =
             register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
         assert_eq!(resp.status, 201);
-        // Ensure no env override silently provides the key.
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY_HF_PROD");
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
         let resp = server.handle_ai_model_pull("mini", Vec::new());
@@ -3697,24 +3519,14 @@ mod tests {
 
     #[test]
     fn pull_resolves_credential_from_vault_via_alias() {
-        // Stage a vault secret at the canonical path and confirm the
-        // pull resolves it (and proceeds to the fixture-dir check,
-        // which fails next — but with a *different* error class).
         let _env = hf_env_lock();
         let (server, path) = make_server("pull_alias_ok");
         let resp =
             register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
         assert_eq!(resp.status, 201);
-        // Stage the credential via the env fallback (the resolution order is
-        // vault → secret_ref → env). Env is the simplest stand-in that does
-        // not need an AuthStore-backed vault set up in this unit test. The
-        // removed legacy plaintext config path is no longer read (#1745).
         std::env::set_var("REDDB_HUGGINGFACE_API_KEY_HF_PROD", "hf_real_token");
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
 
-        // No fixture_dir → the fixture stage fails. We assert the
-        // error is the fixture-stage error, proving credential
-        // resolution passed.
         let resp = server.handle_ai_model_pull("mini", Vec::new());
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY_HF_PROD");
         assert_eq!(resp.status, 400);
@@ -3723,8 +3535,6 @@ mod tests {
             body.contains("fixture_dir") || body.contains("no artifact source"),
             "expected fixture-stage error after successful credential resolution: {body}"
         );
-        // And critically: the resolved token must not appear in the
-        // model entry KV.
         let key = format!("ai.models.mini");
         let (value, _) = server
             .red_config_kv(&key)

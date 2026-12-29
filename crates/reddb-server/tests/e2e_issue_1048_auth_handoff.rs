@@ -1,21 +1,3 @@
-//! Issue #1048 / PRD #1041 — `red ui` credential handoff.
-//!
-//! End-to-end coverage of the load-bearing acceptance criteria:
-//!
-//!   1. `red ui <uri> --token <X>` presents `<X>` in the RedWire handshake
-//!      (ADR 0036 bearer) and the UI opens already authenticated **without
-//!      the UI ever sending the token** — the WS client here drives an
-//!      anonymous handshake (no credential) and still gets `AuthOk`, proving
-//!      the bridge injected the held bearer token on its behalf.
-//!   2. The token never appears in anything the UI is served (the page config
-//!      is credential-free) — asserted alongside the auth-mode hint.
-//!   3. The deep-link/desktop secret channel hands the credential over a
-//!      one-time, nonce-keyed loopback fetch; the handoff URL carries the
-//!      nonce, not the secret, and a replay gets nothing.
-//!   4. The database's auth configuration is the source of truth: an
-//!      authenticated DB with no token serves `auth mode = prompt`; an
-//!      unauthenticated DB serves `auth mode = open`.
-
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -45,9 +27,6 @@ const TEST_TOKEN_NAME: &str = "ui-handoff";
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// An embedded runtime on a temp `.rdb` with auth **enabled**, one admin
-/// user, and an API key. Returns the server plus the bearer token string
-/// (`rk_…`) so the bridge can hold it. The `TempDir` outlives the body.
 fn authenticated_file_server() -> (RedDBServer, String, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("ui.rdb");
@@ -68,7 +47,6 @@ fn authenticated_file_server() -> (RedDBServer, String, tempfile::TempDir) {
     (RedDBServer::new(runtime), key.key, dir)
 }
 
-/// An embedded runtime with auth **disabled** (no store).
 fn unauthenticated_file_server() -> (RedDBServer, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("ui.rdb");
@@ -114,10 +92,6 @@ async fn next_frame(ws: &mut WsStream, buf: &mut Vec<u8>) -> Frame {
     }
 }
 
-/// Drive a **credential-free** handshake from the UI's side: the client
-/// advertises only `anonymous` and sends an anonymous AuthResponse — it never
-/// holds or sends a token. In injected-auth mode the bridge swaps this for a
-/// bearer AuthResponse carrying the held token toward the engine.
 async fn ui_handshake_without_token(ws: &mut WsStream, buf: &mut Vec<u8>) -> Frame {
     ws.send(Message::Binary(Bytes::from(vec![
         REDWIRE_MAGIC,
@@ -158,11 +132,6 @@ async fn http_get(addr: SocketAddr, path: &str) -> String {
     String::from_utf8_lossy(&raw).into_owned()
 }
 
-// ====================================================================
-// AC #1 / #5 — the held token is presented in the handshake; the UI
-//      opens authenticated without ever sending the token.
-// ====================================================================
-
 #[tokio::test]
 async fn injected_auth_opens_session_without_ui_sending_token() {
     let (server, token, _dir) = authenticated_file_server();
@@ -181,8 +150,6 @@ async fn injected_auth_opens_session_without_ui_sending_token() {
         .expect("ws connects");
     let mut buf = Vec::new();
 
-    // The UI never sends the token — yet the session authenticates, because
-    // `red` injected the held bearer credential into the handshake.
     let auth_reply = ui_handshake_without_token(&mut ws, &mut buf).await;
     assert_eq!(
         auth_reply.kind,
@@ -191,15 +158,12 @@ async fn injected_auth_opens_session_without_ui_sending_token() {
         auth_reply.kind,
         String::from_utf8_lossy(&auth_reply.payload)
     );
-    // The AuthOk identifies the admin principal the token belongs to — proof
-    // the bearer token (not anonymous) was what authenticated.
     let body = String::from_utf8_lossy(&auth_reply.payload);
     assert!(
         body.contains("alice"),
         "session must be the token's principal (alice), got: {body}"
     );
 
-    // And the authenticated session can write against the engine.
     send_frame(
         &mut ws,
         &build_query_frame(10, "CREATE TABLE widgets (id INTEGER, name TEXT)")
@@ -220,9 +184,6 @@ async fn injected_auth_opens_session_without_ui_sending_token() {
 
 #[tokio::test]
 async fn auth_enabled_db_rejects_anonymous_without_injection() {
-    // Control: with no injected token, the same auth-enabled DB refuses the
-    // UI's anonymous handshake — proving the AuthOk above came from injection,
-    // not from the DB being open.
     let (server, _token, _dir) = authenticated_file_server();
     let config = UiBridgeConfig {
         injected_token: None,
@@ -239,9 +200,6 @@ async fn auth_enabled_db_rejects_anonymous_without_injection() {
         .expect("ws connects");
     let mut buf = Vec::new();
 
-    // Drive the UI's credential-free handshake directly: the auth-enabled DB
-    // has no overlapping auth method for an `anonymous`-only client, so it
-    // refuses with AuthFail (at the Hello stage, before any HelloAck).
     ws.send(Message::Binary(Bytes::from(vec![
         REDWIRE_MAGIC,
         MAX_KNOWN_MINOR_VERSION,
@@ -264,10 +222,6 @@ async fn auth_enabled_db_rejects_anonymous_without_injection() {
     let _ = ws.close(None).await;
     bridge.shutdown().await;
 }
-
-// ====================================================================
-// AC #2 — the served page is credential-free (no token leaks into HTML).
-// ====================================================================
 
 #[tokio::test]
 async fn served_page_never_contains_the_token() {
@@ -299,10 +253,6 @@ async fn served_page_never_contains_the_token() {
 
     bridge.shutdown().await;
 }
-
-// ====================================================================
-// AC #4 — the DB's auth config drives whether the UI prompts.
-// ====================================================================
 
 #[tokio::test]
 async fn authenticated_db_without_token_serves_prompt_mode() {
@@ -348,11 +298,6 @@ async fn unauthenticated_db_serves_open_mode() {
     bridge.shutdown().await;
 }
 
-// ====================================================================
-// AC #3 — the deep-link/desktop secret channel: one-time, nonce-keyed,
-//      and the handoff URL carries the nonce not the secret.
-// ====================================================================
-
 #[tokio::test]
 async fn handoff_server_yields_token_once_via_nonce_url() {
     let token = "rk_desktop_handoff_secret".to_string();
@@ -361,7 +306,6 @@ async fn handoff_server_yields_token_once_via_nonce_url() {
         .expect("handoff server starts");
 
     let url = handoff.handoff_url();
-    // The URL carries the nonce, never the secret.
     assert!(
         !url.contains(&token),
         "handoff URL must not contain the secret: {url}"
@@ -371,7 +315,6 @@ async fn handoff_server_yields_token_once_via_nonce_url() {
         "handoff URL is the nonce-keyed path: {url}"
     );
 
-    // First fetch returns the credential.
     let path = url.split(&handoff.local_addr().to_string()).nth(1).unwrap();
     let first = http_get(handoff.local_addr(), path).await;
     assert!(
@@ -384,7 +327,6 @@ async fn handoff_server_yields_token_once_via_nonce_url() {
         "the secret is consumed after one fetch"
     );
 
-    // A replay (or any second fetch) gets nothing.
     let second = http_get(handoff.local_addr(), path).await;
     assert!(
         second.starts_with("HTTP/1.1 404"),
@@ -392,7 +334,6 @@ async fn handoff_server_yields_token_once_via_nonce_url() {
     );
     assert!(!second.contains(&token), "a replay must not leak the token");
 
-    // A wrong nonce never reveals the secret.
     let wrong = http_get(handoff.local_addr(), "/handoff/deadbeef").await;
     assert!(wrong.starts_with("HTTP/1.1 404"), "wrong nonce is 404");
 

@@ -1,21 +1,3 @@
-//! Issue #1042 / PRD #1041 — `red ui --server file://<path>` bridge spine.
-//!
-//! End-to-end coverage of the bridge's load-bearing acceptance criteria:
-//!
-//!   1. Booting over a temporary `.rdb`, the bridge serves the UI bundle
-//!      directory on a loopback HTTP port (the served page is reachable).
-//!   2. The served page can open a RedWire-over-WebSocket session against
-//!      the **embedded engine** and run a query against the file database
-//!      (prior art: the RedWire conformance / smoke tests).
-//!   3. The local WS endpoint enforces the default-deny Origin allowlist
-//!      (ADR 0036, adapted for loopback) — a cross-site / missing Origin
-//!      cannot open a session, only the bridge's own served origin can.
-//!   4. The bridge shuts down cleanly with no orphaned listener.
-//!
-//! The WS client here stands in for the browser: it speaks the binary
-//! RedWire framing (16-byte little-endian header) over a binary
-//! WebSocket, exactly as the served fixture page does.
-
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -41,9 +23,6 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// A persistent embedded runtime on a temp `.rdb`, wrapped in a server —
-/// the file database the bridge fronts. The `TempDir` is returned so the
-/// file outlives the test body.
 fn file_server() -> (RedDBServer, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("ui.rdb");
@@ -53,7 +32,6 @@ fn file_server() -> (RedDBServer, tempfile::TempDir) {
     (RedDBServer::new(runtime), dir)
 }
 
-/// Build a WS upgrade request carrying an explicit `Origin` header.
 fn ws_request(
     url: &str,
     origin: &str,
@@ -72,8 +50,6 @@ async fn send_frame(ws: &mut WsStream, frame: &Frame) {
         .expect("send frame");
 }
 
-/// Pull binary WS messages and reassemble the self-delimiting RedWire
-/// frame stream, returning the next decoded frame.
 async fn next_frame(ws: &mut WsStream, buf: &mut Vec<u8>) -> Frame {
     loop {
         if let Some(frame) = drain_next_frame(buf).expect("decode frame") {
@@ -92,9 +68,7 @@ async fn next_frame(ws: &mut WsStream, buf: &mut Vec<u8>) -> Frame {
     }
 }
 
-/// Drive the anonymous RedWire handshake to completion over the WS.
 async fn anonymous_handshake(ws: &mut WsStream, buf: &mut Vec<u8>) {
-    // Discriminator + minor-version byte (the native preamble).
     ws.send(Message::Binary(Bytes::from(vec![
         REDWIRE_MAGIC,
         MAX_KNOWN_MINOR_VERSION,
@@ -140,12 +114,6 @@ async fn http_get(addr: SocketAddr, path: &str) -> String {
     String::from_utf8_lossy(&raw).into_owned()
 }
 
-// ====================================================================
-// AC — boot over a temp .rdb, open a RedWire-over-WS session over the
-//      embedded engine, and assert a query result. Also serves the UI
-//      bundle directory.
-// ====================================================================
-
 #[tokio::test]
 async fn bridge_runs_query_over_embedded_engine() {
     let (server, _dir) = file_server();
@@ -153,7 +121,6 @@ async fn bridge_runs_query_over_embedded_engine() {
         .await
         .expect("bridge starts");
 
-    // The served origin is what the page loaded from the bridge presents.
     let origin = format!("http://127.0.0.1:{}", bridge.local_addr().port());
     let (mut ws, _resp) = connect_async(ws_request(&bridge.ws_url(), &origin))
         .await
@@ -162,7 +129,6 @@ async fn bridge_runs_query_over_embedded_engine() {
 
     anonymous_handshake(&mut ws, &mut buf).await;
 
-    // CREATE + INSERT execute against the embedded file engine.
     send_frame(
         &mut ws,
         &build_query_frame(10, "CREATE TABLE widgets (id INTEGER, name TEXT)")
@@ -189,15 +155,12 @@ async fn bridge_runs_query_over_embedded_engine() {
         MessageKind::Result,
         "insert must return a Result"
     );
-    // The insert summary proves the write landed in the file engine.
     let insert_body = String::from_utf8_lossy(&inserted.payload);
     assert!(
         insert_body.contains("\"affected\":1"),
         "insert must report one affected row, got: {insert_body}"
     );
 
-    // And a SELECT over the same session returns a query result — the
-    // browser's round-trip against the file database.
     send_frame(
         &mut ws,
         &build_query_frame(12, "SELECT id, name FROM widgets WHERE id = 1").expect("query frame"),
@@ -237,10 +200,6 @@ async fn bridge_serves_the_ui_bundle() {
     bridge.shutdown().await;
 }
 
-// ====================================================================
-// AC — the WS endpoint enforces the default-deny Origin allowlist.
-// ====================================================================
-
 #[tokio::test]
 async fn bridge_rejects_cross_site_origin() {
     let (server, _dir) = file_server();
@@ -248,23 +207,18 @@ async fn bridge_rejects_cross_site_origin() {
         .await
         .expect("bridge starts");
 
-    // A cross-site origin is not on the allowlist → the upgrade is refused
-    // (HTTP 403) and the handshake never completes.
     let result = connect_async(ws_request(&bridge.ws_url(), "http://evil.example.com")).await;
     assert!(
         result.is_err(),
         "a cross-site origin must not open a redwire session"
     );
 
-    // A different loopback port is a *different* origin — exact match only.
     let wrong_port = connect_async(ws_request(&bridge.ws_url(), "http://127.0.0.1:1")).await;
     assert!(
         wrong_port.is_err(),
         "an off-by-port origin must be rejected (exact match)"
     );
 
-    // The served origin still works — the gate is default-deny, not
-    // deny-all.
     let origin = format!("http://127.0.0.1:{}", bridge.local_addr().port());
     let allowed = connect_async(ws_request(&bridge.ws_url(), &origin)).await;
     assert!(

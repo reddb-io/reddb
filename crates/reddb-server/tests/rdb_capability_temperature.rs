@@ -52,8 +52,6 @@ fn temperature_schema_fences_format_before_values_and_survives_restart() {
         runtime.checkpoint().expect("checkpoint temperature schema");
     }
 
-    // Publishing the schema is already a promise that future rows may use the
-    // codec, so the capability must precede the first dependent value.
     assert_temperature_capability_in_both_superblocks(&path);
 
     {

@@ -1,6 +1,3 @@
-//! The native entity API must use the same visibility as SQL for each
-//! entity-backed collection, including its page totals and stable IDs.
-
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::RedDBRuntime;
 

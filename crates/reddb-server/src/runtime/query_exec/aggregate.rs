@@ -1,16 +1,3 @@
-//! Aggregate query executor.
-//!
-//! Handles SQL aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`,
-//! `VARIANCE`, `MEDIAN`, `PERCENTILE`, `GROUP_CONCAT`, `STRING_AGG`, `FIRST`, `LAST`,
-//! `ARRAY_AGG`, `COUNT_DISTINCT`, `SUM_DISTINCT`) plus `GROUP BY` (including
-//! `TIME_BUCKET` grouping for time-series rollups).
-//!
-//! Split out of `query_exec.rs` to keep the main executor file focused
-//! on per-row scan paths. The entry point is
-//! [`execute_aggregate_query`] which is dispatched to from
-//! `execute_runtime_table_query` when any projection is an aggregate
-//! function.
-
 #[path = "table_scan.rs"]
 pub(crate) mod table_scan;
 
@@ -167,20 +154,13 @@ enum IndexedAggregateInput {
     Count(u64),
 }
 
-/// The rows an index names for an aggregate's filter, and what proves after
-/// the read that no change of the table ran beside it.
 struct IndexedAggregateRows<'a> {
     index_store: &'a IndexStore,
     input: IndexedAggregateInput,
     generation: u64,
-    /// Rows of a result built from a row of each group: a group none of whose
-    /// rows passes the complete filter leaves fewer, and the walk answers.
     groups_rows: Option<usize>,
 }
 
-/// The column of `SELECT c FROM t WHERE … GROUP BY c [ORDER BY c]
-/// [LIMIT n [OFFSET m]]`, with that limit and offset: any row of a group
-/// answers for it, so a walk of the index's groups answers the statement.
 fn distinct_group_column(query: &TableQuery) -> Option<(&str, Option<usize>, usize)> {
     if query.distinct
         || query.having.is_some()
@@ -190,7 +170,6 @@ fn distinct_group_column(query: &TableQuery) -> Option<(&str, Option<usize>, usi
     {
         return None;
     }
-    // `deep.org` is a field inside an object, not the column `org`.
     let own = |table: &str| {
         table.is_empty() || table == query.table || query.alias.as_deref() == Some(table)
     };
@@ -219,7 +198,6 @@ fn distinct_group_column(query: &TableQuery) -> Option<(&str, Option<usize>, usi
     if !projects_only_the_group {
         return None;
     }
-    // The walk yields the groups in ascending order: a limit keeps the first.
     let ordered = match query.order_by.as_slice() {
         [] => false,
         [clause]
@@ -243,8 +221,6 @@ fn distinct_group_column(query: &TableQuery) -> Option<(&str, Option<usize>, usi
     Some((column, limit, offset))
 }
 
-/// A filter an indexed read may evaluate twice: once over the candidates and,
-/// when a writer raced that read, again over the collection.
 fn aggregate_filter_can_repeat(filter: &Filter) -> bool {
     match filter {
         Filter::Compare { .. }
@@ -326,9 +302,6 @@ fn count_equality<'a>(
     Some((rt, column, value))
 }
 
-/// The candidates of an aggregate whose filter an index bounds to a small
-/// part of the table, under the guard a DML target read uses. `None` leaves
-/// the aggregate to walk the collection, as it always did.
 fn indexed_aggregate_rows<'a>(
     db: &RedDB,
     query: &TableQuery,
@@ -340,7 +313,6 @@ fn indexed_aggregate_rows<'a>(
     let Some(filter) = super::bound_table_filter(db, query) else {
         return Ok(None);
     };
-    // The rows are tested with the complete filter, the caller's name included.
     let session = super::before_session_tests(&filter);
     let tests_session = session.is_some();
     let filter = session.unwrap_or(filter);
@@ -391,14 +363,12 @@ fn indexed_aggregate_rows<'a>(
             }
         }
     }
-    // The walk keeps a few rows of each group, which may be other callers' rows.
     let distinct = (!tests_session).then(|| distinct_group_column(query));
     if let Some((column, limit, offset)) = distinct.flatten() {
         let groups_max = limit.map_or(usize::MAX, |limit| limit.saturating_add(offset));
         if let Some(walk) =
             index_store.paged_btree_distinct_groups(table, &filter, column, groups_max)?
         {
-            // Fewer groups than wanted only when the range holds no more.
             if walk.groups == groups_max || walk.exhausted {
                 return Ok(Some(IndexedAggregateRows {
                     index_store,
@@ -416,8 +386,6 @@ fn indexed_aggregate_rows<'a>(
     let ids = match index_store.paged_btree_lookup(table, &filter)? {
         Some(ids) => Some(ids),
         None => match super::helpers::try_hash_eq_lookup(&filter, table, index_store)? {
-            // No row under the key answers the filter only when the literal
-            // has the column's declared type.
             Some(ids)
                 if ids.is_empty()
                     && !super::helpers::hash_miss_answers_filter(db, table, &filter) =>
@@ -428,9 +396,6 @@ fn indexed_aggregate_rows<'a>(
             None => super::try_sorted_index_lookup(&filter, table, index_store, None)?,
         },
     };
-    // A candidate is read on its own, which costs many times what the same
-    // row costs a walk of the collection: past a small part of the table the
-    // walk is the cheaper read.
     Ok(ids
         .filter(|ids| {
             ids.len()
@@ -445,8 +410,6 @@ fn indexed_aggregate_rows<'a>(
         }))
 }
 
-/// The rows that an H3 index names for the points of `filter`, in ascending
-/// order, unless they are too many for reads of single rows.
 fn geo_index_rows(
     db: &RedDB,
     query: &TableQuery,
@@ -461,8 +424,6 @@ fn geo_index_rows(
     let runtime = db.runtime.get()?.upgrade()?;
     let alias = query.alias.as_deref().unwrap_or(&query.table);
     let ids = runtime.existing_h3_filter_candidate_ids(&query.table, alias, filter)?;
-    // A walk tests each point, so an index pays for more rows than it does
-    // for a plain comparison.
     if ids.len() > (count / GEO_AGGREGATE_SELECTIVITY).max(INDEXED_AGGREGATE_ROWS_MIN) {
         return None;
     }
@@ -472,32 +433,20 @@ fn geo_index_rows(
 
 #[cfg(test)]
 thread_local! {
-    /// Aggregates this thread answered from the rows an index named.
     pub(crate) static INDEXED_AGGREGATES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// An aggregate reads through an index at most one row in this many of the
-/// table, and never fewer than [`INDEXED_AGGREGATE_ROWS_MIN`]: the bound a
-/// range read through a paged index has.
 const INDEXED_AGGREGATE_SELECTIVITY: usize =
     crate::runtime::paged_btree_index::COUNT_CANDIDATE_SELECTIVITY;
 const INDEXED_AGGREGATE_ROWS_MIN: usize = 64;
-/// The same for the rows an H3 index names.
 const GEO_AGGREGATE_SELECTIVITY: usize = 4;
 
-/// Execute a query with aggregate functions (COUNT, AVG, SUM, MIN, MAX, GROUP BY).
-///
-/// A filter that an index bounds is answered from the rows the index names,
-/// each one still checked against the complete filter. When a change of the
-/// table ran beside that read, what it gathered is dropped and the collection
-/// is walked instead.
 pub(super) fn execute_aggregate_query(
     db: &RedDB,
     query: &TableQuery,
     index_store: Option<&IndexStore>,
     exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<UnifiedResult> {
-    // Rows of a query in `FROM` or `WITH` belong to no collection.
     use reddb_rql::ast::TableSource;
     if matches!(
         query.source,
@@ -684,7 +633,6 @@ pub(super) fn aggregate_materialized_records(
     )
 }
 
-/// `None` only for `indexed` rows that a change of the table raced.
 fn aggregate_rows(
     db: &RedDB,
     query: &TableQuery,
@@ -783,8 +731,6 @@ fn aggregate_rows(
         .map_err(|message| RedDBError::Query(message.into()))?;
     let all_aggregate_projections = &runtime_plan.aggregate_projections;
     let effective_group_by = &runtime_plan.group_bindings;
-    // Both fast readers below go by the name after the dot: they would take a
-    // top-level `org` for `deep.org`.
     let nested_fields = nested_fields(
         db,
         table_name,
@@ -793,11 +739,6 @@ fn aggregate_rows(
         all_aggregate_projections,
     );
 
-    // Fast path — SELECT <col>, COUNT/SUM/AVG(...) FROM t GROUP BY <col>
-    // parallelised across segments via rayon + Maor Kern L1/L2 cache-resident
-    // radix partitioning for high-cardinality groupings. Runs before the
-    // single-threaded pushdown planner so eligible unfiltered GROUP BY queries
-    // take full advantage of multi-core radix partitioning.
     if group_limit.is_none()
         && declared_schema
         && !sensitive_query
@@ -811,17 +752,6 @@ fn aggregate_rows(
         }
     }
 
-    // Untyped collections discover sensitive fields while scanning. Their
-    // aggregate values must stay on this path, which tracks those fields.
-    // ── Push-down GROUP BY planner — issue #161 ───────────────────────
-    // The new `AggregateQueryPlanner` deep module accumulates per-group
-    // state directly in the scan loop, materialising one row per group
-    // instead of one per scanned input. Eligible: single-column GROUP
-    // BY by simple column ref, aggregates limited to COUNT(*) /
-    // COUNT(col) / SUM / AVG / MIN / MAX over simple column refs.
-    // Unsupported shapes return None and fall through to the legacy
-    // path below — this is a strict subset, so behaviour is identical
-    // for queries it accepts.
     if group_limit.is_none()
         && declared_schema
         && !sensitive_query
@@ -846,15 +776,6 @@ fn aggregate_rows(
 
     let has_group_by = !effective_group_by.is_empty();
 
-    // Compile the filter ONCE before the for_each_entity loop. The
-    // compiled form pre-classifies every FieldRef into an
-    // EntityFieldKind, so the per-row evaluator skips the ~6
-    // system-field string compares + entity-kind cascade that
-    // evaluate_entity_filter performs on every call.
-    //
-    // See `runtime/query_exec/filter_compiled.rs` for the algorithm
-    // and `runtime/query_exec/table.rs` for the canonical scan-path
-    // wire-up.
     let inferred_schema = declared_table.then(|| manager.column_schema()).flatten();
     let compiled_filter = effective_filter.as_ref().map(|filter| {
         use super::filter_compiled::CompiledEntityFilter;
@@ -865,20 +786,10 @@ fn aggregate_rows(
         }
     });
 
-    // ── GROUP BY fast path ───────────────────────────────────────────────
-    // Pre-classify each GROUP BY expression once. When all expressions are
-    // simple `Expr::Column` references (the common case), we can extract
-    // values directly from the entity without materialising a full
-    // `UnifiedRecord` — skipping the `entity.clone()` + field-map rebuild
-    // that `runtime_table_record_from_entity` performs per row.
-    //
-    // TIME_BUCKET and non-column expressions fall back to record
-    // materialisation (signalled by `None` in the parallel vec).
     let group_by_kinds: Vec<Option<EntityColumnResolver>> = if has_group_by {
         effective_group_by
             .iter()
             .map(|expr| {
-                // TIME_BUCKET grouping requires a record (timestamp arithmetic).
                 if parse_time_bucket_group_expr(expr.key.as_deref().unwrap_or_default()).is_some() {
                     return None;
                 }
@@ -907,13 +818,8 @@ fn aggregate_rows(
     } else {
         Vec::new()
     };
-    // True iff every GROUP BY field can be read directly from the entity.
     let group_by_all_fast = has_group_by && group_by_kinds.iter().all(|k| k.is_some());
 
-    // ── Aggregate argument fast path ─────────────────────────────────────
-    // For projections like SUM(amount), COUNT(id), MIN(price) the argument
-    // is a single simple column reference. Pre-classify once so the hot
-    // loop can read the value from the entity without a record lookup.
     let agg_arg_kinds: Vec<Option<super::filter_compiled::EntityFieldKind>> =
         all_aggregate_projections
             .iter()
@@ -965,9 +871,6 @@ fn aggregate_rows(
             })
             .collect();
 
-    // ── Compile the aggregation plan ─────────────────────────────────────────
-    // Assigns a slot index to every projection in `all_aggregate_projections`
-    // so the hot loop can use O(1) array writes instead of HashMap lookups.
     let agg_plan = CompiledAggPlan::compile(all_aggregate_projections)
         .ok_or_else(|| RedDBError::Query("aggregate projection exceeds nesting limit".into()))?;
     let aggregate_filters: Vec<_> = all_aggregate_projections
@@ -981,10 +884,6 @@ fn aggregate_rows(
         .collect();
     let regex_cache = RegexCache::default();
 
-    // COUNT(*) needs visibility, not row payloads. Keep filters (including
-    // injected tenant/RLS predicates), expressions, SSI and CALL work budgets
-    // on the full scan path. Reuse the ordinary result assembly for aliases,
-    // empty input, materialization admission and OFFSET/LIMIT semantics.
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let scalar_count = !has_group_by
         && !effective_projections.is_empty()
@@ -995,7 +894,6 @@ fn aggregate_rows(
                 matches!(projection, Projection::Function(name, args)
                 if base_function_name(name) == "COUNT" && projection_is_count_star(args))
             });
-    // An empty scan admits zero groups; the result builder emits its scalar zero row.
     let finish_scalar = |state: Option<&SlottedAggState>,
                          sensitivity_source: Option<&UnifiedRecord>| {
         finish_aggregate_results_with_host(
@@ -1147,27 +1045,20 @@ fn aggregate_rows(
         }
     }
 
-    // Cap the estimated in-memory group state for input and partition merging.
     const WORK_MEM_BYTES: usize = 64 * 1024 * 1024;
-    // Approximate per-entry cost: 128 B for AggState + 64 B for group key + overhead
     const ESTIMATED_ENTRY_BYTES: usize = 256;
     let max_groups = (WORK_MEM_BYTES / ESTIMATED_ENTRY_BYTES)
         .min(group_limit.map_or(usize::MAX, |(_, limit)| limit));
 
-    // Hot accumulator: in-memory HashMap for per-row mutation.
-    // Flushed to `spill_agg` when it exceeds max_groups.
     let mut groups: std::collections::HashMap<AggregateGroupKey, AggregateGroup> =
         std::collections::HashMap::new();
 
-    // SpilledHashAgg receives flushed batches and performs the final merge.
     let mut spill_agg = crate::storage::query::executors::agg_spill::SpilledHashAgg::<
         AggregateGroupKey,
         AggregateGroup,
     >::temporary(WORK_MEM_BYTES, ESTIMATED_ENTRY_BYTES);
     let mut spill_err: Option<String> = None;
 
-    // SSI records every visible row read and CALL charges for visited rows.
-    // Keep their scan order even when an integer comparison could reject early.
     let integer_equality = if indexed.is_none()
         && declared_table
         && declared_schema
@@ -1231,11 +1122,9 @@ fn aggregate_rows(
             cancel.check()?;
         }
     }
-    // Only the general test looks up the metadata of a vector.
     let metadata_filter = effective_filter
         .as_ref()
         .filter(|filter| super::helpers::filters_metadata(filter, table_name));
-    // The storage visitor is synchronous. A proof applies only to the row passed to visit.
     let filter_proven = std::cell::Cell::new(false);
     let mut observed =
         (scalar_count && indexed.is_none() && reddb_engine::storage::scan_metrics::active())
@@ -1255,8 +1144,6 @@ fn aggregate_rows(
         },
     );
     let agg_mask_schema = table_masked.then(|| manager.column_schema()).flatten();
-    // Rows from old files can lack their own names. Without the table's names
-    // a row policy would test an empty column and admit the row.
     let record_schema = manager.column_schema();
     let stored = super::super::record_search::StoredRows::of(db, table_name);
     let mut needs_series_tags = !nested_fields.is_empty();
@@ -1319,10 +1206,6 @@ fn aggregate_rows(
             agg_mask_schema.as_deref().map(Vec::as_slice),
         );
         let entity = masked_entity.as_ref();
-        // ── Lazy record materialisation ──────────────────────────────────
-        // We defer `runtime_table_record_from_entity` until we actually
-        // need it (complex filters, GROUP BY exprs or aggregate args that
-        // can't be read directly from the entity).
         let mut record_cache: Option<UnifiedRecord> = None;
 
         macro_rules! get_or_make_record {
@@ -1407,7 +1290,6 @@ fn aggregate_rows(
 
         let group_values = if has_group_by {
             if group_by_all_fast {
-                // Fast path: all GROUP BY are simple columns → read from entity.
                 let mut values = Vec::with_capacity(effective_group_by.len());
                 for (resolver_opt, expr) in group_by_kinds.iter().zip(effective_group_by) {
                     let value = if let Some(resolver) = resolver_opt {
@@ -1423,8 +1305,6 @@ fn aggregate_rows(
                     if let Some(v) = value {
                         values.push(v);
                     } else {
-                        // Shouldn't happen (group_by_all_fast is true) but
-                        // fall back gracefully.
                         let Some(rec) = get_or_make_record!() else {
                             return Ok(true);
                         };
@@ -1436,7 +1316,6 @@ fn aggregate_rows(
                 }
                 values
             } else {
-                // Slow path: at least one complex GROUP BY expr.
                 let Some(rec) = get_or_make_record!() else {
                     return Ok(true);
                 };
@@ -1452,22 +1331,12 @@ fn aggregate_rows(
         } else {
             Vec::new()
         };
-        // Build the group-by key in a single String buffer instead
-        // of `iter().map().collect::<Vec<_>>().join("|")`, which used
-        // to pay N+1 String allocations per row. See sibling
-        // `aggregation.rs::make_group_key` for the same optimisation
-        // on the executor path.
         let group_key = if has_group_by {
             build_aggregate_group_key(&group_values)
         } else {
             Vec::new()
         };
 
-        // One-probe entry dispatch. The old code did `contains_key`
-        // (hash probe #1) + `entry()` (hash probe #2) on every row —
-        // doubling the HashMap cost on the hot aggregate hit path.
-        // Now: one probe, one match; the spill check only runs for
-        // Vacant entries and only when the map is already at cap.
         use std::collections::hash_map::Entry;
         let need_spill_check = groups.len() >= max_groups;
         let group = match groups.entry(group_key) {
@@ -1486,17 +1355,13 @@ fn aggregate_rows(
                             Some("secret aggregation exceeded its in-memory group limit".into());
                         return Ok(false);
                     }
-                    // Re-extract the key (consumed by the insert) and
-                    // flush every existing group to the spill file,
-                    // then start a fresh in-memory batch holding this
-                    // new group.
                     let fresh_key = vac.key().clone();
                     drop(vac);
                     let batch = std::mem::take(&mut groups);
                     for (k, v) in batch {
                         if let Err(e) = spill_agg.accumulate(k, v) {
                             spill_err = Some(format!("agg spill error: {e}"));
-                            return Ok(false); // stop iteration
+                            return Ok(false);
                         }
                     }
                     groups.entry(fresh_key).or_insert_with(|| AggregateGroup {
@@ -1514,7 +1379,6 @@ fn aggregate_rows(
         let state = &mut group.state;
         state.count += 1;
 
-        // Accumulate values — slot-indexed, zero HashMap/String overhead per row.
         for (proj_idx, proj) in all_aggregate_projections.iter().enumerate() {
             let Projection::Function(func, args) = proj else {
                 continue;
@@ -1529,7 +1393,6 @@ fn aggregate_rows(
                 None => continue,
             };
 
-            // COUNT(*) is already counted; shared slots are updated by their owner.
             if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
                 continue;
             }
@@ -1553,13 +1416,11 @@ fn aggregate_rows(
                 }
             }
 
-            // `FIRST` and `ARRAY_AGG` pass over a row without the field.
             if matches!(args.first(), Some(Projection::Field(field, _)) if absent.contains(&field))
             {
                 continue;
             }
 
-            // Resolve argument value: entity fast path first, then record.
             let val = if let Some(kind) = agg_arg_kinds.get(proj_idx).and_then(|k| k.as_ref()) {
                 match super::filter_compiled::resolve_kind(kind, entity) {
                     Some(value) => Some(value.into_owned()),
@@ -1595,12 +1456,6 @@ fn aggregate_rows(
     };
     match &indexed {
         None => {
-            // B-42: leaf-batched, single-pass last-wins, morsel-parallel zero-copy
-            // borrowed scan for paged `CollectionModel::Document` aggregates.
-            // On scalar filtered queries (`!has_group_by && effective_filter.is_some()`),
-            // let `doc_bitmap_cache` run first so sparse/geo/H3 repeat scans keep
-            // skipping leaves; on GROUP BY, unfiltered, first-scan, dense, or
-            // nested-path queries, run the zero-copy borrowed document aggregator directly.
             let mut doc_agg_handled = false;
             if time_filter.is_none()
                 && !initial_sensitive_query
@@ -1644,7 +1499,6 @@ fn aggregate_rows(
                                     snapshot.as_ref(),
                                     usize::MAX,
                                     true,
-                                    // With GROUP BY the borrowed scan has declined already.
                                     !initial_sensitive_query
                                         && !table_masked
                                         && !has_group_by
@@ -2050,8 +1904,6 @@ fn aggregate_rows(
                                     let broad = count_hint.is_some_and(|rows| {
                                         rows.saturating_mul(2) >= manager.count() as u64
                                     });
-                                    // Learn physical block fences inline BEFORE applying
-                                    // visibility or WHERE so every physical row is covered.
                                     return manager.try_for_each_entity_observed(
                                         usize::MAX,
                                         Some(observed.as_mut().unwrap_or(&mut learning_scan)),
@@ -2129,9 +1981,6 @@ fn aggregate_rows(
                 }
                 IndexedAggregateInput::Candidates(ids) => {
                     let mut wanted = true;
-                    // Each candidate is resolved to the version this statement sees,
-                    // including the TTL check inside indexed_table_records. `None` is an index
-                    // entry whose row is gone.
                     super::table::indexed_table_records(
                         db,
                         table_name,
@@ -2199,7 +2048,6 @@ fn aggregate_rows(
         );
     }
 
-    // Propagate any spill I/O error from the iteration callback
     if let Some(e) = spill_err {
         return Err(RedDBError::Query(e));
     }
@@ -2215,11 +2063,9 @@ fn aggregate_rows(
             sensitivity_source: sensitive_query.then_some(&sensitivity_source),
         },
     );
-    // Until the first flush the input map already owns every complete group.
     if spill_agg.in_memory_groups() == 0 && spill_agg.spilled_batch_count() == 0 {
         results.extend(groups.values().map(AggregateGroup::as_ref))?;
     } else if sensitive_query {
-        // A schemaless row can reveal a secret after earlier groups were flushed.
         return Err(RedDBError::Query(
             "secret aggregation exceeded its in-memory group limit".into(),
         ));
@@ -2242,7 +2088,6 @@ fn projection_from_expr(expr: &Expr) -> Option<Projection> {
     lower_expr_to_projection(expr)
 }
 
-// Store the value and its sort keys together through the existing spill codec.
 fn with_array_agg_order<'a>(
     db: &RedDB,
     record: &UnifiedRecord,
@@ -2417,10 +2262,6 @@ struct NestedField {
     path: Vec<String>,
 }
 
-/// The fields inside an object that the groups and the aggregates read.
-///
-/// In a table that is a field below a declared column. Any other name before
-/// the dot keeps its meaning there.
 fn nested_fields(
     db: &RedDB,
     table: &str,
@@ -2501,8 +2342,6 @@ fn nested_fields(
     fields
 }
 
-/// Give the record each of `fields` under its full name. Returns the fields
-/// that the row lacks and that now hold NULL.
 fn set_nested_fields<'a>(
     record: &mut UnifiedRecord,
     fields: &'a [NestedField],
@@ -2548,7 +2387,6 @@ fn resolve_group_by_value(
     }
 
     match group_expr {
-        // A row without the column holds NULL in it: it joins the NULL group.
         Expr::Column { field, .. } => match resolve_runtime_field(record, field, None, None) {
             Some(value) => try_secret_runtime_input(value),
             None => Ok(Some(Value::Null)),
@@ -2650,15 +2488,6 @@ impl AggregateGroup {
     }
 }
 
-// ── SpillCodec / Mergeable for SlottedAggState + AggregateGroup ─────────────
-//
-// Enables SpilledHashAgg<AggregateGroupKey, AggregateGroup> so GROUP BY
-// queries that exceed work_mem spill to a tmpfs batch file rather than
-// failing.  Encoding is manual little-endian (no serde dep) using the same
-// style as the built-in impls in `agg_spill.rs`.
-//
-// SlottedAggState fields are encoded as length-prefixed Vec<T> sequences so
-// that decode can reconstruct the Vec without the CompiledAggPlan.
 mod agg_spill_codec {
     use std::collections::{BTreeSet, HashSet};
     use std::io::{Read, Write};
@@ -2670,8 +2499,6 @@ mod agg_spill_codec {
     use reddb_types::{CanonicalKey, CanonicalKeyFamily, Value};
 
     use super::{AggregateGroup, AggregateGroupKey, GroupKeyPart, SlottedAggState};
-
-    // ── low-level helpers ────────────────────────────────────────────────────
 
     fn w_u64<W: Write>(w: &mut W, v: u64) -> std::io::Result<usize> {
         w.write_all(&v.to_le_bytes())?;
@@ -2715,9 +2542,6 @@ mod agg_spill_codec {
         r.read_exact(&mut buf)?;
         String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
-    // Value codec: hot-path fast encoding for the 6 most common scalar types;
-    // all other types delegate to Value::to_bytes() (length-prefixed, tag=255).
-    // This preserves full type fidelity for MIN/MAX/FIRST/LAST on any column type.
     fn w_val<W: Write>(w: &mut W, v: &Value) -> std::io::Result<usize> {
         match v {
             Value::Null => {
@@ -2748,8 +2572,6 @@ mod agg_spill_codec {
                 Ok(1 + w_str(w, s)?)
             }
             other => {
-                // Fallback: delegate to Value::to_bytes() for full type coverage.
-                // Tag 255 + u32 length prefix + payload bytes.
                 let payload = other.to_bytes();
                 w.write_all(&[255u8])?;
                 w.write_all(&(payload.len() as u32).to_le_bytes())?;
@@ -3110,8 +2932,6 @@ mod agg_spill_codec {
         }
     }
 
-    // ── compound helpers: Vec<T> ─────────────────────────────────────────────
-
     fn w_vec_f64<W: Write>(w: &mut W, v: &[f64]) -> std::io::Result<usize> {
         w.write_all(&(v.len() as u32).to_le_bytes())?;
         let mut t = 4;
@@ -3350,7 +3170,6 @@ mod agg_spill_codec {
                 v.push(None);
             } else {
                 let m = r_len(r)?;
-                // Hash-table buckets/control bytes, conservatively including rounding.
                 let slots = m
                     .checked_mul(4)
                     .and_then(|n| n.checked_add(8))
@@ -3412,8 +3231,6 @@ mod agg_spill_codec {
         for _ in 0..length {
             let size = r_len(r).map_err(SpillError::Io)?;
             if size != 0 {
-                // Even a singleton allocates a root node. Also account for
-                // partially filled descendant nodes and their child pointers.
                 let slots = size
                     .checked_mul(4)
                     .and_then(|n| n.checked_add(12))
@@ -3439,8 +3256,6 @@ mod agg_spill_codec {
         }
         Ok(sets)
     }
-
-    // ── SpillCodec ───────────────────────────────────────────────────────────
 
     impl SpillCodec for GroupKeyPart {
         fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
@@ -3611,7 +3426,6 @@ mod agg_spill_codec {
             r: &mut R,
             budget: &mut SpillDecodeBudget,
         ) -> Result<Option<Self>, SpillError> {
-            // Detect clean EOF on the first field's length prefix.
             let Some(nb) = read_spill_header(r)? else {
                 return Ok(None);
             };
@@ -3669,11 +3483,8 @@ mod agg_spill_codec {
         }
     }
 
-    // ── Mergeable ────────────────────────────────────────────────────────────
-
     impl Mergeable for AggregateGroup {
         fn merge(&mut self, other: Self) {
-            // group_values identical (same GROUP BY key) — keep self's copy.
             let s = &mut self.state;
             let o = other.state;
             s.merge_with_host(&super::NativeAggregateHost, o);
@@ -3681,22 +3492,6 @@ mod agg_spill_codec {
     }
 }
 
-// ── Fast path — parallel single-column numeric GROUP BY ───────────────────
-//
-// Serves queries shaped as:
-//   SELECT <col>, COUNT(*), AVG(<num_col>), SUM(<num_col>)
-//   FROM <table> GROUP BY <col> [ORDER BY <col>]
-// with no WHERE, HAVING, LIMIT, OFFSET, or extra projections.
-//
-// Wins three ways versus the generic loop in `execute_aggregate_query`:
-//   1. No `Vec<Value>` / `Vec<GroupKeyPart>` allocation per row — each worker
-//      groups by `SingleGroupKey` directly.
-//   2. Numeric aggregate slots are plain Vec<f64>/Vec<u64>, not the full
-//      general-purpose slotted state with spill codecs.
-//   3. Segments are folded in parallel via `SegmentManager::fold_entities_parallel`.
-//
-// Returns `Ok(None)` when the query doesn't fit or runtime values need the
-// generic key/value semantics.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum SingleGroupKey {
     Null,
@@ -3859,12 +3654,6 @@ fn parse_disable_single_seg_direct_group_by_flag(raw: Option<&str>) -> bool {
     .unwrap_or(false)
 }
 
-/// Returns `true` when single-segment resident `GROUP BY` queries should route
-/// directly to the single-pass `FastSingleGroupTable` path instead of 2-stage
-/// radix scatter/gather.
-///
-/// Active by default; set `REDDB_DISABLE_SINGLE_SEG_DIRECT_GROUP_BY=1` (or
-/// `true`/`yes`/`on`) to disable for A/B validation or rollback.
 #[inline]
 fn single_seg_direct_group_by_enabled() -> bool {
     #[cfg(test)]
@@ -3878,10 +3667,6 @@ fn single_seg_direct_group_by_enabled() -> bool {
     })
 }
 
-/// Exact `i128` + `f64` inline numeric aggregate accumulator — avoids per-group
-/// heap `Vec` allocations for the common case of <= 4 numeric aggregates
-/// (`COUNT`, `SUM`, `AVG`), preserving exact `> 2^53` integers and floating-point
-/// result types, and falling back to boxed vectors only when > 4 slots are needed.
 struct FastNumericGroupState {
     rows: u64,
     sums: [f64; INLINE_NUMERIC_SLOTS],
@@ -4070,7 +3855,6 @@ struct FastNumericGroupAccumulator {
     scanned: u32,
 }
 
-/// Compact scatter entry for L1/L2 cache-resident radix-partitioned aggregation.
 struct RadixAggEntry {
     key: SingleGroupKey,
     vals: [f64; INLINE_NUMERIC_SLOTS],
@@ -4080,8 +3864,6 @@ struct RadixAggEntry {
 }
 
 struct RadixScatterAccumulator {
-    /// Per-partition chunk list so parallel fold merges do zero copies/hashing
-    /// (just moving `Vec<RadixAggEntry>` chunk pointers).
     partitions: Vec<Vec<Vec<RadixAggEntry>>>,
     unsupported_value: bool,
     scanned: u32,
@@ -4118,13 +3900,6 @@ impl RadixScatterAccumulator {
     }
 }
 
-/// Resolve the live morsel-driven HTAP execution plan for `row_count` from the
-/// attached [`crate::RedDBRuntime`]'s `HardwareEnvelope` + `HardwareGovernor`
-/// (`M-12` / `M-14` Pillar 5).
-///
-/// Under `HardwareGreedMode::Yielding` or small scans (`< 8,192` rows) this
-/// returns `workers = 1` so OLTP tail latency is never disturbed; under
-/// `Balanced`/`Greedy` it scales smoothly across `effective_vcpus` (`1..=32`).
 pub(super) fn resolve_htap_morsel_plan(
     db: &RedDB,
     row_count: usize,
@@ -4318,9 +4093,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         return Ok(None);
     }
 
-    // Pre-build shared columnar output schema ONCE so Stage-2 workers can
-    // materialize `UnifiedRecord::with_schema` directly in parallel when
-    // no ORDER BY is requested.
     let mut schema_names: Vec<std::sync::Arc<str>> = Vec::with_capacity(outputs.len() + 1);
     let mut output_slots: Vec<usize> = Vec::with_capacity(outputs.len());
     for output in &outputs {
@@ -4368,30 +4140,15 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
     let morsel_plan = resolve_htap_morsel_plan(db, manager.count());
-    // Single-segment resident collections (`!has_backing` with `<= 1` non-empty
-    // resident segment) cannot fan out Stage-1 across multiple segments in
-    // `scan_fold_parallel_mut`; routing them straight to the single-pass
-    // `FastSingleGroupTable` avoids radix scatter allocations and OS thread
-    // spawning while keeping multi-segment resident and paged/backed parallel
-    // execution untouched.
     let single_seg_resident_direct = !has_backing
         && single_seg_direct_group_by_enabled()
         && manager.has_at_most_one_resident_segment();
-    // Both radix finish paths spawn threads. Keep WASM, Yielding / small
-    // scans (`morsel_plan.workers == 1`), and single-segment resident scans
-    // strictly on the serial direct path.
     let use_radix = !cfg!(target_family = "wasm")
         && morsel_plan.workers > 1
         && numeric_slots <= INLINE_NUMERIC_SLOTS
         && manager.count() >= RADIX_AGG_MIN_ROWS
         && !single_seg_resident_direct;
 
-    // Backed zero-allocation projected streaming fast path (`B-35c`):
-    // Streams only the requested group + numeric columns straight out of pinned
-    // B-tree leaf pages without materializing `RER2` frames, `UnifiedEntity`,
-    // `HashMap`, or unused columns (e.g. 200B+ `payload`), while merging any
-    // resident overlay rows and preserving exact MVCC, moderation, SSI, and
-    // `ReadLimitExceeded` semantics.
     if has_backing {
         if numeric_slots > INLINE_NUMERIC_SLOTS
             || !matches!(
@@ -4449,8 +4206,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
             }
         }
-        // A condition on a summed column shares its slot, so the query also
-        // shares the cached projection of the same query without a condition.
         let mut projected_slots = numeric_slots;
         let mut compared_slots = 0u8;
         let mut ranges = Vec::with_capacity(conditions.len());
@@ -4491,12 +4246,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             crate::runtime::function_budget::charge(0)?;
         }
 
-        // B-71b: Existing covering BTREE ordered streaming aggregation.
-        // Runs ahead of elastic/full projected scans ONLY when an existing
-        // covering BTREE index exists (zero auto-index creation), every MVCC,
-        // SSI, policy, TTL, masking, moderation, branch, and completeness proof
-        // passes, and the cost gate + runtime prefix posting budget confirm
-        // covering streaming beats elastic/hash.
         if ranges.is_empty()
             && numeric_slots <= crate::runtime::paged_btree_index::COVERING_BTREE_MAX_AGG_SLOTS
         {
@@ -4523,14 +4272,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             }
         }
 
-        // Stage 2 Elastic Journal-Repaired Narrow SQL Projection (`M-14`):
-        // On repeated unfiltered backed GROUP BY queries when elastic memory is
-        // enabled (`> 256 MiB`, non-Serverless, no RLS/masking/TTL/branch/tx-writes),
-        // scans clean `64 B` cache-line rows out of shared `64 KiB` `ElasticTile`
-        // slabs (parallel exact-`i128` fold when `>= 16k` rows on multi-core, or
-        // tight linear serial scan) without touching `backing.source`, B-tree
-        // leaves, or `RER2` decoding. Any miss, first observation, or pressure
-        // freeze falls straight through to the exact projected reader below.
         if projected_slots <= crate::storage::elastic_projection::MAX_ELASTIC_AGG_SLOTS {
             if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
                 if !rt.is_rls_enabled(table_name) {
@@ -4864,11 +4605,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         )));
     }
 
-    // Direct single-pass L1/L2-resident fast path for small/medium resident tables
-    // (< 65,536 rows) and single-segment resident tables (`!has_backing` with
-    // `<= 1` non-empty resident segment): avoids 2-stage radix scatter
-    // allocations, OS thread spawning, and per-row Cow/Arc<str> clones, and
-    // supports unordered, `ORDER BY group`, and projected `ORDER BY`.
     if !use_radix && numeric_slots <= INLINE_NUMERIC_SLOTS {
         if let (Some(row_schema_arc), Some(g_idx_u16)) =
             (schema_cols.as_ref(), group_accessor.schema_idx)
@@ -4984,15 +4720,10 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         }
     }
 
-    // The parallel paths below read every row and know no conditions.
     if !conditions.is_empty() {
         return Ok(None);
     }
 
-    // When a tight `stream.executor.max_materialized_rows` ceiling is smaller
-    // than the table size, yield to the streaming pushdown/generic executor so
-    // group admission terminates immediately at `limit + 1` instead of scanning
-    // all remaining rows in parallel first.
     if max_groups < manager.count() {
         return Ok(None);
     }
@@ -5000,12 +4731,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     if use_radix && matches!(order_by, FastGroupOrderBy::None) {
         #[cfg(test)]
         TEST_RADIX_GROUP_BY_HITS.with(|c| c.set(c.get() + 1));
-        // Maor Kern L1/L2 cache-resident 2-stage radix-partitioned aggregation
-        // with parallel Stage-2 columnar output materialization:
-        // Stage 1: scatter compact entries sequentially into 128 L1-sized partitions.
-        // Stage 2: each worker thread owns a disjoint slice of partitions, aggregates
-        //          in one L1-hot FastHashMap (~18 KiB), and materializes columnar
-        //          UnifiedRecords directly in parallel (zero intermediate Vec copy!).
         let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
         let cancel_ref = &cancel;
         let cancelled_ref = &cancelled_flag;
@@ -5217,10 +4942,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     let mut groups: Vec<(SingleGroupKey, FastNumericGroupState)> = if use_radix {
         #[cfg(test)]
         TEST_RADIX_GROUP_BY_HITS.with(|c| c.set(c.get() + 1));
-        // Maor Kern L1/L2 cache-resident radix-partitioned aggregation:
-        // Stage 1 (consume): parallel workers scatter compact entries sequentially
-        // into 256 radix partitions (zero random HashMap probes in DRAM, zero
-        // giant HashMap merge).
         let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
         let cancel_ref = &cancel;
         let cancelled_ref = &cancelled_flag;
@@ -5318,8 +5039,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             return Ok(None);
         }
 
-        // Stage 2 (finish): work-stealing morsel aggregation across all
-        // `effective_vcpus` (`1..=32`) using one L1/L2-hot FastHashMap per thread.
         let partitions = scattered.partitions;
         let workers = morsel_plan.workers.clamp(1, RADIX_AGG_PARTITIONS);
         let next_part = std::sync::atomic::AtomicUsize::new(0);
@@ -5389,10 +5108,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         }
         results
     } else if morsel_plan.workers <= 1 || single_seg_resident_direct {
-        // Stress-first governor guard (`M-12`): when `Yielding`, below the
-        // `8,192`-row threshold, or scanning a single resident segment, stay
-        // strictly single-threaded instead of waking the Rayon pool inside
-        // `scan_fold_parallel_mut`.
         let mut local = FastNumericGroupAccumulator {
             groups: crate::runtime::fast_hash::FastHashMap::with_hasher(hasher),
             unsupported_value: false,
@@ -5520,9 +5235,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         acc.groups.into_iter().collect()
     };
 
-    // Issue #769 — same materialization ceiling as the generic path,
-    // enforced on the parallel single-column fast path before we
-    // project or trim the per-group records.
     crate::runtime::materialization_limit::guard(db, "aggregation", groups.len())?;
 
     let build_row_values = |key: SingleGroupKey, state: FastNumericGroupState| {
@@ -5605,9 +5317,6 @@ fn covering_btree_query_allowed(
     index_store: &IndexStore,
 ) -> bool {
     let table_name = query.table.as_str();
-    // Strict safety proof gates: never bypass TTL, RLS, masking, moderation,
-    // VCS branching, AS OF time-travel, SSI read-set tracking, active
-    // transaction snapshots, or concurrent writers.
     !(query.as_of.is_some()
         || db.collection_has_timed_visibility(table_name)
         || rt.is_rls_enabled(table_name)
@@ -5739,14 +5448,11 @@ enum SubtreeAggOutputKind {
 }
 
 enum SubtreeFilterShape {
-    /// Leading-column inclusive range (`WHERE r BETWEEN lo AND hi` or `WHERE r = val`).
     SingleRange {
         col: String,
         low: Value,
         high: Value,
     },
-    /// Compound prefix equality + inclusive range on column 1
-    /// (`WHERE k = val AND v BETWEEN lo AND hi`).
     PrefixAndRange {
         prefix_col: String,
         prefix_val: Value,
@@ -5756,12 +5462,6 @@ enum SubtreeFilterShape {
     },
 }
 
-/// Extract either a closed inclusive single-column range (`SingleRange`) OR a
-/// compound `(prefix_col = val) AND (range_col BETWEEN lo AND hi)` predicate
-/// (`PrefixAndRange`) suitable for covering BTREE subtree range aggregation (`B-74b` / `B-74c`).
-///
-/// Fails closed (`None`) on any third column, strict inequality, `OR`/`NOT`/
-/// `LIKE`/`IS NULL`, non-comparable bounds, or mixed canonical families.
 fn extract_subtree_filter_shape(
     filter: &Filter,
     table_name: &str,
@@ -5779,7 +5479,6 @@ fn extract_subtree_filter_shape(
         Some(column.clone())
     };
 
-    // Flatten AND-conjuncts into per-column `(low, high, is_eq)` bounds.
     struct ColBound {
         col: String,
         low: Option<Value>,
@@ -5900,9 +5599,6 @@ fn extract_subtree_filter_shape(
         2 => {
             let second = cols.pop()?;
             let first = cols.pop()?;
-            // Exactly one column must be a point equality prefix (or if both are
-            // equalities, prefer the first), and the other must have a closed
-            // inclusive `[low, high]` range (to exclude NULLs cleanly).
             if let (Some(prefix_val), Some(low), Some(high)) = (
                 first.exact_eq.clone(),
                 second.low.clone(),
@@ -5957,12 +5653,6 @@ fn declared_col_matches_bound_family(data_type: &str, value: &Value) -> bool {
     }
 }
 
-/// Extract a closed inclusive single-column range predicate (`BETWEEN`, `>= AND <=`,
-/// or `=`) suitable for covering BTREE subtree range aggregation (`B-74b`).
-///
-/// Fails closed (`None`) on any compound predicate touching a second column,
-/// strict inequality, `OR`/`NOT`/`LIKE`/`IS NULL`, non-comparable bounds, or
-/// mixed canonical families.
 fn extract_subtree_inclusive_range(
     filter: &Filter,
     table_name: &str,
@@ -6036,16 +5726,6 @@ fn extract_subtree_inclusive_range(
     }
 }
 
-/// Opt-in SQL execution of ungrouped range numeric aggregates (`COUNT(*)`,
-/// `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`) over an
-/// EXISTING covering paged BTREE index using the pure in-RAM adjunct subtree
-/// summary (`B-74b` / `B-74c`: supports both `WHERE r BETWEEN lo AND hi` and
-/// compound `WHERE k = ? AND v BETWEEN lo AND hi`).
-///
-/// Strictly **default-OFF** (`REDDB_BTREE_SUBTREE_SUMMARY=1` opt-in). Never
-/// creates indexes, never writes to disk, and fails closed to stock SQL
-/// execution on any unsupported shape, active transaction, RLS/TTL/masking/
-/// moderation/VCS/secret/snapshot policy, or summary fallback reason.
 fn try_execute_btree_subtree_range_agg(
     db: &RedDB,
     query: &TableQuery,
@@ -6249,9 +5929,6 @@ fn try_execute_btree_subtree_range_agg(
         outputs.push((output_name, kind));
     }
 
-    // Strict safety proof gates: never bypass TTL, RLS, masking, moderation,
-    // VCS versioning, AS OF, SSI read-set tracking, active transactions, or
-    // concurrent writers.
     if crate::runtime::masking::active_table_has_masking(table_name)
         || db.collection_has_timed_visibility(table_name)
     {
@@ -6365,15 +6042,6 @@ fn try_execute_btree_subtree_range_agg(
     }))
 }
 
-/// Opt-in SQL execution of grouped `GROUP BY k` numeric aggregates (with
-/// optional `WHERE v BETWEEN lo AND hi`, `ORDER BY k [ASC|DESC]`, `LIMIT`, and
-/// `OFFSET`) over an EXISTING covering `(k, v)` paged BTREE index using the
-/// pure in-RAM adjunct subtree summary (`B-74c`).
-///
-/// Strictly **default-OFF** (`REDDB_BTREE_SUBTREE_SUMMARY=1` opt-in). Never
-/// creates indexes, never writes to disk, skips interior leaves of large groups
-/// while cleanly bypassing `<= 2`-leaf small groups, and fails closed to stock
-/// SQL execution on any unsupported shape or safety gate.
 fn try_execute_btree_subtree_grouped_agg(
     db: &RedDB,
     query: &TableQuery,
@@ -6440,7 +6108,6 @@ fn try_execute_btree_subtree_grouped_agg(
         return Ok(None);
     }
 
-    // Optional `WHERE v BETWEEN lo AND hi` on column 1 of `(k, v)`.
     let (range_col_opt, v_range_owned): (Option<String>, Option<(Vec<u8>, Vec<u8>)>) =
         if let Some(filter) = super::bound_table_filter(db, query) {
             let Some((r_col, Some(low_val), Some(high_val))) =
@@ -6564,7 +6231,6 @@ fn try_execute_btree_subtree_grouped_agg(
         return Ok(None);
     }
 
-    // Validate optional `ORDER BY` (empty or single clause on `group_col` / alias).
     let (ascending, nulls_first) = if query.order_by.is_empty() {
         (true, true)
     } else if query.order_by.len() == 1 {
@@ -6596,9 +6262,6 @@ fn try_execute_btree_subtree_grouped_agg(
         return Ok(None);
     };
 
-    // Strict safety proof gates: never bypass TTL, RLS, masking, moderation,
-    // VCS versioning, AS OF, SSI read-set tracking, active transactions, or
-    // concurrent writers.
     if crate::runtime::masking::active_table_has_masking(table_name)
         || db.collection_has_timed_visibility(table_name)
     {
@@ -6741,7 +6404,6 @@ fn projection_matches_group_col(projection: &Projection, group_col: &str) -> boo
     }
 }
 
-/// `low <= column <= high` on a column that is declared as an integer.
 struct FastIntegerCondition {
     accessor: FastEntityAccessor,
     low: i64,
@@ -6749,8 +6411,6 @@ struct FastIntegerCondition {
 }
 
 impl FastIntegerCondition {
-    /// `None` when the stored value is no integer: only the full reader
-    /// compares those.
     #[inline]
     fn admits(&self, entity: &crate::storage::UnifiedEntity) -> Option<bool> {
         let value = self.accessor.get_value(entity);
@@ -6763,8 +6423,6 @@ impl FastIntegerCondition {
     }
 }
 
-/// The conditions of `query` as integer ranges, one per column. No conditions
-/// give an empty list; any condition of another form gives `None`.
 fn fast_integer_conditions(
     db: &RedDB,
     query: &TableQuery,
@@ -6870,12 +6528,6 @@ fn build_fast_numeric_agg_output(
     }
 }
 
-/// Zero-allocation conservative check for whether an untyped entity could
-/// introduce a `Value::Secret` column when materialized into a `UnifiedRecord`.
-///
-/// Ordinary schemaless tables and `CREATE HYPERTABLE` rows store plain typed
-/// values in `row.columns` / `row.named` with no `RDOC` binary body, so this
-/// avoids materializing a full `UnifiedRecord` + `HashMap` on every scanned row.
 #[inline]
 fn entity_may_contain_secret(entity: &crate::storage::UnifiedEntity) -> bool {
     match &entity.data {
@@ -6907,8 +6559,6 @@ pub(crate) fn is_scalar_count_query(query: &TableQuery) -> bool {
         [Projection::Function(name, args)] if base_function_name(name) == "COUNT" && projection_is_count_star(args))
 }
 
-// The pruning helper returns a superset for OR and !=. A reduction cannot
-// recheck individual rows, so only admit intersections of exact intervals.
 fn exact_time_predicate(filter: &Filter) -> bool {
     match filter {
         Filter::And(left, right) => exact_time_predicate(left) && exact_time_predicate(right),
@@ -6980,10 +6630,6 @@ fn columnar_range_state(
     }
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     if let Some(revision) = proof.backing_revision {
-        // This proof covers a clean immutable base only. Pin its identity
-        // while checking the revision, visibility and absence of an overlay.
-        // A changed table needs no lock to be refused. For an unchanged one,
-        // reading the rows is the way out when the lock is not free in time.
         if manager.clean_backing_cut().is_none() {
             return Ok(None);
         }
@@ -7150,20 +6796,14 @@ fn columnar_range_state(
     crate::runtime::query_budget::charge(0)?;
     if need_sum {
         use reddb_file::physical_metadata::SealedValueTypes;
-        // The answer has the type that the rows give: a whole number, unless
-        // one of the summed values is a FLOAT.
         let has_float = match proof.value_types {
             Some(SealedValueTypes::Integers) => false,
             Some(SealedValueTypes::Floats) => true,
-            // The whole table has a FLOAT.
             Some(SealedValueTypes::Mixed) if filter.is_none() => true,
-            // Only the rows can tell 1 + 2 from 0.5 + 2.5.
             Some(SealedValueTypes::Mixed) if state.count > 0 && sum.fract() == 0.0 => {
                 return Ok(None);
             }
             Some(SealedValueTypes::Mixed) => true,
-            // A file of an older version. Until the background has read the
-            // types once, the answer is the one that version gives.
             None => {
                 if sum.fract() == 0.0 {
                     registry.want_value_types(&query.table);
@@ -7180,9 +6820,6 @@ fn columnar_range_state(
     Ok(Some(state))
 }
 
-/// Extract an optional series equality predicate plus an exact half-open
-/// nanosecond time interval `[start_ns, end_ns)` from a pure `AND` filter tree
-/// for opt-in adaptive moving-window acceleration (`B-78a`).
 #[allow(clippy::type_complexity)]
 fn extract_adaptive_window_predicates(
     query: &TableQuery,
@@ -7694,12 +7331,6 @@ fn single_group_key_rank(key: &SingleGroupKey) -> u8 {
     }
 }
 
-/// Zero-allocation-on-hit single-column group accumulator shared by the
-/// resident direct loop and the backed leaf-projected streaming path (`B-35c`).
-///
-/// Probing `text_groups` by `&str` (`Arc<str>: Borrow<str>`) avoids allocating
-/// or refcount-bumping an `Arc<str>` on every row, and `int_groups` avoids
-/// enum discriminant hashing for integer group columns.
 struct FastSingleGroupTable {
     text_groups: crate::runtime::fast_hash::FastHashMap<std::sync::Arc<str>, FastNumericGroupState>,
     int_groups: crate::runtime::fast_hash::FastHashMap<i64, FastNumericGroupState>,
@@ -7735,11 +7366,6 @@ impl FastSingleGroupTable {
         self.text_groups.len() + self.int_groups.len() + self.other_groups.len()
     }
 
-    /// Accumulate projected `f64` aggregate values from backed leaf scans.
-    ///
-    /// Returns `false` (requesting clean fallback to the exact `Value` path) if a
-    /// non-float-declared slot encounters a fractional, non-finite, or `>= 2^52`
-    /// value where IEEE-754 `f64` could round exact 64-bit integers (`B-90a`).
     #[inline]
     fn accumulate_projected_f64(
         state: &mut FastNumericGroupState,
@@ -7747,7 +7373,7 @@ impl FastSingleGroupTable {
         slot_is_float: &[bool; INLINE_NUMERIC_SLOTS],
         agg_slot_count: usize,
     ) -> bool {
-        const EXACT_INT_F64_BAIL_THRESHOLD: f64 = 4_503_599_627_370_496.0; // 2^52
+        const EXACT_INT_F64_BAIL_THRESHOLD: f64 = 4_503_599_627_370_496.0;
         for (slot, val) in agg_values.iter().enumerate().take(agg_slot_count) {
             if let Some(num) = *val {
                 if !slot_is_float[slot]
@@ -8171,17 +7797,11 @@ mod parallel_group_by_tests {
 
     #[test]
     fn fallback_when_where_clause_present() {
-        // WHERE isn't supported by the fast path — it must defer to the
-        // generic aggregate loop. Correctness guard: the query still
-        // returns valid results (filtered groups).
         let rt = mk_runtime();
         seed_cities(&rt, 300, &["NYC", "LA", "CHI"]);
         let r = rt
             .execute_query("SELECT city, COUNT(*) FROM users WHERE age > 40 GROUP BY city")
             .expect("with WHERE ok via generic path");
-        // Filter is age > 40; ages cycle 20..59; 19/40 values match; 300×19/40≈142.
-        // The generic path may label the count column differently; accept
-        // any numeric column that isn't the group key as the count.
         let total: u64 = r
             .result
             .records
@@ -8215,8 +7835,6 @@ mod parallel_group_by_tests {
         rt.execute_query("CREATE TABLE events (id INT, region TEXT, score INT, weight FLOAT)")
             .unwrap();
         let regions = ["us", "eu", "ap", "sa", "af", "me", "oc", "ca"];
-        // Seed 70,000 rows (>= RADIX_AGG_MIN_ROWS = 65,536) in compact multi-row batches
-        // to exercise both work-stealing Stage-2 radix aggregation and Yielding fallback.
         let total_rows = 70_000usize;
         for base in (0..total_rows).step_by(1_000) {
             let end = (base + 1_000).min(total_rows);
@@ -8274,7 +7892,6 @@ mod parallel_group_by_tests {
             "SELECT region, COUNT(*) AS cnt, SUM(score) AS sum_score, AVG(weight) AS avg_weight \
              FROM events GROUP BY region ORDER BY region",
         );
-        // HAVING forces the single-threaded legacy route as our correctness oracle.
         let legacy = extract(
             "SELECT region, COUNT(*) AS cnt, SUM(score) AS sum_score, AVG(weight) AS avg_weight \
              FROM events GROUP BY region HAVING COUNT(*) > 0 ORDER BY region",
@@ -8282,8 +7899,6 @@ mod parallel_group_by_tests {
         assert_eq!(fast_unordered, legacy);
         assert_eq!(fast_ordered, legacy);
 
-        // Push the live HardwareGovernor into Yielding via high CPU PSI and verify
-        // resolve_htap_morsel_plan drops to 1 worker while SQL results remain identical.
         let _ = rt.hardware_governor().evaluate_sample(
             HostPressureSample {
                 cpu_psi: Some(PsiMetric {
@@ -8313,9 +7928,7 @@ mod parallel_group_by_tests {
             .unwrap();
         rt.execute_query("CREATE TABLE orders (id INT, tenant_id INT, amount INT)")
             .unwrap();
-        // 25 distinct non-null tenants + 1 NULL tenant group + all-NULL amount group + negative amounts.
         let mut id = 0i64;
-        // Group tenant_id = NULL with mixed amounts (50, NULL, -10 -> sum 40, avg 20.0, cnt 3)
         for amt in [Some(50), None, Some(-10)] {
             id += 1;
             let amt_sql = amt.map_or("NULL".to_string(), |v| v.to_string());
@@ -8324,7 +7937,6 @@ mod parallel_group_by_tests {
             ))
             .unwrap();
         }
-        // Group tenant_id = 0 with ALL-NULL amounts (cnt 2, sum NULL, avg NULL)
         for _ in 0..2 {
             id += 1;
             rt.execute_query(&format!(
@@ -8332,7 +7944,6 @@ mod parallel_group_by_tests {
             ))
             .unwrap();
         }
-        // Group tenant_id = -5 with negative values (-30, -20 -> sum -50, avg -25.0, cnt 2)
         for amt in [-30, -20] {
             id += 1;
             rt.execute_query(&format!(
@@ -8340,7 +7951,6 @@ mod parallel_group_by_tests {
             ))
             .unwrap();
         }
-        // Groups 1..=25 with deterministic sums including intentional ties (t and t+10 share sum for some t)
         for t in 1..=25i64 {
             let base = if t <= 10 { (t % 5) * 100 } else { t * 17 };
             for j in 0..3i64 {
@@ -8368,8 +7978,6 @@ mod parallel_group_by_tests {
                 .collect()
         };
 
-        // Compare fast path (no HAVING) against reference generic path (`HAVING COUNT(*) > 0`),
-        // proving BOTH exact oracle parity AND that the fast path actually executed (hit +1)!
         let cases: &[(&str, &str, &[&str])] = &[
             (
                 "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
@@ -8468,7 +8076,6 @@ mod parallel_group_by_tests {
             );
         }
 
-        // Unordered LIMIT / OFFSET also hits fast path and returns exact cardinality.
         let hits_before = super::fast_single_col_numeric_agg_hits();
         let unord = rt
             .execute_query(
@@ -8487,7 +8094,6 @@ mod parallel_group_by_tests {
         assert_eq!(super::fast_single_col_numeric_agg_hits() - hits_before, 1);
         assert!(unord_zero.result.records.is_empty());
 
-        // Real HAVING filter negative control: returns filtered groups via generic path (0 fast hits).
         let hits_before = super::fast_single_col_numeric_agg_hits();
         let having_res = extract_rows(
             "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id \
@@ -8503,7 +8109,6 @@ mod parallel_group_by_tests {
 
     #[test]
     fn b71a_empty_all_null_overflow_and_materialization_budget_parity() {
-        // 1. Empty table with ORDER BY + LIMIT / OFFSET hits fast path cleanly.
         let rt_empty = mk_runtime();
         rt_empty
             .execute_query("CREATE TABLE empty_t (tenant_id INT, amount INT)")
@@ -8518,7 +8123,6 @@ mod parallel_group_by_tests {
         assert_eq!(super::fast_single_col_numeric_agg_hits() - hits_before, 1);
         assert!(r.result.records.is_empty());
 
-        // 2. All-NULL group key and signed negative / i64-overflow sums match generic oracle.
         let rt = mk_runtime();
         rt.execute_query("CREATE TABLE edge_t (id INT, tenant_id INT, amount BIGINT)")
             .unwrap();
@@ -8553,7 +8157,6 @@ mod parallel_group_by_tests {
                 assert_eq!(f.get(col), o.get(col), "column `{col}` mismatch");
             }
         }
-        // Verify overflow sum produced Float (not wrapped i64) and all-NULL group produced Null sum/avg.
         let null_row = fast
             .result
             .records
@@ -8575,7 +8178,6 @@ mod parallel_group_by_tests {
             overflow_row.get("total")
         );
 
-        // 3. Tight materialization budget STILL fails closed even with LIMIT 0 / LIMIT 2!
         let rt_budget = mk_runtime();
         rt_budget
             .execute_query("CREATE TABLE budget_t (tenant_id INT, amount INT)")
@@ -8607,8 +8209,6 @@ mod parallel_group_by_tests {
         }
     }
 
-    /// The same question through the fast reader and, with `HAVING`, through
-    /// the full reader.
     fn assert_filtered_group_by(rt: &RedDBRuntime, stage: &str, condition: &str, fast: u64) {
         let select = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
                       FROM sales WHERE";
@@ -8708,8 +8308,6 @@ mod parallel_group_by_tests {
             .unwrap();
         let stats = || rt.inner.memory_accounting.elastic_sql_projections().stats();
 
-        // The first pass reads the saved rows, the second builds the cached
-        // projection and the third reads it.
         for pass in 0..3 {
             for condition in FILTERED_GROUP_BY_CONDITIONS {
                 assert_filtered_group_by(&rt, &format!("saved, pass {pass}"), condition, 1);
@@ -8718,7 +8316,6 @@ mod parallel_group_by_tests {
         let built = stats();
         assert!(built.hits > 0, "no query used the cache: {built:?}");
 
-        // Changed, new and deleted rows on top of the saved ones.
         rt.execute_query("UPDATE sales SET amount = amount + 40 WHERE id < 300")
             .unwrap();
         rt.execute_query("UPDATE sales SET amount = NULL WHERE id BETWEEN 400 AND 420")
@@ -8924,7 +8521,6 @@ mod parallel_group_by_tests {
         );
     }
 
-    /// Counts, sums and filtered counts per group, from the rows themselves.
     fn assert_totals_from_rows(rt: &RedDBRuntime, group_type: &str, value_type: &str, odd: usize) {
         let odd_group = "a rather long group name ".repeat(200);
         rt.execute_query("DROP TABLE IF EXISTS mixed").unwrap();
@@ -8993,7 +8589,6 @@ mod parallel_group_by_tests {
         }
     }
 
-    /// One row in a block needs the full reader, all others do not.
     #[test]
     fn one_unusual_row_in_a_block_keeps_totals_exact() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -9010,8 +8605,6 @@ mod parallel_group_by_tests {
         assert!(stats.hits > 0, "no query used the cache: {stats:?}");
     }
 
-    /// Every statement moves one row to another group, so all groups together
-    /// keep their count and sum in every state that a reader may see.
     #[test]
     fn cached_totals_stay_constant_beside_writers() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9111,7 +8704,6 @@ mod parallel_group_by_tests {
             .affected_rows
     }
 
-    /// `COUNT(*)` and `SUM(amount)` over all groups of the answer.
     fn count_and_sum(rt: &RedDBRuntime, sql: &str) -> (i64, i64) {
         let answer = rt
             .execute_query(sql)
@@ -9130,7 +8722,6 @@ mod parallel_group_by_tests {
         totals
     }
 
-    /// Runs `work` on its own thread and connection.
     fn on_connection<T: Send + 'static>(
         connection: u64,
         work: impl FnOnce() -> T + Send + 'static,
@@ -9143,8 +8734,6 @@ mod parallel_group_by_tests {
         })
     }
 
-    /// A change of any schema gives the queries a new key. The projection of
-    /// the old one must not stay in memory.
     #[test]
     fn a_new_schema_replaces_the_cached_projections() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -9165,8 +8754,6 @@ mod parallel_group_by_tests {
         assert_eq!(answers.len(), 1, "{answers:?}");
     }
 
-    /// A change that comes while a query repairs the cache is hidden from that
-    /// query, and the next one shows it.
     #[test]
     fn a_change_during_a_repair_shows_in_the_next_query() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -9182,7 +8769,6 @@ mod parallel_group_by_tests {
         let (rows, mut sum) = count_and_sum(&rt, ALL_AMOUNTS);
         assert!(cache().stats().hits > 0, "{:?}", cache().stats());
 
-        // The statements of another connection, and what they add to the sum.
         let changes: [(&'static [&'static str], i64); 6] = [
             (&["UPDATE sales SET amount = 2000 WHERE id = 1"], 1_000),
             (
@@ -9218,11 +8804,9 @@ mod parallel_group_by_tests {
                 ],
                 0,
             ),
-            // NULL leaves the range of the condition.
             (&["UPDATE sales SET amount = NULL WHERE id = 14"], -1_000),
         ];
         for (turn, (statements, difference)) in changes.into_iter().enumerate() {
-            // Something to repair.
             run_sql(&rt, "UPDATE sales SET amount = amount + 1 WHERE id = 27");
             sum += 1;
             let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -9261,8 +8845,6 @@ mod parallel_group_by_tests {
             }
         }
 
-        // The test can fail: a query that does not wait for the change list
-        // gives the old sum.
         run_sql(&rt, "UPDATE sales SET amount = amount + 1 WHERE id = 27");
         let ignore = |on| {
             cache()
@@ -9276,8 +8858,6 @@ mod parallel_group_by_tests {
         assert_eq!(count_and_sum(&rt, ALL_AMOUNTS), (rows - 1, sum + 1));
     }
 
-    /// Readers beside writers that never change the count or the sum of a
-    /// committed state, with new segments, `VACUUM` and checkpoints between.
     #[test]
     fn the_cache_shows_whole_transactions_beside_writers() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9286,16 +8866,13 @@ mod parallel_group_by_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("cache-beside-writers.rdb");
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-        // Few rows: a transaction reads the whole table for each statement.
         seed_filtered_group_by(&rt, 2_000);
-        // Pairs of the same group: one of the two always has 100, the other 0.
         run_sql(&rt, "UPDATE sales SET grp = 1, amount = 100 WHERE id < 100");
         run_sql(
             &rt,
             "UPDATE sales SET grp = 1, amount = 0 WHERE id BETWEEN 100 AND 199",
         );
         rt.checkpoint().unwrap();
-        // Rows that are only in memory.
         for start in (12_000..13_000).step_by(500) {
             let values: Vec<String> = (start..start + 500)
                 .map(|id| format!("({id}, {}, 50, 1, 'n1')", id % 13))
@@ -9322,8 +8899,6 @@ mod parallel_group_by_tests {
 
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let conflicts = std::sync::Arc::new(AtomicU64::new(0));
-        // Repeats a transaction until the end and tells it which turn it is and
-        // whether the last one was stored. Returns how many were.
         let transactions =
             |connection: u64, statements: fn(u64) -> Vec<String>, end: &'static str| {
                 let (rt, stop, conflicts) = (rt.clone(), stop.clone(), conflicts.clone());
@@ -9348,7 +8923,6 @@ mod parallel_group_by_tests {
                 })
             };
         let writers = [
-            // Moves the 100 of a pair to the other row, and later back.
             transactions(
                 73_501,
                 |turn| {
@@ -9379,7 +8953,6 @@ mod parallel_group_by_tests {
                 },
                 "ROLLBACK",
             ),
-            // Replaces a row with a new one of the same amount and group.
             transactions(
                 73_503,
                 |turn| {
@@ -9408,7 +8981,6 @@ mod parallel_group_by_tests {
                         .expect("sales")
                         .force_seal()
                         .expect("seal");
-                    // `VACUUM` stops writers while it builds the indexes again.
                     if turn % 40 == 0 {
                         run_sql(&rt, "VACUUM sales");
                     }
@@ -9478,8 +9050,6 @@ mod parallel_group_by_tests {
                 .expect("open persistent");
             rt.execute_query("CREATE TABLE sales (id INT PRIMARY KEY, tenant_id INT, amount INT)")
                 .unwrap();
-            // 17,000 rows across 40 groups (+ 1 NULL group) so checkpointed B-tree leaves
-            // exercise backed projected streaming AND warm parallel elastic projection folding.
             let mut id = 0i64;
             for batch in 0..17i64 {
                 let mut vals = Vec::with_capacity(1000);
@@ -9502,7 +9072,6 @@ mod parallel_group_by_tests {
             rt.checkpoint().expect("checkpoint");
         }
 
-        // Reopen persistent file (all rows now live in paged B-tree backing!).
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
             .expect("reopen persistent");
         rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -9517,7 +9086,6 @@ mod parallel_group_by_tests {
         );
 
         let compare = |fast_sql: &str, oracle_sql: &str| {
-            // Execute twice so the second pass also exercises any warm elastic projection path!
             for pass in 0..2 {
                 let hits_before = super::fast_single_col_numeric_agg_hits();
                 let fast = rt
@@ -9576,8 +9144,6 @@ mod parallel_group_by_tests {
             "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
              FROM sales GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tenant_id ASC LIMIT 10 OFFSET 100",
         );
-        // Confirm repeated backed GROUP BY ... LIMIT queries actually warmed and hit
-        // the elastic SQL projection cache (no silent fallback to generic executor).
         let elastic_stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
         assert!(
             elastic_stats.hits > 0,
@@ -9595,8 +9161,6 @@ mod aggregate_numeric_route_parity_tests {
 
     const PLANNER_SUM_QUERY: &str = "SELECT bucket, SUM(value) FROM samples GROUP BY bucket";
     const PLANNER_AVG_QUERY: &str = "SELECT bucket, AVG(value) FROM samples GROUP BY bucket";
-    // HAVING is deliberately outside the push-down and parallel fast-path
-    // envelopes, so these otherwise equivalent queries force the legacy route.
     const LEGACY_SUM_QUERY: &str =
         "SELECT bucket, SUM(value) FROM samples GROUP BY bucket HAVING COUNT(*) > 0";
     const LEGACY_AVG_QUERY: &str =
@@ -9747,10 +9311,6 @@ mod aggregate_numeric_route_parity_tests {
         assert!(error.to_string().contains("must appear in GROUP BY"));
     }
 
-    /// The rule, as in PostgreSQL: a name in `GROUP BY` is a column of the table
-    /// first, and only then a name of the `SELECT` list. `HAVING` follows it
-    /// too. This covers aggregates. Another computed column with the name of a
-    /// real one still wins (B-984).
     #[test]
     fn an_aggregate_with_the_name_of_a_column_does_not_replace_it_in_group_by() {
         let runtime = runtime_with_table("INTEGER");
@@ -9865,7 +9425,6 @@ mod aggregate_numeric_route_parity_tests {
         }
         let result = runtime.execute_query("SELECT bucket, SUM(value) AS amount FROM samples GROUP BY bucket HAVING MAX(value) > 0 ORDER BY SUM(value) DESC LIMIT 1 OFFSET 4294967296").expect("wide aggregate offset");
         assert!(result.result.records.is_empty());
-        // MEDIAN keeps this outside the basic count/sum pushdown envelope.
         let empty = runtime.execute_query("SELECT COUNT(*) AS n, SUM(value) AS amount, MEDIAN(value) AS middle FROM samples WHERE value > 1000").expect("empty scalar aggregate result");
         assert_eq!(empty.result.records.len(), 1);
         assert_eq!(
@@ -9976,10 +9535,6 @@ mod aggregate_numeric_route_parity_tests {
     }
 }
 
-/// Issue #769 (S10) — `stream.executor.max_materialized_rows` ceiling
-/// on the aggregating executors. These drive real SQL through the
-/// runtime so they cover whichever aggregation sub-path (push-down,
-/// parallel, generic+spill) the planner picks for the shape.
 #[cfg(test)]
 mod materialization_limit_tests {
     use crate::api::RedDBError;
@@ -9990,9 +9545,6 @@ mod materialization_limit_tests {
             .expect("in-memory runtime should open")
     }
 
-    /// Seed `distinct` rows, each with a unique city, so a `GROUP BY
-    /// city` materializes exactly `distinct` groups and a `SELECT *`
-    /// materializes exactly `distinct` rows.
     fn seed_distinct(rt: &RedDBRuntime, distinct: usize) {
         rt.execute_query("CREATE TABLE big_table (id INT, name TEXT, city TEXT)")
             .unwrap();
@@ -10083,8 +9635,6 @@ mod materialization_limit_tests {
 
     #[test]
     fn default_ceiling_leaves_small_queries_untouched() {
-        // No SET CONFIG — the 10⁶ default must not perturb ordinary
-        // queries (acceptance: within-limit results identical).
         let rt = mk_runtime();
         seed_distinct(&rt, 25);
         let agg = rt
@@ -10135,16 +9685,12 @@ mod materialization_limit_tests {
         let rt = mk_runtime();
         seed_distinct(&rt, 25);
 
-        // Tight ceiling — the GROUP BY now blows it.
         set_limit(&rt, 5);
         assert!(matches!(
             rt.execute_query("SELECT COUNT(*), city FROM big_table GROUP BY city"),
             Err(RedDBError::MaterializationLimitExceeded { .. })
         ));
 
-        // Raise it — the very next query reads the fresh value and
-        // succeeds. The limit is consulted per query, so the change
-        // takes effect for new queries without a restart.
         set_limit(&rt, 1000);
         let after = rt
             .execute_query("SELECT COUNT(*), city FROM big_table GROUP BY city")
@@ -10405,7 +9951,6 @@ mod bounded_spill_decode_tests {
             .expect_err("group slots must be admitted before reading their bodies");
         assert!(error.to_string().contains("allocation limit"), "{error}");
 
-        // Empty group values, scalar count, then the first nested state vector.
         let mut state = Vec::from(0_u32.to_le_bytes());
         state.extend_from_slice(&0_u64.to_le_bytes());
         state.extend_from_slice(&prefix);
@@ -10627,8 +10172,6 @@ mod streaming_group_memory_tests {
         runtime
             .execute_query("SET CONFIG stream.executor.max_materialized_rows = 1")
             .expect("existing group remains admissible at the ceiling");
-        // Cache persistence may checkpoint the resident fixture and allocate a
-        // cold page read buffer. This test measures aggregation workspace.
         runtime
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("isolate aggregation allocations");
@@ -11026,9 +10569,6 @@ mod indexed_aggregate_tests {
 
     const ITEMS: [&str; 4] = ["cpu", "ram", "disk", "net"];
 
-    /// 6,410 rows: `big` has 200 on each of thirty days, `small` 20 on each
-    /// of twenty, and ten rows carry an item of their own. An index may name
-    /// 200 of them (one in 32) for an aggregate.
     fn ledger() -> Vec<Row> {
         let at = |day: usize, k: usize| {
             format!(
@@ -11127,8 +10667,6 @@ mod indexed_aggregate_tests {
         )
     }
 
-    /// What the rows say, and what the engine says, about one period of one
-    /// organization: totals, per item, and per organization and item.
     fn check(runtime: &RedDBRuntime, rows: &[Row], organization: &str, from: &str, to: &str) {
         let within = rows
             .iter()
@@ -11629,9 +11167,6 @@ mod indexed_aggregate_tests {
         );
     }
 
-    /// `SELECT organization_id … GROUP BY organization_id ORDER BY
-    /// organization_id LIMIT n`: the organizations of a period, page after
-    /// page, from the published tree and from changes made after it.
     #[test]
     fn the_organizations_of_a_period_are_listed_from_the_groups_of_an_index() {
         let directory = tempfile::tempdir().expect("directory");
@@ -11643,7 +11178,6 @@ mod indexed_aggregate_tests {
         ] {
             runtime.execute_query(query).expect("schema");
         }
-        // (id, environment, organization, occurred_at, amount)
         let mut rows: Vec<(String, String, String, String, i64)> = Vec::new();
         for organization in 0..120 {
             let name = format!("org-{organization:03}");
@@ -11656,7 +11190,6 @@ mod indexed_aggregate_tests {
                     k,
                 ));
             }
-            // Four organizations in five have usage in November.
             if organization % 5 != 3 {
                 for k in 0..3 {
                     rows.push((
@@ -11698,8 +11231,6 @@ mod indexed_aggregate_tests {
         }
         runtime.checkpoint().expect("rows on disk");
 
-        // After the checkpoint: an organization only the overlay knows, one
-        // that loses its November, and a row moved to another organization.
         let late = (
             "late-1".to_string(),
             "stg".to_string(),
@@ -11796,9 +11327,6 @@ mod indexed_aggregate_tests {
         assert_eq!(every, expected("org-100", None, usize::MAX, 0), "{sql}");
         assert_eq!(indexed_aggregates(), before + 2, "no limit");
 
-        // A condition the index does not hold, met by a later row of each
-        // group than the walk reads, and an order the index does not give:
-        // both are answered by the walk of the table.
         let sql = format!(
             "SELECT organization_id FROM ledger WHERE {period} AND amount = 2 AND \
              organization_id > '' GROUP BY organization_id ORDER BY organization_id LIMIT 25"
@@ -11822,8 +11350,6 @@ mod indexed_aggregate_tests {
         load(&runtime, &rows);
         runtime.checkpoint().expect("rows on disk");
 
-        // One row by its key, a day of the small organization, a day of the
-        // large one: each within what an index may name.
         let before = indexed_aggregates();
         assert_eq!(count(&runtime, "id = 'b-17-042'"), 1);
         assert_eq!(count(&runtime, "id = 'absent'"), 0);
@@ -11839,19 +11365,15 @@ mod indexed_aggregate_tests {
             before + 3,
             "a day of two hundred rows"
         );
-        // A period no row is in.
         let before = indexed_aggregates();
         check(&runtime, &rows, "small", "2026-12-01", "2026-12-02");
         assert_eq!(indexed_aggregates(), before + 3, "an empty period");
 
-        // Two days of the large organization are more than one row in 32,
-        // and a month is most of the table: the collection is walked.
         let before = indexed_aggregates();
         check(&runtime, &rows, "big", "2026-11-17", "2026-11-19");
         check(&runtime, &rows, "big", "2026-11-01", "2026-12-01");
         assert_eq!(indexed_aggregates(), before, "wide periods walk the table");
 
-        // An equality that a hash index answers.
         let before = indexed_aggregates();
         assert_eq!(count(&runtime, "item = 'rare'"), 10);
         assert_eq!(count(&runtime, "item = 'unknown'"), 0);
@@ -11876,9 +11398,6 @@ mod indexed_aggregate_tests {
         };
         day(&runtime, &rows);
 
-        // New versions of rows, a row that leaves the period, one that
-        // enters it, one that is deleted and one that is new: first only in
-        // memory, then on disk.
         let change = |runtime: &RedDBRuntime, rows: &mut Vec<Row>, round: i64| {
             runtime
                 .execute_query(&format!(
@@ -11936,8 +11455,6 @@ mod indexed_aggregate_tests {
         change(&runtime, &mut rows, 2);
         day(&runtime, &rows);
 
-        // A change another connection has not committed is not counted, and
-        // is once it commits.
         set_current_connection_id(11);
         runtime.execute_query("BEGIN").expect("writer");
         runtime
@@ -11952,7 +11469,6 @@ mod indexed_aggregate_tests {
         set_current_connection_id(12);
         day(&runtime, &rows);
 
-        // A reader's transaction keeps what it saw when it began.
         set_current_connection_id(13);
         runtime.execute_query("BEGIN").expect("reader");
         day(&runtime, &rows);
@@ -11976,7 +11492,6 @@ mod indexed_aggregate_tests {
         set_current_connection_id(12);
         day(&runtime, &rows);
 
-        // And after a restart.
         drop(runtime);
         let runtime = disk_resident(&directory);
         day(&runtime, &rows);
@@ -12004,7 +11519,6 @@ mod indexed_aggregate_tests {
         )
         .expect("create req_logs");
 
-        // 200 requests across 2 services, overlapping users, skewed countries, known latency distribution 1..=200.
         for i in 1..=200u64 {
             let service = if i <= 100 { "api" } else { "web" };
             let user_id = format!("u-{}", i % 80);
@@ -12076,7 +11590,6 @@ mod indexed_aggregate_tests {
         )
         .expect("create hourly_rollup");
 
-        // Hour 0: users u-0..u-199, latency 1..=200
         for i in 0..200u64 {
             rt.execute_query(&format!(
                 "INSERT INTO raw_events (day, hour, user_id, latency_ms) VALUES ('2026-12-19', 0, 'u-{i}', {}.0)",
@@ -12084,7 +11597,6 @@ mod indexed_aggregate_tests {
             ))
             .expect("insert hour 0");
         }
-        // Hour 1: users u-100..u-299 (100 overlap with hour 0 -> 300 distinct total), latency 201..=400
         for i in 100..300u64 {
             rt.execute_query(&format!(
                 "INSERT INTO raw_events (day, hour, user_id, latency_ms) VALUES ('2026-12-19', 1, 'u-{i}', {}.0)",
@@ -12093,7 +11605,6 @@ mod indexed_aggregate_tests {
             .expect("insert hour 1");
         }
 
-        // Materialize hourly rollup with mergeable HLL + T-Digest states.
         rt.execute_query(
             "INSERT INTO hourly_rollup (day, hour, users_hll, latency_td) \
              SELECT day, hour, HLL_STATE(user_id), TDIGEST_STATE(latency_ms) \
@@ -12101,11 +11612,9 @@ mod indexed_aggregate_tests {
         )
         .expect("populate hourly rollup");
 
-        // Drop raw_events completely to prove daily queries never touch raw rows!
         rt.execute_query("DROP TABLE raw_events")
             .expect("drop raw_events");
 
-        // Query per-hour sketches directly via scalar extractors.
         let per_hour = rt
             .execute_query(
                 "SELECT hour, HLL_COUNT(users_hll) AS uv, TDIGEST_QUANTILE(latency_td, 0.50) AS p50 \
@@ -12119,8 +11628,6 @@ mod indexed_aggregate_tests {
         };
         assert!((185..=215).contains(&h0_uv), "h0_uv={h0_uv}");
 
-        // Roll up hourly -> daily via composable HLL_COUNT(HLL_MERGE(...)) and
-        // TDIGEST_QUANTILE(TDIGEST_MERGE(...), 0.99) in a single SQL query!
         let daily = rt
             .execute_query(
                 "SELECT day, \
@@ -12170,7 +11677,6 @@ mod indexed_aggregate_tests {
         let plan = CompiledAggPlan::compile(&[]).expect("empty plan");
         let key = vec![GroupKeyPart::Rendered("region-us".to_string())];
 
-        // Partition 1 state
         let mut hll1 = HyperLogLog::new();
         let mut mhll1 = HyperLogLog::new();
         let mut td1 = TDigest::new();
@@ -12192,7 +11698,6 @@ mod indexed_aggregate_tests {
         state1.merged_tdigests = vec![Some(mtd1)];
         state1.approx_top_k = vec![Some(tk1), None];
 
-        // Partition 2 state (overlapping users + upper latencies + heavier US count)
         let mut hll2 = HyperLogLog::new();
         let mut mhll2 = HyperLogLog::new();
         let mut td2 = TDigest::new();
@@ -12369,7 +11874,6 @@ mod indexed_aggregate_tests {
             out
         };
 
-        // 1. Pre-checkpoint (resident) baseline
         let baseline_res = rt.execute_query(query_unordered).expect("resident warmup");
         let baseline_groups = extract_groups(&baseline_res);
         assert_eq!(baseline_groups.len(), tenants as usize);
@@ -12387,7 +11891,6 @@ mod indexed_aggregate_tests {
         }
         let resident_ord_ms = t0_ord.elapsed().as_secs_f64() * 1000.0 / 5.0;
 
-        // 2. Force publication to paged backing (`0` overlay rows)
         rt.checkpoint().expect("checkpoint to paged backing");
         let mgr = rt
             .db()
@@ -12414,7 +11917,6 @@ mod indexed_aggregate_tests {
         for _ in 0..5 {
             let r = rt.execute_query(query_ordered).expect("backed0 ordered");
             assert_eq!(r.result.records.len(), tenants as usize);
-            // Verify strict ORDER BY tenant ascending
             let names: Vec<String> = r
                 .result
                 .records
@@ -12427,17 +11929,14 @@ mod indexed_aggregate_tests {
         }
         let backed0_ord_ms = t1_ord.elapsed().as_secs_f64() * 1000.0 / 5.0;
 
-        // 3. Cold FastParamUpdatePlan updates (exercises overlay shadowing + xmax + new rows!)
         let update_sql = "UPDATE accounts SET balance = balance + $1 WHERE id = $2";
-        // Warm update plan on 1 row first (`1` overlay write)
         rt.execute_query_with_params(update_sql, &[Value::Integer(100), Value::Integer(1)])
             .expect("update id=1");
         let backed1_res = rt.execute_query(query_unordered).expect("backed1 groupby");
         let mut expected_after_1 = baseline_groups.clone();
-        expected_after_1[1].2 += 100.0; // id=1 -> tenant-01
+        expected_after_1[1].2 += 100.0;
         assert_eq!(extract_groups(&backed1_res), expected_after_1);
 
-        // Now run 400 cold updates across disjoint IDs (2..=401) and track logical page reads!
         let tu = Instant::now();
         let (_, update_scan_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
             for id in 2..=401i64 {
@@ -12453,7 +11952,6 @@ mod indexed_aggregate_tests {
         let cold_update_400_ms = tu.elapsed().as_secs_f64() * 1000.0;
         let cold_update_page_reads = update_scan_metrics.logical_page_reads;
 
-        // Delete 16 rows (one per tenant, ids 1000..1016) to test tombstones + backing.removed!
         for id in 1000..1016i64 {
             let r = rt
                 .execute_query_with_params(
@@ -12464,7 +11962,6 @@ mod indexed_aggregate_tests {
             assert_eq!(r.affected_rows, 1);
         }
 
-        // Insert 200 brand-new overlay rows (ids 20_001..=20_200)
         for batch_start in (20_001..=20_200i64).step_by(100) {
             let mut placeholders = Vec::with_capacity(100);
             let mut params = Vec::with_capacity(400);
@@ -12491,7 +11988,6 @@ mod indexed_aggregate_tests {
                 .expect("overlay batch insert");
         }
 
-        // Compute exact expected groups via ground truth arithmetic
         let mut expected_overlay = expected_after_1;
         for id in 2..=401i64 {
             expected_overlay[(id % tenants) as usize].2 += 50.0;
@@ -12531,8 +12027,6 @@ mod indexed_aggregate_tests {
             backed0_metrics.file_page_reads, 0,
             "warm backed0 GROUP BY must stay 100% cache-resident with 0 file re-reads"
         );
-        // With 16k rows in a 2-level B-tree, 1x PK hash lookup (~3 pages) + 1x
-        // primary lookup (~4 pages) = ~2,800 logical page reads vs 6,803 before.
         assert!(
             cold_update_page_reads <= 3_200,
             "expected <= 3200 logical page reads across 400 cold updates (1x lookup), got {cold_update_page_reads}"
@@ -12552,7 +12046,7 @@ mod indexed_aggregate_tests {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         options.group_commit.window_us_override = Some(0);
 
-        let long_group = "long-toast-group-".repeat(200); // > 2 KiB -> zstd 0x85 fallback
+        let long_group = "long-toast-group-".repeat(200);
         {
             let rt = RedDBRuntime::with_options(options.clone()).expect("open");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -12562,7 +12056,6 @@ mod indexed_aggregate_tests {
             )
             .expect("create mixed_agg");
 
-            // Insert NULL group, normal text, TOASTed >2 KiB text, NULL vals, and ints
             let rows: Vec<(i64, Option<&str>, Option<i64>, Option<bool>, Option<f64>)> = vec![
                 (1, Some("alpha"), Some(10), Some(true), Some(1.5)),
                 (2, Some("alpha"), Some(10), Some(true), None),
@@ -12616,7 +12109,6 @@ mod indexed_aggregate_tests {
                 .map(|q| collect_rows(rt.execute_query(q).expect("resident query")))
                 .collect();
 
-            // Force to paged backing and verify exact parity across every edge case
             rt.checkpoint().expect("checkpoint");
             assert!(rt
                 .db()
@@ -12629,8 +12121,6 @@ mod indexed_aggregate_tests {
                 assert_eq!(&got, exp, "backed parity mismatch for query: {q}");
             }
 
-            // MVCC isolation: uncommitted transaction on a separate connection must
-            // NOT leak into autocommit backed GROUP BY, and rollback stays hidden!
             set_current_connection_id(91);
             rt.execute_query("BEGIN").expect("begin");
             rt.execute_query(
@@ -12659,7 +12149,6 @@ mod indexed_aggregate_tests {
             );
         }
 
-        // Cold reopen from disk
         {
             let rt = RedDBRuntime::with_options(options).expect("reopen");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -12746,7 +12235,6 @@ mod indexed_aggregate_tests {
                         ))
                         .expect("seed batch");
                     }
-                    // Force all 800 rows cold into paged backing
                     rt.checkpoint().expect("initial checkpoint");
                     assert!(rt
                         .db()
@@ -12812,7 +12300,6 @@ mod indexed_aggregate_tests {
                                 .stack_size(8 * 1024 * 1024)
                                 .spawn(move || {
                                     for i in 0..updates_per_writer {
-                                        // Mix disjoint cold PKs (first 80) and contested hot PKs (last 40)
                                         let pk = if i < 80 {
                                             (w as i64) * 100 + i + 1
                                         } else {
@@ -12838,7 +12325,6 @@ mod indexed_aggregate_tests {
                         h.join().expect("join reader");
                     }
 
-                    // Verify exact total sum + sparse post-update checkpoint
                     let res = rt
                         .execute_query("SELECT tenant, COUNT(*), SUM(balance) FROM accounts GROUP BY tenant")
                         .expect("post-mixed groupby");
@@ -12865,7 +12351,6 @@ mod indexed_aggregate_tests {
                     rt.checkpoint().expect("post-update sparse checkpoint");
                 }
 
-                // Cold reopen from disk and re-verify exact persisted balances
                 {
                     let rt = RedDBRuntime::with_options(options).expect("reopen");
                     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -12920,12 +12405,11 @@ mod b90a_exact_sum_tests {
         let _lock = borrowed_doc_scan_override_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("b90a.rdb");
-        let big_base: i64 = 9_007_199_254_740_992; // 2^53
-        let expected_pos: i64 = 9_007_199_254_740_993; // 2^53 + 1
+        let big_base: i64 = 9_007_199_254_740_992;
+        let expected_pos: i64 = 9_007_199_254_740_993;
         let expected_neg: i64 = -9_007_199_254_740_993;
 
         let verify_queries = |rt: &RedDBRuntime, phase: &str| {
-            // 1. DOCUMENT GROUP BY SUM — both borrowed scan ON and OFF
             for borrowed in [true, false] {
                 let _guard = ScopedBorrowedDocScanOverride::force(borrowed);
                 let res = rt
@@ -12972,7 +12456,6 @@ mod b90a_exact_sum_tests {
                     "{phase} borrowed={borrowed}: doc SUM(NULL) must be Value::Null"
                 );
 
-                // Ungrouped DOCUMENT SUM
                 let scalar = rt
                     .execute_query("SELECT SUM(amount) AS total FROM docs WHERE grp = 'big'")
                     .expect("doc ungrouped sum");
@@ -12983,7 +12466,6 @@ mod b90a_exact_sum_tests {
                 );
             }
 
-            // 2. TABLE GROUP BY SUM (resident fast path, backed projected bail, covering BTREE, pushdown, generic)
             let tbl_res = rt
                 .execute_query(
                     "SELECT grp, SUM(amount) AS total, SUM(fval) AS ftotal \
@@ -13024,7 +12506,6 @@ mod b90a_exact_sum_tests {
                 "{phase}: table GROUP BY all-NULL"
             );
 
-            // Single-slot covering BTREE ordered GROUP BY (one numeric slot per covering index)
             let cov_int = rt
                 .execute_query(
                     "SELECT grp, SUM(amount) AS total FROM tbl GROUP BY grp ORDER BY grp LIMIT 10",
@@ -13116,7 +12597,6 @@ mod b90a_exact_sum_tests {
             verify_queries(&rt, "post-checkpoint");
         }
 
-        // Cold reopen from disk
         {
             let rt = open_persistent(&db_path);
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -13167,7 +12647,6 @@ mod b90a_exact_sum_tests {
             .expect("some g2");
         assert!(AggregateGroup::decode(&mut cursor).expect("eof").is_none());
 
-        // Verify g1 alone after spill decode
         assert_eq!(
             aggregate_projection_result_with_host(
                 &NativeAggregateHost,
@@ -13189,7 +12668,6 @@ mod b90a_exact_sum_tests {
             Some(Value::Float(4.0))
         );
 
-        // Merge d2 into d1 and confirm exact odd integer 2^53 + 3 and Float(4.0)
         d1.merge(d2);
         assert_eq!(
             aggregate_projection_result_with_host(
@@ -13243,8 +12721,6 @@ mod b74b_subtree_range_agg_tests {
             "CREATE INDEX idx_{table}_bucket_amount ON {table} (bucket, amount) USING BTREE"
         ))
         .expect("create covering index");
-        // Unrelated index with same agg_col but different leading column to ensure
-        // `range_col` matching never picks the wrong index.
         rt.execute_query(&format!(
             "CREATE INDEX idx_{table}_id_amount ON {table} (id, amount) USING BTREE"
         ))
@@ -13314,7 +12790,6 @@ mod b74b_subtree_range_agg_tests {
             "SELECT COUNT(*), SUM(amount) FROM sales WHERE bucket = 42",
         ];
 
-        // 1. Seed, checkpoint, record default-OFF stock baselines, then close cleanly
         let mut baselines = Vec::with_capacity(queries.len());
         {
             let rt = open_persistent(&db_path);
@@ -13333,11 +12808,8 @@ mod b74b_subtree_range_agg_tests {
             }
         }
 
-        // Snapshot `.rdb` bytes after clean close before enabling opt-in in-RAM summary
         let disk_before = rdb_file_fingerprint(&db_path);
 
-        // 2. Cold reopen with opt-in ON: verify interior leaves skipped, exact parity,
-        //    small-group fallback for point range (`bucket = 42`), and 0-byte disk diff
         {
             let rt = open_persistent(&db_path);
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -13355,7 +12827,6 @@ mod b74b_subtree_range_agg_tests {
                         "wide range must skip interior leaves at default span_capacity=512 (got {telem:?})"
                     );
                 } else {
-                    // Single bucket (~20 rows <= 2 spans) falls back via SmallGroup cleanly
                     assert!(
                         take_last_subtree_agg_telemetry().is_none(),
                         "narrow <=2-span range should fall back cleanly via SmallGroup: {sql}"
@@ -13408,10 +12879,8 @@ mod b74b_subtree_range_agg_tests {
                 .expect("disable cache");
             seed_sales(&rt, "mut_sales", 2_500);
 
-            // Warm summary
             assert_parity(&rt, "initial");
 
-            // Insert 2^53 + 1 exact integer into interior bucket
             rt.execute_query(
                 "INSERT INTO mut_sales (id, bucket, amount) VALUES (90001, 60, 9007199254740993)",
             )
@@ -13423,20 +12892,16 @@ mod b74b_subtree_range_agg_tests {
                 after_big.1[2]
             );
 
-            // Update value & move bucket out of range
             rt.execute_query("UPDATE mut_sales SET amount = 123456 WHERE id = 200")
                 .expect("update amount");
             rt.execute_query("UPDATE mut_sales SET bucket = 5 WHERE id = 201")
                 .expect("move bucket out");
             assert_parity(&rt, "after-updates");
 
-            // Delete rows inside range (deferred delete non-resurrection)
             rt.execute_query("DELETE FROM mut_sales WHERE id IN (202, 203, 204, 90001)")
                 .expect("delete rows");
             assert_parity(&rt, "after-deletes");
 
-            // Float SUM preservation (`1.5 + 2.5 -> Value::Float(whole)`) via subtree summary
-            // across >= 3 leaf spans at default span_capacity=512
             rt.execute_query(
                 "CREATE TABLE flt_sales (id INT PRIMARY KEY, bucket INT, amount DOUBLE)",
             )
@@ -13450,7 +12915,7 @@ mod b74b_subtree_range_agg_tests {
                     if j > 0 {
                         sql.push(',');
                     }
-                    let bucket = (i / 20) as i64; // 100 buckets, 20 rows/bucket (10 pairs of 1.5 + 2.5 = 40.0/bucket)
+                    let bucket = (i / 20) as i64;
                     let amt = if i % 2 == 0 { "1.5" } else { "2.5" };
                     sql.push_str(&format!("({}, {bucket}, {amt})", i + 1));
                 }
@@ -13466,7 +12931,6 @@ mod b74b_subtree_range_agg_tests {
                 );
                 let telem = take_last_subtree_agg_telemetry().expect("float summary telemetry");
                 assert!(telem.used_summary && telem.leaves_skipped > 0);
-                // 80 buckets * 10 pairs * (1.5 + 2.5) = 3200.0 (exact whole float)
                 assert_eq!(
                     vals[0],
                     Value::Float(3200.0),
@@ -13477,7 +12941,6 @@ mod b74b_subtree_range_agg_tests {
             rt.checkpoint().expect("final checkpoint");
         }
 
-        // Cold reopen: adjunct summary MUST NOT be persisted; lazily rebuilds on opt-in query
         let disk_before_reopen = rdb_file_fingerprint(&db_path);
         {
             let rt = open_persistent(&db_path);
@@ -13515,12 +12978,10 @@ mod b74b_subtree_range_agg_tests {
 
         let _on = ScopedSubtreeSummaryAggOverride::force(true);
 
-        // Warm summary first
         let _ = take_last_subtree_agg_telemetry();
         let pre_tx = snapshot_row_values(&rt, base_sql);
         assert!(take_last_subtree_agg_telemetry().is_some_and(|t| t.used_summary));
 
-        // 1. Active transaction must fail closed and reflect uncommitted writes
         rt.execute_query("BEGIN").expect("begin");
         rt.execute_query("INSERT INTO gate_sales (id, bucket, amount) VALUES (99001, 50, 1000000)")
             .expect("tx insert");
@@ -13536,13 +12997,11 @@ mod b74b_subtree_range_agg_tests {
         );
         rt.execute_query("ROLLBACK").expect("rollback");
 
-        // After rollback, summary answers again with exact pre-tx answer
         let _ = take_last_subtree_agg_telemetry();
         let post_rb = snapshot_row_values(&rt, base_sql);
         assert_eq!(post_rb, pre_tx);
         assert!(take_last_subtree_agg_telemetry().is_some_and(|t| t.used_summary));
 
-        // 2. Unsupported predicates must fail closed cleanly with exact stock parity
         let fallback_queries = [
             "SELECT COUNT(*), SUM(amount) FROM gate_sales WHERE bucket > 15 AND bucket < 135",
             "SELECT COUNT(*), SUM(amount) FROM gate_sales WHERE bucket BETWEEN 135 AND 15",
@@ -13596,7 +13055,6 @@ mod b74b_subtree_range_agg_tests {
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
                 .expect("disable cache");
 
-            // 1. Serial columnar table_scan path (exact 4,096 rows = 1 batch, column.exact = true).
             rt.execute_query("CREATE TABLE b100_serial (id INTEGER PRIMARY KEY, amount BIGINT)")
                 .expect("create serial");
             for chunk_start in (1..=4_096i64).step_by(512) {
@@ -13633,8 +13091,6 @@ mod b74b_subtree_range_agg_tests {
                 Some(&Value::Integer(expected_serial as i64))
             );
 
-            // 2. Parallel morsel columnar table_scan path (12,000 rows = 3 batches)
-            //    verifying COUNT(*), SUM(id), SUM(amount) post-checkpoint and after cold reopen.
             rt.execute_query(
                 "CREATE TABLE b100_parallel (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount BIGINT)",
             )
@@ -13701,7 +13157,6 @@ mod b74b_subtree_range_agg_tests {
             );
         }
 
-        // Cold reopen verification of both serial and parallel columnar table_scan sums.
         {
             let rt = RedDBRuntime::with_options(opts).expect("reopen runtime");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -13807,7 +13262,6 @@ mod b74b_subtree_range_agg_tests {
             other => panic!("expected Value::Float({expected_sum}), got {other:?}"),
         }
 
-        // Empty range inside sealed bounds must return NULL for SUM(value), not 0.
         let gap_lo = BASE_NS + 500 * PERIOD_NS;
         let gap_hi = BASE_NS + 600 * PERIOD_NS;
         let empty = rt
@@ -13864,8 +13318,6 @@ mod b74b_subtree_range_agg_tests {
         ))
         .expect("seed float");
 
-        // Advance moving window 5 steps so both integer table and native float TimeSeries
-        // pass the 3-of-8 admission gate and serve directly via `adaptive_moving_window_state`.
         for step in 0..5u64 {
             let lo = BASE + step * STEP;
             let hi = lo + 3 * MIN;
@@ -13984,12 +13436,6 @@ mod b74b_subtree_range_agg_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("b74c_grouped.rdb");
 
-        // Build a mixed-size grouped dataset over an existing covering `(k, v)` BTREE:
-        // - k = 10: 2,400 rows (spans ~5 leaves at span_capacity=512 -> skips interior leaves!)
-        // - k = 20: 15 rows (small group <= 2 leaves -> clean SmallGroup bypass!)
-        // - k = 30: 2,400 rows (spans ~5 leaves, includes NULL `v` rows!)
-        // - k = 40: 2,200 rows (spans ~5 leaves!)
-        // - k = NULL: 20 rows (tests NULLS FIRST / NULLS LAST parity!)
         {
             let rt = open_persistent(&db_path);
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -14039,49 +13485,42 @@ mod b74b_subtree_range_agg_tests {
         let disk_before = rdb_file_fingerprint(&db_path);
 
         let queries = [
-            // 0. Large-group prefix-range (`WHERE gk = 10 AND v BETWEEN 50 AND 950`)
             (
                 "SELECT COUNT(*), COUNT(v), SUM(v), AVG(v), MIN(v), MAX(v) \
                  FROM grp_sales WHERE gk = 10 AND v BETWEEN 50 AND 950",
                 true,
                 false,
             ),
-            // 1. Reversed predicate order (`WHERE v >= 50 AND v <= 950 AND gk = 30`)
             (
                 "SELECT COUNT(*), SUM(v), MIN(v), MAX(v) \
                  FROM grp_sales WHERE v >= 50 AND v <= 950 AND gk = 30",
                 true,
                 false,
             ),
-            // 2. Small-group prefix-range (`gk = 20` has only 15 rows -> SmallGroup fallback!)
             (
                 "SELECT COUNT(*), SUM(v), MIN(v), MAX(v) \
                  FROM grp_sales WHERE gk = 20 AND v BETWEEN 0 AND 1000",
                 false,
                 false,
             ),
-            // 3. Multi-group `GROUP BY gk ORDER BY gk ASC` (mixed large + small + NULL groups)
             (
                 "SELECT gk, COUNT(*), COUNT(v), SUM(v), AVG(v), MIN(v), MAX(v) \
                  FROM grp_sales GROUP BY gk ORDER BY gk ASC",
                 true,
                 true,
             ),
-            // 4. Multi-group with `WHERE v BETWEEN 100 AND 900` + `ORDER BY gk ASC LIMIT 2 OFFSET 1`
             (
                 "SELECT gk AS grp, COUNT(*), SUM(v), MIN(v), MAX(v) \
                  FROM grp_sales WHERE v BETWEEN 100 AND 900 GROUP BY gk ORDER BY grp ASC LIMIT 2 OFFSET 1",
                 true,
                 true,
             ),
-            // 5. Multi-group `ORDER BY gk DESC LIMIT 3 OFFSET 1`
             (
                 "SELECT gk, COUNT(*), SUM(v), AVG(v) \
                  FROM grp_sales GROUP BY gk ORDER BY gk DESC LIMIT 3 OFFSET 1",
                 true,
                 true,
             ),
-            // 6. Multi-group `ORDER BY gk ASC NULLS FIRST LIMIT 2`
             (
                 "SELECT gk, COUNT(*), SUM(v) \
                  FROM grp_sales GROUP BY gk ORDER BY gk ASC NULLS FIRST LIMIT 2",
@@ -14095,7 +13534,6 @@ mod b74b_subtree_range_agg_tests {
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
                 .expect("disable cache");
 
-            // Default-OFF baselines: zero summary engagement.
             let mut baselines = Vec::with_capacity(queries.len());
             let stats_before_off = rt.paged_btree_subtree_summary_stats();
             {
@@ -14119,7 +13557,6 @@ mod b74b_subtree_range_agg_tests {
                 "default-OFF must not attach in-RAM subtree summary"
             );
 
-            // Opt-in ON: verify exact parity, interior leaf skips, SmallGroup bypass, and counters.
             let stats_before_on = rt.paged_btree_subtree_summary_stats();
             {
                 let _on = ScopedSubtreeSummaryAggOverride::force(true);
@@ -14180,7 +13617,6 @@ mod b74b_subtree_range_agg_tests {
             assert_eq!(reasons[0].0, "small_group");
         }
 
-        // Strict 0-byte `.rdb` disk diff after clean close.
         let disk_after = rdb_file_fingerprint(&db_path);
         assert_eq!(
             disk_before, disk_after,
@@ -14194,7 +13630,6 @@ mod b74b_subtree_range_agg_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("b74c_exact_mut.rdb");
 
-        // 1. Exact > 2^53 i128 integer sums + Float(4.0) preservation + live mutations.
         {
             let rt = open_persistent(&db_path);
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -14208,9 +13643,6 @@ mod b74b_subtree_range_agg_tests {
             rt.execute_query("CREATE INDEX idx_flt_kv ON flt_tbl (gk, v) USING BTREE")
                 .expect("create idx_flt_kv");
 
-            // Seed > 2^53 exact integers in group gk=1 (2,201 distinct (gk, v) keys -> >= 5 leaf spans)
-            // Row 1 carries 2^53 + 1 = 9_007_199_254_740_993 (odd, > 2^53 — f64 would corrupt it!),
-            // rows 2..=2201 carry 1..=2200 (sum = 2_421_100).
             rt.execute_query("INSERT INTO big_int (id, gk, v) VALUES (1, 1, 9007199254740993)")
                 .expect("insert 2^53+1");
             let mut id = 2i64;
@@ -14230,7 +13662,6 @@ mod b74b_subtree_range_agg_tests {
                 ))
                 .expect("insert distinct gk=1");
             }
-            // Group gk=2: 2,200 distinct keys -> >= 5 leaf spans
             let mut seq2 = 1i64;
             for _ in 0..11 {
                 let vals: Vec<String> = (0..200)
@@ -14248,9 +13679,6 @@ mod b74b_subtree_range_agg_tests {
                 .expect("insert gk=2");
             }
 
-            // Seed Float table: 2,200 rows in gk=1 with exact dyadic rationals
-            // (pair + 0.5) and (pair + 1.5) for pair in 0..1100 (> 1,100 distinct keys -> >= 5 spans)
-            // -> exact whole-number SUM = Float(1_211_100.0).
             let mut fid = 1i64;
             let mut idx_flt = 0i64;
             for _ in 0..11 {
@@ -14316,7 +13744,6 @@ mod b74b_subtree_range_agg_tests {
                 "float sum must remain Value::Float(1_211_100.0), never Integer"
             );
 
-            // Live overlay INSERT, UPDATE, and extreme-value DELETE (including float delete!)
             rt.execute_query("INSERT INTO big_int (id, gk, v) VALUES (99001, 1, 1)")
                 .expect("live insert +1");
             rt.execute_query("DELETE FROM big_int WHERE id = 1")
@@ -14337,7 +13764,6 @@ mod b74b_subtree_range_agg_tests {
             let flt_after = check_parity(&rt, flt_sql, "post-mutation flt_tbl");
             assert_eq!(flt_after.1[0][2], Value::Float(1_211_102.0));
 
-            // Active transaction must fail closed & increment `fallback_active_transaction`.
             let before_tx_stats = rt.paged_btree_subtree_summary_stats();
             rt.execute_query("BEGIN").expect("begin");
             rt.execute_query("INSERT INTO big_int (id, gk, v) VALUES (99999, 1, 500)")
@@ -14365,7 +13791,6 @@ mod b74b_subtree_range_agg_tests {
             rt.execute_query("ROLLBACK").expect("rollback");
             check_parity(&rt, big_sql, "post-rollback big_int");
 
-            // Timed visibility (TTL) table must fail closed cleanly.
             rt.execute_query(
                 "CREATE TABLE ttl_grp (id INTEGER, gk INTEGER, v INTEGER) WITH TTL 3600 s",
             )
@@ -14391,7 +13816,6 @@ mod b74b_subtree_range_agg_tests {
             rt.checkpoint().expect("checkpoint after live mutations");
         }
 
-        // Cold reopen parity after live mutations + checkpoint.
         {
             let rt = open_persistent(&db_path);
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -14623,7 +14047,6 @@ mod b111_single_seg_group_by_tests {
         rt.execute_query("CREATE TABLE m111_edge (id INT, gk INT, amt BIGINT, score DOUBLE)")
             .unwrap();
 
-        // Seed 65,600 base rows (>= RADIX_AGG_MIN_ROWS = 65,536) across groups 1..=16.
         let base_rows = 65_600usize;
         for base in (0..base_rows).step_by(1_000) {
             let end = (base + 1_000).min(base_rows);
@@ -14640,8 +14063,6 @@ mod b111_single_seg_group_by_tests {
             ))
             .unwrap();
         }
-        // Add edge groups: NULL key, all-NULL numeric group, negative key/values,
-        // > 2^53 odd exact integer sum, and integral Float(4.0) preservation.
         rt.execute_query(
             "INSERT INTO m111_edge (id, gk, amt, score) VALUES \
              (70001, NULL, 50, 2.0), \
@@ -14688,7 +14109,6 @@ mod b111_single_seg_group_by_tests {
             assert_eq!(direct, radix, "edge-case parity mismatch: {sql}");
         }
 
-        // Verify exact > 2^53 odd integer sum and Float(4.0) preservation on gk = 99 and gk = -5.
         let full = {
             let _on = ScopedSingleSegDirectGroupByOverride::force(true);
             snapshot_all_rows(&rt, queries[0])
@@ -14716,7 +14136,6 @@ mod b111_single_seg_group_by_tests {
         assert_eq!(row_zero[2], Value::Null);
         assert_eq!(row_zero[3], Value::Null);
 
-        // MVCC active transaction: uncommitted insert/update/delete visible in-tx and clean on rollback.
         rt.execute_query("BEGIN").unwrap();
         rt.execute_query("INSERT INTO m111_edge (id, gk, amt, score) VALUES (70010, 99, 10, 1.0)")
             .unwrap();
@@ -14789,13 +14208,11 @@ mod b111_single_seg_group_by_tests {
             .expect("collection");
         assert!(manager.has_at_most_one_resident_segment());
         manager.force_seal().expect("seal segment 1");
-        // 1 sealed segment + empty/no growing segment is still <= 1 non-empty resident segment.
         assert!(
             manager.has_at_most_one_resident_segment(),
             "1 sealed + no growing should count as <= 1 resident segment"
         );
 
-        // Add second batch so we have 1 sealed + 1 non-empty growing (>= 2 resident segments).
         insert_range(35_000, 70_000);
         assert!(
             !manager.has_at_most_one_resident_segment(),
@@ -14822,7 +14239,6 @@ mod b111_single_seg_group_by_tests {
             assert_eq!(got, oracle);
         }
 
-        // Seal second segment so we have 2 sealed segments + no growing segment.
         manager.force_seal().expect("seal segment 2");
         assert!(
             !manager.has_at_most_one_resident_segment(),
@@ -14895,7 +14311,6 @@ mod b111_single_seg_group_by_tests {
             oracle
         };
 
-        // Cold reopen parity: backed path stays untouched and matches oracle bit-for-bit.
         {
             let rt = open_persistent(&db_path);
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -14928,8 +14343,6 @@ mod publication_lock_tests {
     use super::*;
     use crate::RedDBRuntime;
 
-    /// The answer of `sql` on another thread, while this thread holds the
-    /// publication lock, as a long statement or a checkpoint does.
     fn read_beside_the_publication_lock(
         rt: &RedDBRuntime,
         sql: &str,
@@ -14941,7 +14354,6 @@ mod publication_lock_tests {
         let reader = std::thread::Builder::new()
             .stack_size(16 << 20)
             .spawn(move || {
-                // Not the connection of the test, whose transaction may be open.
                 crate::runtime::execution_context::set_current_connection_id(838);
                 let (result, stats) = table_scan::observe(|| reader.execute_query(&sql));
                 let _ = send.send((result.expect("read"), stats));
@@ -14984,12 +14396,10 @@ mod publication_lock_tests {
                 assert_eq!(count, Some(Value::Integer(5_000)), "{bounded}");
             };
 
-            // Only a table on disk has saved columns here.
             let check_reason = |stats: &table_scan::Stats, reason: &str| {
                 assert!(!bounded || stats.reason == reason, "{}", stats.reason);
             };
 
-            // The lock is free: the saved columns answer.
             let read = || table_scan::observe(|| rt.execute_query(SQL).expect("read"));
             let (mut free, mut stats) = read();
             for _ in 0..100 {
@@ -15002,14 +14412,11 @@ mod publication_lock_tests {
             check(&free, 5_000);
             assert!(!bounded || stats.plan == "columnar", "{}", stats.reason);
 
-            // Another statement holds it: the rows answer.
             let (held, stats) = read_beside_the_publication_lock(&rt, SQL);
             check(&held, 5_000);
             check_reason(&stats, "publication lock is busy");
             check_rows();
 
-            // A changed table never asks for the lock, and a change that is
-            // not committed does not show.
             rt.execute_query("BEGIN").expect("begin");
             rt.execute_query("UPDATE t SET v = 2 WHERE id < 1000")
                 .expect("update");

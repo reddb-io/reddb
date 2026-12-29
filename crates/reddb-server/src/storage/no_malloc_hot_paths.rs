@@ -47,9 +47,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
         COUNTER.with(|counter| counter.borrow_mut().record_alloc(new_size));
         let result = unsafe { System.realloc(ptr, layout, new_size) };
         if !result.is_null() {
-            // A successful resize replaces the old requested allocation even
-            // when the allocator can grow it in place. Keep dealloc counts
-            // unchanged; released bytes let scoped tests measure retention.
             COUNTER.with(|counter| counter.borrow_mut().record_released_bytes(layout.size()));
         }
         result
@@ -242,9 +239,6 @@ const COVERED_OPERATIONS: &[CoveredOperation] = &[
         exception: None,
         measure: measure_wal_record_encode_into_group_commit_buffer,
     },
-    // Ratchet additions from the #2011 structural hot-path sweep. Both paths
-    // are allocation-free in steady state; see docs/perf for the baseline and
-    // the `structural_hot_path_report` micro-measurement for the wider set.
     CoveredOperation {
         name: "group-by-row-into-existing-group-key-buffer",
         allowed_allocs: 0,
@@ -257,9 +251,6 @@ const COVERED_OPERATIONS: &[CoveredOperation] = &[
         exception: None,
         measure: measure_plan_cache_hit,
     },
-    // Ratchet additions from the #2013 follow-up sweep. `encode_into` now
-    // encodes straight out of the borrowed record, so a page payload is no
-    // longer cloned into an owned file frame on every append.
     CoveredOperation {
         name: "wal-pagewrite-encode",
         allowed_allocs: 0,
@@ -615,15 +606,10 @@ fn measure_wal_record_encode_into_group_commit_buffer() -> AllocationCount {
     count
 }
 
-/// A `PageWrite` append below the compression threshold: the frame is written
-/// literally, straight out of the record's own payload buffer. Since #2013 the
-/// page bytes are borrowed rather than cloned into an owned file frame, so a
-/// warmed group-commit buffer absorbs the whole record with zero allocations.
 fn measure_wal_pagewrite_encode() -> AllocationCount {
     let record = WalRecord::PageWrite {
         tx_id: 1,
         page_id: 2,
-        // Below MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD (256) → literal frame.
         data: vec![7u8; 200],
     };
     let mut group_commit_buffer = Vec::with_capacity(1024);
@@ -634,9 +620,6 @@ fn measure_wal_pagewrite_encode() -> AllocationCount {
     count
 }
 
-/// The same append for a page at/above the compression threshold. The payload
-/// clone is gone, but `zstd::bulk::compress` still hands back an owned buffer —
-/// that single allocation is the documented residual floor.
 fn measure_wal_pagewrite_encode_compressed() -> AllocationCount {
     let record = WalRecord::PageWrite {
         tx_id: 1,
@@ -651,8 +634,6 @@ fn measure_wal_pagewrite_encode_compressed() -> AllocationCount {
     count
 }
 
-/// A logical commit batch append. Its action payloads are borrowed too, so the
-/// record encodes into a warmed buffer without allocating.
 fn measure_wal_tx_commit_batch_encode() -> AllocationCount {
     let record = WalRecord::TxCommitBatch {
         tx_id: 9,
@@ -666,15 +647,10 @@ fn measure_wal_tx_commit_batch_encode() -> AllocationCount {
     count
 }
 
-/// The hash-join probe hot path (#2013): hash the probe row's join key in place
-/// and confirm the bucket match element-wise. Neither step clones a `Value`.
 fn measure_hash_join_probe_key_lookup() -> AllocationCount {
     let binding = two_var_binding();
     let keys = [Var::new("x"), Var::new("y")];
-    // The build side owns its key; only the probe side must stay allocation-free.
     let build_key = join_extract_key(&binding, &keys);
-    // One seeded state per join, created outside the measured probe (as in
-    // `hash_join` itself, where it is per-call, not per-row).
     let hash_state = std::collections::hash_map::RandomState::new();
 
     let (hit, count) = measure_allocations(|| {
@@ -689,7 +665,6 @@ fn measure_hash_join_probe_key_lookup() -> AllocationCount {
     count
 }
 
-/// Two-variable binding used across the structural hot-path fixtures.
 fn two_var_binding() -> Binding {
     Binding::two(
         Var::new("x"),
@@ -699,15 +674,10 @@ fn two_var_binding() -> Binding {
     )
 }
 
-/// Measures the *real* `executors::aggregation::write_group_key`: a row that
-/// lands in an *existing* group reuses one scratch `String`, so no allocation
-/// happens once the buffer has grown. This measures a steady-state row (buffer
-/// already sized, cleared before the call).
 fn measure_group_by_existing_group_key_write() -> AllocationCount {
     let binding = two_var_binding();
     let group_vars = [Var::new("x"), Var::new("y")];
     let mut key = String::with_capacity(64);
-    // Warm the buffer so its backing allocation already exists.
     write_group_key(&binding, &group_vars, &mut key);
 
     let ((), count) = measure_allocations(|| {
@@ -719,7 +689,6 @@ fn measure_group_by_existing_group_key_write() -> AllocationCount {
     count
 }
 
-/// Minimal `QueryPlan` fixture (parameter-free) used only as cache ballast.
 fn tiny_query_plan() -> QueryPlan {
     fn table() -> QueryExpr {
         QueryExpr::Table(TableQuery {
@@ -750,13 +719,9 @@ fn tiny_query_plan() -> QueryPlan {
     QueryPlan::new(table(), table(), PlanCost::default())
 }
 
-/// A warm plan-cache lookup that hits an existing, active entry. After the
-/// #2011 LRU rework the promotion is a recency-counter bump, so the hit path
-/// allocates nothing (previously it scanned + rebuilt a `Vec<String>`).
 fn measure_plan_cache_hit() -> AllocationCount {
     let mut cache = PlanCache::new(8);
     cache.insert("q".to_string(), CachedPlan::new(tiny_query_plan()));
-    // Warm the entry so it is live and not first-touch.
     assert!(cache.get("q").is_some());
 
     let (hit, count) = measure_allocations(|| cache.get("q").is_some());
@@ -765,9 +730,6 @@ fn measure_plan_cache_hit() -> AllocationCount {
     count
 }
 
-/// The *retired* probe-key shape: the values behind the join keys were cloned
-/// into an owned key vector on every probe row. Kept as the before-number the
-/// borrowed lookup (#2013) is compared against in the report.
 #[cfg(test)]
 fn measure_hash_join_probe_key_extract() -> AllocationCount {
     let binding = two_var_binding();
@@ -783,9 +745,6 @@ fn measure_hash_join_probe_key_extract() -> AllocationCount {
     count
 }
 
-/// Measures `Binding::merge` for one joined row (item 1). With `Var` interned
-/// behind `Arc<str>`, cloning the keys during the merge is a refcount bump
-/// rather than a fresh string allocation.
 #[cfg(test)]
 fn measure_binding_merge_per_joined_row() -> AllocationCount {
     let left = Binding::one(Var::new("x"), BindingValue::String("alpha".to_string()));
@@ -797,8 +756,6 @@ fn measure_binding_merge_per_joined_row() -> AllocationCount {
     count
 }
 
-/// Measures the columnar transpose (item 5) under both the old per-cell clone
-/// and the new move-based lockstep drain, over heap-owning cells.
 #[cfg(test)]
 fn measure_columnar_transpose_variants() -> (AllocationCount, AllocationCount) {
     fn columns() -> Vec<Vec<String>> {
@@ -841,12 +798,6 @@ fn measure_columnar_transpose_variants() -> (AllocationCount, AllocationCount) {
     (clone_count, move_count)
 }
 
-/// Informational micro-measurement for the #2011 structural hot-path sweep.
-///
-/// Prints allocations/op and ns/op for each covered operation. It never asserts
-/// on timing (which is machine-dependent) — the load-bearing invariants are the
-/// zero-alloc entries in [`COVERED_OPERATIONS`]. Run with:
-/// `cargo test -p reddb-io-server structural_hot_path_report -- --nocapture`.
 #[test]
 fn structural_hot_path_report() {
     use std::time::Instant;
@@ -940,9 +891,6 @@ fn structural_hot_path_report() {
         })
     );
 
-    // #2013: the PageWrite append path no longer clones its page payload. The
-    // literal frame is fully allocation-free; the compressed frame keeps one
-    // allocation for zstd's owned output buffer (documented in the manifest).
     let page_literal = measure_wal_pagewrite_encode();
     eprintln!(
         "wal-pagewrite-encode(literal),{},{:.1},#2013 after: payload borrowed (0-alloc, ratcheted)",

@@ -1,35 +1,14 @@
-//! Continuous (materialized) view descriptor + catalog persistence
-//! (issue #593, slice 9a of #575).
-//!
-//! Today the view registry on `RuntimeInner` is purely in-memory:
-//! every `CREATE [MATERIALIZED] VIEW` lands in
-//! `inner.views: RwLock<HashMap<String, Arc<CreateViewQuery>>>` and a
-//! restart loses every definition. This module introduces the
-//! descriptor type and the persistence layer that backs the registry
-//! onto the system collection [`CATALOG_COLLECTION`]. Read / write /
-//! refresh code paths are unchanged — the rehydrate hook at boot
-//! repopulates the in-memory registry from the persisted rows before
-//! the API opens.
-
 use crate::api::{RedDBError, RedDBResult};
 use crate::replication::cdc::ChangeRecord;
 use crate::storage::unified::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
 use reddb_types::Value;
 
-/// Name of the system collection that stores one row per
-/// materialized-view definition. Bootstrapped alongside the other
-/// keyed system collections (`red.config`, `red.vault`) at boot.
 pub const CATALOG_COLLECTION: &str = "red.materialized_view.definitions";
 
-/// Whose rights a refresh runs with.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum MaterializedViewOwner {
-    /// The authenticated user who created the view, and the role of the
-    /// credential used. An API key can have a lower role than its user.
     User(crate::auth::UserId, crate::auth::Role),
-    /// The embedding application, which called without an identity.
     System,
-    /// A request without credentials on a server that accepts them.
     Anonymous,
 }
 
@@ -42,40 +21,17 @@ impl MaterializedViewOwner {
     }
 }
 
-/// Persisted shape of a single `CREATE MATERIALIZED VIEW`.
-///
-/// The descriptor stores the original SQL source so the body AST can
-/// be recovered by re-parsing at boot — this avoids embedding a
-/// version-dependent AST serialization in the on-disk catalog, and
-/// keeps the rehydrate path symmetric with the user-facing CREATE.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct MaterializedViewDescriptor {
-    /// View name as declared in `CREATE MATERIALIZED VIEW <name>`.
     pub name: String,
-    /// Verbatim SQL source of the `CREATE MATERIALIZED VIEW`
-    /// statement. The rehydrate path re-parses this string to recover
-    /// the body AST.
     pub source_sql: String,
-    /// Source collections referenced by the view body — populated
-    /// from `collect_table_refs(&q.query)` at creation time.
     pub source_collections: Vec<String>,
-    /// `REFRESH EVERY <duration>` clause in milliseconds, or `None`
-    /// for refresh-on-demand views.
     pub refresh_every_ms: Option<u64>,
-    /// `WITH RETENTION <duration>` clause in milliseconds, or `None`
-    /// when no retention policy was declared on the view.
     pub retention_duration_ms: Option<u64>,
-    /// `None` when the view was created without authentication, or by a
-    /// version that did not record it.
     pub owner: Option<MaterializedViewOwner>,
 }
 
 impl MaterializedViewDescriptor {
-    /// Build a row entity suitable for `insert_auto(CATALOG_COLLECTION, …)`.
-    /// Each descriptor field maps to one named column on the row, in
-    /// the same shape `red.config` uses for its key/value entries —
-    /// keeps the storage layout introspectable from SQL without a
-    /// JSON parser.
     fn to_row_entity(&self) -> UnifiedEntity {
         let mut named = std::collections::HashMap::new();
         named.insert("name".to_string(), Value::text(self.name.clone()));
@@ -143,10 +99,6 @@ impl MaterializedViewDescriptor {
     }
 }
 
-/// Decode a stored row back into a descriptor. Returns `None` for
-/// rows that are missing the required `name` / `source_sql` columns
-/// — boot-time rehydrate logs and continues so a single malformed
-/// entry does not block startup.
 #[cfg(test)]
 fn decode_row(entity: &UnifiedEntity) -> Option<MaterializedViewDescriptor> {
     decode_row_with_schema(entity, None)
@@ -194,7 +146,6 @@ fn decode_row_with_schema(
     let owner = match text("owner_kind").as_deref() {
         Some("system") => Some(MaterializedViewOwner::System),
         Some("anonymous") => Some(MaterializedViewOwner::Anonymous),
-        // Anything missing or unknown leaves the view without an owner.
         Some("user") => text("owner_user")
             .zip(text("owner_role").and_then(|role| crate::auth::Role::from_str(&role)))
             .map(|(user, role)| {
@@ -215,16 +166,10 @@ fn decode_row_with_schema(
     })
 }
 
-/// Persist a descriptor to the catalog collection, replacing any
-/// prior rows with the same `name`. Idempotent: re-persisting an
-/// existing view (e.g. `CREATE OR REPLACE`) leaves exactly one row
-/// behind, so the catalog never accumulates duplicates across
-/// repeated definition churn.
 pub(crate) fn persist_descriptor(
     store: &crate::storage::unified::UnifiedStore,
     descriptor: &MaterializedViewDescriptor,
 ) -> RedDBResult<()> {
-    // A refresh that is being sent must not find the view without a definition.
     if is_saved(store, descriptor)? {
         return Ok(());
     }
@@ -242,9 +187,6 @@ pub(crate) fn persist_descriptor(
     Ok(())
 }
 
-/// Remove every row whose `name` column matches `name`. Used on
-/// `DROP MATERIALIZED VIEW` and as the first half of
-/// [`persist_descriptor`]'s upsert semantics.
 pub(crate) fn remove_by_name(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
@@ -252,8 +194,6 @@ pub(crate) fn remove_by_name(
     remove_rows(store, name, |_, _, _| true)
 }
 
-/// Remove the rows for `name` that `remove` picks by their ID, their owner
-/// tenant and whether they have an owner at all.
 fn remove_rows(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
@@ -295,8 +235,6 @@ fn remove_rows(
     Ok(())
 }
 
-/// Read every persisted descriptor. Returns an empty vector when the
-/// catalog collection doesn't exist (fresh datadir / first boot).
 pub(crate) fn load_all(
     store: &crate::storage::unified::UnifiedStore,
 ) -> RedDBResult<Vec<MaterializedViewDescriptor>> {
@@ -318,7 +256,6 @@ pub(crate) fn load_all(
     Ok(descriptors)
 }
 
-/// The definition saved for the view `name`.
 pub(crate) fn load(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
@@ -327,8 +264,6 @@ pub(crate) fn load(
     Ok(saved.find(|view| view.name == name))
 }
 
-/// The ID of the newest row saved for the view `name`, and the second it was
-/// saved in.
 pub(crate) fn definition_saved_at(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
@@ -356,7 +291,6 @@ pub(crate) fn definition_saved_at(
     Ok(newest)
 }
 
-/// Whether `view` is the one definition saved under its name.
 fn is_saved(
     store: &crate::storage::unified::UnifiedStore,
     view: &MaterializedViewDescriptor,
@@ -368,8 +302,6 @@ fn is_saved(
         .eq([view]))
 }
 
-/// The definition that produced the rows of a refresh. Older versions did not
-/// send it.
 pub(crate) fn of_refresh(record: &ChangeRecord) -> RedDBResult<Option<MaterializedViewDescriptor>> {
     let Some(view) = record.metadata.as_ref().and_then(|data| data.get("view")) else {
         return Ok(None);
@@ -384,8 +316,6 @@ pub(crate) fn of_refresh(record: &ChangeRecord) -> RedDBResult<Option<Materializ
         })
 }
 
-/// Whether the rows that a replica holds for `view` can stay. Rows without a
-/// saved definition came from an older version, which recorded only their owner.
 pub(crate) fn rows_can_stay(
     store: &crate::storage::unified::UnifiedStore,
     view: &MaterializedViewDescriptor,
@@ -400,8 +330,6 @@ pub(crate) fn rows_can_stay(
         .all(|rows| !rows.owned || rows.tenant.as_deref() == tenant))
 }
 
-/// Save on a replica the definition of the rows it holds. The new one goes in
-/// first, so that the rows always have one.
 pub(crate) fn follow_descriptor(
     store: &crate::storage::unified::UnifiedStore,
     view: &MaterializedViewDescriptor,
@@ -421,10 +349,6 @@ pub(crate) fn follow_descriptor(
     remove_rows(store, &view.name, |id, _, _| id != saved)
 }
 
-/// Record on a replica, before the rows of a refresh are applied, that they
-/// belong to `tenant`. The previous owner stays recorded too, so until
-/// [`follow_descriptor`] or [`forget_other_owners`] nobody else reads either
-/// set of rows.
 pub(crate) fn record_owner_tenant(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
@@ -465,8 +389,6 @@ pub(crate) fn record_owner_tenant(
     Ok(())
 }
 
-/// Once the rows of an owner in `tenant` replaced the previous ones, from a
-/// refresh without a definition.
 pub(crate) fn forget_other_owners(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
@@ -477,16 +399,12 @@ pub(crate) fn forget_other_owners(
     })
 }
 
-/// What the catalog says about the owner of a materialized view.
 pub(crate) struct ViewOwnership {
     pub name: String,
     pub tenant: Option<String>,
-    /// False when nothing was recorded about the owner.
     pub owned: bool,
 }
 
-/// The ownership of the materialized views among `names`, or of all of them.
-/// The access gate asks on every statement, so the definitions are not decoded.
 pub(crate) fn view_ownership(
     store: &crate::storage::unified::UnifiedStore,
     names: Option<&[&str]>,

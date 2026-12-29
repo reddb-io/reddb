@@ -1,46 +1,22 @@
-//! Unified Entity Model
-//!
-//! Provides a single entity type that can represent table rows, graph nodes,
-//! graph edges, or vectors with seamless interoperability.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use reddb_types::Value;
 
-/// The first entity-id handed to user-inserted data. Ids `1..FIRST_USER_ENTITY_ID`
-/// are reserved for the internal collection-descriptor and config-default entities
-/// the engine seeds at boot, so the first user-inserted `rid` is a STABLE,
-/// documented value regardless of how many config defaults a build ships.
-///
-/// Before this floor existed the offset drifted upward by one for every config
-/// default added (101 → 114 over time), silently breaking the documented
-/// file-format invariant (#1369). The boot sequence bumps the allocator up to
-/// this floor after seeding internals; it only ever raises the counter, so a
-/// database that already holds user data is untouched. Mirrors
-/// `FIRST_USER_LABEL_ID` in the graph label registry.
 pub const FIRST_USER_ENTITY_ID: u64 = 1024;
 
 pub use super::entity_id::EntityId;
 
-/// The kind of entity (what storage type it belongs to)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EntityKind {
-    /// A row in a structured table (hot path — kept inline for cache performance)
     TableRow { table: Arc<str>, row_id: u64 },
-    /// A node in the graph (boxed — saves ~56 bytes per entity for table rows)
     GraphNode(Box<GraphNodeKind>),
-    /// An edge in the graph (boxed)
     GraphEdge(Box<GraphEdgeKind>),
-    /// A vector in a collection
     Vector { collection: String },
-    /// A time-series data point (boxed)
     TimeSeriesPoint(Box<TimeSeriesPointKind>),
-    /// A queue message
     QueueMessage { queue: String, position: u64 },
 }
 
-/// Which kinds of entities there are. Nodes and edges count as one kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EntityKinds(u8);
 
@@ -50,7 +26,6 @@ impl EntityKinds {
     pub const VECTOR: Self = Self(1 << 2);
     pub const TIME_SERIES: Self = Self(1 << 3);
     pub const QUEUE: Self = Self(1 << 4);
-    /// Nothing is known, so every kind is possible.
     pub(crate) const ANY: Self = Self((1 << 5) - 1);
 
     pub fn of(kind: &EntityKind) -> Self {
@@ -97,7 +72,6 @@ pub struct TimeSeriesPointKind {
 }
 
 impl EntityKind {
-    /// Get the storage type as a string
     pub fn storage_type(&self) -> &'static str {
         match self {
             Self::TableRow { .. } => "table",
@@ -109,7 +83,6 @@ impl EntityKind {
         }
     }
 
-    /// Get the collection/table name
     pub fn collection(&self) -> &str {
         match self {
             Self::TableRow { table, .. } => table,
@@ -122,48 +95,33 @@ impl EntityKind {
     }
 }
 
-/// The actual data content of an entity
 #[derive(Debug, Clone, PartialEq)]
 pub enum EntityData {
-    /// Table row data (kept inline on the hot path; `RowData` is 40 B with
-    /// `Vec<Value>`'s `Cap` niche absorbing the 6-variant enum discriminant so
-    /// `size_of::<EntityData>() == 40 B` instead of 104 B).
     Row(RowData),
-    /// Graph node data (boxed so its 48 B HashMap does not bloat every row)
     Node(Box<NodeData>),
-    /// Graph edge data (boxed so its 56 B payload does not bloat every row)
     Edge(Box<EdgeData>),
-    /// Vector data (boxed so its 104 B payload does not bloat every row)
     Vector(Box<VectorData>),
-    /// Time-series data point (boxed so its 152 B payload does not bloat every
-    /// `EntityData::Row` / `Node` / `Edge` / `Vector` inline in memory).
     TimeSeries(Box<TimeSeriesData>),
-    /// Queue message data (boxed so its 64 B payload does not bloat every row)
     QueueMessage(Box<QueueMessageData>),
 }
 
 impl EntityData {
-    /// Check if this is row data
     pub fn is_row(&self) -> bool {
         matches!(self, Self::Row(_))
     }
 
-    /// Check if this is node data
     pub fn is_node(&self) -> bool {
         matches!(self, Self::Node(_))
     }
 
-    /// Check if this is edge data
     pub fn is_edge(&self) -> bool {
         matches!(self, Self::Edge(_))
     }
 
-    /// Check if this is vector data
     pub fn is_vector(&self) -> bool {
         matches!(self, Self::Vector(_))
     }
 
-    /// Get as row data
     pub fn as_row(&self) -> Option<&RowData> {
         match self {
             Self::Row(r) => Some(r),
@@ -171,7 +129,6 @@ impl EntityData {
         }
     }
 
-    /// Get as node data
     pub fn as_node(&self) -> Option<&NodeData> {
         match self {
             Self::Node(n) => Some(n.as_ref()),
@@ -179,7 +136,6 @@ impl EntityData {
         }
     }
 
-    /// Get as edge data
     pub fn as_edge(&self) -> Option<&EdgeData> {
         match self {
             Self::Edge(e) => Some(e.as_ref()),
@@ -187,7 +143,6 @@ impl EntityData {
         }
     }
 
-    /// Get as vector data
     pub fn as_vector(&self) -> Option<&VectorData> {
         match self {
             Self::Vector(v) => Some(v.as_ref()),
@@ -196,22 +151,14 @@ impl EntityData {
     }
 }
 
-/// Data for a table row
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowData {
-    /// Column values in schema order
     pub columns: Vec<Value>,
-    /// Named column access (boxed so columnar rows with `named == None` pay
-    /// 8 B inline instead of 48 B for an empty `HashMap`).
     pub named: Option<Box<HashMap<String, Value>>>,
-    /// Shared column schema: column names in order (maps index → name).
-    /// When set, `columns` holds the values and `named` is None.
-    /// This saves ~60% memory vs per-row HashMap.
     pub schema: Option<std::sync::Arc<Vec<String>>>,
 }
 
 impl RowData {
-    /// Create new row data from column values
     pub fn new(columns: Vec<Value>) -> Self {
         Self {
             columns,
@@ -220,7 +167,6 @@ impl RowData {
         }
     }
 
-    /// Create row data with named columns
     pub fn with_names(columns: Vec<Value>, names: Vec<String>) -> Self {
         let named: HashMap<String, Value> =
             names.into_iter().zip(columns.iter().cloned()).collect();
@@ -231,18 +177,12 @@ impl RowData {
         }
     }
 
-    /// Replace a decoded named row with values in the authoritative schema's
-    /// order, or realign an already-compacted recovery row whose temporary
-    /// sorted schema differs from the declared column order (`B-44`).
-    /// Different dynamic shapes retain their existing representation.
     #[cfg(feature = "full")]
     pub(crate) fn compact_with_schema(&mut self, schema: &std::sync::Arc<Vec<String>>) -> bool {
         if let Some(named) = &self.named {
             if named.len() != schema.len() || schema.iter().any(|name| !named.contains_key(name)) {
                 return false;
             }
-            // Existing positional values are independently observable. Only drop
-            // their duplicate copy when the declared order agrees with them.
             if !self.columns.is_empty()
                 && (self.columns.len() != schema.len()
                     || schema
@@ -270,8 +210,6 @@ impl RowData {
             return false;
         }
         if existing.as_slice() == schema.as_slice() {
-            // Unify onto the authoritative Arc so hot readers hit O(1) `Arc::ptr_eq`
-            // without counting an already-aligned row as rewritten.
             self.schema = Some(std::sync::Arc::clone(schema));
             return false;
         }
@@ -282,9 +220,6 @@ impl RowData {
         true
     }
 
-    /// Compute `perm[dst] = src` mapping `existing` column order to `target`
-    /// column order iff both slices are bijections over the exact same unique
-    /// column names.
     #[cfg(feature = "full")]
     pub(crate) fn schema_permutation(existing: &[String], target: &[String]) -> Option<Vec<usize>> {
         if existing.len() != target.len() {
@@ -303,8 +238,6 @@ impl RowData {
         Some(perm)
     }
 
-    /// Reorder `self.columns` in place according to a validated `perm`
-    /// (`perm[dst] = src`) and attach `schema`.
     #[cfg(feature = "full")]
     pub(crate) fn realign_columns_with_permutation(
         &mut self,
@@ -322,14 +255,11 @@ impl RowData {
         self.schema = Some(std::sync::Arc::clone(schema));
     }
 
-    /// A row of an old file: values in column order, but no column names.
     #[cfg(feature = "full")]
     pub(crate) fn is_positional(&self) -> bool {
         self.named.is_none() && self.schema.is_none() && !self.columns.is_empty()
     }
 
-    /// Structural fallback for rows without a declared model. A table
-    /// contract takes precedence even when its columns are key and value.
     pub fn has_kv_shape(&self) -> bool {
         let width = if let Some(named) = &self.named {
             named.len()
@@ -348,13 +278,10 @@ impl RowData {
         }
     }
 
-    /// Get a named field value — checks named HashMap first, then schema+columns.
     pub fn get_field(&self, name: &str) -> Option<&Value> {
-        // Fast path: named HashMap
         if let Some(ref named) = self.named {
             return named.get(name);
         }
-        // Columnar path: use schema to find index
         if let Some(ref schema) = self.schema {
             if let Some(idx) = schema.iter().position(|s| s == name) {
                 return self.columns.get(idx);
@@ -363,9 +290,6 @@ impl RowData {
         None
     }
 
-    /// Get the field `name`, which is at `index` in the columns of the table.
-    /// A row that was read back from the log can have its own order: then its
-    /// own names decide, not the place.
     #[inline]
     pub fn get_field_at(&self, index: Option<usize>, name: &str) -> Option<&Value> {
         if self.named.is_none() {
@@ -383,7 +307,6 @@ impl RowData {
         self.get_field(name)
     }
 
-    /// Iterate over all (name, value) pairs — works for both named and columnar.
     pub fn iter_fields(&self) -> Box<dyn Iterator<Item = (&str, &Value)> + '_> {
         if let Some(ref named) = self.named {
             Box::new(named.iter().map(|(k, v)| (k.as_str(), v)))
@@ -399,58 +322,47 @@ impl RowData {
         }
     }
 
-    /// Get column by index
     pub fn get(&self, index: usize) -> Option<&Value> {
         self.columns.get(index)
     }
 
-    /// Get column by name
     pub fn get_by_name(&self, name: &str) -> Option<&Value> {
         self.named.as_ref()?.get(name)
     }
 
-    /// Number of columns
     pub fn len(&self) -> usize {
         self.columns.len()
     }
 
-    /// Check if empty
     pub fn is_empty(&self) -> bool {
         self.columns.is_empty()
     }
 }
 
-/// Data for a graph node
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeData {
-    /// Node properties
     pub properties: HashMap<String, Value>,
 }
 
 impl NodeData {
-    /// Create new node data
     pub fn new() -> Self {
         Self {
             properties: HashMap::new(),
         }
     }
 
-    /// Create with properties
     pub fn with_properties(properties: HashMap<String, Value>) -> Self {
         Self { properties }
     }
 
-    /// Set a property
     pub fn set(&mut self, key: impl Into<String>, value: Value) {
         self.properties.insert(key.into(), value);
     }
 
-    /// Get a property
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.properties.get(key)
     }
 
-    /// Check if property exists
     pub fn has(&self, key: &str) -> bool {
         self.properties.contains_key(key)
     }
@@ -462,17 +374,13 @@ impl Default for NodeData {
     }
 }
 
-/// Data for a graph edge
 #[derive(Debug, Clone, PartialEq)]
 pub struct EdgeData {
-    /// Edge properties
     pub properties: HashMap<String, Value>,
-    /// Edge weight (for weighted graphs)
     pub weight: f32,
 }
 
 impl EdgeData {
-    /// Create new edge data
     pub fn new(weight: f32) -> Self {
         Self {
             properties: HashMap::new(),
@@ -480,17 +388,14 @@ impl EdgeData {
         }
     }
 
-    /// Create with properties
     pub fn with_properties(weight: f32, properties: HashMap<String, Value>) -> Self {
         Self { properties, weight }
     }
 
-    /// Set a property
     pub fn set(&mut self, key: impl Into<String>, value: Value) {
         self.properties.insert(key.into(), value);
     }
 
-    /// Get a property
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.properties.get(key)
     }
@@ -502,19 +407,14 @@ impl Default for EdgeData {
     }
 }
 
-/// Data for a vector
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorData {
-    /// Dense vector (primary embedding)
     pub dense: Vec<f32>,
-    /// Optional sparse vector
     pub sparse: Option<SparseVector>,
-    /// Original content (if applicable)
     pub content: Option<String>,
 }
 
 impl VectorData {
-    /// Create new vector data from dense vector
     pub fn new(dense: Vec<f32>) -> Self {
         Self {
             dense,
@@ -523,7 +423,6 @@ impl VectorData {
         }
     }
 
-    /// Create with sparse vector
     pub fn with_sparse(dense: Vec<f32>, sparse: SparseVector) -> Self {
         Self {
             dense,
@@ -532,70 +431,48 @@ impl VectorData {
         }
     }
 
-    /// Set content
     pub fn with_content(mut self, content: impl Into<String>) -> Self {
         self.content = Some(content.into());
         self
     }
 
-    /// Get dimension
     pub fn dimension(&self) -> usize {
         self.dense.len()
     }
 
-    /// Check if has sparse component
     pub fn is_hybrid(&self) -> bool {
         self.sparse.is_some()
     }
 }
 
-/// Time-series data point
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimeSeriesData {
-    /// Metric name (e.g., "cpu.idle")
     pub metric: String,
-    /// Interned `(metric, canonical tags)` id for native time-series points.
     pub series_id: Option<u64>,
-    /// Timestamp in nanoseconds since epoch
     pub timestamp_ns: u64,
-    /// Metric value
     pub value: f64,
-    /// Legacy/read-through dimensional tags (e.g., {"host": "srv1"}).
     pub tags: std::collections::HashMap<String, String>,
-    /// Per-point fields that are not part of the immutable series identity.
     pub fields: std::collections::HashMap<String, Value>,
 }
 
-/// Queue message data
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueueMessageData {
-    /// Message payload
     pub payload: Value,
-    /// Optional priority (higher = more urgent)
     pub priority: Option<i32>,
-    /// Enqueue timestamp (nanoseconds)
     pub enqueued_at_ns: u64,
-    /// Number of delivery attempts
     pub attempts: u32,
-    /// Maximum delivery attempts before DLQ
     pub max_attempts: u32,
-    /// Whether the message has been acknowledged
     pub acked: bool,
 }
 
-/// Sparse vector representation
 #[derive(Debug, Clone, PartialEq)]
 pub struct SparseVector {
-    /// Indices of non-zero elements
     pub indices: Vec<u32>,
-    /// Values at those indices
     pub values: Vec<f32>,
-    /// Total dimension (may be larger than indices.len())
     pub dimension: usize,
 }
 
 impl SparseVector {
-    /// Create new sparse vector
     pub fn new(indices: Vec<u32>, values: Vec<f32>, dimension: usize) -> Self {
         debug_assert_eq!(indices.len(), values.len());
         Self {
@@ -605,12 +482,10 @@ impl SparseVector {
         }
     }
 
-    /// Number of non-zero elements
     pub fn nnz(&self) -> usize {
         self.indices.len()
     }
 
-    /// Sparsity ratio
     pub fn sparsity(&self) -> f32 {
         if self.dimension == 0 {
             1.0
@@ -619,7 +494,6 @@ impl SparseVector {
         }
     }
 
-    /// Get value at index (0 if not present)
     pub fn get(&self, index: u32) -> f32 {
         self.indices
             .iter()
@@ -629,25 +503,18 @@ impl SparseVector {
     }
 }
 
-/// A slot for embedding a specific aspect of an entity
 #[derive(Debug, Clone, PartialEq)]
 pub struct EmbeddingSlot {
-    /// Slot name (e.g., "content", "summary", "title", "code")
     pub name: String,
-    /// The embedding vector
     pub vector: Vec<f32>,
-    /// Model used to generate embedding
     pub model: String,
-    /// Vector dimension
     pub dimension: usize,
-    /// Generation timestamp
     pub generated_at: u64,
 }
 
 use crate::clock::current_unix_secs;
 
 impl EmbeddingSlot {
-    /// Create a new embedding slot
     pub fn new(name: impl Into<String>, vector: Vec<f32>, model: impl Into<String>) -> Self {
         let dimension = vector.len();
         Self {
@@ -660,90 +527,37 @@ impl EmbeddingSlot {
     }
 }
 
-/// A unified entity that can represent any storage type.
-///
-/// Laid out with `#[repr(C)]` hot/cold field splitting so every scan-hot
-/// visibility, identity, and field-bloom probe (`id`, `xmin`, `xmax`,
-/// `field_bloom`, `logical_id_raw` = 40 bytes) sits inside the **first single
-/// 64-byte L1 cache line** before warm payload (`data`, `kind`) or cold audit
-/// metadata (`sequence_id`, `created_at`, `updated_at`, `aux`) is ever touched.
 #[repr(C)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedEntity {
-    /// Unique entity identifier (hot L1 line, bytes 0..8)
     pub id: EntityId,
-    /// MVCC creation transaction ID (hot L1 line, bytes 8..16).
-    ///
-    /// `0` means "pre-MVCC" / auto-commit — visible to every snapshot. When
-    /// a BEGIN-wrapped INSERT runs, it stamps `xmin` with the transaction's
-    /// snapshot id so other concurrent transactions only see the row after
-    /// the writer commits (snapshot isolation semantics).
-    ///
-    /// Visibility rule: `xmin <= snapshot.xid && (xmax == 0 || xmax > snapshot.xid)`.
     pub xmin: u64,
-    /// MVCC deletion transaction ID (hot L1 line, bytes 16..24).
-    ///
-    /// `0` means "live". Set to the deleting transaction's snapshot id on
-    /// DELETE/UPDATE (row is kept until VACUUM reclaims it). Snapshots with
-    /// `xid < xmax` still see the row; newer snapshots skip it.
     pub xmax: u64,
-    /// Field-name bloom filter (hot L1 line, bytes 24..32, zero-allocation).
-    ///
-    /// Each bit encodes one possible mid-character value: for field name `n`
-    /// the bit position is `n.as_bytes()[n.len()/2] & 63`. OR of all user
-    /// field names present in this entity. Cleared for schema-based bulk rows
-    /// (all rows share the same schema so bloom is segment-level).
-    ///
-    /// The compiled filter computes `required_bloom` from predicate field names
-    /// at compile time. If `entity.field_bloom & required_bloom != required_bloom`,
-    /// the entity cannot match and is skipped before any HashMap probe.
     pub field_bloom: u64,
-    /// Compact encoding of the stable user-visible identity shared by all
-    /// physical versions (hot L1 line, bytes 32..40; `0` => `None` unless
-    /// `aux.explicit_zero_logical_id` is set; nonzero `n` => `Some(EntityId::new(n))`).
-    /// Saves 8 B inline vs `Option<EntityId>` (16 B) on every entity.
     logical_id_raw: u64,
-    /// The actual data content (warm)
     pub data: EntityData,
-    /// What kind of entity this is (warm)
     pub kind: EntityKind,
-    /// Sequence ID for ordering/versioning (cold)
     pub sequence_id: u64,
-    /// Creation timestamp (cold)
     pub created_at: u64,
-    /// Last update timestamp (cold)
     pub updated_at: u64,
-    /// Optional auxiliary data (embeddings, cross-refs).
-    /// None for most table rows — saves 40 bytes/entity (cold).
     aux: Option<Box<EntityAux>>,
 }
 
-/// Auxiliary entity data — only allocated when needed.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EntityAux {
-    /// Embedding slots (for multi-vector support)
     pub embeddings: Vec<EmbeddingSlot>,
-    /// Cross-references to other entities
     pub cross_refs: Vec<CrossRef>,
-    /// VCS provenance is allocated only for opted-in entities. Epochs are
-    /// immutable branch incarnations; recreating a branch uses a new epoch.
     pub branch: Option<BranchVersion>,
-    /// Set only when `set_logical_id(EntityId::new(0))` was called explicitly,
-    /// distinguishing `Some(EntityId(0))` from `None` when `logical_id_raw == 0`.
     pub explicit_zero_logical_id: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BranchVersion {
     pub origin: u64,
-    /// Deletions by other epochs must not overwrite the creator's xmax.
     pub deletions: Vec<(u64, u64)>,
 }
 
 impl UnifiedEntity {
-    /// Normalize persisted runtime-owned collection identities while retaining
-    /// exact user collection names. This is idempotent and intentionally does
-    /// not rewrite graph labels, which are data rather than collection keys.
     pub fn canonicalize_system_collection_names(&mut self) {
         match &mut self.kind {
             EntityKind::TableRow { table, .. } => {
@@ -782,7 +596,6 @@ impl UnifiedEntity {
         }
     }
 
-    /// Access embeddings (returns empty slice if no aux data).
     pub fn embeddings(&self) -> &[EmbeddingSlot] {
         self.aux
             .as_ref()
@@ -790,7 +603,6 @@ impl UnifiedEntity {
             .unwrap_or(&[])
     }
 
-    /// Access cross-references (returns empty slice if no aux data).
     pub fn cross_refs(&self) -> &[CrossRef] {
         self.aux
             .as_ref()
@@ -798,27 +610,19 @@ impl UnifiedEntity {
             .unwrap_or(&[])
     }
 
-    /// Get mutable embeddings (allocates aux if needed).
     pub fn embeddings_mut(&mut self) -> &mut Vec<EmbeddingSlot> {
         &mut self.aux.get_or_insert_with(Default::default).embeddings
     }
 
-    /// Get mutable cross-refs (allocates aux if needed).
     pub fn cross_refs_mut(&mut self) -> &mut Vec<CrossRef> {
         &mut self.aux.get_or_insert_with(Default::default).cross_refs
     }
 
-    /// Check if entity has any auxiliary data.
     pub fn has_aux(&self) -> bool {
         self.aux.is_some()
     }
 }
 
-/// Compute one bit of a field-name bloom filter.
-///
-/// Uses the mid-character trick from MongoDB's field-name bloom:
-/// the bit position is the mid-byte value clamped to 0..63. Zero-allocation,
-/// ~1.5% false-positive rate for ≤5 distinct field names.
 #[inline]
 pub fn field_name_bloom(name: &str) -> u64 {
     let b = name.as_bytes();
@@ -828,26 +632,14 @@ pub fn field_name_bloom(name: &str) -> u64 {
     1u64 << (b[b.len() / 2] & 63)
 }
 
-/// Compute the combined field-name bloom for all user-level fields in `data`.
-/// Returns 0 for schema-based rows (all rows share the same schema, so the
-/// per-entity bloom would be identical — caller uses a segment-level bloom).
 pub fn compute_entity_field_bloom(data: &EntityData) -> u64 {
     match data {
         EntityData::Row(row) => {
             if row.schema.is_some() {
-                // Schema path: bloom is identical for every row in this table.
-                // Don't store per-entity — use segment-level bloom instead.
                 return 0;
             }
             if let Some(named) = &row.named {
                 let mut bloom = named.keys().fold(0u64, |acc, k| acc | field_name_bloom(k));
-                // Single-source documents no longer materialise promoted
-                // columns, so the body's top-level keys are the only place a
-                // `WHERE`/projection field lives. Fold them into the bloom so
-                // the field-bloom gate doesn't reject a row before the body
-                // read fallback ever runs. Inert for non-document rows (no
-                // binary-container `body` field) — `container_field_names`
-                // self-gates on the RDOC magic.
                 if let Some(Value::Json(bytes)) = named.get("body") {
                     if let Ok(names) = reddb_types::document_body_codec::field_names(bytes) {
                         for name in names {
@@ -868,22 +660,17 @@ pub fn compute_entity_field_bloom(data: &EntityData) -> u64 {
             .properties
             .keys()
             .fold(0u64, |acc, k| acc | field_name_bloom(k)),
-        // Vectors, time-series, queue: no user-named fields worth blooming.
         _ => 0,
     }
 }
 
 impl UnifiedEntity {
-    /// Create a new unified entity
     pub fn new(id: EntityId, kind: EntityKind, data: EntityData) -> Self {
         let now = current_unix_secs();
         let field_bloom = compute_entity_field_bloom(&data);
         Self::new_at_with_bloom(id, kind, data, now, field_bloom)
     }
 
-    /// Batch constructor with precomputed timestamp and field-name bloom mask
-    /// (avoids `N` `SystemTime::now()` syscalls and `N` identical schema bloom
-    /// passes during bulk/COPY ingestion).
     #[inline]
     pub fn new_at_with_bloom(
         id: EntityId,
@@ -901,15 +688,12 @@ impl UnifiedEntity {
             data,
             sequence_id: 0,
             field_bloom,
-            // Pre-MVCC default: xmin/xmax = 0 means visible to every snapshot.
-            // Transactional writers stamp real snapshot IDs after allocation.
             xmin: 0,
             xmax: 0,
             aux: None,
         }
     }
 
-    /// Compute the 64-bit field-name bloom mask for a known columnar schema.
     #[inline]
     pub fn schema_field_bloom(schema: &[String]) -> u64 {
         schema
@@ -917,22 +701,11 @@ impl UnifiedEntity {
             .fold(0u64, |acc, k| acc | field_name_bloom(k.as_str()))
     }
 
-    /// Current Unix timestamp in seconds (for hoisting across batch inserts).
     #[inline]
     pub fn now_unix_secs() -> u64 {
         current_unix_secs()
     }
 
-    /// MVCC visibility check (Phase 2.3 PG parity).
-    ///
-    /// Returns `true` when this tuple is visible under the provided
-    /// snapshot xid. Pre-MVCC rows (`xmin == 0`, `xmax == 0`) are visible
-    /// to every snapshot — preserves full compatibility with existing
-    /// data inserted before the MVCC headers existed.
-    ///
-    /// Snapshot isolation rule:
-    ///   - `xmin == 0 || xmin <= snapshot_xid`  (creator committed before snapshot)
-    ///   - `xmax == 0 || xmax > snapshot_xid`   (deleter committed after snapshot)
     #[inline]
     pub fn is_visible(&self, snapshot_xid: u64) -> bool {
         if self.xmin != 0 && self.xmin > snapshot_xid {
@@ -944,16 +717,11 @@ impl UnifiedEntity {
         true
     }
 
-    /// Stamp `xmin` (creation transaction ID). Called by the runtime on
-    /// INSERT inside an active transaction.
     #[inline]
     pub fn set_xmin(&mut self, xid: u64) {
         self.xmin = xid;
     }
 
-    /// Stamp `xmax` (deletion transaction ID). Called by the runtime on
-    /// DELETE/UPDATE inside an active transaction — the tuple survives
-    /// until VACUUM reclaims it.
     #[inline]
     pub fn set_xmax(&mut self, xid: u64) {
         self.xmax = xid;
@@ -986,8 +754,6 @@ impl UnifiedEntity {
         }
     }
 
-    /// The caller holds the publication fence and starts from the current
-    /// stored entity, so another branch's deletion cannot be lost on replace.
     pub fn set_branch_xmax(&mut self, epoch: u64, xid: u64) {
         let Some(branch) = self.aux.as_deref_mut().and_then(|aux| aux.branch.as_mut()) else {
             self.xmax = xid;
@@ -1026,8 +792,6 @@ impl UnifiedEntity {
             })
     }
 
-    /// Stable user-visible identity. Legacy rows without an explicit
-    /// logical id map to their physical entity id.
     #[inline]
     pub fn logical_id(&self) -> EntityId {
         if self.logical_id_raw != 0 {
@@ -1043,7 +807,6 @@ impl UnifiedEntity {
         }
     }
 
-    /// Returns true when the entity carries an explicit logical id on disk.
     #[inline]
     pub fn has_explicit_logical_id(&self) -> bool {
         self.logical_id_raw != 0
@@ -1053,7 +816,6 @@ impl UnifiedEntity {
                 .is_some_and(|aux| aux.explicit_zero_logical_id)
     }
 
-    /// Set the stable user-visible identity for this physical version.
     #[inline]
     pub fn set_logical_id(&mut self, logical_id: EntityId) {
         let raw = logical_id.raw();
@@ -1067,17 +829,6 @@ impl UnifiedEntity {
         }
     }
 
-    /// Ensure entities written by the current engine carry explicit
-    /// logical identity. Table rows + documents (Phase 1/2) and graph
-    /// nodes/edges (Phase 3) participate in the multi-model MVCC
-    /// versioning rollout and so need a stable logical id for
-    /// version-chain selection. Stamping the logical id is inert for
-    /// non-versioned collections: history only accrues through
-    /// `install_versioned_table_row_update`, which is gated on the
-    /// collection `versioned` flag, so a stamped-but-never-superseded
-    /// entity keeps `logical_id == id` and behaves exactly as before.
-    /// Vectors are intentionally excluded pending their read-path follow
-    /// up (no snapshot-honoring `VECTOR SEARCH`).
     #[inline]
     pub fn ensure_table_logical_id(&mut self) {
         if !self.has_explicit_logical_id()
@@ -1090,7 +841,6 @@ impl UnifiedEntity {
         }
     }
 
-    /// Create a table row entity
     pub fn table_row(
         id: EntityId,
         table: impl Into<Arc<str>>,
@@ -1107,7 +857,6 @@ impl UnifiedEntity {
         )
     }
 
-    /// Create a graph node entity
     pub fn graph_node(
         id: EntityId,
         label: impl Into<String>,
@@ -1124,7 +873,6 @@ impl UnifiedEntity {
         )
     }
 
-    /// Create a graph edge entity
     pub fn graph_edge(
         id: EntityId,
         label: impl Into<String>,
@@ -1145,7 +893,6 @@ impl UnifiedEntity {
         )
     }
 
-    /// Create a vector entity
     pub fn vector(id: EntityId, collection: impl Into<String>, vector: Vec<f32>) -> Self {
         Self::new(
             id,
@@ -1156,54 +903,41 @@ impl UnifiedEntity {
         )
     }
 
-    /// Add an embedding to this entity
     pub fn add_embedding(&mut self, slot: EmbeddingSlot) {
         self.embeddings_mut().push(slot);
         self.touch();
     }
 
-    /// Add a cross-reference
     pub fn add_cross_ref(&mut self, cross_ref: CrossRef) {
         self.cross_refs_mut().push(cross_ref);
         self.touch();
     }
 
-    /// Get embedding by slot name
     pub fn get_embedding(&self, name: &str) -> Option<&EmbeddingSlot> {
         self.embeddings().iter().find(|e| e.name == name)
     }
 
-    /// Update timestamp
     fn touch(&mut self) {
         self.updated_at = current_unix_secs();
     }
 
-    /// Check if entity is stale (not updated in given seconds)
     pub fn is_stale(&self, max_age_secs: u64) -> bool {
         let now = current_unix_secs();
         now.saturating_sub(self.updated_at) > max_age_secs
     }
 }
 
-/// A cross-reference between entities
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossRef {
-    /// Source entity ID (the entity that holds this reference)
     pub source: EntityId,
-    /// Target entity ID
     pub target: EntityId,
-    /// Target collection name
     pub target_collection: String,
-    /// Type of reference
     pub ref_type: RefType,
-    /// Reference weight/strength (0.0-1.0)
     pub weight: f32,
-    /// When this reference was created
     pub created_at: u64,
 }
 
 impl CrossRef {
-    /// Create a new cross-reference
     pub fn new(
         source: EntityId,
         target: EntityId,
@@ -1220,7 +954,6 @@ impl CrossRef {
         }
     }
 
-    /// Create with weight
     pub fn with_weight(
         source: EntityId,
         target: EntityId,
@@ -1234,34 +967,28 @@ impl CrossRef {
     }
 }
 
-/// Types of cross-references between entities
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefType {
-    // Table ↔ Graph
-    RowToNode, // Table row represents a graph node
-    RowToEdge, // Table row represents a graph edge
-    NodeToRow, // Node links back to source row
+    RowToNode,
+    RowToEdge,
+    NodeToRow,
 
-    // Table ↔ Vector
-    RowToVector, // Table row has embeddings
-    VectorToRow, // Vector search → source row
+    RowToVector,
+    VectorToRow,
 
-    // Graph ↔ Vector
-    NodeToVector, // Node has embeddings
-    EdgeToVector, // Edge has embeddings
-    VectorToNode, // Vector search → source node
+    NodeToVector,
+    EdgeToVector,
+    VectorToNode,
 
-    // Semantic links (discovered)
-    SimilarTo,   // Discovered by vector similarity
-    RelatedTo,   // Domain-specific relationship
-    DerivesFrom, // Data lineage
-    Mentions,    // Text mentions another entity
-    Contains,    // Structural containment
-    DependsOn,   // Dependency relationship
+    SimilarTo,
+    RelatedTo,
+    DerivesFrom,
+    Mentions,
+    Contains,
+    DependsOn,
 }
 
 impl RefType {
-    /// Get the inverse reference type (for bidirectional tracking)
     pub fn inverse(&self) -> Option<Self> {
         match self {
             Self::RowToNode => Some(Self::NodeToRow),
@@ -1270,18 +997,16 @@ impl RefType {
             Self::VectorToRow => Some(Self::RowToVector),
             Self::NodeToVector => Some(Self::VectorToNode),
             Self::VectorToNode => Some(Self::NodeToVector),
-            Self::SimilarTo => Some(Self::SimilarTo), // Symmetric
-            Self::RelatedTo => Some(Self::RelatedTo), // Symmetric
-            _ => None,                                // One-directional references
+            Self::SimilarTo => Some(Self::SimilarTo),
+            Self::RelatedTo => Some(Self::RelatedTo),
+            _ => None,
         }
     }
 
-    /// Check if this is a symmetric reference type
     pub fn is_symmetric(&self) -> bool {
         matches!(self, Self::SimilarTo | Self::RelatedTo)
     }
 
-    /// Convert RefType to byte for binary serialization
     pub fn to_byte(&self) -> u8 {
         match self {
             Self::RowToNode => 0,
@@ -1301,7 +1026,6 @@ impl RefType {
         }
     }
 
-    /// Create RefType from byte (binary deserialization)
     pub fn from_byte(byte: u8) -> Self {
         match byte {
             0 => Self::RowToNode,
@@ -1318,42 +1042,36 @@ impl RefType {
             11 => Self::Mentions,
             12 => Self::Contains,
             13 => Self::DependsOn,
-            _ => Self::RelatedTo, // Default fallback
+            _ => Self::RelatedTo,
         }
     }
 }
 
-/// Convert Vec<Value> to RowData
 impl From<Vec<Value>> for RowData {
     fn from(columns: Vec<Value>) -> Self {
         RowData::new(columns)
     }
 }
 
-/// Convert HashMap to NodeData
 impl From<HashMap<String, Value>> for NodeData {
     fn from(properties: HashMap<String, Value>) -> Self {
         NodeData::with_properties(properties)
     }
 }
 
-/// Convert dense vector to VectorData
 impl From<Vec<f32>> for VectorData {
     fn from(dense: Vec<f32>) -> Self {
         VectorData::new(dense)
     }
 }
 
-/// Convert tuple (dense, sparse) to VectorData
 impl From<(Vec<f32>, SparseVector)> for VectorData {
     fn from((dense, sparse): (Vec<f32>, SparseVector)) -> Self {
         VectorData::with_sparse(dense, sparse)
     }
 }
 
-// Helper trait for uniform entity creation
 impl UnifiedEntity {
-    /// Create a graph node entity from properties map
     pub fn from_properties(
         id: EntityId,
         label: impl Into<String>,
@@ -1365,7 +1083,6 @@ impl UnifiedEntity {
         Self::graph_node(id, label, node_type, props)
     }
 
-    /// Convert entity to row data if applicable
     pub fn into_row(self) -> Option<RowData> {
         match self.data {
             EntityData::Row(r) => Some(r),
@@ -1373,7 +1090,6 @@ impl UnifiedEntity {
         }
     }
 
-    /// Convert entity to node data if applicable
     pub fn into_node(self) -> Option<NodeData> {
         match self.data {
             EntityData::Node(n) => Some(*n),
@@ -1381,7 +1097,6 @@ impl UnifiedEntity {
         }
     }
 
-    /// Convert entity to edge data if applicable
     pub fn into_edge(self) -> Option<EdgeData> {
         match self.data {
             EntityData::Edge(e) => Some(*e),
@@ -1389,7 +1104,6 @@ impl UnifiedEntity {
         }
     }
 
-    /// Convert entity to vector data if applicable
     pub fn into_vector(self) -> Option<VectorData> {
         match self.data {
             EntityData::Vector(v) => Some(*v),
@@ -1491,7 +1205,6 @@ mod tests {
         assert_eq!(std::mem::offset_of!(UnifiedEntity, xmax), 16);
         assert_eq!(std::mem::offset_of!(UnifiedEntity, field_bloom), 24);
         assert_eq!(std::mem::offset_of!(UnifiedEntity, logical_id_raw), 32);
-        // Entire 40-byte hot header fits inside the first 64-byte L1 cache line.
         assert!(std::mem::offset_of!(UnifiedEntity, logical_id_raw) + 8 <= 64);
     }
 }

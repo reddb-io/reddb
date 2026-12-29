@@ -1,32 +1,10 @@
-//! Bounded in-memory ring buffer for slow-query telemetry events.
-//!
-//! This is the operational-telemetry substrate for slow queries
-//! (ADR 0060, §2 "Operational events"). A ring of fixed capacity
-//! evicts the oldest record on overflow — cardinality and retention are
-//! bounded by construction.
-//!
-//! Privacy contract (ADR 0060, §5): tenant and identity are stored as
-//! keyed FNV-1a hashes, never as raw strings. The raw SQL is the
-//! caller-supplied redacted string; fingerprinting tightens this in a
-//! follow-up slice.
-//!
-//! The `read()` method is the pure read-model layer — no filesystem
-//! coupling — and is unit-tested over synthetic records in this file.
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
-
-// ---------------------------------------------------------------------------
-// Process-local hash key
-// ---------------------------------------------------------------------------
 
 static HASH_KEY: OnceLock<u64> = OnceLock::new();
 
 fn hash_key() -> u64 {
     *HASH_KEY.get_or_init(|| {
-        // Process-local seed: timestamp XOR'd with PID. Not secret-quality
-        // randomness but sufficient for operational grouping as per ADR 0060 §5
-        // ("The keyed hash secret is process/deployment-scoped config").
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -35,15 +13,12 @@ fn hash_key() -> u64 {
     })
 }
 
-/// Hash `label` with the process-local key (FNV-1a keyed on `key`).
 pub(crate) fn hash_label(label: &str) -> u64 {
     hash_label_with_key(label, hash_key())
 }
 
 fn hash_label_with_key(label: &str, key: u64) -> u64 {
     const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
-    // XOR the key into the FNV offset basis so different keys produce
-    // different hash spaces for the same input.
     let mut h = key ^ 0xcbf2_9ce4_8422_2325;
     for byte in label.bytes() {
         h ^= byte as u64;
@@ -52,62 +27,28 @@ fn hash_label_with_key(label: &str, key: u64) -> u64 {
     h
 }
 
-// ---------------------------------------------------------------------------
-// SlowQueryEvent
-// ---------------------------------------------------------------------------
-
-/// A single slow-query operational telemetry event.
-///
-/// `tenant_hash` and `identity_hash` are keyed FNV-1a digests of the
-/// raw tenant / identity strings (ADR 0060, §5). Raw values are never
-/// stored by the substrate.
 #[derive(Debug, Clone)]
 pub struct SlowQueryEvent {
     pub ts_ms: u64,
     pub kind: &'static str,
     pub duration_ms: u64,
-    /// Caller-supplied redacted SQL (literals collapsed by the producer).
     pub sql_redacted: String,
-    /// Keyed hash of the raw tenant label.
     pub tenant_hash: u64,
-    /// Keyed hash of the raw identity label.
     pub identity_hash: u64,
 }
 
-// ---------------------------------------------------------------------------
-// SlowQueryFilter
-// ---------------------------------------------------------------------------
-
-/// Parameters for the pure read-model filter over recent slow-query events.
-///
-/// All fields are optional; an absent field means "no constraint."
-/// `limit` defaults to [`DEFAULT_READ_LIMIT`] when `None`.
 #[derive(Debug, Default, Clone)]
 pub struct SlowQueryFilter {
-    /// Maximum number of events to return (most-recent first).
     pub limit: Option<usize>,
-    /// Return only events with `ts_ms >= since_ms`.
     pub since_ms: Option<u64>,
-    /// Return only events with `duration_ms >= min_duration_ms`.
     pub min_duration_ms: Option<u64>,
-    /// Return only events whose `kind` equals this exact string.
     pub kind: Option<&'static str>,
 }
 
-// ---------------------------------------------------------------------------
-// SlowQueryStore
-// ---------------------------------------------------------------------------
-
-/// Default per-class ring capacity (ADR 0060, §3: "last 10k slow queries").
 pub const DEFAULT_CAP: usize = 10_000;
 
-/// Default read limit when `SlowQueryFilter::limit` is absent.
 const DEFAULT_READ_LIMIT: usize = 100;
 
-/// Bounded ring buffer holding the most-recent `cap` slow-query events.
-///
-/// Thread-safe via a `Mutex<VecDeque>`. The lock is held only for
-/// above-threshold, sampled events so contention is minimal.
 pub struct SlowQueryStore {
     ring: Mutex<VecDeque<SlowQueryEvent>>,
     cap: usize,
@@ -121,7 +62,6 @@ impl SlowQueryStore {
         })
     }
 
-    /// Append an event; evicts the oldest record when the ring is at capacity.
     pub fn push(&self, event: SlowQueryEvent) {
         if let Ok(mut ring) = self.ring.lock() {
             if ring.len() >= self.cap {
@@ -131,10 +71,6 @@ impl SlowQueryStore {
         }
     }
 
-    /// Return recent events, most-recent first, applying `filter`.
-    ///
-    /// This is the pure read-model layer; it never touches the filesystem
-    /// and holds the lock only for the duration of the linear scan.
     pub fn read(&self, filter: &SlowQueryFilter) -> Vec<SlowQueryEvent> {
         let limit = filter.limit.unwrap_or(DEFAULT_READ_LIMIT);
         let Ok(ring) = self.ring.lock() else {
@@ -166,7 +102,6 @@ impl SlowQueryStore {
             .collect()
     }
 
-    /// Number of events currently in the ring.
     pub fn len(&self) -> usize {
         self.ring.lock().map(|r| r.len()).unwrap_or(0)
     }
@@ -175,10 +110,6 @@ impl SlowQueryStore {
         self.len() == 0
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests — pure filter layer, zero filesystem coupling
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

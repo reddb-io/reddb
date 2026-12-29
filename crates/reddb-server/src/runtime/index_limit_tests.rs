@@ -1,7 +1,3 @@
-//! `LIMIT` counts rows that match the whole condition (`B-410`). An index
-//! lookup that checks only a part of it must not stop at the `LIMIT`. Every
-//! table here has a twin without an index that shows the right answer.
-
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -34,7 +30,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
 }
 
-/// The ids in the order of the answer.
 fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
     let result = runtime
         .execute_query(sql)
@@ -45,7 +40,6 @@ fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
         .collect()
 }
 
-/// `a` rises, `b` falls, and `c`, `d` and `e` repeat with different periods.
 fn create(runtime: &RedDBRuntime, name: &str, indexes: &[&str]) {
     run(
         runtime,
@@ -123,7 +117,6 @@ fn assert_limits(runtime: &RedDBRuntime, when: &str) {
                     0 => format!("LIMIT {limit}"),
                     _ => format!("LIMIT {limit} OFFSET {offset}"),
                 };
-                // Without ORDER BY any matching rows are right, but not fewer.
                 let sql = format!("{select} {window}");
                 let found = ids(runtime, &sql);
                 let distinct: BTreeSet<i64> = found.iter().copied().collect();
@@ -197,7 +190,6 @@ fn b410_writes_reach_every_row() {
     }
 }
 
-/// Rows of an open transaction are in the index already, but not in the answer.
 #[test]
 fn b410_limit_skips_rows_of_an_open_transaction() {
     for on_disk in [false, true] {
@@ -226,7 +218,6 @@ fn b410_limit_skips_rows_of_an_open_transaction() {
     }
 }
 
-/// The index can still list deleted rows. They must not use up the `LIMIT`.
 #[test]
 fn b410_deleted_rows_do_not_use_up_the_limit() {
     for on_disk in [false, true] {

@@ -128,7 +128,6 @@ pub(crate) fn transaction_row(
     )
 }
 
-/// Transactions that are not applied yet, in memory and on disk.
 pub fn query_pending_transactions(
     store: &UnifiedStore,
     tx_collection: &str,
@@ -254,7 +253,6 @@ pub(crate) fn pending_ids(
     Ok(ids)
 }
 
-/// Set the `applied` flag of transactions.
 pub fn mark_transactions_applied(
     store: &UnifiedStore,
     tx_collection: &str,

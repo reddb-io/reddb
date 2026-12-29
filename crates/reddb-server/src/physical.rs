@@ -1,5 +1,3 @@
-//! Physical storage design primitives for RedDB's deterministic on-disk layout.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -111,46 +109,23 @@ pub(crate) use reddb_engine::catalog::{
 };
 pub use reddb_engine::catalog::{CollectionContract, ContractOrigin, DeclaredColumnContract};
 
-/// Canonical artifact lifecycle states.
-///
-/// State machine transitions:
-/// ```text
-///   Declared ──► Building ──► Ready ──► Stale ──► RequiresRebuild
-///       │            │          │                       │
-///       │            ▼          ▼                       │
-///       │         Failed    Disabled                    │
-///       │            │                                  │
-///       └────────────┴──────────────────────────────────┘
-///                    (rebuild restarts from Building)
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArtifactState {
-    /// Index declared but never materialized.
     Declared,
-    /// Artifact is being built or rebuilt.
     Building,
-    /// Artifact is materialized and queryable.
     Ready,
-    /// Artifact is explicitly disabled by the operator.
     Disabled,
-    /// Underlying data changed; artifact is out of date.
     Stale,
-    /// Build or warmup failed; manual intervention may be needed.
     Failed,
-    /// Artifact must be rebuilt before it can serve reads.
     RequiresRebuild,
 }
 
 impl ArtifactState {
-    /// Parse from the legacy string representation stored in physical metadata.
     pub fn from_build_state(s: &str, enabled: bool) -> Self {
         if !enabled {
             return Self::Disabled;
         }
         match s {
-            // Both states are emitted only after the operational registry has
-            // found and loaded the physical index. Treating them as Building
-            // after reopen made the planner ignore every recovered B-tree.
             "ready" | "catalog-derived" | "registry-loaded" => Self::Ready,
             "building" | "metadata-only" | "artifact-published" => Self::Building,
             "stale" => Self::Stale,
@@ -160,7 +135,6 @@ impl ArtifactState {
         }
     }
 
-    /// Canonical string representation for storage and API surfaces.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Declared => "declared",
@@ -173,12 +147,10 @@ impl ArtifactState {
         }
     }
 
-    /// Whether this artifact is safe for query reads.
     pub fn is_queryable(&self) -> bool {
         matches!(self, Self::Ready)
     }
 
-    /// Whether a rebuild operation is valid from this state.
     pub fn can_rebuild(&self) -> bool {
         matches!(
             self,
@@ -186,7 +158,6 @@ impl ArtifactState {
         )
     }
 
-    /// Whether this state indicates the artifact needs attention.
     pub fn needs_attention(&self) -> bool {
         matches!(self, Self::Failed | Self::RequiresRebuild | Self::Stale)
     }
@@ -215,17 +186,11 @@ pub struct PhysicalIndexState {
 }
 
 impl PhysicalIndexState {
-    /// Canonical artifact lifecycle state derived from physical state.
     pub fn artifact_state(&self) -> ArtifactState {
         ArtifactState::from_build_state(&self.build_state, self.enabled)
     }
 }
 
-/// A single persisted hypertable chunk. Mirror of
-/// `storage::timeseries::ChunkMeta`, flattened for the metadata
-/// sidecar so the registry's routing spine survives a restart
-/// (issue #866). `start_ns` plus the owning hypertable name is the
-/// chunk's stable identity.
 #[derive(Debug, Clone)]
 pub struct PhysicalHypertableChunk {
     pub start_ns: u64,
@@ -235,21 +200,10 @@ pub struct PhysicalHypertableChunk {
     pub max_ts_ns: u64,
     pub sealed: bool,
     pub ttl_override_ns: Option<u64>,
-    /// Columnar-vs-row migration discriminant — mirror of
-    /// `ChunkMeta.columnar_page` (PRD #850, Phase 1). `Some` → the chunk's
-    /// `RDCC` `ColumnBlock` location; `None` → legacy row-stored. Absent on
-    /// sidecars written before the feature, decoding to `None`.
     pub columnar_page: Option<crate::storage::engine::PageLocation>,
-    /// Columnar blocks are derived, rebuildable artifacts (ADR 0069), not
-    /// source-of-truth row data. Backup/restore may skip or rebuild them.
     pub columnar_derived: bool,
 }
 
-/// A persisted hypertable spec plus all of its chunks. Stored in the
-/// physical metadata sidecar alongside collection contracts so chunk
-/// bounds / routing / TTL are recovered identically after a restart
-/// — the same durability path the rest of the catalog already uses,
-/// not a parallel one (issue #866).
 #[derive(Debug, Clone)]
 pub struct PhysicalHypertable {
     pub name: String,
@@ -258,7 +212,6 @@ pub struct PhysicalHypertable {
     pub default_ttl_ns: Option<u64>,
     pub chunks: Vec<PhysicalHypertableChunk>,
     pub projection_seal: Option<reddb_file::physical_metadata::ProjectionSeal>,
-    /// See [`crate::storage::timeseries::HypertableSpec::chunks_complete`].
     pub chunks_complete: bool,
 }
 
@@ -278,9 +231,6 @@ pub struct PhysicalMetadataFile {
     pub pg_publication_names: Vec<String>,
     pub collection_ttl_defaults_ms: BTreeMap<String, u64>,
     pub collection_contracts: Vec<CollectionContract>,
-    /// Persisted hypertable chunk spine (issue #866). Empty on legacy
-    /// sidecars written before the feature and for non-hypertable
-    /// databases.
     pub hypertables: Vec<PhysicalHypertable>,
     pub exports: Vec<ExportDescriptor>,
     pub superblock: SuperblockHeader,

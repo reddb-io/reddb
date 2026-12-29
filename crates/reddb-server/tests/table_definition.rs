@@ -1,5 +1,3 @@
-//! `SHOW CREATE TABLE` gives SQL that makes the same table again.
-
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
@@ -8,7 +6,6 @@ use reddb_server::runtime::mvcc::{
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
-/// The text of a value, without the quotes that some types show around it.
 fn plain(value: Option<&Value>) -> String {
     match value.expect("a value") {
         Value::Text(text) => text.to_string(),
@@ -35,8 +32,6 @@ fn script(rt: &RedDBRuntime, table: &str) -> String {
     ddl.to_string()
 }
 
-/// Runs the script of `table` on an empty database and returns that database.
-/// The script there must be the same.
 fn copy(rt: &RedDBRuntime, table: &str) -> RedDBRuntime {
     let ddl = script(rt, table);
     let fresh = runtime();
@@ -200,7 +195,6 @@ fn a_hypertable_stays_a_hypertable() {
         assert_eq!(spec.default_ttl_ns, own.default_ttl_ns);
     }
 
-    // The name can go to an ordinary table later.
     run(&rt, "DROP TABLE plain");
     run(&rt, "CREATE TABLE plain (id INT)");
     assert_eq!(script(&rt, "plain"), "CREATE TABLE plain (id INT);");
@@ -248,7 +242,6 @@ fn a_hypertable_dropped_by_an_earlier_version_is_forgotten() {
         for name in ["dropped", "replaced", "altered"] {
             let spec = rt.db().hypertables().get(name).expect("a hypertable");
             run(&rt, &format!("DROP TABLE {name}"));
-            // Earlier versions left the entry behind.
             rt.db().hypertables().register(spec);
         }
         for name in ["replaced", "altered"] {
@@ -270,7 +263,6 @@ fn a_hypertable_dropped_by_an_earlier_version_is_forgotten() {
         let rt = RedDBRuntime::with_options(options.clone()).expect("restart");
         assert!(!hypertable(&rt, "dropped"));
         assert!(!hypertable(&rt, "replaced"));
-        // This one could be a hypertable that got its columns later.
         assert!(hypertable(&rt, "altered"));
         assert!(hypertable(&rt, "kept"));
         assert!(hypertable(&rt, "kept_altered"));
@@ -340,7 +332,6 @@ fn protections_survive_and_only_an_administrator_sees_them() {
         statement,
         "CREATE TABLE t (id INT, org TEXT, email TEXT, card TEXT);"
     );
-    // The same words for a table without any of these.
     run(&copy, "CREATE TABLE plain (id INT)");
     let other = as_reader(&copy, "SHOW CREATE TABLE plain").expect("definition");
     let other = plain(other.result.records[0].get("ddl"));

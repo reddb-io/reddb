@@ -1,5 +1,3 @@
-//! First-committer-wins conflicts for table-row logical identities.
-
 use reddb::api::DurabilityMode;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};

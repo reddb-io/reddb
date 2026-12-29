@@ -1,68 +1,25 @@
-//! Block-level zone maps (a.k.a. min/max summaries, SMA indexes).
-//!
-//! A zone map is a small, per-block summary used to *skip* entire blocks
-//! during scans. Given a query predicate, the planner consults the zone map
-//! first; if the block cannot possibly contain a match, it is not read.
-//! Data warehouses like Parquet, Clickhouse, and Snowflake rely on this for
-//! order-of-magnitude pruning.
-//!
-//! RedDB already tracks `min_ts`/`max_ts` on timeseries chunks, but nothing
-//! richer — and tables/graphs get nothing at all. This module provides a
-//! single reusable [`ZoneMap`] that every segment can embed via
-//! [`crate::storage::index::HasBloom`] semantics.
-//!
-//! # What it tracks
-//!
-//! - `min_key` / `max_key` — lexicographic bounds, lets range queries skip
-//! - `total_count` — rows observed
-//! - `null_count` — rows with a null in the indexed column
-//! - `distinct_estimate` — via [`HyperLogLog`] (16 KB, ~0.81% std error)
-//! - `bloom` — fast negative point lookup via [`BloomSegment`]
-//!
-//! # What it does not
-//!
-//! - Value distributions (histograms) — not yet.
-//! - Row-level positions — zone maps are *block summaries*, not indexes.
-//!
-//! # Integration
-//!
-//! Blocks call [`ZoneMap::observe`] / [`ZoneMap::observe_null`] on every
-//! insert. Planners call [`ZoneMap::block_skip`] with a predicate to decide
-//! whether to read the block. Zone maps are mergeable via [`ZoneMap::union`]
-//! so higher-level aggregates (segment → collection → shard) can be built
-//! cheaply.
-
 use crate::storage::index::bloom_segment::BloomSegment;
 use crate::storage::index::stats::{IndexKind, IndexStats};
 use crate::storage::index::{HasBloom, IndexBase};
 use crate::storage::primitives::HyperLogLog;
 
-/// Predicate the planner asks a zone map to evaluate.
 #[derive(Debug, Clone)]
 pub enum ZonePredicate<'a> {
-    /// Equality: `column == key`
     Equals(&'a [u8]),
-    /// Range: `start <= column <= end`. `None` on either side means open.
     Range {
         start: Option<&'a [u8]>,
         end: Option<&'a [u8]>,
     },
-    /// Is null check: block must contain at least one null.
     IsNull,
-    /// Is not null: block must contain at least one non-null value.
     IsNotNull,
 }
 
-/// Outcome of evaluating a zone map against a predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoneDecision {
-    /// The block *might* contain matching rows — read it.
     MustRead,
-    /// The block cannot possibly contain matches — skip it.
     Skip,
 }
 
-/// Reusable per-block zone map.
 pub struct ZoneMap {
     min_key: Option<Vec<u8>>,
     max_key: Option<Vec<u8>>,
@@ -73,8 +30,6 @@ pub struct ZoneMap {
 }
 
 impl ZoneMap {
-    /// Create a zone map sized for `expected_rows`. The bloom is tuned to
-    /// the row estimate; HLL is fixed-size (~16 KB).
     pub fn with_capacity(expected_rows: usize) -> Self {
         Self {
             min_key: None,
@@ -86,12 +41,10 @@ impl ZoneMap {
         }
     }
 
-    /// Default: sized for 16 KiB table pages.
     pub fn new() -> Self {
         Self::with_capacity(128)
     }
 
-    /// Record a non-null value observation.
     pub fn observe(&mut self, key: &[u8]) {
         self.total_count = self.total_count.saturating_add(1);
         self.hll.add(key);
@@ -109,66 +62,51 @@ impl ZoneMap {
         }
     }
 
-    /// Record a null observation. Does not touch the bloom / HLL since
-    /// there is no key to hash.
     pub fn observe_null(&mut self) {
         self.total_count = self.total_count.saturating_add(1);
         self.null_count = self.null_count.saturating_add(1);
     }
 
-    /// Minimum observed key, if any.
     pub fn min(&self) -> Option<&[u8]> {
         self.min_key.as_deref()
     }
 
-    /// Maximum observed key, if any.
     pub fn max(&self) -> Option<&[u8]> {
         self.max_key.as_deref()
     }
 
-    /// Total rows observed (including nulls).
     pub fn total_count(&self) -> u64 {
         self.total_count
     }
 
-    /// Rows observed as null.
     pub fn null_count(&self) -> u64 {
         self.null_count
     }
 
-    /// Rows observed as non-null.
     pub fn non_null_count(&self) -> u64 {
         self.total_count.saturating_sub(self.null_count)
     }
 
-    /// Estimated distinct non-null values.
     pub fn distinct_estimate(&self) -> u64 {
         self.hll.count()
     }
 
-    /// Access the underlying bloom (for cross-structure helpers).
     pub fn bloom(&self) -> &BloomSegment {
         &self.bloom
     }
 
-    /// Decide whether to skip a block given a predicate.
-    ///
-    /// Safe by default: when uncertain, returns [`ZoneDecision::MustRead`].
     pub fn block_skip(&self, predicate: &ZonePredicate<'_>) -> ZoneDecision {
-        // Empty block → trivially skippable.
         if self.total_count == 0 {
             return ZoneDecision::Skip;
         }
 
         match predicate {
             ZonePredicate::Equals(key) => {
-                // Outside [min, max] window → skip.
                 if let (Some(min), Some(max)) = (self.min(), self.max()) {
                     if *key < min || *key > max {
                         return ZoneDecision::Skip;
                     }
                 }
-                // Bloom says definitely absent → skip.
                 if self.bloom.definitely_absent(key) {
                     return ZoneDecision::Skip;
                 }
@@ -204,8 +142,6 @@ impl ZoneMap {
         }
     }
 
-    /// Merge another zone map into this one (e.g. aggregating block-level
-    /// maps into a segment-level summary).
     pub fn union(&mut self, other: &ZoneMap) {
         self.total_count = self.total_count.saturating_add(other.total_count);
         self.null_count = self.null_count.saturating_add(other.null_count);
@@ -222,20 +158,15 @@ impl ZoneMap {
         }
 
         self.hll.merge(&other.hll);
-        // BloomSegment::union_inplace fails when sizes differ; in that case
-        // callers that care should rebuild the bloom. Zone-map union is a
-        // best-effort aggregate.
         let _ = self.bloom.union_inplace(&other.bloom);
     }
 
-    /// Reset to the empty state.
     pub fn clear(&mut self) {
         self.min_key = None;
         self.max_key = None;
         self.total_count = 0;
         self.null_count = 0;
         self.hll.clear();
-        // Bloom can't be selectively cleared; replace it.
         self.bloom = BloomSegment::with_capacity(128);
     }
 }
@@ -265,7 +196,7 @@ impl IndexBase for ZoneMap {
         IndexStats {
             entries: self.total_count as usize,
             distinct_keys: self.distinct_estimate() as usize,
-            approx_bytes: self.bloom.byte_size() + 16 * 1024, // HLL fixed
+            approx_bytes: self.bloom.byte_size() + 16 * 1024,
             kind: IndexKind::ZoneMap,
             has_bloom: true,
             index_correlation: 0.0,
@@ -312,12 +243,10 @@ mod tests {
         for i in 0..1000 {
             zm.observe(format!("user{i}").as_bytes());
         }
-        // Insert duplicates — should not inflate the estimate.
         for i in 0..1000 {
             zm.observe(format!("user{i}").as_bytes());
         }
         let est = zm.distinct_estimate();
-        // HLL is ~0.81% std error — give it slack.
         assert!(est > 900 && est < 1100, "estimate={est}");
     }
 
@@ -327,17 +256,14 @@ mod tests {
         zm.observe(b"mango");
         zm.observe(b"orange");
         zm.observe(b"peach");
-        // Below min → skip.
         assert_eq!(
             zm.block_skip(&ZonePredicate::Equals(b"apple")),
             ZoneDecision::Skip
         );
-        // Above max → skip.
         assert_eq!(
             zm.block_skip(&ZonePredicate::Equals(b"strawberry")),
             ZoneDecision::Skip
         );
-        // In range, inserted → must read.
         assert_eq!(
             zm.block_skip(&ZonePredicate::Equals(b"mango")),
             ZoneDecision::MustRead
@@ -349,12 +275,7 @@ mod tests {
         let mut zm = ZoneMap::with_capacity(1024);
         zm.observe(b"alpha");
         zm.observe(b"zulu");
-        // "needle" is inside [alpha, zulu] lexicographically, so range
-        // check alone can't skip — bloom must prove absence.
         let decision = zm.block_skip(&ZonePredicate::Equals(b"needle"));
-        // Bloom is probabilistic; it *usually* prunes an unseen key.
-        // Either outcome is safe, but must-read for an absent key is
-        // still correct behavior.
         assert!(matches!(
             decision,
             ZoneDecision::Skip | ZoneDecision::MustRead

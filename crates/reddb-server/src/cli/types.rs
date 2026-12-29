@@ -1,16 +1,14 @@
 use std::collections::HashMap;
 
-/// Value type for flag schema
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     Bool,
     String,
     Integer,
     Float,
-    Count, // -vvv => 3
+    Count,
 }
 
-/// Parsed flag value
 #[derive(Debug, Clone, PartialEq)]
 pub enum FlagValue {
     Bool(bool),
@@ -48,7 +46,6 @@ impl std::fmt::Display for FlagValue {
     }
 }
 
-/// Schema for a single flag/option
 #[derive(Debug, Clone)]
 pub struct FlagSchema {
     pub long: String,
@@ -122,7 +119,6 @@ impl FlagSchema {
     }
 }
 
-/// Resolved command path
 #[derive(Debug, Clone, Default)]
 pub struct CommandPath {
     pub domain: String,
@@ -147,7 +143,6 @@ impl CommandPath {
     }
 }
 
-/// Result of parsing a complete command line
 #[derive(Debug, Clone)]
 pub struct ParsedCommand {
     pub path: CommandPath,
@@ -180,7 +175,6 @@ impl ParsedCommand {
     }
 }
 
-/// Global flags that apply to all RedDB commands
 pub fn global_flags() -> Vec<FlagSchema> {
     vec![
         FlagSchema::boolean("json")
@@ -312,7 +306,7 @@ mod tests {
         cmd.flags.insert("verbose".into(), FlagValue::Bool(true));
 
         assert_eq!(cmd.get_flag("output"), Some("json"));
-        assert_eq!(cmd.get_flag("verbose"), None); // not a Str variant
+        assert_eq!(cmd.get_flag("verbose"), None);
         assert_eq!(cmd.get_flag("missing"), None);
     }
 

@@ -1,11 +1,3 @@
-//! Tenant-table registry and rehydration.
-//!
-//! Extracted verbatim from `impl_core.rs` (impl_core slice 9/10, issue #1630).
-//! Houses tenant-table rehydration (`rehydrate_tenant_tables`,
-//! `rehydrate_materialized_view_descriptors`, `rehydrate_declared_column_schemas`),
-//! registration (`register_tenant_table`, `ensure_tenant_index`, `drop_tenant_index`,
-//! `tenant_column`, `unregister_tenant_table`), and planner-stat maintenance
-//! (`refresh_table_planner_stats`, `note_table_write`).
 use super::*;
 
 impl RedDBRuntime {
@@ -37,7 +29,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    // Keep the independent gate even after the last policy is revoked.
     pub(super) fn require_application_rls_policy(&self, table: &str) -> RedDBResult<()> {
         self.db().store().try_set_config_tree(
             &format!("rls.required.{table}"),
@@ -47,7 +38,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Restore access boundaries before serving requests, including cold config rows.
     pub(crate) fn rehydrate_tenant_tables(&self) -> RedDBResult<()> {
         use reddb_types::Value;
 
@@ -128,19 +118,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Replay every persisted `MaterializedViewDescriptor` from the
-    /// `red.materialized_view.definitions` system collection (issue #593
-    /// slice 9a). For each descriptor, re-parse the original SQL,
-    /// extract the `QueryExpr::CreateView` it produced, and populate
-    /// the in-memory registries (`inner.views` and
-    /// `inner.materialized_views`) directly — no write paths run, so
-    /// rehydrate does not re-persist what it just read.
-    ///
-    /// The regular views come after them, from their own place.
-    ///
-    /// Malformed rows (missing `name`/`source_sql`, parse errors) are
-    /// skipped with a `SchemaCorruption` operator event so a single
-    /// bad entry does not block startup.
     pub(crate) fn rehydrate_materialized_view_descriptors(&self) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let descriptors = crate::runtime::continuous_materialized_view::load_all(store.as_ref())?;
@@ -159,19 +136,14 @@ impl RedDBRuntime {
             }
         }
         self.load_saved_views();
-        // A rehydrated view shape may differ from any plans the cache
-        // bootstrapped before this method ran — flush to be safe.
         self.invalidate_plan_cache();
         Ok(())
     }
 
-    /// Put a stored view definition in the in-memory registries. One that
-    /// cannot be used is a `Query` error.
     pub(super) fn load_materialized_view(
         &self,
         descriptor: &crate::runtime::continuous_materialized_view::MaterializedViewDescriptor,
     ) -> RedDBResult<()> {
-        // One with an unknown function from an earlier version still loads.
         let (parsed, _) =
             reddb_rql::parser::parse_stored(&descriptor.source_sql).map_err(|err| {
                 RedDBError::Query(format!(
@@ -185,13 +157,11 @@ impl RedDBRuntime {
                 descriptor.name
             )));
         };
-        // Populate in-memory view registry.
         let view_name = create.name.clone();
         self.inner
             .views
             .write()
             .insert(view_name.clone(), Arc::new(create));
-        // Materialized cache slot (data empty until next REFRESH).
         use crate::storage::cache::result::{MaterializedViewDef, RefreshPolicy};
         let refresh = match descriptor.refresh_every_ms {
             Some(ms) => RefreshPolicy::Periodic(std::time::Duration::from_millis(ms)),
@@ -228,7 +198,6 @@ impl RedDBRuntime {
             manager.set_column_schema_if_empty(columns.clone());
             let unnamed = manager.name_positional_rows(&columns);
             if unnamed > 0 {
-                // Printed: this runs before the server has set up its log.
                 eprintln!(
                     "warning: {unnamed} rows of {} from an old version have no column names and \
                      stay without them, so queries can miss them or read the wrong column; check \
@@ -240,10 +209,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Register a table as tenant-scoped (Phase 2.5.4). Installs the
-    /// in-memory column mapping, the implicit RLS policy, and enables
-    /// row-level security on the table. Idempotent — re-registering
-    /// the same `(table, column)` replaces the prior auto-policy.
     pub fn register_tenant_table(&self, table: &str, column: &str) {
         self.install_tenant_policy(table, column);
         self.ensure_tenant_index(table, column);
@@ -257,11 +222,6 @@ impl RedDBRuntime {
             .write()
             .insert(table.to_string(), column.clone());
 
-        // Build the policy: col = CURRENT_TENANT()
-        // Uses CompareExpr so the comparison happens at runtime against
-        // the thread-local tenant value read by the CURRENT_TENANT
-        // scalar. Spans are synthetic — there's no source location for
-        // an auto-generated policy.
         let lhs = Expr::Column {
             field: FieldRef::TableColumn {
                 table: table.to_string(),
@@ -284,19 +244,12 @@ impl RedDBRuntime {
             source_sql: None,
             name: "__tenant_iso".to_string(),
             table: table.to_string(),
-            action: None, // None = ALL actions (SELECT/INSERT/UPDATE/DELETE)
-            role: None,   // None = every role
+            action: None,
+            role: None,
             using: Box::new(policy_filter),
-            // Auto-tenancy defaults to Table targets. Collections of
-            // other kinds (graph / vector / queue / timeseries) that
-            // opt in via `ALTER ... ENABLE TENANCY` should use the
-            // matching kind — but for now we keep the auto-policy
-            // kind-agnostic so the evaluator can apply it to any
-            // entity living in the collection.
             target_kind: reddb_rql::ast::PolicyTargetKind::Table,
         };
 
-        // Replace any prior auto-policy for this table (column rename).
         self.inner.rls_policies.write().insert(
             (table.to_string(), "__tenant_iso".to_string()),
             Arc::new(policy),
@@ -310,13 +263,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Auto-create the hash index that backs the tenant-iso RLS predicate.
-    /// Skipped when:
-    ///   * the column is dotted (nested path — flat secondary indices
-    ///     don't cover those today; RLS still works via the policy)
-    ///   * `__tenant_idx_{table}` already exists (idempotent on rehydrate)
-    ///   * the user already registered an index whose first column matches
-    ///     (avoids redundant duplicates of a user-defined composite)
     pub(crate) fn ensure_tenant_index(&self, table: &str, column: &str) {
         if column.contains('.') {
             return;
@@ -404,11 +350,6 @@ impl RedDBRuntime {
         self.invalidate_plan_cache();
     }
 
-    /// Auto-create a unique hash index backing a table's declared `PRIMARY KEY`.
-    /// Skipped when:
-    ///   * `pk_columns` is empty or contains dotted nested paths
-    ///   * `__pk_idx_{table}` already exists (idempotent on rehydrate)
-    ///   * an existing hash/btree index already covers the exact same column set
     pub(crate) fn ensure_primary_key_index(&self, table: &str, pk_columns: &[String]) {
         self.ensure_primary_key_index_inner(table, pk_columns, true);
     }
@@ -475,8 +416,6 @@ impl RedDBRuntime {
                 table,
                 &columns,
                 super::index_store::IndexMethodKind::Hash,
-                // HASH postings retain superseded committed MVCC versions;
-                // snapshot-aware runtime admission enforces logical UNIQUE.
                 false,
                 &entity_fields,
             )
@@ -501,8 +440,6 @@ impl RedDBRuntime {
         self.invalidate_plan_cache();
     }
 
-    /// Rehydrate auto-generated primary-key unique indexes for declared tables
-    /// on runtime open.
     pub(crate) fn rehydrate_primary_key_indexes(&self) {
         let contracts = self.inner.db.snapshot().collection_contracts();
         for contract in contracts {
@@ -519,8 +456,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Drop the auto-generated tenant index, if one exists. Called from
-    /// `unregister_tenant_table` so DISABLE TENANCY / DROP TABLE clean up.
     pub(super) fn drop_tenant_index(&self, table: &str) {
         let topology_lock = self.inner.index_store.collection_topology_lock(table);
         let _topology_guard = topology_lock.write();
@@ -528,16 +463,10 @@ impl RedDBRuntime {
         self.inner.index_store.drop_index(&index_name, table);
     }
 
-    /// Retrieve the tenant column for a table, if any (Phase 2.5.4).
-    /// Used by the INSERT auto-fill path to know which column to
-    /// populate with `current_tenant()` when the user didn't name it.
     pub fn tenant_column(&self, table: &str) -> Option<String> {
         self.inner.tenant_tables.read().get(table).cloned()
     }
 
-    /// Remove a table's tenant registration (Phase 2.5.4). Called by
-    /// DROP TABLE / ALTER TABLE DISABLE TENANCY. Removes the auto-policy
-    /// but leaves any user-installed explicit policies intact.
     pub fn unregister_tenant_table(&self, table: &str) {
         self.inner.tenant_tables.write().remove(table);
         self.inner
@@ -545,7 +474,6 @@ impl RedDBRuntime {
             .write()
             .remove(&(table.to_string(), "__tenant_iso".to_string()));
         self.drop_tenant_index(table);
-        // Only clear RLS enablement if no other policies remain.
         let has_other_policies = self
             .inner
             .rls_policies
@@ -562,10 +490,6 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn refresh_table_planner_stats(&self, table: &str) {
-        // Never analyze `red.query.stats_catalog` or `red.cache.blob_l2`:
-        // `stats_catalog` writes advance the result-cache epoch marker inside
-        // `red.cache.blob_l2`, so analyzing either internal table creates an
-        // infinite self-referential stats <-> epoch loop on every VACUUM FULL.
         if table == crate::storage::query::planner::stats_catalog::STATS_COLLECTION
             || table == crate::storage::cache::blob::INTERNAL_L2_COLLECTION
         {
@@ -584,7 +508,6 @@ impl RedDBRuntime {
                 store.as_ref(),
                 table,
             ),
-            // The older statistics are better than those of a part of the rows.
             Err(error) => tracing::warn!(%error, table, "table statistics are not refreshed"),
         }
         self.invalidate_plan_cache();
@@ -596,10 +519,6 @@ impl RedDBRuntime {
 
     pub(super) fn note_table_write_with_ranges(&self, table: &str, native_row_update: bool) {
         super::row_reservation::statement_has_changed();
-        // Skip the write lock when the table is already marked
-        // dirty. With single-row UPDATEs in a loop this used to
-        // grab the planner_dirty_tables write lock N times even
-        // though the first call already flipped the flag.
         let already_dirty = self.inner.planner_dirty_tables.read().contains(table);
         if !already_dirty {
             self.inner

@@ -1269,7 +1269,6 @@ fn correlated_delete_checks_inner_read_and_outer_delete_policies() {
     assert_eq!(ids, [2, 3, 4].map(|id| Some(Value::Integer(id))));
 }
 
-/// `acct` has ids 1 to 4 and one NULL; `row_no` names each row.
 fn runtime_for_where_subqueries() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
@@ -1306,7 +1305,6 @@ fn integers(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec<i64> {
 
 #[test]
 fn select_update_and_delete_pick_the_same_rows_for_a_where_subquery() {
-    // NOTHING stands for a subquery without rows.
     const CASES: &[(&str, &[i64])] = &[
         ("id IN (SELECT a_id FROM paid)", &[1, 3]),
         ("id NOT IN (SELECT a_id FROM paid)", &[2, 4]),
@@ -1404,7 +1402,6 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
         .expect("update with parameters");
     assert_eq!(changed(&runtime, 3), [3]);
 
-    // The subquery reads the table before this statement changes it.
     runtime
         .execute_query("UPDATE acct SET id = id + 1 WHERE id = (SELECT MAX(id) FROM acct)")
         .expect("update that reads its own table");
@@ -1436,8 +1433,6 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
     );
 }
 
-/// `'007'` used to become 7 in a select list, and `2.0` became 2 (B-460), so an
-/// UPDATE and an upsert chose the wrong rows.
 #[test]
 fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -1451,7 +1446,6 @@ fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
     ] {
         run(sql);
     }
-    // The rows that the last statement changed.
     let changed = || {
         let rows = integers(
             &runtime,
@@ -1543,7 +1537,6 @@ fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
         assert_eq!(changed(), expected, "ON CONFLICT {predicate}");
     }
 
-    // The same statement again, with another value each time.
     for (sql, value, expected) in [
         (
             "@code IN (SELECT $1 FROM src)",
@@ -1568,8 +1561,6 @@ fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
     }
 }
 
-/// What a select list, GROUP BY, HAVING and ORDER BY make of a constant is what
-/// they make of the same value in a column (B-460).
 #[test]
 fn a_constant_keeps_its_type_wherever_a_select_list_uses_it() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -1655,7 +1646,6 @@ fn a_constant_keeps_its_type_wherever_a_select_list_uses_it() {
         }
     }
 
-    // A column without a name keeps the one it had.
     for (sql, name) in [
         ("SELECT '007' FROM t", "LIT:007"),
         ("SELECT '' FROM t", "LIT:"),
@@ -1669,7 +1659,6 @@ fn a_constant_keeps_its_type_wherever_a_select_list_uses_it() {
         assert_eq!(run(sql).columns, [name], "{sql}");
     }
 
-    // A constant without a name in a JOIN was NULL.
     run("INSERT INTO copied (id, code) SELECT a.id, '007' FROM t a JOIN t b ON a.id = b.id");
     run("INSERT INTO copied (id, code) SELECT id, '007' FROM t");
     let codes: Vec<_> = run("SELECT code FROM copied").records;
@@ -1679,7 +1668,6 @@ fn a_constant_keeps_its_type_wherever_a_select_list_uses_it() {
     }
 }
 
-/// The sort ignores a window function, so LIMIT picks the wrong row (B-464).
 #[test]
 fn update_refuses_a_where_subquery_that_sorts_by_a_window_function() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -1733,8 +1721,6 @@ fn update_refuses_a_where_subquery_that_sorts_by_a_window_function() {
     }
 }
 
-/// The sort takes `deep.n` for the column `n` of a table `deep`, so LIMIT picks
-/// a wrong document.
 #[test]
 fn update_refuses_a_where_subquery_that_sorts_by_a_field_without_its_table() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -1743,7 +1729,6 @@ fn update_refuses_a_where_subquery_that_sorts_by_a_field_without_its_table() {
     run("CREATE TABLE plain (id INT, m INT, deep JSON, n INT)");
     run("CREATE TABLE goal (row_no INT, hits INT)");
     run("CREATE UNIQUE INDEX goal_row ON goal (row_no)");
-    // A field `n` outside `deep` has the opposite order.
     for (id, n, other) in [(1, 30, 10), (2, 10, 30), (3, 20, 20)] {
         let deep = format!(r#"{{"n": {n}, "a": {{"b": {n}}}}}"#);
         run(&format!(
@@ -1768,7 +1753,6 @@ fn update_refuses_a_where_subquery_that_sorts_by_a_field_without_its_table() {
         ]
     };
     for source in ["docs", "plain"] {
-        // What the error advises instead.
         for (select, advice) in [
             ("SELECT id FROM docs ORDER BY deep.n LIMIT 1", "docs.deep.n"),
             ("SELECT d.id FROM docs d ORDER BY deep.n LIMIT 1", "d.deep.n"),
@@ -1826,7 +1810,6 @@ fn update_refuses_a_where_subquery_that_sorts_by_a_field_without_its_table() {
             "{error}"
         );
         assert_eq!(changed(), [0i64; 0]);
-        // A table of the write is known, and SELECT and DELETE stay as they are.
         let outer = format!("UPDATE goal SET hits = 1 WHERE row_no IN (SELECT id FROM {source} ORDER BY goal.row_no LIMIT 1)");
         let error = runtime.execute_query(&outer).expect_err(&outer).to_string();
         assert!(error.contains("correlated"), "{error}");
@@ -1927,8 +1910,6 @@ fn joined_expressions_read_nested_fields_from_the_qualified_side() {
     }
 }
 
-/// For `deep.n` or `D.n` a JOIN finds no value, or takes the column `n`, so NOT
-/// IN and IS NULL accept every row.
 #[test]
 fn update_refuses_a_join_in_a_subquery_that_misses_the_exact_table_of_a_field() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -1966,7 +1947,6 @@ fn update_refuses_a_join_in_a_subquery_that_misses_the_exact_table_of_a_field() 
     };
     let joined = "SELECT d.id FROM docs d JOIN s ON s.ref = d.id";
     for source in ["docs", "plain"] {
-        // What the error advises instead.
         for (select, advice) in [
             (
                 format!("{joined} WHERE deep.n NOT IN (30, 20)"),
@@ -2023,7 +2003,6 @@ fn update_refuses_a_join_in_a_subquery_that_misses_the_exact_table_of_a_field() 
                 "SELECT deep.n + 0 FROM docs d JOIN s ON s.ref = d.id".to_string(),
                 "<table>.deep.n",
             ),
-            // Another case than in FROM.
             (format!("{joined} WHERE D.m NOT IN (30, 20)"), "d.m"),
             (format!("{joined} WHERE D.deep.n IS NULL"), "d.deep.n"),
             (format!("{joined} WHERE S.n NOT IN (30, 20)"), "s.n"),
@@ -2070,8 +2049,6 @@ fn update_refuses_a_join_in_a_subquery_that_misses_the_exact_table_of_a_field() 
                 run("UPDATE goal SET hits = 0");
             }
         }
-        // The table of the write is known inside EXISTS, and SELECT and DELETE
-        // stay as they are.
         let exists = format!("UPDATE goal SET hits = 1 WHERE EXISTS (SELECT 1 FROM {source} d JOIN s ON s.ref = d.id WHERE d.id = goal.row_no AND d.deep.n = 10)");
         if let Err(error) = runtime.execute_query(&exists) {
             assert!(!error.to_string().contains("as in FROM"), "{error}");
@@ -2083,7 +2060,6 @@ fn update_refuses_a_join_in_a_subquery_that_misses_the_exact_table_of_a_field() 
     }
 }
 
-/// A subquery reads the current rows, whatever its AS OF says.
 #[test]
 fn update_refuses_as_of_in_a_subquery() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -2114,7 +2090,6 @@ fn update_refuses_as_of_in_a_subquery() {
         assert!(error.contains(reason), "{sql}: {error}");
         assert_eq!(changed(), [0i64; 0], "{sql}");
     };
-    // ROW is the row number of the row that the statement would change.
     let statements = |predicate: &str| {
         [
             format!("UPDATE goal SET hits = 1 WHERE {}", predicate.replace("ROW", "row_no")),
@@ -2161,7 +2136,6 @@ fn update_refuses_as_of_in_a_subquery() {
             "AS OF works only in a SELECT",
         );
     }
-    // Without AS OF a subquery still works, also with names that look like one.
     for predicate in [
         "ROW IN (SELECT id FROM past WHERE id = 2)",
         "ROW = (SELECT id FROM past WHERE id = 2)",
@@ -2177,8 +2151,6 @@ fn update_refuses_as_of_in_a_subquery() {
     }
 }
 
-/// A SELECT over a view used only some of its own clauses (B-350). A LEFT JOIN
-/// that looks for rows without a match then accepted every row.
 #[test]
 fn a_write_reads_a_view_in_a_where_subquery() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -2253,7 +2225,6 @@ fn not_in_an_empty_subquery_fails_before_any_row_changes() {
     }
 }
 
-/// `FROM compat_l b` leaves the name `compat_l` to the statement around it.
 #[test]
 fn a_subquery_with_an_alias_for_the_table_of_the_outer_row() {
     let runtime = runtime_with_rows();
@@ -2336,7 +2307,6 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
         [1, 2, 3, 4, 5]
     );
 
-    // A qualified name, an output column and a row field are not the outer row's.
     const ALLOWED: &[(&str, &[i64])] = &[
         ("SELECT a_id FROM paid WHERE paid.plan IS NULL", &[1, 3]),
         (
@@ -2353,7 +2323,6 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
         assert_eq!(integers(&runtime, &sql, "row_no"), *expected, "{sql}");
     }
 
-    // Neither is a field that the inner rows have without declaring it.
     for sql in [
         "CREATE DOCUMENT notes",
         "ALTER TABLE notes ADD COLUMN email TEXT",
@@ -2487,7 +2456,6 @@ fn where_subqueries_need_read_permission_on_the_inner_table() {
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
             .expect("attach policy");
     }
-    // Otherwise the role alone lets both users read every table.
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
 

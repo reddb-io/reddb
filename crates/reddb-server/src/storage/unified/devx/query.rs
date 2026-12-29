@@ -1,7 +1,3 @@
-//! Query Builder and Query Types
-//!
-//! Fluent query API for multi-modal queries across tables, graphs, and vectors.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -10,11 +6,6 @@ use super::error::DevXError;
 use super::helpers::cosine_similarity;
 use reddb_types::Value;
 
-// ============================================================================
-// Query Builder
-// ============================================================================
-
-/// Fluent query builder for multi-modal queries
 pub struct QueryBuilder {
     store: Arc<UnifiedStore>,
     collections: Option<Vec<String>>,
@@ -22,7 +13,7 @@ pub struct QueryBuilder {
     similarity_threshold: f32,
     property_filters: Vec<(String, PropertyFilter)>,
     metadata_filters: Vec<(String, MetadataFilter)>,
-    expand_edges: Vec<(String, u32)>, // (edge_label, depth)
+    expand_edges: Vec<(String, u32)>,
     limit: usize,
     offset: usize,
 }
@@ -42,13 +33,11 @@ impl QueryBuilder {
         }
     }
 
-    /// Search in specific collections
     pub fn collection(mut self, name: impl Into<String>) -> Self {
         self.collections.get_or_insert(Vec::new()).push(name.into());
         self
     }
 
-    /// Search in multiple collections
     pub fn collections(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let cols = self.collections.get_or_insert(Vec::new());
         for name in names {
@@ -57,35 +46,30 @@ impl QueryBuilder {
         self
     }
 
-    /// Vector similarity search
     pub fn similar_to(mut self, vector: Vec<f32>, threshold: f32) -> Self {
         self.vector_query = Some(vector);
         self.similarity_threshold = threshold;
         self
     }
 
-    /// Filter by property value (equality)
     pub fn where_prop(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.property_filters
             .push((key.into(), PropertyFilter::Eq(value.into())));
         self
     }
 
-    /// Filter by property (greater than)
     pub fn where_prop_gt(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.property_filters
             .push((key.into(), PropertyFilter::Gt(value.into())));
         self
     }
 
-    /// Filter by property (less than)
     pub fn where_prop_lt(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.property_filters
             .push((key.into(), PropertyFilter::Lt(value.into())));
         self
     }
 
-    /// Filter by property (contains text)
     pub fn where_prop_contains(
         mut self,
         key: impl Into<String>,
@@ -96,32 +80,27 @@ impl QueryBuilder {
         self
     }
 
-    /// Filter by metadata
     pub fn where_meta(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata_filters
             .push((key.into(), MetadataFilter::Eq(value.into())));
         self
     }
 
-    /// Expand through edges
     pub fn expand(mut self, edge_label: impl Into<String>, depth: u32) -> Self {
         self.expand_edges.push((edge_label.into(), depth));
         self
     }
 
-    /// Set result limit
     pub fn limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
     }
 
-    /// Set offset for pagination
     pub fn offset(mut self, offset: usize) -> Self {
         self.offset = offset;
         self
     }
 
-    /// Execute the query
     pub fn execute(mut self) -> Result<QueryResult, DevXError> {
         let mut results = Vec::new();
 
@@ -142,7 +121,6 @@ impl QueryBuilder {
                 let mut score = 0.0f32;
                 let mut include = true;
 
-                // Vector similarity
                 if let Some(ref query_vec) = self.vector_query {
                     let sim = match &entity.data {
                         EntityData::Vector(v) => cosine_similarity(query_vec, &v.dense),
@@ -160,7 +138,6 @@ impl QueryBuilder {
                     }
                 }
 
-                // Property filters
                 if include {
                     let props = self.extract_properties(&entity);
                     for (key, filter) in &self.property_filters {
@@ -182,14 +159,12 @@ impl QueryBuilder {
             }
         }
 
-        // Sort by score
         results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        // Expand edges
         if !self.expand_edges.is_empty() {
             for item in &mut results {
                 for (edge_label, depth) in &self.expand_edges {
@@ -199,7 +174,6 @@ impl QueryBuilder {
             }
         }
 
-        // Apply pagination
         let total = results.len();
         let results: Vec<_> = results
             .into_iter()
@@ -236,10 +210,9 @@ impl QueryBuilder {
 
         for (target_id, _ref_type, collection) in refs {
             if let Some(entity) = self.store.get(&collection, target_id) {
-                // Check if edge matches label
                 let matches = match &entity.kind {
                     EntityKind::GraphEdge(ref edge) => edge.label == edge_label,
-                    _ => true, // Include non-edge entities
+                    _ => true,
                 };
 
                 if matches {
@@ -249,7 +222,6 @@ impl QueryBuilder {
                         depth,
                     });
 
-                    // Recursively expand
                     if depth > 1 {
                         let sub_expanded = self.expand_entity(target_id, edge_label, depth - 1);
                         expanded.extend(sub_expanded);
@@ -262,11 +234,6 @@ impl QueryBuilder {
     }
 }
 
-// ============================================================================
-// Filter Types
-// ============================================================================
-
-/// Property filter operations
 #[derive(Debug, Clone)]
 pub enum PropertyFilter {
     Eq(Value),
@@ -295,17 +262,11 @@ impl PropertyFilter {
     }
 }
 
-/// Metadata filter operations
 #[derive(Debug, Clone)]
 pub enum MetadataFilter {
     Eq(MetadataValue),
 }
 
-// ============================================================================
-// Result Types
-// ============================================================================
-
-/// Query result container
 #[derive(Debug)]
 pub struct QueryResult {
     pub items: Vec<QueryResultItem>,
@@ -324,7 +285,6 @@ impl QueryResult {
     }
 }
 
-/// Single item in query results
 #[derive(Debug)]
 pub struct QueryResultItem {
     pub entity: UnifiedEntity,
@@ -333,7 +293,6 @@ pub struct QueryResultItem {
     pub expanded: Vec<ExpandedEntity>,
 }
 
-/// Expanded entity from graph traversal
 #[derive(Debug)]
 pub struct ExpandedEntity {
     pub entity: UnifiedEntity,

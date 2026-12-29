@@ -1,12 +1,3 @@
-//! Plain timeseries ingest benchmark (#1810).
-//!
-//! Run:
-//!   cargo bench -p reddb-io-server --bench timeseries_ingest_bench
-//!
-//! The two scenarios run in the same Criterion group so native
-//! timeseries chunk-routing throughput is measured against a local
-//! row-table insert baseline in one bench run.
-
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use std::hint::black_box;

@@ -66,10 +66,6 @@ mod tests {
             .all(|command| command.output_shape.is_declared()));
     }
 
-    /// Every route that changes one collection. One that changes its definition
-    /// asks for the same rights as the statement, which knows the tables of
-    /// other tenants (`tests/administrator_work.rs` calls each of them). A new
-    /// route belongs in one of the two lists.
     #[test]
     fn every_route_that_changes_a_collection_is_known() {
         const DEFINITION: &[&str] = &[
@@ -134,9 +130,6 @@ mod tests {
         assert_eq!(found, known);
     }
 
-    /// The only commands served outside buffered dispatch: `try_route_streaming`
-    /// writes their responses directly and returns before
-    /// `route_discovered_buffered` runs, so they carry no buffered handler.
     const STREAMING_SERVED_COMMANDS: &[&str] = &["streams.input", "streams.query.output"];
 
     #[test]
@@ -196,8 +189,6 @@ mod tests {
             );
         }
 
-        // The global `/ec/status` exact route still wins over the dynamic
-        // `/ec/:collection/:field/status` pattern.
         let global = catalog.find(RouteMethod::Get, "/ec/status").unwrap();
         assert_eq!(global.spec.id, "ops.ec.status");
     }
@@ -244,8 +235,6 @@ mod tests {
     fn discovered_collection_dynamic_routes_do_not_shadow_each_other() {
         let catalog = build_discovered_route_catalog().unwrap();
 
-        // The bare `DELETE /collections/:collection` DDL arm must not swallow
-        // the more-specific entity / tree delete patterns.
         let bare = catalog
             .find(RouteMethod::Delete, "/collections/orders")
             .expect("bare collection drop resolves");
@@ -278,12 +267,9 @@ mod tests {
         assert_eq!(tree_node.spec.id, "collections.trees.nodes.delete");
         assert_eq!(tree_node.params.get("node").map(String::as_str), Some("3"));
 
-        // The exact `/collections` listing arm wins over any dynamic
-        // `/collections/:collection` pattern.
         let list = catalog.find(RouteMethod::Get, "/collections").unwrap();
         assert_eq!(list.spec.id, "collections.list");
 
-        // Per-collection action arms remain distinct from the bulk variants.
         let documents = catalog
             .find(RouteMethod::Post, "/collections/orders/documents")
             .expect("documents create resolves");

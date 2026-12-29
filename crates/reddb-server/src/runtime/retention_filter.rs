@@ -1,36 +1,7 @@
-//! Issue #580 — DeclarativeRetention slice 1.
-//!
-//! Lazy-on-scan retention filter. When a collection carries a
-//! `retention_duration_ms` policy on its `CollectionContract`, reads
-//! drop rows whose timestamp-column value is older than `now -
-//! retention_duration_ms` before they leave the runtime. The slice
-//! never physically drops rows — `UNSET RETENTION` immediately
-//! re-exposes the previously-hidden rows.
-//!
-//! The filter is intentionally a post-step on the assembled
-//! `Vec<UnifiedRecord>` rather than a per-entity predicate hooked
-//! into every scan path: there are 12+ early-return sites in
-//! `query_exec::table` and centralising the gate at the single
-//! `execute_runtime_table_query` chokepoint keeps the slice
-//! surgical. Records whose projection elided the timestamp column
-//! pass through unchanged — that is a documented limitation of
-//! slice 1; the demoable `SELECT * FROM events` path keeps the
-//! auto `created_at` / `updated_at` system columns and is fully
-//! covered.
-//!
-//! Column resolution order:
-//!   1. `WITH timestamps = true` → `created_at` (unix-ms). A row that does
-//!      not store the column, such as an event in a stream, shows the time
-//!      of its envelope instead, in unix seconds.
-//!   2. First declared column with a temporal `data_type`
-//!      (`TIMESTAMP`, `TIMESTAMPMS`, `DATETIME`, `DATE`).
-
 use crate::physical::CollectionContract;
 use crate::storage::query::unified::UnifiedRecord;
 use reddb_types::Value;
 
-/// Drop expired rows from `records` in-place based on the
-/// collection contract's retention policy.
 pub(crate) fn apply(records: &mut Vec<UnifiedRecord>, contract: Option<&CollectionContract>) {
     if let Some(retained) = retained_rows(contract) {
         records.retain(retained);
@@ -49,21 +20,15 @@ pub(super) fn retained_rows(
     let now_ms = current_unix_ms();
     let cutoff = now_ms.saturating_sub(retention_ms as u128);
 
-    Some(move |record: &UnifiedRecord| {
-        // Records that don't carry the timestamp column (e.g.
-        // because the SELECT projection elided it) are left in
-        // place — slice 1 is intentionally permissive here.
-        match record.get(&ts_column) {
-            Some(value) => envelope_as_unix_ms(&ts_column, value)
-                .or_else(|| value_as_unix_ms(value))
-                .map(|ts| (ts as u128) >= cutoff)
-                .unwrap_or(true),
-            None => true,
-        }
+    Some(move |record: &UnifiedRecord| match record.get(&ts_column) {
+        Some(value) => envelope_as_unix_ms(&ts_column, value)
+            .or_else(|| value_as_unix_ms(value))
+            .map(|ts| (ts as u128) >= cutoff)
+            .unwrap_or(true),
+        None => true,
     })
 }
 
-/// Apply the explicit policy to the source row before projection and aggregation.
 pub(crate) fn explicit_policy_expired(
     contract: &CollectionContract,
     entity: &crate::storage::UnifiedEntity,
@@ -86,12 +51,9 @@ pub(crate) fn explicit_policy_expired(
             Value::Date(days) => Some(i128::from(*days) * 86_400_000),
             _ => None,
         });
-    // An older row may predate the addition of the NOT NULL column.
-    // An absent value does not provide evidence that it is safe to delete.
     timestamp.is_some_and(|ts| ts + i128::from(retention_ms) <= i128::from(now_ms))
 }
 
-/// Resolve which column carries the row's timestamp for retention.
 pub(crate) fn resolve_timestamp_column(contract: &CollectionContract) -> Option<String> {
     if let Some(column) = &contract.retention_column {
         return Some(column.clone());
@@ -113,10 +75,6 @@ fn is_temporal_data_type(data_type: &str) -> bool {
     )
 }
 
-/// The time of the entity envelope, which is in seconds. The engine writes
-/// both this and a stored automatic timestamp as `UnsignedInteger`; the stored
-/// one is in milliseconds and never this small. Like the sweeper, use the end
-/// of the second, so that a row is not hidden before it can be deleted.
 fn envelope_as_unix_ms(column: &str, value: &Value) -> Option<i64> {
     const FIRST_STORED_MS: u64 = 100_000_000_000;
     match value {
@@ -132,10 +90,6 @@ fn envelope_as_unix_ms(column: &str, value: &Value) -> Option<i64> {
 fn value_as_unix_ms(value: &Value) -> Option<i64> {
     match value {
         Value::TimestampMs(v) => Some(*v),
-        // `Value::Timestamp` is seconds since epoch on this engine —
-        // multiply up so the comparison is in the same unit as the
-        // policy duration. Saturating because pre-1970 timestamps
-        // would otherwise wrap.
         Value::Timestamp(v) => Some(v.saturating_mul(1_000)),
         Value::BigInt(v) => Some(*v),
         Value::UnsignedInteger(v) => i64::try_from(*v).ok(),
@@ -208,7 +162,6 @@ mod tests {
             runtime.execute_query(&sql).unwrap();
         }
         runtime.sweep_retention_tick_at(1024, event + 1_500);
-        // Read without the logical filter to verify the physical deletion.
         runtime
             .execute_query("ALTER COLLECTION deadlines UNSET RETENTION")
             .unwrap();
@@ -283,7 +236,6 @@ mod tests {
         assert_eq!(rows("SELECT page FROM clicks WHERE page = 'a'"), 1);
         assert_eq!(rows("SELECT page FROM clicks ORDER BY page"), 2);
 
-        // They still expire: the sweeper deletes them once they are too old.
         let later = super::current_unix_ms() as u64 + 8 * 86_400_000;
         runtime.sweep_retention_tick_at(64, later);
         runtime
@@ -340,7 +292,7 @@ mod tests {
             session_key: None,
             session_gap_ms: None,
             retention_duration_ms: Some(60_000),
-            retention_column: None, // 1 minute
+            retention_column: None,
             analytical_storage: None,
 
             ai_policy: None,
@@ -357,8 +309,8 @@ mod tests {
         let contract = base_contract();
         let now = current_unix_ms() as i64;
         let mut records = vec![
-            record_with_created_at(now - 10_000),  // fresh
-            record_with_created_at(now - 120_000), // expired
+            record_with_created_at(now - 10_000),
+            record_with_created_at(now - 120_000),
         ];
         apply(&mut records, Some(&contract));
         assert_eq!(records.len(), 1, "exactly the fresh row should survive");
@@ -375,9 +327,6 @@ mod tests {
 
     #[test]
     fn missing_column_does_not_filter() {
-        // Custom timestamp column declared, but the projected record
-        // has no such field — slice 1 leaves it alone rather than
-        // hiding the row.
         let mut contract = base_contract();
         contract.timestamps_enabled = false;
         contract.declared_columns.push(DeclaredColumnContract {

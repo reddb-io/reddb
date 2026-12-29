@@ -1,23 +1,14 @@
-//! The names a statement may call as a function.
-
 use crate::sql_lowering;
 use reddb_types::DataType;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-/// How a function answers the same call a second time, for the same caller and
-/// while no table that the statement names has changed.
 #[derive(Clone, Copy, PartialEq)]
 enum Again {
-    /// With the same value, so one answer can serve two callers.
     Same,
-    /// Maybe with another one: it makes a new value, reads the clock or a state
-    /// of its own, or changes something.
     Anew,
 }
 
-/// Functions outside the signature catalog: aggregates, functions that need
-/// the database or the session, and internal names.
 const UNCATALOGED: &[(&str, Again)] = {
     use Again::{Anew, Same};
     &[
@@ -83,8 +74,6 @@ const UNCATALOGED: &[(&str, Again)] = {
     ]
 };
 
-/// Functions that the catalog calls volatile because of the planner. For one
-/// caller and the same arguments they have one answer.
 const SAME_FOR_A_CALLER: &[&str] = &[
     "CURRENT_ROLE",
     "CURRENT_TENANT",
@@ -93,9 +82,6 @@ const SAME_FOR_A_CALLER: &[&str] = &[
     "VERIFY_PASSWORD",
 ];
 
-/// Names with a meaning in one place only: `= ANY(…)`, `= SOME(…)`,
-/// `ARRAY(SELECT json_array_elements_text(…))`, `SELECT FREQ(…)` of a sketch,
-/// and `PASSWORD('…')` and `SECRET('…')` as a stored value.
 const BOUND_TO_A_PLACE: &[&str] = &[
     "ANY",
     "SOME",
@@ -105,7 +91,6 @@ const BOUND_TO_A_PLACE: &[&str] = &[
     "SECRET",
 ];
 
-/// What an argument of a function in [`SIGNATURES`] must be.
 #[derive(Clone, Copy)]
 enum Takes {
     Any,
@@ -113,9 +98,6 @@ enum Takes {
     Whole,
 }
 
-/// The arguments of the functions that need the database: how many of them a
-/// call must have, and all that it may have. They answer NULL for a wrong
-/// argument, which doesn't tell it from "nothing found".
 const SIGNATURES: &[(&str, usize, &[Takes])] = {
     use Takes::{Any, Text, Whole};
     &[
@@ -167,8 +149,6 @@ const SIGNATURES: &[(&str, usize, &[Takes])] = {
     ]
 };
 
-/// Whether a function in [`SIGNATURES`] gets an argument of a type that it
-/// doesn't take. `name` is in capitals. NULL is of every type.
 pub fn has_wrong_argument(name: &str, arguments: &[DataType]) -> bool {
     let Some((_, _, takes)) = SIGNATURES.iter().find(|(known, ..)| *known == name) else {
         return false;
@@ -191,8 +171,6 @@ pub fn has_wrong_argument(name: &str, arguments: &[DataType]) -> bool {
     })
 }
 
-/// Functions that answer NULL for correct arguments without a NULL: nobody is
-/// logged in, nothing is stored or found, the text isn't JSON.
 const MAY_BE_NULL: &[&str] = &[
     "ARRAY_LENGTH",
     "CA_QUERY",
@@ -225,13 +203,10 @@ const MAY_BE_NULL: &[&str] = &[
     "USER",
 ];
 
-/// Whether NULL is an answer of this function, and not a failure, when no
-/// argument is NULL. `name` is in capitals.
 pub fn may_be_null(name: &str) -> bool {
     MAY_BE_NULL.contains(&name) || name.starts_with("__")
 }
 
-/// Whether an expression can call `name`, in any letter case.
 pub fn is_function(name: &str) -> bool {
     static NAMES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         reddb_types::function_catalog::FUNCTION_CATALOG
@@ -253,8 +228,6 @@ pub fn is_function(name: &str) -> bool {
         || sql_lowering::is_sql_temporal_function(name)
 }
 
-/// Whether a second call of `name` must run for itself, because the answer of
-/// the first one may not be its own. In any letter case.
 pub fn answers_anew(name: &str) -> bool {
     static NAMES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         use reddb_types::function_catalog::{FunctionKind, FUNCTION_CATALOG};
@@ -269,12 +242,10 @@ pub fn answers_anew(name: &str) -> bool {
                     .filter(|(_, again)| *again == Again::Anew)
                     .map(|(name, _)| *name),
             )
-            // `RED.LCA`, and the word before its parenthesis.
             .flat_map(|name| [Some(name), name.rsplit_once('.').map(|(_, last)| last)])
             .flatten()
             .collect()
     });
-    // Longer than every name in the list.
     let mut upper = [0; 48];
     let Some(upper) = upper.get_mut(..name.len()) else {
         return false;
@@ -284,13 +255,9 @@ pub fn answers_anew(name: &str) -> bool {
     std::str::from_utf8(upper).is_ok_and(|name| NAMES.contains(name))
 }
 
-/// Whether a statement may call such a function, or reads a setting, a secret
-/// or a key with `$config`, `$secret` or `$kv`. It looks at the words only, so
-/// it can say yes without a reason, for a word in a text or a comment.
 pub fn may_answer_anew(sql: &str) -> bool {
     let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
     let mut rest = sql;
-    // One pass, because every hit of the result cache runs this.
     while let Some(start) = rest.as_bytes().iter().position(is_word) {
         let reference = start > 0 && rest.as_bytes()[start - 1] == b'$';
         let from_word = &rest[start..];
@@ -300,15 +267,12 @@ pub fn may_answer_anew(sql: &str) -> bool {
         if reference && word.as_bytes()[0].is_ascii_alphabetic() {
             return true;
         }
-        // The name can stand in quotes. A space, also one that is not ASCII, or
-        // a comment can stand before the parenthesis.
         let after = after.as_bytes();
         let after = after.strip_prefix(b"\"").unwrap_or(after);
         let is_call = matches!(
             after.trim_ascii_start().first(),
             Some(b'(' | b'/' | b'-' | 0x0b | 0x80..)
         );
-        // `CURRENT_DATE` needs no parenthesis.
         let alone = || {
             word.as_bytes()
                 .get(..8)
@@ -321,8 +285,6 @@ pub fn may_answer_anew(sql: &str) -> bool {
     false
 }
 
-/// How many arguments a call of `name` takes, at least and at most. `None` when
-/// this isn't known here, as for an aggregate.
 fn argument_count(name: &str) -> Option<(usize, usize)> {
     use reddb_types::function_catalog::FunctionKind::{Scalar, Volatile};
     let upper = name.to_ascii_uppercase();
@@ -334,17 +296,14 @@ fn argument_count(name: &str) -> Option<(usize, usize)> {
         "HLL_COUNT" => return Some((1, 1)),
         "CONFIG" | "EMBED" | "TDIGEST_QUANTILE" => return Some((1, 2)),
         "ENDS_WITH" => return Some((2, 2)),
-        // `SELECT CONTAINS('a') FROM f` asks a filter.
         "CONTAINS" => return Some((1, 2)),
         "KV" => return Some((2, 3)),
-        // Points or coordinates.
         "GEO_DISTANCE"
         | "HAVERSINE"
         | "VINCENTY"
         | "GEO_DISTANCE_VINCENTY"
         | "GEO_BEARING"
         | "GEO_MIDPOINT" => return Some((2, 4)),
-        // `TIME_BUCKET(5m)` reads the timestamp of the row.
         "TIME_BUCKET" => return Some((1, 2)),
         "TIME_BUCKET_GAPFILL" | "LOCF" | "INTERPOLATE" => return Some((1, 1)),
         "JSON_ARRAY" | "JSON_OBJECT" => return None,
@@ -375,8 +334,6 @@ fn argument_count(name: &str) -> Option<(usize, usize)> {
     count
 }
 
-/// Why a call of `name` with this many arguments can't have a value: the
-/// function doesn't exist, or it takes another number of arguments.
 pub(crate) fn refusal(name: &str, arguments: usize) -> Option<String> {
     let shown = name.to_ascii_lowercase();
     let shown = shown.escape_debug();
@@ -402,8 +359,6 @@ pub(crate) fn refusal(name: &str, arguments: usize) -> Option<String> {
     Some(format!("function {shown} takes {takes}, not {arguments}"))
 }
 
-/// Every name that a statement can call as a function, without those for
-/// internal use.
 pub fn names() -> impl Iterator<Item = &'static str> {
     reddb_types::function_catalog::FUNCTION_CATALOG
         .iter()
@@ -421,8 +376,6 @@ pub fn names() -> impl Iterator<Item = &'static str> {
         .filter(|name| !name.starts_with("__"))
 }
 
-/// Whether the parser accepts a call of `name`. The parser doesn't know the
-/// place of the call, so a name bound to a place passes everywhere.
 pub(crate) fn may_be_called(name: &str) -> bool {
     is_function(name)
         || BOUND_TO_A_PLACE
@@ -435,8 +388,6 @@ mod tests {
     use crate::parser::{parse, parse_stored};
     use crate::ParseErrorKind;
 
-    /// Every function that must run for each caller is found in a statement, in
-    /// every spelling that the parser takes.
     #[test]
     fn a_call_that_answers_anew_is_found_behind_any_space() {
         let mut found = 0;

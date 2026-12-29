@@ -6,19 +6,11 @@ use super::label_registry::Namespace;
 use super::*;
 
 impl GraphStore {
-    /// Create a new empty graph store with a fresh [`LabelRegistry`] that
-    /// has the legacy reserved label IDs (1..=19) pre-seeded so v1
-    /// on-disk graph records still decode round-trip.
     pub fn new() -> Self {
         Self::with_registry(Arc::new(LabelRegistry::with_legacy_seed()))
     }
 
-    /// Create an empty graph store sharing the given [`LabelRegistry`]. Use
-    /// this when multiple [`GraphStore`] instances should agree on
-    /// [`LabelId`] assignments (e.g. when the same database holds several
-    /// named graphs).
     pub fn with_registry(registry: Arc<LabelRegistry>) -> Self {
-        // Use 16 shards for good parallelism on modern CPUs
         const SHARD_COUNT: usize = 16;
 
         let initial_node_page = Page::new(PageType::GraphNode, 0);
@@ -39,29 +31,18 @@ impl GraphStore {
         }
     }
 
-    /// Intern an arbitrary node label string. Convenience wrapper over
-    /// [`LabelRegistry::intern`]; the returned [`LabelId`] can be passed to
-    /// the upcoming label-id-aware insert APIs (PR3).
     pub fn intern_node_label(&self, label: &str) -> Result<LabelId, GraphStoreError> {
         self.registry
             .intern(Namespace::Node, label)
             .map_err(|e| GraphStoreError::InvalidData(e.to_string()))
     }
 
-    /// Intern an arbitrary edge label string.
     pub fn intern_edge_label(&self, label: &str) -> Result<LabelId, GraphStoreError> {
         self.registry
             .intern(Namespace::Edge, label)
             .map_err(|e| GraphStoreError::InvalidData(e.to_string()))
     }
 
-    /// Publish this graph's secondary index into an external
-    /// [`IndexRegistry`]. The registry holds an `Arc` pointing to the same
-    /// live index, so planners consulting the registry see current stats
-    /// without any copy/refresh logic.
-    ///
-    /// Scope: `IndexScope::graph(collection)`. Idempotent — subsequent
-    /// calls replace the previous entry.
     pub fn publish_indexes(&self, registry: &IndexRegistry, collection: &str) {
         registry.register(
             IndexScope::graph(collection),
@@ -69,8 +50,6 @@ impl GraphStore {
         );
     }
 
-    /// Add a node using a category label string. Interns `category` into the
-    /// [`LabelRegistry`] and writes the node in v2 format.
     pub fn add_node_with_label(
         &self,
         id: &str,
@@ -101,7 +80,6 @@ impl GraphStore {
         Ok(location)
     }
 
-    /// Add an edge using a category label string.
     pub fn add_edge_with_label(
         &self,
         source_id: &str,
@@ -132,8 +110,6 @@ impl GraphStore {
         Ok(location)
     }
 
-    /// Internal: encode a [`StoredNode`] and append to the current node page,
-    /// rolling over to a new page when full.
     fn write_node_record(
         &self,
         id: &str,
@@ -167,7 +143,6 @@ impl GraphStore {
         }
     }
 
-    /// Internal: encode a [`StoredEdge`] and append it.
     fn write_edge_record(
         &self,
         source_id: &str,
@@ -204,7 +179,6 @@ impl GraphStore {
         }
     }
 
-    /// Add a node linked to a table row (for unified queries).
     pub fn add_node_linked(
         &self,
         id: &str,
@@ -238,12 +212,10 @@ impl GraphStore {
         Ok(location)
     }
 
-    /// Get table reference for a node (if linked)
     pub fn get_node_table_ref(&self, node_id: &str) -> Option<TableRef> {
         self.get_node(node_id).and_then(|n| n.table_ref)
     }
 
-    /// Get a node by ID (lock-free read)
     pub fn get_node(&self, id: &str) -> Option<StoredNode> {
         let location = self.node_index.get(id)?;
 
@@ -259,43 +231,36 @@ impl GraphStore {
         )
     }
 
-    /// Get all outgoing edges from a node `(edge_label, target, weight)`.
     #[inline]
     pub fn outgoing_edges(&self, source_id: &str) -> Vec<(String, String, f32)> {
         self.edge_index.outgoing(source_id)
     }
 
-    /// Get all incoming edges to a node `(edge_label, source, weight)`.
     #[inline]
     pub fn incoming_edges(&self, target_id: &str) -> Vec<(String, String, f32)> {
         self.edge_index.incoming(target_id)
     }
 
-    /// Get outgoing edges of a specific label.
     #[inline]
     pub fn outgoing_of_type(&self, source_id: &str, edge_label: &str) -> Vec<(String, f32)> {
         self.edge_index.outgoing_of_type(source_id, edge_label)
     }
 
-    /// Check if a node exists
     #[inline]
     pub fn has_node(&self, id: &str) -> bool {
         self.node_index.contains(id)
     }
 
-    /// Get node count
     #[inline]
     pub fn node_count(&self) -> u64 {
         self.node_count.load(Ordering::Relaxed)
     }
 
-    /// Get edge count
     #[inline]
     pub fn edge_count(&self) -> u64 {
         self.edge_count.load(Ordering::Relaxed)
     }
 
-    /// Iterate over all nodes (streaming)
     pub fn iter_nodes(&self) -> NodeIterator<'_> {
         NodeIterator {
             store: self,
@@ -304,10 +269,6 @@ impl GraphStore {
         }
     }
 
-    /// Iterate all edges in the graph
-    ///
-    /// This collects outgoing edges from all nodes to build a complete edge list.
-    /// Returns StoredEdge structs with source, target, type, and weight.
     pub fn iter_all_edges(&self) -> Vec<StoredEdge> {
         let mut edges = Vec::new();
 
@@ -332,8 +293,6 @@ impl GraphStore {
         edges
     }
 
-    /// Get nodes whose category resolves to `label_id`. O(k) via secondary
-    /// index plus one fetch per id.
     pub fn nodes_of_label(&self, label_id: LabelId) -> Vec<StoredNode> {
         self.node_secondary
             .nodes_by_type(label_id)
@@ -342,9 +301,6 @@ impl GraphStore {
             .collect()
     }
 
-    /// Get nodes with a given label. Backed by the secondary inverted index
-    /// (`label → node_id set`) with a bloom-filter pre-check for absent
-    /// labels.
     pub fn nodes_by_label(&self, label: &str) -> Vec<StoredNode> {
         self.node_secondary
             .nodes_by_label(label)
@@ -353,12 +309,6 @@ impl GraphStore {
             .collect()
     }
 
-    /// Get nodes whose category label (as registered in the
-    /// [`LabelRegistry`]) matches the given string. Replaces the
-    /// enum-typed [`nodes_of_type`] for callers that work with arbitrary
-    /// user-defined labels.
-    ///
-    /// O(k) lookup via secondary index keyed by [`LabelId`].
     pub fn nodes_with_category(&self, category: &str) -> Vec<StoredNode> {
         let Some(label_id) = self.registry.lookup(Namespace::Node, category) else {
             return Vec::new();
@@ -366,19 +316,14 @@ impl GraphStore {
         self.nodes_of_label(label_id)
     }
 
-    /// Returns `true` iff the label is *possibly* present. Bloom-backed
-    /// fast path for planners that want to skip a traversal without paying
-    /// the set lookup cost.
     pub fn may_contain_label(&self, label: &str) -> bool {
         self.node_secondary.may_contain_label(label)
     }
 
-    /// Read-only handle to the secondary index (for planner/diagnostics).
     pub fn node_secondary_index(&self) -> &NodeSecondaryIndex {
         &self.node_secondary
     }
 
-    /// Get statistics
     pub fn stats(&self) -> GraphStats {
         let mut stats = GraphStats {
             node_count: self.node_count.load(Ordering::Relaxed),
@@ -388,10 +333,6 @@ impl GraphStore {
             ..Default::default()
         };
 
-        // Per-category counts derived from the secondary index — O(number
-        // of distinct labels) instead of O(node_count). The secondary
-        // index already maintains the bucket cardinalities incrementally
-        // on every add/remove, so this is essentially free.
         for (label_id, count) in self.node_secondary.label_id_counts() {
             if let Some((Namespace::Node, label)) = self.registry.resolve(label_id) {
                 stats.nodes_by_label.insert(label, count);
@@ -401,8 +342,6 @@ impl GraphStore {
         stats
     }
 
-    /// Serialize to bytes for persistence (file format v2: includes the
-    /// embedded [`LabelRegistry`] catalog right after the fixed header).
     pub fn serialize(&self) -> Vec<u8> {
         let registry_bytes = self.registry.encode().unwrap_or_default();
         let node_pages = self
@@ -427,15 +366,10 @@ impl GraphStore {
         .expect("in-memory graph store should encode")
     }
 
-    /// Deserialize from bytes. Dual-path: a v1 file (no embedded registry,
-    /// 1-byte enum discriminants) is read with [`StoredNode::decode_v1`]
-    /// against a freshly-seeded legacy registry. A v2 file restores the
-    /// embedded registry before rebuilding the node indexes.
     pub fn deserialize(data: &[u8]) -> Result<Self, GraphStoreError> {
         let frame = reddb_file::decode_graph_store_frame(data, PAGE_SIZE)
             .map_err(|e| GraphStoreError::InvalidData(e.to_string()))?;
 
-        // V2 carries the registry blob inline. V1 has none (legacy seed).
         let registry: Arc<LabelRegistry> = match frame.version {
             1 => Arc::new(LabelRegistry::with_legacy_seed()),
             2 => {
@@ -468,9 +402,6 @@ impl GraphStore {
             edge_pages.push(page);
         }
 
-        // V1 records on disk use the legacy 1-byte enum header, which the
-        // rest of GraphStore (get_node, iterators) does not understand. Migrate
-        // in place: decode every v1 cell, re-insert via the v2 write path.
         if frame.version == 1 {
             let store = Self::with_registry(Arc::clone(&registry));
             for (page_idx, page) in node_pages.iter().enumerate() {
@@ -480,8 +411,6 @@ impl GraphStore {
                         if let Some(n) =
                             StoredNode::decode_v1(&value, page_idx as u32, cell_idx as u16)
                         {
-                            // V1 node_type already carries the canonical
-                            // legacy label string thanks to the v1 decoder.
                             store.add_node_with_label(&n.id, &n.label, &n.node_type)?;
                         }
                     }
@@ -494,7 +423,6 @@ impl GraphStore {
                         if let Some(e) =
                             StoredEdge::decode_v1(&value, page_idx as u32, cell_idx as u16)
                         {
-                            // Skip edges whose endpoints failed to migrate.
                             if !store.has_node(&e.source_id) || !store.has_node(&e.target_id) {
                                 continue;
                             }
@@ -508,9 +436,6 @@ impl GraphStore {
                     }
                 }
             }
-            // Sanity-check counts (v1 file headers can theoretically lie; a
-            // mismatch here points at a corrupt blob, but is not fatal —
-            // the store reflects what we successfully migrated).
             let _ = (frame.node_count, frame.edge_count);
             return Ok(store);
         }
@@ -534,8 +459,6 @@ impl GraphStore {
         Ok(store)
     }
 
-    /// Rebuild indexes from pages. `version` selects the on-disk record
-    /// format used when each cell was written.
     fn rebuild_indexes(&self, version: u32) -> Result<(), GraphStoreError> {
         let decode_node = |bytes: &[u8], page_idx: u32, slot: u16| match version {
             1 => StoredNode::decode_v1(bytes, page_idx, slot),
@@ -546,7 +469,6 @@ impl GraphStore {
             _ => StoredEdge::decode(bytes, page_idx, slot),
         };
 
-        // Rebuild node + secondary index
         self.node_secondary.clear();
         if let Ok(pages) = self.node_pages.read() {
             for (page_idx, page) in pages.iter().enumerate() {
@@ -574,7 +496,6 @@ impl GraphStore {
             }
         }
 
-        // Rebuild edge index
         if let Ok(pages) = self.edge_pages.read() {
             for (page_idx, page) in pages.iter().enumerate() {
                 let cell_count = page.cell_count() as usize;

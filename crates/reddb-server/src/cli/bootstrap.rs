@@ -1,17 +1,3 @@
-//! `red bootstrap` — headless first-admin bootstrap for containers.
-//!
-//! Designed for K8s Jobs / CI pipelines that mount a tmpfs secret with
-//! the admin password and need a one-shot binary that:
-//!   1. Opens (or creates) the database file at `--path`.
-//!   2. Prepares the encrypted vault. A fresh database does not require
-//!      an existing certificate; the bootstrap issues the certificate.
-//!   3. Calls `AuthStore::bootstrap` once.
-//!   4. Prints the freshly-issued certificate so the operator can
-//!      capture it (it is the ONLY way to unseal the vault later).
-//!
-//! Exits non-zero on any failure (already bootstrapped, missing vault
-//! file open error, ...).
-
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
@@ -20,22 +6,16 @@ use crate::auth::AuthConfig;
 use crate::{RedDBOptions, RedDBRuntime};
 use reddb_types::encoding::json_escape;
 
-/// Parsed args for `red bootstrap`. Constructed by the bin dispatcher
-/// from the CLI flag map; kept as a plain struct so the unit tests
-/// don't have to drag in a tokenizer.
 pub struct BootstrapArgs {
     pub path: PathBuf,
     pub vault: bool,
     pub username: String,
-    /// Provided by `--password`. None when `--password-stdin` will
-    /// supply it.
     pub password: Option<String>,
     pub password_stdin: bool,
     pub print_certificate: bool,
     pub json: bool,
 }
 
-/// Outcome rendered by [`run`] on success.
 #[derive(Debug)]
 pub struct BootstrapOutcome {
     pub username: String,
@@ -43,14 +23,8 @@ pub struct BootstrapOutcome {
     pub certificate: String,
 }
 
-/// Execute the bootstrap subcommand. Caller is responsible for
-/// process exit; we return Result so the dispatcher can format errors
-/// in the requested envelope (text vs JSON).
 pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
     if !args.vault {
-        // Vault is mandatory: bootstrapping without one would issue an
-        // admin password that lives only in unencrypted pages. That is
-        // never what the operator wants for a credentialled cluster.
         return Err(
             "bootstrap requires --vault (admin credentials must be sealed in the encrypted vault)"
                 .to_string(),
@@ -69,10 +43,6 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
         return Err("password is required (use --password-stdin or REDDB_PASSWORD_FILE)".into());
     }
 
-    // Vault bootstrap needs the paged storage path because AuthStore seals
-    // credentials through the pager. The default embedded single-file profile
-    // intentionally hides that pager, so bootstrap opts into the operational
-    // local layout while keeping the caller-provided database path.
     let opts = RedDBOptions::persistent(&args.path)
         .with_storage_profile(crate::storage::StorageProfileSelection {
             deploy_profile: crate::storage::DeployProfile::Embedded,
@@ -91,9 +61,6 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
         .cloned()
         .ok_or_else(|| "vault requires a paged database (persistent mode)".to_string())?;
 
-    // AuthConfig defaults are fine — we only need the vault wired up.
-    // Bootstrap doesn't depend on `enabled = true` because needs_bootstrap()
-    // checks the user table directly, not the AuthConfig flag.
     let config = AuthConfig {
         vault_enabled: true,
         ..AuthConfig::default()
@@ -102,8 +69,6 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
     let store = AuthStore::with_vault(config, pager).map_err(|err| format!("open vault: {err}"))?;
 
     if !store.needs_bootstrap() {
-        // Flush so the freshly-opened pager doesn't leave stray pages
-        // behind on disk; we still error out non-zero.
         let _ = runtime.checkpoint();
         return Err("already bootstrapped — bootstrap is one-shot and irreversible".into());
     }
@@ -112,8 +77,6 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
         .bootstrap(&args.username, &password)
         .map_err(|err| format!("bootstrap: {err}"))?;
 
-    // Fresh bootstrap uses policy_only. Give the first admin the same
-    // explicit policy as the production preset so it can manage the vault.
     crate::service_cli::install_allow_all_policy(&store)?;
     store
         .attach_policy(
@@ -130,13 +93,6 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
     let certificate = result.certificate.clone().unwrap_or_default();
     let api_key = result.api_key.key.clone();
 
-    // Vault::save() inside bootstrap() already calls pager.flush()
-    // and writes the vault pages directly. We deliberately do NOT
-    // call runtime.checkpoint() here because the runtime checkpoint
-    // path can rewrite reserved pages (vault occupies pages 2-3,
-    // which the engine treats as off-limits during normal commit but
-    // may touch during a fresh checkpoint on a brand-new file).
-    // Dropping the runtime closes file handles cleanly.
     drop(store);
     drop(runtime);
 
@@ -147,9 +103,6 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
     })
 }
 
-/// Resolve the password from `--password-stdin`, `--password`, or
-/// `REDDB_PASSWORD` (already populated by the *_FILE expansion at
-/// boot). Order: stdin > flag > env.
 fn resolve_password(args: &BootstrapArgs) -> Result<String, String> {
     if args.password_stdin {
         let mut buf = String::new();
@@ -158,8 +111,6 @@ fn resolve_password(args: &BootstrapArgs) -> Result<String, String> {
             .lock()
             .read_line(&mut buf)
             .map_err(|err| format!("read password from stdin: {err}"))?;
-        // Strip the line-ending; preserve any internal whitespace
-        // (passwords like `   ` are unusual but legal).
         let trimmed = buf.trim_end_matches(['\n', '\r']).to_string();
         return Ok(trimmed);
     }
@@ -176,12 +127,8 @@ fn resolve_password(args: &BootstrapArgs) -> Result<String, String> {
     Ok(String::new())
 }
 
-/// Render the outcome to stdout, honouring the requested format. This
-/// is the only place the dispatcher prints success output.
 pub fn render_success(outcome: &BootstrapOutcome, args: &BootstrapArgs) {
     if args.json {
-        // Hand-built JSON — we already do the same in red.rs and adding
-        // serde_json round-trip here would pull a dep we don't have.
         println!(
             "{{\"username\":\"{}\",\"token\":\"{}\",\"certificate\":\"{}\"}}",
             json_escape(&outcome.username),
@@ -191,7 +138,6 @@ pub fn render_success(outcome: &BootstrapOutcome, args: &BootstrapArgs) {
         return;
     }
     if args.print_certificate {
-        // Just the cert — useful for `cert=$(red bootstrap ... --print-certificate)`.
         println!("{}", outcome.certificate);
         return;
     }

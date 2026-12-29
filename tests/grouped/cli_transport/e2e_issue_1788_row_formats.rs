@@ -1,5 +1,3 @@
-//! `red query --format` row-output process coverage (issue #1788).
-
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;

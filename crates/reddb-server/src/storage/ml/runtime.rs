@@ -1,24 +1,9 @@
-//! `MlRuntime` — convenience bundle of [`ModelRegistry`] + [`MlJobQueue`]
-//! so feature code (classifier, symbolic, semantic cache, …) only
-//! needs to hold a single handle.
-//!
-//! The runtime is detached from [`crate::runtime::RedDBRuntime`]: it
-//! can be constructed standalone (in-memory) for tests or bound to a
-//! shared [`MlPersistence`] backend for durable deployments. A
-//! future sprint will add a `RedDBRuntime::ml()` accessor that
-//! returns the bound instance — this module provides the pieces it
-//! will wire up.
-
 use std::sync::Arc;
 
 use super::persist::{InMemoryMlPersistence, MlPersistence};
 use super::queue::{MlJobQueue, MlWorkFn};
 use super::registry::ModelRegistry;
 
-/// Shared entrypoint used by every ML feature.
-///
-/// Cloning the runtime is cheap — registry and queue both wrap
-/// `Arc`s internally.
 #[derive(Clone)]
 pub struct MlRuntime {
     registry: ModelRegistry,
@@ -35,8 +20,6 @@ impl std::fmt::Debug for MlRuntime {
     }
 }
 
-/// Compile-time defaults for a standalone runtime. Production
-/// callers pass an [`MlRuntimeConfig`] with their own worker count.
 #[derive(Debug, Clone)]
 pub struct MlRuntimeConfig {
     pub worker_count: usize,
@@ -54,13 +37,10 @@ fn default_worker_count() -> usize {
     let logical = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    // Leave one core for OLTP; guarantee at least one worker.
     logical.saturating_sub(1).max(1)
 }
 
 impl MlRuntime {
-    /// Build a fully in-memory runtime. Jobs and versions disappear
-    /// on drop — good for unit tests, bad for production.
     pub fn in_memory(worker_fn: MlWorkFn) -> Self {
         Self::with_backend(
             Arc::new(InMemoryMlPersistence::new()),
@@ -69,9 +49,6 @@ impl MlRuntime {
         )
     }
 
-    /// Build a runtime that persists registry + job state into
-    /// `backend`. On construction the registry and queue rehydrate
-    /// automatically so prior state is observable immediately.
     pub fn with_backend(
         backend: Arc<dyn MlPersistence>,
         worker_fn: MlWorkFn,
@@ -95,14 +72,10 @@ impl MlRuntime {
         &self.queue
     }
 
-    /// Access the raw persistence backend — used by features that
-    /// need their own namespace (e.g. semantic cache stats).
     pub fn backend(&self) -> &Arc<dyn MlPersistence> {
         &self.backend
     }
 
-    /// Stop worker threads. Idempotent — safe to call more than
-    /// once; subsequent calls are no-ops.
     pub fn shutdown(&self) {
         self.queue.shutdown();
     }

@@ -68,7 +68,6 @@ fn fork_crash_child() {
         }
         _ => panic!("fixture operation"),
     }
-    // An acknowledged operation must survive without running destructors/checkpoint.
     std::process::exit(0);
 }
 
@@ -156,7 +155,6 @@ fn campaign(operation: &str, mode: &str, points: &[&str]) {
     }
 }
 
-// Keep each durability matrix independently bounded by the ordinary test timeout.
 macro_rules! recovery_modes {
     ($name:ident, $operation:literal, $points:expr) => {
         mod $name {

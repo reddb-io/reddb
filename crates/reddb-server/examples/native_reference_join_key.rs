@@ -1,4 +1,3 @@
-//! Time just the two candidate key representations, excluding field lookup and hashing.
 use reddb_engine::query::runtime::values::runtime_value_text;
 use reddb_types::Value;
 use std::{hint::black_box, time::Instant};

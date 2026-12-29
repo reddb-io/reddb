@@ -1,5 +1,3 @@
-//! Lazy physical postings over a pinned immutable secondary-index generation.
-//! A cursor retains one leaf and a bounded key, never the complete posting list.
 use super::btree::{BTree, BTreeCursor};
 use super::collection_read::read_error;
 use super::entity::EntityId;
@@ -10,8 +8,6 @@ use std::sync::Arc;
 
 pub const SECONDARY_KEY_BYTES_MAX: usize = 1016;
 
-/// The publishing host must never mutate the tree while this handle is live.
-/// Exposing only read cursors keeps query callers away from mutable tree APIs.
 pub struct SecondaryIndexRead<P: PageStore> {
     tree: Arc<BTree<P>>,
     source: Option<Arc<BTree<P>>>,
@@ -31,8 +27,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         Self { tree, source: None }
     }
 
-    /// Pin the paired data tree too, so a posting cursor cannot outlive the
-    /// physical records its generation references during concurrent retirement.
     pub fn with_source(tree: Arc<BTree<P>>, source: Arc<BTree<P>>) -> Self {
         Self {
             tree,
@@ -44,7 +38,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         self.tree.root_page_id()
     }
 
-    /// Whether these postings were built for the exact installed primary tree.
     pub fn covers_source(&self, source: &dyn super::collection_read::CollectionRead) -> bool
     where
         P: 'static,
@@ -55,9 +48,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         })
     }
 
-    /// Resume a physical inventory after a complete projected-key/ID posting.
-    /// Hosts may retain that bounded position instead of pinning a generation
-    /// between maintenance ticks, then recheck candidates against current data.
     pub fn resume_postings(
         &self,
         after: Option<&[u8]>,
@@ -85,9 +75,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         })
     }
 
-    /// Visit compact projected keys without reading source records or posting
-    /// values. The immutable handle pins both trees for the entire traversal.
-    /// Retains one leaf and at most one bounded key, independent of row count.
     pub fn try_for_each(
         &self,
         mut visit: impl FnMut(&[u8], EntityId) -> Result<(), StoreError>,
@@ -123,9 +110,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         Ok(())
     }
 
-    /// Return physical candidates for exactly these projected bytes. A hashed
-    /// projection still requires full-key verification by its caller. Both
-    /// MVCC visibility and the dirty overlay are outside this base-only reader.
     pub fn candidates(&self, key: &[u8]) -> Result<SecondaryIndexCursor<P>, StoreError> {
         if key.len() > SECONDARY_KEY_BYTES_MAX {
             return Err(StoreError::ReadLimitExceeded {
@@ -148,15 +132,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         })
     }
 
-    /// Collect physical candidates for `key` into `out` via zero-clone borrowed
-    /// leaf page reads (`PageStore::with_read_page`), eliminating the 16 KiB
-    /// leaf `Page::clone` and cold BLAKE3 proof re-hash on warm point lookups
-    /// (`M-14`).
-    ///
-    /// Falls back transparently to [`Self::candidates`] when a posting bucket
-    /// spans more than the inline borrowed leaf-hop budget or encounters an
-    /// emptied legacy leaf. Preserves every key-length, posting-integrity,
-    /// page-proof, checksum, and leaf-monotonicity check.
     pub fn collect_candidates_borrowed(
         &self,
         key: &[u8],
@@ -193,8 +168,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
             if !posting.starts_with(key) {
                 return Ok(std::ops::ControlFlow::Break(()));
             }
-            // Prefix-adjacent variable-width keys may interleave with physical
-            // IDs. They are not equal to this projected key and must be skipped.
             if posting.len() == seek_len {
                 let id = EntityId::new(u64::from_be_bytes(
                     posting[key.len()..]
@@ -233,10 +206,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         }
     }
 
-    /// Check whether ANY ascending sorted fixed-width digest in `sorted_digests`
-    /// has at least one physical posting in this immutable secondary tree,
-    /// reusing leaves via [`BTree::sorted_probe`] without per-key cursor
-    /// allocation (`B-35a`).
     pub fn any_digest_present_sorted(
         &self,
         sorted_digests: &[[u8; 32]],
@@ -253,17 +222,12 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         Ok(false)
     }
 
-    /// Up to `postings_max` postings between the bounds, the highest first,
-    /// and whether these are all of them. The bounds are those of
-    /// [`Self::ordered_range`], with the same demand on the projected keys.
     pub fn highest_postings(
         &self,
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
         postings_max: usize,
     ) -> Result<(Vec<(Vec<u8>, EntityId)>, bool), StoreError> {
-        // A posting is a key and eight bytes of identity: the last one of an
-        // included key ends with eight times 0xFF.
         let last = match upper {
             Bound::Unbounded => None,
             Bound::Excluded(key) => Some(key.to_vec()),
@@ -306,11 +270,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         Ok((postings, all))
     }
 
-    /// Seek a range over prefix-free, order-preserving projected keys (see
-    /// `ordered_secondary_key`). Arbitrary variable-width raw keys are NOT
-    /// valid here: appending IDs to those can interleave their key order.
-    /// Bounds may also be byte prefixes delimiting a family or fixed-arity
-    /// tuple prefix. The host merges the live overlay and checks visibility.
     pub fn ordered_range(
         &self,
         lower: Bound<&[u8]>,
@@ -357,8 +316,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
     }
 }
 
-/// Bounded range traversal: one immutable leaf and two bounded seek keys.
-/// Copy projected bytes into caller-owned scratch; never allocate per posting.
 pub struct SecondaryRangeCursor<P: PageStore> {
     cursor: Option<BTreeCursor<P>>,
     lower: Bound<Vec<u8>>,
@@ -429,7 +386,6 @@ impl<P: PageStore> SecondaryRangeCursor<P> {
     }
 }
 
-/// Each step is fallible: unreadable pages must never mean an empty index.
 pub struct SecondaryIndexCursor<P: PageStore> {
     cursor: BTreeCursor<P>,
     key: Vec<u8>,
@@ -455,8 +411,6 @@ impl<P: PageStore> SecondaryIndexCursor<P> {
                 self.finished = true;
                 return Ok(None);
             }
-            // Prefix-adjacent variable-width keys may interleave with physical
-            // IDs. They are not equal to this projected key and must be skipped.
             let id = (posting.len() == self.key.len() + 8).then(|| {
                 EntityId::new(u64::from_be_bytes(
                     posting[self.key.len()..]
@@ -558,7 +512,6 @@ mod tests {
         let none = empty.highest_postings(Bound::Unbounded, Bound::Unbounded, 5);
         assert_eq!(none.expect("read"), (Vec::new(), true));
 
-        // Keys of one length, each with several identities, over many leaves.
         let tree = Arc::new(BTree::new_verified(Arc::clone(&pager)).expect("tree"));
         let key = |value: u32| [&value.to_be_bytes()[..], &[7; 60]].concat();
         for id in 0..6_000u64 {
@@ -598,7 +551,6 @@ mod tests {
     fn collect_candidates_borrowed_single_and_multi_leaf_parity_and_zero_clones() {
         let (_guard, pager) = open_test_pager("parity");
 
-        // 0. Empty tree must succeed with 0 candidates and 0 clones.
         let empty_tree = Arc::new(BTree::new_verified(Arc::clone(&pager)).expect("empty tree"));
         let empty_reader = SecondaryIndexRead::new(empty_tree);
         let mut empty_out = Vec::new();
@@ -609,31 +561,24 @@ mod tests {
 
         let builder = BTree::new_verified(Arc::clone(&pager)).expect("verified tree");
 
-        // 1. 1,500 distinct 32-byte digests spanning multiple leaves (tests interior,
-        //    single-leaf, and exact leaf-boundary keys).
         let distinct_keys: Vec<[u8; 32]> = (0..1_500u64).map(make_digest).collect();
         for (i, digest) in distinct_keys.iter().enumerate() {
             let posting = make_posting(digest, 10_000 + i as u64);
             builder.insert(&posting, &[]).expect("insert distinct");
         }
 
-        // 2. Duplicate-digest bucket spanning ~2 leaves (~500 postings * 46 B ≈ 23 KiB)
-        //    — completes zero-clone across bounded inline right-sibling hops.
         let medium_dup_digest = [0x55u8; 32];
         for i in 0..500u64 {
             let posting = make_posting(&medium_dup_digest, 50_000 + i);
             builder.insert(&posting, &[]).expect("insert medium dup");
         }
 
-        // 3. Large duplicate-digest bucket spanning > 5 leaves (~2,500 postings * 46 B
-        //    ≈ 115 KiB) — exercises `NeedsFallback` -> `candidates()` cursor parity.
         let huge_dup_digest = [0xAAu8; 32];
         for i in 0..2_500u64 {
             let posting = make_posting(&huge_dup_digest, 100_000 + i);
             builder.insert(&posting, &[]).expect("insert huge dup");
         }
 
-        // 4. Prefix-adjacent variable-width keys: `b"ab"` vs `b"abc"` must not bleed.
         for id in [7u64, 9, 11] {
             builder
                 .insert(&make_posting(b"ab", id), &[])
@@ -653,7 +598,6 @@ mod tests {
             Arc::new(BTree::with_verified_root(Arc::clone(&pager), root_id, proof).expect("open"));
         let reader = SecondaryIndexRead::new(verified);
 
-        // Warm all tested single-leaf, boundary, miss, prefix-adjacent, and 2-leaf paths once.
         let sample_indices = [0usize, 1, 17, 250, 500, 749, 1_000, 1_498, 1_499];
         let miss_digest = [0xFEu8; 32];
         let mut scratch = Vec::new();
@@ -683,8 +627,6 @@ mod tests {
             vec![EntityId::new(7), EntityId::new(9), EntityId::new(11)]
         );
 
-        // Now measure per-pager clones & misses across repeated warm lookups:
-        // MUST be TRUE 0 owned 16 KiB Page::clones and 0 disk/cold-BLAKE3 misses!
         let stats_before = pager.cache_stats();
         for _ in 0..8 {
             for &idx in &sample_indices {
@@ -731,8 +673,6 @@ mod tests {
             "warm lookups must hit borrowed PageCache reads"
         );
 
-        // Verify exact parity with `candidates()` cursor on distinct, medium-dup,
-        // huge > 5-leaf fallback bucket, and prefix-adjacent keys.
         let mut huge_borrowed = Vec::new();
         reader
             .collect_candidates_borrowed(&huge_dup_digest, &mut huge_borrowed)
@@ -753,7 +693,6 @@ mod tests {
     fn collect_candidates_borrowed_negative_controls_propagate_integrity_and_proof_errors() {
         let (_guard, pager) = open_test_pager("negatives");
 
-        // 1. Oversize key fails with ReadLimitExceeded before touching pages.
         let tree = Arc::new(BTree::new_verified(Arc::clone(&pager)).expect("tree"));
         let reader = SecondaryIndexRead::new(Arc::clone(&tree));
         let mut out = vec![EntityId::new(999)];
@@ -764,7 +703,6 @@ mod tests {
         ));
         assert_eq!(out, vec![EntityId::new(999)]);
 
-        // 2. Corrupt short posting (< 8 bytes) returns StorageIntegrity and preserves `out`.
         tree.insert(b"short", &[]).expect("insert short posting");
         let (root_short, proof_short) = tree.seal_page_proofs().expect("seal").expect("proof");
         let short_reader = SecondaryIndexRead::new(Arc::new(
@@ -780,7 +718,6 @@ mod tests {
             "error path must roll back `out` to initial_len"
         );
 
-        // 3. Corrupt sealed page image (1-bit flip) fails page-proof verification cleanly.
         let (_guard2, pager2) = open_test_pager("proof-corrupt");
         let verified_builder = BTree::new_verified(Arc::clone(&pager2)).expect("tree2");
         let digest = make_digest(42);
@@ -794,14 +731,12 @@ mod tests {
         let proof_reader = SecondaryIndexRead::new(Arc::new(
             BTree::with_verified_root(Arc::clone(&pager2), root_id, proof).expect("open2"),
         ));
-        // Warm once so the page is resident in PageCache and its digest is cached.
         let mut ok_out = Vec::new();
         proof_reader
             .collect_candidates_borrowed(&digest, &mut ok_out)
             .expect("valid read");
         assert_eq!(ok_out, vec![EntityId::new(77)]);
 
-        // Flip a byte in the sealed root leaf page without re-sealing proofs.
         let mut tampered = pager2.read_page(root_id).expect("read root");
         tampered.content_mut()[0] ^= 0x01;
         pager2
@@ -816,7 +751,6 @@ mod tests {
         );
         assert_eq!(corrupt_out, vec![EntityId::new(555)]);
 
-        // 4. Corrupt leaf-chain self-cycle on a legacy/unverified B-tree fails cleanly.
         let (_guard3, pager3) = open_test_pager("leaf-cycle");
         let cycle_tree = Arc::new(BTree::new(Arc::clone(&pager3)));
         let k = [0x33u8; 32];
@@ -825,7 +759,6 @@ mod tests {
             .expect("insert");
         let leaf_id = cycle_tree.root_page_id();
         let mut leaf_page = pager3.read_page(leaf_id).expect("read leaf");
-        // Write `next_leaf = leaf_id` at `LEAF_NEXT_OFFSET = HEADER_SIZE + 4`.
         let next_off = crate::storage::page::HEADER_SIZE + 4;
         leaf_page.as_bytes_mut()[next_off..next_off + 4].copy_from_slice(&leaf_id.to_le_bytes());
         leaf_page.update_checksum();

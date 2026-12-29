@@ -1,25 +1,3 @@
-//! #1747 — ASK planner core: the factual intent, end-to-end (ADR 0068).
-//!
-//! Pins the planner-first factual path with a mock OpenAI-compatible HTTP
-//! stub, fully offline. The stub returns a *scripted sequence* of chat
-//! completions (plan JSON first, then the cited synthesis) and captures
-//! every chat request body so the tests can assert what reached the model.
-//!
-//! Coverage:
-//!   1. A factual `ASK` generates → validates → executes a read-only query
-//!      and answers with citations over the executed rows.
-//!   2. The planner prompt carries only the funnel-narrowed slice — a
-//!      collection the funnel did not select never reaches the model.
-//!   3. A multi-collection question produces a global-`any` candidate that
-//!      executes across collections and grounds the answer.
-//!   4. A mutating candidate is refused and never executed under any flag.
-//!   5. The `red.ask.audit` row grows intent, plan summary, executed query.
-//!   6. `ai.ask.planner_model` selects the planner model
-//!      independently of the synthesis model.
-//!
-//! The planner routing/refusal logic itself is unit-tested without HTTP in
-//! `crates/reddb-server/src/runtime/ai/ask_planner.rs`.
-
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -49,7 +27,6 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
         .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
-/// Wire the runtime + env at a scripted mock stub and enable the planner.
 fn configure_planner(rt: &RedDBRuntime) {
     rt.execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
         .expect("disable transport retries");
@@ -71,18 +48,12 @@ fn json(record: &UnifiedRecord, col: &str) -> reddb::json::Value {
     }
 }
 
-// ===========================================================================
-// 1 + 2 + 5 + 6 — factual end-to-end, narrowed-slice prompt, audit, models.
-// ===========================================================================
-
 #[test]
 fn factual_ask_generates_executes_and_cites_over_executed_rows() {
     let _env = env_lock().lock().expect("env lock");
 
     let stub = ScriptedStub::start(vec![
-        // Planner call → typed plan with a read-only query step.
         "{\"intent\":\"factual\",\"tool\":{\"name\":\"reddb_query\",\"arguments\":{\"sql\":\"SELECT * FROM travelers WHERE passport = $1\",\"params\":[\"FDD-1\"],\"purpose\":\"answer who owns the passport\",\"phase\":\"final\"}},\"rationale\":\"passport lookup\"}".to_string(),
-        // Synthesis call → cited answer over the executed rows.
         "Passport FDD-1 belongs to Alice [^1]".to_string(),
     ]);
     let _p = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
@@ -101,7 +72,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         "INSERT INTO travelers (id, passport, name) VALUES \
            ('t1', 'FDD-1', 'Alice'), ('t2', 'FDD-2', 'Bob')",
     );
-    // Collections the question does not touch — must never reach the planner.
     exec(
         &rt,
         "CREATE TABLE orders (id TEXT PRIMARY KEY, sku TEXT) WITH CONTEXT INDEX ON (id, sku)",
@@ -109,7 +79,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
     exec(&rt, "INSERT INTO orders (id, sku) VALUES ('o1', 'WIDGET')");
 
     configure_planner(&rt);
-    // Independent planner model (criterion 9).
     rt.execute_query("SET CONFIG ai.ask.planner_model = 'planner-mini'")
         .expect("set planner model");
 
@@ -122,7 +91,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         .first()
         .expect("ASK returns one canonical row");
 
-    // (1) Cited synthesis over the executed rows.
     let answer = text(record, "answer").expect("answer column");
     assert!(
         answer.contains("Alice"),
@@ -145,14 +113,12 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
     };
     assert_eq!(sources_count, 1, "one executed row → one source");
 
-    // Both the planner and the synthesis LLM were called.
     assert!(
         stub.request_count() >= 2,
         "planner + synthesis calls expected, got {}",
         stub.request_count()
     );
 
-    // (2) The planner prompt carried only the funnel-narrowed slice.
     let bodies = stub.chat_bodies();
     let planner_body = &bodies[0];
     assert!(
@@ -164,7 +130,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         "planner prompt must NOT include a collection the funnel did not select: {planner_body}"
     );
 
-    // (6) Planner and synthesis used distinct, independently-selected models.
     assert!(
         planner_body.contains("planner-mini"),
         "planner call must use ai.ask.planner_model"
@@ -175,7 +140,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         "synthesis call must use the synthesis model, not the planner model"
     );
 
-    // (5) Audit row grows intent, plan summary, executed query.
     let audit = rt
         .execute_query("SELECT * FROM red.ask.audit")
         .expect("read audit rows");
@@ -196,10 +160,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         "audit plan_summary must record the routed intent"
     );
 }
-
-// ===========================================================================
-// Bounded agent loop — metadata discovery → validated query → synthesis.
-// ===========================================================================
 
 #[test]
 fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
@@ -385,7 +345,6 @@ fn thread_followup_uses_prior_question_and_fresh_ranking() {
         .execute_query("ASK 'Qual collection tem mais linhas?' THREAD 'new'")
         .unwrap();
     let token = text(&first.result.records[0], "continuation").unwrap();
-    // Change the ranking between turns. The new second-place row must be read on turn two.
     exec(&rt, "INSERT INTO caixas (id) VALUES (3)");
     exec(&rt, "INSERT INTO lotes (id) VALUES (2)");
     let second = rt
@@ -501,10 +460,6 @@ fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
     );
 }
 
-// ===========================================================================
-// 3 — multi-collection question → global-`any` candidate grounds the answer.
-// ===========================================================================
-
 #[test]
 fn multi_collection_question_executes_global_any_candidate() {
     let _env = env_lock().lock().expect("env lock");
@@ -566,17 +521,11 @@ fn multi_collection_question_executes_global_any_candidate() {
     );
 }
 
-// ===========================================================================
-// 4 — a mutating candidate is refused and never executed.
-// ===========================================================================
-
 #[test]
 fn mutating_candidate_is_refused_and_never_executed() {
     let _env = env_lock().lock().expect("env lock");
 
     let stub = ScriptedStub::start(vec![
-        // The planner (mis)classifies to a mutating candidate; the parser +
-        // classifier catch it and the path refuses without executing.
         "{\"intent\":\"factual\",\"query\":\"DELETE FROM travelers WHERE passport = 'FDD-1'\",\"rationale\":\"oops\"}".to_string(),
     ]);
     let _p = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
@@ -604,16 +553,12 @@ fn mutating_candidate_is_refused_and_never_executed() {
     assert_eq!(record.get("refused"), Some(&Value::Boolean(true)));
     assert_eq!(text(record, "candidate_type").as_deref(), Some("delete"));
 
-    // Exactly one chat completion — the planner. No synthesis call is
-    // made for a refused mutating candidate. (The funnel may separately
-    // hit /embeddings, which is not a chat completion.)
     assert_eq!(
         stub.chat_bodies().len(),
         1,
         "mutating plan must not synthesize"
     );
 
-    // The row is untouched — the mutating candidate never executed.
     let survivors = rt
         .execute_query("SELECT * FROM travelers WHERE passport = 'FDD-1'")
         .expect("select survivors");
@@ -623,12 +568,6 @@ fn mutating_candidate_is_refused_and_never_executed() {
         "the mutating candidate must never execute under any flag"
     );
 }
-
-// ===========================================================================
-// #1748 — grounding critique: a question that grounds nothing (even after the
-// single refine_retrieval re-funnel) returns "no matching sources" when the
-// planner routes to retrieval-based synthesis.
-// ===========================================================================
 
 #[test]
 fn ungrounded_synthesis_stops_after_planning() {
@@ -655,9 +594,6 @@ fn ungrounded_synthesis_stops_after_planning() {
 
     configure_planner(&rt);
 
-    // The question's tokens match no collection or column in the schema, so
-    // the funnel grounds nothing on the first pass and on the single refine
-    // re-funnel — the honest no-matching-sources path.
     let result = rt
         .execute_query("ASK 'quantum dragons volcano wibble' STRICT OFF")
         .expect("ungrounded ASK is a structured outcome, not an error");
@@ -677,21 +613,13 @@ fn ungrounded_synthesis_stops_after_planning() {
     assert_eq!(stub.chat_bodies().len(), 1, "no synthesis without sources");
 }
 
-// ===========================================================================
-// 7 — #1749: a synthesis question routes to the ADR 0013 RAG path unchanged;
-//     the audit row records the routed intent.
-// ===========================================================================
-
 #[test]
 fn synthesis_question_routes_to_rag_and_audit_records_intent() {
     let _env = env_lock().lock().expect("env lock");
 
     let stub = ScriptedStub::start(vec![
-        // Planner call → classifies the question as synthesis (no query).
         "{\"intent\":\"synthesis\",\"query\":null,\"rationale\":\"summarise incidents\"}"
             .to_string(),
-        // RAG synthesis call → cited answer over the retrieved sources. This
-        // is the ADR 0013 path, untouched by the planner.
         "Two incidents were reported: an outage and a latency spike [^1]".to_string(),
     ]);
     let _p = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
@@ -722,9 +650,6 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
         .first()
         .expect("RAG ASK returns one canonical row");
 
-    // (contract) The result row is identical to today's RAG ASK — the routing
-    // decision lives in the audit row, never in the answer contract. The
-    // planner-only columns must NOT appear.
     assert!(
         record.get("intent").is_none(),
         "RAG result contract must be unchanged: no `intent` column"
@@ -738,21 +663,17 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
         answer.contains("incident"),
         "RAG answer should come back over the retrieved sources, got: {answer:?}"
     );
-    // The cited-answer contract is preserved: a citations column is present.
     assert!(
         record.get("citations").is_some(),
         "RAG cited-answer contract must be preserved"
     );
 
-    // Both the planner (classification) and the RAG synthesis LLM were called.
     assert!(
         stub.request_count() >= 2,
         "planner classification + RAG synthesis calls expected, got {}",
         stub.request_count()
     );
 
-    // The audit row records the routed intent (#1749). No plan summary /
-    // executed query — synthesis carries only the routing decision.
     let audit = rt
         .execute_query("SELECT * FROM red.ask.audit")
         .expect("read audit rows");
@@ -768,22 +689,10 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
     );
 }
 
-// ===========================================================================
-// #1750 — how-to intent: the suggestion envelope. A meta-language question
-// ("how would I capture events into a queue?") routes to the how-to intent.
-// The answer explains the approach in natural language and the envelope
-// carries parser-validated statements, each flagged mutating, plus rationale.
-// Mutating/DDL statements appear but are NEVER executed — no write side-effect.
-// ===========================================================================
-
 #[test]
 fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
     let _env = env_lock().lock().expect("env lock");
 
-    // A single scripted chat completion: the planner's how-to plan. It carries
-    // the natural-language answer and a suggestion of four statements — a
-    // read-only SELECT, a DDL CREATE QUEUE, a mutating EVENTS BACKFILL, and one
-    // unparseable string that must be dropped. No synthesis call follows.
     let plan_json = "{\"intent\":\"how_to\",\
         \"answer\":\"To capture events from orders into a queue, create a work queue and backfill the existing rows into it.\",\
         \"suggestion\":[\
@@ -815,20 +724,15 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
         .expect("how-to ASK returns a structured suggestion envelope, not an error");
     let record = result.result.records.first().expect("one canonical row");
 
-    // A natural-language answer explaining the approach.
     let answer = text(record, "answer").expect("answer column");
     assert!(
         answer.contains("queue"),
         "answer should explain the how-to approach, got: {answer:?}"
     );
-    // Routed to the how-to intent.
     assert_eq!(text(record, "intent").as_deref(), Some("how_to"));
-    // Nothing was executed and the suggestion is advisory.
     assert_eq!(record.get("executed"), Some(&Value::Boolean(false)));
     assert_eq!(record.get("advisory"), Some(&Value::Boolean(true)));
 
-    // The suggestion carries only the parser-validated statements — the
-    // unparseable one is dropped and never returned raw.
     let suggestion = match record.get("suggestion") {
         Some(Value::Json(bytes)) => String::from_utf8_lossy(bytes).to_string(),
         Some(Value::Text(s)) => s.to_string(),
@@ -836,7 +740,6 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
     };
     assert_eq!(record.get("suggestion_count"), Some(&Value::Integer(3)));
     assert_eq!(record.get("mutating_count"), Some(&Value::Integer(2)));
-    // Mutating/DDL statements appear in the envelope, flagged mutating.
     assert!(
         suggestion.contains("CREATE QUEUE events_q WORK") && suggestion.contains("create_queue"),
         "the DDL CREATE QUEUE must appear in the suggestion: {suggestion}"
@@ -854,21 +757,17 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
         suggestion.contains("\"mutating\":false") && suggestion.contains("select"),
         "the read-only SELECT must be flagged non-mutating: {suggestion}"
     );
-    // Unparseable model output is never returned raw.
     assert!(
         !suggestion.contains("capture the orders somehow"),
         "unparseable statement text must never survive: {suggestion}"
     );
 
-    // Exactly one chat completion — the planner. No synthesis, no execution.
     assert_eq!(
         stub.chat_bodies().len(),
         1,
         "a how-to question makes only the planner call, never a synthesis call"
     );
 
-    // Conformance pin: no write occurred during the how-to ASK. The source
-    // rows are untouched and the suggested CREATE QUEUE never materialized.
     let orders = rt
         .execute_query("SELECT * FROM orders")
         .expect("select orders");
@@ -882,7 +781,6 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
         "the suggested CREATE QUEUE must never execute — the queue does not exist"
     );
 
-    // The audit row records the how-to intent and the suggested statement kinds.
     let audit = rt
         .execute_query("SELECT * FROM red.ask.audit")
         .expect("read audit rows");
@@ -905,19 +803,10 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
     );
 }
 
-// ===========================================================================
-// #1751 — `ASK ... PLAN`: the plan-only parameter returns the routed intent,
-// the typed plan, and the candidate query WITHOUT executing the candidate and
-// WITHOUT the synthesis call.
-// ===========================================================================
-
 #[test]
 fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
     let _env = env_lock().lock().expect("env lock");
 
-    // Only the planner responds — there is NO scripted synthesis answer. If a
-    // synthesis call were made, the stub would fall through to the canned
-    // filler and the assertions below would catch it.
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":\"SELECT * FROM travelers WHERE passport = 'FDD-1'\",\"rationale\":\"passport lookup\"}".to_string(),
     ]);
@@ -948,7 +837,6 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
         .first()
         .expect("plan-only returns one canonical row");
 
-    // The row is the typed plan, not executed rows: intent + candidate query.
     assert_eq!(record.get("plan_only"), Some(&Value::Boolean(true)));
     assert_eq!(text(record, "intent").as_deref(), Some("factual"));
     assert_eq!(
@@ -958,22 +846,17 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
     );
     assert_eq!(text(record, "candidate_type").as_deref(), Some("select"));
     assert_eq!(record.get("mutating"), Some(&Value::Boolean(false)));
-    // No executed rows leaked into the plan-only result.
     assert!(
         record.get("answer").is_none() && record.get("name").is_none(),
         "plan-only must not execute the candidate or synthesize an answer"
     );
 
-    // Exactly one chat completion — the planner. Zero synthesis. (The funnel
-    // may separately hit /embeddings, which is not a chat completion.)
     assert_eq!(
         stub.chat_bodies().len(),
         1,
         "plan-only must call the planner once and never synthesize"
     );
 
-    // The audit row records the routed intent + plan summary, but no executed
-    // query — nothing ran.
     let audit = rt
         .execute_query("SELECT * FROM red.ask.audit")
         .expect("read audit rows");
@@ -988,12 +871,6 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
         "plan-only records no executed query — nothing ran"
     );
 }
-
-// ===========================================================================
-// #1751 — `EXPLAIN ASK` shows the routed intent and the plan (retrieval,
-// provider, determinism, cost) WITHOUT executing the candidate or calling
-// the synthesis model — running at most the planner call.
-// ===========================================================================
 
 #[test]
 fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
@@ -1029,8 +906,6 @@ fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
         .first()
         .expect("EXPLAIN ASK returns one canonical row");
 
-    // The retrieval/provider/determinism/cost plan is present, and it now also
-    // carries the routed intent + candidate query.
     assert!(
         record.get("plan").is_some(),
         "EXPLAIN ASK must still carry the retrieval/provider/cost plan"
@@ -1042,17 +917,12 @@ fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
         "EXPLAIN ASK must surface the candidate query"
     );
 
-    // At most the planner call — exactly one chat completion, never synthesis.
     assert_eq!(
         stub.chat_bodies().len(),
         1,
         "EXPLAIN ASK runs at most the planner call and never synthesizes"
     );
 }
-
-// ===========================================================================
-// Scripted mock stub — sequenced chat completions + request-body capture.
-// ===========================================================================
 
 struct ScriptedStub {
     addr: SocketAddr,
@@ -1136,7 +1006,6 @@ impl Drop for ScriptedStub {
     }
 }
 
-/// Read a full HTTP/1.1 request; return (request-target, body).
 fn read_request(stream: &mut TcpStream) -> (String, String) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buffer = [0u8; 4096];
@@ -1245,9 +1114,6 @@ fn write_response_and_close(stream: &mut TcpStream, response: &[u8]) {
         .shutdown(Shutdown::Write)
         .expect("stub closes response half");
 
-    // On Windows, dropping a socket before the peer observes the FIN can turn
-    // a valid response into WSAECONNRESET. Wait briefly for the client to
-    // consume the response and close its read side.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut drain = [0u8; 256];
     loop {

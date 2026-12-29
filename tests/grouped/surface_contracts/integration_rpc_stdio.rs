@@ -1,9 +1,3 @@
-//! Integration test: spawn the `red` binary in `rpc --stdio` mode and
-//! exercise the JSON-RPC 2.0 protocol end-to-end.
-//!
-//! This is the contract test that drivers in every language must
-//! match. If this passes, the wire format is stable.
-
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -11,8 +5,6 @@ use std::process::{Command, Stdio};
 use serde_json::{json, Value};
 
 fn red_binary() -> PathBuf {
-    // CARGO_BIN_EXE_red is set by Cargo when running integration tests
-    // for a crate that has [[bin]] name = "red".
     PathBuf::from(env!("CARGO_BIN_EXE_red"))
 }
 
@@ -128,7 +120,6 @@ fn invalid_params_when_query_sql_missing() {
 #[test]
 fn pipelined_requests_keep_order() {
     let mut s = StdioSession::spawn();
-    // Pipeline 3 requests, read 3 responses in order.
     writeln!(
         s.stdin,
         r#"{{"jsonrpc":"2.0","id":1,"method":"version","params":{{}}}}"#
@@ -164,7 +155,6 @@ fn close_method_exits_cleanly() {
     let mut s = StdioSession::spawn();
     let resp = s.send(r#"{"jsonrpc":"2.0","id":1,"method":"close","params":{}}"#);
     assert!(resp.contains("\"id\":1"), "got: {resp}");
-    // Wait for the child to exit.
     let status = s.child.wait().expect("wait child");
     assert!(status.success(), "exit status: {status:?}");
 }

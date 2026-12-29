@@ -200,8 +200,6 @@ fn source_query(
     }
     sort_inputs.retain(|column| !columns.contains(column));
 
-    // Keep the base read on the ordinary authorized table/filter/index path.
-    // Its pagination belongs to the expanded rows, not the source rules.
     let mut input = query.clone();
     let mut fields = sort_inputs.clone();
     for item in &query.select_items {
@@ -244,8 +242,6 @@ fn source_query(
 }
 
 fn per_rule_limit(query: &TableQuery, occurrence_column: &str) -> usize {
-    // A rule's instants strictly increase. When the first sort key is
-    // the occurrence itself, later instants cannot displace its first k.
     let ordered_by_instant = query.order_by.first().is_some_and(|order| {
         order.ascending
             && order

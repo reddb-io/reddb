@@ -1,18 +1,3 @@
-//! Columns of a row policy that a row can hold in another spelling.
-//!
-//! A column that the table does not declare is stored as each row wrote it:
-//! `level` in one row, `LEVEL` in the next. A policy finds a column by its
-//! exact name first. When a row has no column of that name, the policy tests the
-//! value under the other spelling. Statements differ in how they store a keyword
-//! as a column name, so for these the policy tests both cases, also when the
-//! table declares the column.
-//!
-//! The exact name always comes first. A row with several other spellings is
-//! not admitted: no answer may depend on the order of its fields. A row can
-//! have a keyword in both cases, for example when the exact name holds the
-//! `DEFAULT`. A policy that a missing column could satisfy must then admit both
-//! values.
-
 use std::collections::BTreeSet;
 
 use reddb_engine::query::runtime::field_resolution;
@@ -24,34 +9,23 @@ use super::authz::policy_columns::{collect_expr_columns, collect_filter_columns}
 use super::*;
 use crate::storage::query::unified::UnifiedRecord;
 
-/// The function that tests the other spellings. A statement cannot name it,
-/// and a reader that does not know it rejects the row.
 pub(crate) const FUNCTION: &str = "ROW POLICY COLUMNS";
 
-/// The function that admits a row by a column in another spelling.
 pub(crate) const ADMITS: &str = "ROW POLICY OTHER COLUMNS";
 
-/// The function that tests the second value of a keyword column.
 pub(crate) const BOTH: &str = "ROW POLICY BOTH COLUMNS";
 
-/// The function around a part of a policy that a stored value can make fail.
-/// The condition is then unknown: an error would tell the caller of a row that
-/// the policy may hide, and quote its value.
 pub(crate) const GUARD: &str = "ROW POLICY VALUE";
 
-/// `policy` with every part that can fail inside a [`GUARD`].
 pub(super) fn guarded(mut policy: Filter) -> Filter {
     guard(&mut policy);
     policy
 }
 
 fn guard(filter: &mut Filter) {
-    // `NOT (...)` and `LIKE` are unknown without a value, which other
-    // comparisons are not. The second argument keeps that.
     let truth = reddb_rql::sql_lowering::boolean_column_test(filter)
         .map(|(operand, expected)| (operand.clone(), expected));
     if let Some((operand, expected)) = truth {
-        // `closed` and `NOT closed` are known by their form, and cannot fail.
         if !can_fail(&operand) {
             return;
         }
@@ -68,7 +42,6 @@ fn guard(filter: &mut Filter) {
             guard(right);
         }
         Filter::Not(inner) => guard(inner),
-        // A test of a distance has an operation of its own, which needs its form.
         Filter::CompareExpr { lhs, op, rhs } if !super::query_exec::is_geo_test(lhs, *op, rhs) => {
             guard_part(lhs);
             guard_part(rhs);
@@ -78,7 +51,6 @@ fn guard(filter: &mut Filter) {
 }
 
 fn guard_part(part: &mut Expr) {
-    // `= ANY (...)` is known by its form.
     if let Expr::FunctionCall { name, args, .. } = part {
         if name.eq_ignore_ascii_case("ANY") {
             args.iter_mut().for_each(guard_part);
@@ -99,8 +71,6 @@ fn guard_call(args: Vec<Expr>) -> Expr {
     }
 }
 
-/// Whether a stored value can make `part` fail. A function without a column,
-/// such as `CURRENT_TENANT()`, gives every row the same.
 fn can_fail(part: &Expr) -> bool {
     use reddb_engine::query::parameters::visit_expr;
     let reads_column = |part: &Expr| {
@@ -124,8 +94,6 @@ fn can_fail(part: &Expr) -> bool {
     fails
 }
 
-/// The part of a policy that a [`GUARD`] holds, and whether only TRUE and FALSE
-/// are values of it.
 pub(super) fn guarded_part(expr: &Expr) -> Option<(&Expr, bool)> {
     match expr {
         Expr::FunctionCall { name, args, .. } if name == GUARD => {
@@ -135,10 +103,7 @@ pub(super) fn guarded_part(expr: &Expr) -> Option<(&Expr, bool)> {
     }
 }
 
-/// The condition `part` with one [`GUARD`] around the whole instead of those
-/// inside it, for a reader that tests a condition with NULL logic.
 pub(super) fn guarded_whole(mut part: Expr) -> Filter {
-    // A guard that stays inside has no value, which hides the row.
     let _ = super::having_exists::rewrite_expr(&mut part, &mut |part| {
         let inner = guarded_part(part).map(|(inner, _)| inner.clone());
         let found = inner.is_some();
@@ -155,7 +120,6 @@ pub(super) fn guarded_whole(mut part: Expr) -> Filter {
     }
 }
 
-/// Whether `expr` holds a [`GUARD`].
 pub(super) fn holds_guard(expr: &Expr) -> bool {
     let mut found = false;
     reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
@@ -164,8 +128,6 @@ pub(super) fn holds_guard(expr: &Expr) -> bool {
     found
 }
 
-/// `policy` for the rows of `table`, with a test of the other spellings when
-/// a missing column could admit a row, or hide one because of a keyword.
 pub(super) fn with_other_spellings(db: &RedDB, table: &str, policy: Filter) -> Filter {
     let mut names = BTreeSet::new();
     collect_filter_columns(&policy, table, None, &mut names);
@@ -184,7 +146,6 @@ pub(super) fn with_other_spellings(db: &RedDB, table: &str, policy: Filter) -> F
         });
     }
     admitting.retain(|name| names.contains(name) || is_keyword(name));
-    // An EXISTS runs once per statement and place, so it has no second test.
     let subquery = super::where_subquery::any_expr(&policy, &|expr| {
         super::where_subquery::contains_subquery(expr)
     });
@@ -229,8 +190,6 @@ pub(super) fn with_other_spellings(db: &RedDB, table: &str, policy: Filter) -> F
     Filter::And(Box::new(policy), Box::new(test(BOTH, &twice)))
 }
 
-/// Whether `filter` holds the test of [`with_other_spellings`] or a [`GUARD`].
-/// Only the reader of a whole row of its table knows them.
 pub(super) fn needs_own_row(filter: &Filter) -> bool {
     match filter {
         Filter::And(left, right) | Filter::Or(left, right) => {
@@ -243,8 +202,6 @@ pub(super) fn needs_own_row(filter: &Filter) -> bool {
     }
 }
 
-/// The other names that statements give an entry named `key`: a part that is a
-/// keyword is stored in capitals by some and in lower case by others.
 pub(super) fn other_key_names(key: &str) -> Vec<String> {
     let mut names = vec![
         with_keywords(key, str::to_ascii_lowercase),
@@ -254,7 +211,6 @@ pub(super) fn other_key_names(key: &str) -> Vec<String> {
     names
 }
 
-/// `name` with a change to those of its parts that are keywords.
 fn with_keywords(name: &str, change: impl Fn(&str) -> String) -> String {
     let part = |part: &str| {
         if reddb_rql::lexer::is_keyword_or_special_token(part) {
@@ -266,10 +222,6 @@ fn with_keywords(name: &str, change: impl Fn(&str) -> String) -> String {
     name.split('.').map(part).collect::<Vec<_>>().join(".")
 }
 
-/// Prepare the names in a policy of `table`. The tenancy column is a keyword in
-/// lower case, as the statements of a user name it. A test that refuses the
-/// `key` of an entry refuses it under its other names too; a test that admits a
-/// `key` stays exact.
 pub(super) fn with_statement_names(
     db: &RedDB,
     table: &str,
@@ -378,7 +330,6 @@ fn refuse_other_key_names(filter: &mut Filter, negated: bool) {
     }
 }
 
-/// The columns of `filter` whose absence can make a condition true.
 fn collect_admitting(filter: &Filter, table: &str, names: &mut BTreeSet<String>) {
     let is_constant = |expr: &Expr| {
         let mut columns = BTreeSet::new();
@@ -390,7 +341,6 @@ fn collect_admitting(filter: &Filter, table: &str, names: &mut BTreeSet<String>)
             collect_admitting(left, table, names);
             collect_admitting(right, table, names);
         }
-        // Never true without a value.
         Filter::Compare { .. }
         | Filter::CompareFields { .. }
         | Filter::In { .. }
@@ -424,8 +374,6 @@ fn collect_admitting(filter: &Filter, table: &str, names: &mut BTreeSet<String>)
     }
 }
 
-/// The policy and the column names that `expr` tests, and the result for a row
-/// that has no column in another spelling.
 fn test_of(expr: &Expr) -> Option<(&Expr, impl Iterator<Item = &str>, bool)> {
     let Expr::FunctionCall { name, args, .. } = expr else {
         return None;
@@ -443,7 +391,6 @@ fn test_of(expr: &Expr) -> Option<(&Expr, impl Iterator<Item = &str>, bool)> {
     Some((policy, names, otherwise))
 }
 
-/// Whether `expr` is a test of [`with_other_spellings`].
 pub(super) fn is_test(expr: &Expr) -> bool {
     test_of(expr).is_some()
 }
@@ -452,9 +399,6 @@ fn tests_both(expr: &Expr) -> bool {
     matches!(expr, Expr::FunctionCall { name, .. } if name == BOTH)
 }
 
-/// The result of the test in `filter` for a row that has every column under
-/// its exact name, and no keyword a second time. `None` when the other
-/// spellings matter.
 pub(super) fn with_exact_names(filter: &Filter, has: impl Fn(&FieldRef) -> bool) -> Option<bool> {
     let Filter::CompareExpr { lhs, .. } = filter else {
         return None;
@@ -472,8 +416,6 @@ pub(super) fn with_exact_names(filter: &Filter, has: impl Fn(&FieldRef) -> bool)
     exact.then_some(otherwise)
 }
 
-/// The result of the test in `expr` for a whole row; `None` for any other
-/// expression. `evaluate` tests a policy on a row.
 pub(super) fn evaluate(
     expr: &Expr,
     record: &UnifiedRecord,
@@ -503,7 +445,6 @@ pub(super) fn evaluate(
     let mut renamed = None;
     for name in names {
         let path = field_resolution::parse_runtime_document_path(name);
-        // The NULL of a field whose object the row lacks is no value of it.
         let absent = path.len() > 1
             && record.get(&path[0]).is_none()
             && matches!(record.get(name), Some(Value::Null));
@@ -562,7 +503,6 @@ mod tests {
         "NOT (LOWER(level) = 'shut')",
         "id > 0 AND NOT (level = 'shut')",
     ];
-    /// Rows 1, 3 and 5 are admitted, whatever the name of their column.
     const ROWS: [&str; 7] = [
         r#"(id, note, level) VALUES (1, 'n', 'open')"#,
         r#"(id, note, level) VALUES (2, 'n', 'shut')"#,
@@ -579,7 +519,6 @@ mod tests {
         };
         admin(&format!("CREATE TABLE {name} (id INT, note TEXT)"));
         for row in ROWS {
-            // The first name in quotes is stored as it is written.
             let row = row.replace("level", "\"level\"");
             admin(&format!("INSERT INTO {name} {row}"));
         }
@@ -633,7 +572,6 @@ mod tests {
             ] {
                 let sql = read.replace("{t}", &name);
                 let seen = ids(&runtime, &sql);
-                // In a correlated subquery, NOT of a missing value is not true.
                 let expected: &[i64] = match read.contains("EXISTS") && policy.contains("NOT") {
                     true => &[1, 3],
                     false => &[1, 3, 5],
@@ -726,8 +664,6 @@ mod tests {
         }
     }
 
-    /// The object has another spelling, and the document has a field of the
-    /// same name as the one inside it.
     #[test]
     fn a_policy_finds_an_object_in_another_spelling_beside_a_field() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -756,7 +692,6 @@ mod tests {
         }
     }
 
-    /// A stored point keeps its tags in another collection.
     #[test]
     fn a_condition_reads_the_tags_of_stored_points() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -839,8 +774,6 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join(" || "));
     }
 
-    /// Points and vectors are tested with their tags and their metadata, one by
-    /// one and when they are new.
     #[test]
     fn a_policy_tests_what_is_stored_beside_the_row() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -898,8 +831,6 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join(" || "));
     }
 
-    /// Nobody changes or deletes a foreign point or vector, or hands their own
-    /// vector to someone else.
     #[test]
     fn a_policy_covers_every_change_of_points_and_vectors() {
         use crate::application::ports::RuntimeEntityPort;
@@ -942,7 +873,6 @@ mod tests {
                 admin(&format!("CREATE POLICY few ON {name} USING ({policy})"));
                 admin(&format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
             }
-            // The name and the number of each row, in the order of the names.
             let rows = |name: &str| {
                 let manager = runtime.db().store().get_collection(name).expect("rows");
                 let mut rows: Vec<_> = manager
@@ -1010,7 +940,6 @@ mod tests {
                     wrong.push(format!("{policy}: {what}: {done}"));
                 }
             }
-            // `DELETE` can't read the metadata, so it must not guess.
             for condition in ["", " WHERE content = 'b'"] {
                 let sql = format!("DELETE FROM {vectors}{condition}");
                 match as_user("writer", Role::Write, || runtime.execute_query(&sql)) {
@@ -1032,7 +961,6 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join(" || "));
     }
 
-    /// Groups, counts and extremes of vectors come only from admitted vectors.
     #[test]
     fn an_aggregate_tests_the_metadata_of_vectors() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -1123,9 +1051,6 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join(" || "));
     }
 
-    /// A rule finds a keyword column in both cases, whichever of them the rule
-    /// and the row have. The exact name decides about a row with both when the
-    /// rule needs a value.
     #[test]
     fn a_keyword_column_belongs_to_the_rule_in_both_cases() {
         let mut wrong = Vec::new();
@@ -1196,7 +1121,6 @@ mod tests {
                     wrong.push(format!("{rule}: {sql}: not {accepted}"));
                 }
             }
-            // The change would hand the row to another tenant.
             for id in [1, 3] {
                 let sql = format!(r#"UPDATE t SET "level" = 'b' WHERE id = {id}"#);
                 if member(&sql).is_ok_and(|result| result.affected_rows > 0) {
@@ -1212,8 +1136,6 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join(" || "));
     }
 
-    /// `INSERT` without quotes can store the declared column `level` as `LEVEL`,
-    /// next to an empty value or the `DEFAULT` under the exact name.
     #[test]
     fn a_policy_finds_a_declared_keyword_column_in_capitals() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -1268,8 +1190,6 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join(" || "));
     }
 
-    /// A denial covers an entry under both names of a keyword. A permission
-    /// stays exact, and an ordinary name has only one spelling.
     #[test]
     fn a_denied_key_is_denied_in_both_cases() {
         let mut wrong = Vec::new();
@@ -1359,8 +1279,6 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join(" || "));
     }
 
-    /// A policy on ordinary declared columns, or one that needs a value, stays as
-    /// it is.
     #[test]
     fn other_policies_do_not_change() {
         let (runtime, _auth) = setup_auth_runtime();

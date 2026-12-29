@@ -1,44 +1,3 @@
-//! Structured audit log for SOC 2 / HIPAA / ISO 27001 deploys.
-//!
-//! Replaces the previous free-form `record(action, principal, target,
-//! result, details)` API with a stable JSON-Lines schema keyed on
-//! `event_id`, `ts`, `principal`, `tenant`, `action`, `resource`,
-//! `outcome`, `detail`, `remote_addr`, and `correlation_id` so external
-//! tooling (Splunk, Datadog HEC, ELK, BigQuery, Athena) can ingest the
-//! file without per-deploy regex.
-//!
-//! Operational properties:
-//!   * **Async-write**: emit sites push onto a bounded `std::sync::mpsc`
-//!     channel; a dedicated thread owns the file handle and flushes on
-//!     a periodic timer (default 250 ms) or per-event when
-//!     `RED_AUDIT_FSYNC=every`. If the channel fills the emit site
-//!     falls back to a direct sync write — losing throughput is
-//!     preferable to dropping audit lines.
-//!   * **Rotation**: when the active file exceeds `RED_AUDIT_MAX_BYTES`
-//!     (default 64 MiB) the writer renames it to
-//!     `.audit.log.<ms>.zst`, zstd-compresses it, and starts a fresh
-//!     active file. The repo already pulls `zstd`; we don't add a gzip
-//!     dependency. Only the newest `RED_AUDIT_MAX_ARCHIVES` (default 16)
-//!     archives are kept, so the log's disk use is bounded; each pruning
-//!     writes an `audit.archive_pruned` event carrying the hash of the last
-//!     removed event. Deployments that must retain every event set
-//!     `RED_AUDIT_MAX_ARCHIVES=0` (keep all) and/or ship lines to a SIEM
-//!     with `RED_AUDIT_STREAM_URL`.
-//!   * **Hash chain (tamper-evidence)**: each event carries a
-//!     `prev_hash` field — the sha256 of the previous JSON line. An
-//!     auditor verifying the file recomputes the chain; a single edit
-//!     anywhere in the file breaks every subsequent hash. Does **not**
-//!     defend against an attacker with `root + write` (they could
-//!     rebuild the chain), but it does defend against accidental edits
-//!     and most insider tampering.
-//!   * **SIEM streaming**: when `RED_AUDIT_STREAM_URL` is set every
-//!     line is also POSTed to that URL fire-and-forget.
-//!
-//! Pre-1.0: the file format breaks from the previous shape. Old
-//! `.audit.log` files are NOT readable by the new query endpoint.
-//! That's an accepted regression — operators upgrading should rotate
-//! the file before the deploy.
-
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,14 +9,6 @@ use crate::crypto::{os_random, sha256};
 use crate::json::{Map, Value as JsonValue};
 use reddb_types::encoding::base64_encode;
 
-// ---------------------------------------------------------------------------
-// Schema
-// ---------------------------------------------------------------------------
-
-/// Auth pathway that produced the principal. Decoupled from
-/// `crate::auth::AuthSource` so we can record System / Anonymous /
-/// Session / ApiKey lanes that aren't surfaced by the runtime auth
-/// enum (which only covers Password / ClientCert / Oauth today).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditAuthSource {
     ApiKey,
@@ -96,7 +47,6 @@ impl AuditAuthSource {
     }
 }
 
-/// Outcome of the audited action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Success,
@@ -123,7 +73,6 @@ impl Outcome {
     }
 }
 
-/// Structured audit event. Serialised as one JSONL row per call.
 #[derive(Debug, Clone)]
 pub struct AuditEvent {
     pub ts: u128,
@@ -140,8 +89,6 @@ pub struct AuditEvent {
 }
 
 impl AuditEvent {
-    /// Convenience builder. The caller fills the required fields and
-    /// chains the optional ones — keeps emit sites readable.
     pub fn builder(action: impl Into<String>) -> AuditEventBuilder {
         AuditEventBuilder {
             inner: AuditEvent {
@@ -160,9 +107,6 @@ impl AuditEvent {
         }
     }
 
-    /// `principal` is often a name alone, and `tenant` the one that the
-    /// statement works for. Together they can look like another account, so
-    /// `detail.login` then says who logged in.
     fn with_login(self) -> Self {
         let Some(login) = crate::runtime::execution_context::current_auth_principal() else {
             return self;
@@ -174,9 +118,6 @@ impl AuditEvent {
         AuditEventBuilder { inner: self }.field(login).build()
     }
 
-    /// Wrap a pre-structured-API call into the new schema. Used by the
-    /// back-compat `record(action, principal, target, result, details)`
-    /// path so existing emit sites keep compiling.
     pub fn from_legacy(
         action: &str,
         principal: &str,
@@ -195,8 +136,6 @@ impl AuditEvent {
         };
         let mut detail = details;
         if !result.is_empty() && result != "ok" {
-            // Preserve the human-readable result string for forensic
-            // continuity with pre-restructuring lines.
             let mut obj = match detail {
                 JsonValue::Object(map) => map,
                 JsonValue::Null => Map::new(),
@@ -239,8 +178,6 @@ impl AuditEvent {
         }
     }
 
-    /// Render to a single JSONL line, optionally seeded with a
-    /// `prev_hash` for the tamper-evident chain.
     pub fn to_json_line(&self, prev_hash: Option<&str>) -> String {
         let mut object = Map::new();
         object.insert("ts".to_string(), JsonValue::Number(self.ts as f64));
@@ -285,9 +222,6 @@ impl AuditEvent {
         JsonValue::Object(object).to_string_compact()
     }
 
-    /// Parse one JSONL line back into an `AuditEvent`. Returns `None`
-    /// for legacy lines (pre-restructuring) or malformed JSON; callers
-    /// in the query path use this to filter.
     pub fn parse_line(line: &str) -> Option<Self> {
         let v: JsonValue = crate::json::from_str(line).ok()?;
         let action = v.get("action")?.as_str()?.to_string();
@@ -335,7 +269,6 @@ impl AuditEvent {
     }
 }
 
-/// Builder for `AuditEvent`. Generated by `AuditEvent::builder()`.
 pub struct AuditEventBuilder {
     inner: AuditEvent,
 }
@@ -376,16 +309,11 @@ impl AuditEventBuilder {
         self
     }
 
-    /// Add a single typed audit field to the detail object. Goes
-    /// through `AuditFieldEscaper` so caller-supplied bytes never
-    /// reach `format!` or string concatenation — see ADR 0010.
     pub fn field(mut self, field: AuditField) -> Self {
         let mut obj = match std::mem::replace(&mut self.inner.detail, JsonValue::Null) {
             JsonValue::Object(map) => map,
             JsonValue::Null => Map::new(),
             other => {
-                // Preserve any preceding non-object detail under a
-                // reserved key rather than dropping it on the floor.
                 let mut m = Map::new();
                 m.insert("legacy_detail".to_string(), other);
                 m
@@ -396,7 +324,6 @@ impl AuditEventBuilder {
         self
     }
 
-    /// Bulk variant of [`Self::field`] for multi-field call sites.
     pub fn fields(mut self, fields: impl IntoIterator<Item = AuditField>) -> Self {
         for f in fields {
             self = self.field(f);
@@ -419,25 +346,9 @@ impl AuditEventBuilder {
     }
 }
 
-// ---------------------------------------------------------------------------
-// AuditFieldEscaper — typed-field guard (ADR 0010 / issue #177)
-// ---------------------------------------------------------------------------
-
-/// Typed value variants accepted by the audit-field guard. The
-/// serializer (`to_json_line`) owns the framing; an `AuditValue`
-/// cannot smuggle structural bytes past the canonical encoder
-/// (`crate::serde_json::Value::escape_string`, RFC 8259 §7) because
-/// the variant is consumed as a typed value, not as an interpolated
-/// string. Adversarial corpora (CRLF, NUL, quote, semicolon,
-/// JSON-in-JSON, control bytes 0x00..0x20) survive the boundary
-/// because the encoder emits `\u00XX` escapes for every byte below
-/// 0x20.
 #[derive(Debug, Clone)]
 pub enum AuditValue {
     String(String),
-    /// Arbitrary bytes — base64-encoded on emit so non-UTF-8 payloads
-    /// (binary keys, raw frame bytes) never enter the JSON string
-    /// channel.
     Bytes(Vec<u8>),
     Number(i64),
     Bool(bool),
@@ -494,8 +405,6 @@ impl From<i64> for AuditValue {
 
 impl From<u64> for AuditValue {
     fn from(value: u64) -> Self {
-        // Saturate at i64::MAX rather than wrapping; audit fields
-        // are observability data, not arithmetic inputs.
         AuditValue::Number(if value > i64::MAX as u64 {
             i64::MAX
         } else {
@@ -535,10 +444,6 @@ impl<T: Into<AuditValue>> From<Option<T>> for AuditValue {
     }
 }
 
-/// A single typed audit field (key + typed value). Construction is
-/// gated by [`AuditFieldEscaper::field`] so the typed value cannot
-/// be bypassed — there is no `pub` constructor for the field that
-/// accepts a free-form string value.
 #[derive(Debug, Clone)]
 pub struct AuditField {
     name: &'static str,
@@ -554,28 +459,9 @@ impl AuditField {
     }
 }
 
-/// Typed-field guard for audit emission (ADR 0010).
-///
-/// The guard owns the boundary's escape contract: caller-supplied
-/// bytes always round-trip through a typed `AuditValue`, never
-/// through `format!`, never through string concatenation. The
-/// canonical JSON encoder is `crate::serde_json::Value::escape_string`
-/// (RFC 8259 §7 compliant after F-01 hotfix #181) which the
-/// `AuditEvent::to_json_line` serializer uses for every string slot.
-///
-/// The other two encoder paths in the codebase
-/// (`utils::json::JsonValue::write_json` and
-/// `presentation::query_result::write_json_string`) are correct after #181 but
-/// not the canonical owner of the audit boundary. Both are marked
-/// `#[deprecated]` on the audit path and remain in place for
-/// non-audit call sites pending follow-up retirement.
 pub struct AuditFieldEscaper;
 
 impl AuditFieldEscaper {
-    /// Construct a typed audit field. The `name` is `'static` so
-    /// the schema key set is fixed at compile time — only `value`
-    /// can carry attacker-influenced bytes, and `value` is a typed
-    /// enum, not a string sink.
     pub fn field(name: &'static str, value: impl Into<AuditValue>) -> AuditField {
         AuditField {
             name,
@@ -584,12 +470,6 @@ impl AuditFieldEscaper {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Identifier
-// ---------------------------------------------------------------------------
-
-/// Crockford-base32 ULID-like ID: 10-char timestamp prefix + 16-char
-/// random suffix = 26 chars total. Ordered lexicographically by time.
 fn new_event_id() -> String {
     const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let now_ms = crate::utils::now_unix_millis();
@@ -597,13 +477,11 @@ fn new_event_id() -> String {
     let _ = os_random::fill_bytes(&mut rand_bytes);
 
     let mut out = String::with_capacity(26);
-    // 48-bit timestamp -> 10 base32 chars (50 bits, top 2 are zero).
     for i in (0..10).rev() {
         let shift = (i as u32) * 5;
         let idx = ((now_ms >> shift) & 0x1f) as usize;
         out.push(ALPHABET[idx] as char);
     }
-    // 80 random bits -> 16 base32 chars.
     let mut acc: u128 = 0;
     for &b in &rand_bytes {
         acc = (acc << 8) | (b as u128);
@@ -616,18 +494,10 @@ fn new_event_id() -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Fsync mode
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FsyncMode {
-    /// Buffered, fsync only on rotation + shutdown.
     Off,
-    /// fsync after every event. Safe for HIPAA strong-durability.
     Every,
-    /// fsync every N ms (default 250) — compliance-appropriate
-    /// without tanking write throughput.
     Periodic,
 }
 
@@ -645,59 +515,35 @@ impl FsyncMode {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Channel message
-// ---------------------------------------------------------------------------
-
 enum WriterMsg {
     Event(Box<AuditEvent>),
     Flush(mpsc::Sender<()>),
     Shutdown,
 }
 
-// ---------------------------------------------------------------------------
-// AuditLogger
-// ---------------------------------------------------------------------------
-
 #[derive(Debug)]
 pub struct AuditLogger {
     path: PathBuf,
     tx: Mutex<Option<mpsc::SyncSender<WriterMsg>>>,
-    /// Direct-write fallback mutex. Used when the writer thread isn't
-    /// running (in-memory tests) or the channel is full and the emit
-    /// site picks the sync path so the event can't be dropped.
     fallback_lock: Mutex<()>,
-    /// Snapshot of the most recent line's sha256 for tamper-evidence.
-    /// Shared between the writer thread and the direct-write fallback
-    /// so the chain stays consistent across both paths.
     last_hash: Arc<Mutex<Option<String>>>,
     max_bytes: u64,
     fsync_mode: FsyncMode,
     stream_url: Option<String>,
-    /// Background-write flag; tests use `wait_idle()` to synchronise.
     writer_alive: Arc<AtomicBool>,
     pending: Arc<AtomicU64>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AuditLogger {
-    /// Write audit events to stderr without creating a file or writer thread.
     pub(crate) fn stderr() -> Self {
         Self::with_settings(PathBuf::new(), 0, FsyncMode::Periodic, None)
     }
 
-    /// Place the audit log next to the primary `.rdb` file so backup
-    /// + restore flows can ship it together.
     pub fn for_data_path(data_path: &Path) -> Self {
         Self::with_path(reddb_file::layout::legacy_audit_log_path(data_path))
     }
 
-    /// Resolve a [`crate::storage::layout::LogDestination`] into a concrete
-    /// audit-log sink. `File(p)` writes to that exact path (Performance /
-    /// Max tier route here). `Stderr` and `Syslog` fall back to the legacy
-    /// `.audit.log` next to `fallback_data_path` — emit sites still get
-    /// durable storage while the dedicated stderr / syslog sinks are not
-    /// yet wired (ADR 0018 marks Syslog as a stub-and-warn lane).
     pub fn for_destination(
         dest: &crate::storage::layout::LogDestination,
         fallback_data_path: &Path,
@@ -716,7 +562,6 @@ impl AuditLogger {
         }
     }
 
-    /// Direct constructor primarily for tests that want a custom path.
     pub fn with_path(path: PathBuf) -> Self {
         let max_bytes = std::env::var("RED_AUDIT_MAX_BYTES")
             .ok()
@@ -729,8 +574,6 @@ impl AuditLogger {
         Self::with_settings(path, max_bytes, fsync_mode, stream_url)
     }
 
-    /// Test/integration constructor with explicit settings — bypasses
-    /// env-var resolution so parallel tests don't race on `set_var`.
     pub fn with_max_bytes(path: PathBuf, max_bytes: u64) -> Self {
         Self::with_settings(path, max_bytes, FsyncMode::Periodic, None)
     }
@@ -743,8 +586,6 @@ impl AuditLogger {
     ) -> Self {
         let writer_alive = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicU64::new(0));
-        // Seed the chain from the existing tail so a restart doesn't
-        // break tamper evidence.
         let mut seed: Option<String> = None;
         if !path.as_os_str().is_empty() {
             if let Ok(body) = std::fs::read_to_string(&path) {
@@ -766,7 +607,6 @@ impl AuditLogger {
             pending: Arc::clone(&pending),
             handle: Mutex::new(None),
         };
-        // On the browser Worker, record_event uses the existing synchronous sink.
         #[cfg(not(target_family = "wasm"))]
         if !logger.path.as_os_str().is_empty() {
             logger.start_writer_thread();
@@ -778,7 +618,6 @@ impl AuditLogger {
         &self.path
     }
 
-    /// Active rotation threshold (bytes).
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
@@ -812,7 +651,6 @@ impl AuditLogger {
         *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
-    /// Latest tip-hash of the chain (for diagnostics + tests).
     pub fn current_hash(&self) -> Option<String> {
         self.last_hash
             .lock()
@@ -820,8 +658,6 @@ impl AuditLogger {
             .clone()
     }
 
-    /// Block until the writer thread has drained every pending event.
-    /// Tests use this to make assertions deterministic.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
@@ -837,8 +673,6 @@ impl AuditLogger {
         false
     }
 
-    /// Back-compat record signature. Used by every existing emit site.
-    /// Wraps into the new schema and forwards to `record_event`.
     pub fn record(
         &self,
         action: &str,
@@ -851,9 +685,6 @@ impl AuditLogger {
         self.record_event(event);
     }
 
-    /// Primary new entry point. Non-blocking when the channel has
-    /// capacity; falls back to a sync write when full or the writer
-    /// thread has shut down.
     pub fn record_event(&self, event: AuditEvent) {
         let event = event.with_login();
         let tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
@@ -888,8 +719,6 @@ impl AuditLogger {
         self.write_direct(recovered_event);
     }
 
-    /// Fallback path: a direct, synchronous append. Used when the
-    /// background channel is full or the writer thread isn't running.
     fn write_direct(&self, event: AuditEvent) {
         let _g = self.fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self
@@ -946,10 +775,6 @@ impl Drop for AuditLogger {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Writer thread
-// ---------------------------------------------------------------------------
-
 #[allow(clippy::too_many_arguments)]
 fn writer_loop(
     rx: mpsc::Receiver<WriterMsg>,
@@ -975,9 +800,6 @@ fn writer_loop(
             return;
         }
     };
-    // Track size in-memory; BufWriter hides the on-disk size until
-    // flush, and we rotate on bytes-actually-written so a slow
-    // flush cadence doesn't run away.
     let mut bytes_written: u64 = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
     let periodic_interval = Duration::from_millis(250);
@@ -985,8 +807,6 @@ fn writer_loop(
     let mut buffered_since_fsync: u64 = 0;
 
     loop {
-        // Wake up periodically so the periodic-fsync mode can run even
-        // when no events arrive (compliance-driven).
         let recv_timeout = match fsync_mode {
             FsyncMode::Periodic => periodic_interval,
             FsyncMode::Every | FsyncMode::Off => Duration::from_secs(1),
@@ -996,7 +816,7 @@ fn writer_loop(
                 let prev = last_hash.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let line = event.to_json_line(prev.as_deref());
 
-                let line_bytes = line.len() as u64 + 1; // newline
+                let line_bytes = line.len() as u64 + 1;
                 if let Err(err) = write_line(&mut writer, &line) {
                     tracing::warn!(
                         target: "reddb::audit",
@@ -1037,8 +857,6 @@ fn writer_loop(
                     FsyncMode::Off => {}
                 }
 
-                // Rotation check based on in-memory accounting; BufWriter
-                // metadata can lag.
                 if bytes_written >= max_bytes {
                     let _ = writer.flush();
                     let _ = writer.get_ref().sync_data();
@@ -1085,9 +903,6 @@ fn writer_loop(
                 let _ = writer.get_ref().sync_data();
                 last_flush = Instant::now();
                 buffered_since_fsync = 0;
-                // Acks are sent only after pending == 0; in this design
-                // every event sent before Flush has already been
-                // processed (channel is FIFO), so we can ack now.
                 let _ = ack.send(());
             }
             Ok(WriterMsg::Shutdown) => {
@@ -1159,13 +974,6 @@ fn append_line_with_rotation(
     Ok(None)
 }
 
-/// Rename the active file to `<path>.<ms>.zst` and zstd-compress it
-/// in-place. The compressed file replaces the renamed plaintext copy
-/// so the on-disk artefact is `.audit.log.<ms>.zst`.
-///
-/// Rotation timestamp uses unix nanos so back-to-back rotations
-/// under load (or in a tight test loop) don't collide on the same
-/// filename.
 fn rotate(active: &Path) -> std::io::Result<Option<reddb_file::AuditArchivePrune>> {
     let ts = crate::utils::now_unix_nanos();
     let rotation = reddb_file::rotate_audit_log(active, ts)?;
@@ -1193,8 +1001,6 @@ fn rotate(active: &Path) -> std::io::Result<Option<reddb_file::AuditArchivePrune
     }
 }
 
-/// Recorded in the active log when retention removes archives, so the
-/// remaining chain names the hash it starts from.
 fn archive_pruned_event(pruned: &reddb_file::AuditArchivePrune) -> AuditEvent {
     let archives: Vec<JsonValue> = pruned
         .removed
@@ -1221,9 +1027,6 @@ fn archive_pruned_event(pruned: &reddb_file::AuditArchivePrune) -> AuditEvent {
         .build()
 }
 
-/// Rotated archives kept next to the active file (`RED_AUDIT_MAX_ARCHIVES`,
-/// default 16; `0` keeps all). Bounds the log's disk use to about
-/// `RED_AUDIT_MAX_BYTES` plus that many compressed archives.
 fn archive_retention() -> usize {
     std::env::var("RED_AUDIT_MAX_ARCHIVES")
         .ok()
@@ -1233,16 +1036,9 @@ fn archive_retention() -> usize {
 
 const DEFAULT_AUDIT_MAX_ARCHIVES: usize = 16;
 
-// ---------------------------------------------------------------------------
-// SIEM streaming (fire-and-forget)
-// ---------------------------------------------------------------------------
-
 fn stream_post(url: &str, line: &str) {
     let url = url.to_string();
     let line = line.to_string();
-    // Spawn a one-shot thread; ureq builds a fresh agent per call.
-    // Best-effort: one attempt, no retry — SIEM ingestion lag is
-    // not the RedDB hot path's problem.
     let _ = thread::Builder::new()
         .name("reddb-audit-siem".to_string())
         .spawn(move || {
@@ -1259,10 +1055,6 @@ fn stream_post(url: &str, line: &str) {
                 .send(line.as_bytes());
         });
 }
-
-// ---------------------------------------------------------------------------
-// ISO-8601 helper (kept from the previous implementation)
-// ---------------------------------------------------------------------------
 
 fn format_iso8601(ms_since_epoch: u64) -> String {
     let secs = ms_since_epoch / 1000;
@@ -1291,10 +1083,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1529,10 +1317,6 @@ mod tests {
         assert!(a < b, "event_id ordering broken: {a} >= {b}");
     }
 
-    // -------------------------------------------------------------------
-    // AuditFieldEscaper / AuditValue tests (issue #177)
-    // -------------------------------------------------------------------
-
     #[test]
     fn audit_field_escaper_typed_string() {
         let f = AuditFieldEscaper::field("collection", "users");
@@ -1549,7 +1333,6 @@ mod tests {
         let f = AuditFieldEscaper::field("blob", bytes);
         let ev = AuditEvent::builder("test/bytes").field(f).build();
         let line = ev.to_json_line(None);
-        // base64 of 0xDEADBEEF is "3q2+7w=="
         assert!(
             line.contains("\"blob\":\"3q2+7w==\""),
             "expected base64 emission: {line}"
@@ -1571,11 +1354,6 @@ mod tests {
 
     #[test]
     fn audit_field_escaper_adversarial_corpus_preserves_structure() {
-        // The full F-01 / F-02 adversarial corpus: CRLF, NUL,
-        // quote, semicolon, JSON-in-JSON, control bytes 0x00..0x20.
-        // Every payload must encode to a single JSONL row that
-        // round-trips through the in-house parser back to the
-        // original bytes.
         let cases: &[(&str, &str)] = &[
             ("crlf", "line1\r\nline2"),
             ("nul", "before\0after"),
@@ -1586,12 +1364,6 @@ mod tests {
             ("backslash", "C:\\path\\file"),
             ("mixed", "name=\"x\"\n\\path\t\x01end"),
             ("empty", ""),
-            // Note: legal Unicode payloads round-trip through the
-            // RFC 8259 encoder fine; the in-house parser
-            // (`utils::json`) used by `crate::json::from_str` has a
-            // pre-existing byte-oriented bug for multi-byte UTF-8
-            // sequences, which is orthogonal to the F-01 / F-02
-            // boundary-smuggling threat model. ASCII-only here.
         ];
         let mut survivors = 0usize;
         for (label, payload) in cases {
@@ -1601,12 +1373,10 @@ mod tests {
                 .field(f)
                 .build();
             let line = ev.to_json_line(None);
-            // 1. exactly one row, no embedded newline.
             assert!(
                 !line.contains('\n'),
                 "{label}: embedded newline in JSONL row: {line:?}"
             );
-            // 2. parse back via the canonical decoder and read user_input.
             let parsed: JsonValue = crate::json::from_str(&line)
                 .unwrap_or_else(|err| panic!("{label}: line did not parse: {err} :: {line:?}"));
             let detail = parsed.get("detail").expect("detail present");
@@ -1629,7 +1399,6 @@ mod tests {
     fn audit_emission_emits_one_line_per_call_through_guard() {
         let data = temp_data_path("guard-emission");
         let logger = AuditLogger::for_data_path(&data);
-        // Smuggle attempt: NUL + CRLF + JSON-injection in collection name.
         let attacker = "users\";DROP\r\n{\"x\":1}\0";
         logger.record_event(
             AuditEvent::builder("admin/scan")
@@ -1641,7 +1410,6 @@ mod tests {
         let body = std::fs::read_to_string(logger.path()).unwrap();
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 1, "guard must emit exactly one JSONL row");
-        // The smuggled "{...}" cannot have escaped the JSON string.
         let parsed: JsonValue = crate::json::from_str(lines[0]).unwrap();
         let recovered = parsed
             .get("detail")
@@ -1669,17 +1437,6 @@ mod tests {
     }
 
     proptest::proptest! {
-        /// Random user-supplied strings must always round-trip through
-        /// the typed-field guard exactly. No silent drops, no smuggling.
-        ///
-        /// ASCII-only here: the encoder is RFC 8259 §7 compliant for
-        /// arbitrary Unicode, but the in-house decoder shared by
-        /// `crate::json::from_str` (`utils::json::parse_string`) is
-        /// byte-oriented for non-escape characters and does not
-        /// recompose multi-byte UTF-8 sequences. The boundary-smuggling
-        /// threat model is about control bytes (0x00..0x20) and
-        /// structural bytes (`"`, `\`, `\r`, `\n`), not legal Unicode,
-        /// so this restriction does not narrow the security claim.
         #[test]
         fn prop_audit_field_round_trips_arbitrary_strings(
             payload in proptest::string::string_regex("[\\x00-\\x7f]{0,128}").unwrap()
@@ -1687,7 +1444,6 @@ mod tests {
             let f = AuditFieldEscaper::field("p", payload.as_str());
             let ev = AuditEvent::builder("prop/test").field(f).build();
             let line = ev.to_json_line(None);
-            // Single-line invariant.
             proptest::prop_assert!(!line.contains('\n'));
             let parsed: JsonValue = crate::json::from_str(&line)
                 .expect("emission must always parse");
@@ -1699,8 +1455,6 @@ mod tests {
             proptest::prop_assert_eq!(recovered, payload.as_str());
         }
 
-        /// Random byte sequences via base64 round-trip — non-UTF-8
-        /// payloads must never enter the JSON string channel raw.
         #[test]
         fn prop_audit_field_bytes_base64_round_trip(
             bytes in proptest::collection::vec(proptest::bits::u8::ANY, 0..64)

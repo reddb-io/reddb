@@ -1,6 +1,3 @@
-//! Reads by index in a transaction while others change the same table (B-715).
-//! Every answer is compared with a full read of the same snapshot.
-
 use super::closed_rows::LISTED_READS;
 use super::index_store::MutationTestPhase;
 use super::transaction_index_tests::{first_rows, Server, READS_BY_INDEX, SETUPS};
@@ -9,7 +6,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-/// `id`, `v` and `owner` of the rows of `items`.
 pub(super) type Rows = Vec<(i64, i64, i64)>;
 
 pub(super) fn rows(server: &Server, connection: u64, condition: &str) -> Rows {
@@ -30,7 +26,6 @@ pub(super) fn rows(server: &Server, connection: u64, condition: &str) -> Rows {
     rows
 }
 
-/// The condition as an index can answer it, and the same one for a full read.
 fn conditions(kind: u64, id: u64, v: u64, owner: u64) -> (String, String) {
     match kind {
         0 => (format!("id = {id}"), format!("id + 0 = {id}")),
@@ -61,8 +56,6 @@ impl Random {
     }
 }
 
-/// One short transaction with random changes. Another writer can win a row, and
-/// then this one starts again. Any other error is a fault.
 fn one_transaction(server: &Server, connection: u64, random: &mut Random, new_id: &mut u64) {
     let conflict = |sql: &str| match server.try_run(connection, sql) {
         Ok(_) => false,
@@ -72,7 +65,6 @@ fn one_transaction(server: &Server, connection: u64, random: &mut Random, new_id
     server.run(connection, "BEGIN");
     let mut saved = false;
     for step in 0..2 + random.below(5) {
-        // Mostly rows that only this writer changes.
         let id = match random.below(5) {
             0 => random.below(300),
             _ => random.below(37) * 8 + connection % 8,
@@ -115,7 +107,6 @@ fn one_transaction(server: &Server, connection: u64, random: &mut Random, new_id
 #[test]
 fn eight_writers_read_what_their_snapshot_holds() {
     const WRITERS: u64 = 8;
-    // Four processes of this test at once still end in 40 s.
     const TRANSACTIONS: usize = 5;
     for (setup, (method, on_disk)) in SETUPS.into_iter().enumerate() {
         let server = Server::start(method, on_disk);
@@ -124,7 +115,6 @@ fn eight_writers_read_what_their_snapshot_holds() {
         std::thread::scope(|scope| {
             let (server, by_index, by_list) = (&server, &by_index, &by_list);
             let running = &running;
-            /// Also when a writer panics, so that the test ends.
             struct Done<'a>(&'a AtomicUsize);
             impl Drop for Done<'_> {
                 fn drop(&mut self) {
@@ -143,8 +133,6 @@ fn eight_writers_read_what_their_snapshot_holds() {
                     by_list.fetch_add(LISTED_READS.get(), Ordering::SeqCst);
                 });
             }
-            // Statements without a transaction, checkpoints and the removal of
-            // old versions.
             scope.spawn(move || {
                 let mut random = Random(setup as u64 + 99);
                 while running.load(Ordering::SeqCst) > 0 {
@@ -182,8 +170,6 @@ fn eight_writers_read_what_their_snapshot_holds() {
     }
 }
 
-/// Undo takes the entry of the new version away before the old one is back.
-/// Another transaction that reads in between still finds the row.
 #[test]
 fn a_row_is_found_while_its_update_is_undone() {
     let pauses = [
@@ -231,14 +217,11 @@ fn a_row_is_found_while_its_update_is_undone() {
                         });
                         is_read
                     });
-                    // Of a row whose writer is gone, the unique check removes
-                    // the entry.
                     let (insert, is_inserted) = channel();
                     scope.spawn(move || {
                         let sql = "INSERT INTO items (id, v, owner) VALUES (5, 77, 1) ON CONFLICT (id) DO NOTHING";
                         let _ = insert.send(server.try_run(4, sql).map(|answer| answer.affected_rows));
                     });
-                    // Some of them wait for the undo.
                     let early = reads
                         .each_ref()
                         .map(|read| read.recv_timeout(Duration::from_millis(300)).ok());

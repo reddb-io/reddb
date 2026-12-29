@@ -1,6 +1,3 @@
-//! Rows that are read back from the log can have their columns in another order
-//! than the table. A `GROUP BY` over them must still read the named column.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -20,7 +17,6 @@ fn exec(runtime: &RedDBRuntime, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql:.120}: {error}"));
 }
 
-/// Column `key` of each answered row, with column `value` beside it.
 fn pairs(runtime: &RedDBRuntime, sql: &str, key: &str, value: &str) -> Vec<(String, i64)> {
     let result = runtime
         .execute_query(sql)
@@ -40,9 +36,6 @@ fn pairs(runtime: &RedDBRuntime, sql: &str, key: &str, value: &str) -> Vec<(Stri
 }
 
 fn compare(runtime: &RedDBRuntime, what: &str) {
-    // The first `GROUP BY` reads the rows, the later ones what it prepared. A
-    // new name each time keeps a stored result from answering. The counts come
-    // first: a sum can prepare more columns and hide a wrong count.
     for sum in [false, true] {
         for round in 0..4 {
             for key in ["word", "small", "flag"] {
@@ -91,8 +84,6 @@ fn filled(path: &Path) -> RedDBRuntime {
     runtime
 }
 
-/// Opens a copy of the files as they are now: the end of the process, without
-/// another checkpoint.
 fn stopped_and_opened(runtime: RedDBRuntime, directory: &Path) -> RedDBRuntime {
     std::mem::forget(runtime);
     let copy = directory.join("after");
@@ -139,8 +130,6 @@ fn group_by_reads_the_named_column_after_a_column_was_removed() {
 
 #[test]
 fn group_by_reads_the_named_column_of_rows_without_some_columns() {
-    // Which columns are left out, and which of them a later change sets, decides
-    // the order in the log.
     for (columns, values, later) in [
         ("n, word, small", "'new', 1", &["amount = 4"][..]),
         ("n, word, flag", "'new', TRUE", &["amount = 4"][..]),
@@ -165,7 +154,6 @@ fn group_by_reads_the_named_column_of_rows_without_some_columns() {
 fn an_insert_from_groups_stores_the_groups_of_the_named_column() {
     let directory = tempfile::tempdir().expect("directory");
     let runtime = filled(&directory.path().join("t.rdb"));
-    // Before the groups: a new table makes the server prepare them again.
     exec(&runtime, "CREATE TABLE o (what TEXT, many BIGINT)");
     exec(&runtime, "ALTER TABLE t ADD COLUMN later TEXT");
     exec(&runtime, "UPDATE t SET word = 'zz' WHERE small = 1");

@@ -1,4 +1,3 @@
-//! Boundary contracts independent of the versions in Cargo.lock.
 use primitive_compat::{
     b64::Base64, hexadecimal, serde_json as json, text, utils::json::JSON_MAX_NESTING_DEPTH,
 };
@@ -6,7 +5,6 @@ use std::fmt::Write;
 
 #[test]
 fn every_unicode_scalar_survives_utf16_escapes_and_utf8_json() {
-    // Keep the working set small, including for the 1,048,576 surrogate pairs.
     let mut plain = String::new();
     let mut escaped = String::new();
     for page in 0..=0x10ff {
@@ -54,7 +52,6 @@ fn lone_surrogates_invalid_pairs_and_truncated_multibyte_sequences_fail() {
             assert!(json::from_slice::<String>(&input).is_err(), "{input:?}");
         }
     }
-    // Overlong NUL, encoded surrogate, beyond U+10FFFF, raw UTF-16LE.
     for input in [
         b"\"\xc0\x80\"".as_slice(),
         b"\"\xed\xa0\x80\"",
@@ -81,7 +78,6 @@ fn multilingual_keys_values_and_binary_buffers_preserve_exact_units() {
         document.to_string_compact()
     );
 
-    // Binary codecs preserve either byte order without interpreting a BOM.
     for order in [u16::to_le_bytes, u16::to_be_bytes] {
         let raw = text.encode_utf16().flat_map(order).collect::<Vec<_>>();
         assert_eq!(hexadecimal::decode(hexadecimal::encode(&raw)).unwrap(), raw);
@@ -167,8 +163,6 @@ fn typed_integer_decode_never_truncates_wraps_or_saturates() {
 fn long_mixed_script_runs_cross_escaped_and_raw_boundaries() {
     let raw = "汉𠮷".repeat(16_384);
     let encoded = format!(r#""{raw}\u0000{raw}A\uD840\uDC00{raw}""#);
-    // Revalidating the remaining UTF-8 per scalar scanned over 16 GiB for
-    // this 336 KiB input. Allow seconds for a normally sub-millisecond parse.
     let start = std::time::Instant::now();
     let decoded = json::from_str::<String>(&encoded).unwrap();
     let elapsed = start.elapsed();

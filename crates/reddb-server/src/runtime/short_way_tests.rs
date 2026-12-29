@@ -1,7 +1,3 @@
-//! Which ways into the server reach the short ways for one row: an `UPDATE`, an
-//! `INSERT` and a read by the key. Counted where the short way ends, not read
-//! from the code.
-
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -26,9 +22,7 @@ use crate::rpc_stdio::EmbeddedRpcSession;
 
 const TIMES: i64 = 3;
 
-/// One client, with the way it sends a statement.
 enum Client {
-    /// `execute_query` and `execute_query_with_params`: Rust, C and Python.
     Embedded(Arc<RedDBRuntime>),
     Http(crate::server::RedDBServer),
     Grpc(RedDbClient<tonic::transport::Channel>),
@@ -42,10 +36,8 @@ enum Client {
 }
 
 impl Client {
-    /// Whether it sends statements without `$1`, and with it.
     fn forms(&self) -> [bool; 2] {
         match self {
-            // The values in the text become the parameters of these three.
             Self::GrpcPrepared(_) | Self::RedWirePrepared(_) | Self::StdioPrepared(_) => {
                 [false, true]
             }
@@ -186,7 +178,6 @@ async fn connect_redwire(address: SocketAddr) -> TcpStream {
     stream
 }
 
-/// A string as PostgreSQL's protocol sends it.
 fn text(value: &str) -> Vec<u8> {
     [value.as_bytes(), &[0]].concat()
 }
@@ -197,7 +188,6 @@ async fn pg_send(stream: &mut TcpStream, tag: u8, body: &[u8]) {
     stream.write_all(&message).await.unwrap();
 }
 
-/// Read up to `ReadyForQuery`, without an error in between.
 async fn pg_ready(stream: &mut TcpStream, sql: &str) {
     loop {
         let tag = stream.read_u8().await.unwrap();
@@ -227,7 +217,6 @@ async fn connect_pg(address: SocketAddr) -> TcpStream {
     stream
 }
 
-/// Every client of one server. The servers stop with the test's Tokio runtime.
 async fn clients(runtime: &Arc<RedDBRuntime>) -> Vec<(&'static str, Client)> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let grpc = listener.local_addr().unwrap();
@@ -298,8 +287,6 @@ fn number(runtime: &RedDBRuntime, sql: &str) -> Option<Value> {
     record.get("n").cloned()
 }
 
-/// Every client runs each statement [`TIMES`] times. Returns the statements that
-/// missed the short way, and prints the table.
 async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
     runtime
         .execute_query("CREATE TABLE short (id INTEGER PRIMARY KEY, n INTEGER)")
@@ -318,7 +305,6 @@ async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
             .filter(|(_, sends)| *sends)
         {
             let form = if with_values { "$1" } else { "text" };
-            // The name, the statement, its values, and which counter it raises.
             for (what, counter) in [
                 ("SET n = 5", 0),
                 ("SET n = n + 2", 0),
@@ -367,7 +353,6 @@ async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
                     ));
                 }
             }
-            // The short way writes the same as the long one.
             let sql = format!("SELECT n FROM short WHERE id = {row}");
             assert_eq!(number(&runtime, &sql), Some(Value::Integer(5 + 2 * TIMES)));
         }
@@ -382,14 +367,10 @@ async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
     missed
 }
 
-/// RedWire answers a prepared read of one table before it comes here
-/// (`wire::query_direct`).
 fn left_out(missed: &str) -> bool {
     missed.contains(", RedWire, prepared, $1, SELECT: 0 of")
 }
 
-/// The values in the text of an `UPDATE` share one plan, and the short way
-/// writes what the long one does. What it can't read, it leaves alone.
 #[test]
 fn an_update_with_its_values_in_the_text_takes_the_short_way() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
@@ -429,7 +410,6 @@ fn an_update_with_its_values_in_the_text_takes_the_short_way() {
         let before = counted(&runtime)[0];
         let changed = runtime.execute_query(&format!("UPDATE short SET {set} WHERE id = 1"));
         assert_eq!(counted(&runtime)[0] - before, u64::from(short), "{set}");
-        // This condition keeps the long way.
         let sql = format!("UPDATE long SET {set} WHERE id IN (1)");
         let before = counted(&runtime)[0];
         let expected = runtime.execute_query(&sql);
@@ -479,9 +459,6 @@ async fn every_client_reaches_the_short_ways_of_a_primary() {
     assert!(missed.is_empty(), "{missed:#?}");
 }
 
-/// The short way for a read skips the checks of a login, and none of them knows
-/// row policies. Such a statement must not take them, prepared or not. A write
-/// asks for the rights of its caller itself.
 #[tokio::test]
 async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
@@ -501,12 +478,10 @@ async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
     }
     let session = || EmbeddedRpcSession::new(Arc::clone(&runtime));
     let mut new_row = 100;
-    // Both clients work on this thread, where the login is.
     for (name, mut client) in [
         ("embedded", Client::Embedded(Arc::clone(&runtime))),
         ("prepared", Client::StdioPrepared(session())),
     ] {
-        // How many updates, inserts and reads take the short way.
         for (table, login, short) in [
             ("open", false, [2, 1, 2]),
             ("open", true, [2, 1, 0]),
@@ -534,7 +509,6 @@ async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
                 let sql = format!("SELECT n FROM {table} WHERE id = $1");
                 client.run(&sql, &[id]).await;
             }
-            // The policy hides this row from the UPDATE too.
             let sql = format!("UPDATE {table} SET n = $1 WHERE id = $2");
             client.run(&sql, &[7, 2]).await;
             super::impl_core::clear_current_auth_identity();

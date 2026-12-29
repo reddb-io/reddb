@@ -1,7 +1,3 @@
-//! An index must give the same answers whenever it was created: before,
-//! between or after the rows (`B-404`). Every table here has a twin without an
-//! index that shows the right answer.
-
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -13,7 +9,6 @@ use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_i
 use crate::storage::{EntityId, StorageDeployPreset};
 use crate::RedDBRuntime;
 
-/// Where a database keeps its indexes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Indexes {
     InMemory,
@@ -39,7 +34,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
 }
 
-/// Every record as text, in the order of the answer.
 fn answer(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
     let result = runtime
         .execute_query(sql)
@@ -63,7 +57,6 @@ fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
     ids
 }
 
-/// Runs `sql` on the table with an index, `x_…`, and on its twin, `p_…`.
 fn both(runtime: &RedDBRuntime, name: &str, sql: &str) {
     for twin in ["x", "p"] {
         run(runtime, &sql.replace("{t}", &format!("{twin}_{name}")));
@@ -196,8 +189,6 @@ fn an_index_answers_right_before_between_and_after_the_rows() {
     }
 }
 
-/// Rows on disk and rows in memory, and a reader that starts while the index is
-/// created. Only `CONCURRENTLY` lets it read at that moment; otherwise it waits.
 #[test]
 fn an_index_answers_right_for_rows_that_were_on_disk() {
     for indexes in PLACES {
@@ -337,10 +328,8 @@ fn a_refused_replacement_keeps_the_old_index() {
         let refused = |runtime: &RedDBRuntime, sql: &str| {
             assert!(runtime.execute_query(sql).is_err(), "{indexes:?}: {sql}");
         };
-        // Rows 0 and 3 have the same g.
         refused(&runtime, "CREATE UNIQUE INDEX i ON x_rows (g)");
         let old_index_works = |runtime: &RedDBRuntime, when: &str| {
-            // `idx_id` is there too: the server creates it by itself.
             let mut named = runtime.index_store_ref().list_indices("x_rows");
             named.retain(|index| index.name == "i");
             assert_eq!(named.len(), 1, "{indexes:?} {when}");
@@ -412,7 +401,6 @@ fn a_row_written_while_its_index_is_created_is_found() {
                 run(&writer, "INSERT INTO items (id, v) VALUES (2, 20)");
                 run(&writer, "UPDATE items SET v = 30 WHERE id = 1");
             });
-            // Long enough for the writer to wait for this index.
             std::thread::sleep(Duration::from_millis(100));
             started.lock().unwrap().send(handle).unwrap();
         }));
@@ -440,7 +428,6 @@ fn dropping_one_of_two_indexes_keeps_the_answers_right() {
             &runtime,
             "INSERT INTO items (id, v) VALUES (1, 10), (2, 20)",
         );
-        // This one stays in memory until the next start.
         run(&runtime, "CREATE INDEX CONCURRENTLY one ON items (v)");
         run(&runtime, "CREATE INDEX two ON items (v)");
         run(&runtime, "INSERT INTO items (id, v) VALUES (3, 30)");
@@ -484,7 +471,6 @@ fn an_index_on_documents_finds_later_documents() {
     }
 }
 
-/// A row can change between the index lookup and the read of the row.
 #[test]
 fn a_row_is_checked_again_after_the_index_lookup() {
     let directory = tempfile::tempdir().expect("directory");
@@ -501,7 +487,6 @@ fn a_row_is_checked_again_after_the_index_lookup() {
             stored = Some(row.id);
             true
         });
-    // The lookup still names the row for a value that it no longer has.
     let sorted = &runtime.index_store_ref().sorted;
     sorted.insert_one("items", "v", &Value::Integer(90), stored.expect("row"));
     for condition in ["v > 50", "v BETWEEN 80 AND 95", "v IN (90, 91)"] {
@@ -511,9 +496,6 @@ fn a_row_is_checked_again_after_the_index_lookup() {
     assert_eq!(ids(&runtime, "SELECT id FROM items WHERE v < 50"), [1]);
 }
 
-/// `v` repeats every 500 rows, so an answer sorted by `v` has equal values.
-/// The rows of the two tables have different row ids, and an `UPDATE` writes
-/// its rows in the order of those: only `id` puts equal values in one order.
 fn insert_repeating(runtime: &RedDBRuntime, name: &str, rows: std::ops::Range<i64>) {
     let rows: Vec<String> = rows
         .map(|id| format!("({id}, {}, {})", id % 500, id % 3))
@@ -550,7 +532,6 @@ fn assert_same_ranges(runtime: &RedDBRuntime, name: &str, when: &str) {
     }
 }
 
-/// A range that holds a tenth of the rows is read through the index (`B-610`).
 #[test]
 fn a_range_with_many_rows_gives_the_rows_of_the_table() {
     for indexes in PLACES {

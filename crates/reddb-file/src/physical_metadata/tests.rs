@@ -88,8 +88,6 @@ fn journal_paths_of_a_bare_file_name_are_looked_up_in_the_current_folder() {
     remove_imported_physical_metadata_sidecars(&data_path).unwrap();
 }
 
-/// #2376: a plain truncate-then-write let a concurrent reader observe an
-/// empty or half-written document. Saves must publish atomically.
 #[test]
 fn physical_metadata_saves_are_atomic_for_concurrent_readers() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -194,7 +192,6 @@ fn physical_metadata_document_root_envelope_round_trips() {
     assert_eq!(decoded.snapshots_json.len(), 1);
     assert_eq!(decoded, document);
 
-    // The parts are copied into one valid document.
     let whole: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(
         encode_physical_metadata_document_root_json(&document, true).unwrap(),
@@ -529,7 +526,6 @@ fn physical_collection_contract_with_ai_policy_round_trips() {
         contract
     );
 
-    // A present-but-empty policy round-trips through the Null modality arms.
     let bare = PhysicalCollectionContract {
         graph_contract: None,
         ai_policy: Some(PhysicalAiPolicy {

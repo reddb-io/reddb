@@ -1,16 +1,3 @@
-//! Direct binary prepared-statement C ABI (`reddb_prepare` / `reddb_stmt_*`).
-//!
-//! Bypasses JSON-RPC parsing and response serialization completely:
-//! - Parameters are bound as typed Rust [`Value`]s directly into a reusable
-//!   per-statement `Vec<Value>`.
-//! - Autocommit execution dispatches directly onto
-//!   [`RedDBRuntime::execute_query_with_params`] with zero mutex acquisition in
-//!   `reddb-ffi`, hitting RedDB's lock-free thread-local fast-path plan caches
-//!   (`try_fast_param_indexed_lookup`, `try_fast_param_insert`,
-//!   `try_fast_param_update`) and concurrent WAL group commit.
-//! - Result columns borrow directly from the executed [`RuntimeQueryResult`]
-//!   with zero allocations and zero `CString` copies.
-
 use std::ffi::{c_char, c_int, CStr};
 use std::ptr;
 use std::sync::{Arc, Weak};
@@ -64,15 +51,9 @@ enum StmtOutcome {
 
 #[derive(Clone)]
 enum FastInsertPlanCache {
-    /// Statement is not a user-parameterized `INSERT`.
     NotInsert,
-    /// Parameterized `INSERT` that could not be resolved yet (or raced DDL).
     Unresolved,
-    /// Resolved at the current `ddl_epoch` as ineligible; re-checked on
-    /// `reprepare` whenever `ddl_epoch` advances.
     Ineligible,
-    /// DDL-epoch-pinned `FastParamInsertPlan` token ready for direct typed
-    /// execution with zero SQL lookup or `RuntimeQueryResult` allocation.
     Compiled {
         epoch: u64,
         token: Arc<dyn std::any::Any + Send + Sync>,
@@ -81,17 +62,9 @@ enum FastInsertPlanCache {
 
 #[derive(Clone)]
 enum FastSelectPlanCache {
-    /// Statement is not a user-parameterized `SELECT`.
     NotSelect,
-    /// Parameterized `SELECT` that could not be resolved yet (e.g. empty
-    /// collection before first insert or raced DDL).
     Unresolved,
-    /// Resolved at the current `ddl_epoch` as ineligible; re-checked on
-    /// `reprepare` whenever `ddl_epoch` advances.
     Ineligible,
-    /// DDL-epoch-pinned `FastPointLookupPlan` token (`TABLE` or `DOCUMENT`)
-    /// ready for direct typed execution with zero SQL parsing, zero plan-cache
-    /// lookup, and zero `RuntimeQueryResult` / `UnifiedRecord` allocation.
     Compiled {
         epoch: u64,
         token: Arc<dyn std::any::Any + Send + Sync>,
@@ -174,9 +147,6 @@ impl StmtResult {
     }
 }
 
-/// Opaque prepared-statement handle owned by one thread/caller at a time.
-/// Multiple threads may hold distinct `ReddbStmt` handles against the same
-/// `ReddbHandle` and execute concurrently with zero shared locks.
 #[repr(C)]
 pub struct ReddbStmt {
     engine: Weak<OpenEngine>,
@@ -189,11 +159,7 @@ pub struct ReddbStmt {
     fast_select_cache: FastSelectPlanCache,
     params: Vec<Value>,
     result: Option<StmtResult>,
-    /// Next row index to hand out on `step`. `None` means the statement has
-    /// not yet been executed since `prepare` or `reset`.
     next_row: Option<usize>,
-    /// Materialized column projection used only when a row carries overflow
-    /// fields or its schema order differs from `result.result.columns`.
     overflow_row: Vec<(Arc<str>, Value)>,
     uses_overflow_row: bool,
     affected_rows: u64,
@@ -337,8 +303,6 @@ impl ReddbStmt {
             ));
         }
 
-        // Refresh prepared entry automatically if DDL epoch advanced after
-        // prepare, matching SQLite's transparent statement re-prepare.
         let current_epoch = engine.runtime.ddl_epoch();
         if self.ddl_epoch != current_epoch {
             self.reprepare(&engine)?;
@@ -596,9 +560,6 @@ impl ReddbStmt {
         let Some(record) = result.result.records.get(current_idx) else {
             return;
         };
-        // Fast path (99.9% of SQL queries): columnar record with no overflow
-        // and columns already matching the SQL projection order -> O(1) slice
-        // indexing with zero heap allocations!
         let proj = &result.result.columns;
         let fast_aligned = record.overflow().is_none()
             && (proj.is_empty()
@@ -846,16 +807,6 @@ pub(crate) fn value_as_double(value: &Value) -> f64 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Additive C ABI Exports (100% backward-compatible with REDDB_ABI_VERSION 1)
-// ---------------------------------------------------------------------------
-
-/// Prepare a SQL statement for direct binary parameter binding and execution.
-///
-/// # Safety
-///
-/// `handle` must be a live handle from `reddb_open`, `sql` a NUL-terminated
-/// UTF-8 string, `out_stmt` writable storage, and `out_error` NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_prepare(
     handle: *mut ReddbHandle,
@@ -871,9 +822,7 @@ pub unsafe extern "C" fn reddb_prepare(
                 "handle, sql, and out_stmt must not be NULL".to_string(),
             ));
         }
-        // SAFETY: guaranteed by C ABI contract.
         let handle = unsafe { &*handle };
-        // SAFETY: guaranteed by C ABI contract.
         let sql = unsafe { CStr::from_ptr(sql) }.to_str().map_err(|_| {
             (
                 ReddbStatus::InvalidArgument,
@@ -882,79 +831,49 @@ pub unsafe extern "C" fn reddb_prepare(
         })?;
         let engine = handle.get_engine()?;
         let stmt = ReddbStmt::prepare(&engine, sql)?;
-        // SAFETY: `out_stmt` was validated non-null above.
         unsafe { ptr::write(out_stmt, Box::into_raw(Box::new(stmt))) };
         Ok(())
     }) as c_int
 }
 
-/// Return the number of positional parameters expected by `stmt`.
-///
-/// # Safety
-///
-/// `stmt` must be NULL or a live pointer returned by `reddb_prepare`.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_param_count(stmt: *const ReddbStmt) -> u32 {
     if stmt.is_null() {
         return 0;
     }
-    // SAFETY: guaranteed by C ABI contract.
     let stmt = unsafe { &*stmt };
     u32::try_from(stmt.params.len()).unwrap_or(u32::MAX)
 }
 
-/// Reset the row cursor of `stmt` for re-execution (retaining parameter bindings).
-///
-/// # Safety
-///
-/// `stmt` must be a live pointer returned by `reddb_prepare`.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_reset(stmt: *mut ReddbStmt) -> c_int {
     if stmt.is_null() {
         return ReddbStatus::InvalidArgument as c_int;
     }
-    // SAFETY: guaranteed by C ABI contract.
     unsafe { (&mut *stmt).reset() };
     ReddbStatus::Ok as c_int
 }
 
-/// Reset all bound parameter slots back to `NULL`.
-///
-/// # Safety
-///
-/// `stmt` must be a live pointer returned by `reddb_prepare`.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_clear_bindings(stmt: *mut ReddbStmt) -> c_int {
     if stmt.is_null() {
         return ReddbStatus::InvalidArgument as c_int;
     }
-    // SAFETY: guaranteed by C ABI contract.
     unsafe { (&mut *stmt).clear_bindings() };
     ReddbStatus::Ok as c_int
 }
 
-/// Bind `NULL` to 1-based parameter `index`.
-///
-/// # Safety
-///
-/// `stmt` must be a live pointer returned by `reddb_prepare`.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_bind_null(stmt: *mut ReddbStmt, index: u32) -> c_int {
     if stmt.is_null() {
         return ReddbStatus::InvalidArgument as c_int;
     }
-    // SAFETY: guaranteed by C ABI contract.
     match unsafe { (&mut *stmt).bind_slot(index, Value::Null) } {
         Ok(()) => ReddbStatus::Ok as c_int,
         Err((status, _)) => status as c_int,
     }
 }
 
-/// Bind a boolean (`0` = false, non-zero = true) to 1-based parameter `index`.
-///
-/// # Safety
-///
-/// `stmt` must be a live pointer returned by `reddb_prepare`.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_bind_bool(
     stmt: *mut ReddbStmt,
@@ -964,18 +883,12 @@ pub unsafe extern "C" fn reddb_stmt_bind_bool(
     if stmt.is_null() {
         return ReddbStatus::InvalidArgument as c_int;
     }
-    // SAFETY: guaranteed by C ABI contract.
     match unsafe { (&mut *stmt).bind_slot(index, Value::Boolean(value != 0)) } {
         Ok(()) => ReddbStatus::Ok as c_int,
         Err((status, _)) => status as c_int,
     }
 }
 
-/// Bind a signed 64-bit integer to 1-based parameter `index`.
-///
-/// # Safety
-///
-/// `stmt` must be a live pointer returned by `reddb_prepare`.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_bind_int64(
     stmt: *mut ReddbStmt,
@@ -985,18 +898,12 @@ pub unsafe extern "C" fn reddb_stmt_bind_int64(
     if stmt.is_null() {
         return ReddbStatus::InvalidArgument as c_int;
     }
-    // SAFETY: guaranteed by C ABI contract.
     match unsafe { (&mut *stmt).bind_slot(index, Value::Integer(value)) } {
         Ok(()) => ReddbStatus::Ok as c_int,
         Err((status, _)) => status as c_int,
     }
 }
 
-/// Bind an unsigned 64-bit integer to 1-based parameter `index`.
-///
-/// # Safety
-///
-/// `stmt` must be a live pointer returned by `reddb_prepare`.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_bind_uint64(
     stmt: *mut ReddbStmt,
@@ -1006,18 +913,12 @@ pub unsafe extern "C" fn reddb_stmt_bind_uint64(
     if stmt.is_null() {
         return ReddbStatus::InvalidArgument as c_int;
     }
-    // SAFETY: guaranteed by C ABI contract.
     match unsafe { (&mut *stmt).bind_slot(index, Value::UnsignedInteger(value)) } {
         Ok(()) => ReddbStatus::Ok as c_int,
         Err((status, _)) => status as c_int,
     }
 }
 
-/// Bind an IEEE-754 `f64` to 1-based parameter `index`.
-///
-/// # Safety
-///
-/// `stmt` must be a live pointer returned by `reddb_prepare`.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_bind_double(
     stmt: *mut ReddbStmt,
@@ -1027,21 +928,12 @@ pub unsafe extern "C" fn reddb_stmt_bind_double(
     if stmt.is_null() {
         return ReddbStatus::InvalidArgument as c_int;
     }
-    // SAFETY: guaranteed by C ABI contract.
     match unsafe { (&mut *stmt).bind_slot(index, Value::Float(value)) } {
         Ok(()) => ReddbStatus::Ok as c_int,
         Err((status, _)) => status as c_int,
     }
 }
 
-/// Bind UTF-8 text to 1-based parameter `index`.
-///
-/// When `len == usize::MAX`, `utf8` is treated as a NUL-terminated C string.
-///
-/// # Safety
-///
-/// `stmt` must be live; when `len == usize::MAX`, `utf8` must be NUL-terminated;
-/// otherwise `utf8` must point to `len` readable bytes (or be NULL if `len == 0`).
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_bind_text(
     stmt: *mut ReddbStmt,
@@ -1059,32 +951,23 @@ pub unsafe extern "C" fn reddb_stmt_bind_text(
             return ReddbStatus::InvalidArgument as c_int;
         }
     } else if len == usize::MAX {
-        // SAFETY: caller passed `SIZE_MAX`, guaranteeing NUL termination.
         match unsafe { CStr::from_ptr(utf8) }.to_str() {
             Ok(s) => s,
             Err(_) => return ReddbStatus::InvalidArgument as c_int,
         }
     } else {
-        // SAFETY: caller guaranteed `len` readable bytes at `utf8`.
         let bytes = unsafe { std::slice::from_raw_parts(utf8.cast::<u8>(), len) };
         match std::str::from_utf8(bytes) {
             Ok(s) => s,
             Err(_) => return ReddbStatus::InvalidArgument as c_int,
         }
     };
-    // SAFETY: guaranteed by C ABI contract.
     match unsafe { (&mut *stmt).bind_slot(index, Value::text(text)) } {
         Ok(()) => ReddbStatus::Ok as c_int,
         Err((status, _)) => status as c_int,
     }
 }
 
-/// Bind raw bytes (`BLOB`) to 1-based parameter `index`.
-///
-/// # Safety
-///
-/// `stmt` must be live; `bytes` must point to `len` readable bytes (or be NULL
-/// when `len == 0`).
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_bind_blob(
     stmt: *mut ReddbStmt,
@@ -1102,23 +985,14 @@ pub unsafe extern "C" fn reddb_stmt_bind_blob(
             return ReddbStatus::InvalidArgument as c_int;
         }
     } else {
-        // SAFETY: caller guaranteed `len` readable bytes at `bytes`.
         unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
     };
-    // SAFETY: guaranteed by C ABI contract.
     match unsafe { (&mut *stmt).bind_slot(index, Value::Blob(payload)) } {
         Ok(()) => ReddbStatus::Ok as c_int,
         Err((status, _)) => status as c_int,
     }
 }
 
-/// Execute `stmt` (on first call after `prepare`/`reset`) or advance to the
-/// next result row. Returns `REDDB_ROW` (`100`), `REDDB_DONE` (`101`), or a
-/// `ReddbStatus` error code (`1..4`).
-///
-/// # Safety
-///
-/// `stmt` must be live; `out_error` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_step(
     stmt: *mut ReddbStmt,
@@ -1132,7 +1006,6 @@ pub unsafe extern "C" fn reddb_stmt_step(
                 "stmt must not be NULL".to_string(),
             ));
         }
-        // SAFETY: guaranteed by C ABI contract.
         unsafe { (&mut *stmt).step() }
     })) {
         Ok(Ok(code)) => code,
@@ -1147,40 +1020,23 @@ pub unsafe extern "C" fn reddb_stmt_step(
     }
 }
 
-/// Return the number of affected rows from the most recent execution of `stmt`.
-///
-/// # Safety
-///
-/// `stmt` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_affected_rows(stmt: *const ReddbStmt) -> u64 {
     if stmt.is_null() {
         return 0;
     }
-    // SAFETY: guaranteed by C ABI contract.
     unsafe { (&*stmt).affected_rows }
 }
 
-/// Return the number of columns in the current row of `stmt`.
-///
-/// # Safety
-///
-/// `stmt` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_column_count(stmt: *const ReddbStmt) -> u32 {
     if stmt.is_null() {
         return 0;
     }
-    // SAFETY: guaranteed by C ABI contract.
     let count = unsafe { (&*stmt).column_count() };
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// Borrow the UTF-8 column name bytes for 0-based `col_index`.
-///
-/// # Safety
-///
-/// `stmt` must be NULL or live; `out_len` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_column_name(
     stmt: *const ReddbStmt,
@@ -1188,7 +1044,6 @@ pub unsafe extern "C" fn reddb_stmt_column_name(
     out_len: *mut usize,
 ) -> *const c_char {
     if !out_len.is_null() {
-        // SAFETY: caller supplied writable `out_len`.
         unsafe { ptr::write(out_len, 0) };
     }
     if stmt.is_null() {
@@ -1197,22 +1052,15 @@ pub unsafe extern "C" fn reddb_stmt_column_name(
     let Some(idx) = usize::try_from(col_index).ok() else {
         return ptr::null();
     };
-    // SAFETY: guaranteed by C ABI contract.
     let Some(name) = (unsafe { (&*stmt).column_name_at(idx) }) else {
         return ptr::null();
     };
     if !out_len.is_null() {
-        // SAFETY: caller supplied writable `out_len`.
         unsafe { ptr::write(out_len, name.len()) };
     }
     name.as_ptr().cast::<c_char>()
 }
 
-/// Return the `ReddbValueType` of column `col_index` in the current row.
-///
-/// # Safety
-///
-/// `stmt` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_column_type(stmt: *const ReddbStmt, col_index: u32) -> c_int {
     if stmt.is_null() {
@@ -1221,17 +1069,11 @@ pub unsafe extern "C" fn reddb_stmt_column_type(stmt: *const ReddbStmt, col_inde
     let Some(idx) = usize::try_from(col_index).ok() else {
         return ReddbValueType::Null as c_int;
     };
-    // SAFETY: guaranteed by C ABI contract.
     let kind =
         unsafe { (&*stmt).column_value_at(idx) }.map_or(ReddbValueType::Null, value_type_code);
     kind as c_int
 }
 
-/// Read column `col_index` as a boolean (`0` or `1`).
-///
-/// # Safety
-///
-/// `stmt` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_column_bool(stmt: *const ReddbStmt, col_index: u32) -> i32 {
     if stmt.is_null() {
@@ -1240,7 +1082,6 @@ pub unsafe extern "C" fn reddb_stmt_column_bool(stmt: *const ReddbStmt, col_inde
     let Some(idx) = usize::try_from(col_index).ok() else {
         return 0;
     };
-    // SAFETY: guaranteed by C ABI contract.
     match unsafe { (&*stmt).column_value_at(idx) } {
         Some(Value::Boolean(b)) => i32::from(*b),
         Some(Value::Integer(n) | Value::BigInt(n)) => i32::from(*n != 0),
@@ -1249,11 +1090,6 @@ pub unsafe extern "C" fn reddb_stmt_column_bool(stmt: *const ReddbStmt, col_inde
     }
 }
 
-/// Read column `col_index` as a signed 64-bit integer.
-///
-/// # Safety
-///
-/// `stmt` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_column_int64(stmt: *const ReddbStmt, col_index: u32) -> i64 {
     if stmt.is_null() {
@@ -1262,7 +1098,6 @@ pub unsafe extern "C" fn reddb_stmt_column_int64(stmt: *const ReddbStmt, col_ind
     let Some(idx) = usize::try_from(col_index).ok() else {
         return 0;
     };
-    // SAFETY: guaranteed by C ABI contract.
     match unsafe { (&*stmt).column_value_at(idx) } {
         Some(
             Value::Integer(n)
@@ -1279,11 +1114,6 @@ pub unsafe extern "C" fn reddb_stmt_column_int64(stmt: *const ReddbStmt, col_ind
     }
 }
 
-/// Read column `col_index` as an unsigned 64-bit integer.
-///
-/// # Safety
-///
-/// `stmt` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_column_uint64(stmt: *const ReddbStmt, col_index: u32) -> u64 {
     if stmt.is_null() {
@@ -1292,7 +1122,6 @@ pub unsafe extern "C" fn reddb_stmt_column_uint64(stmt: *const ReddbStmt, col_in
     let Some(idx) = usize::try_from(col_index).ok() else {
         return 0;
     };
-    // SAFETY: guaranteed by C ABI contract.
     match unsafe { (&*stmt).column_value_at(idx) } {
         Some(Value::UnsignedInteger(n)) => *n,
         Some(Value::Integer(n) | Value::BigInt(n)) => u64::try_from(*n).unwrap_or(0),
@@ -1301,11 +1130,6 @@ pub unsafe extern "C" fn reddb_stmt_column_uint64(stmt: *const ReddbStmt, col_in
     }
 }
 
-/// Read column `col_index` as an IEEE-754 `f64`.
-///
-/// # Safety
-///
-/// `stmt` must be NULL or live.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_column_double(stmt: *const ReddbStmt, col_index: u32) -> f64 {
     if stmt.is_null() {
@@ -1314,7 +1138,6 @@ pub unsafe extern "C" fn reddb_stmt_column_double(stmt: *const ReddbStmt, col_in
     let Some(idx) = usize::try_from(col_index).ok() else {
         return 0.0;
     };
-    // SAFETY: guaranteed by C ABI contract.
     match unsafe { (&*stmt).column_value_at(idx) } {
         Some(Value::Float(f)) => *f,
         Some(Value::Integer(n) | Value::BigInt(n)) => *n as f64,
@@ -1324,11 +1147,6 @@ pub unsafe extern "C" fn reddb_stmt_column_double(stmt: *const ReddbStmt, col_in
     }
 }
 
-/// Borrow UTF-8 bytes directly from column `col_index` with zero allocations.
-///
-/// # Safety
-///
-/// `stmt` must be NULL or live; `out_len` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_column_text(
     stmt: *const ReddbStmt,
@@ -1336,7 +1154,6 @@ pub unsafe extern "C" fn reddb_stmt_column_text(
     out_len: *mut usize,
 ) -> *const c_char {
     if !out_len.is_null() {
-        // SAFETY: caller supplied writable `out_len`.
         unsafe { ptr::write(out_len, 0) };
     }
     if stmt.is_null() {
@@ -1345,22 +1162,15 @@ pub unsafe extern "C" fn reddb_stmt_column_text(
     let Some(idx) = usize::try_from(col_index).ok() else {
         return ptr::null();
     };
-    // SAFETY: guaranteed by C ABI contract.
     let Some(text) = unsafe { (&*stmt).column_value_at(idx) }.and_then(value_borrowed_str) else {
         return ptr::null();
     };
     if !out_len.is_null() {
-        // SAFETY: caller supplied writable `out_len`.
         unsafe { ptr::write(out_len, text.len()) };
     }
     text.as_ptr().cast::<c_char>()
 }
 
-/// Borrow raw bytes directly from column `col_index` with zero allocations.
-///
-/// # Safety
-///
-/// `stmt` must be NULL or live; `out_len` must be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_column_blob(
     stmt: *const ReddbStmt,
@@ -1368,7 +1178,6 @@ pub unsafe extern "C" fn reddb_stmt_column_blob(
     out_len: *mut usize,
 ) -> *const u8 {
     if !out_len.is_null() {
-        // SAFETY: caller supplied writable `out_len`.
         unsafe { ptr::write(out_len, 0) };
     }
     if stmt.is_null() {
@@ -1377,28 +1186,19 @@ pub unsafe extern "C" fn reddb_stmt_column_blob(
     let Some(idx) = usize::try_from(col_index).ok() else {
         return ptr::null();
     };
-    // SAFETY: guaranteed by C ABI contract.
     let Some(bytes) = unsafe { (&*stmt).column_value_at(idx) }.and_then(value_borrowed_bytes)
     else {
         return ptr::null();
     };
     if !out_len.is_null() {
-        // SAFETY: caller supplied writable `out_len`.
         unsafe { ptr::write(out_len, bytes.len()) };
     }
     bytes.as_ptr()
 }
 
-/// Destroy a prepared statement. Passing NULL is safe.
-///
-/// # Safety
-///
-/// `stmt` must be NULL or a live pointer returned by `reddb_prepare`, passed at
-/// most once.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_stmt_finalize(stmt: *mut ReddbStmt) {
     if !stmt.is_null() {
-        // SAFETY: ownership transfers back to Rust for destruction.
         drop(unsafe { Box::from_raw(stmt) });
     }
 }

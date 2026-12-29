@@ -1,19 +1,3 @@
-//! Issue #580 — DeclarativeRetention slice 1.
-//!
-//! End-to-end coverage for `ALTER COLLECTION ... SET RETENTION` /
-//! `UNSET RETENTION`:
-//!
-//! 1. Lazy-on-scan filter — SELECT returns only fresh rows once
-//!    retention is set; UNSET re-exposes the previously-hidden rows
-//!    (no physical drop happened).
-//! 2. Setting retention on a collection without a timestamp column
-//!    returns a typed error at ALTER time.
-//! 3. WAL replay — restart of a persistent engine rehydrates the
-//!    `retention_duration_ms` policy on the descriptor.
-//! 4. `red.retention` virtual view exposes the seven columns
-//!    (four contract columns + three sweeper observability columns
-//!    added in slice 12).
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -24,14 +8,6 @@ use reddb_types::Value;
 
 #[test]
 fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
-    // Issue #584 slice 12 — retention now physically reclaims expired
-    // rows via the background sweeper (~500ms cadence). The original
-    // slice-11 "UNSET reveals previously-hidden rows" semantic only
-    // holds within the sweeper window. This test asserts both halves:
-    //   1. Inside the sweeper window the lazy-on-scan filter hides
-    //      expired rows and UNSET re-exposes them (slice 11).
-    //   2. After the sweeper has had a chance to tick (slice 12), the
-    //      rows are physically gone and UNSET cannot resurrect them.
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
 
@@ -45,9 +21,6 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
     })
     .expect("insert row");
 
-    // Retention 1s — wait just long enough for the row to be expired
-    // by the lazy filter but *not* long enough for the 500ms sweeper
-    // to have its first physical tick after the policy goes live.
     q.execute(ExecuteQueryInput {
         query: "ALTER COLLECTION events SET RETENTION 1 s".into(),
     })
@@ -66,8 +39,6 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
         "expired rows should be hidden by the lazy-on-scan filter"
     );
 
-    // Now drive the sweeper deterministically and assert physical
-    // removal — UNSET cannot resurrect rows the sweeper has reclaimed.
     rt.sweep_retention_tick(1_000);
 
     q.execute(ExecuteQueryInput {
@@ -147,7 +118,6 @@ fn retention_policy_persists_across_restart() {
             "WAL replay must rehydrate the retention policy"
         );
 
-        // `red.retention` exposes the four contract columns.
         let q = &rt;
         let result = q
             .execute(ExecuteQueryInput {

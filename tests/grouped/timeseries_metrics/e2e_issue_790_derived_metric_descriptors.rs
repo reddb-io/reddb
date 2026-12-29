@@ -1,23 +1,3 @@
-//! Issue #790 — Store derived metric descriptors over collections without
-//! executing them.
-//!
-//! A *derived* metric descriptor names the inputs a future execution layer
-//! would consume: an analytics source profile, a free-form query
-//! expression, an evaluation window, and an optional time-field override.
-//! v0 persists the metadata only — there is no engine that turns these
-//! into a value yet. This suite pins:
-//!
-//! * KPI-style derived descriptors (source + query + window) persist and
-//!   survive a checkpoint/reopen cycle;
-//! * SLI-style derived descriptors (with TIME_FIELD override) persist the
-//!   same way;
-//! * `READ METRIC <path>` (attempting to read the *output*) returns a
-//!   structured "not yet implemented" response that names both the path
-//!   and the v0 boundary, so callers can tell it apart from a missing
-//!   descriptor;
-//! * The descriptor itself is reachable through `red.analytics.metrics`
-//!   even when the output read is unsupported.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -136,8 +116,6 @@ fn sli_derived_descriptor_persists_time_field_override() {
 
 #[test]
 fn raw_descriptor_leaves_derived_columns_null() {
-    // Raw (non-derived) descriptors must still surface NULL for the new
-    // derived-only columns; the catalog shape is uniform across roles.
     let rt = runtime();
     exec(
         &rt,
@@ -171,8 +149,6 @@ fn read_metric_output_returns_not_yet_implemented() {
          WINDOW 1 DAY",
     );
 
-    // Descriptor itself is reachable — the error path is for the value
-    // read, not the descriptor read.
     let descriptor = exec(
         &rt,
         "SELECT path FROM red.analytics.metrics \
@@ -200,9 +176,6 @@ fn read_metric_output_returns_not_yet_implemented() {
 
 #[test]
 fn read_metric_output_unsupported_even_for_unknown_path() {
-    // The v0 boundary fires before existence is consulted; we do not want
-    // callers to use the error wording as a "does this exist?" oracle for
-    // an unimplemented surface. Any READ METRIC reaches the same wall.
     let rt = runtime();
     let err = rt
         .execute_query("READ METRIC infra.never.declared")

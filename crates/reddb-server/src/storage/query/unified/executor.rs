@@ -21,25 +21,18 @@ use reddb_types::Value;
 pub type EdgeProperties = HashMap<(String, String, String), HashMap<String, Value>>;
 
 pub struct UnifiedExecutor {
-    /// Graph storage
     graph: Arc<GraphStore>,
-    /// Graph-table index for joins
     index: Arc<GraphTableIndex>,
-    /// Optional node properties loaded from the unified entity store
     node_properties: Arc<HashMap<String, HashMap<String, Value>>>,
-    /// Optional edge properties loaded from the unified entity store, keyed by
-    /// `(from, canonical_label, to)` because GraphStore adjacency omits edge ids.
     edge_properties: Arc<EdgeProperties>,
     work_check: Option<fn(u64) -> Result<(), ExecutionError>>,
 }
 
 impl UnifiedExecutor {
-    /// Create a new executor
     pub fn new(graph: Arc<GraphStore>, index: Arc<GraphTableIndex>) -> Self {
         Self::new_with_node_properties(graph, index, HashMap::new())
     }
 
-    /// Create a new executor with node properties
     pub fn new_with_node_properties(
         graph: Arc<GraphStore>,
         index: Arc<GraphTableIndex>,
@@ -137,10 +130,6 @@ impl UnifiedExecutor {
             .and_then(|properties| properties.get(property).cloned())
     }
 
-    /// Execute a query directly against a graph reference
-    ///
-    /// This is a convenience method for simple graph-only queries.
-    /// For table joins, use `new()` with proper Arc ownership.
     pub fn execute_on(
         graph: &GraphStore,
         query: &QueryExpr,
@@ -148,7 +137,6 @@ impl UnifiedExecutor {
         Self::execute_on_with_node_properties(graph, query, HashMap::new())
     }
 
-    /// Execute a query directly against a graph reference with custom node properties
     pub fn execute_on_with_node_properties(
         graph: &GraphStore,
         query: &QueryExpr,
@@ -301,11 +289,6 @@ impl UnifiedExecutor {
         }
     }
 
-    /// Execute a graph query on a specific graph reference
-    ///
-    /// Runtime `MATCH` execution uses the passed `graph` because the
-    /// runtime materialises a fresh `GraphStore` per query, so
-    /// `self.graph` is empty here.
     fn exec_graph_on(
         &self,
         graph: &GraphStore,
@@ -316,7 +299,6 @@ impl UnifiedExecutor {
         let effective_filter = effective_graph_filter(query);
         let effective_projections = effective_graph_projections(query);
 
-        // Prune only starts that cannot pass the full filter below.
         let matches = self.match_pattern_on(graph, query, effective_filter.as_ref(), &mut stats)?;
 
         for matched in matches {
@@ -335,7 +317,6 @@ impl UnifiedExecutor {
         Ok(result)
     }
 
-    /// Execute a path query on a specific graph reference
     fn exec_path_on(
         &self,
         graph: &GraphStore,
@@ -343,11 +324,9 @@ impl UnifiedExecutor {
     ) -> Result<UnifiedResult, ExecutionError> {
         let mut result = UnifiedResult::empty();
 
-        // BFS to find paths
         let mut queue: VecDeque<(String, GraphPath)> = VecDeque::new();
         let mut visited: HashSet<String> = HashSet::new();
 
-        // Get start node IDs from selector
         let start_ids = self.resolve_selector_on(graph, &query.from);
 
         for start in start_ids {
@@ -373,10 +352,7 @@ impl UnifiedExecutor {
                 continue;
             }
 
-            // Expand to neighbors
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&current) {
-                // Check via filter — strings, compared against the legacy
-                // edge enum's canonical name.
                 if !query.via.is_empty() && !query.via.iter().any(|via| via == edge_type.as_str()) {
                     continue;
                 }
@@ -394,7 +370,6 @@ impl UnifiedExecutor {
         Ok(result)
     }
 
-    /// Resolve a node selector to IDs on a specific graph
     fn resolve_selector_on(&self, graph: &GraphStore, selector: &NodeSelector) -> Vec<String> {
         match selector {
             NodeSelector::ById(id) => vec![id.clone()],
@@ -413,13 +388,10 @@ impl UnifiedExecutor {
                 } {
                     let mut ids = Vec::new();
 
-                    // Fast path: query the bidirectional graph-table index first
                     if let Some(node_id) = self.index.get_node_for_row(table_id, row_id) {
                         ids.push(node_id);
                     }
 
-                    // Fallback path: for callers that don't register index mappings yet,
-                    // scan graph nodes directly by table_ref row linkage.
                     if ids.is_empty() {
                         ids.extend(graph.iter_nodes().filter_map(|node| {
                             let table_ref = node.table_ref?;
@@ -439,27 +411,18 @@ impl UnifiedExecutor {
         }
     }
 
-    /// Execute a query
     pub fn execute(&self, query: &QueryExpr) -> Result<UnifiedResult, ExecutionError> {
         match query {
             QueryExpr::Table(q) => self.exec_table(q),
             QueryExpr::Graph(q) => self.exec_graph_on(&self.graph, q),
             QueryExpr::Join(q) => self.exec_join(q),
             QueryExpr::Path(q) => self.exec_path(q),
-            QueryExpr::Vector(_) => {
-                // Vector execution requires VectorStore integration
-                // This will be implemented in the VectorExecutor
-                Err(ExecutionError::new(
-                    "Vector queries not yet implemented in UnifiedExecutor",
-                ))
-            }
-            QueryExpr::Hybrid(_) => {
-                // Hybrid execution requires both structured and vector execution
-                // This will be implemented in the HybridExecutor
-                Err(ExecutionError::new(
-                    "Hybrid queries not yet implemented in UnifiedExecutor",
-                ))
-            }
+            QueryExpr::Vector(_) => Err(ExecutionError::new(
+                "Vector queries not yet implemented in UnifiedExecutor",
+            )),
+            QueryExpr::Hybrid(_) => Err(ExecutionError::new(
+                "Hybrid queries not yet implemented in UnifiedExecutor",
+            )),
             QueryExpr::Insert(_)
             | QueryExpr::Update(_)
             | QueryExpr::Delete(_)
@@ -557,12 +520,7 @@ impl UnifiedExecutor {
         }
     }
 
-    /// Execute a table query
-    /// Note: Without actual table storage access, this returns empty result.
-    /// In production, this would integrate with the table storage engine.
     fn exec_table(&self, _query: &TableQuery) -> Result<UnifiedResult, ExecutionError> {
-        // Table execution requires table storage integration
-        // For now, return empty result
         Ok(UnifiedResult::empty())
     }
 
@@ -570,9 +528,6 @@ impl UnifiedExecutor {
         limit.is_some_and(|limit| row_count as u64 >= limit)
     }
 
-    /// Only a comparison against a literal can be decided from one node.
-    /// Require a fixed chain so a later hop cannot replace the binding or
-    /// report a missing source that pruning would otherwise hide.
     fn first_node_comparison<'a>(
         &self,
         pattern: &GraphPattern,
@@ -587,7 +542,6 @@ impl UnifiedExecutor {
             FieldRef::NodeId { alias } => (alias, "id"),
             FieldRef::EdgeProperty { .. } => return None,
         };
-        // Checked calls must retain their original work charges and errors.
         if self.work_check.is_some()
             || crate::runtime::masking::any_active_masking()
             || pattern.edges.is_empty()
@@ -622,7 +576,6 @@ impl UnifiedExecutor {
             return Ok(Vec::new());
         }
 
-        // Start with first node pattern
         let first = &pattern.nodes[0];
         let comparison = self.first_node_comparison(pattern, filter);
         let mut matches = self.find_matching_nodes_on(graph, first, comparison, stats)?;
@@ -698,7 +651,6 @@ impl UnifiedExecutor {
         actual.is_some_and(|v| self.compare_values(v, op, expected))
     }
 
-    /// Find nodes matching a pattern
     fn find_matching_nodes_on(
         &self,
         graph: &GraphStore,
@@ -708,12 +660,10 @@ impl UnifiedExecutor {
     ) -> Result<Vec<PatternMatch>, ExecutionError> {
         let mut matches = Vec::new();
 
-        // Iterate through all nodes
         for node in graph.iter_nodes() {
             self.check_work(1)?;
             stats.nodes_scanned += 1;
 
-            // Check label filter (resolved against the graph's registry).
             if let Some(ref expected) = pattern.node_label {
                 let expected_id = graph.registry.lookup(Namespace::Node, expected);
                 match expected_id {
@@ -722,7 +672,6 @@ impl UnifiedExecutor {
                 }
             }
 
-            // Check property filters
             let mut match_props = true;
             for prop_filter in &pattern.properties {
                 if !self.eval_node_property_filter(&node, prop_filter) {
@@ -749,7 +698,6 @@ impl UnifiedExecutor {
         Ok(matches)
     }
 
-    /// Extend matches by following an edge pattern
     fn extend_matches_on(
         &self,
         graph: &GraphStore,
@@ -761,7 +709,6 @@ impl UnifiedExecutor {
     ) -> Result<Vec<PatternMatch>, ExecutionError> {
         let mut extended = Vec::new();
 
-        // Find the target node pattern
         let target_pattern = node_patterns
             .iter()
             .find(|n| n.alias == edge_pattern.to)
@@ -774,7 +721,6 @@ impl UnifiedExecutor {
 
         for pm in matches {
             self.check_work(1)?;
-            // Get the source node
             let source_node = pm.nodes.get(&edge_pattern.from).ok_or_else(|| {
                 ExecutionError::new(format!(
                     "Source node '{}' not found in match",
@@ -782,24 +728,17 @@ impl UnifiedExecutor {
                 ))
             })?;
 
-            // Get adjacent edges. The tuple is (edge_label, peer_id, weight,
-            // is_outgoing) — we union outgoing and incoming sets and tag
-            // direction so downstream filters know which side the edge came from.
             let edges: Vec<_> = match edge_pattern.direction {
-                EdgeDirection::Outgoing => {
-                    graph
-                        .outgoing_edges(&source_node.id)
-                        .into_iter()
-                        .map(|(et, target, w)| (et, target, w, true)) // is_outgoing = true
-                        .collect()
-                }
-                EdgeDirection::Incoming => {
-                    graph
-                        .incoming_edges(&source_node.id)
-                        .into_iter()
-                        .map(|(et, source, w)| (et, source, w, false)) // is_outgoing = false
-                        .collect()
-                }
+                EdgeDirection::Outgoing => graph
+                    .outgoing_edges(&source_node.id)
+                    .into_iter()
+                    .map(|(et, target, w)| (et, target, w, true))
+                    .collect(),
+                EdgeDirection::Incoming => graph
+                    .incoming_edges(&source_node.id)
+                    .into_iter()
+                    .map(|(et, source, w)| (et, source, w, false))
+                    .collect(),
                 EdgeDirection::Both => {
                     let mut all: Vec<_> = graph
                         .outgoing_edges(&source_node.id)
@@ -820,19 +759,15 @@ impl UnifiedExecutor {
                 self.check_work(1)?;
                 stats.edges_scanned += 1;
 
-                // Check edge label filter — direct string compare against the
-                // canonical label that the storage layer hands back.
                 if let Some(ref expected) = edge_pattern.edge_label {
                     if etype.as_str() != expected.as_str() {
                         continue;
                     }
                 }
 
-                // The target is the other node
                 let target_id = &other_id;
 
                 if let Some(target_node) = graph.get_node(target_id) {
-                    // Check target node label filter (registry resolution).
                     if let Some(ref expected) = target_pattern.node_label {
                         let expected_id = graph.registry.lookup(Namespace::Node, expected);
                         match expected_id {
@@ -841,7 +776,6 @@ impl UnifiedExecutor {
                         }
                     }
 
-                    // Check target property filters
                     let mut match_props = true;
                     for prop_filter in &target_pattern.properties {
                         if !self.eval_node_property_filter(&target_node, prop_filter) {
@@ -857,7 +791,6 @@ impl UnifiedExecutor {
                             self.matched_node(&target_node),
                         );
                         if let Some(ref alias) = edge_pattern.alias {
-                            // Create edge with proper from/to direction
                             let edge = if is_outgoing {
                                 self.matched_edge(&source_node.id, &etype, target_id, weight)
                             } else {
@@ -874,7 +807,6 @@ impl UnifiedExecutor {
         Ok(extended)
     }
 
-    /// Evaluate a property filter on a stored node
     fn eval_node_property_filter(
         &self,
         node: &StoredNode,
@@ -887,7 +819,6 @@ impl UnifiedExecutor {
         self.compare_values(&value, &filter.op, &filter.value)
     }
 
-    /// Compare two values with an operator
     fn compare_values(&self, left: &Value, op: &CompareOp, right: &Value) -> bool {
         match op {
             CompareOp::Eq => left == right,
@@ -899,7 +830,6 @@ impl UnifiedExecutor {
         }
     }
 
-    /// Less-than comparison for values
     fn value_lt(&self, left: &Value, right: &Value) -> bool {
         match (left, right) {
             (Value::Integer(a), Value::Integer(b)) => a < b,
@@ -912,7 +842,6 @@ impl UnifiedExecutor {
         }
     }
 
-    /// Evaluate a filter on a pattern match
     fn eval_filter_on_match(
         &self,
         filter: &Option<Filter>,
@@ -924,7 +853,6 @@ impl UnifiedExecutor {
         }
     }
 
-    /// Evaluate a filter with SQL's three-valued logic. `None` is unknown.
     fn eval_filter(
         &self,
         filter: &Filter,
@@ -938,8 +866,6 @@ impl UnifiedExecutor {
         })
     }
 
-    /// Evaluate a condition that is stored as an expression, such as a
-    /// function call, arithmetic, or a text condition of a reused statement.
     fn eval_expression_filter(
         &self,
         filter: &Filter,
@@ -948,8 +874,6 @@ impl UnifiedExecutor {
         rhs: &Expr,
         matched: &PatternMatch,
     ) -> Result<Option<bool>, ExecutionError> {
-        // A reused statement stores `name STARTS WITH 'A'` as
-        // `STARTS_WITH(name, 'A') = TRUE`. Read it as the parser does.
         let is_true = matches!(
             rhs,
             Expr::Literal {
@@ -963,7 +887,6 @@ impl UnifiedExecutor {
                 return self.eval_filter(&condition, matched);
             }
         }
-        // A node or edge without the property reads as NULL.
         let row =
             |field: &FieldRef| Some(self.get_field_value(field, matched).unwrap_or(Value::Null));
         match evaluator::evaluate(&filter_to_expr(filter), &row) {
@@ -973,7 +896,6 @@ impl UnifiedExecutor {
         }
     }
 
-    /// Evaluate a condition on stored values
     fn eval_filter_leaf(&self, filter: &Filter, matched: &PatternMatch) -> bool {
         match filter {
             Filter::Compare { field, op, value } => {
@@ -1023,7 +945,6 @@ impl UnifiedExecutor {
         }
     }
 
-    /// Get a field value from a pattern match
     fn get_field_value(&self, field: &FieldRef, matched: &PatternMatch) -> Option<Value> {
         match field {
             FieldRef::NodeId { alias } => {
@@ -1049,11 +970,6 @@ impl UnifiedExecutor {
                 .get(alias)
                 .and_then(|e| Self::edge_property_value(e, property)),
             FieldRef::TableColumn { table, column } => {
-                // The shared SQL `WHERE` parser emits `n.foo` as
-                // `TableColumn { table: "n", column: "foo" }` — for
-                // graph MATCH we want to treat that as a node-property
-                // lookup against the matched alias when one exists,
-                // so `MATCH (n) WHERE n.label = 'x'` actually filters.
                 if !table.is_empty() {
                     if let Some(n) = matched.nodes.get(table) {
                         return match column.as_str() {
@@ -1082,7 +998,6 @@ impl UnifiedExecutor {
         }
     }
 
-    /// Get a value for join condition
     fn get_join_value(&self, field: &FieldRef, record: &UnifiedRecord) -> Option<Value> {
         match field {
             FieldRef::TableColumn { column, .. } => record.get(column.as_str()).cloned(),
@@ -1116,18 +1031,12 @@ impl UnifiedExecutor {
         }
     }
 
-    /// Get an index-agnostic view of matched records for projections
     fn project_match(&self, matched: PatternMatch, projections: &[Projection]) -> UnifiedRecord {
         let mut record = UnifiedRecord::new();
 
-        // Extract projected values
         for proj in projections {
             match proj {
                 Projection::Field(field, alias) => {
-                    // `RETURN n` (whole-entity projection) expands into
-                    // every property the match holds for that alias —
-                    // id, label, node_type, plus user properties — so
-                    // callers don't get an empty `{}` row.
                     if let (FieldRef::NodeId { alias: node_alias }, None) = (field, alias) {
                         if let Some(node) = matched.nodes.get(node_alias) {
                             record.set(&format!("{}.id", node_alias), Value::text(node.id.clone()));
@@ -1170,14 +1079,12 @@ impl UnifiedExecutor {
                     }
                 }
                 Projection::All => {
-                    // For All projection, include all node basic info
                     for (alias, node) in &matched.nodes {
                         record.set(&format!("{}.id", alias), Value::text(node.id.clone()));
                         record.set(&format!("{}.label", alias), Value::text(node.label.clone()));
                     }
                 }
                 Projection::Column(col) => {
-                    // Try to find a matching column in nodes
                     for node in matched.nodes.values() {
                         match col.as_str() {
                             "id" => record.set(col, Value::text(node.id.clone())),
@@ -1195,7 +1102,7 @@ impl UnifiedExecutor {
                         }
                     }
                 }
-                _ => {} // Function and Expression projections not supported yet
+                _ => {}
             }
         }
 
@@ -1204,7 +1111,6 @@ impl UnifiedExecutor {
         record
     }
 
-    /// Convert a field reference to a string key
     fn field_to_string(&self, field: &FieldRef) -> String {
         match field {
             FieldRef::NodeId { alias } => format!("{}.id", alias),
@@ -1220,23 +1126,18 @@ impl UnifiedExecutor {
         }
     }
 
-    /// Execute a join query
     fn exec_join(&self, query: &JoinQuery) -> Result<UnifiedResult, ExecutionError> {
         if !query.group_by.is_empty() || query.having.is_some() {
             return Err(ExecutionError::new(
                 "GROUP BY on joins requires the runtime executor",
             ));
         }
-        // Execute left side
         let left_result = self.execute(&query.left)?;
 
-        // Execute right side
         let right_result = self.execute(&query.right)?;
 
-        // Perform the join
         let mut result = UnifiedResult::empty();
 
-        // For each left record, find matching right records
         for left in &left_result.records {
             let left_value = self.get_join_value(&query.on.left_field, left);
 
@@ -1244,7 +1145,6 @@ impl UnifiedExecutor {
                 let right_value = self.get_join_value(&query.on.right_field, right);
 
                 if left_value == right_value {
-                    // Merge records
                     let mut merged = left.clone();
                     merged.nodes.extend(right.nodes.clone());
                     merged.edges.extend(right.edges.clone());
@@ -1255,9 +1155,7 @@ impl UnifiedExecutor {
                 }
             }
 
-            // Handle outer joins
             if matches!(query.join_type, JoinType::LeftOuter) {
-                // If no matches found for this left record, still include it
                 if !right_result
                     .records
                     .iter()
@@ -1271,21 +1169,17 @@ impl UnifiedExecutor {
         Ok(result)
     }
 
-    /// Execute a path query
     fn exec_path(&self, query: &PathQuery) -> Result<UnifiedResult, ExecutionError> {
         let mut result = UnifiedResult::empty();
         let mut stats = QueryStats::default();
 
-        // Find start nodes
         let start_nodes = self.resolve_selector(&query.from, &mut stats)?;
 
-        // Find target nodes
         let target_nodes: HashSet<String> = self
             .resolve_selector(&query.to, &mut stats)?
             .into_iter()
             .collect();
 
-        // BFS to find paths
         for start_id in start_nodes {
             let paths = self.bfs_paths(
                 &start_id,
@@ -1296,11 +1190,7 @@ impl UnifiedExecutor {
             )?;
 
             for path in paths {
-                // Apply filter if present
-                if effective_path_filter(query).is_some() {
-                    // Path filtering would require converting path to match
-                    // For now, include all paths
-                }
+                if effective_path_filter(query).is_some() {}
 
                 let mut record = UnifiedRecord::new();
                 record.paths.push(path);
@@ -1312,7 +1202,6 @@ impl UnifiedExecutor {
         Ok(result)
     }
 
-    /// Resolve a node selector to node IDs
     fn resolve_selector(
         &self,
         selector: &NodeSelector,
@@ -1338,8 +1227,6 @@ impl UnifiedExecutor {
                 Ok(nodes)
             }
             NodeSelector::ByRow { row_id, .. } => {
-                // Use graph-table index to find linked node
-                // For now, try direct lookup with table_id=0
                 if let Some(node_id) = self.index.get_node_for_row(0, *row_id) {
                     Ok(vec![node_id])
                 } else {
@@ -1349,7 +1236,6 @@ impl UnifiedExecutor {
         }
     }
 
-    /// BFS to find paths between nodes
     fn bfs_paths(
         &self,
         start: &str,
@@ -1370,27 +1256,22 @@ impl UnifiedExecutor {
                 continue;
             };
 
-            // Check if we've reached a target
             if targets.contains(current_node) && !current_path.is_empty() {
                 paths.push(current_path.clone());
                 continue;
             }
 
-            // Don't extend beyond max length
             if current_path.len() >= max_length as usize {
                 continue;
             }
 
-            // Get outgoing edges (each entry: edge_label, target_id, weight)
             for (edge_type, target_id, weight) in self.graph.outgoing_edges(current_node) {
                 stats.edges_scanned += 1;
 
-                // Check edge label filter (string compare against canonical name).
                 if !via.is_empty() && !via.iter().any(|v| v == edge_type.as_str()) {
                     continue;
                 }
 
-                // Skip if already visited (prevent cycles)
                 if visited.contains(&target_id) {
                     continue;
                 }
@@ -1406,7 +1287,6 @@ impl UnifiedExecutor {
     }
 }
 
-/// Internal pattern match state
 #[derive(Debug, Clone, Default)]
 struct PatternMatch {
     nodes: HashMap<String, MatchedNode>,
@@ -1568,8 +1448,6 @@ mod first_node_tests {
         assert!(error.to_string().contains("final work charge"));
     }
 
-    // The checked path must retain all work charges, so it is also a reference
-    // for ordering, multiplicity and values under post-expansion filtering.
     fn parity(exec: &mut UnifiedExecutor, query: GraphQuery) -> (UnifiedResult, u64) {
         let query = QueryExpr::Graph(query);
         exec.work_check = Some(|_| Ok(()));
@@ -1652,12 +1530,10 @@ mod first_node_tests {
                     let mut q = graph_query(sql);
                     q.filter = Some(Filter::compare(FieldRef::node_prop("n", "rank"), op, value));
                     let (result, baseline) = parity(&mut exec, q);
-                    assert!(result.stats.edges_scanned < baseline); // missing p1
+                    assert!(result.stats.edges_scanned < baseline);
                 }
             }
         }
-        // MATCH sees the decoded node type, which can be a legacy label_N
-        // for a custom category. A shadowing property must never win.
         let stored_type = exec
             .graph
             .iter_nodes()

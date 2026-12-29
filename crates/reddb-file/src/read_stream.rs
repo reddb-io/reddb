@@ -1,38 +1,3 @@
-//! PG 19-inspired split `readahead_distance` / `combine_distance` cold-scan
-//! read stream and zero-dependency Linux `io_uring` / `preadv` / `posix_fadvise`
-//! prefetch executor.
-//!
-//! ## Architecture
-//!
-//! Separates two distinct cold-scan I/O levers (mirroring PostgreSQL 19's
-//! `read_stream.c` design):
-//!
-//! 1. **`readahead_distance` (pages):** How far ahead of the scan cursor to
-//!    issue asynchronous lookahead I/O. Starts at `1`, ramps exponentially
-//!    (`1 -> 2 -> 4 -> ... -> max_readahead_distance`) on consecutive cold
-//!    misses, decays (`distance / 2`, min `1`) on buffer-pool hits, and resets
-//!    immediately to `1` on random non-sequential jumps so random OLTP point
-//!    lookups pay zero wasted prefetch I/O.
-//! 2. **`combine_distance` (pages, capped at [`MAX_COMBINE_BYTES`] = 128 KiB):**
-//!    How many physically contiguous pages to coalesce into a single batched
-//!    `IORING_OP_READ` / `preadv` / `posix_fadvise` request. Keeping
-//!    `combine_distance` decoupled from `readahead_distance`
-//!    lets fragmented B-tree leaf chains still prefetch multiple independent
-//!    leaves while contiguous runs merge into large sequential DMA transfers.
-//!
-//! ## Portability & Safety
-//!
-//! - **Linux (`x86_64`, `aarch64`):** Probes a pure-Rust, zero-dependency
-//!   `io_uring` ring (`SYS_io_uring_setup = 425`, `SYS_io_uring_enter = 426`,
-//!   `IORING_OP_READ = 22`) with automatic fallback to `preadv` under Docker
-//!   seccomp (`EPERM`), older kernels (`ENOSYS`), or
-//!   `REDDB_READ_IO_URING=0|false|off`. Hints are `posix_fadvise(POSIX_FADV_WILLNEED)`.
-//! - **macOS / BSD:** Uses `pread` / `preadv` and `fcntl(F_RDADVISE)`.
-//! - **Windows / WASI / ESP32 `nano` (`--no-default-features`):** Compiles
-//!   cleanly with zero external crates; reads fall back to portable positional
-//!   reads (`crate::vfs::file_read_exact_at`) and async prefetch hints become
-//!   clean no-ops while preserving full planner and telemetry fidelity.
-
 use std::io;
 use std::sync::atomic::Ordering;
 
@@ -41,25 +6,18 @@ use portable_atomic::AtomicU64;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
 
-/// Maximum bytes coalesced into a single contiguous read or prefetch run (128 KiB).
 pub const MAX_COMBINE_BYTES: usize = 128 * 1024;
 
-/// Default page size used when constructing a standalone default [`ReadStreamConfig`].
 pub const DEFAULT_STREAM_PAGE_SIZE: usize = 16 * 1024;
 
-/// Active OS I/O backend chosen by [`ReadStreamExecutor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadStreamBackendKind {
-    /// Linux `io_uring` batched `IORING_OP_READ`, with `posix_fadvise` hints.
     IoUring,
-    /// POSIX `preadv` + `posix_fadvise(POSIX_FADV_WILLNEED)` / macOS `F_RDADVISE`.
     PosixPreadvFadvise,
-    /// Portable positional read fallback (Windows, WASI, ESP32 `nano`).
     Portable,
 }
 
 impl ReadStreamBackendKind {
-    /// Stable low-cardinality label for logs and `/metrics`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::IoUring => "io_uring",
@@ -69,15 +27,10 @@ impl ReadStreamBackendKind {
     }
 }
 
-/// Split `readahead_distance` / `combine_distance` configuration for a cold-scan
-/// [`ReadStreamPlanner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadStreamConfig {
-    /// Maximum lookahead window in pages (`>= 1`).
     pub readahead_distance: usize,
-    /// Maximum contiguous pages coalesced into one I/O submission (`>= 1`).
     pub combine_distance: usize,
-    /// Fixed storage page size in bytes (`>= 512`).
     pub page_size: usize,
 }
 
@@ -92,7 +45,6 @@ impl Default for ReadStreamConfig {
 }
 
 impl ReadStreamConfig {
-    /// Construct a validated configuration with `>= 1` page bounds.
     pub const fn new(readahead_distance: usize, combine_distance: usize, page_size: usize) -> Self {
         let safe_page_size = if page_size < 512 { 512 } else { page_size };
         let safe_readahead = if readahead_distance == 0 {
@@ -112,7 +64,6 @@ impl ReadStreamConfig {
         }
     }
 
-    /// Maximum contiguous pages per single I/O after enforcing [`MAX_COMBINE_BYTES`].
     pub const fn effective_combine_pages(&self) -> usize {
         let safe_page = if self.page_size < 512 {
             512
@@ -134,30 +85,22 @@ impl ReadStreamConfig {
     }
 }
 
-/// A physically contiguous span of storage pages ready for a single coalesced I/O.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContiguousRun {
-    /// Starting 0-based page identifier.
     pub start_page: u64,
-    /// Number of contiguous pages (`>= 1`).
     pub page_count: usize,
 }
 
 impl ContiguousRun {
-    /// Byte offset of [`Self::start_page`] for `page_size`.
     pub const fn byte_offset(self, page_size: usize) -> u64 {
         self.start_page.saturating_mul(page_size as u64)
     }
 
-    /// Byte length of the contiguous span for `page_size`.
     pub const fn byte_len(self, page_size: usize) -> usize {
         self.page_count.saturating_mul(page_size)
     }
 }
 
-/// Coalesce a slice of page IDs into physically contiguous runs, each bounded by
-/// `max_combine_pages` (`>= 1`). Preserves input order without sorting so
-/// B-tree leaf-chain order is never disturbed.
 pub fn coalesce_page_runs(pages: &[u64], max_combine_pages: usize) -> Vec<ContiguousRun> {
     if pages.is_empty() {
         return Vec::new();
@@ -184,48 +127,28 @@ pub fn coalesce_page_runs(pages: &[u64], max_combine_pages: usize) -> Vec<Contig
     runs
 }
 
-/// Immutable telemetry snapshot of read-stream activity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReadStreamSnapshot {
-    /// Active backend kind (`io_uring`, `posix_preadv_fadvise`, or `portable`).
     pub backend: Option<ReadStreamBackendKind>,
-    /// Current adaptive lookahead distance in pages.
     pub current_distance: usize,
-    /// Configured maximum lookahead distance in pages.
     pub max_readahead_distance: usize,
-    /// Effective contiguous combine cap in pages (`<= 128 KiB / page_size`).
     pub effective_combine_pages: usize,
-    /// Total contiguous runs submitted for prefetch or batched read.
     pub runs_submitted: u64,
-    /// Total pages prefetched via async hints.
     pub pages_prefetched: u64,
-    /// Total pages read via batched coalesced reads.
     pub pages_read_batched: u64,
-    /// Pages saved from separate syscalls by contiguous coalescing (`pages - runs`).
     pub pages_coalesced: u64,
-    /// Batches executed via Linux `io_uring`.
     pub io_uring_batches: u64,
-    /// Batches executed via `preadv` / `posix_fadvise` / portable fallback.
     pub fallback_batches: u64,
-    /// Total SQEs submitted to Linux `io_uring` (`IORING_OP_READ`).
     pub io_uring_submissions: u64,
-    /// Total CQEs completed by Linux `io_uring`.
     pub io_uring_completions: u64,
-    /// Total batched reads that `io_uring` could not serve (`preadv` or portable instead).
     pub io_uring_fallbacks: u64,
-    /// Total coalesced read runs executed via POSIX `preadv` (or portable positional read).
     pub preadv_hits: u64,
-    /// Total coalesced prefetch hint runs executed via `posix_fadvise`/`F_RDADVISE`/portable.
     pub fadvise_hits: u64,
-    /// Number of cold-miss ramp-up events.
     pub cold_ramps: u64,
-    /// Number of hit or random-jump decay events.
     pub decays: u64,
-    /// Number of decays triggered specifically by hot buffer-pool cache hits.
     pub cache_hit_decays: u64,
 }
 
-/// Lock-free atomic counters updated by [`ReadStreamExecutor`].
 #[derive(Default)]
 pub struct ReadStreamCounters {
     runs_submitted: AtomicU64,
@@ -275,8 +198,6 @@ impl ReadStreamCounters {
     }
 }
 
-/// Adaptive PG 19-style cold-scan planner decoupling `readahead_distance` from
-/// `combine_distance`.
 #[derive(Debug, Clone)]
 pub struct ReadStreamPlanner {
     config: ReadStreamConfig,
@@ -288,7 +209,6 @@ pub struct ReadStreamPlanner {
 }
 
 impl ReadStreamPlanner {
-    /// Create a new planner starting conservatively at `current_distance = 1`.
     pub const fn new(config: ReadStreamConfig) -> Self {
         Self {
             config,
@@ -300,25 +220,19 @@ impl ReadStreamPlanner {
         }
     }
 
-    /// Current configuration.
     pub const fn config(&self) -> ReadStreamConfig {
         self.config
     }
 
-    /// Current adaptive lookahead distance (`1..=config.readahead_distance`).
     pub const fn current_distance(&self) -> usize {
         self.current_distance
     }
 
-    /// Update the entire configuration (for example, after `HardwareEnvelope`
-    /// resolution) while clamping `current_distance`.
     pub fn reconfigure(&mut self, config: ReadStreamConfig) {
         self.config = config;
         self.current_distance = self.current_distance.clamp(1, config.readahead_distance);
     }
 
-    /// Dynamically adjust the lookahead ceiling (for example, halving under
-    /// `HardwarePosture::Yielding` PSI pressure) without resetting scan history.
     pub fn set_max_readahead_distance(&mut self, max_pages: usize) {
         let clamped = max_pages.max(1);
         self.config.readahead_distance = clamped;
@@ -327,21 +241,11 @@ impl ReadStreamPlanner {
         }
     }
 
-    /// Reset adaptive state (e.g., at the start of a fresh scan or seek).
     pub fn reset(&mut self) {
         self.current_distance = 1;
         self.last_page = None;
     }
 
-    /// Record a cold storage miss for `page_id` and return the updated
-    /// lookahead distance.
-    ///
-    /// - Consecutive sequential or forward-strided misses within the current
-    ///   lookahead horizon ramp `current_distance` exponentially
-    ///   (`1 -> 2 -> 4 -> ... -> max_readahead_distance`).
-    /// - Random jumps outside the lookahead horizon immediately collapse
-    ///   `current_distance` back to `1` so random OLTP workloads never trigger
-    ///   wasted prefetch I/O.
     pub fn record_miss(&mut self, page_id: u64) -> usize {
         let max_dist = self.config.readahead_distance.max(1);
         if let Some(prev) = self.last_page {
@@ -369,8 +273,6 @@ impl ReadStreamPlanner {
         self.current_distance
     }
 
-    /// Record a buffer-pool hit, decaying `current_distance` smoothly (`d / 2`,
-    /// min `1`) so hot resident scans stop issuing redundant kernel hints.
     pub fn record_hit(&mut self) -> usize {
         if self.current_distance > 1 {
             self.current_distance = (self.current_distance / 2).max(1);
@@ -380,9 +282,6 @@ impl ReadStreamPlanner {
         self.current_distance
     }
 
-    /// Plan coalesced lookahead runs for an arbitrary slice of upcoming page
-    /// IDs (e.g., B-tree leaf chain or bitmap heap scan), bounded by both
-    /// `current_distance` and `effective_combine_pages()`.
     pub fn plan_lookahead_runs(&self, upcoming_pages: &[u64]) -> Vec<ContiguousRun> {
         let take = upcoming_pages.len().min(self.current_distance.max(1));
         coalesce_page_runs(
@@ -391,8 +290,6 @@ impl ReadStreamPlanner {
         )
     }
 
-    /// Plan coalesced sequential runs starting at `start_page` for up to
-    /// `min(max_pages, current_distance)` pages.
     pub fn plan_sequential_runs(&self, start_page: u64, max_pages: usize) -> Vec<ContiguousRun> {
         let total = max_pages.min(self.current_distance.max(1));
         if total == 0 {
@@ -412,7 +309,6 @@ impl ReadStreamPlanner {
         runs
     }
 
-    /// Build a diagnostic snapshot combining planner state with executor counters.
     pub fn snapshot(&self, executor: Option<&ReadStreamExecutor>) -> ReadStreamSnapshot {
         let (
             backend,
@@ -467,10 +363,6 @@ impl ReadStreamPlanner {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Linux zero-dependency `io_uring` batched READ backend
-// ---------------------------------------------------------------------------
-
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -493,7 +385,6 @@ mod linux_uring {
     const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
     const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
 
-    // `enum io_uring_op` (frozen Linux UAPI)
     const IORING_OP_NOP: u8 = 0;
     const IORING_OP_READ: u8 = 22;
 
@@ -588,7 +479,6 @@ mod linux_uring {
         max_batch: usize,
     }
 
-    // SAFETY: Exclusively accessed through `&mut self` (guarded by `Mutex`).
     unsafe impl Send for IoUringReadRing {}
 
     impl Drop for IoUringReadRing {
@@ -734,8 +624,6 @@ mod linux_uring {
                     .max(1),
             };
 
-            // Probe `io_uring_enter` with a no-op to catch seccomp filters that
-            // allow setup but reject enter.
             let nop = IoUringSqe {
                 opcode: IORING_OP_NOP,
                 user_data: 1,
@@ -850,7 +738,6 @@ mod linux_uring {
                 }
                 let got = res as usize;
                 if got < expected {
-                    // Handle rare short read with a follow-up positional loop.
                     let mut done = got;
                     let base_off = runs[idx].byte_offset(page_size);
                     while done < expected {
@@ -895,8 +782,6 @@ mod linux_uring {
     }
 }
 
-/// Batched cold-scan read and async prefetch executor with automatic OS backend
-/// negotiation (`io_uring` -> `preadv`/`posix_fadvise`/`F_RDADVISE` -> portable).
 pub struct ReadStreamExecutor {
     #[cfg(all(
         target_os = "linux",
@@ -913,7 +798,6 @@ impl Default for ReadStreamExecutor {
 }
 
 impl ReadStreamExecutor {
-    /// Probe the best available read-stream backend for the current host/container.
     pub fn new() -> Self {
         Self {
             #[cfg(all(
@@ -925,7 +809,6 @@ impl ReadStreamExecutor {
         }
     }
 
-    /// Active OS I/O backend kind.
     pub fn backend_kind(&self) -> ReadStreamBackendKind {
         #[cfg(all(
             target_os = "linux",
@@ -953,12 +836,6 @@ impl ReadStreamExecutor {
         }
     }
 
-    /// Issue best-effort asynchronous OS read-ahead hints for `runs`.
-    ///
-    /// Uses coalesced `posix_fadvise` (Linux), `fcntl(F_RDADVISE)` (macOS), or a
-    /// no-op (Windows/WASI/ESP32 `nano`). Not `io_uring`: the kernel hands
-    /// `POSIX_FADV_WILLNEED` to a worker thread there, and waiting for its answer
-    /// costs more than the call itself.
     #[cfg(not(target_os = "espidf"))]
     pub fn prefetch_runs(
         &mut self,
@@ -1009,12 +886,6 @@ impl ReadStreamExecutor {
         }
     }
 
-    /// Read all coalesced [`ContiguousRun`]s into contiguous run buffers,
-    /// returning one `Vec<u8>` of length `run.byte_len(page_size)` per run.
-    ///
-    /// On Linux with `io_uring`, all runs execute in a single batched
-    /// `io_uring_enter` (`IORING_OP_READ`); otherwise uses `preadv` (Unix) or
-    /// `crate::vfs::file_read_exact_at` (Windows/portable).
     #[cfg(not(target_os = "espidf"))]
     pub fn read_runs(
         &mut self,
@@ -1146,7 +1017,6 @@ mod tests {
         assert_eq!(planner.record_hit(), 1);
         assert_eq!(planner.record_hit(), 1);
 
-        // Ramp back up then jump randomly far away -> instant reset to 1.
         planner.record_miss(15);
         planner.record_miss(16);
         planner.record_miss(17);
@@ -1156,11 +1026,9 @@ mod tests {
 
     #[test]
     fn combine_distance_caps_contiguous_runs_at_128kib_independently_of_readahead() {
-        // 4 KiB pages -> 128 KiB ceiling = 32 pages; request 64 combine -> capped at 32.
         let cfg_4k = ReadStreamConfig::new(32, 64, 4096);
         assert_eq!(cfg_4k.effective_combine_pages(), 32);
 
-        // 16 KiB pages -> 128 KiB ceiling = 8 pages, while readahead_distance stays 24!
         let cfg_16k = ReadStreamConfig::new(24, 32, 16 * 1024);
         assert_eq!(cfg_16k.effective_combine_pages(), 8);
 
@@ -1274,7 +1142,7 @@ mod tests {
         let snap = planner.snapshot(Some(&exec));
         assert_eq!(snap.pages_prefetched, 7);
         assert_eq!(snap.pages_read_batched, 7);
-        assert_eq!(snap.pages_coalesced, 8); // (7 - 3) * 2
+        assert_eq!(snap.pages_coalesced, 8);
         assert_eq!(snap.runs_submitted, 6);
         assert!(snap.io_uring_batches + snap.fallback_batches >= 2);
         match snap.backend {
@@ -1291,7 +1159,6 @@ mod tests {
             None => panic!("expected active backend kind"),
         }
 
-        // Verify hot buffer-pool hit decay counter increments independently.
         let before_hit = planner.current_distance();
         assert!(before_hit > 1);
         planner.record_hit();

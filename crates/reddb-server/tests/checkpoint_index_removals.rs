@@ -1,6 +1,3 @@
-//! A checkpoint removes the entries of changed and deleted rows from every
-//! index, one leaf at a time. The indexes must match the table exactly after
-//! each checkpoint, also when the process stopped in the middle of one.
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -96,8 +93,6 @@ impl Numbers {
     }
 }
 
-/// Statement `number` of the load, and what it does to the expected rows. It
-/// depends on nothing but its number, so both processes know it.
 fn statement(number: u64, mut rows: Option<&mut BTreeMap<i64, Row>>) -> Vec<String> {
     let mut numbers = Numbers(number);
     let text = |value: Option<i64>| value.map_or("NULL".to_string(), |value| value.to_string());
@@ -105,7 +100,6 @@ fn statement(number: u64, mut rows: Option<&mut BTreeMap<i64, Row>>) -> Vec<Stri
         let mut values = Vec::new();
         for offset in 0..120 {
             let id = (number * 1_000 + offset) as i64;
-            // Few values, so that many rows share one; every eighth is NULL.
             let same = (numbers.below(8) != 0).then(|| numbers.below(40) as i64);
             let ordered = (numbers.below(8) != 0).then(|| numbers.below(5_000) as i64);
             let single = (numbers.below(8) != 0).then(|| format!("u{id}"));
@@ -126,7 +120,6 @@ fn statement(number: u64, mut rows: Option<&mut BTreeMap<i64, Row>>) -> Vec<Stri
             values.join(",")
         )];
     }
-    // One of the last ten inserted groups of rows, or the last eight.
     let group = number.saturating_sub(numbers.below(40)) / 4 * 4 + 1;
     let kept = number.saturating_sub(160) as i64 * 1_000;
     let (from, to) = if numbers.below(6) == 0 {
@@ -144,7 +137,6 @@ fn statement(number: u64, mut rows: Option<&mut BTreeMap<i64, Row>>) -> Vec<Stri
         2 => format!("UPDATE entries SET ordered = ordered + 1 {range} AND ordered IS NOT NULL"),
         3 => format!("UPDATE entries SET n = n + 1 {range}"),
         4 => format!("UPDATE entries SET single = NULL WHERE id = {from}"),
-        // Keeps the table small, however long the load runs.
         5 if value < 20 => format!("DELETE FROM entries WHERE id < {kept}"),
         _ => format!("DELETE FROM entries WHERE id >= {from} AND id < {to} AND id % 3 = 0"),
     };
@@ -179,7 +171,6 @@ const WORKER: &str = "REDDB_TEST_INDEX_REMOVALS_PATH";
 const FIRST: &str = "REDDB_TEST_INDEX_REMOVALS_FIRST";
 const STATEMENTS_PER_CHECKPOINT: u64 = 8;
 
-/// Not a test of its own: the process that the test below kills.
 #[test]
 fn index_removal_worker() {
     let Some(path) = std::env::var_os(WORKER) else {

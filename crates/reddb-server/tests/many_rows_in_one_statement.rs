@@ -1,5 +1,3 @@
-//! One statement may carry many short rows: the word limit counts for one row
-//! of `VALUES`, or one item of an `IN` list, at a time.
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::runtime::mvcc::{
     clear_current_auth_identity, clear_current_connection_id, set_current_auth_identity,
@@ -54,7 +52,6 @@ fn many_rows_with_parameters() {
     );
 }
 
-/// Expressions and `RETURNING` do not take the way for plain values.
 #[test]
 fn many_rows_of_expressions_and_long_lists() {
     let runtime = table();
@@ -91,7 +88,6 @@ fn many_rows_of_expressions_and_long_lists() {
         ),
         0
     );
-    // Items that are not plain values stay a list, not a chain of `OR`.
     let sums = every(3, &|id| format!("{id} + 1"));
     assert_eq!(
         count(
@@ -120,8 +116,6 @@ fn many_rows_of_expressions_and_long_lists() {
     );
 }
 
-/// The way for plain values is closed inside a transaction and for users who
-/// signed in.
 #[test]
 fn many_plain_rows_in_a_transaction_and_from_a_signed_in_user() {
     let runtime = table();

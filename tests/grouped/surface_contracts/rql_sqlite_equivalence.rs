@@ -1,34 +1,3 @@
-//! Differential RQL-vs-SQLite conformance harness (issue #1353, PRD #1350
-//! pillar B).
-//!
-//! Where `rql_conformance.rs` checks the RedDB engine against the *pinned*
-//! oracle values transcribed into each `.slt` block, this harness runs the same
-//! standard-SQL corpus against a **live** SQLite oracle and asserts the two
-//! engines agree row-for-row. It is the analog of Turso's "make the result
-//! equal SQLite" discipline: every standard-SQL query is executed twice — once
-//! against `reddb-server`'s `RedDBRuntime` and once against an in-memory SQLite
-//! connection — and the rendered result grids are compared under the corpus's
-//! declared sort mode. A mismatch names the diverging query, file, and both
-//! result sets.
-//!
-//! ## Pinned divergences are honored, never silently failing
-//!
-//! The standard-SQL corpus already records every RedDB-vs-standard-SQL
-//! divergence (PRD #1098 / #1100) inline with a `skipif reddb-server` directive
-//! and a reason comment (see `crates/reddb-rql/tests/corpus/README.md`). This
-//! harness reuses those exact markers as the divergence registry: a query
-//! carrying `skipif reddb-server` is **excluded** from the equivalence
-//! assertion and collected into a reported list, so a documented decision never
-//! masquerades as a failure and a *new* divergence (an unmarked query whose
-//! results differ) fails loudly with the offending SQL.
-//!
-//! ## Extending the surface
-//!
-//! The corpus is the single source of breadth: drop another `.slt` file under
-//! `crates/reddb-rql/tests/corpus/` (standard CREATE / INSERT / SELECT, truth =
-//! SQLite) and it is automatically replayed against both engines here. No code
-//! change is needed to widen coverage.
-
 use std::path::{Path, PathBuf};
 
 use reddb_rql::{render_cell, CellType};
@@ -39,16 +8,8 @@ use sqllogictest::{parse_file, Condition, DefaultColumnType, Record, SortMode};
 
 use super::support::{persistent_test_runtime, PersistentRuntime};
 
-/// The engine label the corpus keys its pinned divergences on (`skipif
-/// reddb-server`). A query carrying this skip condition is a documented
-/// divergence and is excluded from the equivalence assertion.
 const REDDB_LABEL: &str = "reddb-server";
 
-/// Whether a record's inline conditions exclude it from the named engine.
-///
-/// Mirrors sqllogictest's own `Condition::should_skip` (which is crate-private):
-/// `skipif <engine>` skips when the label matches; `onlyif <engine>` skips when
-/// it does not.
 fn skipped_for(conditions: &[Condition], engine: &str) -> bool {
     conditions.iter().any(|cond| match cond {
         Condition::SkipIf { label } => label == engine,
@@ -56,8 +17,6 @@ fn skipped_for(conditions: &[Condition], engine: &str) -> bool {
     })
 }
 
-/// The natural sqllogictest cell type for a RedDB logical value. Identical to
-/// the single-engine harness so a value renders the same way on both pages.
 fn natural_type(value: &Value) -> CellType {
     match value {
         Value::Integer(_)
@@ -73,10 +32,6 @@ fn natural_type(value: &Value) -> CellType {
     }
 }
 
-/// Render a SQLite cell with the same rules `render_cell` applies to a RedDB
-/// value of the matching kind: NULL → `NULL`; integers in decimal; reals with
-/// exactly three decimals; text passes printable ASCII through and scrubs the
-/// rest to `@`, with the empty string marked `(empty)`.
 fn render_sqlite_cell(value: ValueRef<'_>) -> String {
     match value {
         ValueRef::Null => "NULL".to_string(),
@@ -86,8 +41,6 @@ fn render_sqlite_cell(value: ValueRef<'_>) -> String {
     }
 }
 
-/// Text scrubbing identical to `reddb_rql`'s `render_text`, applied to raw
-/// bytes decoded as lossy UTF-8.
 fn render_text_bytes(bytes: &[u8]) -> String {
     let raw = String::from_utf8_lossy(bytes);
     if raw.is_empty() {
@@ -104,9 +57,6 @@ fn render_text_bytes(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Apply the corpus's declared sort mode, mirroring the sqllogictest runner:
-/// `nosort` keeps engine order, `rowsort` sorts whole rows, `valuesort`
-/// flattens to one value per row then sorts.
 fn apply_sort(mut rows: Vec<Vec<String>>, mode: Option<SortMode>) -> Vec<Vec<String>> {
     match mode.unwrap_or(SortMode::NoSort) {
         SortMode::NoSort => {}
@@ -123,7 +73,6 @@ fn apply_sort(mut rows: Vec<Vec<String>>, mode: Option<SortMode>) -> Vec<Vec<Str
     rows
 }
 
-/// Run one SQL query against SQLite and render its result grid.
 fn sqlite_rows(conn: &SqliteConnection, sql: &str) -> rusqlite::Result<Vec<Vec<String>>> {
     let mut stmt = conn.prepare(sql)?;
     let column_count = stmt.column_count();
@@ -139,8 +88,6 @@ fn sqlite_rows(conn: &SqliteConnection, sql: &str) -> rusqlite::Result<Vec<Vec<S
     Ok(out)
 }
 
-/// Run one SQL query against the RedDB engine and render its result grid.
-/// Returns `None` for a non-SELECT statement (no comparable result set).
 fn reddb_rows(runtime: &PersistentRuntime, sql: &str) -> Result<Option<Vec<Vec<String>>>, String> {
     let result = runtime
         .execute_query(sql)
@@ -180,15 +127,11 @@ fn slt_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// One pinned-divergence query that was excluded from the equivalence
-/// assertion, for the run summary.
 struct Excluded {
     file: String,
     sql: String,
 }
 
-/// Replay the whole standard-SQL corpus against both engines and assert
-/// equivalence on every non-divergent query.
 #[test]
 fn standard_sql_corpus_matches_sqlite_oracle() {
     let dir = corpus_dir();
@@ -206,7 +149,6 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
         let records: Vec<Record<DefaultColumnType>> = parse_file(file)
             .unwrap_or_else(|e| panic!("parse corpus {} failed: {e}", file.display()));
 
-        // Fresh, independent state per file on both engines so nothing leaks.
         let runtime = persistent_test_runtime("surface-rql-sqlite-equivalence");
         let sqlite = SqliteConnection::open_in_memory()
             .expect("open in-memory SQLite oracle for differential conformance");
@@ -222,9 +164,6 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
                 Record::Statement {
                     sql, conditions, ..
                 } => {
-                    // Setup runs on whichever engine the directive admits. The
-                    // standard slice's setup is unconditional, but honor any
-                    // engine gate exactly as the single-engine harness would.
                     if !skipped_for(&conditions, REDDB_LABEL) {
                         runtime.execute_query(&sql).unwrap_or_else(|err| {
                             panic!("{display}: reddb setup failed for `{sql}`: {err:?}")
@@ -242,9 +181,6 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
                     expected,
                     ..
                 } => {
-                    // A query the corpus pins as a RedDB divergence is excluded
-                    // from the equivalence check (documented decision), never
-                    // silently failing — it is collected for the run summary.
                     if skipped_for(&conditions, REDDB_LABEL) {
                         excluded.push(Excluded {
                             file: display.clone(),
@@ -289,8 +225,6 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
         "differential harness compared no queries; the corpus produced no runnable SELECTs"
     );
 
-    // Surface the excluded pinned-divergence queries so they are explicitly
-    // annotated in the run output rather than silently absent.
     eprintln!(
         "RQL-vs-SQLite differential conformance: {compared} queries matched the SQLite oracle; \
          {} pinned divergence(s) excluded:",

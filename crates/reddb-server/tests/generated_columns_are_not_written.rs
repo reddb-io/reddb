@@ -1,6 +1,3 @@
-//! A generated column takes its value only from its expression. A statement that
-//! names one to write it is refused (B-1172).
-
 use reddb_server::storage::query::UnifiedRecord;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -66,7 +63,6 @@ fn computed<const N: usize>(rows: [(i64, i64); N]) -> Vec<String> {
     rows.map(row).to_vec()
 }
 
-/// A dump names every column of the row, and so does an exported file.
 #[test]
 fn a_dump_and_a_file_with_their_values_still_load() {
     let db = database();
@@ -91,12 +87,10 @@ fn a_dump_and_a_file_with_their_values_still_load() {
     let copy = format!("COPY g FROM '{path}' WITH (FORMAT csv, HEADER true)");
     db.execute_query(&copy).expect(&copy);
     assert_eq!(rows(&db), computed([(1, 1), (2, 2), (3, 3), (4, 4)]));
-    // Only these two may do this.
     db.execute_query(&sql.replace("(3, 3", "(5, 5"))
         .expect_err("a statement");
 }
 
-/// Without a list of columns the statement names none.
 #[test]
 fn a_select_may_bring_their_values_without_a_column_list() {
     for items in ["id, n, virt, stored", "*"] {

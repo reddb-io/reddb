@@ -1,7 +1,3 @@
-//! Query execution functions
-//!
-//! Execution logic for all query types.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -54,16 +50,8 @@ fn normalize_query_matches(matches: &mut Vec<ScoredMatch>, limit: Option<usize>)
     }
 }
 
-/// Minimum number of dense vectors in a collection before we build an HNSW
-/// index instead of scanning brute-force.
 const HNSW_MIN_VECTORS: usize = 100;
 
-/// Execute a vector similarity query.
-///
-/// For collections with >= `HNSW_MIN_VECTORS` dense vectors whose dimension
-/// matches the query vector an HNSW index is built on-the-fly for fast
-/// approximate nearest-neighbor search.  Smaller or mixed-type collections
-/// fall back to an exact brute-force scan.
 pub fn execute_vector_query(
     query: VectorQueryBuilder,
     store: &Arc<UnifiedStore>,
@@ -84,9 +72,6 @@ pub fn execute_vector_query(
         if let Some(manager) = store.get_collection(col_name) {
             let entities = manager.query_all(|_| true);
 
-            // Pre-filter entities BEFORE HNSW decision — this allows HNSW
-            // to be used even when filters are present, as long as the
-            // filtered set is still large enough.
             let entities: Vec<_> = if has_filters {
                 entities
                     .into_iter()
@@ -99,7 +84,6 @@ pub fn execute_vector_query(
             let use_hnsw = !has_embedding_slot && entities.len() >= HNSW_MIN_VECTORS;
 
             if use_hnsw {
-                // Collect dense vectors with matching dimension.
                 let id_vec_pairs: Vec<(u64, Vec<f32>)> = entities
                     .iter()
                     .filter_map(|e| match &e.data {
@@ -143,11 +127,10 @@ pub fn execute_vector_query(
                             }
                         }
                     }
-                    continue; // Done with this collection via HNSW.
+                    continue;
                 }
             }
 
-            // Brute-force fallback (entities already pre-filtered above).
             for entity in entities {
                 scanned += 1;
 
@@ -180,7 +163,6 @@ pub fn execute_vector_query(
     })
 }
 
-/// Execute a graph traversal query
 pub fn execute_graph_query(
     query: GraphQueryBuilder,
     store: &Arc<UnifiedStore>,
@@ -189,7 +171,6 @@ pub fn execute_graph_query(
     let mut matches = Vec::new();
     let mut scanned = 0;
 
-    // Find starting nodes
     let start_entities: Vec<UnifiedEntity> = match &query.start {
         GraphStartPoint::EntityId(id) => {
             if let Some((_, entity)) = store.get_any(*id) {
@@ -199,8 +180,6 @@ pub fn execute_graph_query(
             }
         }
         GraphStartPoint::NodeLabel(label) => {
-            // Use label index for O(1) candidate lookup when populated;
-            // fall back to parallel scan with inline filter otherwise.
             let candidate_ids = store.lookup_graph_nodes_by_label(label);
             if !candidate_ids.is_empty() {
                 let mut found = Vec::new();
@@ -215,7 +194,6 @@ pub fn execute_graph_query(
                 }
                 found
             } else {
-                // Fallback: parallel scan with inline filter (handles cold start)
                 let mut found = Vec::new();
                 for col in store.list_collections() {
                     if let Some(manager) = store.get_collection(&col) {
@@ -249,8 +227,6 @@ pub fn execute_graph_query(
         }
     };
 
-    // For now, just return the starting entities with applied filters
-    // (Full graph traversal would follow cross-refs)
     for entity in start_entities {
         if apply_filters(&entity, &query.filters) {
             let score = if let Some(ref vec) = query.ranking_vector {
@@ -283,7 +259,6 @@ pub fn execute_graph_query(
     })
 }
 
-/// Execute a table query
 pub fn execute_table_query(
     query: TableQueryBuilder,
     store: &Arc<UnifiedStore>,
@@ -313,7 +288,6 @@ pub fn execute_table_query(
 
     normalize_query_matches(&mut matches, None);
 
-    // Apply offset/limit
     matches = matches.into_iter().skip(query.offset).collect();
     if let Some(limit) = query.limit {
         matches.truncate(limit);
@@ -327,7 +301,6 @@ pub fn execute_table_query(
     })
 }
 
-/// Execute a scan query
 pub fn execute_scan_query(
     query: ScanQueryBuilder,
     store: &Arc<UnifiedStore>,
@@ -368,7 +341,6 @@ pub fn execute_scan_query(
     })
 }
 
-/// Execute a reference query
 pub fn execute_ref_query(
     query: RefQueryBuilder,
     store: &Arc<UnifiedStore>,
@@ -385,7 +357,6 @@ pub fn execute_ref_query(
         visited.insert(current_id);
 
         if let Some((_, entity)) = store.get_any(current_id) {
-            // Skip source unless include_source is set
             if (current_id != query.source_id || query.include_source)
                 && apply_filters(&entity, &query.filters)
             {
@@ -403,7 +374,6 @@ pub fn execute_ref_query(
                 });
             }
 
-            // Expand cross-refs via store index
             for (target_id, ref_type, _) in store.get_refs_from(current_id) {
                 if ref_type == query.ref_type {
                     frontier.push((target_id, depth + 1));
@@ -422,7 +392,6 @@ pub fn execute_ref_query(
     })
 }
 
-/// Execute a text search query
 pub fn execute_text_query(
     query: TextSearchBuilder,
     store: &Arc<UnifiedStore>,
@@ -430,8 +399,6 @@ pub fn execute_text_query(
     execute_text_query_filtered(query, store, None, None, |_| true)
 }
 
-/// What a word with wrong letters counts for, when a word that is written
-/// exactly like the search counts for 1.
 const SIMILAR_WORD_SCORE: f32 = 0.9;
 
 pub(crate) fn execute_text_query_filtered(
@@ -463,12 +430,10 @@ pub(crate) fn execute_text_query_filtered(
                     let row = stored.map(|stored| stored.read(&entity));
                     let row = row.as_deref().unwrap_or(&entity);
 
-                    // Evaluate policy outside segment locks and before scoring/limiting.
                     if !allowed(row) {
                         return true;
                     }
 
-                    // Extract searchable text from entity
                     match fields {
                         Some(fields) => {
                             extract_field_text(row, columns.as_deref().map(Vec::as_slice), fields)
@@ -478,7 +443,6 @@ pub(crate) fn execute_text_query_filtered(
                 };
                 let text_lower = text.to_lowercase();
 
-                // Calculate match score
                 let mut words: Option<Vec<&str>> = None;
                 let mut found = 0.0;
                 for term in &query_terms {
@@ -508,8 +472,6 @@ pub(crate) fn execute_text_query_filtered(
                         },
                         path: None,
                     });
-                    // Keep only what can be returned: disk may hold far more
-                    // matches than fit in memory.
                     if let Some(limit) = query.limit {
                         if matches.len() >= limit.saturating_mul(2).max(1024) {
                             normalize_query_matches(&mut matches, Some(limit));
@@ -532,7 +494,6 @@ pub(crate) fn execute_text_query_filtered(
     })
 }
 
-/// Execute a hybrid query
 pub fn execute_hybrid_query(
     query: HybridQueryBuilder,
     store: &Arc<UnifiedStore>,
@@ -546,7 +507,6 @@ pub fn execute_hybrid_query(
         .collections
         .unwrap_or_else(|| store.list_collections());
 
-    // 1. Vector search if specified
     if let Some((ref vec, _k)) = query.vector_query {
         for col_name in &collections {
             if let Some(manager) = store.get_collection(col_name) {
@@ -566,7 +526,6 @@ pub fn execute_hybrid_query(
         }
     }
 
-    // 2. Graph pattern if specified
     if let Some(ref pattern) = query.graph_pattern {
         for col_name in &collections {
             if let Some(manager) = store.get_collection(col_name) {
@@ -592,7 +551,6 @@ pub fn execute_hybrid_query(
         }
     }
 
-    // 3. Apply filters
     let mut matches: Vec<ScoredMatch> = entity_scores
         .into_iter()
         .filter(|(_, (entity, score, _))| {
@@ -622,7 +580,6 @@ pub fn execute_hybrid_query(
     })
 }
 
-/// Execute a three-way cross-modal join
 pub fn execute_three_way_join(
     query: ThreeWayJoinBuilder,
     store: &Arc<UnifiedStore>,
@@ -630,17 +587,14 @@ pub fn execute_three_way_join(
     let start_time = Instant::now();
     let mut scanned = 0;
 
-    // Track entity scores and origins across all modalities
     let mut results: HashMap<EntityId, CrossModalMatch> = HashMap::new();
 
-    // Get starting entities based on start phase
     let start_phase = query
         .start
         .ok_or_else(|| ExecutionError::new("Three-way join requires a start phase"))?;
 
     match start_phase {
         JoinPhase::VectorStart { ref vector, k } => {
-            // Find similar vectors
             let mut scored: Vec<(EntityId, UnifiedEntity, f32)> = Vec::new();
             for col_name in store.list_collections() {
                 if let Some(manager) = store.get_collection(&col_name) {
@@ -680,7 +634,6 @@ pub fn execute_three_way_join(
             }
         }
         JoinPhase::GraphStart { ref node_id } => {
-            // Start from a graph node
             for col_name in store.list_collections() {
                 if let Some(manager) = store.get_collection(&col_name) {
                     let entities =
@@ -704,7 +657,6 @@ pub fn execute_three_way_join(
             }
         }
         JoinPhase::TableStart { ref table } => {
-            // Start from table rows
             if let Some(manager) = store.get_collection(table) {
                 let entities =
                     manager.query_all(|e| matches!(&e.kind, EntityKind::TableRow { .. }));
@@ -726,7 +678,6 @@ pub fn execute_three_way_join(
         }
     }
 
-    // Execute pipeline steps
     for step in &query.pipeline {
         let current_ids: Vec<EntityId> = results.keys().cloned().collect();
 
@@ -736,7 +687,6 @@ pub fn execute_three_way_join(
                 depth,
                 direction,
             } => {
-                // Graph traversal from current results
                 let mut new_results: HashMap<EntityId, CrossModalMatch> = HashMap::new();
 
                 for id in &current_ids {
@@ -893,13 +843,11 @@ pub fn execute_three_way_join(
                     }
                 }
 
-                // Merge new results
                 for (id, m) in new_results {
                     merge_cross_modal_match(&mut results, id, m);
                 }
             }
             JoinStep::JoinTable { table, on_field } => {
-                // Join with table
                 if let Some(manager) = store.get_collection(table) {
                     let mut new_results: HashMap<EntityId, CrossModalMatch> = HashMap::new();
 
@@ -908,11 +856,8 @@ pub fn execute_three_way_join(
 
                     for id in &current_ids {
                         if let Some(current) = results.get(id) {
-                            // Find matching table rows
                             for table_entity in &table_entities {
                                 scanned += 1;
-                                // Check if the relationship exists in either direction, or via
-                                // explicit field match when requested.
                                 let row_references_current = store
                                     .get_refs_from(table_entity.id)
                                     .iter()
@@ -956,20 +901,16 @@ pub fn execute_three_way_join(
                         }
                     }
 
-                    // Merge new results
                     for (id, m) in new_results {
                         merge_cross_modal_match(&mut results, id, m);
                     }
                 }
             }
             JoinStep::VectorExpand { k } => {
-                // Find vectors similar to current entities' embeddings
                 let mut new_results: HashMap<EntityId, CrossModalMatch> = HashMap::new();
 
                 for id in &current_ids {
                     if let Some(current) = results.get(id) {
-                        // Get vectors from the current entity, whether they come from
-                        // explicit embedding slots or from a native vector entity.
                         for vector in cross_modal_entity_vectors(&current.entity) {
                             let mut scored: Vec<(EntityId, UnifiedEntity, f32)> = Vec::new();
                             for col_name in store.list_collections() {
@@ -1016,7 +957,6 @@ pub fn execute_three_way_join(
                     }
                 }
 
-                // Merge new results
                 for (id, m) in new_results {
                     merge_cross_modal_match(&mut results, id, m);
                 }
@@ -1024,7 +964,6 @@ pub fn execute_three_way_join(
         }
     }
 
-    // Apply filters and compute final scores
     let mut matches: Vec<ScoredMatch> = results
         .into_iter()
         .filter(|(_, m)| apply_filters(&m.entity, &query.filters))

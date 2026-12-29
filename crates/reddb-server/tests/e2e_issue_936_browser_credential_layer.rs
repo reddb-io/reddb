@@ -1,27 +1,3 @@
-//! Issue #936 / PRD #930 — browser credential layer, hybrid token.
-//!
-//! End-to-end coverage of the four acceptance criteria:
-//!
-//!   1. A browser auth flow yields an access JWT (returned in the body,
-//!      kept in memory by the SPA) plus a refresh cookie that is
-//!      `HttpOnly`, `Secure`, and `SameSite` — `POST /auth/browser/login`.
-//!   2. The RedWire WS handshake accepts a valid access token and rejects
-//!      expired / invalid ones — the `oauth-jwt` handshake method carrying
-//!      the access JWT.
-//!   3. Access-token rotation does not tear down in-flight streams: a
-//!      session authenticated with an access token keeps serving queries
-//!      and *opens new streams* even after that access token has expired,
-//!      because the bearer authenticates only the handshake/open and the
-//!      stream lease (ADR 0029) governs delivery thereafter.
-//!   4. mTLS stays native-only — the browser endpoint has no
-//!      client-certificate path (structural guard).
-//!
-//! The HTTP edge here is the clear-text background server (the cookie's
-//! `Secure` attribute is still emitted — the test inspects the header, it
-//! does not require a TLS socket to do so). In production the browser
-//! endpoint is WSS/HTTPS-only (ADR 0036); that gating is exercised by the
-//! issue-#935 WS-edge tests and is orthogonal to the credential shape.
-
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::sync::Arc;
@@ -58,9 +34,6 @@ fn build_authority(access_ttl_secs: i64) -> Arc<BrowserTokenAuthority> {
     Arc::new(BrowserTokenAuthority::new(cfg).expect("authority builds"))
 }
 
-/// A runtime with auth enabled, one admin user, and the browser-token
-/// authority wired in. Returned as an `Arc` so it can back both the HTTP
-/// edge and the RedWire listener (they share the same inner state).
 fn build_runtime(authority: Arc<BrowserTokenAuthority>) -> Arc<RedDBRuntime> {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     let store = Arc::new(AuthStore::new(AuthConfig {
@@ -73,20 +46,11 @@ fn build_runtime(authority: Arc<BrowserTokenAuthority>) -> Arc<RedDBRuntime> {
     Arc::new(runtime)
 }
 
-/// A runtime with the browser-token authority wired but auth otherwise
-/// open. Used by the in-flight-stream test, whose property (a session
-/// surviving its access token's expiry) is independent of whether the
-/// AuthStore is enabled — keeping the data plane unconditionally open
-/// isolates the test from any orthogonal policy gating.
 fn build_runtime_open(authority: Arc<BrowserTokenAuthority>) -> Arc<RedDBRuntime> {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     runtime.set_browser_token_authority(Some(authority));
     Arc::new(runtime)
 }
-
-// --------------------------------------------------------------------
-// Minimal blocking HTTP/1.1 client (the SPA's fetch, in Rust).
-// --------------------------------------------------------------------
 
 struct HttpReply {
     status: u16,
@@ -155,18 +119,12 @@ fn http_request(
 }
 
 fn json_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
-    // Tiny extractor for `"key":"value"` — sufficient for the flat
-    // response envelopes here without pulling a JSON dep into the test.
     let needle = format!("\"{key}\":\"");
     let start = body.find(&needle)? + needle.len();
     let rest = &body[start..];
     let end = rest.find('"')?;
     Some(&rest[..end])
 }
-
-// --------------------------------------------------------------------
-// RedWire handshake driver (the browser's WS data channel, over TCP).
-// --------------------------------------------------------------------
 
 async fn read_frame(stream: &mut TcpStream) -> Frame {
     timeout(EXCHANGE_TIMEOUT, read_frame_async(stream))
@@ -179,9 +137,6 @@ async fn write_frame(stream: &mut TcpStream, frame: &Frame) {
     write_frame_async(stream, frame).await.expect("write frame");
 }
 
-/// Drive the `oauth-jwt` handshake to completion with `jwt`. Returns the
-/// connected stream (still open) plus the terminal handshake frame
-/// (`AuthOk` or `AuthFail`).
 async fn oauth_jwt_handshake(addr: SocketAddr, jwt: &str) -> (TcpStream, Frame) {
     let mut stream = TcpStream::connect(addr).await.expect("connect redwire");
     stream.write_all(&[REDWIRE_MAGIC]).await.unwrap();
@@ -222,11 +177,6 @@ fn start_http(runtime: &RedDBRuntime) -> SocketAddr {
     addr
 }
 
-// ====================================================================
-// AC #1 — login yields access JWT + HttpOnly/Secure/SameSite refresh
-//          cookie; refresh rotates; logout clears.
-// ====================================================================
-
 #[test]
 fn browser_login_issues_access_jwt_and_secure_refresh_cookie() {
     let authority = build_authority(15 * 60);
@@ -241,13 +191,11 @@ fn browser_login_issues_access_jwt_and_secure_refresh_cookie() {
     );
     assert_eq!(reply.status, 200, "login body: {}", reply.body);
 
-    // Access JWT in the body (the SPA holds it in memory).
     let access = json_field(&reply.body, "access_token").expect("access_token present");
     assert!(access.split('.').count() == 3, "access_token is a JWT");
     assert!(reply.body.contains("\"token_type\":\"Bearer\""));
     assert!(reply.body.contains("\"role\":\"admin\""));
 
-    // Refresh cookie: HttpOnly + Secure + SameSite, never readable by JS.
     let cookie = reply.header("set-cookie").expect("Set-Cookie present");
     assert!(cookie.contains("reddb_refresh="), "cookie: {cookie}");
     assert!(
@@ -259,7 +207,6 @@ fn browser_login_issues_access_jwt_and_secure_refresh_cookie() {
         cookie.contains("SameSite="),
         "cookie must set SameSite: {cookie}"
     );
-    // The access token must NOT appear in any cookie — it lives in memory.
     assert!(
         !cookie.contains(access),
         "access token must not be in a cookie"
@@ -303,17 +250,11 @@ fn browser_refresh_rotates_access_and_cookie_then_logout_clears() {
     );
     assert_eq!(login.status, 200);
     let set_cookie = login.header("set-cookie").expect("cookie").to_string();
-    // Reduce the Set-Cookie to the `name=value` pair the browser echoes.
     let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
     let first_access = json_field(&login.body, "access_token").unwrap().to_string();
 
-    // Tokens encode `iat`/`exp` at one-second granularity and HS256 is
-    // deterministic, so a refresh within the same wall-clock second
-    // reproduces the same access JWT. Wait past the second boundary so
-    // the rotation is observable as a genuinely distinct token.
     std::thread::sleep(Duration::from_millis(1100));
 
-    // Refresh with the cookie → a fresh access token + a rotated cookie.
     let refresh = http_post(addr, "/auth/browser/refresh", "", Some(&cookie_pair));
     assert_eq!(refresh.status, 200, "refresh body: {}", refresh.body);
     let second_access = json_field(&refresh.body, "access_token").expect("refreshed access");
@@ -328,11 +269,9 @@ fn browser_refresh_rotates_access_and_cookie_then_logout_clears() {
         "refresh must rotate the cookie"
     );
 
-    // Refresh without the cookie → 401.
     let no_cookie = http_post(addr, "/auth/browser/refresh", "", None);
     assert_eq!(no_cookie.status, 401);
 
-    // Logout clears the cookie (Max-Age=0).
     let logout = http_post(addr, "/auth/browser/logout", "", Some(&cookie_pair));
     assert_eq!(logout.status, 200);
     let cleared = logout
@@ -340,11 +279,6 @@ fn browser_refresh_rotates_access_and_cookie_then_logout_clears() {
         .expect("logout sets a clearing cookie");
     assert!(cleared.contains("Max-Age=0"), "logout cookie: {cleared}");
 }
-
-// ====================================================================
-// AC #2 — WS handshake accepts a valid access token, rejects expired /
-//          invalid ones.
-// ====================================================================
 
 #[tokio::test]
 async fn ws_handshake_accepts_valid_access_token() {
@@ -383,7 +317,6 @@ async fn ws_handshake_rejects_expired_access_token() {
         tenant: None,
         role: Role::Admin,
     };
-    // Issue as-of far in the past so exp is well behind the server's now.
     let expired = authority
         .issue(&identity, now_unix_secs() - 100_000)
         .unwrap()
@@ -403,12 +336,9 @@ async fn ws_handshake_rejects_garbage_and_refresh_tokens() {
     let runtime = build_runtime(Arc::clone(&authority));
     let addr = start_redwire(Arc::clone(&runtime)).await;
 
-    // Structurally invalid token.
     let (_s1, garbage) = oauth_jwt_handshake(addr, "not.a.jwt").await;
     assert_eq!(garbage.kind, MessageKind::AuthFail);
 
-    // A *valid* refresh token must not authenticate a session — only an
-    // access token may (defence against refresh-token replay on the WS).
     let identity = BrowserIdentity {
         username: "alice".to_string(),
         tenant: None,
@@ -426,17 +356,8 @@ async fn ws_handshake_rejects_garbage_and_refresh_tokens() {
     );
 }
 
-// ====================================================================
-// AC #3 — access-token rotation does not tear down in-flight work.
-//          A session authenticated with an access token keeps serving
-//          queries and opens new streams even after that token expires
-//          (the bearer authenticates only the handshake/open; the stream
-//          lease — ADR 0029 — governs delivery thereafter).
-// ====================================================================
-
 #[tokio::test]
 async fn established_session_survives_access_token_expiry() {
-    // Short access TTL so it expires while the connection stays live.
     let authority = build_authority(2);
     let runtime = build_runtime_open(Arc::clone(&authority));
     let addr = start_redwire(Arc::clone(&runtime)).await;
@@ -451,11 +372,9 @@ async fn established_session_survives_access_token_expiry() {
         .unwrap()
         .access_token;
 
-    // Handshake while the token is still valid.
     let (mut stream, ok) = oauth_jwt_handshake(addr, &access).await;
     assert_eq!(ok.kind, MessageKind::AuthOk);
 
-    // Seed a table on the live session.
     for sql in [
         "CREATE TABLE widgets (id INTEGER, name TEXT)",
         "INSERT INTO widgets (id, name) VALUES (1, 'a')",
@@ -475,14 +394,12 @@ async fn established_session_survives_access_token_expiry() {
         );
     }
 
-    // Let the access token expire (TTL = 2s).
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(
         authority.validate_access(&access, now_unix_secs()).is_err(),
         "precondition: the access token is now expired"
     );
 
-    // The access JWT expired, but its login is still active.
     write_frame(
         &mut stream,
         &build_query_frame(11, "SELECT id, name FROM widgets").expect("query frame"),
@@ -495,9 +412,6 @@ async fn established_session_survives_access_token_expiry() {
         "query after token expiry must still succeed"
     );
 
-    // And it still *opens a new stream* after expiry: OpenAck → chunk(s)
-    // → StreamEnd. This is the in-flight-stream guarantee — rotating the
-    // browser's access token never disturbs work on the live connection.
     write_frame(
         &mut stream,
         &build_open_stream_frame(
@@ -520,7 +434,6 @@ async fn established_session_survives_access_token_expiry() {
         String::from_utf8_lossy(&ack.payload)
     );
 
-    // Drain to the terminal StreamEnd.
     let mut saw_chunk = false;
     loop {
         let frame = read_frame(&mut stream).await;
@@ -542,16 +455,8 @@ async fn established_session_survives_access_token_expiry() {
     );
 }
 
-// ====================================================================
-// AC #4 — mTLS stays native-only: the browser WS edge has no client-
-//          certificate path. Structural guard over the edge source.
-// ====================================================================
-
 #[test]
 fn browser_ws_edge_has_no_mtls_path() {
-    // The browser credential layer authenticates exclusively via the
-    // bearer/OAuth-JWT handshake (the access token). mTLS is a native
-    // transport concern (ADR 0036) and must never leak into the WS edge.
     let ws_edge = include_str!("../src/server/ws_edge.rs");
     for forbidden in [
         "client_cert",
@@ -567,8 +472,6 @@ fn browser_ws_edge_has_no_mtls_path() {
     }
 }
 
-// Start a real server process per worker. Each successor opens a fresh local
-// database and recovers users from the same vault checkpoint as its predecessor.
 #[test]
 fn credential_worker_process() {
     let Some(dir) = std::env::var_os("REDDB_TEST_CREDENTIAL_WORKER") else {
@@ -625,8 +528,6 @@ fn credential_worker_process() {
         .with_auth(Arc::clone(&store))
         .with_browser_token_authority(Arc::new(BrowserTokenAuthority::new(cfg).unwrap()));
     if short {
-        // Attaching the runtime loads persisted login settings. Only this
-        // isolated worker issues one-second credentials for the expiry test.
         store.apply_login_settings(reddb_server::auth::login_config::resolve(
             |_| None,
             |_| None,
@@ -751,7 +652,6 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     assert_eq!(replies.each_ref().map(|r| r.status), [200, 401]);
     assert!(replies[1].header("Set-Cookie").is_none());
     let rotated = refreshed_cookie(&replies[0]);
-    // A failed store read must not acknowledge logout or clear a usable cookie.
     let east_record = records
         .iter()
         .find(|p| std::fs::read_to_string(p).unwrap().contains("\"east\""))
@@ -766,7 +666,6 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     assert_eq!(handshake.kind, MessageKind::AuthOk);
     write_frame(&mut open, &build_query_frame(11, "SELECT 1").unwrap()).await;
     assert_eq!(read_frame(&mut open).await.kind, MessageKind::Result);
-    // Keep the file length and all grant fields intact, but corrupt its JSON.
     let mut damaged = saved.clone();
     *damaged.last_mut().unwrap() = b'!';
     std::fs::write(east_record, damaged).unwrap();
@@ -865,7 +764,6 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
     let (mut other, handshake) = oauth_jwt_handshake(wire, &other_access).await;
     assert_eq!(handshake.kind, MessageKind::AuthOk);
 
-    // JWT timestamps have second precision. Exercise two distinct signed access tokens.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let rotated = rotate(issuer.1, &cookie);
     assert_eq!(rotated.status, 200);
@@ -881,7 +779,6 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
         write_frame(socket, &build_query_frame(10, "SELECT 1").unwrap()).await;
         assert_eq!(read_frame(socket).await.kind, MessageKind::Result);
     }
-    // Exercise each query format on a separate worker with the same login.
     let mut additional = Vec::new();
     for (name, kind, payload) in [
         (
@@ -910,12 +807,10 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
         additional.push((socket, build_request_frame(11, kind, payload).unwrap()));
     }
 
-    // A tab can log out with the cookie from immediately before rotation.
     assert_eq!(
         http_post(issuer.1, "/auth/browser/logout", "", Some(&cookie)).status,
         200
     );
-    // These are the same two sockets on the second worker, with no reconnect.
     let query = build_query_frame(11, "SELECT 1").unwrap();
     write_frame(&mut admitted, &query).await;
     let refused = read_frame(&mut admitted).await;

@@ -1,19 +1,3 @@
-//! Issue #1046 / PRD #1041 (ADR 0051) — `red ui <uri>` deep-link dispatch.
-//!
-//! CLI-level coverage that the deep-link seam is wired through `main()`:
-//! the handler-registered probe is overridden via `RED_UI_DEEPLINK_REGISTERED`
-//! so both branches are deterministic without OS handler state.
-//!
-//!   1. `--desktop` with a registered handler → hands off, emitting the
-//!      canonicalized `redui://?connect=<abs-file-uri>` deep link, carrying
-//!      no credential, and never starting the bridge.
-//!   2. `--desktop` with no handler registered → errors with install
-//!      guidance (no silent browser fallback for the forced desktop path).
-//!
-//! The exhaustive decision matrix (Auto/Server/Desktop × registered) lives in
-//! the `reddb_server::server::ui_deeplink` unit tests, which drive the seam
-//! directly; these tests pin the `main()` wiring end-to-end.
-
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -34,14 +18,10 @@ fn xdg_open_present() -> bool {
 #[test]
 fn desktop_with_registered_handler_emits_canonical_deep_link() {
     if cfg!(not(target_os = "linux")) || !xdg_open_present() {
-        // The handoff path spawns the OS opener; only assert it where a
-        // spawnable `xdg-open` exists so the test stays deterministic.
         eprintln!("skipping: no spawnable xdg-open on this platform");
         return;
     }
 
-    // Relative file:// → must be canonicalized to an absolute path, because
-    // the OS handler runs with a different cwd (ADR 0051).
     let output = Command::new(red_binary())
         .args(["ui", "--desktop", "--json", "file://./data.rdb"])
         .env("RED_UI_DEEPLINK_REGISTERED", "1")
@@ -61,13 +41,11 @@ fn desktop_with_registered_handler_emits_canonical_deep_link() {
         stdout.contains("\"dispatch\":\"desktop\""),
         "stdout: {stdout}"
     );
-    // The deep link points at an absolute file:// URI (canonicalized).
     assert!(
         stdout.contains("redui://?connect=file:///"),
         "deep link not canonicalized to an absolute path: {stdout}"
     );
     assert!(stdout.contains("/data.rdb"), "stdout: {stdout}");
-    // The deep link carries the target only — never a credential.
     assert!(
         !stdout.contains("token"),
         "deep link leaked a token: {stdout}"
@@ -80,9 +58,6 @@ fn desktop_with_registered_handler_emits_canonical_deep_link() {
 
 #[test]
 fn desktop_with_token_hands_off_via_nonce_not_url() {
-    // Issue #1048: with `--token`, the secret crosses via the one-time
-    // loopback channel — the deep link carries only the `&handoff=` nonce URL,
-    // never the token itself.
     if cfg!(not(target_os = "linux")) || !xdg_open_present() {
         eprintln!("skipping: no spawnable xdg-open on this platform");
         return;
@@ -99,7 +74,6 @@ fn desktop_with_token_hands_off_via_nonce_not_url() {
             "file://./data.rdb",
         ])
         .env("RED_UI_DEEPLINK_REGISTERED", "1")
-        // Bound the one-time-handoff wait so the test doesn't block 60s.
         .env("RED_UI_HANDOFF_WAIT_MS", "300")
         .current_dir(std::env::temp_dir())
         .stdout(Stdio::piped())
@@ -113,7 +87,6 @@ fn desktop_with_token_hands_off_via_nonce_not_url() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // The deep link uses the local secret channel…
     assert!(
         stdout.contains("\"auth\":\"handoff\""),
         "expected a credential-channel handoff: {stdout}"
@@ -122,7 +95,6 @@ fn desktop_with_token_hands_off_via_nonce_not_url() {
         stdout.contains("&handoff=http://127.0.0.1") && stdout.contains("/handoff/"),
         "deep link must carry the nonce handoff URL: {stdout}"
     );
-    // …and the secret never appears in the dispatched URL or anywhere on stdout.
     assert!(
         !stdout.contains(secret),
         "the token must never appear in the dispatched deep link: {stdout}"

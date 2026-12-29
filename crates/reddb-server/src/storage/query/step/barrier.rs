@@ -1,61 +1,36 @@
-//! Barrier Steps
-//!
-//! Steps that synchronize traversers before emitting results.
-//! Barriers require all upstream traversers to complete before processing.
-//!
-//! # Steps
-//!
-//! - `fold()`: Collect all into list
-//! - `group()`: Group by key
-//! - `groupCount()`: Count by key
-//! - `order()`: Sort traversers
-//! - `sum()`, `max()`, `min()`, `mean()`: Aggregations
-
 use super::{Step, StepResult, Traverser, TraverserRequirement, TraverserValue};
 use crate::json;
 use crate::serde_json::Value;
 use std::any::Any;
 use std::collections::HashMap;
 
-/// Trait for barrier steps (synchronization points)
 pub trait BarrierStep: Step {
-    /// Add traverser to barrier
     fn add_to_barrier(&mut self, traverser: Traverser);
 
-    /// Flush barrier and produce results
     fn flush_barrier(&mut self) -> Vec<Traverser>;
 
-    /// Check if barrier has accumulated data
     fn has_data(&self) -> bool;
 
-    /// Check if barrier is ready to flush
     fn is_ready(&self) -> bool;
 }
 
-/// Generic reducing barrier step
 #[derive(Debug, Clone)]
 pub struct ReducingBarrierStep<T: Clone + Send + Sync + std::fmt::Debug> {
     id: String,
     labels: Vec<String>,
-    /// Accumulated value
     seed: T,
-    /// Current accumulated value
     accumulator: Option<T>,
-    /// Reduction function name
     reducer_name: String,
 }
 
-/// Fold step - collects all traversers into a list
 #[derive(Debug, Clone)]
 pub struct FoldStep {
     id: String,
     labels: Vec<String>,
-    /// Accumulated values
     values: Vec<Value>,
 }
 
 impl FoldStep {
-    /// Create fold() step
     pub fn new() -> Self {
         Self {
             id: "fold_0".to_string(),
@@ -96,7 +71,6 @@ impl Step for FoldStep {
     }
 
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
-        // Barrier steps hold traversers
         StepResult::Hold(vec![traverser])
     }
 
@@ -119,7 +93,6 @@ impl Step for FoldStep {
 
 impl BarrierStep for FoldStep {
     fn add_to_barrier(&mut self, traverser: Traverser) {
-        // Add value based on bulk
         for _ in 0..traverser.bulk() {
             self.values.push(traverser.value().to_json());
         }
@@ -139,34 +112,26 @@ impl BarrierStep for FoldStep {
     }
 
     fn is_ready(&self) -> bool {
-        true // Always ready - needs external signal
+        true
     }
 }
 
-/// Collecting barrier step - collects into various containers
 #[derive(Debug, Clone)]
 pub struct CollectingBarrierStep {
     id: String,
     labels: Vec<String>,
-    /// Collected values
     values: Vec<Value>,
-    /// Container type
     container: ContainerType,
 }
 
-/// Container types for collecting
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerType {
-    /// Standard list
     List,
-    /// Set (unique values)
     Set,
-    /// Bulk map (value -> count)
     BulkMap,
 }
 
 impl CollectingBarrierStep {
-    /// Create list collector
     pub fn to_list() -> Self {
         Self {
             id: "toList_0".to_string(),
@@ -176,7 +141,6 @@ impl CollectingBarrierStep {
         }
     }
 
-    /// Create set collector
     pub fn to_set() -> Self {
         Self {
             id: "toSet_0".to_string(),
@@ -186,7 +150,6 @@ impl CollectingBarrierStep {
         }
     }
 
-    /// Create bulk map collector
     pub fn to_bulk_map() -> Self {
         Self {
             id: "toBulkSet_0".to_string(),
@@ -262,7 +225,6 @@ impl BarrierStep for CollectingBarrierStep {
                 }
             }
             ContainerType::BulkMap => {
-                // Would use map instead of vec
                 self.values.push(value);
             }
         }
@@ -282,19 +244,15 @@ impl BarrierStep for CollectingBarrierStep {
     }
 }
 
-/// Group step - groups by key
 #[derive(Debug, Clone)]
 pub struct GroupStep {
     id: String,
     labels: Vec<String>,
-    /// Group storage: key -> values
     groups: HashMap<String, Vec<Value>>,
-    /// Current state: 'k' for key, 'v' for value
     state: char,
 }
 
 impl GroupStep {
-    /// Create group() step
     pub fn new() -> Self {
         Self {
             id: "group_0".to_string(),
@@ -359,8 +317,6 @@ impl Step for GroupStep {
 
 impl BarrierStep for GroupStep {
     fn add_to_barrier(&mut self, traverser: Traverser) {
-        // In real impl, would use key/value child traversals
-        // For now, use value.to_string() as key
         let key = match traverser.value() {
             TraverserValue::String(s) => s.clone(),
             TraverserValue::Vertex(id) => id.clone(),
@@ -392,17 +348,14 @@ impl BarrierStep for GroupStep {
     }
 }
 
-/// GroupCount step - counts by key
 #[derive(Debug, Clone)]
 pub struct GroupCountStep {
     id: String,
     labels: Vec<String>,
-    /// Count storage: key -> count
     counts: HashMap<String, u64>,
 }
 
 impl GroupCountStep {
-    /// Create groupCount() step
     pub fn new() -> Self {
         Self {
             id: "groupCount_0".to_string(),
@@ -491,19 +444,15 @@ impl BarrierStep for GroupCountStep {
     }
 }
 
-/// Order step - sorts traversers
 #[derive(Debug, Clone)]
 pub struct OrderStep {
     id: String,
     labels: Vec<String>,
-    /// Collected traversers for sorting
     traversers: Vec<Traverser>,
-    /// Sort direction
     ascending: bool,
 }
 
 impl OrderStep {
-    /// Create order() step
     pub fn new() -> Self {
         Self {
             id: "order_0".to_string(),
@@ -513,7 +462,6 @@ impl OrderStep {
         }
     }
 
-    /// Create descending order
     pub fn descending() -> Self {
         Self {
             id: "order_desc_0".to_string(),
@@ -581,7 +529,6 @@ impl BarrierStep for OrderStep {
     }
 
     fn flush_barrier(&mut self) -> Vec<Traverser> {
-        // Sort by value string representation
         let ascending = self.ascending;
         self.traversers.sort_by(|a, b| {
             let a_str = format!("{:?}", a.value());
@@ -605,7 +552,6 @@ impl BarrierStep for OrderStep {
     }
 }
 
-/// Sum step - sums numeric values
 #[derive(Debug, Clone)]
 pub struct SumStep {
     id: String,
@@ -614,7 +560,6 @@ pub struct SumStep {
 }
 
 impl SumStep {
-    /// Create sum() step
     pub fn new() -> Self {
         Self {
             id: "sum_0".to_string(),
@@ -733,7 +678,7 @@ mod tests {
 
         let result = step.flush_barrier();
         if let TraverserValue::List(list) = result[0].value() {
-            assert_eq!(list.len(), 3); // Bulk expanded
+            assert_eq!(list.len(), 3);
         }
     }
 
@@ -755,7 +700,7 @@ mod tests {
         assert_eq!(result.len(), 1);
 
         if let TraverserValue::Map(map) = result[0].value() {
-            assert_eq!(map.len(), 2); // Two groups: a and b
+            assert_eq!(map.len(), 2);
         }
     }
 
@@ -797,7 +742,6 @@ mod tests {
 
         let result = step.flush_barrier();
         assert_eq!(result.len(), 3);
-        // Should be sorted ascending
     }
 
     #[test]
@@ -830,7 +774,7 @@ mod tests {
 
         let result = step.flush_barrier();
         if let TraverserValue::List(list) = result[0].value() {
-            assert_eq!(list.len(), 2); // Duplicates removed
+            assert_eq!(list.len(), 2);
         }
     }
 }

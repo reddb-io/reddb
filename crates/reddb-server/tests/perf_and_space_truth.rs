@@ -1,36 +1,3 @@
-//! Honest, anti-gaming Performance, Memory, Disk-Space & Agentic-Security Truth Suite.
-//!
-//! Designed to prevent synthetic or "gamed" micro-tests from masking real regressions.
-//! Every test asserts a **falsifiable structural, algorithmic, or end-to-end invariant**:
-//!
-//! 1. In-memory type layout ceilings (`Value <= 32 B`, `EntityData <= 104 B`,
-//!    `UnifiedEntity <= 216 B`) plus full semantic/wire/JSON round-trip fidelity.
-//! 2. `TurboQuantIndex` resident RAM ceiling (`< 35%` of raw FP32 bytes — proving
-//!    no raw FP32 copy is retained in RAM), **real Recall@10 vs an exact brute-force
-//!    cosine oracle** on clustered 128-d embeddings, and 6-thread `RwLock` concurrency
-//!    scaling vs serialized `Mutex`.
-//! 3. Real persistent on-disk `.rdb` file size (`fs::metadata().len()`) for 10,000
-//!    realistic 10-column rows on both paged (`PrimaryReplicaDev`) and embedded
-//!    profiles, verifying leaf `RER2` dictionary sharing, **full drop + cold reopen
-//!    from disk**, and lossless cell-by-cell verification of sampled rows.
-//! 4. CPU-independent asymptotic scan-count proofs (`WHERE rid IN (6 rids)` on 20k
-//!    rows MUST report `stats.rows_scanned <= 6`), `GrowingSegment::should_seal`
-//!    invariant on flat bulk inserts, and cold non-time-filtered sealed hypertable
-//!    `COUNT(*)` exactness.
-//! 5. Live TCP HTTP `/query` 1,000-row streaming fidelity (special JSON escapes,
-//!    nulls, floats, booleans, bigints) + 6-thread lock-free-hit `EntityCache` scaling.
-//! 6. Guarded DWB `fsync` budget (`<= 8 sync_all()` calls per guarded frame) AND
-//!    crash recovery with the newer `Ready` superblock slot destroyed.
-//! 7. Live TCP `POST /mcp` and `POST /v1/mcp` RBAC/security boundary (unauthed 401,
-//!    ReadOnly tool hiding + block-comment/stacked-SQL/vault-leak refusals, Write
-//!    unguarded-UPDATE guard + full VCS branch/checkpoint/merge sandbox lifecycle,
-//!    and immediate post-revocation `401` with zero stale cache window).
-//!
-//! Run in release mode (matching production/CI):
-//! ```text
-//! cargo test -p reddb-io-server --test perf_and_space_truth --release -- --nocapture
-//! ```
-
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
@@ -57,10 +24,6 @@ use reddb_server::storage::engine::distance::DistanceMetric;
 use reddb_server::storage::engine::turboquant::index::TurboQuantIndex;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
-
-// ---------------------------------------------------------------------------
-// 1. Memory layout & shrunk-variant semantic fidelity
-// ---------------------------------------------------------------------------
 
 #[test]
 fn truth_01_memory_layout_and_cell_footprint() {
@@ -96,8 +59,6 @@ fn truth_01_memory_layout_and_cell_footprint() {
         "UnifiedEntity regressed above 144 bytes (got {entity_sz} B; baseline before Wave 5B was 216 B)"
     );
 
-    // Anti-gaming fidelity check: every variant we reshaped must round-trip
-    // cleanly through binary codec, JSON, Display, and Eq/Hash.
     let shrunk_samples = [
         Value::money("BRL", -12_345, 2),
         Value::key_ref("settings", "theme:dark"),
@@ -118,11 +79,6 @@ fn truth_01_memory_layout_and_cell_footprint() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 2. TurboQuant resident RAM ceiling, real Recall@10 vs brute-force oracle,
-//    and 6-thread RwLock concurrency scaling
-// ---------------------------------------------------------------------------
-
 fn cosine_exact(a: &[f32], b: &[f32]) -> f32 {
     let mut dot = 0.0f64;
     let mut na = 0.0f64;
@@ -142,14 +98,10 @@ fn cosine_exact(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-/// Deterministic clustered 128-d embedding generator (32 cluster centroids +
-/// controlled per-point perturbation) so top-10 neighbors have genuine
-/// geometric separation rather than uniform random noise.
 fn synth_clustered_vector(idx: usize, dim: usize) -> Vec<f32> {
     let cluster = idx % 32;
     let mut v = Vec::with_capacity(dim);
     for d in 0..dim {
-        // Strong cluster signal across 8 dedicated dimensions + smooth background
         let centroid = if d / 4 == cluster {
             2.5
         } else {
@@ -175,7 +127,6 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
         raw_vectors.push(vec);
     }
 
-    // 2a. Resident RAM ceiling: quantized index MUST NOT keep raw FP32 copies.
     let raw_fp32_bytes = N * DIM * std::mem::size_of::<f32>();
     let resident_bytes = index.estimated_memory_bytes();
     let ram_ratio = resident_bytes as f64 / raw_fp32_bytes as f64;
@@ -190,7 +141,6 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
         "TurboQuantIndex RAM ratio regressed to {ram_ratio:.3}x ({resident_bytes} B vs {raw_fp32_bytes} B raw FP32)"
     );
 
-    // 2b. Real search quality vs exact brute-force FP32 cosine oracle.
     let mut total_recall = 0.0f64;
     let mut total_cosine_retention = 0.0f64;
     const NUM_QUERIES: usize = 16;
@@ -246,8 +196,6 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
         "quantized recall@10-in-top20 dropped to {avg_recall_at_20:.3} (< 0.60)"
     );
 
-    // 2c. 6-thread RwLock concurrency scaling vs serialized Mutex (same queries,
-    //     asserting identical result IDs so work cannot be skipped).
     let query = Arc::new(synth_clustered_vector(7, DIM));
     let expected_ids: Vec<u64> = index
         .search(&query, K, DistanceMetric::Cosine)
@@ -311,11 +259,6 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 3. Real on-disk .rdb space (paged + embedded), leaf dictionary verification,
-//    full drop + cold reopen + lossless row-by-row equality
-// ---------------------------------------------------------------------------
-
 #[test]
 fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
     const N: usize = 10_000;
@@ -324,7 +267,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
     let plans = ["free", "pro", "team", "enterprise"];
     let statuses = ["paid", "pending", "refunded"];
 
-    // Log space that an embedded database may keep after a burst of writes.
     const EMBEDDED_LOG_CAP: u64 = 8 * 1024 * 1024;
 
     let seed_and_verify = |label: &str, paged: bool| -> (u64, f64, usize, usize) {
@@ -378,8 +320,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
         let mut file_bytes = fs::metadata(&path).expect("rdb metadata").len();
         let mut log_bytes = 0;
         if !paged {
-            // The log keeps the space it reserved until `VACUUM FULL`. It does
-            // not grow with the number of rows, so it is checked on its own.
             log_bytes = reddb_file::EmbeddedRdbArtifact::open(&path)
                 .expect("embedded artifact")
                 .manifest
@@ -458,8 +398,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
             dict_pages
         );
 
-        // Cold reopen from disk in a brand-new runtime and verify EVERY column
-        // across 50 sampled rows plus total row count.
         let rt = RedDBRuntime::with_options(make_opts()).expect("cold reopen");
         let count_res = rt
             .execute_query("SELECT COUNT(*) AS n FROM orders")
@@ -532,10 +470,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
     let (_emb_bytes, emb_bpr, emb_rer3_hits, emb_snap_bytes) = seed_and_verify("embedded", false);
     let emb_snap_bpr = emb_snap_bytes as f64 / N as f64;
 
-    // Paged `.rdb` (16 KiB pages): proves RER2 shared leaf vocabularies + ~95%
-    // rightmost-append packing + BigInt varints are live on disk (down from
-    // 861.8 B/row in Phase 4 to ~489.9 B/row in Phase 5, including fixed 1 MiB
-    // DWB/superblock, Merkle proofs, and CoW shadow tree).
     assert!(
         paged_dict_pages > 0,
         "paged B-tree leaves must actually share RER2 table/column vocabularies (got 0 dictionary pages)"
@@ -544,10 +478,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
         paged_bpr <= 540.0,
         "paged .rdb regressed above 540 B/row for 10-col rows (got {paged_bpr:.1} B/row)"
     );
-    // Embedded `.rdb`: proves RER3 + BigInt varint + ZSTD compact snapshot
-    // compresses the persisted snapshot below 35 B/row (vs 216 B/row legacy
-    // V14 and 151.2 B/row uncompressed RER3) and keeps the file <= 155 B/row
-    // without its log space (including dual-snapshot fallback).
     assert!(
         emb_rer3_hits >= N - 16,
         "embedded snapshot must deduplicate repeated table/column schemas via RER3 (got {emb_rer3_hits})"
@@ -562,13 +492,8 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 4. CPU-independent asymptotic scan-count & flat-seal & sealed-cache proofs
-// ---------------------------------------------------------------------------
-
 #[test]
 fn truth_04_asymptotic_scan_count_flat_seal_and_sealed_hypertable() {
-    // 4a. WHERE rid IN (...) MUST scan O(k) rows, NEVER O(N)!
     let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
@@ -617,7 +542,6 @@ fn truth_04_asymptotic_scan_count_flat_seal_and_sealed_hypertable() {
         res.result.stats.rows_scanned
     );
 
-    // 4b. GrowingSegment::bulk_insert flat-seal invariant + exact zone bounds
     let schema = Arc::new(vec!["id".to_string(), "score".to_string()]);
     let batch: Vec<UnifiedEntity> = (0..10_001usize)
         .map(|i| {
@@ -645,7 +569,6 @@ fn truth_04_asymptotic_scan_count_flat_seal_and_sealed_hypertable() {
         "GrowingSegment::should_seal regressed on flat bulk_insert (must be true at 10,001 > 10,000)"
     );
 
-    // 4c. Sealed hypertable non-time-filtered COUNT(*) exactness after cold reopen
     const HOUR_NS: u64 = 3_600_000_000_000;
     let dir = tempfile::tempdir().expect("tempdir");
     let opts = RedDBOptions::persistent(dir.path().join("sealed.rdb"))
@@ -682,10 +605,6 @@ fn truth_04_asymptotic_scan_count_flat_seal_and_sealed_hypertable() {
         .expect("sealed count");
     assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(3_000)));
 }
-
-// ---------------------------------------------------------------------------
-// 5. Live HTTP 1,000-row streaming JSON fidelity + EntityCache 6-thread scaling
-// ---------------------------------------------------------------------------
 
 fn http_post_raw(
     stream: &mut TcpStream,
@@ -733,8 +652,6 @@ fn http_post_raw(
 
 #[test]
 fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
-    // 5a. Live TCP HTTP /query with 1,000 rows containing JSON escapes, nulls,
-    //     floats, booleans, and large integers.
     let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
@@ -792,7 +709,6 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
     assert_eq!(rows[999]["values"]["id"], serde_json::json!(999));
     assert_eq!(rows[999]["values"]["active"], serde_json::json!(false));
 
-    // 5b. Lock-free-hit SIEVE EntityCache multi-thread scaling proof
     let cache = Arc::new(EntityCache::new());
     let schema = Arc::new(vec!["id".to_string(), "name".to_string()]);
     for i in 1..=10_000u64 {
@@ -838,7 +754,6 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
     let multi_elapsed = t6.elapsed();
     assert_eq!(mt_hits, 6 * 80_000, "all concurrent lookups must hit");
 
-    // Always exercise both workloads. Only compare throughput on the idle host.
     if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_none() {
         return;
     }
@@ -854,10 +769,6 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
         "EntityCache 6t hit throughput failed to scale past 1.4x of 1t (got {scaling:.2}x — check for accidental write lock on cache hits!)"
     );
 }
-
-// ---------------------------------------------------------------------------
-// 6. Guarded DWB fsync budget & single-slot Ready superblock fallback safety
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct CountingMemoryFile {
@@ -970,7 +881,6 @@ fn truth_06_guarded_dwb_fsync_budget_and_crash_recovery() {
         .expect("baseline bytes");
     drop(pager);
 
-    // 6a. Exact fsync count per guarded DWB frame (Phase 4 cut 9 -> 8).
     let updated = [(home, make_leaf_page(home, b"after_truth"))];
     let mut counted = CountingMemoryFile::from_bytes(baseline.clone());
     pager_io::write_pages(&mut counted, &updated, true).expect("guarded write");
@@ -981,11 +891,8 @@ fn truth_06_guarded_dwb_fsync_budget_and_crash_recovery() {
         "guarded DWB fsync budget regressed to {fsyncs} (expected <= 8; pre-Phase-4 was 9)"
     );
 
-    // 6b. Simulate crash right after single-slot Ready sync (#4) and before home
-    //     sync (#5), THEN zero out the newer Ready superblock slot to prove
-    //     fallback to Preparing(digest) still recovers `after_truth` losslessly.
     let mut crashed = CountingMemoryFile::from_bytes(baseline);
-    crashed.fail_at_sync = Some(5); // fail at home-page sync
+    crashed.fail_at_sync = Some(5);
     assert!(pager_io::write_pages(&mut crashed, &updated, true).is_err());
     let mut durable = crashed.durable.into_inner();
     let newest = reddb_file::select_paged_superblock(&durable).expect("newest slot");
@@ -1005,11 +912,6 @@ fn truth_06_guarded_dwb_fsync_budget_and_crash_recovery() {
         "single-slot Ready fallback must recover the committed DWB image"
     );
 }
-
-// ---------------------------------------------------------------------------
-// 7. Live TCP HTTP /mcp & /v1/mcp RBAC, SQL-bypass defense, VCS sandbox,
-//    and immediate credential revocation
-// ---------------------------------------------------------------------------
 
 #[test]
 fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
@@ -1059,14 +961,11 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
 
     let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"truth-agent","version":"1.0"}}}"#;
 
-    // 7a. Unauthenticated requests to both /mcp and /v1/mcp MUST return 401.
     for path in ["/mcp", "/v1/mcp"] {
         let (status, _) = http_post_raw(&mut stream, &mut reader, path, init_req, None);
         assert_eq!(status, 401, "unauthenticated POST {path} must return 401");
     }
 
-    // 7b. Role::Read on /v1/mcp negotiates 2025-03-26, accepts notification with 202,
-    //     hides write/admin tools, allows SELECT, and blocks SQL bypasses + Vault leak.
     let (status, body) = http_post_raw(
         &mut stream,
         &mut reader,
@@ -1116,7 +1015,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         );
     }
 
-    // Allowed read query
     let (q_status, q_body) = http_post_raw(
         &mut stream,
         &mut reader,
@@ -1128,7 +1026,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
     let q_json: serde_json::Value = serde_json::from_slice(&q_body).expect("q json");
     assert!(q_json["error"].is_null(), "SELECT must succeed: {q_json}");
 
-    // Blocked bypasses: block-comment hiding DROP, stacked statement, and Vault resolve
     for (label, call_body) in [
         (
             "block-comment DROP",
@@ -1156,7 +1053,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         assert!(denied, "Role::Read MUST refuse {label}, got: {j}");
     }
 
-    // 7c. The writer keeps its ordinary actions. A shared checkout needs an administrator.
     let (_, upd_resp) = http_post_raw(
         &mut stream,
         &mut reader,
@@ -1170,7 +1066,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         "unguarded reddb_update without where_filter or allow_all=true must be refused: {upd_json}"
     );
 
-    // Full VCS branch -> checkout -> insert -> checkpoint -> checkout(main) -> merge
     for (step, payload) in [
         (
             "initial_checkpoint",
@@ -1223,7 +1118,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         );
     }
 
-    // 7d. Immediate credential revocation (even after warming past the 50 ms cache guard!)
     std::thread::sleep(Duration::from_millis(65));
     let (pre_status, _) = http_post_raw(
         &mut stream,
@@ -1249,10 +1143,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
     println!("[truth_07] Live TCP /mcp + /v1/mcp RBAC, bypass defense, VCS sandbox, and instant revocation PASSED");
 }
 
-// ---------------------------------------------------------------------------
-// 8. Phase 6: L1/L2 Radix GROUP BY & HASH JOIN parity, r* envelope, auto-PK index
-// ---------------------------------------------------------------------------
-
 #[test]
 fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     use std::collections::BTreeMap;
@@ -1261,7 +1151,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable result cache");
 
-    // 8a. Canonical r* system envelope frees `kind`, `collection`, `tenant` while auto-indexing PRIMARY KEY.
     let bad_tbl = rt.execute_query("CREATE TABLE bad_r (rkind TEXT)");
     assert!(
         bad_tbl.is_err(),
@@ -1279,7 +1168,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     )
     .expect("table with user tenant/kind/collection and UUID PRIMARY KEY must succeed");
 
-    // Auto-PK unique index must exist immediately after CREATE TABLE.
     let pk_idx = rt
         .index_store_ref()
         .list_indices("orders_v2")
@@ -1298,14 +1186,12 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     ))
     .expect("insert with UUID PK and user tenant/kind/collection");
 
-    // Duplicate UUID must be rejected.
     let dup = rt.execute_query(&format!(
         "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
          ('{u1}', 'acme', 'dup', 'dup', 50)"
     ));
     assert!(dup.is_err(), "duplicate UUID PRIMARY KEY must be rejected");
 
-    // ON CONFLICT (id) DO UPDATE must work against the UUID PRIMARY KEY.
     rt.execute_query(&format!(
         "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
          ('{u1}', 'acme', 'subscription', 'enterprise', 999) \
@@ -1313,7 +1199,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     ))
     .expect("ON CONFLICT (id) DO UPDATE on UUID PRIMARY KEY");
 
-    // EXPLAIN point lookup on UUID PK must use index_seek.
     let explain = rt
         .execute_query(&format!(
             "EXPLAIN SELECT amount FROM orders_v2 WHERE id = '{u1}'"
@@ -1333,7 +1218,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         "UUID PRIMARY KEY lookup must use auto-created index_seek, got {ops:?}"
     );
 
-    // User columns (`tenant`, `kind`, `collection`) must NOT be shadowed by system envelope (`r*`).
     let q = rt
         .execute_query(
             "SELECT id, tenant, kind, collection, amount, rid, rkind, rcollection \
@@ -1375,7 +1259,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         Some(&Value::text("subscription"))
     );
 
-    // Documents also free `kind`/`collection`/`tenant` while reserving `rkind`/`rcollection`/`rtenant`.
     rt.execute_query("CREATE DOCUMENT docs_v2")
         .expect("create document collection");
     rt.execute_query(
@@ -1385,7 +1268,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     let spoof = rt.execute_query(r#"INSERT INTO docs_v2 DOCUMENT VALUES ({"rkind":"spoof"})"#);
     assert!(spoof.is_err(), "document with reserved rkind must fail");
 
-    // 8b. High-cardinality radix-partitioned GROUP BY exact oracle verification (24k rows / 8k groups).
     rt.execute_query("CREATE TABLE events_p6 (user_id BIGINT, amount BIGINT)")
         .expect("create events_p6");
     let mut oracle: BTreeMap<i64, (u64, i64)> = BTreeMap::new();
@@ -1460,8 +1342,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     }
     assert_eq!(seen_groups, GROUPS);
 
-    // 8c. Large radix-partitioned INNER JOIN & LEFT OUTER JOIN exact parity (10k x 10k).
-    // Intentionally unindexed on join key to exercise the radix-partitioned hash join directly.
     rt.execute_query("CREATE TABLE users_p6 (id BIGINT, tier TEXT)")
         .expect("create users_p6");
     rt.execute_query("CREATE TABLE orders_p6 (order_id BIGINT, user_id BIGINT, amount BIGINT)")
@@ -1572,10 +1452,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 9. Crash-safe VACUUM FULL physical `.rdb` tail compaction & lossless reopen
-// ---------------------------------------------------------------------------
-
 #[test]
 fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1603,7 +1479,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         rt.execute_query("CREATE TABLE keep_tbl (id BIGINT, note TEXT)")
             .expect("create keep_tbl");
 
-        // Seed 6,000 rows (~200 B each) so the paged B-tree spans > 80 leaf pages.
         const TOTAL: usize = 6_000;
         const BATCH: usize = 250;
         for base in (0..TOTAL).step_by(BATCH) {
@@ -1638,7 +1513,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
             .expect("stat before vacuum")
             .len();
 
-        // Delete 85% of orders_vac (5,100 of 6,000 rows) and run VACUUM FULL.
         rt.execute_query("DELETE FROM orders_vac WHERE id >= 900")
             .expect("delete 85% rows");
         let vac = rt.execute_query("VACUUM FULL").expect("VACUUM FULL");
@@ -1664,7 +1538,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         );
     }
 
-    // Cold reopen after physical truncation and verify 100% lossless data + post-shrink writes.
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("cold reopen after VACUUM FULL");
         let cnt_orders = rt
@@ -1693,8 +1566,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
             Some(&Value::Integer(200))
         );
 
-        // Verify a second VACUUM FULL on a clean (0-freelist) reopened database
-        // exercises the unconditional 2-pass repack path without bloating disk.
         let vac2 = rt
             .execute_query("VACUUM FULL")
             .expect("second VACUUM FULL on clean reopened db");
@@ -1712,7 +1583,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
             size_after_vac2 / 1024
         );
 
-        // Verify post-shrink allocations + checkpoint survive a second cold reopen cleanly.
         rt.execute_query(
             "INSERT INTO orders_vac (id, region, payload, amount) VALUES \
              (9001, 'r1', 'post-vacuum-1', 11), \
@@ -1735,8 +1605,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
     );
     println!("[truth_09] Cold reopen + 2-pass repack + post-VACUUM writes verified cleanly PASSED");
 
-    // Also verify VACUUM FULL succeeds and shrinks embedded single-file .rdb
-    // stores (the default `red server --path` profile) as well as in-memory DBs.
     let mem_rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
     mem_rt
         .execute_query("CREATE TABLE mem_vac (id BIGINT PRIMARY KEY, body TEXT)")

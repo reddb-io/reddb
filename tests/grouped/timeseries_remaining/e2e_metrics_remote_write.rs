@@ -202,7 +202,6 @@ fn prometheus_remote_write_retries_original_replica_commit() {
         1
     );
 
-    // Identical bytes under a different tenant are a different write.
     let (status, error) = send(&primary, "org_b");
     assert_eq!(status, 504, "{error}");
     assert!(error.contains("commit_uncertain"), "{error}");
@@ -211,7 +210,6 @@ fn prometheus_remote_write_retries_original_replica_commit() {
     primary.checkpoint().expect("checkpoint primary");
     drop(primary);
 
-    // A primary repeats the rules of its collections in the log when it starts.
     let primary = open_primary();
     let head = primary.primary_logical_head_lsn();
     let replica_path = support::temp_db_file("metrics-ack-replica");
@@ -242,7 +240,6 @@ fn prometheus_remote_write_retries_original_replica_commit() {
             .apply(&replica.db(), &record, ApplyMode::Replica)
             .expect("replica replay");
         if lsn >= original_lsn {
-            // Only acknowledge after the real replica apply path has persisted the writes.
             replica.checkpoint().expect("durable replica apply");
             primary
                 .ack_primary_replica_lsn_and_prune("replica-a", lsn, lsn, 0, 0)

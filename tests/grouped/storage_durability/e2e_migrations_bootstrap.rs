@@ -1,9 +1,3 @@
-//! Bootstrap tests for native migrations (issue #8).
-//!
-//! Verifies that `red.migration.definitions` and `red.migration.dependencies` exist after
-//! engine startup and that querying them returns zero rows on a fresh
-//! in-memory instance.
-
 use reddb::application::vcs::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput,
 };
@@ -240,7 +234,6 @@ fn rollback_migration_refuses_when_applied_dependents_exist() {
     let err = rt
         .execute_query("ROLLBACK MIGRATION create_parent")
         .expect_err("rollback must reject applied dependents");
-    // B-347: refused for every migration until it can undo only its own changes.
     let msg = err.to_string();
     assert!(
         msg.contains("'create_parent' was not rolled back and nothing changed"),
@@ -294,7 +287,6 @@ fn rollback_migration_keeps_status_when_vcs_revert_fails() {
     let err = rt
         .execute_query("ROLLBACK MIGRATION revert_target")
         .expect_err("rollback must not report success");
-    // B-347: refused before it reaches version control.
     let msg = err.to_string();
     assert!(
         msg.contains("'revert_target' was not rolled back and nothing changed"),

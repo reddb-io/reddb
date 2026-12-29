@@ -1,26 +1,7 @@
-//! Test-only RSA keypair + JWT minting.
-//!
-//! Embeds a static 2048-bit RSA keypair (generated once with
-//! `openssl genpkey`) so the smoke tests don't need a runtime
-//! keygen dep. The keypair is throwaway — it lives only in the
-//! test binary and signs JWTs that never leave the test process.
-//!
-//! Public surface mirrors what an OAuth provider exposes:
-//!   - [`KID`]               — kid baked into both the JWK and the JWT header.
-//!   - [`mint_rs256`]        — sign a `Claims` struct with the test private key.
-//!   - [`build_jwks`]        — return the JWKS JSON the discovery endpoint serves.
-//!   - [`build_verifier`]    — closure that verifies RS256 signatures against the test key,
-//!                             plugged into `OAuthValidator::with_verifier`.
-
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 
-/// Stable kid baked into the JWK + JWT header. Matches the entry
-/// the JWKS endpoint serves.
 pub const KID: &str = "test-kid";
 
-/// PKCS#8 RSA-2048 private key, generated once for these tests.
-/// Throwaway — embedded only to avoid pulling a runtime keygen
-/// dependency. Never reuse outside this test crate.
 pub const TEST_RSA_PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCiYyHy8BHB5mBV
 txAiYvOU8sVxJlNBsBmvqY8nyaeP8Hf17Pz9BJO2IV/vJODZpgymYtjmGlS/fa3/
@@ -51,7 +32,6 @@ s9mdObHlvBle/104fdejzJM=
 -----END PRIVATE KEY-----
 ";
 
-/// SubjectPublicKeyInfo (SPKI) PEM matching `TEST_RSA_PRIVATE_PEM`.
 pub const TEST_RSA_PUBLIC_PEM: &str = "-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAomMh8vARweZgVbcQImLz
 lPLFcSZTQbAZr6mPJ8mnj/B39ez8/QSTtiFf7yTg2aYMpmLY5hpUv32t/4U//GgD
@@ -63,16 +43,10 @@ DGsu/+nO/oSgRD3ELj+BI/oS23VpvNi7Aa5jbgTbfmE7yezIbHnmwaML2Ehn6BsW
 -----END PUBLIC KEY-----
 ";
 
-/// JWK `n` (modulus, base64url, no padding) of `TEST_RSA_PUBLIC_PEM`.
 pub const TEST_RSA_N_B64URL: &str = "omMh8vARweZgVbcQImLzlPLFcSZTQbAZr6mPJ8mnj_B39ez8_QSTtiFf7yTg2aYMpmLY5hpUv32t_4U__GgDEGzpPZZQxK3G3LjanDoWPuCEQngO6L31GwHdzDDLct2fx7li8vrIyjG_cgbP1nkl6jb_2c_O9F79geVyJga6CpMm6xMI8mBIYqMQy8BRJv8IZfxKdh3CY8YD6_jqXA_OGQkVVjvIm0fQOAWQIA7MzuneR_So4BsPxZcAHKda9wA4_Jv7kgcb-Kc6XQAiMJFWDGsu_-nO_oSgRD3ELj-BI_oS23VpvNi7Aa5jbgTbfmE7yezIbHnmwaML2Ehn6BsW6Q";
 
-/// JWK `e` (publicExponent 65537 = 0x010001, base64url no padding).
 pub const TEST_RSA_E_B64URL: &str = "AQAB";
 
-/// JWT claims the smoke tests sign + serve. Mirrors the
-/// fields RedDB's `OAuthValidator` reads. We model claims as a
-/// JSON object so we don't pay the cost of pulling `serde_derive`
-/// for a single test struct.
 #[derive(Debug, Clone)]
 pub struct Claims {
     pub iss: String,
@@ -81,7 +55,6 @@ pub struct Claims {
     pub exp: i64,
     pub nbf: i64,
     pub iat: i64,
-    /// Custom claim mapped onto a RedDB role.
     pub role: Option<String>,
 }
 
@@ -101,7 +74,6 @@ impl Claims {
     }
 }
 
-/// Mint an RS256 JWT with the test key and `KID`.
 pub fn mint_rs256(claims: &Claims) -> String {
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some(KID.to_string());
@@ -110,12 +82,7 @@ pub fn mint_rs256(claims: &Claims) -> String {
     jsonwebtoken::encode(&header, &claims.to_json(), &key).expect("JWT mint should succeed")
 }
 
-/// Mint an RS256 JWT with an attacker-controlled key (still valid
-/// JWT shape, but signature won't verify against the test public
-/// key). Used to drive the "tampered signature" negative case.
 pub fn mint_rs256_with_bogus_key(claims: &Claims) -> String {
-    // A different RSA-2048 keypair so the signature math is
-    // identical but the resulting bytes won't match.
     const BOGUS_PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDOhMkO+gQ06qou
 J6oR9LJxKAS9lAuNnDp7ohpu1Z+xRNZFsdWPjHmf4FXQIgQu/r9ic7VDaUlH0Iqj
@@ -145,9 +112,6 @@ b1++4p57wSGbxkNgfdFyDiWG8Pgn/FIzepuIZj8jwyqWDxZf6iOomPVKzu0Bsp3w
 YHsbQGEPfAbVkqNomS3Q6fI=
 -----END PRIVATE KEY-----
 ";
-    // Try to mint with the bogus key — if for whatever reason the
-    // PEM is malformed we degrade gracefully to a structural tamper
-    // (flip a byte in the signature) rather than panic the test.
     if let Ok(key) = EncodingKey::from_rsa_pem(BOGUS_PRIVATE_PEM.as_bytes()) {
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some(KID.to_string());
@@ -155,11 +119,9 @@ YHsbQGEPfAbVkqNomS3Q6fI=
             return jwt;
         }
     }
-    // Fallback: take a real JWT and tamper the signature bytes.
     let real = mint_rs256(claims);
     let mut parts: Vec<String> = real.split('.').map(String::from).collect();
     if let Some(sig) = parts.get_mut(2) {
-        // Flip the first character — base64url charset stays valid.
         let mut chars = sig.chars();
         let first = chars.next().unwrap_or('A');
         let flipped = if first == 'A' { 'B' } else { 'A' };
@@ -169,8 +131,6 @@ YHsbQGEPfAbVkqNomS3Q6fI=
     parts.join(".")
 }
 
-/// JSON body of the `/jwks.json` endpoint. One key, kid = `KID`,
-/// alg = RS256, kty = RSA.
 pub fn build_jwks() -> serde_json::Value {
     serde_json::json!({
         "keys": [
@@ -186,26 +146,14 @@ pub fn build_jwks() -> serde_json::Value {
     })
 }
 
-/// Build the engine-side `JwtVerifier` closure. Validates the RS256
-/// signature with `jsonwebtoken::DecodingKey` over the test public
-/// key. The closure is `Send + Sync + 'static` as the validator
-/// requires.
 pub fn build_verifier() -> reddb::auth::oauth::JwtVerifier {
     let decoding_key = DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes())
         .expect("test public PEM should parse");
     Box::new(move |_jwk, signing_input, signature| {
-        // jsonwebtoken expects the compact-serialized form; we have
-        // signing_input + signature as bytes, so reconstruct the
-        // base64url-encoded compact form and run a low-level verify.
-        // `jsonwebtoken` exposes verify for that exact shape via
-        // `jsonwebtoken::crypto::verify`.
         let signing_input_str = std::str::from_utf8(signing_input)
             .map_err(|_| "signing_input not utf-8".to_string())?;
         let sig_b64 = base64_url_no_pad(signature);
         let mut validation = Validation::new(Algorithm::RS256);
-        // We're only validating the signature here; the auth module
-        // will recheck iss/aud/exp/nbf with `validate(...)`. Disable
-        // every claim check to avoid double-rejection on time skew.
         validation.required_spec_claims.clear();
         validation.validate_aud = false;
         validation.validate_exp = false;
@@ -225,10 +173,6 @@ pub fn build_verifier() -> reddb::auth::oauth::JwtVerifier {
     })
 }
 
-/// Build a `Jwk` matching the test public key, ready to feed into
-/// `OAuthValidator::set_jwks`. The validator looks the JWK up by
-/// `kid` + `alg` before invoking the verifier — `key_bytes` is
-/// opaque to the auth module so we leave it empty.
 pub fn build_jwk_for_validator() -> reddb::auth::oauth::Jwk {
     reddb::auth::oauth::Jwk {
         kid: KID.to_string(),
@@ -237,8 +181,6 @@ pub fn build_jwk_for_validator() -> reddb::auth::oauth::Jwk {
     }
 }
 
-/// Current unix seconds — both validator and JWT mint share this
-/// clock so happy-path tokens land within the validity window.
 pub fn now_unix_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -246,7 +188,6 @@ pub fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Standard base64url (no padding) — matches what JWTs use.
 fn base64_url_no_pad(input: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);

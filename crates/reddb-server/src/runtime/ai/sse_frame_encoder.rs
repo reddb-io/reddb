@@ -1,93 +1,17 @@
-//! `SseFrameEncoder` — pure Server-Sent Events frame serializer for
-//! `ASK '...' STREAM` over HTTP.
-//!
-//! Issue #405 (PRD #391): the streaming variant of ASK emits three
-//! kinds of SSE frames in fixed order — a single `sources` frame, a
-//! run of `answer_token` frames, and exactly one terminal frame
-//! (`validation` on success, `error` on mid-stream abort). This
-//! module pins the wire format: event name, JSON payload shape, and
-//! the SSE-specific quirks (multi-line `data:`, blank-line
-//! terminator) that callers always get wrong.
-//!
-//! Deep module: no I/O, no transport. The HTTP handler owns the
-//! `hyper::Body`/`axum::Sse` plumbing, the LLM streaming receiver,
-//! and the cost-guard mid-stream check (#401). This module owns
-//! "given one frame, what bytes go on the wire".
-//!
-//! ## Frame order (pinned by the spec, enforced by the handler)
-//!
-//! 1. exactly one [`Frame::Sources`] — `sources_flat` with URNs.
-//! 2. zero or more [`Frame::AnswerToken`] — incremental answer text.
-//! 3. exactly one terminal frame: [`Frame::Validation`] on the happy
-//!    path, [`Frame::Error`] when a cost guard, timeout, or provider
-//!    failure aborts mid-stream.
-//!
-//! This module does NOT enforce that order — the encoder is
-//! per-frame and the caller is responsible for sequencing. A future
-//! `SseStreamBuilder` slice can pin the sequence once the wiring
-//! lands; for now the unit tests pin the byte layout of each frame
-//! kind independently so the wiring slice can rely on it.
-//!
-//! ## SSE wire format
-//!
-//! Per the WHATWG spec (and what every reasonable client expects):
-//!
-//! ```text
-//! event: <name>\n
-//! data: <line 1>\n
-//! data: <line 2>\n
-//! ...
-//! \n
-//! ```
-//!
-//! Two rules everyone gets wrong:
-//!
-//! - A literal `\n` inside the JSON payload MUST be split across
-//!   multiple `data:` lines. The browser concatenates them with a
-//!   single `\n` between, so the receiver gets the original bytes
-//!   back. `serde_json::to_string` by default does not emit a `\n`
-//!   (it would use `\\n` in the string literal), so for our payloads
-//!   this is theoretical — but the encoder still handles it because
-//!   a future caller might emit pretty-printed JSON, and breaking on
-//!   that would silently corrupt the event boundary.
-//! - The trailing blank line is the frame terminator. Without it,
-//!   the client buffers indefinitely. Two newlines, every time.
-//!
-//! ## Answer-token frame is text, not JSON
-//!
-//! Token frames carry raw answer text. We still wrap them in JSON
-//! (`{"text":"..."}`) so the receiver has a single parse path across
-//! all frame kinds — otherwise the client has to switch on event
-//! name before deciding whether to JSON-parse, which is a footgun.
-//! The encoder runs `serde_json::to_string` on a small struct, which
-//! handles escaping (quotes, backslashes, control bytes) the same
-//! way the rest of the JSON wire does.
-
 use crate::serde_json::{Map, Value};
 
-/// One source row in the `sources` frame. Caller produces these
-/// after `RrfFuser` (#398) + column-policy redaction. `urn` is the
-/// engine entity URN; `payload` is the redacted JSON the LLM also
-/// saw, serialized as a string to keep the SSE JSON flat (the
-/// client re-parses if it wants structure).
 #[derive(Debug, Clone)]
 pub struct SourceRow {
     pub urn: String,
     pub payload: String,
 }
 
-/// Warning emitted on the terminal `validation` frame. Mirrors the
-/// non-streaming response shape so HTTP clients can share parsing
-/// code across the two transports.
 #[derive(Debug, Clone)]
 pub struct ValidationWarning {
     pub kind: String,
     pub detail: String,
 }
 
-/// Compact audit summary attached to the terminal `validation`
-/// frame. The full audit row goes to `red.ask.audit` (#402); this is
-/// the subset clients are allowed to see.
 #[derive(Debug, Clone)]
 pub struct AuditSummary {
     pub provider: String,
@@ -132,29 +56,25 @@ fn audit_value(a: &AuditSummary) -> Value {
     ])
 }
 
-/// One SSE frame. Event-name strings are pinned by tests so the
-/// transport contract can't drift unnoticed.
 #[derive(Debug, Clone)]
 pub enum Frame {
-    /// First frame. Full retrieved sources.
-    Sources { sources_flat: Vec<SourceRow> },
-    /// Incremental answer text. Many of these per stream.
-    AnswerToken { text: String },
-    /// Terminal happy-path frame.
+    Sources {
+        sources_flat: Vec<SourceRow>,
+    },
+    AnswerToken {
+        text: String,
+    },
     Validation {
         ok: bool,
         warnings: Vec<ValidationWarning>,
         audit: AuditSummary,
     },
-    /// Terminal abort frame — cost guard, timeout, provider error.
-    /// `code` mirrors the HTTP status the non-streaming path would
-    /// have returned (413, 504, 422, 500) so clients can branch
-    /// identically.
-    Error { code: u16, message: String },
+    Error {
+        code: u16,
+        message: String,
+    },
 }
 
-/// SSE event name pinned per variant. Exposed so the wiring layer
-/// and tests can refer to them without re-typing the literals.
 pub mod event {
     pub const SOURCES: &str = "sources";
     pub const ANSWER_TOKEN: &str = "answer_token";
@@ -200,27 +120,15 @@ impl Frame {
     }
 }
 
-/// Encode a single frame to its SSE on-wire bytes (as a `String`,
-/// which is always valid UTF-8 here because JSON is UTF-8 and the
-/// event name is ASCII).
-///
-/// Output always ends in `\n\n` — the SSE frame terminator. Callers
-/// MUST NOT add their own trailing newline; doing so would emit an
-/// empty frame after this one.
 pub fn encode(frame: &Frame) -> String {
     let event = frame.event_name();
     let payload = frame.payload_json();
 
-    // Pre-size: event line + per-data-line prefix + payload + terminator.
-    // Cheap upper bound, avoids most reallocations on long answer tokens.
     let mut out = String::with_capacity(event.len() + payload.len() + 16);
     out.push_str("event: ");
     out.push_str(event);
     out.push('\n');
 
-    // Split payload on '\n' so a multi-line JSON (e.g. pretty-printed)
-    // still serializes to a valid SSE frame. For our compact JSON this
-    // loop runs once.
     for line in payload.split('\n') {
         out.push_str("data: ");
         out.push_str(line);
@@ -283,7 +191,6 @@ mod tests {
             text: "a\"b\\c".to_string(),
         };
         let out = encode(&frame);
-        // JSON escape: " → \" and \ → \\
         assert!(out.contains(r#"\"b\\c"#));
         assert!(out.ends_with("\n\n"));
     }
@@ -322,8 +229,6 @@ mod tests {
         let out = encode(&frame);
         assert!(out.contains("\"kind\":\"out_of_range\""));
         assert!(out.contains("\"kind\":\"mode_fallback\""));
-        // ok=false visible to clients so they don't surface a "valid"
-        // answer when validation actually failed.
         assert!(out.contains("\"ok\":false"));
     }
 
@@ -342,8 +247,6 @@ mod tests {
 
     #[test]
     fn error_frame_handles_504_timeout() {
-        // Pins the cost-guard / timeout mapping the wiring slice will
-        // depend on (#401).
         let frame = Frame::Error {
             code: 504,
             message: "timeout_ms exceeded".to_string(),
@@ -354,16 +257,10 @@ mod tests {
 
     #[test]
     fn multiline_payload_splits_across_data_lines() {
-        // Forcing a newline inside a token text — would never happen
-        // from a JSON serializer on its own, but a future caller might
-        // pretty-print. The encoder must preserve frame boundaries.
         let frame = Frame::AnswerToken {
             text: "line1\nline2".to_string(),
         };
         let out = encode(&frame);
-        // JSON serializer escapes '\n' to "\\n" so the data line stays
-        // on one row. Pinned so a future swap to a pretty-printer
-        // doesn't silently break the SSE framing.
         assert_eq!(
             out,
             "event: answer_token\ndata: {\"text\":\"line1\\nline2\"}\n\n"
@@ -372,10 +269,6 @@ mod tests {
 
     #[test]
     fn encoder_splits_on_literal_newlines_in_payload() {
-        // Direct test of the split-on-'\n' branch using a hand-crafted
-        // payload, since serde_json::to_string never emits one for our
-        // shapes. Constructs the encoded form manually to verify the
-        // multi-data-line layout.
         let mut out = String::new();
         out.push_str("event: x\n");
         for line in "a\nb\nc".split('\n') {
@@ -389,8 +282,6 @@ mod tests {
 
     #[test]
     fn frame_terminator_is_double_newline() {
-        // The single most common SSE bug: forgetting the blank line.
-        // Pinned independently for every frame kind.
         for frame in [
             Frame::Sources {
                 sources_flat: vec![],
@@ -410,8 +301,6 @@ mod tests {
         ] {
             let out = encode(&frame);
             assert!(out.ends_with("\n\n"), "frame missing terminator: {:?}", out);
-            // And NOT a triple newline — that would split into an
-            // extra empty frame on the client.
             assert!(!out.ends_with("\n\n\n"));
         }
     }
@@ -427,9 +316,6 @@ mod tests {
 
     #[test]
     fn answer_token_with_empty_text_is_well_formed() {
-        // An empty-text frame should never be emitted in practice, but
-        // the encoder must not crash on it — the caller might forward
-        // an empty SSE chunk from a poorly-behaved provider.
         let frame = Frame::AnswerToken {
             text: String::new(),
         };
@@ -493,7 +379,6 @@ mod tests {
             text: "olá 🌍".to_string(),
         };
         let out = encode(&frame);
-        // serde_json preserves non-ASCII by default
         assert!(out.contains("olá 🌍"));
         assert!(out.ends_with("\n\n"));
     }

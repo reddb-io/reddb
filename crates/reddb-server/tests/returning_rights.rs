@@ -1,5 +1,3 @@
-//! A write with `RETURNING` shows what a `SELECT` of the same user shows, over
-//! HTTP, gRPC, PostgreSQL and RedWire.
 use reddb_server::auth::enforcement_mode::PolicyEnforcementMode;
 use reddb_server::auth::{policies::Policy, store::PrincipalRef};
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
@@ -39,7 +37,6 @@ const SETUP: &[&str] = &[
     "ALTER TABLE letters ENABLE ROW LEVEL SECURITY",
 ];
 
-/// Writes of rows that exist, to each kind of collection that has such a write.
 const WRITES: &[&str] = &[
     "UPDATE notes SET word = 'b' WHERE n = 1 RETURNING *",
     "UPDATE notes SET word = 'b' RETURNING *",
@@ -47,16 +44,13 @@ const WRITES: &[&str] = &[
     "UPDATE web NODES SET word = 'b' WHERE n = 1 RETURNING *",
 ];
 
-/// Writes of a new row that meets one that exists.
 const CONFLICTS: &[&str] = &[
     r#"INSERT INTO notes DOCUMENT VALUES ({"n":1,"word":"c"}) ON CONFLICT (n) DO UPDATE SET word = 'c' RETURNING *"#,
     "INSERT INTO plain (id, word) VALUES (1, 'c') ON CONFLICT (id) DO UPDATE SET word = 'c' RETURNING *",
 ];
 
-/// The whole answer as text, or the error.
 type Answer = Result<String, String>;
 
-/// One user, logged in on each way.
 struct Caller {
     http: SocketAddr,
     grpc: SocketAddr,
@@ -65,7 +59,6 @@ struct Caller {
     redwire: TcpStream,
 }
 
-/// `clerk` may read and write everything, `blind` may only write.
 async fn start() -> (RedDBRuntime, Caller, Caller) {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in SETUP {
@@ -257,7 +250,6 @@ impl Caller {
     }
 
     async fn over_redwire(&mut self, sql: &str) -> Answer {
-        // The answer to a plain query frame only has the number of rows.
         let query = encode_query_with_params(sql, &[]).expect("query");
         let frame = build_query_with_params_frame(3, query).expect("query");
         let answer = redwire_ask(&mut self.redwire, frame).await;
@@ -279,7 +271,6 @@ impl Caller {
     }
 }
 
-/// The rows that still have the word `a`, read without a login.
 fn unchanged(runtime: &RedDBRuntime) -> usize {
     ["notes", "plain", "web"]
         .iter()
@@ -307,7 +298,6 @@ async fn a_write_returns_nothing_without_the_right_to_read() {
     }
     assert_eq!(unchanged(&runtime), 3, "a refused write changed a row");
 
-    // Whatever a queue or a vector collection answers, it shows no content.
     for sql in [
         "UPDATE jobs SET word = 'b' RETURNING *",
         "DELETE FROM jobs RETURNING *",
@@ -320,7 +310,6 @@ async fn a_write_returns_nothing_without_the_right_to_read() {
         }
     }
 
-    // Without `RETURNING` the write is allowed.
     for sql in [
         "UPDATE notes SET word = 'd' WHERE n = 1",
         "UPDATE plain SET word = 'd' WHERE id = 1",
@@ -361,7 +350,6 @@ async fn masks_and_row_policies_hold_for_returned_rows() {
              ON CONFLICT (id) DO UPDATE SET note = 'seen' RETURNING *",
             "",
         ),
-        // The policy leaves one of the two letters.
         ("UPDATE letters SET phrase = 'new' RETURNING *", "clerk"),
     ] {
         for (over, answer) in clerk.everywhere(sql).await {
@@ -374,7 +362,6 @@ async fn masks_and_row_policies_hold_for_returned_rows() {
     let stored = "SELECT id FROM card WHERE pin = 's3cr3t'";
     let stored = runtime.execute_query(stored).expect(stored);
     assert_eq!(stored.result.records.len(), 1, "the value is kept");
-    // The policy holds for this reader too, so it is taken off first.
     let open = "ALTER TABLE letters DISABLE ROW LEVEL SECURITY";
     runtime.execute_query(open).expect(open);
     let kept = "SELECT id FROM letters WHERE phrase = 's3cr3t'";

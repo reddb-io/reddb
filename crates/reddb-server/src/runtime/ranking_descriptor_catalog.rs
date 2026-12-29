@@ -1,22 +1,3 @@
-//! Ranking capability catalog persisted in `red.config`.
-//!
-//! Issue #918 / ADR 0035 — leaderboard rank as a *table capability*. A
-//! `CREATE RANKING` statement declares order-statistics over an ordinary
-//! table's score column and stores a WAL-backed catalog record (exactly
-//! like the metric-descriptor catalog), reusing MVCC, the sorted index,
-//! policy, and WAL. No new `sortedset` Collection model is introduced.
-//!
-//! This module owns three things:
-//!   1. the [`RankingDescriptor`] record and its persistence in
-//!      `red.config` (mirroring [`super::metric_descriptor_catalog`]);
-//!   2. the narrow statement parsers (`CREATE RANKING`, `SHOW RANKINGS`,
-//!      `RANK OF … IN …`) that keep the surface off the recursive-descent
-//!      grammar — the same intercept pattern `READ METRIC` uses; and
-//!   3. validation of the declared identifiers.
-//!
-//! The exact rank *computation* lives in the runtime (`impl_core`) because
-//! it walks the sorted index through the existing read pipeline.
-
 use crate::api::{RedDBError, RedDBResult};
 use crate::storage::unified::{EntityData, UnifiedStore};
 use crate::utils::json::{parse_json, JsonValue};
@@ -26,32 +7,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const REGISTRY_KEY: &str = "ranking.entries_json";
 
-/// Default size of the exact top-K head when `TOP <k>` is omitted.
-///
-/// K is a tuning knob, not a wire contract (ADR 0035): it bounds how far
-/// the exact, MVCC-correct walk descends before a row is considered part
-/// of the approximate tail (a separate slice). 1000 comfortably covers a
-/// leaderboard's visible head.
 pub const DEFAULT_TOP_K: u64 = 1000;
 
-/// A declared Ranking capability over `(table, column)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RankingDescriptor {
-    /// Capability name — the identity a `RANK OF … IN <name>` read binds to.
     pub name: String,
-    /// The ordinary table the capability is declared on.
     pub table: String,
-    /// The score column ranked over.
     pub column: String,
-    /// `true` → higher score ranks first (`ORDER BY column DESC`), the
-    /// leaderboard default; `false` → lower score ranks first.
     pub descending: bool,
-    /// Size of the exact head (see [`DEFAULT_TOP_K`]).
     pub top_k: u64,
     pub created_at_ms: u128,
 }
 
-/// Parsed `CREATE RANKING` request, before validation/persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateRankingRequest {
     pub name: String,
@@ -61,14 +28,12 @@ pub struct CreateRankingRequest {
     pub top_k: u64,
 }
 
-/// Parsed `RANK OF <id> IN <name>` read request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RankOfRequest {
     pub entity_id: u64,
     pub ranking: String,
 }
 
-/// Parsed `RANK RANGE <lo> TO <hi> IN <name>` read request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RankRangeRequest {
     pub lo: u64,
@@ -76,9 +41,6 @@ pub struct RankRangeRequest {
     pub ranking: String,
 }
 
-/// Parsed `APPROX RANK OF <id> IN <name>` read request — the approximate
-/// *tail* read (issue #923). Distinct statement head from the exact
-/// `RANK OF`, so the exact head surface (#918) is untouched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApproxRankOfRequest {
     pub entity_id: u64,
@@ -91,8 +53,6 @@ fn now_ms() -> u128 {
         .map(|d| d.as_millis())
         .unwrap_or(0)
 }
-
-// ───────────────────────── catalog operations ─────────────────────────
 
 pub fn create(store: &UnifiedStore, req: &CreateRankingRequest) -> RedDBResult<RankingDescriptor> {
     validate_identifier(&req.name, "ranking name")?;
@@ -146,9 +106,6 @@ fn validate_identifier(value: &str, label: &str) -> RedDBResult<()> {
     Ok(())
 }
 
-// ───────────────────────── statement parsers ─────────────────────────
-
-/// Split SQL into whitespace tokens with `(` and `)` as standalone tokens.
 fn tokenize(sql: &str) -> Vec<String> {
     let trimmed = sql.trim().trim_end_matches(';');
     let spaced = trimmed.replace('(', " ( ").replace(')', " ) ");
@@ -159,12 +116,6 @@ fn eq(token: &str, keyword: &str) -> bool {
     token.eq_ignore_ascii_case(keyword)
 }
 
-/// Parse `CREATE RANKING <name> ON <table> (<column> [ASC|DESC]) [TOP <k>]`.
-///
-/// Returns `None` for any statement that is not `CREATE RANKING …`, leaving
-/// the regular SQL pipeline untouched. A malformed `CREATE RANKING` returns
-/// `Some(Err(..))` so the caller surfaces a targeted error instead of the
-/// generic parser's "unknown statement".
 pub fn parse_create_ranking(sql: &str) -> Option<RedDBResult<CreateRankingRequest>> {
     if !super::red_schema::may_start_with_keyword(sql, b"CREATE") {
         return None;
@@ -202,9 +153,8 @@ fn parse_create_ranking_inner(tokens: &[String]) -> RedDBResult<CreateRankingReq
     }
     let column = tokens.get(6).ok_or_else(|| err("missing score column"))?;
 
-    // After the column: optional ASC/DESC, then mandatory ')'.
     let mut idx = 7;
-    let mut descending = true; // leaderboard default: higher score first
+    let mut descending = true;
     if let Some(dir) = tokens.get(idx) {
         if eq(dir, "ASC") {
             descending = false;
@@ -219,7 +169,6 @@ fn parse_create_ranking_inner(tokens: &[String]) -> RedDBResult<CreateRankingReq
     }
     idx += 1;
 
-    // Optional TOP <k>.
     let mut top_k = DEFAULT_TOP_K;
     if let Some(top) = tokens.get(idx) {
         if !eq(top, "TOP") {
@@ -245,7 +194,6 @@ fn parse_create_ranking_inner(tokens: &[String]) -> RedDBResult<CreateRankingReq
     })
 }
 
-/// Recognise `SHOW RANKINGS`.
 pub fn parse_show_rankings(sql: &str) -> bool {
     super::red_schema::may_start_with_keyword(sql, b"SHOW") && parse_show_rankings_full(sql)
 }
@@ -255,10 +203,6 @@ fn parse_show_rankings_full(sql: &str) -> bool {
     tokens.len() == 2 && eq(&tokens[0], "SHOW") && eq(&tokens[1], "RANKINGS")
 }
 
-/// Parse `RANK OF <id> IN <name>`.
-///
-/// Returns `None` unless the statement starts with `RANK OF`. A malformed
-/// tail returns `Some(Err(..))` for a targeted error.
 pub fn parse_rank_of(sql: &str) -> Option<RedDBResult<RankOfRequest>> {
     let tokens = tokenize(sql);
     if tokens.len() < 2 || !eq(&tokens[0], "RANK") || !eq(&tokens[1], "OF") {
@@ -285,10 +229,6 @@ pub fn parse_rank_of(sql: &str) -> Option<RedDBResult<RankOfRequest>> {
     Some(result)
 }
 
-/// Parse `RANK RANGE <lo> TO <hi> IN <name>`.
-///
-/// Returns `None` unless the statement starts with `RANK RANGE`. A malformed
-/// tail returns `Some(Err(..))` for a targeted error.
 pub fn parse_rank_range(sql: &str) -> Option<RedDBResult<RankRangeRequest>> {
     let tokens = tokenize(sql);
     if tokens.len() < 2 || !eq(&tokens[0], "RANK") || !eq(&tokens[1], "RANGE") {
@@ -329,11 +269,6 @@ pub fn parse_rank_range(sql: &str) -> Option<RedDBResult<RankRangeRequest>> {
     Some(result)
 }
 
-/// Parse `APPROX RANK OF <id> IN <name>` (also `APPROXIMATE RANK OF …`).
-///
-/// Returns `None` unless the statement starts with `APPROX[IMATE] RANK OF`,
-/// so it never shadows the exact `RANK OF` head. A malformed tail returns
-/// `Some(Err(..))` for a targeted error.
 pub fn parse_approx_rank_of(sql: &str) -> Option<RedDBResult<ApproxRankOfRequest>> {
     let tokens = tokenize(sql);
     let approx = tokens
@@ -368,10 +303,6 @@ pub fn parse_approx_rank_of(sql: &str) -> Option<RedDBResult<ApproxRankOfRequest
     Some(result)
 }
 
-// ───────────────────────── persistence ─────────────────────────
-
-/// Read the latest persisted `value` Text for an arbitrary `red.config`
-/// key (most-recent entity wins, mirroring the WAL-as-log-of-writes shape).
 fn read_latest_config_value(store: &UnifiedStore, key: &str) -> Option<String> {
     match store.get_config(key) {
         Some(Value::Text(value)) => Some(value.to_string()),
@@ -383,14 +314,10 @@ fn read_latest_registry_json(store: &UnifiedStore) -> Option<String> {
     read_latest_config_value(store, REGISTRY_KEY)
 }
 
-/// `red.config` key for the approximate score sketch of `(table, column)`.
-/// The sketch is keyed per `(collection, score column)` (criterion 4), not
-/// per ranking name, so two rankings over the same column share one sketch.
 fn sketch_key(table: &str, column: &str) -> String {
     format!("ranking.sketch.{table}.{column}")
 }
 
-/// Persist the approximate score sketch for `(table, column)`.
 pub fn save_sketch(
     store: &UnifiedStore,
     table: &str,
@@ -403,7 +330,6 @@ pub fn save_sketch(
     );
 }
 
-/// Load the persisted approximate score sketch for `(table, column)`, if any.
 pub fn load_sketch(
     store: &UnifiedStore,
     table: &str,
@@ -618,7 +544,6 @@ mod tests {
     #[test]
     fn parse_rank_of_ignores_other_statements() {
         assert!(parse_rank_of("SELECT 1").is_none());
-        // `RANK() OVER (...)` is a window projection, not the RANK OF read.
         assert!(parse_rank_of("SELECT RANK() OVER (ORDER BY s DESC) FROM t").is_none());
     }
 
@@ -691,9 +616,7 @@ mod tests {
 
     #[test]
     fn parse_approx_rank_of_does_not_shadow_exact_rank_of() {
-        // The exact `RANK OF` head must not be mistaken for the approx tail.
         assert!(parse_approx_rank_of("RANK OF 1 IN r").is_none());
-        // And the exact parser must ignore the approx head.
         assert!(parse_rank_of("APPROX RANK OF 1 IN r").is_none());
     }
 

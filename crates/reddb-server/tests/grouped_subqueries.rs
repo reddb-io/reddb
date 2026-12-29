@@ -1,6 +1,3 @@
-//! `GROUP BY`, aggregates and `DISTINCT` inside `WITH` and `FROM (SELECT ...)`
-//! give the same rows as on their own (B-376).
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
 const SETUP: &[&str] = &[
@@ -104,7 +101,6 @@ fn the_outer_select_reads_the_grouped_rows() {
     assert_eq!(rows(&runtime, &distinct).len(), 2, "{distinct}");
 }
 
-/// The outer aggregate reads the query in `FROM`, not a table with its name.
 #[test]
 fn an_outer_aggregate_reads_the_rows_of_the_inner_select() {
     let runtime = runtime();

@@ -1,26 +1,12 @@
-//! `docs/legacy/llms.txt` is generated, not hand-maintained (ADR 0061).
-//!
-//! The file is assembled from the engine's own authorities: the RQL section is
-//! emitted by `reddb_rql::knowledge`, the same source the `reddb://knowledge/rql`
-//! MCP resource serves. This test owns the assembly and pins the contract:
-//!
-//! - `llms_txt_is_in_sync` fails if `docs/legacy/llms.txt` drifts from the generator.
-//! - run with `REGENERATE_LLMS=1` to (re)write `docs/legacy/llms.txt` from source.
-//! - `rql_section_matches_mcp_resource` proves the file's RQL section is byte
-//!   identical to what `red mcp` serves, so the two surfaces share one source.
-
 use std::fs;
 use std::path::PathBuf;
 
 fn llms_txt_path() -> PathBuf {
-    // CARGO_MANIFEST_DIR is the umbrella crate root == repo root.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("docs/legacy")
         .join("llms.txt")
 }
 
-/// Assemble the full, generated `docs/legacy/llms.txt`. The stable header is the only
-/// hand-authored prose; every fact-bearing section is generated from source.
 fn generate_llms_txt() -> String {
     let mut out = String::new();
     out.push_str("# RedDB — LLM Reference (llms.txt)\n\n");
@@ -53,7 +39,6 @@ executed by the docs CI lane, so its examples stay runnable.\n\n",
     out
 }
 
-/// Extract the block between the given begin/end markers.
 fn extract_section<'a>(contents: &'a str, begin: &str, end: &str) -> &'a str {
     let start = contents
         .find(begin)
@@ -99,7 +84,6 @@ fn rql_section_matches_mcp_resource() {
         reddb_rql::knowledge::LLMS_BEGIN_MARKER,
         reddb_rql::knowledge::LLMS_END_MARKER,
     );
-    // The same generated source feeds docs/legacy/llms.txt and the MCP resource.
     assert_eq!(section, reddb_rql::knowledge::rql_llms_section());
     assert!(section.contains(&reddb_rql::knowledge::rql_reference_markdown()));
 }
@@ -113,7 +97,6 @@ fn types_section_matches_mcp_resource() {
         reddb_types::knowledge::LLMS_BEGIN_MARKER,
         reddb_types::knowledge::LLMS_END_MARKER,
     );
-    // The same generated source feeds docs/legacy/llms.txt and the MCP resource.
     assert_eq!(section, reddb_types::knowledge::type_llms_section());
     assert!(section.contains(&reddb_types::knowledge::type_reference_markdown()));
 }
@@ -127,7 +110,6 @@ fn connection_section_matches_mcp_resource() {
         reddb_wire::knowledge::LLMS_BEGIN_MARKER,
         reddb_wire::knowledge::LLMS_END_MARKER,
     );
-    // The same generated source feeds docs/legacy/llms.txt and the MCP resource.
     assert_eq!(section, reddb_wire::knowledge::connection_llms_section());
     let reference = reddb_wire::knowledge::connection_reference_markdown();
     assert!(section.contains(reference.trim_end()));

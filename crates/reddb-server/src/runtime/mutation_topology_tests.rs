@@ -38,7 +38,6 @@ fn admitted_rows_keep_their_index_topology_until_maintenance_finishes() {
                 runtime.register_tenant_table("topology_records", "tenant_key");
             }
             if operation == "rehydrate" {
-                // Retain the persisted descriptor, as at startup before replay.
                 runtime
                     .index_store_ref()
                     .drop_index("record_lookup", "topology_records");
@@ -184,8 +183,6 @@ fn index_backfill_keeps_rows_stable_until_registration() {
             writer.join().expect("writer thread").expect("insert");
             published_early
         });
-        // This content check also detects the old missed-backfill bug if the
-        // scheduler did not run the writer during the bounded blocking probe.
         for id in 0..batch_size {
             assert_eq!(
                 runtime
@@ -233,7 +230,6 @@ fn admitted_writer_allows_other_row_writers_and_unrelated_ddl() {
         admitted_receive
             .recv_timeout(Duration::from_secs(10))
             .expect("writer paused");
-        // Both operations must complete while the first writer remains paused.
         MutationEngine::new(&runtime)
             .with_suppress_events()
             .apply("topology_records".to_string(), vec![row(2)])
@@ -407,7 +403,6 @@ fn newly_published_unique_index_serializes_waiting_writers_before_storage() {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("writers attempting");
         }
-        // None may reach admission while the unique descriptor is unpublished.
         let admitted_before_publication = admitted_receive
             .recv_timeout(Duration::from_millis(100))
             .is_ok();

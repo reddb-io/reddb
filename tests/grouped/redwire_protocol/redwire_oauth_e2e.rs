@@ -1,24 +1,3 @@
-//! End-to-end RedWire OAuth-JWT smoke.
-//!
-//! Engine-side smoke that exercises the full handshake without
-//! the driver. Boots:
-//!   1. An in-process JWKS HTTP server (port 0).
-//!   2. An in-process RedWire listener (port 0) wired to an
-//!      `OAuthValidator` with the test issuer + JWKS URL +
-//!      audience and the public key seeded.
-//!
-//! Then drives the handshake by hand:
-//!   magic byte → version → Hello → HelloAck →
-//!   AuthResponse{jwt} → AuthOk / AuthFail.
-//!
-//! Threat-model coverage:
-//!   - Happy path        — valid token, AuthOk with sub.
-//!   - Expired           — exp in the past → AuthFail.
-//!   - Wrong issuer      — iss does not match config → AuthFail.
-//!   - Wrong audience    — aud does not contain config → AuthFail.
-//!   - Tampered signature — JWT signed with a different key → AuthFail.
-//!   - Unknown kid       — JWT carries a kid the validator never seeded → AuthFail.
-
 #[path = "../../common/mod.rs"]
 mod common;
 
@@ -50,8 +29,6 @@ struct ServerHandles {
     issuer: String,
 }
 
-/// Spin up a RedWire listener wired to an OAuthValidator that
-/// trusts the static test JWKS.
 async fn start_server() -> ServerHandles {
     let jwks = jwks_server::spawn(jwt_mint::build_jwks()).await;
 
@@ -83,7 +60,6 @@ async fn start_server() -> ServerHandles {
             .await
             .expect("RedWire server");
     });
-    // Give the listener a moment to bind.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     ServerHandles {
@@ -93,7 +69,6 @@ async fn start_server() -> ServerHandles {
     }
 }
 
-/// Default valid claims for the configured issuer + audience.
 fn happy_claims(issuer: &str) -> Claims {
     let now = jwt_mint::now_unix_secs();
     Claims {
@@ -107,24 +82,16 @@ fn happy_claims(issuer: &str) -> Claims {
     }
 }
 
-/// Drive the v2 handshake:
-///   magic → minor version → Hello → HelloAck →
-///   AuthResponse{jwt} → AuthOk / AuthFail.
-///
-/// Returns the final frame the server sent so the test can
-/// assert AuthOk vs AuthFail and inspect the payload.
 async fn run_handshake(addr: std::net::SocketAddr, jwt: &str) -> Frame {
     let mut sock = TcpStream::connect(addr).await.expect("connect");
     sock.write_all(&[REDWIRE_MAGIC, 0x01]).await.expect("magic");
 
-    // Hello — advertise oauth-jwt only so the picker chooses it.
     let hello_body = br#"{"versions":[1],"auth_methods":["oauth-jwt"],"features":0,"client_name":"oauth-smoke"}"#.to_vec();
     let hello = Frame::new(MessageKind::Hello, 1, hello_body);
     sock.write_all(&encode_frame(&hello))
         .await
         .expect("write hello");
 
-    // Read HelloAck; assert chosen=oauth-jwt.
     let ack = read_frame(&mut sock).await;
     assert_eq!(
         ack.kind,
@@ -138,7 +105,6 @@ async fn run_handshake(addr: std::net::SocketAddr, jwt: &str) -> Frame {
         "server should pick oauth-jwt; got {ack_obj}"
     );
 
-    // AuthResponse with the JWT.
     let body = serde_json::json!({ "jwt": jwt });
     let body_bytes = serde_json::to_vec(&body).expect("encode auth body");
     let resp = Frame::new(MessageKind::AuthResponse, 2, body_bytes);
@@ -146,7 +112,6 @@ async fn run_handshake(addr: std::net::SocketAddr, jwt: &str) -> Frame {
         .await
         .expect("write auth response");
 
-    // Final frame — AuthOk or AuthFail.
     read_frame(&mut sock).await
 }
 
@@ -161,10 +126,6 @@ async fn read_frame(sock: &mut TcpStream) -> Frame {
     }
     decode_frame(&buf).expect("decode").0
 }
-
-// -----------------------------------------------------------------
-// Happy path.
-// -----------------------------------------------------------------
 
 #[tokio::test]
 async fn oauth_jwt_handshake_happy_path() {
@@ -201,10 +162,6 @@ async fn oauth_jwt_handshake_happy_path() {
     );
 }
 
-// -----------------------------------------------------------------
-// Negative: expired JWT.
-// -----------------------------------------------------------------
-
 #[tokio::test]
 async fn oauth_jwt_handshake_rejects_expired_token() {
     let server = start_server().await;
@@ -224,10 +181,6 @@ async fn oauth_jwt_handshake_rejects_expired_token() {
     );
 }
 
-// -----------------------------------------------------------------
-// Negative: wrong issuer.
-// -----------------------------------------------------------------
-
 #[tokio::test]
 async fn oauth_jwt_handshake_rejects_wrong_issuer() {
     let server = start_server().await;
@@ -243,10 +196,6 @@ async fn oauth_jwt_handshake_rejects_wrong_issuer() {
         "AuthFail reason should mention issuer mismatch; got {reason}"
     );
 }
-
-// -----------------------------------------------------------------
-// Negative: wrong audience.
-// -----------------------------------------------------------------
 
 #[tokio::test]
 async fn oauth_jwt_handshake_rejects_wrong_audience() {
@@ -264,10 +213,6 @@ async fn oauth_jwt_handshake_rejects_wrong_audience() {
     );
 }
 
-// -----------------------------------------------------------------
-// Negative: tampered signature (signed with a different key).
-// -----------------------------------------------------------------
-
 #[tokio::test]
 async fn oauth_jwt_handshake_rejects_tampered_signature() {
     let server = start_server().await;
@@ -283,24 +228,12 @@ async fn oauth_jwt_handshake_rejects_tampered_signature() {
     );
 }
 
-// -----------------------------------------------------------------
-// Negative: kid the validator never seeded — simulates the
-// "rejects-list / unknown key" branch (server-side JWKS lookup
-// returns no JWK so signature verification fails fast).
-// -----------------------------------------------------------------
-
 #[tokio::test]
 async fn oauth_jwt_handshake_rejects_unknown_kid() {
     let server = start_server().await;
     let claims = happy_claims(&server.issuer);
     let jwt = jwt_mint::mint_rs256(&claims);
 
-    // Rewrite the JWT header so the kid points at a key the
-    // validator never seeded. Resigning is impossible (we don't
-    // have a matching private key), but the validator rejects
-    // before signature verification when no JWK matches kid+alg —
-    // which is exactly the "kid is on the rejects list / never
-    // imported" branch.
     let parts: Vec<&str> = jwt.split('.').collect();
     let mut new_header = serde_json::Map::new();
     new_header.insert("alg".into(), serde_json::Value::String("RS256".into()));
@@ -321,10 +254,6 @@ async fn oauth_jwt_handshake_rejects_unknown_kid() {
         "AuthFail reason should mention key lookup or signature; got {reason}"
     );
 }
-
-// -----------------------------------------------------------------
-// Helpers.
-// -----------------------------------------------------------------
 
 fn parse_reason(payload: &[u8]) -> String {
     serde_json::from_slice::<serde_json::Value>(payload)

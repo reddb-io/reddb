@@ -38,8 +38,6 @@ fn graph_autocommit_snapshot_excludes_insert_before_wal_publication() {
                 let result = runtime.execute_query(
                     "INSERT INTO graph_publication NODE (label, node_type, score) VALUES ('later', 'person', 2)",
                 )?;
-                // The statement released its branch fence, but the owning WAL
-                // scope has not published the insert or committed its xid.
                 assert!(runtime.snapshot_manager().is_active(runtime.graph_insert_xid().unwrap()));
                 published_send.send(()).unwrap();
                 release_receive.recv_timeout(TIMEOUT).unwrap();
@@ -414,9 +412,6 @@ fn incomplete_autocommit_update_restores_indexed_preimage() {
     }
 }
 
-/// The short way of a one-row UPDATE ends its transaction number when the row
-/// can't be stored. Left open, it hides every later change of the table from
-/// the indexes and keeps the old versions.
 #[test]
 fn a_fast_update_that_is_not_stored_ends() {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -471,7 +466,6 @@ fn a_fast_update_that_is_not_stored_ends() {
         }
         assert_eq!(manager.count(), 2, "old versions are left");
 
-        // From here on the hook keeps statements off the short way.
         let by_index = Arc::new(AtomicBool::new(false));
         let seen = Arc::clone(&by_index);
         runtime
@@ -581,7 +575,6 @@ fn failed_autocommit_update_preserves_preimage_after_restart() {
         let path = directory.path().join("update-recovery.rdb");
         let mut options = crate::RedDBOptions::persistent(&path);
         if phase == 4 {
-            // Zero linger bypasses the row publication queue and its failure hook.
             options = options
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
                 .with_group_commit_window_ms(1)
@@ -880,8 +873,6 @@ fn index_publication_guard_is_scoped_to_one_database() {
 
 #[test]
 fn index_publication_guard_is_scoped_to_one_collection() {
-    // A write on one table must not push indexed target selection on another
-    // table into a full scan; an unscoped mutation still fences every table.
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     let index = runtime.index_store_ref();
     let other_generation = index.indexed_mutation_generation_for("other");
@@ -1455,7 +1446,6 @@ fn shared_mutation_guard_allows_other_writers_and_unrelated_ddl() {
             .expect("first mutation");
     });
     assert_new_key(&runtime, "mutation_lookup");
-    // The entry leads to the new version of the second row.
     let found: Vec<_> = runtime
         .index_store_ref()
         .hash_lookup(COLLECTION, "mutation_lookup", &4i64.to_le_bytes())
@@ -1481,7 +1471,6 @@ fn savepoint_rollback_restores_indexes_after_waiting_for_backfill() {
 
 fn rollback_backfill_with_gc(savepoint: bool) {
     let mut runtime = RedDBRuntime::in_memory().expect("runtime");
-    // Drive the real collector at a controlled point, without a timer race.
     drop(runtime.background_tasks.take());
     let id = seed(&runtime, "table");
     runtime.execute_query("BEGIN").expect("begin");
@@ -1517,8 +1506,6 @@ fn rollback_backfill_with_gc(savepoint: bool) {
     }));
     let (completed_early, reclaimed) = std::thread::scope(|scope| {
         let ddl = scope.spawn(|| {
-            // Connection 0 owns the pending UPDATE. CREATE INDEX must run
-            // outside that transaction to reach the backfill hook.
             super::mvcc::set_current_connection_id(89006);
             let result = create_index(&runtime, COLLECTION, "mutation_lookup", true);
             super::mvcc::clear_current_connection_id();
@@ -1648,7 +1635,6 @@ fn assert_savepoint_journal_available(block_publication: bool) {
             .pending_versioned_updates
             .try_write()
             .is_some();
-        // Release before asserting so a failing lock-order probe cannot hang the test.
         drop(topology_guard);
         drop(publication_guard);
         rollback
@@ -1828,7 +1814,6 @@ fn concurrent_primary_key_inserts_coalesce_paged_wal_fsyncs_and_stay_durable() {
         "expected paged WAL group commit to coalesce fsyncs under 8 concurrent PK writers (issued {issued_fsyncs} fsyncs for {total_rows} commits)"
     );
 
-    // Uniqueness must remain strictly enforced under concurrent duplicate PKs.
     let dup_barrier = Arc::new(Barrier::new(4));
     let mut dup_ok = 0usize;
     let mut dup_err = 0usize;
@@ -1856,7 +1841,6 @@ fn concurrent_primary_key_inserts_coalesce_paged_wal_fsyncs_and_stay_durable() {
     assert_eq!(dup_ok, 1, "exactly one duplicate PK insert may succeed");
     assert_eq!(dup_err, 3, "all competing duplicate PK inserts must fail");
 
-    // Drop without checkpointing and reopen from WAL to prove 100% durability.
     drop(runtime);
     let reopened = RedDBRuntime::with_options(options).expect("reopen from WAL");
     let count = reopened

@@ -1,4 +1,3 @@
-//! Detect damaged trees in closed fixtures; recover only verified source rows.
 #[path = "support/fixture_tree_proof.rs"]
 mod fixture_tree_proof;
 use fixture_tree_proof::publish_fixture_tree_proof;
@@ -84,7 +83,6 @@ fn damage_page(path: &Path, root: u32) {
 fn verify_rows(path: &Path, method: &str) {
     for _ in 0..2 {
         let runtime = open(path);
-        // The first SQL read after open must exercise the damaged/rebuilt index.
         let predicate = if method == "HASH" {
             "org_id = 'org-a'"
         } else {
@@ -102,8 +100,6 @@ fn verify_rows(path: &Path, method: &str) {
             indexed.result.records[0].get("payload"),
             Some(&Value::text("current"))
         );
-        // The first query must be correct before optional indexes are
-        // rebuilt. The next checkpoint must actually publish them.
         runtime.checkpoint().expect("publish optional indexes");
         let findings = runtime
             .verify_persisted_indexes("records")
@@ -242,11 +238,8 @@ fn missing_posting_with_valid_checksum_is_detected_and_rebuilt() {
             drop(cursor);
             assert!(tree.delete(&key).expect("remove one posting"));
             assert_eq!(tree.root_page_id(), root, "keep the catalog root valid");
-            // Make the physical generation consistent so only the logical
-            // posting audit can detect the deliberately missing key.
             publish_fixture_tree_proof(&pager, catalog, &tree);
         }
-        // A structurally sound tree can be logically incomplete.
         assert!(scrub_paged(&source)
             .expect("physical scrub")
             .trees
@@ -291,7 +284,6 @@ fn missing_persisted_index_tree_is_rebuilt_on_cold_open() {
         seed(&source, method);
         {
             let runtime = open(&source);
-            // Remove only the derived tree. The durable SQL definition remains.
             runtime
                 .db()
                 .store()

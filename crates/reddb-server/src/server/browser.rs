@@ -1,4 +1,3 @@
-//! Only the local collection handlers are linked into the embedded browser engine.
 use crate::{json::Value as JsonValue, RedDBRuntime};
 use reddb_types::Value;
 use std::collections::BTreeMap;

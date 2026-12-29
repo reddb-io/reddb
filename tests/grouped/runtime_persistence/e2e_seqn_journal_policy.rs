@@ -1,6 +1,3 @@
-//! Legacy journal policy applies only to explicit legacy file operations.
-//! Runtime metadata stays inside the database even when the old toggle is set.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -13,7 +10,6 @@ use reddb::{
 use std::path::Path;
 use std::sync::Mutex;
 
-// Process-globals — serialise tests.
 static POLICY_GUARD: Mutex<()> = Mutex::new(());
 
 fn persistent_path(prefix: &str) -> support::TempDbFile {
@@ -96,8 +92,6 @@ fn recovery_handles_present_absent_and_corrupt_binary() {
     set_seqn_journal_enabled(true);
     set_seqn_journal_retention(4);
 
-    // === Case 1: PRESENT — binary intact, journals present, loader uses binary.
-    // === Case 2: CORRUPT — overwrite the binary with garbage; loader heals from journal.
     {
         let path = persistent_path("seqn_present");
         let metadata = run_a_few_saves(&path, "present", 3);
@@ -122,7 +116,6 @@ fn recovery_handles_present_absent_and_corrupt_binary() {
         );
     }
 
-    // === Case 3: ABSENT — no binary, no journal, no JSON sidecar. Loader returns Err.
     let path = persistent_path("seqn_absent");
     let result = PhysicalMetadataFile::load_for_data_path_with_source(&path);
     assert!(

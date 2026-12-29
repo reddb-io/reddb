@@ -1,5 +1,3 @@
-//! Interactive REPL for RedDB client.
-
 use super::RedDBClient;
 use std::io::{self, BufRead, Write};
 
@@ -37,7 +35,7 @@ pub async fn run_repl_with_verbosity(client: &mut RedDBClient, verbose: bool) {
 
         let mut line = String::new();
         match stdin.lock().read_line(&mut line) {
-            Ok(0) => break, // EOF
+            Ok(0) => break,
             Ok(_) => {}
             Err(_) => break,
         }
@@ -112,8 +110,6 @@ pub async fn run_repl_with_verbosity(client: &mut RedDBClient, verbose: bool) {
                     match client.login(parts[0], parts[1]).await {
                         Ok(s) => {
                             println!("{}", s);
-                            // Attempt to extract token from the JSON response and store it.
-                            // The server returns a JSON object; we try a simple parse.
                             if let Some(token) = extract_token_from_json(&s) {
                                 client.set_token(token);
                                 println!("(session token saved)");
@@ -123,7 +119,6 @@ pub async fn run_repl_with_verbosity(client: &mut RedDBClient, verbose: bool) {
                     }
                 }
             }
-            // Default: treat as SQL query
             sql => match client.query(sql).await {
                 Ok(json) => println!("{}", display_reply(sql, json, verbose)),
                 Err(e) => eprintln!("error: {}", e),
@@ -151,15 +146,10 @@ fn print_help() {
     println!("  SELECT * FROM any");
 }
 
-/// Best-effort extraction of a `token` field from a JSON string.
-///
-/// This avoids pulling in a JSON parser dependency just for the REPL;
-/// the payload is expected to be a flat object like `{"token":"..."}`.
 fn extract_token_from_json(json: &str) -> Option<String> {
     let needle = "\"token\"";
     let idx = json.find(needle)?;
     let rest = &json[idx + needle.len()..];
-    // Skip optional whitespace and colon
     let rest = rest.trim_start();
     let rest = rest.strip_prefix(':')?;
     let rest = rest.trim_start();

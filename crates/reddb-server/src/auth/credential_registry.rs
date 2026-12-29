@@ -1,5 +1,3 @@
-//! Authoritative live credentials per database and principal. Remote workers
-//! share this state independently of the snapshot they booted from.
 use super::UserId;
 use crate::api::RedDBOptions;
 use crate::storage::backend::{
@@ -14,11 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-/// Cap on cached local owner records so memory stays strictly bounded.
 const LOCAL_CACHE_MAX_OWNERS: usize = 1_024;
-/// Minimum mtime age before trusting `(mtime, len)` without re-reading bytes.
-/// Exceeds Windows' 15.6 ms NTFS coarse clock tick so rapid external-handle
-/// revocations can never collide with a cached stamp.
 const MTIME_FRESHNESS_GUARD: Duration = Duration::from_millis(50);
 
 pub(crate) struct CachedLocalGrants {
@@ -39,13 +33,9 @@ pub(crate) struct Grant {
 
 type Grants = BTreeMap<String, Grant>;
 
-// One memo belongs to one verified login. Its fingerprint is taken over all
-// bytes freshly read from the authoritative backend, including the revision.
 #[derive(Default)]
 pub(super) struct LoginGrantMemo(Mutex<Option<(blake3::Hash, Arc<Grant>)>>);
 
-// Local and S3 versions can be content hashes. Keep versions distinct even
-// when issuing and then revoking a token restores the previous set of grants.
 #[derive(Default, Serialize, Deserialize)]
 struct RemoteRecord {
     revision: u64,
@@ -73,9 +63,6 @@ pub(crate) fn session_keys(token: &str) -> Option<(&str, String)> {
 
 pub(crate) enum CredentialRegistry {
     Memory(Mutex<BTreeMap<String, Grants>>),
-    /// Local filesystem registry backed by `LocalBackend` with a bounded
-    /// metadata + blake3-validated in-memory cache to avoid re-opening and
-    /// re-parsing credential JSON on every authenticated request.
     Local {
         backend: Arc<dyn AtomicRemoteBackend>,
         root: String,
@@ -157,15 +144,12 @@ impl CredentialRegistry {
         let key = format!("{root}/{owner}");
         let stamp = local_control_record_stamp(&key).map_err(|e| e.to_string())?;
         let Some((modified, len)) = stamp else {
-            // File disappeared / never existed: purge any stale cache entry.
             if cache.read().contains_key(owner) {
                 cache.write().remove(owner);
             }
             return Ok(None);
         };
 
-        // Fast path: stat stamp matches and file is older than the OS clock
-        // granularity guard, so no external write could have collided.
         let mtime_is_stable = modified
             .and_then(|m| SystemTime::now().duration_since(m).ok())
             .is_some_and(|age| age >= MTIME_FRESHNESS_GUARD);
@@ -177,8 +161,6 @@ impl CredentialRegistry {
             }
         }
 
-        // Slow/freshness path: read raw bytes and validate blake3 hash before
-        // paying for JSON deserialization.
         let Some(bytes) = backend
             .read_control_record(&key)
             .map_err(|e| e.to_string())?
@@ -249,7 +231,6 @@ impl CredentialRegistry {
         self.read_grant(owner, |grants| grants.get(id).cloned())
     }
 
-    /// Exactly one refresh grant per live family, including during rotation.
     pub(super) fn refresh_family(
         &self,
         owner: &str,
@@ -286,13 +267,10 @@ impl CredentialRegistry {
         Ok(grant)
     }
 
-    /// Whether logins belong to this server alone.
     pub(super) fn is_local(&self) -> bool {
         matches!(self, Self::Local { .. })
     }
 
-    /// End every login of `owner`. On a full disk the file cannot be written
-    /// again, but it can still be deleted.
     pub(super) fn clear(&self, owner: &str) -> Result<(), String> {
         let cleared = self.update(owner, |grants| {
             let changed = !grants.is_empty();
@@ -333,7 +311,6 @@ impl CredentialRegistry {
         }
     }
 
-    /// Retry only on CAS contention. The closure is pure and may run again.
     pub(super) fn update(
         &self,
         owner: &str,
@@ -404,9 +381,6 @@ impl CredentialRegistry {
                         .revision
                         .checked_add(1)
                         .ok_or("credential revision exhausted")?;
-                    // Serialize in memory and write once: `to_writer` on the
-                    // bare file issued one write(2) per JSON token, ~40 per
-                    // live grant, on every login.
                     let bytes = ::serde_json::to_vec(&record).map_err(|e| e.to_string())?;
                     let mut tmp = tempfile::Builder::new()
                         .prefix("reddb-credential-")
@@ -458,8 +432,6 @@ mod tests {
             Some("alice".into())
         );
 
-        // External handle revokes immediately (< 50 ms): freshness guard must
-        // observe the revocation with zero staleness.
         assert!(reg2
             .update(owner, |g| g.remove("tok1").is_some())
             .expect("external revoke"));
@@ -468,8 +440,6 @@ mod tests {
             "revocation from sibling handle must be visible immediately"
         );
 
-        // Re-insert and sleep past the 50 ms mtime stability guard so the
-        // stat-only fast path is exercised and verified too.
         assert!(reg1
             .update(owner, |g| {
                 g.insert("tok2".into(), grant.clone());
@@ -483,8 +453,6 @@ mod tests {
                 .map(|g| g.username),
             Some("alice".into())
         );
-        // External revocation AFTER the stable window must still invalidate via
-        // mtime/len change.
         assert!(reg2
             .update(owner, |g| g.remove("tok2").is_some())
             .expect("external revoke after stable"));

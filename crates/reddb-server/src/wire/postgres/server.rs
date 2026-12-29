@@ -1,10 +1,3 @@
-//! PostgreSQL wire-protocol listener (Phase 3.1 PG parity).
-//!
-//! Accepts TCP connections from PG-compatible clients, drives the startup
-//! handshake, and routes simple/extended-query frames into the existing
-//! `RedDBRuntime::execute_query` path. Results are adapted back into PG
-//! `RowDescription` + `DataRow` frames via `types::value_to_pg_wire_bytes`.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -29,35 +22,14 @@ use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use reddb_rql::ast::QueryExpr;
 use reddb_types::Value;
 
-/// Startup-tuned configuration for the PG wire listener.
 #[derive(Debug, Clone)]
 pub struct PgWireConfig {
-    /// TCP bind address ("host:port"). The caller is responsible for
-    /// keeping this disjoint from the native wire / gRPC / HTTP listeners.
     pub bind_addr: String,
-    /// PG version string sent back in `ParameterStatus`. Many drivers
-    /// sniff this to enable/disable features. RedDB advertises a
-    /// recent-enough version to get the broadest client support.
     pub server_version: String,
-    /// Require a SCRAM proof when the listener has an enabled auth store.
     pub scram_auth: bool,
-    /// Optional TLS material. When set, an `SSLRequest` is answered with
-    /// `'S'` and the connection is upgraded via a rustls handshake before
-    /// the startup flow continues over the encrypted stream. The cert/key
-    /// surface is the *same* [`WireTlsConfig`] the native RedWire listener
-    /// uses — the two transports share one cert config rather than
-    /// inventing a parallel one. `None` leaves the historical behaviour:
-    /// `SSLRequest` is declined with `'N'` and clients continue in
-    /// plaintext.
     pub tls: Option<crate::wire::tls::WireTlsConfig>,
 }
 
-/// The authenticated identity resolved during the PG-Wire startup
-/// handshake. Installed as the thread-local execution identity for the
-/// duration of each statement so every query dispatched over this
-/// connection flows through the same IAM/policy gates as native
-/// transports. `None` connections (loopback trust) run under the ambient
-/// embedded identity, preserving the pre-auth behaviour.
 pub(super) struct PgAuthContext {
     pub(super) username: String,
     pub(super) role: Role,
@@ -71,17 +43,13 @@ struct PgPreparedStatement {
     plan: PgPlan,
 }
 
-/// What the text of a client means under the definitions of `ddl_epoch`.
 #[derive(Debug, Clone)]
 struct PgPlan {
-    /// The text as the client sent it.
     text: Arc<str>,
     param_type_oids: Arc<[u32]>,
-    /// The text to run, with the columns of `*` and of an `INSERT` written out.
     sql: String,
     prepared_id: Option<PreparedId>,
     result_columns: Option<Vec<ColumnDescriptor>>,
-    /// The columns that Describe sent for `ON CONFLICT DO SELECT`.
     conflict_columns: Option<Arc<[ColumnDescriptor]>>,
     ddl_epoch: u64,
 }
@@ -108,25 +76,6 @@ impl Default for PgWireConfig {
     }
 }
 
-/// Run a synchronous, possibly long-parking runtime call without
-/// monopolising the async worker thread.
-///
-/// `QUEUE READ … WAIT <budget>` parks the calling thread on a condvar
-/// for up to the wait budget. Doing that directly on a tokio worker
-/// holds the worker for the whole budget, which serialises every other
-/// connection's query behind the parked waiter — a producer's
-/// `QUEUE PUSH` could not run to notify the waiter, so an enqueue during
-/// a WAIT would never be delivered — and it stalls the runtime's timer
-/// driver. `block_in_place` hands the remaining tasks on this worker to
-/// a sibling worker for the duration while keeping the current OS thread
-/// — and therefore the per-connection thread-locals `execute_query`
-/// relies on (current tenant, connection id, transaction context) —
-/// intact, which `spawn_blocking` would not.
-///
-/// `block_in_place` panics on a current-thread runtime, so we fall back
-/// to a direct call there: a single-threaded runtime has no sibling
-/// worker to hand work to and nothing else to starve (e.g. the
-/// `#[tokio::test]` harnesses that drive one connection at a time).
 pub(super) fn run_runtime_blocking<T>(f: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     let running = SESSION.try_with(Session::begin).ok();
@@ -147,8 +96,6 @@ fn pg_frame_requires_execution(frame: &FrontendMessage) -> bool {
     )
 }
 
-/// Whether this message runs a statement and so counts for the quota per caller.
-/// Fetching more rows of a portal does not count again.
 fn pg_frame_counts(frame: &FrontendMessage, portals: &HashMap<String, PgPortal>) -> bool {
     use crate::runtime::quota_bucket::ends_transaction;
     match frame {
@@ -247,10 +194,6 @@ async fn acquire_pg_execution(
     }
 }
 
-/// Holds the execution slot only until the response starts. PG handlers do
-/// all synchronous engine work before their first write; releasing at that
-/// boundary prevents a slow client from occupying engine capacity while rows
-/// drain through the socket.
 struct ExecutionResponseWriter<'a, S> {
     inner: &'a mut S,
     permit: Option<crate::transport::execution_admission::ExecutionPermit>,
@@ -303,13 +246,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ExecutionResponseWriter<'_, S> {
     }
 }
 
-/// Run `f` with the authenticated PG-Wire identity installed as the
-/// thread-local execution identity, restoring the prior state afterwards.
-///
-/// The runtime's query dispatch resolves `CURRENT_USER/ROLE/TENANT` and
-/// folds RLS/IAM policies from these thread-locals, so installing them
-/// here is what makes PG-Wire statements transport-invariant with the
-/// native wire. A `None` context leaves the ambient identity untouched.
 pub(super) fn execute_with_pg_auth_context<T>(
     auth_context: Option<&PgAuthContext>,
     f: impl FnOnce() -> T,
@@ -321,9 +257,6 @@ pub(super) fn execute_with_pg_auth_context<T>(
     f()
 }
 
-/// RAII guard that installs the PG-Wire auth identity + tenant on the
-/// current thread and restores the previous state on drop, so pooled
-/// runtime threads never leak an identity across statements.
 struct PgAuthContextGuard {
     previous_principal: Option<crate::auth::UserId>,
     previous_identity: Option<(String, Role)>,
@@ -369,15 +302,10 @@ impl Drop for PgAuthContextGuard {
     }
 }
 
-/// Whether `bind_addr` ("host:port") resolves to a loopback host. Trust
-/// authentication survives only for loopback binds with no credentials
-/// configured; every other bind requires a verified password.
 fn is_loopback_bind(bind_addr: &str) -> bool {
     crate::transport::is_loopback_bind(bind_addr)
 }
 
-/// Extract the cleartext password from a `PasswordMessage` payload (a
-/// single NUL-terminated C-string), returning `None` on malformed input.
 fn password_from_message(payload: &[u8]) -> Option<String> {
     let nul = payload.iter().position(|&b| b == 0)?;
     std::str::from_utf8(&payload[..nul])
@@ -385,8 +313,6 @@ fn password_from_message(payload: &[u8]) -> Option<String> {
         .map(|password| password.to_string())
 }
 
-/// Spawn the PG wire listener. Blocks until the listener errors out.
-/// Each connection is handled in its own tokio task.
 pub async fn start_pg_wire_listener(
     config: PgWireConfig,
     runtime: Arc<RedDBRuntime>,
@@ -395,16 +321,11 @@ pub async fn start_pg_wire_listener(
     start_pg_wire_listener_on(listener, config, runtime).await
 }
 
-/// Serve PostgreSQL wire traffic on a listener bound during node bootstrap.
 pub async fn start_pg_wire_listener_on(
     listener: TcpListener,
     config: PgWireConfig,
     runtime: Arc<RedDBRuntime>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Posture: with no auth store enabled, PG-Wire falls back to trust
-    // auth for loopback binds only (see `authenticate_startup`). Surface a
-    // startup warning whenever that fallback is active so an operator never
-    // exposes an unauthenticated listener without noticing.
     let trust_active = runtime
         .auth_store()
         .map(|store| !store.is_enabled())
@@ -418,11 +339,6 @@ pub async fn start_pg_wire_listener_on(
              loopback-only. Configure auth before exposing this listener."
         );
     }
-    // Build the shared TLS acceptor once, up front, so a bad cert/key
-    // fails the whole listener rather than every individual connection.
-    // The acceptor is cheap to clone (an `Arc` internally) and is handed
-    // to each connection so `SSLRequest` can be answered with `'S'` and
-    // the rustls handshake performed before the startup flow resumes.
     let tls_acceptor = match config.tls.as_ref() {
         Some(tls_cfg) => {
             let (mut tls, leaf) = crate::wire::tls::build_server_config(tls_cfg)?;
@@ -447,15 +363,10 @@ pub async fn start_pg_wire_listener_on(
     loop {
         let (stream, peer) = listener.accept().await?;
         let connection = telemetry.accept(transport);
-        // Bound concurrent sessions. Without this the accept loop spawned a
-        // task per connection with no ceiling, so an unauthenticated peer
-        // could exhaust descriptors before presenting a credential.
         let Some(permit) = admission.try_admit() else {
             telemetry.reject(transport);
             continue;
         };
-        // Small result/control frames must not wait for a client's delayed ACK
-        // before the next frame (notably ReadyForQuery) can leave the server.
         if let Err(error) = stream.set_nodelay(true) {
             tracing::warn!(transport = "pg-wire", peer = %peer, err = %error,
                 "failed to configure connection");
@@ -483,17 +394,6 @@ pub async fn start_pg_wire_listener_on(
     }
 }
 
-/// Drive one connection's lifetime: SSL negotiation → startup →
-/// authentication → query loop.
-///
-/// The first frame may be `SSLRequest` / `GSSENCRequest` (pre-auth
-/// negotiation) or a plain `Startup`. When a TLS acceptor is present an
-/// `SSLRequest` is answered with `'S'` and the socket is upgraded via a
-/// rustls handshake; the rest of the session (a fresh `Startup`,
-/// authentication, and the query loop) then runs over the encrypted
-/// stream. Without an acceptor — or for `GSSENCRequest`, which we never
-/// support — the request is declined with `'N'` and the client continues
-/// in plaintext on the same socket.
 async fn handle_connection<S>(
     stream: S,
     runtime: Arc<RedDBRuntime>,
@@ -506,7 +406,6 @@ where
 {
     use crate::wire::admission::with_handshake_deadline;
     use tokio::io::{AsyncBufReadExt, BufReader};
-    // Peek one byte without reading past the plaintext/TLS boundary.
     let mut stream = BufReader::with_capacity(1, stream);
     if with_handshake_deadline(stream.fill_buf()).await??.first() == Some(&0x16) {
         let (acceptor, binding) =
@@ -519,13 +418,6 @@ where
         }
         return serve_session_after_tls(tls, runtime, config, sessions, binding.as_deref()).await;
     }
-    // Bound the whole pre-session negotiation. `read_startup` and the rustls
-    // handshake both block on the peer, and neither had a deadline: a client
-    // that connected and sent nothing (or stalled mid-handshake) pinned a
-    // task and a connection slot indefinitely, before any credential was
-    // presented. The loop below can iterate (SSLRequest/GSSENCRequest are
-    // declined and the client retries), so each read is bounded rather than
-    // the loop as a whole.
     loop {
         let startup = crate::wire::admission::with_handshake_deadline(read_startup(&mut stream))
             .await
@@ -533,8 +425,6 @@ where
         match startup {
             FrontendMessage::SslRequest => {
                 if let Some((acceptor, binding)) = tls_acceptor.as_ref() {
-                    // 'S' = SSL supported. Perform the rustls handshake and
-                    // hand the encrypted stream to the session driver.
                     write_raw_byte(&mut stream, b'S').await?;
                     let tls_stream =
                         crate::wire::admission::with_handshake_deadline(acceptor.accept(stream))
@@ -548,14 +438,10 @@ where
                     )
                     .await;
                 }
-                // 'N' = not supported — client continues in plaintext and
-                // re-sends a normal Startup on the same socket.
                 write_raw_byte(&mut stream, b'N').await?;
                 continue;
             }
             FrontendMessage::GssEncRequest => {
-                // GSSAPI encryption is never offered; decline and let the
-                // client retry with SSLRequest or plaintext Startup.
                 write_raw_byte(&mut stream, b'N').await?;
                 continue;
             }
@@ -590,10 +476,6 @@ where
     }
 }
 
-/// Continue the startup flow after a successful TLS upgrade. The client
-/// now sends a fresh `Startup` over the encrypted stream; a second
-/// `SSLRequest` / `GSSENCRequest` cannot be honoured (no nested
-/// encryption) and is declined with `'N'`.
 async fn serve_session_after_tls<S>(
     mut stream: tokio_rustls::server::TlsStream<S>,
     runtime: Arc<RedDBRuntime>,
@@ -654,8 +536,6 @@ async fn reject_version<S: AsyncWrite + Unpin>(stream: &mut S, v: u32) -> Result
     .await
 }
 
-/// A TLS connection can offer SCRAM-PLUS when its certificate supplies a
-/// supported tls-server-end-point digest.
 #[derive(Clone, Copy)]
 struct TlsBinding<'a>(Option<&'a [u8]>);
 
@@ -702,12 +582,8 @@ where
     let auth_context =
         match authenticate_startup(&mut stream, &runtime, &config, tls, &params).await? {
             Some(context) => context,
-            // Authentication failed: the error frame was already sent and
-            // the socket must close.
             None => return Ok(()),
         };
-    // Release the pre-auth handshake slot immediately after authentication;
-    // authenticated sessions must never pin handshake capacity.
     drop(pre_auth_permit);
 
     let logical_db = match super::replication::database(&params, &runtime, auth_context.as_ref()) {
@@ -751,7 +627,6 @@ where
         .await
 }
 
-/// Completes when the connection's user is removed, disabled or changed.
 async fn account_ended(account: &mut Option<crate::auth::store::AccountWatch>) {
     match account {
         Some(account) => account.until_ended().await,
@@ -782,9 +657,6 @@ async fn run_commands<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    // Keep per-session socket buffers at FRAME_KEEP (16 KiB) rather than 64 KiB
-    // so 1,000 idle sessions pin 32 MiB instead of 128 MiB; multi-row result
-    // bursts scale up to 64 KiB via `AdaptiveWireSendBuf` and trim back on flush.
     let mut stream = tokio::io::BufWriter::with_capacity(
         crate::wire::adaptive_buf::FRAME_KEEP,
         tokio::io::BufReader::with_capacity(crate::wire::adaptive_buf::FRAME_KEEP, stream),
@@ -802,16 +674,9 @@ where
             crate::runtime::quota_bucket::user_caller(context.tenant.as_deref(), &context.username)
         },
     );
-    // Held only while an explicit `BEGIN ... COMMIT/ROLLBACK` block is open;
-    // autocommit statements release their transaction permit immediately after
-    // completing so idle sessions never occupy transaction admission capacity.
     let mut active_txn_permit: Option<crate::transport::execution_admission::TransactionPermit> =
         None;
 
-    // A TLS write may accept plaintext while its ciphertext is still buffered.
-    // Finish pending replies before blocking on the client's next message, but
-    // keep replies coalesced across pipelined Extended Query frames (e.g.
-    // Bind + Execute + Sync in one TCP segment) while buffered input remains.
     loop {
         let input_buffered = !stream.get_ref().buffer().is_empty();
         let frame = if transaction_status() == TransactionStatus::Idle && !discard_until_sync {
@@ -843,7 +708,6 @@ where
             if !input_buffered {
                 stream.flush().await?;
             }
-            // An open transaction holds locks, so it must not outlive its user.
             tokio::select! {
                 biased;
                 frame = read_frame(&mut stream) => frame,
@@ -860,7 +724,6 @@ where
         if account.as_mut().is_some_and(|account| account.ended()) {
             return refuse_ended_account(&mut stream).await;
         }
-        // After an extended-query error, Sync starts the next batch.
         if discard_until_sync
             && !matches!(&frame, FrontendMessage::Sync | FrontendMessage::Terminate)
         {
@@ -903,10 +766,6 @@ where
             }
         }
 
-        // Acquire transaction-grain admission *before* taking an execution slot
-        // so queued transactions wait on the cheap FIFO gate rather than pinning
-        // engine workers. Statements inside an already-open transaction reuse
-        // `active_txn_permit` so active transactions can always finish/COMMIT.
         let mut stmt_txn_permit =
             if pg_frame_requires_execution(&frame) && active_txn_permit.is_none() {
                 match acquire_pg_transaction(&runtime).await {
@@ -929,11 +788,6 @@ where
                 None
             };
 
-        // PG sessions are serial, but every session competes for the same
-        // runtime-wide engine budget as HTTP, gRPC and RedWire. Admission is
-        // taken before any parser/planner/storage work. The response writer
-        // releases it before the first socket write, so a slow client cannot
-        // occupy engine capacity while rows drain.
         let mut execution_permit = if pg_frame_requires_execution(&frame) {
             let latency_sensitive = matches!(
                 &frame,
@@ -943,9 +797,6 @@ where
             match acquire_pg_execution(&runtime, latency_sensitive).await {
                 Ok(permit) => Some(permit),
                 Err(message) => {
-                    // SQLSTATE 53000 = insufficient_resources. Keep the stable
-                    // RedDB reason code in the message for clients that expose
-                    // only the PostgreSQL ErrorResponse text.
                     send_error(&mut stream, "53000", message).await?;
                     if matches!(frame, FrontendMessage::Query(_)) {
                         write_frame(
@@ -1002,7 +853,6 @@ where
                             db,
                             &sql,
                         ) => streamed?,
-                        // The stream can stop inside a message: just close.
                         () = account_ended(&mut account) => return Ok(()),
                     }
                     write_frame(
@@ -1101,7 +951,6 @@ where
                 return Ok(());
             }
             FrontendMessage::Flush => {
-                // Flush pending replies without sending ReadyForQuery.
                 stream.flush().await?;
                 continue;
             }
@@ -1123,7 +972,6 @@ where
                 write_frame(&mut stream, &BackendMessage::ReadyForQuery(status)).await?;
             }
             FrontendMessage::PasswordMessage(_) => {
-                // Should only arrive during auth. Ignore post-auth.
                 continue;
             }
             FrontendMessage::Unknown { tag, .. } => {
@@ -1153,8 +1001,6 @@ where
                 .await?;
             }
         }
-        // Keep the transaction permit across explicit multi-statement blocks
-        // (`InTransaction` / `Failed`) and release immediately when `Idle`.
         if transaction_status() != TransactionStatus::Idle {
             if active_txn_permit.is_none() {
                 active_txn_permit = stmt_txn_permit;
@@ -1236,11 +1082,8 @@ fn plan_statement(
     text: Arc<str>,
     mut param_type_oids: Vec<u32>,
 ) -> Result<PgPreparedStatement, (&'static str, String)> {
-    // Read before the definitions: one that changes meanwhile makes the plan
-    // old, never new.
     let ddl_epoch = runtime.ddl_epoch();
     let query = pg_prepared_body(&text).map_err(|message| ("42601", message.to_string()))?;
-    // The columns are read from the statement behind a `WITHIN` prefix.
     let statement = crate::runtime::within_clause::inner_statement(query).unwrap_or(query);
     let (scope, query) = query.split_at(query.len() - statement.len());
     let expanded = if references_temporary_table(query) {
@@ -1266,7 +1109,6 @@ fn plan_statement(
         .flatten();
     let plan = (!sql.is_empty() && metadata.is_none()).then(|| {
         let body = if sets_local_tenant(&sql) {
-            // It has no plan of its own. Like this one it returns no rows.
             "BEGIN"
         } else {
             locking_select(&sql).map_or(sql.as_str(), |lock| lock.body)
@@ -1340,17 +1182,12 @@ fn plan_statement(
     })
 }
 
-/// Plan a statement again if a definition changed since. This compares the
-/// columns that the client knows before anything runs, so that a write never
-/// runs and then answers with an error. Rights, policies and masks are not part
-/// of a plan: each run checks them.
 fn refresh_plan(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
     prepared_registry: &PreparedRegistry,
     plan: &mut PgPlan,
 ) -> Result<(), (&'static str, String)> {
-    // Nothing but its end runs in a failed transaction.
     if plan.prepared_id.is_none() || transaction_status() == TransactionStatus::Failed {
         return Ok(());
     }
@@ -1366,7 +1203,6 @@ fn refresh_plan(
             plan.param_type_oids.to_vec(),
         )?
         .plan;
-        // The client has bound its values to the first types.
         fresh.param_type_oids = plan.param_type_oids.clone();
         let kept = keep_told_columns(runtime, auth_context, prepared_registry, plan, &mut fresh);
         if kept.is_ok() && fresh.ddl_epoch == runtime.ddl_epoch() {
@@ -1376,7 +1212,6 @@ fn refresh_plan(
         if let Some(id) = fresh.prepared_id {
             prepared_registry.release(id);
         }
-        // Refused under definitions that are old again: look once more.
         if fresh.ddl_epoch == runtime.ddl_epoch() {
             return kept;
         }
@@ -1384,8 +1219,6 @@ fn refresh_plan(
     Err(("XX000", NEEDS_REPLAN.to_string()))
 }
 
-/// Give `fresh` the columns that the client knows from `old`, or refuse it when
-/// its own have another name or type.
 fn keep_told_columns(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
@@ -1431,8 +1264,6 @@ fn keep_told_columns(
         fresh.result_columns = Some(told.clone());
         now.is_some_and(|now| same(told, &now))
     } else {
-        // Without known columns Execute describes the rows itself, except for
-        // an INSERT.
         prepared_registry.with_shape(id, |shape| {
             if !matches!(shape, QueryExpr::Insert(_)) {
                 fresh.result_columns = None;
@@ -1469,8 +1300,6 @@ fn refresh_statement(
     Ok(())
 }
 
-/// Run a plan. A definition that changes between the check of the columns and
-/// the binding refuses the plan before it runs, so it can be checked again.
 fn run_plan(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
@@ -1479,7 +1308,6 @@ fn run_plan(
     params: &[ParamValue],
     describe_only: bool,
 ) -> Result<crate::runtime::OwnedQueryResult, (&'static str, String)> {
-    // Others may use the first plan. Those made here are only ours.
     let shared = plan.prepared_id;
     for _ in 0..MAX_REPLANS {
         let before = plan.prepared_id;
@@ -1490,7 +1318,6 @@ fn run_plan(
         let id = plan
             .prepared_id
             .ok_or_else(|| ("26000", "prepared statement does not exist".to_string()))?;
-        // Describe needs the output schema. Only Execute may take a row lock.
         let sql = if describe_only {
             locking_select(&plan.sql).map_or(plan.sql.as_str(), |lock| lock.body)
         } else {
@@ -1589,8 +1416,6 @@ where
 
     let mut plan = stmt.plan.clone();
     let result_columns = &mut plan.result_columns;
-    // Ordinary SELECTs normally discover their columns from the first result.
-    // Binary formats need the declared OIDs before Describe, even for no rows.
     if result_columns.is_none() && has_binary_format {
         if let Some(id) = stmt.plan.prepared_id {
             execute_with_pg_auth_context(auth_context, || {
@@ -1660,9 +1485,6 @@ where
                 send_error(stream, "26000", &missing_prepared_statement(&msg.name)).await?;
                 return Ok(false);
             };
-            // lib/pq describes the statement before binding. Supply declared
-            // fields now, even for empty results, so Execute won't send a
-            // second, unexpected RowDescription after BindComplete.
             if stmt.plan.result_columns.is_none() {
                 if let Some(id) = stmt.plan.prepared_id {
                     execute_with_pg_auth_context(auth_context, || {
@@ -1878,7 +1700,6 @@ where
             write_frame(stream, &BackendMessage::EmptyQueryResponse).await?;
             return Ok(true);
         };
-        // Rows that were read before a definition changed stay as they are.
         if portal.result.is_none() {
             if prepared_registry.ddl_epoch(prepared_id).is_none() {
                 send_error(stream, "26000", "prepared statement does not exist").await?;
@@ -2054,7 +1875,6 @@ fn locking_select(sql: &str) -> Option<PgLockingSelect<'_>> {
         _ => None,
     };
     let prefix = match tokens {
-        // RedDB's exclusive reservation also covers NO KEY UPDATE reads.
         [.., prefix, no, key, strength]
             if prefix.token == Token::For
                 && matches!(&no.token, Token::Ident(word) if word.eq_ignore_ascii_case("NO"))
@@ -2150,12 +1970,6 @@ fn execute_pg_query_result(
         })
         .map_err(|error| error.to_string());
     }
-    // Fast path for Extended Query (`Parse`/`Bind`/`Execute`) single-parameter
-    // indexed point lookups and 3-parameter composite range+LIMIT pagination:
-    // avoid cloning the prepared AST and allocating `QueryRequestExecutor`
-    // bindings when the compiled plan can satisfy the query directly with
-    // identical MVCC/DDL/auth/RLS guards. In a cluster this server may hold only
-    // a part of the rows, so the executor asks the owners of the others.
     if matches!(params.len(), 1 | 3)
         && !runtime.has_cluster_coordinator()
         && sql
@@ -2205,7 +2019,6 @@ fn execute_pg_query_result(
                 runtime
                     .select_for_update(expr, lock.relation.as_deref(), lock.nowait)
                     .and_then(|mut result| {
-                        // Keep the SELECT projections available to RowDescription.
                         result.query = lock.body.to_string();
                         runtime.own_query_result(result)
                     })
@@ -2240,9 +2053,6 @@ fn execute_pg_query_result(
                 .map_err(|error| error.to_string()),
             Ok(None) => run_runtime_blocking(|| {
                 execute_with_pg_auth_context(auth_context, || {
-                    // Utility statements use the full dispatcher after registry validation.
-                    // Their zero-parameter SQL can be reparsed without losing bindings;
-                    // data queries retain the cached prepared shape on repeated Execute.
                     if matches!(
                         bound.prepared_expr(),
                         Some(
@@ -2329,7 +2139,6 @@ fn pg_scalar_select_param_index(sql: &str) -> Option<usize> {
 }
 
 fn skip_pg_single_quoted_string(bytes: &[u8], mut pos: usize) -> usize {
-    // Caller sits on opening `'`.
     pos += 1;
     while pos < bytes.len() {
         if bytes[pos] == b'\'' {
@@ -2468,7 +2277,6 @@ fn pg_parameter_cast_end(bytes: &[u8], mut pos: usize) -> usize {
             pos = next;
         }
     }
-    // Optional numeric type modifier such as `(255)` or `(10, 2)`.
     if pos < bytes.len() && bytes[pos] == b'(' {
         let mut scan = pos + 1;
         let mut saw_digit = false;
@@ -2490,7 +2298,6 @@ fn pg_parameter_cast_end(bytes: &[u8], mut pos: usize) -> usize {
         }
         let _ = ok;
     }
-    // Optional `with time zone` / `without time zone` after `timestamp` or `time`.
     if short_head.eq_ignore_ascii_case(b"timestamp") || short_head.eq_ignore_ascii_case(b"time") {
         if let Some(after_q) = match_ascii_keyword_word(bytes, pos, b"with")
             .or_else(|| match_ascii_keyword_word(bytes, pos, b"without"))
@@ -2563,32 +2370,6 @@ fn is_ask_query(sql: &str) -> bool {
     sql.trim_start().to_ascii_lowercase().starts_with("ask")
 }
 
-/// Drive the PG-Wire authentication handshake after a `StartupMessage`.
-///
-/// Posture:
-///   * Auth store enabled → request `AuthenticationCleartextPassword`,
-///     read the client's `PasswordMessage`, and verify it against the same
-///     auth store the native transports use. Success installs the resolved
-///     identity; failure emits `28P01` and closes the socket.
-///   * No auth store enabled + loopback bind → legacy trust: send
-///     `AuthenticationOk` with no credentials required (`None` context).
-///   * No auth store enabled + non-loopback bind → refuse with `28P01`;
-///     an unconfigured listener must never grant unauthenticated access
-///     off loopback.
-///
-/// TLS posture: a cleartext password may only cross an *unencrypted* link
-/// on a loopback bind. On a non-loopback bind we refuse to even challenge
-/// for a password unless the connection is already over TLS (`over_tls`),
-/// so a client using `sslmode=disable` against a remote listener never
-/// leaks its password in the clear. Loopback and TLS connections are
-/// challenged as before.
-///
-/// Returns `Ok(Some(context))` once the connection is ready for queries
-/// (`context` is `None` for trust connections), or `Ok(None)` when
-/// authentication failed and the error frame has already been sent.
-///
-/// Failures give the same `28P01` "password authentication failed" for a
-/// wrong password and a missing user, so there is no user-existence oracle.
 async fn authenticate_startup<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
@@ -2601,7 +2382,6 @@ where
 {
     let auth_store = runtime.auth_store().filter(|store| store.is_enabled());
     let Some(auth_store) = auth_store else {
-        // No credentials configured: trust survives for loopback only.
         if !config.scram_auth && is_loopback_bind(&config.bind_addr) {
             return Ok(Some(None));
         }
@@ -2609,15 +2389,10 @@ where
         return Ok(None);
     };
 
-    // Refuse to challenge for a cleartext password over an unencrypted
-    // non-loopback link: it would traverse the network in the clear.
-    // Clients must connect with `sslmode=require` (TLS) to authenticate
-    // against a remote bind.
     if config.scram_auth {
         let principal =
             crate::auth::UserId::from_parts(params.get("tenant"), params.get("user").unwrap_or(""));
         let source = crate::wire::admission::connection_peer();
-        // Refused before the SASL exchange starts: no salt, no proof check.
         let attempt = match auth_store.admit_scram_login(
             principal.tenant.as_deref(),
             &principal.username,
@@ -2633,7 +2408,6 @@ where
                 return Ok(None);
             }
         };
-        // An exchange that errors out drops `attempt`, which releases it.
         let context = super::scram::authenticate(
             stream,
             &auth_store,
@@ -2657,8 +2431,6 @@ where
     write_frame(stream, &BackendMessage::AuthenticationCleartextPassword).await?;
     let password = match read_frame(stream).await? {
         FrontendMessage::PasswordMessage(payload) => password_from_message(&payload),
-        // Anything other than a PasswordMessage is a protocol violation
-        // here; treat it as an auth failure rather than leaking detail.
         _ => None,
     };
     let username = params.get("user").unwrap_or("");
@@ -2667,10 +2439,6 @@ where
         send_error(stream, "28P01", "password authentication failed").await?;
         return Ok(None);
     };
-    // Throttled before the Argon2 verification; the error names neither
-    // the account nor whether it exists. A missing user and a wrong password
-    // both surface as the same error class — no user-existence oracle leaks
-    // over the wire.
     let source = crate::wire::admission::connection_peer();
     let (session, lease) = match auth_store.guarded_password_login(tenant, username, source, || {
         auth_store.authenticate_connection(tenant, username, &password)
@@ -2703,10 +2471,8 @@ async fn send_startup_ready<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    // Authentication has succeeded (or trust applies): signal AuthenticationOk.
     write_frame(stream, &BackendMessage::AuthenticationOk).await?;
 
-    // Standard ParameterStatus frames. Drivers gate capabilities on these.
     for (name, value) in [
         ("server_version", config.server_version.as_str()),
         ("server_encoding", "UTF8"),
@@ -2747,10 +2513,6 @@ where
     Ok(())
 }
 
-/// Skip empty statements and leading PostgreSQL comments. Stop at the first SQL
-/// token so comment markers in literals, identifiers or dollar-quotes stay intact.
-/// Bare VALUES means positional table columns on a PG connection. RedDB also
-/// supports document-body inserts, so only expand a declared SQL table.
 fn pg_insert_columns(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     use reddb_rql::{Lexer, Token};
     if !sql
@@ -2759,15 +2521,12 @@ fn pg_insert_columns(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     {
         return None;
     }
-    // Fast skip before instantiating Lexer: `INSERT INTO table (col1, ...) VALUES`
-    // has a `(` before any `VALUES` keyword and never needs positional expansion.
     let rest = sql[6..].trim_start();
     if let Some(after_into) = rest
         .get(..4)
         .filter(|p| p.eq_ignore_ascii_case("into"))
         .map(|_| rest[4..].trim_start())
     {
-        // Advance past an unquoted table identifier and whitespace.
         if let Some(first_byte) = after_into.as_bytes().first() {
             if first_byte.is_ascii_alphabetic() || *first_byte == b'_' {
                 let id_end = after_into
@@ -2807,7 +2566,6 @@ fn pg_insert_columns(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     Some(format!("{prefix}({columns}) {suffix}"))
 }
 
-/// Expand an unqualified wildcard for a single declared SQL table.
 fn pg_declared_table_star(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     use reddb_rql::{Lexer, Token};
     if !sql.contains('*') || locking_select(sql).is_some() {
@@ -2847,8 +2605,6 @@ fn pg_declared_table_star(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     Some(expanded)
 }
 
-/// Bind relation wildcards to the declared columns before handing the SQL to
-/// the native planner. The original join, filters and ACL checks still run.
 fn pg_qualified_wildcards(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     use reddb_rql::{Lexer, Token};
     if !sql.contains('*') {
@@ -2978,8 +2734,6 @@ fn pg_prepared_body(sql: &str) -> Result<&str, &'static str> {
     if !query.contains(';') {
         return Ok(query);
     }
-    // Pass the lexer's single statement to the planner, excluding its terminator.
-    // A semicolon in a literal or comment is still part of the SQL.
     let statements = pg_query_statements(query);
     if let [statement] = statements.as_slice() {
         Ok(statement.trim_end())
@@ -2991,7 +2745,6 @@ fn pg_prepared_body(sql: &str) -> Result<&str, &'static str> {
 fn pg_query_statements(body: &str) -> Vec<&str> {
     let mut statements = Vec::new();
     if body.contains(';') {
-        // Use byte offsets from the SQL lexer so separators inside literals and comments stay data.
         if let Ok(tokens) = reddb_rql::Lexer::new(body).tokenize() {
             let mut start = 0;
             for token in tokens {
@@ -3112,8 +2865,6 @@ async fn handle_simple_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // Empty query convention: PG emits EmptyQueryResponse instead of a
-    // CommandComplete. Some clients (psql `\;`) rely on this.
     let sql = match pg_query_body(sql) {
         Ok(body) => body,
         Err(message) => {
@@ -3335,9 +3086,6 @@ where
             emit_success_result(stream, (runtime, auth_context), &result).await?;
         }
         Err(err) => {
-            // PG SQLSTATE class 42 covers syntax / binding errors; we use
-            // 42P01 (undefined_table) and 42601 (syntax_error) when we can
-            // detect; otherwise fall back to XX000 (internal error).
             let code = classify_sqlstate(&err.to_string());
             send_error(stream, code, &crate::api::client_facing_message(&err)).await?;
         }
@@ -3565,7 +3313,6 @@ fn sql_execute_params(
         .collect()
 }
 
-/// `SET LOCAL TENANT`, also with a value that is not valid.
 fn sets_local_tenant(sql: &str) -> bool {
     !matches!(
         crate::runtime::impl_core::parse_set_local_tenant(sql),
@@ -3573,7 +3320,6 @@ fn sets_local_tenant(sql: &str) -> bool {
     )
 }
 
-/// `SET` commands of RedDB. They run like every other statement.
 fn is_reddb_set(sql: &str) -> bool {
     let mut lexer = reddb_rql::Lexer::new(sql);
     let mut word = || {
@@ -3592,7 +3338,6 @@ fn is_reddb_set(sql: &str) -> bool {
     }
 }
 
-/// Settings of PostgreSQL that drivers send and that change nothing here.
 fn pg_session_compat_command_tag(sql: &str) -> Option<&'static str> {
     let lower = sql.trim().trim_end_matches(';').to_ascii_lowercase();
     if lower.starts_with("set ") && !is_reddb_set(sql) {
@@ -3732,10 +3477,6 @@ where
         )
         .await?;
     } else {
-        // DDL / DML / config statements: echo the runtime's
-        // high-level statement tag back. PG format is
-        // "<CMD> [<OID>] <COUNT>"; we keep the count where
-        // applicable and fall back to the runtime's message.
         let tag = result_command_tag(result);
         write_frame(stream, &BackendMessage::CommandComplete(tag)).await?;
     }
@@ -3854,7 +3595,6 @@ async fn emit_row_returning_portal_execution<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    // When Parse already knows the result schema, only Describe sends it.
     if !row_description_sent && result_columns.is_none() && result.statement_type != "insert" {
         emit_result_row_description(stream, catalog, result)
             .await
@@ -3898,8 +3638,6 @@ where
     }
 
     let next_row_offset = row_offset + rows_to_emit;
-    // Reaching the requested count suspends the portal. A subsequent Execute
-    // observes exhaustion even if the last row was exactly at that boundary.
     if max_rows > 0 && rows_to_emit == max_rows as usize {
         write_frame(stream, &BackendMessage::PortalSuspended)
             .await
@@ -3990,9 +3728,6 @@ where
             return write_frame(stream, &BackendMessage::RowDescription(columns)).await;
         }
     }
-    // RowDescription: derived from the first record's column ordering.
-    // When `result.columns` is non-empty we honour that order; otherwise
-    // we synthesise one from the record's field order.
     let inferred;
     let columns = if result.columns.is_empty() {
         inferred = result
@@ -4005,8 +3740,6 @@ where
         &result.columns
     };
 
-    // A NULL cell carries no type. Use the first typed cell in each column so
-    // reordering a nullable result cannot turn a timestamp into text.
     let mut descriptors: Vec<ColumnDescriptor> = columns
         .iter()
         .enumerate()
@@ -4030,9 +3763,6 @@ where
         })
         .collect();
 
-    // Native joined records keep qualified keys to distinguish equal names.
-    // PG clients address the two result columns by position and receive the
-    // unqualified SQL label for each unaliased column reference.
     if response.statement == "join" && columns.iter().any(|name| name.contains('.')) {
         if let Ok(reddb_rql::ast::QueryExpr::Join(join)) =
             reddb_rql::modes::parse_multi(&response.query)
@@ -4150,16 +3880,10 @@ fn ask_query_result_to_pg_wire_row(
     Some(crate::runtime::ai::pg_wire_ask_row_encoder::encode(&ask))
 }
 
-/// Best-effort field lookup on a `UnifiedRecord`. The record API lives in
-/// `storage::query::unified` and today uses `HashMap<String, Value>` under
-/// the hood — we use `get` if it exists, else fall back to serialised map.
 fn record_get<'a>(record: &'a UnifiedRecord, key: &str) -> Option<&'a Value> {
     record.get(key)
 }
 
-/// A columnar result can retain distinct values under identical SQL labels.
-/// Use the ordinal when it agrees with the record's schema and the existing
-/// name lookup for projections whose output order differs from that schema.
 fn result_column_value<'a>(
     record: &'a UnifiedRecord,
     index: usize,
@@ -4177,18 +3901,7 @@ fn result_column_value<'a>(
     record_get(record, label)
 }
 
-/// Extract column names in iteration order from a single record. When
-/// the caller didn't supply an explicit `columns` projection we use the
-/// first record's field ordering as the canonical tuple shape.
-///
-/// HashMap iteration order is non-deterministic — for Phase 3.1 we
-/// accept the shuffle since PG clients receive the ordered header via
-/// RowDescription and match cells positionally. A stable ordering
-/// would require keeping an insertion-order index alongside `values`.
 fn record_field_names(record: &UnifiedRecord) -> Vec<String> {
-    // `column_names()` merges the columnar scan side-channel with
-    // the HashMap so scan rows (which populate only columnar) still
-    // surface their field names in PG wire output.
     record
         .column_names()
         .into_iter()
@@ -4262,23 +3975,21 @@ where
     .await
 }
 
-/// The code for a name that a statement about a definition can't use. For
-/// tables, views and sequences the common codes are right.
 fn definition_sqlstate(detail: &str) -> Option<&'static str> {
     let (exists, missing) = if detail.starts_with("schema ") {
-        ("42P06", "3F000") // duplicate_schema, invalid_schema_name
+        ("42P06", "3F000")
     } else if detail.starts_with("policy ") || detail.starts_with("server ") {
-        ("42710", "42704") // duplicate_object, undefined_object
+        ("42710", "42704")
     } else if detail.starts_with("foreign table ") {
-        ("42P07", "42704") // duplicate_table, undefined_object
+        ("42P07", "42704")
     } else if detail.starts_with("savepoint ") {
-        ("XX000", "3B001") // invalid_savepoint_specification
+        ("XX000", "3B001")
     } else if detail.starts_with("fdw object '") || detail.starts_with("fdw wrapper '") {
         return Some("42704");
     } else if detail.starts_with("fdw option '") {
-        return Some("HV002"); // fdw_dynamic_parameter_value_needed
+        return Some("HV002");
     } else if detail.starts_with("view ") && detail.contains(" is not materialized") {
-        return Some("0A000"); // feature_not_supported
+        return Some("0A000");
     } else {
         return None;
     };
@@ -4291,11 +4002,7 @@ fn definition_sqlstate(detail: &str) -> Option<&'static str> {
     }
 }
 
-/// Heuristically map a runtime error message onto a PG SQLSTATE. Full
-/// coverage would map every `RedDBError` variant; this is enough for the
-/// common psql / JDBC paths.
 pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
-    // Not 08007: client libraries repeat a statement after that code.
     if msg.starts_with("commit_uncertain: ") {
         return "XX000";
     }
@@ -4339,9 +4046,9 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
     } else if detail.starts_with("cannot insert a non-default value into identity column '")
         || detail.starts_with("cannot update identity column '")
     {
-        "428C9" // generated_always
+        "428C9"
     } else if detail.starts_with("identity sequence for '") && detail.ends_with("' is exhausted") {
-        "2200H" // sequence_generator_limit_exceeded
+        "2200H"
     } else if matches!(
         detail,
         "on conflict do update cannot affect a row twice"
@@ -4358,48 +4065,48 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         || (detail.starts_with("cannot create unique index '")
             && detail.contains(" share the same ("))
     {
-        "23505" // unique_violation
+        "23505"
     } else if detail.starts_with("missing required column '")
         || (detail.starts_with("column '")
             && (detail.ends_with("' cannot be null") || detail.contains("' can't be not null: ")))
         || (detail.starts_with("primary key '") && detail.contains("' requires non-null column '"))
     {
-        "23502" // not_null_violation
+        "23502"
     } else if detail.starts_with("column '") && detail.ends_with(": check constraint violated") {
-        "23514" // check_violation
+        "23514"
     } else if detail == "division by zero" {
-        "22012" // division_by_zero
+        "22012"
     } else if detail.starts_with("numeric overflow in ")
         || detail.ends_with(" failed: numeric overflow")
     {
-        "22003" // numeric_value_out_of_range
+        "22003"
     } else if detail == "invalid regular expression" {
-        "2201B" // invalid_regular_expression
+        "2201B"
     } else if matches!(
         detail,
         "field position must not be zero" | "character number must be positive"
     ) {
-        "22023" // invalid_parameter_value
+        "22023"
     } else if matches!(
         detail,
         "null character not permitted"
             | "requested character not valid for encoding"
             | "requested character too large for encoding"
     ) {
-        "54000" // program_limit_exceeded
+        "54000"
     } else if detail == "operator ~ requires text operands"
         || detail.starts_with("nullif cannot compare arguments of types ")
         || detail.starts_with("operator isdistinctfrom not defined for ")
         || detail.starts_with("operator isnotdistinctfrom not defined for ")
         || detail.starts_with("unary neg not defined for ")
     {
-        "42883" // undefined_function
+        "42883"
     } else if detail.starts_with("join aggregate column ") && detail.ends_with(" is ambiguous") {
-        "42702" // ambiguous_column
+        "42702"
     } else if detail.starts_with("join aggregate column ")
         && detail.contains(" must appear in group by")
     {
-        "42803" // grouping_error
+        "42803"
     } else if detail == "cannot determine type of empty array" {
         "42P18"
     } else if detail == "array function requires an array argument" {
@@ -4413,24 +4120,23 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         || detail.starts_with("least cannot compare arguments of types ")
         || lower.contains("filter requires a boolean expression")
     {
-        "42804" // datatype_mismatch
+        "42804"
     } else if detail == "duplicate column in create table as" {
-        "42701" // duplicate_column
+        "42701"
     } else if lower.contains("aggregate functions are not allowed in filter")
         || detail == "aggregate functions are not allowed in where"
         || detail.starts_with("subquery uses ungrouped column ")
     {
-        "42803" // grouping_error
+        "42803"
     } else if lower.contains("filter requires an aggregate function") {
-        "42809" // wrong_object_type
+        "42809"
     } else if detail.starts_with("join aggregate column ") && detail.ends_with(" does not exist") {
-        "42703" // undefined_column
+        "42703"
     } else if lower.contains("order by position ") && lower.contains(" is not in the select list") {
-        "42P10" // invalid_column_reference
+        "42P10"
     } else if detail.starts_with("function ") && detail.ends_with(" does not exist") {
-        "42883" // undefined_function
+        "42883"
     } else if lower.contains("not found") || lower.contains("does not exist") {
-        // 42P01 undefined_table; close enough for collection-not-found.
         "42P01"
     } else if lower.contains("parse") || lower.contains("expected") || lower.contains("syntax") {
         "42601"
@@ -4447,7 +4153,6 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
 mod tests {
     mod redwire_parity;
 
-    /// Client libraries tell the broken rule by its code.
     #[test]
     fn a_broken_rule_has_the_code_of_postgresql() {
         let runtime = RedDBRuntime::in_memory().unwrap();
@@ -4528,8 +4233,6 @@ mod tests {
         }
     }
 
-    /// A mistake in a statement about a definition is told to the client with
-    /// its reason, and with the code that PostgreSQL gives.
     #[test]
     fn mistakes_in_definitions_name_their_reason_and_code() {
         let runtime = RedDBRuntime::in_memory().unwrap();
@@ -4692,7 +4395,6 @@ mod tests {
 
     #[tokio::test]
     async fn writes_wait_for_the_commit_policy_in_both_query_protocols() {
-        // No replica is connected, so every write that waits ends with an error.
         if crate::ran_with_test_env(&[
             ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
             ("RED_REPLICATION_ACK_TIMEOUT_MS", "1"),
@@ -5038,7 +4740,7 @@ mod tests {
                 handler.await.expect("cancel task").expect("cancel");
             }
         };
-        cancel(key_data.clone()).await; // Idle cancellation must not affect the next command.
+        cancel(key_data.clone()).await;
         let (started, wait) = tokio::sync::oneshot::channel();
         let started = Mutex::new(Some(started));
         let (release, resume) = std::sync::mpsc::channel();
@@ -5157,7 +4859,6 @@ mod tests {
         });
 
         write_startup_params(&mut client_io, &[("user", "alice")]).await;
-        // Server must challenge for a cleartext password first.
         let (tag, body) = read_backend_frame(&mut client_io).await;
         assert_eq!(tag, b'R');
         assert_eq!(i32::from_be_bytes(body[..4].try_into().unwrap()), 3);
@@ -5167,15 +4868,11 @@ mod tests {
         assert_eq!(tag, b'E');
         assert_eq!(error_response_field(&body, b'C'), Some("28P01"));
 
-        // The connection is closed after an auth failure.
         let mut eof = [0u8; 1];
         assert_eq!(client_io.read(&mut eof).await.unwrap(), 0);
         server.await.unwrap();
     }
 
-    /// Start a SCRAM login from `peer` and send a proof that is always
-    /// wrong. Returns the SQLSTATE the server ends with and whether it sent
-    /// a SASL challenge first.
     async fn pg_scram_bad_proof(
         runtime: Arc<RedDBRuntime>,
         peer: std::net::IpAddr,
@@ -5226,9 +4923,6 @@ mod tests {
         (true, error_response_field(&body, b'C').unwrap().to_string())
     }
 
-    /// PG SCRAM had no throttle: a failed proof now counts, and a delayed
-    /// `(account, source)` or banned source is refused before the SASL
-    /// exchange, while the owner from another address is not.
     #[tokio::test]
     async fn pgwire_scram_failures_are_guarded_before_the_sasl_exchange() {
         use crate::auth::login_guard::{
@@ -5240,8 +4934,6 @@ mod tests {
             ..AuthConfig::default()
         }));
         auth.create_user("alice", "secret", Role::Write).unwrap();
-        // Attaching the store applies the environment and red.config; the
-        // test's guard goes on afterwards.
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
         runtime.set_auth_store(auth.clone());
         auth.set_login_guard(LoginGuard::new(LoginGuardConfig {
@@ -5265,18 +4957,14 @@ mod tests {
             pg_scram_bad_proof(runtime.clone(), attacker, "alice").await,
             (true, "28P01".to_string())
         );
-        // The attacker's (alice, address) is delayed: refused before any
-        // challenge...
         assert_eq!(
             pg_scram_bad_proof(runtime.clone(), attacker, "alice").await,
             (false, "53400".to_string())
         );
-        // ...while alice from another address still gets her challenge.
         assert_eq!(
             pg_scram_bad_proof(runtime.clone(), other, "alice").await,
             (true, "28P01".to_string())
         );
-        // A second failure from the attacker (unknown account) bans it.
         assert_eq!(
             pg_scram_bad_proof(runtime.clone(), attacker, "nobody").await,
             (true, "28P01".to_string())
@@ -5285,16 +4973,12 @@ mod tests {
             pg_scram_bad_proof(runtime.clone(), attacker, "carol").await,
             (false, "53400".to_string())
         );
-        // Another address still gets its challenge (and, at its second
-        // failure, its own ban).
         assert_eq!(
             pg_scram_bad_proof(runtime.clone(), other, "carol").await,
             (true, "28P01".to_string())
         );
     }
 
-    /// The cleartext path counts failures through the same guard, and the
-    /// refusal comes before the Argon2 verification.
     #[tokio::test]
     async fn pgwire_cleartext_delay_refuses_before_the_hash() {
         use crate::auth::login_guard::{
@@ -5482,7 +5166,6 @@ mod tests {
                 }
             }
             end_login(&auth);
-            // The client sends nothing more, and the connection still ends.
             let refused = read_backend_frame(&mut client);
             let (tag, body) = tokio::time::timeout(std::time::Duration::from_secs(30), refused)
                 .await
@@ -5522,9 +5205,6 @@ mod tests {
         write_frontend_frame(&mut client_io, b'p', cstring_body("secret")).await;
         read_until_ready(&mut client_io).await;
 
-        // The authenticated identity must drive CURRENT_USER/ROLE/TENANT so
-        // the simple-query path yields real rows (T,D,C,Z), transport-
-        // invariant with the native wire.
         write_frontend_frame(
             &mut client_io,
             b'Q',
@@ -5545,8 +5225,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Drivers read these views for every user, most of them with the extended
-    /// protocol. Both protocols answer, and name only what the user may read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn catalog_views_name_only_what_the_user_may_read() {
         const VIEWS: [(&str, &str); 6] = [
@@ -5571,7 +5249,6 @@ mod tests {
             "CREATE INDEX shown_index ON shown (shown_note) USING HASH",
             "CREATE TABLE hidden (id INTEGER PRIMARY KEY, hidden_note TEXT)",
             "CREATE INDEX hidden_index ON hidden (hidden_note) USING HASH",
-            // pg_class counts the rows of such a table with a query of its own.
             "CREATE POLICY every_row ON shown FOR SELECT USING (id > 0)",
             "ALTER TABLE shown ENABLE ROW LEVEL SECURITY",
         ] {
@@ -5627,7 +5304,6 @@ mod tests {
                     assert!(!seen.contains("hidden"), "{case}");
                     assert!(!seen.contains("denied_note"), "{case}");
                 }
-                // Names nothing of a user: every login gets the schema.
                 let sql = "SELECT nspname FROM pg_catalog.pg_namespace";
                 let seen = read_as_text(&mut client, sql, extended, &[]).await;
                 assert!(seen.is_some_and(|seen| seen.contains("red")), "{user}");
@@ -5645,7 +5321,6 @@ mod tests {
         }
     }
 
-    /// The cells of a result as one text, or `None` when the server refused.
     async fn read_as_text<S: AsyncRead + AsyncWrite + Unpin>(
         client: &mut S,
         sql: &str,
@@ -6178,8 +5853,6 @@ mod tests {
         client
     }
 
-    /// Sends the frames and a Sync. Returns the tags of the answer and its
-    /// frames.
     async fn exchange(
         client: &mut tokio::io::DuplexStream,
         frames: Vec<(u8, Vec<u8>)>,
@@ -6256,7 +5929,6 @@ mod tests {
         .enumerate()
         {
             change(&runtime, &[statement]);
-            // Twice: the statement is as good as new, not only this once.
             for _ in 0..2 {
                 let (tags, answer) =
                     exchange(&mut client, run_statement("read", &[Some(b"1")])).await;
@@ -6322,8 +5994,6 @@ mod tests {
         let (tags, answer) = exchange(&mut client, run_statement("gone", &[Some(b"1")])).await;
         assert_eq!(tags, "EZ", "{answer:?}");
         refused(&answer);
-        // Nothing was deleted, and a client that never heard of the columns
-        // gets the new ones.
         let (tags, answer) = exchange(&mut client, run_statement("untold", &[])).await;
         assert_eq!(tags, "2TDCZ", "{answer:?}");
         assert_eq!(
@@ -6336,7 +6006,6 @@ mod tests {
         let (tags, answer) = exchange(&mut client, run_statement("read", &[])).await;
         assert_eq!(tags, "2DCZ", "{answer:?}");
 
-        // The same name with another type.
         change(
             &runtime,
             &[
@@ -6350,7 +6019,6 @@ mod tests {
         refused(&answer);
     }
 
-    /// The first run stores the row, the second one finds it there.
     #[tokio::test]
     async fn a_prepared_insert_tells_the_columns_of_returning_star() {
         let runtime =
@@ -6484,7 +6152,6 @@ mod tests {
             "INSERT INTO counted (id) VALUES (1), (2), (3)",
         ]);
         let mut client = open_session(&runtime).await;
-        // Outside a transaction Sync closes the portal.
         write_frontend_frame(&mut client, b'Q', cstring_body("BEGIN")).await;
         read_until_ready(&mut client).await;
         let (tags, _) = exchange(
@@ -6667,12 +6334,6 @@ mod tests {
 
     #[tokio::test]
     async fn non_loopback_plaintext_refuses_cleartext_password_without_tls() {
-        // Posture (issue #1653): a cleartext password may not be challenged
-        // over an unencrypted non-loopback link. The server must refuse
-        // *before* sending AuthenticationCleartextPassword, so a driver
-        // using sslmode=disable against a remote bind never leaks its
-        // password in the clear. `tls_acceptor = None` + no SSLRequest is
-        // exactly that plaintext, no-TLS path.
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -6682,7 +6343,6 @@ mod tests {
         auth.create_user("alice", "secret", Role::Write).unwrap();
         runtime.set_auth_store(auth);
 
-        // Non-loopback bind: the wildcard address is not a loopback host.
         let config = Arc::new(PgWireConfig {
             bind_addr: "0.0.0.0:5432".to_string(),
             ..PgWireConfig::default()
@@ -6695,12 +6355,10 @@ mod tests {
         });
 
         write_startup_params(&mut client_io, &[("user", "alice")]).await;
-        // The refusal arrives directly — never an 'R' cleartext challenge.
         let (tag, body) = read_backend_frame(&mut client_io).await;
         assert_eq!(tag, b'E', "expected an ErrorResponse, not a challenge");
         assert_eq!(error_response_field(&body, b'C'), Some("28000"));
 
-        // The connection is closed after the refusal.
         let mut eof = [0u8; 1];
         assert_eq!(client_io.read(&mut eof).await.unwrap(), 0);
         server.await.unwrap();
@@ -6802,7 +6460,6 @@ mod tests {
         write_startup(&mut pg).await;
         read_until_ready(&mut pg).await;
         for prepared in [false, true] {
-            // What it returns: the first value, or else the tag.
             for (sql, expected) in [
                 ("SET LOCAL TENANT 'acme'", "error"),
                 ("BEGIN", "BEGIN"),
@@ -7021,13 +6678,13 @@ mod tests {
             let end = body[pos..].iter().position(|&b| b == 0).unwrap() + pos;
             let name = std::str::from_utf8(&body[pos..end]).unwrap().to_string();
             pos = end + 1;
-            pos += 4; // table oid
-            pos += 2; // column attr
+            pos += 4;
+            pos += 2;
             let oid = u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
             pos += 4;
-            pos += 2; // type size
-            pos += 4; // type mod
-            pos += 2; // format
+            pos += 2;
+            pos += 4;
+            pos += 2;
             columns.push((name, oid));
         }
         columns
@@ -7259,13 +6916,10 @@ mod tests {
         write_startup(&mut client).await;
         read_until_ready(&mut client).await;
 
-        // 1. Startup handshake consumed and released a PreAuthAdmission slot.
         let pre_snap = runtime.execution_admission().pre_auth().snapshot();
         assert_eq!(pre_snap.admitted_total, 1);
         assert_eq!(pre_snap.active, 0);
 
-        // 2. Autocommit SELECT acquires a TransactionPermit and releases it
-        //    immediately once Idle (never held across idle socket reads).
         write_frontend_frame(&mut client, b'Q', b"SELECT 1\0".to_vec()).await;
         let frames = read_until_ready(&mut client).await;
         assert!(frames.iter().any(|(tag, _)| *tag == b'D'));
@@ -7273,9 +6927,6 @@ mod tests {
         assert_eq!(txn_after_select.admitted_total, 1);
         assert_eq!(txn_after_select.active, 0);
 
-        // 3. Explicit multi-statement transaction (`BEGIN` -> `SELECT 2` -> `COMMIT`):
-        //    holds the single permit (active_max=1, queued_max=0) across statements
-        //    WITHOUT deadlocking on `SELECT 2` or `COMMIT`, and releases on `COMMIT`.
         write_frontend_frame(&mut client, b'Q', b"BEGIN\0".to_vec()).await;
         let _ = read_until_ready(&mut client).await;
         assert_eq!(
@@ -7307,8 +6958,6 @@ mod tests {
             "BEGIN..SELECT..COMMIT must consume exactly one transaction admission permit"
         );
 
-        // 4. External saturation rejects a new idle query with SQLSTATE 53000 +
-        //    `transaction_queue_full` and increments rejected_total.
         let held = runtime
             .execution_admission()
             .transaction_gate()
@@ -7339,7 +6988,6 @@ mod tests {
             1
         );
 
-        // 5. Rollback switch cleanly bypasses the saturated gate.
         runtime.set_execution_admission_gate_disabled(true);
         write_frontend_frame(&mut client, b'Q', b"SELECT 4\0".to_vec()).await;
         let bypass_frames = read_until_ready(&mut client).await;
@@ -7363,7 +7011,6 @@ mod tests {
             .execute_query("INSERT INTO pg_b118a (id, name) VALUES (1, 'seed')")
             .expect("seed row");
 
-        // 1. Read-only PGWire session via startup parameter `default_transaction_read_only=on`.
         let (ro_server_io, mut ro_client) = tokio::io::duplex(64 * 1024);
         let ro_rt = Arc::clone(&runtime);
         let ro_server = tokio::spawn(handle_connection(
@@ -7387,7 +7034,6 @@ mod tests {
             "startup ParameterStatus must advertise default_transaction_read_only=on"
         );
 
-        // SHOW default_transaction_read_only and SHOW transaction_read_only both report "on".
         for show_sql in [
             "SHOW default_transaction_read_only",
             "SHOW transaction_read_only",
@@ -7402,7 +7048,6 @@ mod tests {
             assert_eq!(row, vec![Some(b"on".to_vec())], "for `{show_sql}`");
         }
 
-        // Reads & read-only transactions succeed.
         for ok_sql in [
             "SELECT id, name FROM pg_b118a WHERE id = 1",
             "BEGIN READ ONLY",
@@ -7417,7 +7062,6 @@ mod tests {
             );
         }
 
-        // Extended query SELECT succeeds.
         write_frontend_frame(
             &mut ro_client,
             b'P',
@@ -7439,8 +7083,6 @@ mod tests {
         );
         assert!(!ext_sel_frames.iter().any(|(tag, _)| *tag == b'E'));
 
-        // All writes, DDL, FOR UPDATE, COPY FROM, and read-write escalations
-        // fail closed with SQLSTATE 25006.
         for blocked_sql in [
             "INSERT INTO pg_b118a (id, name) VALUES (2, 'blocked')",
             "UPDATE pg_b118a SET name = 'mut' WHERE id = 1",
@@ -7469,8 +7111,6 @@ mod tests {
             );
         }
 
-        // RESET default_transaction_read_only preserves the startup "on" value
-        // and keeps writes rejected with SQLSTATE 25006.
         write_frontend_frame(
             &mut ro_client,
             b'Q',
@@ -7495,7 +7135,6 @@ mod tests {
             .expect("writes must stay blocked after RESET default_transaction_read_only");
         assert_eq!(error_response_field(after_reset_err, b'C'), Some("25006"));
 
-        // Extended query INSERT fails with SQLSTATE 25006.
         write_frontend_frame(
             &mut ro_client,
             b'P',
@@ -7522,8 +7161,6 @@ mod tests {
             .expect("extended query INSERT must fail on read-only session");
         assert_eq!(error_response_field(ext_err, b'C'), Some("25006"));
 
-        // 2. Concurrent sibling read-write PGWire session writes cleanly and can
-        //    toggle `SET default_transaction_read_only = on/off`.
         let (rw_server_io, mut rw_client) = tokio::io::duplex(64 * 1024);
         let rw_rt = Arc::clone(&runtime);
         let rw_server = tokio::spawn(handle_connection(
@@ -7548,7 +7185,6 @@ mod tests {
         let rw_ins_frames = read_until_ready(&mut rw_client).await;
         assert!(!rw_ins_frames.iter().any(|(tag, _)| *tag == b'E'));
 
-        // Sibling RW session can opt into read-only and back out cleanly.
         write_frontend_frame(
             &mut rw_client,
             b'Q',
@@ -7594,7 +7230,6 @@ mod tests {
         let restored = read_until_ready(&mut rw_client).await;
         assert!(!restored.iter().any(|(tag, _)| *tag == b'E'));
 
-        // Verify final row count is exactly 3 (seed + 2 RW sibling inserts).
         let count = runtime
             .execute_query("SELECT COUNT(*) AS n FROM pg_b118a")
             .expect("count");

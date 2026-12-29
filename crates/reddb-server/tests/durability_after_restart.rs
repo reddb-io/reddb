@@ -1,6 +1,3 @@
-//! `SET CONFIG durability.mode` also counts after a restart, until the server
-//! starts with another mode.
-
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -11,7 +8,6 @@ use reddb_types::Value;
 
 const CHILD: &str = "REDDB_DURABILITY_RESTART_CHILD";
 
-/// Start with this mode, as `REDDB_DURABILITY` does.
 fn open(options: RedDBOptions, start: &str) -> RedDBRuntime {
     let (mode, window_ms) = DurabilityMode::parse_spec(start).expect("mode");
     let options = options.with_durability_mode(mode);
@@ -32,7 +28,6 @@ fn set(runtime: &RedDBRuntime, mode: &str) {
     exec(runtime, &format!("SET CONFIG durability.mode = '{mode}'"));
 }
 
-/// The mode in use, which must be the one that `SHOW CONFIG` tells.
 fn mode(runtime: &RedDBRuntime) -> DurabilityMode {
     let shown = runtime
         .execute_query("SHOW CONFIG durability.mode")
@@ -81,7 +76,6 @@ fn another_mode_at_the_start_replaces_the_setting() {
         set(&runtime, "sync");
         drop(runtime);
         assert_eq!(mode(&open(options(), "strict")), Strict);
-        // The old setting doesn't come back.
         assert_eq!(mode(&open(options(), "async_window(1000)")), Async);
     });
 }
@@ -101,7 +95,6 @@ fn without_a_setting_the_start_decides() {
     });
 }
 
-/// Longer than this test takes to stop the writer.
 const START: &str = "async_window(60000)";
 
 #[test]
@@ -116,7 +109,6 @@ fn a_synced_write_does_not_wait_for_the_window_of_the_start() {
     });
 }
 
-/// Set `sync`, restart, confirm rows and wait to be killed.
 fn writer(path: &Path) -> ! {
     let options = || RedDBOptions::persistent(path).with_auto_checkpoint(0);
     let runtime = open(options(), START);

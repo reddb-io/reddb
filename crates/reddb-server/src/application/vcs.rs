@@ -1,29 +1,10 @@
-//! Version-control ("Git for Data") use cases.
-//!
-//! Sits on top of the MVCC snapshot manager and persists commit
-//! metadata in the `red_*` collections declared in
-//! [`crate::application::vcs_collections`]. Mirrors the git command
-//! surface: commit, branch, checkout, merge, cherry-pick, revert,
-//! reset, log, diff, status, tag.
-//!
-//! Designed to mirror the Graph/Query use-case pattern: thin struct
-//! parameterised over a [`RuntimeVcsPort`] trait implemented by
-//! `RedDBRuntime`. No storage logic lives here — only validation and
-//! delegation.
-
 use crate::application::ports::RuntimeVcsPort;
 use crate::json::Value as JsonValue;
 use crate::storage::transaction::snapshot::Xid;
 use crate::RedDBResult;
 
-// ---------------------------------------------------------------------------
-// Domain types (shared between application and runtime)
-// ---------------------------------------------------------------------------
-
-/// A commit hash. 64-char lowercase hex (SHA-256 truncated or full).
 pub type CommitHash = String;
 
-/// A full ref name like `refs/heads/main` or `refs/tags/v1.0`.
 pub type RefName = String;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +22,6 @@ pub struct Commit {
     pub author: Author,
     pub committer: Author,
     pub message: String,
-    /// Unix epoch milliseconds.
     pub timestamp_ms: i64,
     pub signature: Option<String>,
 }
@@ -57,37 +37,23 @@ pub enum RefKind {
 pub struct Ref {
     pub name: RefName,
     pub kind: RefKind,
-    /// For `Branch`/`Tag`: the commit hash pointed to.
-    /// For `Head`: the ref name it targets (resolved recursively).
     pub target: String,
     pub protected: bool,
 }
 
-// ---------------------------------------------------------------------------
-// Inputs
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 pub struct CreateCommitInput {
-    /// Connection id whose working set is being committed.
     pub connection_id: u64,
     pub message: String,
     pub author: Author,
-    /// Optional override for committer (falls back to author).
     pub committer: Option<Author>,
-    /// When true, re-commit on top of HEAD's current parent instead of
-    /// adding a new commit (git --amend semantics).
     pub amend: bool,
-    /// When true and working set is empty, succeed silently instead of
-    /// erroring. Mirrors `git commit --allow-empty`.
     pub allow_empty: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct CreateBranchInput {
     pub name: String,
-    /// Optional base: ref or commit hash. Defaults to current HEAD of
-    /// the caller's connection.
     pub from: Option<String>,
     pub connection_id: u64,
 }
@@ -95,18 +61,14 @@ pub struct CreateBranchInput {
 #[derive(Debug, Clone)]
 pub struct CreateTagInput {
     pub name: String,
-    /// Ref or commit hash to tag.
     pub target: String,
     pub annotation: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum CheckoutTarget {
-    /// Short branch name (`main`) or full ref (`refs/heads/main`).
     Branch(String),
-    /// Commit hash — detached HEAD.
     Commit(CommitHash),
-    /// Tag name or full ref.
     Tag(String),
 }
 
@@ -114,27 +76,20 @@ pub enum CheckoutTarget {
 pub struct CheckoutInput {
     pub connection_id: u64,
     pub target: CheckoutTarget,
-    /// Force checkout even if working set has uncommitted changes.
     pub force: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeStrategy {
-    /// Fast-forward if possible, else create merge commit.
     Auto,
-    /// Always create merge commit.
     NoFastForward,
-    /// Fail if not fast-forward.
     FastForwardOnly,
 }
 
 #[derive(Debug, Clone)]
 pub struct MergeOpts {
     pub strategy: MergeStrategy,
-    /// Custom merge commit message; auto-generated if None.
     pub message: Option<String>,
-    /// Abort merge and restore working set on conflict, instead of
-    /// leaving shadow docs in `red.vcs.conflicts`.
     pub abort_on_conflict: bool,
 }
 
@@ -151,7 +106,6 @@ impl Default for MergeOpts {
 #[derive(Debug, Clone)]
 pub struct MergeInput {
     pub connection_id: u64,
-    /// Branch or commit being merged into the current HEAD.
     pub from: String,
     pub opts: MergeOpts,
     pub author: Author,
@@ -159,11 +113,8 @@ pub struct MergeInput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetMode {
-    /// Move HEAD only. Working set preserved.
     Soft,
-    /// Move HEAD and reset staged to target. Working set preserved.
     Mixed,
-    /// Move HEAD, reset staged, discard working set.
     Hard,
 }
 
@@ -176,13 +127,10 @@ pub struct ResetInput {
 
 #[derive(Debug, Clone, Default)]
 pub struct LogRange {
-    /// Upper bound ref / commit hash. Defaults to HEAD.
     pub to: Option<String>,
-    /// Lower bound (exclusive). `from..to` semantics.
     pub from: Option<String>,
     pub limit: Option<usize>,
     pub skip: Option<usize>,
-    /// When true, exclude merge commits.
     pub no_merges: bool,
 }
 
@@ -194,12 +142,9 @@ pub struct LogInput {
 
 #[derive(Debug, Clone)]
 pub struct DiffInput {
-    /// Ref, commit hash, or AS OF spec.
     pub from: String,
     pub to: String,
-    /// When set, restrict diff to this collection.
     pub collection: Option<String>,
-    /// Omit entity bodies (metadata-only diff).
     pub summary_only: bool,
 }
 
@@ -208,26 +153,15 @@ pub struct StatusInput {
     pub connection_id: u64,
 }
 
-// ---------------------------------------------------------------------------
-// AS OF time-travel spec
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 pub enum AsOfSpec {
     Commit(CommitHash),
     Branch(String),
     Tag(String),
-    /// Unix epoch milliseconds.
     TimestampMs(i64),
-    /// Raw transaction id (power users / diagnostics).
     Snapshot(Xid),
 }
 
-// ---------------------------------------------------------------------------
-// Outputs
-// ---------------------------------------------------------------------------
-
-/// A single entity-level change between two commits.
 #[derive(Debug, Clone)]
 pub struct DiffEntry {
     pub collection: String,
@@ -252,9 +186,6 @@ pub struct Diff {
     pub modified: usize,
 }
 
-/// Result of a merge operation. Non-empty `conflicts` means the merge
-/// is paused — user must resolve shadow docs in `red.vcs.conflicts` before
-/// committing.
 #[derive(Debug, Clone)]
 pub struct MergeOutcome {
     pub merge_commit: Option<Commit>,
@@ -292,10 +223,6 @@ pub struct Status {
     pub unresolved_conflicts: usize,
     pub merge_state_id: Option<String>,
 }
-
-// ---------------------------------------------------------------------------
-// Use-case surface
-// ---------------------------------------------------------------------------
 
 pub struct VcsUseCases<'a, P: ?Sized> {
     runtime: &'a P,
@@ -387,24 +314,18 @@ impl<'a, P: RuntimeVcsPort + ?Sized> VcsUseCases<'a, P> {
         self.runtime.vcs_resolve_as_of(spec)
     }
 
-    /// Opt a user collection into Git-for-Data. Once flagged, the
-    /// collection participates in merge / diff / AS OF semantics.
     pub fn set_versioned(&self, collection: &str, enabled: bool) -> RedDBResult<()> {
         self.runtime.vcs_set_versioned(collection, enabled)
     }
 
-    /// List every user collection currently opted into VCS.
     pub fn list_versioned(&self) -> RedDBResult<Vec<String>> {
         self.runtime.vcs_list_versioned()
     }
 
-    /// Is this user collection opted in?
     pub fn is_versioned(&self, collection: &str) -> RedDBResult<bool> {
         self.runtime.vcs_is_versioned(collection)
     }
 
-    /// Resolve a short ref / commit prefix / branch / tag to a full
-    /// commit hash. Primary caller is the query parser's AS OF path.
     pub fn resolve_commitish(&self, spec: &str) -> RedDBResult<CommitHash> {
         self.runtime.vcs_resolve_commitish(spec)
     }

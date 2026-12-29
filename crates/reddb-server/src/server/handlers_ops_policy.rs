@@ -1,58 +1,8 @@
-//! Policy-aware gate for admin / metrics / cluster / operational read
-//! HTTP endpoints (issue #758).
-//!
-//! Bridges Red UI's policy-aware action vocabulary into the operational
-//! HTTP surface — `/metrics`, `/admin/status`, `/cluster/status`,
-//! `/replication/status`, `/backup/status`, `/admin/blob_cache/stats`,
-//! `/admin/audit`, `/ec/status`. The gate keeps the legacy `RED_ADMIN_TOKEN`
-//! and role middleware intact and only adds a fine-grained policy
-//! check when IAM is active — defined as: an `AuthStore` is configured
-//! *and* `iam_authorization_enabled()` is true (i.e. at least one policy
-//! has been installed). When IAM is not active, the gate is a no-op
-//! and existing dashboards keep their current behavior, matching the
-//! decision recorded on #754 / #753 for sibling slices.
-//!
-//! Returning `Some(HttpResponse)` indicates a deny; the caller must
-//! short-circuit with that response. `None` means "policy allows;
-//! proceed".
-//!
-//! The action vocabulary follows the scoped operational read levels
-//! recorded in the #758 thread-discussion:
-//!
-//! * `ops:read:self`    — single-instance health / lifecycle.
-//! * `ops:read:tenant`  — tenant-aggregate operational metrics.
-//! * `ops:read:cluster` — full cluster topology / replication /
-//!   backup / metrics exposition.
-//! * `ops:admin`        — security-sensitive operational state
-//!   (audit log, vault posture, IAM-config snapshots).
-//!
-//! Resources are surfaced under `kind="ops"` so the Red UI's
-//! `/auth/can` probe can ask the *same* question the HTTP gate will
-//! answer (e.g. `{action: "ops:read:cluster", resource: {kind:
-//! "ops", name: "cluster-status"}}`).
-
 use super::*;
 use crate::auth::policies::{EvalContext, ResourceRef};
 use crate::auth::{Role, UserId};
 
 impl RedDBServer {
-    /// Policy gate for admin / metrics / cluster / operational reads.
-    ///
-    /// Behavior:
-    /// * No `AuthStore` configured → returns `None` (legacy mode).
-    /// * IAM not active (`iam_authorization_enabled() == false`) →
-    ///   returns `None` (legacy role-based middleware already gated).
-    /// * Caller cannot be resolved (no bearer / unknown token) →
-    ///   returns a UI-safe 401 deny.
-    /// * Policy evaluation denies → returns a UI-safe 403 deny.
-    /// * Otherwise → returns `None` (proceed).
-    ///
-    /// `action` is one of the scoped operational verbs
-    /// (`ops:read:self`, `ops:read:tenant`, `ops:read:cluster`,
-    /// `ops:admin`) and `resource_name` is the stable resource token
-    /// (e.g. `cluster-status`, `metrics`, `audit`). The resource kind
-    /// is fixed to `"ops"` so it matches `/auth/can` probes from the
-    /// Red UI.
     pub(crate) fn check_ops_http_policy(
         &self,
         headers: &BTreeMap<String, String>,
@@ -151,14 +101,6 @@ fn resolve_caller(
     }
 }
 
-/// Structured, UI-safe deny payload. The body shape mirrors the
-/// `/auth/can` result envelope (action + resource + reason) so the
-/// Red UI can render policy-deny banners uniformly across the
-/// probe-then-act flow. The `reason` field is run through the
-/// tainted-string JSON guard since it can be surfaced verbatim.
-///
-/// Resource enumeration is held within the `resource` envelope; no
-/// other operational identifiers are leaked.
 fn ops_policy_deny(status: u16, action: &str, resource_name: &str, reason: &str) -> HttpResponse {
     let mut obj = Map::new();
     obj.insert("ok".to_string(), JsonValue::Bool(false));

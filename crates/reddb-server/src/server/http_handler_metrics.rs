@@ -1,30 +1,3 @@
-//! Prometheus metrics for HTTP admission and synchronous execution.
-//!
-//! Exposes the legacy handler-envelope series plus execution-admission
-//! gauges and queue-wait histograms per ADR-0017 (Prometheus / Grafana
-//! adapters), so operators can distinguish front-door pressure from engine
-//! saturation:
-//!
-//! - `http_active_handler_threads{transport}` — legacy-named gauge of admitted
-//!   requests, sourced from `HttpConnectionLimiter::current()` at scrape time.
-//! - `http_handler_cap{transport}` — static gauge, sourced from the
-//!   limiter's cap. Same value for `http` and `https` since slice 3
-//!   collapsed both transports onto one cap.
-//! - `http_handler_rejected_total{transport, reason}` — counter,
-//!   incremented per admission or deadline rejection.
-//! - `http_handler_duration_seconds{transport}` — histogram of total
-//!   handler wall-clock time, sampled on every handler exit
-//!   (happy-path and timeout). Buckets are the standard Prometheus
-//!   client default set so existing dashboards render quantiles via
-//!   `histogram_quantile` without configuration.
-//! - `http_execution_{workers,active,queued,queue_capacity}` — live execution
-//!   lane state.
-//! - `http_execution_queue_wait_seconds{transport}` — time admitted requests
-//!   spend waiting for a synchronous execution slot.
-//!
-//! Counters and histogram updates are plain `AtomicU64` operations on
-//! the hot path. No registry, no mutex.
-
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -60,13 +33,9 @@ pub enum HttpRejectReason {
     HandlerTimeout,
     ExecutionQueueFull,
     ExecutionQueueTimeout,
-    /// Issue #934 — a principal hit its per-principal concurrent in-flight
-    /// cap (the global cap still had room; this caller did not).
     PrincipalCapExhausted,
 }
 
-/// Number of distinct [`HttpRejectReason`] variants — array width for the
-/// per-transport rejection counters.
 const REJECT_REASONS: usize = 5;
 
 impl HttpRejectReason {
@@ -90,7 +59,6 @@ impl HttpRejectReason {
         }
     }
 
-    /// All variants, for render-time iteration.
     fn all() -> [HttpRejectReason; REJECT_REASONS] {
         [
             HttpRejectReason::CapExhausted,
@@ -102,21 +70,14 @@ impl HttpRejectReason {
     }
 }
 
-/// Prometheus client default histogram buckets, in seconds. Aligned
-/// with `prometheus.DefBuckets` so operator dashboards render
-/// `histogram_quantile` without per-deployment tuning.
 const DURATION_BUCKETS_SECONDS: [f64; 11] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
 #[derive(Debug)]
 struct TransportHistogram {
-    /// One counter per bucket in `DURATION_BUCKETS_SECONDS`, plus a
-    /// trailing `+Inf` slot that holds the total sample count.
     buckets: [AtomicU64; 11],
     inf: AtomicU64,
-    /// Sum of observed durations in microseconds (we keep the sum in
-    /// `u64` and convert to seconds at render time).
     sum_micros: AtomicU64,
 }
 
@@ -162,7 +123,6 @@ struct Inner {
     queue_wait: [TransportHistogram; 2],
 }
 
-/// One fresh zeroed rejection-counter row (`REJECT_REASONS` wide).
 fn zeroed_reject_row() -> [AtomicU64; REJECT_REASONS] {
     std::array::from_fn(|_| AtomicU64::new(0))
 }
@@ -231,14 +191,10 @@ impl HttpHandlerMetrics {
             .load(Ordering::Relaxed)
     }
 
-    /// Render admission counters and accumulated histograms in Prometheus text
-    /// exposition format. Kept as the source-compatible public formatter for
-    /// callers that do not own the server's live execution gate.
     pub fn render(&self, body: &mut String, limiter: &HttpConnectionLimiter) {
         self.render_inner(body, limiter, None);
     }
 
-    /// Render admission plus live execution-gate series for `/metrics`.
     pub(crate) fn render_with_execution(
         &self,
         body: &mut String,
@@ -284,11 +240,6 @@ impl HttpHandlerMetrics {
             }
         }
 
-        // `http_active_handler_threads{transport}` — legacy-named gauge.
-        // The clear-text and TLS accept loops share a single limiter
-        // (slice 3), so the live count is duplicated on both labels
-        // for dashboard ergonomics: an operator can graph the per-
-        // transport pane without special-casing the shared cap.
         let _ = writeln!(
             body,
             "# HELP http_active_handler_threads Live admitted HTTP/HTTPS requests holding a limiter permit."
@@ -305,7 +256,6 @@ impl HttpHandlerMetrics {
             current
         );
 
-        // `http_handler_cap{transport}` — static gauge.
         let _ = writeln!(
             body,
             "# HELP http_handler_cap Configured maximum admitted in-flight HTTP/HTTPS requests."
@@ -376,7 +326,6 @@ impl HttpHandlerMetrics {
             execution.render_gate_metrics(body);
         }
 
-        // `http_handler_rejected_total{transport, reason}` — counter.
         let _ = writeln!(
             body,
             "# HELP http_handler_rejected_total HTTP/HTTPS handler rejections by reason since process start."
@@ -394,7 +343,6 @@ impl HttpHandlerMetrics {
             }
         }
 
-        // `http_handler_duration_seconds{transport}` — histogram.
         let _ = writeln!(
             body,
             "# HELP http_handler_duration_seconds Wall-clock handler duration per transport."
@@ -480,9 +428,6 @@ impl Default for HttpHandlerMetrics {
 }
 
 fn format_bucket_le(le: f64) -> String {
-    // Match Prometheus's exposition formatting: trailing zeros are
-    // significant for canonical bucket labels, so we use the same
-    // shape that the upstream client library emits.
     if le == le.trunc() && le.abs() < 1e16 {
         format!("{le:.1}")
     } else {
@@ -531,18 +476,14 @@ mod tests {
         let mut body = String::new();
         m.render_with_execution(&mut body, &limiter, &execution);
 
-        // `le="0.005"` includes only the 3ms sample (cumulative).
         assert!(body
             .contains("http_handler_duration_seconds_bucket{transport=\"http\",le=\"0.005\"} 1"));
-        // `le="0.05"` includes the 3ms + 40ms samples.
         assert!(
             body.contains("http_handler_duration_seconds_bucket{transport=\"http\",le=\"0.05\"} 2")
         );
-        // `le="+Inf"` sees all 3 samples.
         assert!(
             body.contains("http_handler_duration_seconds_bucket{transport=\"http\",le=\"+Inf\"} 3")
         );
-        // HTTPS labelset present but empty.
         assert!(body
             .contains("http_handler_duration_seconds_bucket{transport=\"https\",le=\"+Inf\"} 0"));
     }

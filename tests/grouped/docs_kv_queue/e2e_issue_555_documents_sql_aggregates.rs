@@ -1,15 +1,3 @@
-// Regression coverage for issue #555 — Documents: SQL aggregates +
-// stable `COUNT(*) AS count` alias.
-//
-// Each test maps to one bullet in the issue's `## Acceptance` list:
-//   - Each aggregate (COUNT/SUM/AVG/MIN/MAX) produces the expected
-//     result over a document collection.
-//   - `COUNT(*) AS count` returns column name exactly `count`.
-//   - `GROUP BY body.field` works.
-//   - Regression tests for aggregates + alias stability.
-//
-// User stories: PRD #449 #14, #15.
-
 use reddb::storage::query::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -39,9 +27,6 @@ fn first_numeric_for(record: &UnifiedRecord, candidates: &[&str]) -> f64 {
     );
 }
 
-// Seed five documents with a known shape:
-//   { "level": "info" | "warn" | "error", "score": <int> }
-// COUNT/SUM/AVG/MIN/MAX of `score` are deterministic.
 fn seed_documents(rt: &RedDBRuntime, collection: &str) {
     rt.execute_query(&format!("CREATE DOCUMENT {collection}"))
         .expect("CREATE DOCUMENT");
@@ -75,8 +60,6 @@ fn repeated_document_inserts_keep_single_scalar_values_inside_their_containers()
     assert_eq!(first_numeric_for(&page.result.records[0], &["total"]), 40.0);
 }
 
-// Bullet 1: each aggregate produces the expected result over a doc collection.
-// COUNT(*) over the whole collection.
 #[test]
 fn sql_count_star_over_document_collection() {
     let rt = runtime();
@@ -91,7 +74,6 @@ fn sql_count_star_over_document_collection() {
     assert_eq!(count, 5.0);
 }
 
-// Bullet 2: `COUNT(*) AS count` returns column name exactly `count`.
 #[test]
 fn sql_count_star_as_count_returns_stable_count_column_name() {
     let rt = runtime();
@@ -114,7 +96,6 @@ fn sql_count_star_as_count_returns_stable_count_column_name() {
     assert_eq!(numeric(value), 5.0);
 }
 
-// Bullet 1 cont. — SUM(body.score).
 #[test]
 fn sql_sum_over_document_collection() {
     let rt = runtime();
@@ -129,7 +110,6 @@ fn sql_sum_over_document_collection() {
     assert_eq!(total, 150.0);
 }
 
-// Bullet 1 cont. — AVG(body.score).
 #[test]
 fn sql_avg_over_document_collection() {
     let rt = runtime();
@@ -144,7 +124,6 @@ fn sql_avg_over_document_collection() {
     assert_eq!(avg, 30.0);
 }
 
-// Bullet 1 cont. — MIN(body.score).
 #[test]
 fn sql_min_over_document_collection() {
     let rt = runtime();
@@ -159,7 +138,6 @@ fn sql_min_over_document_collection() {
     assert_eq!(min, 10.0);
 }
 
-// Bullet 1 cont. — MAX(body.score).
 #[test]
 fn sql_max_over_document_collection() {
     let rt = runtime();
@@ -174,8 +152,6 @@ fn sql_max_over_document_collection() {
     assert_eq!(max, 50.0);
 }
 
-// Bullet 3: `GROUP BY body.field` works. Combined with COUNT and
-// stable alias surface.
 #[test]
 fn sql_group_by_body_field_with_count_alias() {
     let rt = runtime();
@@ -189,9 +165,6 @@ fn sql_group_by_body_field_with_count_alias() {
         .expect("GROUP BY body.field with COUNT(*) AS count should succeed");
     assert_eq!(page.result.records.len(), 3);
 
-    // Collect (level, count) tuples — accept any reasonable column
-    // name for the grouping key (body.level, body.LEVEL, level) so
-    // the contract pinned here is the *value*, not the casing.
     let mut tuples: Vec<(String, u64)> = page
         .result
         .records

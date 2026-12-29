@@ -84,8 +84,6 @@ fn scalar_subquery_secret_computations_stay_typed_and_masked() {
             };
             assert_eq!(actual, expected_value, "actual computation: {sql}");
 
-            // CTEs with a source table are supported. Constant-only CTE
-            // cardinality is an existing, separate executor limitation.
             if source.is_empty() {
                 continue;
             }

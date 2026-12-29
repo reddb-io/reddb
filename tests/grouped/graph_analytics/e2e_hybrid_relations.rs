@@ -49,7 +49,6 @@ fn fixture(runtime: &RedDBRuntime) {
         .to(far)
         .save()
         .unwrap();
-    // Parallel edges and reverse cycles must not duplicate or inflate a result.
     runtime
         .db()
         .edge("links", "ABOUT")

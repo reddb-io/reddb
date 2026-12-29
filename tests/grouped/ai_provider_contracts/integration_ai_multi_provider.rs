@@ -1,16 +1,3 @@
-//! Multi-provider AI wiring tests.
-//!
-//! Covers the three surfaces the README promises (HTTP handler,
-//! gRPC `grpc_embeddings`, SEARCH SIMILAR via the runtime):
-//!
-//! * OpenAI-compatible providers pass the pre-flight provider
-//!   gate (no "only 'openai' is currently supported" regression).
-//! * Incompatible providers (Anthropic, HuggingFace) are rejected
-//!   with a clear, provider-specific message.
-//!
-//! We do not hit real network. Compatible providers reach the HTTP
-//! transport and fail there, which proves the guard was passed.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -106,8 +93,6 @@ fn parse_provider_accepts_all_readme_keywords() {
 
 #[test]
 fn parse_provider_accepts_minimax_and_resolves_openai_compatible_base() {
-    // MiniMax is OpenAI-compatible transport: parse must succeed, the
-    // provider must report itself as compatible, and resolve a v1 base.
     let provider = parse_provider("minimax").expect("minimax should parse");
     assert_eq!(provider, AiProvider::MiniMax);
     assert_eq!(provider.token(), "minimax");
@@ -118,7 +103,6 @@ fn parse_provider_accepts_minimax_and_resolves_openai_compatible_base() {
     let base = provider.default_api_base();
     assert!(base.starts_with("https://"), "{base}");
     assert!(base.ends_with("/v1"), "{base}");
-    // Snake-case alias also resolves.
     assert_eq!(
         parse_provider("mini_max").expect("mini_max alias"),
         AiProvider::MiniMax
@@ -127,10 +111,6 @@ fn parse_provider_accepts_minimax_and_resolves_openai_compatible_base() {
 
 #[test]
 fn ddl_modality_gate_rejects_incapable_and_accepts_capable() {
-    // The DDL-time validation entry point: a policy that wires an
-    // embeddings-only `local` backend to a generation job is rejected
-    // with a clear, operator-actionable message; a capable pairing is
-    // admitted. Mirrors the provider-gate style of the other contracts.
     let registry = Registry::new();
 
     let err = registry
@@ -151,7 +131,6 @@ fn ddl_modality_gate_rejects_incapable_and_accepts_capable() {
         "error must explain the rejection: {msg}"
     );
 
-    // MiniMax can serve embeddings, generation, and vision.
     registry
         .validate_policy_modality("minimax", "abab6.5s-chat", Modality::Vision)
         .expect("minimax serves vision");
@@ -162,14 +141,11 @@ fn ddl_modality_gate_rejects_incapable_and_accepts_capable() {
 
 #[test]
 fn ddl_modality_gate_honours_override_and_unknown_conservative_default() {
-    // Unknown provider falls back to conservative defaults: the two
-    // universal text modalities are allowed, specialised ones denied.
     let registry = Registry::new();
     assert!(registry.can_serve("brand-new-llm", "m", Modality::Generate));
     assert!(registry.can_serve("brand-new-llm", "m", Modality::Embed));
     assert!(!registry.can_serve("brand-new-llm", "m", Modality::Vision));
 
-    // A per-deployment override is honoured by the gate.
     let upgraded = reddb::runtime::ai::provider_capabilities::Modalities {
         embed: false,
         generate: true,
@@ -187,11 +163,6 @@ fn ddl_modality_gate_honours_override_and_unknown_conservative_default() {
 
 #[test]
 fn grpc_embeddings_rejects_anthropic_with_clear_message() {
-    // Issue #36 nailed down the policy: Anthropic has no embeddings
-    // product and RedDB rejects the request explicitly rather than
-    // silently re-routing to a different provider. Pin the error
-    // copy is operator-actionable: names the provider, says they
-    // don't have embeddings, and points at the alternatives.
     let rt = rt();
     let mut payload = Map::new();
     payload.insert(
@@ -222,11 +193,6 @@ fn grpc_embeddings_rejects_anthropic_with_clear_message() {
 
 #[test]
 fn grpc_embeddings_huggingface_dispatches_to_hf_client() {
-    // Issue #36: HuggingFace embeddings now route to the dedicated
-    // `huggingface_embeddings()` client instead of being rejected.
-    // Without an HTTP server here the request will fail at the
-    // transport layer — but the failure message must come from the
-    // HF code path, not from the old "not yet available" reject.
     let rt = rt();
     let mut payload = Map::new();
     payload.insert(
@@ -244,8 +210,6 @@ fn grpc_embeddings_huggingface_dispatches_to_hf_client() {
         !lower.contains("not yet available"),
         "must NOT use the legacy unsupported-provider message: {err}",
     );
-    // Either the API-key resolution failed or the HF transport did.
-    // Both paths name the provider in the error.
     assert!(
         lower.contains("huggingface") || lower.contains("api key"),
         "error must surface the HF dispatch path: {err}"
@@ -366,7 +330,6 @@ fn grpc_embeddings_rejects_source_query_with_unknown_mode() {
 
 #[test]
 fn search_similar_rejects_incompatible_provider() {
-    // Anthropic: no embeddings endpoint.
     let rt = rt();
     let q = &rt;
     let err = q

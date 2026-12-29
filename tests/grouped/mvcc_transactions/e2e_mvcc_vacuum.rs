@@ -1,5 +1,3 @@
-//! Manual VACUUM / MVCC history reclamation.
-
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::EntityKind;
 use reddb::{RedDBOptions, RedDBRuntime};

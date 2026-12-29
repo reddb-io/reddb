@@ -1,4 +1,3 @@
-//! VACUUM must retain the snapshot of an ordinary query waiting for a lock.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,8 +41,6 @@ fn verify_waiting_statement_retains_history(delete: bool) {
         "SELECT frame_rows.id AS id, frame_rows.n AS n FROM frame_rows JOIN frame_gate ON frame_rows.id = frame_gate.id",
     )
     });
-    // Waiting on the real dispatch lock proves the query has already built
-    // and installed its frame. No timing assumption about scan progress.
     let deadline = Instant::now() + Duration::from_secs(5);
     while locks.stats().waiting == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));

@@ -1,11 +1,3 @@
-//! PostgreSQL catalog compatibility views for PG-wire clients.
-//!
-//! Generic PostgreSQL clients probe `pg_catalog` and `information_schema`
-//! before they run user SQL. RedDB's canonical metadata lives in `red.*`
-//! virtual tables, so this module maps a small read-only catalog slice onto
-//! familiar PostgreSQL shapes without teaching the SQL parser every driver
-//! metadata query.
-
 mod driver_metadata;
 pub(super) use driver_metadata::MetadataQuery;
 
@@ -106,7 +98,6 @@ struct RedCatalogRows {
 }
 
 impl RedCatalogRows {
-    /// Only what the caller may read. Call it with the login installed.
     fn load(runtime: &RedDBRuntime) -> RedDBResult<Self> {
         Ok(Self {
             collections: runtime.collections_for_caller()?,

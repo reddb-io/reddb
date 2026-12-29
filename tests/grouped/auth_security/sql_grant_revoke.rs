@@ -1,13 +1,3 @@
-//! Parser + executor roundtrip for `GRANT` / `REVOKE`.
-//!
-//! Exercises the SQL surface end-to-end against an embedded runtime.
-//! Verifies:
-//!   * `GRANT SELECT ON TABLE x TO alice` parses into the expected AST.
-//!   * After the grant lands, `AuthStore::effective_grants` reflects it.
-//!   * `REVOKE SELECT ON TABLE x FROM alice` removes the grant again.
-//!   * `GRANT ALL PRIVILEGES ON SCHEMA acme TO bob` covers every action
-//!     for tables in `acme`.
-
 use reddb::auth::privileges::{Action, GrantPrincipal, Resource};
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};

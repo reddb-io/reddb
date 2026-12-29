@@ -1,28 +1,3 @@
-//! Indexed reads for a WHERE whose expression predicates trail its plain
-//! AND conjuncts (#3074).
-//!
-//! `WHERE environment = 'stg' AND … AND COALESCE(reconcile_after, '') <= $1`
-//! used to read the whole table: one `CompareExpr` anywhere in the filter
-//! made the optimistic indexed read ineligible. Here the plain conjuncts name
-//! the candidate rows through the lookups the sorted-index and hash paths
-//! use, and the canonical table plan applies the complete WHERE, the expression
-//! conjuncts included, then ORDER BY and the window, to those candidates
-//! exactly as it does to every row of a full scan.
-//!
-//! [`lookup_filter`] admits a filter when:
-//! - it is an AND of conjuncts and every `CompareExpr` is one of them, never
-//!   under OR or NOT;
-//! - every expression conjunct follows every plain conjunct. A row the index
-//!   does not name fails a plain conjunct, and the full scan stops at that
-//!   conjunct before it reaches any expression. The expressions are thus
-//!   evaluated on exactly the rows the full scan evaluates them on, with the
-//!   same results and the same errors;
-//! - the expressions are pure: columns, literals, bound parameters,
-//!   operators, CAST, CASE, the deterministic built-ins in
-//!   [`PURE_SCALAR_FUNCTIONS`] and the [`SESSION_VALUES`]. A writer racing the optimistic read repeats
-//!   it, so anything with an effect, a cost or a subquery keeps the old path;
-//! - some plain conjunct names a column an index of the table covers.
-
 use super::super::index_store::IndexStore;
 use super::*;
 use crate::storage::unified::hash_index::HashCandidates;
@@ -40,15 +15,10 @@ pub(crate) fn index_trace_enabled() -> bool {
 }
 
 thread_local! {
-    /// Reads this thread answered from index candidates under an expression
-    /// residual.
     pub(crate) static EXPRESSION_RESIDUAL_READS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 }
 
-/// Deterministic scalar built-ins without effects, context reads or cost.
-/// Both the typed evaluator and its fallback resolve these names to built-in
-/// code only.
 const PURE_SCALAR_FUNCTIONS: &[&str] = &[
     "ABS",
     "CEIL",
@@ -71,9 +41,6 @@ const PURE_SCALAR_FUNCTIONS: &[&str] = &[
     "UPPER",
 ];
 
-/// Functions without arguments that name the caller. A statement has one caller,
-/// so they give every row the same value. The index never sees that value: each
-/// candidate is tested with the function itself, like a row of a full scan.
 const SESSION_VALUES: &[&str] = &[
     "CURRENT_ROLE",
     "CURRENT_TENANT",
@@ -93,8 +60,6 @@ fn is_session_value(expr: &Expr) -> bool {
     )
 }
 
-/// Whether `filter` compares stored values with a [`SESSION_VALUES`] function
-/// and does nothing else but plain tests, like most row policies.
 fn is_session_test(filter: &Filter) -> bool {
     fn operand(expr: &Expr) -> bool {
         matches!(expr, Expr::Column { .. } | Expr::Literal { .. }) || is_session_value(expr)
@@ -117,9 +82,6 @@ fn is_session_test(filter: &Filter) -> bool {
     super::table::runtime_filter_contains_compare_expr(filter) && only_plain_and_session(filter)
 }
 
-/// The plain conjuncts of `filter`, when nothing but [`is_session_test`]
-/// follows them. An index can name the candidates of these conjuncts; the
-/// caller tests each one with all of `filter`.
 pub(crate) fn before_session_tests(filter: &Filter) -> Option<Filter> {
     let conjuncts = conjuncts(filter);
     let plain = conjuncts
@@ -140,7 +102,6 @@ fn all_of(conjuncts: &[&Filter]) -> Option<Filter> {
         .reduce(|left, right| Filter::And(Box::new(left), Box::new(right)))
 }
 
-/// Whether evaluating `expr` twice for the same row is unobservable.
 pub(super) fn pure_scalar_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Literal { .. } | Expr::Column { .. } | Expr::Parameter { .. } => true,
@@ -177,7 +138,6 @@ pub(super) fn pure_scalar_expr(expr: &Expr) -> bool {
     }
 }
 
-/// The conjuncts of `filter` in evaluation order.
 fn conjuncts(filter: &Filter) -> Vec<&Filter> {
     let mut pending = vec![filter];
     let mut leaves = Vec::new();
@@ -210,9 +170,6 @@ fn names_indexed_column(filter: &Filter, indexed: &std::collections::HashSet<Str
     }
 }
 
-/// The plain conjuncts of `filter` that name its index candidates, when
-/// `filter` ends in pure expression conjuncts the module documentation
-/// admits. `None` leaves the query on the path it took before.
 pub(super) fn lookup_filter(filter: &Filter, table: &str, store: &IndexStore) -> Option<Filter> {
     let mut plain = Vec::new();
     let mut expressions = false;
@@ -225,8 +182,6 @@ pub(super) fn lookup_filter(filter: &Filter, table: &str, store: &IndexStore) ->
                 expressions = true;
             }
             _ if is_session_test(conjunct) => expressions = true,
-            // An expression under OR or NOT, or a plain test after an
-            // expression, would change which rows evaluate the expression.
             _ if expressions || super::table::runtime_filter_contains_compare_expr(conjunct) => {
                 return None;
             }
@@ -246,10 +201,6 @@ pub(super) fn lookup_filter(filter: &Filter, table: &str, store: &IndexStore) ->
     all_of(&plain)
 }
 
-/// Candidate rows for `lookup`, from the lookups the sorted-index and hash
-/// paths use: a superset of the rows `lookup` admits, or `None` when no index
-/// answers it. Admission failures are authoritative. `every_row`: the
-/// statement does not stop at a `LIMIT`.
 pub(super) fn candidates(
     lookup: &Filter,
     table: &str,
@@ -268,8 +219,6 @@ pub(super) fn candidates(
                     .map_err(|error| {
                         RedDBError::Internal(format!("hash index lookup failed: {error}"))
                     })?;
-                // A miss does not rule out rows equal to the literal under
-                // SQL coercion: only a hit names candidates.
                 ids = (!found.is_empty()).then_some(found);
             }
         }
@@ -295,17 +244,13 @@ mod tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
 
-    /// The plain conjuncts of the STG reconcile query (#3074).
     const BASE: &str = "environment = 'stg' AND park_id = 'p1' \
                         AND completed_at IS NULL AND streamed_at IS NOT NULL";
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Path {
-        /// Index candidates under the expression residual.
         Indexed,
-        /// The read the query took before #3074.
         Old,
-        /// Either; only the result is checked.
         Any,
     }
 
@@ -326,13 +271,11 @@ mod tests {
     fn cases() -> Vec<Case> {
         use Path::{Any, Indexed, Old};
         let mut cases = vec![
-            // Controls without expressions: the paths they took before.
             case("SELECT * FROM {t} WHERE {base}", Any),
             case(
                 "SELECT * FROM {t} WHERE {base} AND reconcile_after IS NULL",
                 Any,
             ),
-            // COALESCE over NULL, empty, past, boundary and future values.
             case(
                 "SELECT * FROM {t} WHERE {base} \
                  AND COALESCE(reconcile_after, '') <= '2026-11-15T00:00:00Z'",
@@ -351,7 +294,6 @@ mod tests {
                 "SELECT * FROM {t} WHERE {base} AND UPPER(environment) = 'STG'",
                 Indexed,
             ),
-            // Expressions over columns no index covers.
             case(
                 "SELECT id, note FROM {t} WHERE {base} AND UPPER(note) = 'HELLO'",
                 Indexed,
@@ -368,7 +310,6 @@ mod tests {
                 "SELECT id FROM {t} WHERE {base} AND attempts * 2 >= 4",
                 Indexed,
             ),
-            // NULL semantics.
             case(
                 "SELECT id FROM {t} WHERE {base} AND COALESCE(note, 'none') = 'none'",
                 Indexed,
@@ -377,7 +318,6 @@ mod tests {
                 "SELECT id FROM {t} WHERE {base} AND COALESCE(attempts, -1) < 0",
                 Indexed,
             ),
-            // The parser may lower NOT IN to a negated filter: either path.
             case(
                 "SELECT id FROM {t} WHERE {base} AND UPPER(note) NOT IN ('HELLO', 'OTHER')",
                 Any,
@@ -387,7 +327,6 @@ mod tests {
                  AND CASE WHEN attempts IS NULL THEN 0 ELSE attempts END >= 1",
                 Indexed,
             ),
-            // A plain test no index answers, then two expressions.
             case(
                 "SELECT id FROM {t} WHERE {base} AND attempts >= 1 AND UPPER(note) = 'HELLO'",
                 Indexed,
@@ -397,7 +336,6 @@ mod tests {
                  AND COALESCE(reconcile_after, '') <> ''",
                 Indexed,
             ),
-            // ORDER BY and the window run over the candidates.
             case(
                 "SELECT id, window_start FROM {t} WHERE {base} \
                  AND COALESCE(reconcile_after, '') <= '2026-11-15T00:00:00Z' \
@@ -410,7 +348,6 @@ mod tests {
                  ORDER BY reconcile_after, id LIMIT 4 OFFSET 1",
                 Indexed,
             ),
-            // A range on the index after the equality prefix.
             case(
                 "SELECT id FROM {t} WHERE environment = 'stg' AND park_id = 'p2' \
                  AND completed_at IS NULL AND streamed_at IS NOT NULL \
@@ -418,7 +355,6 @@ mod tests {
                  AND COALESCE(reconcile_after, '') <= '2026-11-15T00:00:00Z'",
                 Indexed,
             ),
-            // The expression fails on exactly the rows it failed on before.
             case(
                 "SELECT id FROM {t} WHERE {base} AND 1 / (attempts - attempts) > 0",
                 Indexed,
@@ -428,7 +364,6 @@ mod tests {
                  AND 1 / (attempts - attempts) > 0",
                 Any,
             ),
-            // An expression under OR or NOT.
             case(
                 "SELECT id FROM {t} WHERE {base} AND (UPPER(note) = 'HELLO' OR attempts = 3)",
                 Old,
@@ -441,18 +376,15 @@ mod tests {
                 "SELECT id FROM {t} WHERE {base} AND NOT (UPPER(note) = 'HELLO')",
                 Old,
             ),
-            // An expression before a plain test.
             case(
                 "SELECT id FROM {t} WHERE UPPER(environment) = 'STG' AND park_id = 'p1' \
                  AND completed_at IS NULL",
                 Old,
             ),
-            // No plain test an index covers.
             case(
                 "SELECT id FROM {t} WHERE attempts >= 0 AND UPPER(note) = 'HELLO'",
                 Old,
             ),
-            // A function outside the pure set.
             case(
                 "SELECT id FROM {t} WHERE {base} AND REVERSE(note) = 'olleh'",
                 Old,
@@ -482,8 +414,6 @@ mod tests {
         EXPRESSION_RESIDUAL_READS.with(|reads| reads.get())
     }
 
-    /// The operators of a plan from its root, with the scan labels that
-    /// execute alike folded together.
     fn operators(node: &crate::storage::query::planner::CanonicalLogicalNode) -> Vec<String> {
         let mut operators = Vec::new();
         let mut node = Some(node);
@@ -497,7 +427,6 @@ mod tests {
         operators
     }
 
-    /// The candidate plan runs the operators the scan's plan runs.
     fn assert_plans_match(runtime: &RedDBRuntime, cases: &[Case]) {
         use crate::storage::query::planner::CanonicalPlanner;
         use reddb_rql::ast::QueryExpr;
@@ -521,11 +450,6 @@ mod tests {
             .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     }
 
-    /// The columns and rows of a read, each row rendered field by field, or
-    /// its error. Rows are sorted unless the query orders them. Without
-    /// ORDER BY the columns of `SELECT *` are sampled from rows in an
-    /// unspecified order, and a row an UPDATE rewrote names a column the
-    /// others lack, so those are not compared.
     fn observe(
         runtime: &RedDBRuntime,
         sql: &str,
@@ -560,7 +484,6 @@ mod tests {
         Ok((columns, rows))
     }
 
-    /// `observe`, checking which read answered.
     fn observe_indexed(
         runtime: &RedDBRuntime,
         case: &Case,
@@ -640,8 +563,6 @@ mod tests {
         }
     }
 
-    /// Results with indexes equal the full-scan results, before and after
-    /// changes the published indexes have not seen.
     fn differential(runtime: &RedDBRuntime, indexes: &[&str], checkpoint: bool) {
         create_and_fill(runtime, "jobs");
         if checkpoint {
@@ -694,7 +615,6 @@ mod tests {
             .iter()
             .map(|case| observe_indexed(runtime, case))
             .collect::<Vec<_>>();
-        // Without its indexes the table is scanned, as before #3074.
         for index in indexes {
             let name = index.split_whitespace().nth(2).expect("index name");
             exec(runtime, &format!("DROP INDEX {name} ON jobs"));

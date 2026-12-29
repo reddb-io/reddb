@@ -245,7 +245,6 @@ async fn postgres_extended_execute_with_max_rows_suspends_portal() {
         decode_data_row(&frames[6].1)[0].as_deref(),
         Some(b"3".as_slice())
     );
-    // CommandComplete counts the rows returned by the final Execute.
     assert_eq!(decode_command_complete(&frames[7].1), "SELECT 1");
 
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
@@ -333,7 +332,6 @@ async fn postgres_extended_repeated_execute_reuses_prepared_shape() {
     .await;
     write_frontend_frame(&mut stream, b'D', describe_body(b'P', "repeated_portal")).await;
     write_frontend_frame(&mut stream, b'E', execute_body("repeated_portal", 0)).await;
-    // The same portal is exhausted. A fresh Bind reuses the statement.
     write_frontend_frame(&mut stream, b'E', execute_body("repeated_portal", 0)).await;
     write_frontend_frame(
         &mut stream,
@@ -394,8 +392,6 @@ async fn postgres_extended_execute_runs_after_a_definition_changed() {
     .await;
     read_until_ready(&mut stream).await;
 
-    // Sync closes implicit transactions and their portals. Keep this
-    // portal alive until another connection changes the schema.
     write_frontend_frame(&mut stream, b'Q', query_body("BEGIN")).await;
     let begun = read_until_ready(&mut stream).await;
     assert_eq!(begun.last().unwrap().1, b"T");
@@ -642,8 +638,6 @@ async fn postgres_extended_ask_binds_question_and_returns_canonical_row() {
 
 async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
-    // The ASK fixture provides a synthesis response. Configure its runtime
-    // directly because PG session SET commands only receive an acknowledgement.
     runtime
         .execute_query("SET CONFIG ai.ask.planner = false")
         .expect("configure the ASK synthesis fixture");
@@ -842,13 +836,13 @@ fn decode_row_description(body: &[u8]) -> Vec<(String, u32)> {
             .unwrap();
         let name = std::str::from_utf8(&body[pos..end]).unwrap().to_string();
         pos = end + 1;
-        pos += 4; // table oid
-        pos += 2; // column attr
+        pos += 4;
+        pos += 2;
         let type_oid = u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
         pos += 4;
-        pos += 2; // type size
-        pos += 4; // type modifier
-        pos += 2; // format code
+        pos += 2;
+        pos += 4;
+        pos += 2;
         columns.push((name, type_oid));
     }
     columns
@@ -991,8 +985,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
 
-    // 1. Laravel-style PostgreSQL migration DDL with explicit NULL, bigserial,
-    //    double precision negative default, jsonb cast default, timestamp(0) without time zone.
     for sql in [
         r#"CREATE TABLE laravel_items (
             "id" bigserial not null primary key,
@@ -1012,7 +1004,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
         );
     }
 
-    // 2. Insert omitting bigserial id, score, meta; pass explicit NULL subtitle and ISO timestamp.
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -1042,11 +1033,7 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
         Some(b"2026-12-10 06:40:00+00".as_slice())
     );
 
-    // 3. Extended protocol: binary JSONB parameter (with 0x01 version byte) +
-    //    binary TimestampTz parameter + modifier cast `$1::varchar(255)`.
     let binary_jsonb = [b"\x01".as_slice(), br#"{"source":"pgwire"}"#].concat();
-    // 2026-12-10 06:40:00 UTC in PG microseconds since 2000-01-01 00:00:00 UTC:
-    // (1_796_884_800 - 946_684_800) * 1_000_000 = 850_200_000_000_000
     let pg_ts_micros = 850_200_000_000_000_i64.to_be_bytes();
     write_frontend_frame(
         &mut stream,
@@ -1104,8 +1091,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
         Some(b"2026-12-10 06:40:00+00".as_slice())
     );
 
-    // 4. ALTER TABLE ALTER COLUMN SET NOT NULL / DROP NOT NULL enforces contract dynamically.
-    //    Like PostgreSQL, SET NOT NULL is refused while a row has no value in the column.
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -1176,10 +1161,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
         "NULL insert should succeed after DROP NOT NULL: {frames:?}"
     );
 
-    // 5. Parameterized BETWEEN + ORDER BY + LIMIT/OFFSET pagination over PGWire.
-    // Note: row 1 got id=1, row 2 got id=2, the rejected NULL insert advanced
-    // the bigserial sequence (matching PostgreSQL non-transactional sequences),
-    // and row 3 got id=4 -> BETWEEN 1 AND 4 with LIMIT 2 OFFSET 1 returns (2, 4).
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -1242,7 +1223,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
     let uc = EntityUseCases::new(&runtime);
     let mixed = "mixed_compat_col";
 
-    // 1. Table row in mixed collection.
     uc.create_row(CreateRowInput {
         collection: mixed.into(),
         fields: vec![("title".into(), Value::text("table_item"))],
@@ -1252,7 +1232,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
     })
     .unwrap();
 
-    // 2. Document-shaped row in mixed collection.
     uc.create_row(CreateRowInput {
         collection: mixed.into(),
         fields: vec![(
@@ -1265,7 +1244,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
     })
     .unwrap();
 
-    // 3. Graph node with distinct node_type (`Person`) stored inside `mixed_compat_col`.
     uc.create_node(CreateNodeInput {
         collection: mixed.into(),
         label: "n1".into(),
@@ -1278,7 +1256,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
     })
     .unwrap();
 
-    // 4. Graph node WITH user-declared `collection` property: user property must win!
     uc.create_node(CreateNodeInput {
         collection: mixed.into(),
         label: "n2".into(),
@@ -1301,7 +1278,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
         .expect("query by rcollection");
     assert_eq!(by_rcollection.result.records.len(), 4);
 
-    // `WHERE collection = mixed` must include table row + document + default-envelope graph node!
     let by_collection = runtime
         .execute_query(&format!(
             "SELECT rcollection, collection, rkind, title FROM ANY WHERE collection = '{mixed}'"
@@ -1319,7 +1295,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
         .iter()
         .any(|r| r.get("rkind") == Some(&Value::text("node"))));
 
-    // User-declared `collection` property on n2 stays preserved and queryable.
     let by_custom_prop = runtime
         .execute_query(
             "SELECT rcollection, collection, title FROM ANY WHERE collection = 'user_custom_tag'",

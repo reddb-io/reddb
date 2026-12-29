@@ -1,8 +1,5 @@
-//! Online replacement of hot mirrors after primary placement has settled.
 use super::*;
 
-// ClusterPeerInfo and ClusterConfig already normalize HTTP(S) endpoints.
-// Compare the borrowed authority only. A path or trailing slash cannot vote.
 fn same_grpc_authority(left: &str, right: &str) -> bool {
     fn authority(addr: &str) -> &str {
         let addr = addr.split_once("://").map_or(addr, |(_, rest)| rest);
@@ -13,17 +10,10 @@ fn same_grpc_authority(left: &str, right: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct RangeWriteState {
-    // Registered under the range lock. A writer can finish its remote wait
-    // (including any rollback) without reacquiring that lock on success.
     awaiting_acks: Arc<AtomicU64>,
     rollbacks: u64,
-    // Serialize snapshot streams for the same range, not unrelated vacancies.
     replacement: Arc<tokio::sync::Mutex<()>>,
-    // Keep shipping to both sets if a proposal's outcome is unknown. A
-    // committed version change resolves the ambiguity, including after a retry.
     pending: Option<(u64, String)>,
-    // A lost proposal reply does not prove that the old owner can write.
-    // Only a committed placement change releases the fence.
     handoff: Option<(u64, Instant)>,
 }
 
@@ -42,7 +32,6 @@ impl RangeWriteState {
     }
 
     pub(super) fn note_rollback(&mut self) {
-        // Deleting an aborted insert changes the image without advancing LSN.
         self.rollbacks += 1;
     }
 
@@ -76,8 +65,6 @@ impl RangeWriteState {
         policy: CommitPolicy,
         destinations: usize,
     ) -> usize {
-        // The owner contributes one vote. Losing a mirror during failover
-        // must not shrink the configured majority. Archives cannot vote.
         match policy {
             CommitPolicy::Local => 0,
             CommitPolicy::AckN(n) => n as usize,
@@ -94,8 +81,6 @@ impl RangeWriteState {
     ) -> RedDBResult<(Vec<String>, usize)> {
         if let Some((version, last)) = &mut self.handoff {
             if range.version().value() <= *version {
-                // If the proposal was cancelled or rejected, re-propose the
-                // current placement at v+1. Only log replay can release v.
                 if range.version().value() == *version
                     && last.elapsed() >= Duration::from_millis(CATALOG_SYNC_WAIT_MS)
                     && coord.supervisor.has_valid_cluster_lease()
@@ -141,8 +126,6 @@ impl RangeWriteState {
                 if !addrs.iter().any(|addr| same_grpc_authority(addr, target)) {
                     addrs.push(target.clone());
                 }
-                // At most one reply can come from outside either replica set.
-                // One extra ack therefore satisfies both sets during cutover.
                 if *needed > 0 {
                     *needed = needed.saturating_add(1);
                 }
@@ -180,9 +163,6 @@ fn replacement(
     Some(range.update_replicas(replicas))
 }
 
-/// Count primaries and mirrors across the whole catalog even for a filtered
-/// request. Improve physical spread first. At equal spread each move must
-/// strictly decrease the sum of squared copy counts.
 fn next_mirror_move(
     catalog: &ShardOwnershipCatalog,
     peers: &[String],
@@ -246,10 +226,6 @@ fn next_mirror_move(
     best
 }
 
-/// Outcome of awaiting every FIFO mirror delta batch enqueued for a backfill
-/// round or locked cutover (`M-07` Part 7). Distinguishes hard fencing (must
-/// abort immediately) from transient stream reconnect / peer stall failures
-/// (safe to retry without discarding a completed base snapshot).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeltaBatchAwait {
     Accepted,
@@ -292,8 +268,6 @@ impl LiveClusterCoordinator {
         live: &std::collections::HashSet<String>,
         members: usize,
     ) -> bool {
-        // Only the returning node can fill this hole. A live mirror, another
-        // eligible target or a changing owner requires the regular planner.
         members == range.placement().replication_factor()
             && range.hot_mirror_replicas().len() + 2 == members
             && range.compressed_archive_replicas().is_empty()
@@ -332,8 +306,6 @@ impl LiveClusterCoordinator {
                     "urgent mirror deferred to reconciliation"),
             }
         });
-        // Reserve the target under the existing placement guard before the
-        // promotion tries to take it. Never wait for the RPC on this path.
         tokio::select! {
             biased;
             _ = &mut transfer => {}
@@ -341,7 +313,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// True only when the planner found no work on the initial catalog.
     pub(super) async fn rebalance_hot_mirrors(
         self: &Arc<Self>,
         filter: Option<&str>,
@@ -352,8 +323,6 @@ impl LiveClusterCoordinator {
         let mut attempted = BTreeMap::new();
         for _ in 0..limit {
             self.sync_from_supervisor_log();
-            // A later join queued a fresh plan. Do not copy the remaining
-            // mirrors to a placement that already excludes new data peers.
             if self.peers.read().values().filter(|p| !p.is_witness).count() != peers.len() {
                 return false;
             }
@@ -383,8 +352,6 @@ impl LiveClusterCoordinator {
                 .insert(req.range_id);
             let coll = expected.collection();
             let id = expected.range_id();
-            // Leave the legacy address empty. A replacement always resolves
-            // the target from membership on the current owner.
             let result = if expected.owner() == &self.local_identity {
                 Ok(self.handle_backfill_range(req).await)
             } else {
@@ -392,13 +359,7 @@ impl LiveClusterCoordinator {
                     break;
                 };
                 self.supervisor
-                    .send_backfill_range_rpc(
-                        &owner.grpc_addr,
-                        req,
-                        // This RPC includes the complete snapshot stream and
-                        // the owner's catalog proposal, not just one chunk.
-                        BACKFILL_TIMEOUT,
-                    )
+                    .send_backfill_range_rpc(&owner.grpc_addr, req, BACKFILL_TIMEOUT)
                     .await
             };
             if !matches!(result, Ok(ref reply) if reply.ok && reply.mirror_replaced) {
@@ -409,7 +370,6 @@ impl LiveClusterCoordinator {
                 continue;
             }
 
-            // Only count a change once this coordinator sees the committed log.
             let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
             loop {
                 self.sync_from_supervisor_log();
@@ -430,8 +390,6 @@ impl LiveClusterCoordinator {
         false
     }
 
-    // The first snapshot chunk resets the target. Check the owner's existing
-    // destinations before sending it, even when the new node ID is distinct.
     fn range_uses_endpoint(&self, range: &RangeOwnership, target: &str) -> bool {
         let peers = self.peers.read();
         same_grpc_authority(&self.config.grpc_advertise_addr, target)
@@ -442,8 +400,6 @@ impl LiveClusterCoordinator {
             })
     }
 
-    /// Only the owner can compare its live write watermark with the snapshot
-    /// and install the joint write destinations in the same critical section.
     pub(super) async fn replace_hot_mirror(
         self: &Arc<Self>,
         req: &ClusterBackfillRangeRequest,
@@ -503,8 +459,6 @@ impl LiveClusterCoordinator {
         );
         let (mut synced_sent, mut synced_lsn) = match pending {
             Some((version, addr)) if version == req.expected_catalog_version => {
-                // An earlier proposal timed out. Re-propose the same target
-                // without resetting a replica that is receiving live deltas.
                 if addr != target.grpc_addr {
                     return Err(stale());
                 }
@@ -525,14 +479,6 @@ impl LiveClusterCoordinator {
             }
         };
         if !resuming_pending {
-            // Iterative pre-cutover delta convergence (outside `range_write_lock`):
-            // while the base snapshot streamed, concurrent writes may have landed on
-            // this range. Drain the bulk of `(synced_lsn..=cur_lsn]` in up to 6
-            // unlocked rounds so the final locked cutover ships only a tiny tail
-            // (<= 64 records) and never stalls writers or discards completed snapshots.
-            // Transient stream-reconnect or peer-stall errors retry `(synced_lsn..=cur_lsn]`
-            // (target apply is strictly idempotent by LSN) instead of throwing away
-            // the completed base snapshot and triggering sawtooth re-snapshots.
             const PRE_CUTOVER_MAX_ROUNDS: usize = 6;
             const PRE_CUTOVER_CONVERGENCE_LAG: u64 = 64;
             const PRE_CUTOVER_MAX_TRANSIENT_RETRIES: usize = 3;
@@ -640,8 +586,6 @@ impl LiveClusterCoordinator {
                 }
             }
         }
-        // Keep the per-range transfer guard through the reply. The leader
-        // serializes placement commits, so another range need not wait here.
         #[cfg(test)]
         if !matches!(
             self.sim_arrive(super::deterministic_sim::Point::BeforeCutover),
@@ -667,13 +611,6 @@ impl LiveClusterCoordinator {
                     let mut extra_records = 0u64;
                     let mut rxs = Vec::new();
                     if !resuming_pending && cur_lsn > synced_lsn {
-                        // Concurrent live writes landed on this owner while the base
-                        // snapshot and pre-cutover rounds streamed to `target`. Ship
-                        // the exact contiguous WAL tail `(synced_lsn..=cur_lsn]` onto
-                        // `target`'s ordered FIFO shipper channel while holding `lock`,
-                        // and install `state.pending` atomically so `cur_lsn + 1` enters
-                        // the exact same FIFO channel strictly behind the delta with
-                        // zero gaps and zero livelock.
                         let Some(delta_batches) = self.recovery_wal.lock().delta_after(
                             &req.collection,
                             req.range_id,
@@ -901,7 +838,6 @@ mod tests {
         let old = range(3, &["b", "c"]);
         let version = old.version().value();
         let mut state = RangeWriteState::default();
-        // A write to the old quorum advanced LSN after the snapshot was taken.
         assert!(state.fence_handoff(version, 0, 60, 61).is_err());
         assert!(state.targets(&coord, &old, CommitPolicy::Quorum).is_ok());
         state.fence_handoff(version, 0, 61, 61).unwrap();
@@ -1006,7 +942,6 @@ mod tests {
                 .write()
                 .apply_update(wire.to_range_ownership().unwrap())
                 .unwrap();
-            // A retry has already installed the snapshot and joint-write barrier.
             let addr = coord.peer_info("c").unwrap().grpc_addr;
             coord.range_write_lock(name, 1).lock().pending = Some((wire.catalog_version, addr));
             ClusterBackfillRangeRequest {
@@ -1020,7 +955,6 @@ mod tests {
         let first = retry("events");
         let second = retry("orders");
         let mut cx = Context::from_waker(Waker::noop());
-        // This supervisor has no leader. Leave the first proposal pending.
         let mut stalled = std::pin::pin!(coord.replace_hot_mirror(&first));
         assert!(stalled.as_mut().poll(&mut cx).is_pending());
 
@@ -1226,8 +1160,6 @@ mod tests {
         assert!(next_mirror_move(&catalog, &peers, None, &attempted, &domains).is_some());
     }
 
-    /// Reference contiguity & promotion oracle for `B-33b` backfill cutover
-    /// (`IMPLEMENTATION.md` §M-18).
     struct B33bBackfillOracle;
 
     impl B33bBackfillOracle {
@@ -1286,9 +1218,6 @@ mod tests {
         }
     }
 
-    /// Execute one deterministic 2-actor (`Backfill` = actor 0, `Writer` = actor 1)
-    /// `B-33b` backfill cutover protocol driven by `ChannelSimController` against
-    /// real `RecoveryWal`, real `RangeWriteState`, and real `ShardOwnershipCatalog`.
     fn run_b33b_two_actor_cutover(
         ctrl: &mut super::deterministic_sim::ChannelSimController,
         drive: impl FnOnce(&mut super::deterministic_sim::ChannelSimController) -> Result<(), String>,
@@ -1316,7 +1245,6 @@ mod tests {
         let a_backfill = ctrl.actor(0);
         let a_writer = ctrl.actor(1);
 
-        // Helper closure to record a write into real `RecoveryWal` and advance LSN.
         let append_source_writes = move |coord: &Arc<LiveClusterCoordinator>,
                                          cur: &Arc<AtomicU64>,
                                          rlock: &Arc<Mutex<RangeWriteState>>,
@@ -1330,11 +1258,7 @@ mod tests {
                 batch.push(make_b33b_change_record(epoch, term, base + offset));
             }
             let _ = coord.encode_for_mirrors(&batch, batch.len());
-            // Publish the updated range LSN strictly AFTER RecoveryWal retention
-            // (matching real owner WAL-before-watermark ordering).
             cur.store(base + count, Ordering::Release);
-            // If `state.pending` is installed, real `RangeWriteState::targets`
-            // MUST include the joining mirror and raise quorum threshold by 1!
             let cur_range = coord
                 .catalog
                 .read()
@@ -1353,8 +1277,6 @@ mod tests {
             }
         };
 
-        // Actor 0: Backfill coordinator running unlocked convergence -> locked
-        // cutover (installing `state.pending`) -> promotion.
         let c0 = Arc::clone(&coord);
         let lsn0 = Arc::clone(&current_lsn);
         let rlock0 = Arc::clone(&range_lock);
@@ -1364,7 +1286,6 @@ mod tests {
         let initial_range0 = initial_range.clone();
         let h0 = std::thread::spawn(move || -> Result<(), String> {
             let mut synced_lsn = base_lsn;
-            // Unlocked pre-cutover convergence round (mirrors mirror_rebalance.rs:496).
             let _ = a_backfill.arrive(Point::ProofReady)?;
             let cur_lsn = lsn0.load(Ordering::Acquire);
             if cur_lsn > synced_lsn {
@@ -1391,10 +1312,8 @@ mod tests {
                 }
             }
 
-            // Lock-free cut point immediately before acquiring `range_write_lock`.
             let _ = a_backfill.arrive(Point::BeforeCutover)?;
 
-            // Locked cutover (mirrors mirror_rebalance.rs:573-632):
             let cutover_ok = {
                 let mut state = rlock0.lock();
                 let cur_lsn = lsn0.load(Ordering::Acquire);
@@ -1434,7 +1353,6 @@ mod tests {
             };
 
             if cutover_ok {
-                // Lock-free boundary strictly AFTER `state.pending` installation!
                 let _ = a_backfill.arrive(Point::PendingInstalled)?;
                 prom0.store(true, Ordering::Release);
             }
@@ -1442,10 +1360,6 @@ mod tests {
             Ok(())
         });
 
-        // Actor 1: Concurrent writer advancing source across 3 controlled phases:
-        // (1) during unlocked convergence (70 rows > 64 lag),
-        // (2) between convergence & locked cutover (5 rows),
-        // (3) immediately after `state.pending` installation (2 rows).
         let c1 = Arc::clone(&coord);
         let lsn1 = Arc::clone(&current_lsn);
         let rlock1 = Arc::clone(&range_lock);
@@ -1488,24 +1402,16 @@ mod tests {
             "base=10,conv=70,tail=5,post=2",
         ));
         let (delivered, promoted, final_lsn) = run_b33b_two_actor_cutover(&mut ctrl, |c| {
-            // Phase 1: Writer advances 70 rows (11..=80); waiting for Actor 1 to
-            // park at `(1, BeforeRemember, 1)` guarantees `append(70)` finished
-            // before Backfill runs unlocked convergence.
             c.expect_and_decide(Step::new(1, Point::BeforeRemember, 0), Decision::Continue)?;
             c.wait_for_parked(Step::new(1, Point::BeforeRemember, 1))?;
             c.expect_and_decide(Step::new(0, Point::ProofReady, 0), Decision::Continue)?;
             c.wait_for_parked(Step::new(0, Point::BeforeCutover, 0))?;
-            // Phase 2: Writer advances 5 more rows (81..=85) BEFORE locked cutover.
             c.expect_and_decide(Step::new(1, Point::BeforeRemember, 1), Decision::Continue)?;
             c.wait_for_parked(Step::new(1, Point::BeforeRemember, 2))?;
-            // Phase 3: Backfill runs locked cutover (81..=85) and installs `state.pending`.
             c.expect_and_decide(Step::new(0, Point::BeforeCutover, 0), Decision::Continue)?;
             c.wait_for_parked(Step::new(0, Point::PendingInstalled, 0))?;
-            // Phase 4: Backfill parked at PendingInstalled -> Writer executes
-            // post-pending writes (86..=87) via real joint `RangeWriteState::targets`.
             c.expect_and_decide(Step::new(1, Point::BeforeRemember, 2), Decision::Continue)?;
             c.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))?;
-            // Drain completion barriers deterministically.
             c.expect_and_decide(Step::new(0, Point::PendingInstalled, 0), Decision::Continue)?;
             c.expect_and_decide(Step::new(1, Point::BeforeVisibility, 0), Decision::Continue)?;
             c.expect_and_decide(Step::new(0, Point::BeforeVisibility, 0), Decision::Continue)?;
@@ -1518,7 +1424,6 @@ mod tests {
         B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false)
             .expect("B-33b oracle must hold across convergence + cutover + post-pending write");
 
-        // Authoritative replay of the exact recorded trace MUST produce identical result.
         let trace = ctrl.trace("b33b_scripted_ok");
         let mut replay_ctrl = ChannelSimController::new(trace.config.clone());
         let (rep_delivered, rep_promoted, rep_final) =
@@ -1541,10 +1446,6 @@ mod tests {
                 "2-actor-8-steps",
             ));
             let (delivered, promoted, final_lsn) = run_b33b_two_actor_cutover(&mut ctrl, |c| {
-                // Both actors have 4 controlled boundaries each (including final
-                // BeforeVisibility completion barrier). Requiring `min_parked`
-                // equal to remaining live actors guarantees the prior actor's
-                // critical section completed before the next actor is scheduled!
                 let mut rem = [4usize, 4usize];
                 for _ in 0..8 {
                     let live = usize::from(rem[0] > 0) + usize::from(rem[1] > 0);
@@ -1555,8 +1456,6 @@ mod tests {
             })
             .unwrap_or_else(|err| panic!("seed {seed} failed: {err}"));
 
-            // Under every single legal interleaving, the target MUST receive the
-            // exact contiguous range 11..=87 with zero gaps and zero drops!
             assert!(promoted, "seed {seed}: clean cutover must promote");
             assert_eq!(final_lsn, 87);
             B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false).unwrap_or_else(
@@ -1582,8 +1481,6 @@ mod tests {
             .apply_update(initial_range.clone())
             .expect("install range");
 
-        // 1. Truncated RecoveryWal history: only retain LSNs 15..=20 while
-        //    base snapshot ended at LSN 10 -> missing gap 11..=14!
         let partial: Vec<ChangeRecord> = (15..=20)
             .map(|lsn| make_b33b_change_record(epoch, term, lsn))
             .collect();
@@ -1599,7 +1496,6 @@ mod tests {
         B33bBackfillOracle::verify(10, 20, &[], false, true)
             .expect("explicit reset/retry without promotion satisfies oracle");
 
-        // 2. Changed owner / bumped epoch before locked cutover MUST refuse promotion.
         let transferred =
             initial_range.transfer_to(node_identity_for_id("b"), [node_identity_for_id("a")]);
         coord
@@ -1620,8 +1516,6 @@ mod tests {
         B33bBackfillOracle::verify(10, 20, &[], false, true)
             .expect("owner change abort without promotion satisfies oracle");
 
-        // 3. NEGATIVE CONTROL: deliberately skip tail record lsn=13 in a broken
-        //    test double that still promotes -> oracle MUST trip on exact gap!
         let broken_tail: Vec<u64> = (11..=20).filter(|&lsn| lsn != 13).collect();
         let err = B33bBackfillOracle::verify(10, 20, &broken_tail, true, false)
             .expect_err("negative control: skipped tail record lsn=13 MUST trip B-33b oracle");
@@ -1633,7 +1527,6 @@ mod tests {
 
     #[tokio::test]
     async fn await_all_mirror_batches_detects_earlier_batch_failure_and_distinguishes_fencing() {
-        // 1. All accepted -> Accepted.
         let (tx1, rx1) = tokio::sync::oneshot::channel();
         let (tx2, rx2) = tokio::sync::oneshot::channel();
         let _ = tx1.send(MirrorShipOutcome::Accepted);
@@ -1643,7 +1536,6 @@ mod tests {
             DeltaBatchAwait::Accepted
         );
 
-        // 2. Earlier batch transiently fails even though later batch succeeds -> Transient (not silently dropped!).
         let (tx1, rx1) = tokio::sync::oneshot::channel();
         let (tx2, rx2) = tokio::sync::oneshot::channel();
         let _ = tx1.send(MirrorShipOutcome::Failed("peer stream reset".into()));
@@ -1653,7 +1545,6 @@ mod tests {
             DeltaBatchAwait::Transient("peer stream reset".into())
         );
 
-        // 3. Hard fence must surface as Fenced so caller aborts immediately without retry.
         let (tx1, rx1) = tokio::sync::oneshot::channel();
         let (tx2, rx2) = tokio::sync::oneshot::channel();
         let _ = tx1.send(MirrorShipOutcome::Accepted);

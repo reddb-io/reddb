@@ -1,5 +1,3 @@
-//! Masks on graphs and on the other models that do not store rows.
-
 use super::tests::{as_user, seen, setup_auth_runtime, MASKED, RAW};
 use crate::auth::store::AuthStore;
 use crate::auth::Role;
@@ -21,8 +19,6 @@ fn ok(runtime: &RedDBRuntime, name: &str, statement: &str) -> String {
     run(runtime, name, statement).unwrap_or_else(|error| panic!("{name} {statement}: {error}"))
 }
 
-/// A masked `email` on two nodes and on the edge between them. `trusted` may
-/// read it, `writer` may not.
 fn setup() -> (RedDBRuntime, Arc<AuthStore>) {
     let (runtime, auth) = setup_auth_runtime();
     auth.create_user("trusted", "trusted-pw", Role::Write)
@@ -36,7 +32,6 @@ fn setup() -> (RedDBRuntime, Arc<AuthStore>) {
         "CREATE TABLE hosts (id INT PRIMARY KEY, name TEXT)",
         "INSERT INTO hosts (id, name) VALUES (1, 'Ana')",
         "GRANT UNMASK (email) ON TABLE net TO trusted",
-        // After the first grant, a user without any loses the rights of the role.
         "GRANT UNMASK (name) ON TABLE hosts TO writer",
     ] {
         ok(&runtime, "admin", statement);
@@ -72,7 +67,6 @@ fn a_graph_read_shows_the_mask() {
             assert!(shown.contains(RAW), "{reader} {statement}: {shown}");
         }
     }
-    // This join returns only the fields of the table.
     for columns in ["*", "h.name, m.email"] {
         let join = format!("SELECT {columns} FROM hosts h JOIN GRAPH (m) ON h.name = m.name");
         let row = ok(&runtime, "writer", &join);
@@ -80,7 +74,6 @@ fn a_graph_read_shows_the_mask() {
     }
 }
 
-/// A right guess must look like a wrong one.
 #[test]
 fn a_graph_condition_does_not_test_a_masked_value() {
     let (runtime, _auth) = setup();
@@ -117,7 +110,6 @@ fn a_graph_condition_does_not_test_a_masked_value() {
 fn a_row_policy_still_tests_the_stored_value() {
     let (runtime, _auth) = setup();
     for statement in [
-        // `ON NODES OF net` lets SELECT read nothing.
         "CREATE POLICY own ON net USING (email = 'alice@example.com')",
         "ALTER TABLE net ENABLE ROW LEVEL SECURITY",
     ] {
@@ -140,7 +132,6 @@ fn a_row_policy_still_tests_the_stored_value() {
     }
 }
 
-/// Reads outside SQL return the stored entity.
 #[test]
 fn a_scan_and_a_single_read_show_the_mask() {
     let (runtime, _auth) = setup();
@@ -201,7 +192,6 @@ fn a_masked_label_is_hidden_and_cannot_be_looked_up() {
     run(&runtime, "writer", lookup).expect_err("a guess of the label");
 }
 
-/// Both searches, with the ends given by number and every row in memory.
 #[test]
 fn a_shortest_path_shows_the_mask() {
     let (runtime, _auth) = setup_auth_runtime();
@@ -238,13 +228,11 @@ fn a_shortest_path_shows_the_mask() {
         let hidden = path("writer", Role::Write, algorithm, "");
         assert!(hidden.contains(r#""path_found":true"#), "{hidden}");
         let shown = path("admin", Role::Admin, algorithm, "");
-        // The answer shows a node type without its punctuation.
         for secret in [RAW, "zoe@example.org", "kind", "link@example.com", "7.5"] {
             assert!(!hidden.contains(secret), "{algorithm} {secret}: {hidden}");
             assert!(shown.contains(secret), "{algorithm} {secret}: {shown}");
         }
 
-        // A right guess of the edge label must look like a wrong one.
         let guess = |name, role, label: &str| {
             let filter = format!(r#","edge_labels":["{label}"]"#);
             path(name, role, algorithm, &filter)
@@ -254,7 +242,6 @@ fn a_shortest_path_shows_the_mask() {
             guess("writer", Role::Write, "nothing@example.com"),
             "{algorithm}"
         );
-        // The label that the caller sees does work.
         let seen = guess("writer", Role::Write, "l***@example.com");
         assert!(seen.contains(r#""path_found":true"#), "{algorithm}: {seen}");
         assert_ne!(
@@ -300,14 +287,12 @@ fn a_filter_on_labels_compares_what_the_caller_sees() {
         let nodes: usize = found.components.iter().map(|one| one.nodes.len()).sum();
         (nodes, found.count)
     };
-    // (filter, nodes and components for the administrator, the same for the writer)
     for (text, admin, writer) in [(RAW, 1, 0), (MASKED, 0, 1), ("nobody", 0, 0)] {
         for projection in [
             RuntimeGraphProjection {
                 node_labels: list(text),
                 ..Default::default()
             },
-            // Without a type of its own a node repeats its label there.
             RuntimeGraphProjection {
                 node_types: list(text),
                 ..Default::default()
@@ -316,7 +301,6 @@ fn a_filter_on_labels_compares_what_the_caller_sees() {
             assert_eq!(nodes("admin", projection.clone()), (admin, admin), "{text}");
             assert_eq!(nodes("writer", projection), (writer, writer), "{text}");
         }
-        // An edge that passes the filter joins the two nodes.
         let edges = RuntimeGraphProjection {
             edge_labels: list(text),
             ..Default::default()
@@ -337,7 +321,6 @@ fn listings_leave_out_masked_labels_and_metrics() {
         "ALTER TABLE net ADD COLUMN label TEXT MASKED WITH EMAIL",
         "CREATE TIMESERIES points RETENTION 700 d",
         "INSERT INTO points (metric, value, timestamp) VALUES ('alice@example.com', 1.5, 100)",
-        // Without quotes this name is a keyword.
         "ALTER TABLE points ADD COLUMN \"metric\" TEXT MASKED WITH EMAIL",
     ] {
         ok(&runtime, "admin", statement);
@@ -351,7 +334,6 @@ fn listings_leave_out_masked_labels_and_metrics() {
             ok(&runtime, "admin", statement).contains(RAW),
             "{statement}"
         );
-        // Without a tenant only an administrator reads these listings.
         let listed = as_user("writer", Role::Write, || {
             crate::runtime::impl_core::set_current_tenant("a".to_string());
             let listed = runtime.execute_query(statement);

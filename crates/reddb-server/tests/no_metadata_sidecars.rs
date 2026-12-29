@@ -1,4 +1,3 @@
-//! Database metadata belongs to the database's own recovery boundary.
 use reddb_server::api::DurabilityMode;
 use reddb_server::storage::engine::pager_warmup::warmup_manifest_path;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
@@ -28,9 +27,6 @@ fn assert_database_state_files_only(root: &Path) {
         } else {
             let name = entry.file_name();
             let name = name.to_str().expect("file name");
-            // Security audit output is diagnostic evidence, not a recovery
-            // sidecar. Preserve the independent security evidence sink.
-            // The warmup file only names pages to read early on the next open.
             assert!(
                 name == "data.rdb"
                     || Some(entry.file_name().as_os_str())
@@ -342,8 +338,6 @@ fn queue_dedup_and_capacity_recover_after_acknowledged_process_exit() {
         runtime
             .execute_query("QUEUE PUSH jobs 'kept' DEDUP 'surviving-key'")
             .expect("ACK releases capacity");
-        // Do not run destructors or a shutdown checkpoint: recover the WAL
-        // overlay over previously published capacity/dedup index roots.
         std::process::exit(0);
     }
     for bounded in [false, true] {
@@ -474,7 +468,6 @@ fn acknowledged_metadata_survives_process_exit_without_checkpoint() {
         runtime
             .execute_query("INSERT INTO durable_docs DOCUMENT VALUES ({\"id\":7})")
             .expect("acknowledged DML");
-        // Deliberately bypass Drop and all shutdown checkpoints.
         std::process::exit(0);
     }
     let directory = tempfile::tempdir().expect("fixture");
@@ -531,7 +524,6 @@ fn legacy_metadata_is_imported_before_its_sidecars_are_removed() {
         runtime.checkpoint().expect("checkpoint");
         runtime.db().physical_metadata().expect("metadata")
     };
-    // Build the pre-migration representation: native data, external contracts.
     {
         let store = UnifiedStore::open_with_config(
             &path,
@@ -778,7 +770,6 @@ fn a_missing_stale_or_foreign_warmup_file_does_not_change_what_a_database_return
         }
         let rt = open("small");
         assert_eq!(sum(&rt), expected);
-        // The stale list is older than these pages on the next pass.
         rt.execute_query("UPDATE warm SET note = 'changed' WHERE id < 10")
             .expect("update");
         rt.checkpoint().expect("checkpoint");

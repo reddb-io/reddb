@@ -1,5 +1,3 @@
-//! Remote, tenant-scoped access to the existing native Blob Cache.
-//! Application namespaces never address the runtime's internal result cache.
 use super::*;
 use crate::auth::policies::{EvalContext, ResourceRef};
 use crate::presentation::cache::{
@@ -137,7 +135,6 @@ impl RedDBServer {
         let cache = self.runtime.result_blob_cache();
         let result = match operation {
             "put" => {
-                // Bound base64 before decoding or allocating the raw payload.
                 if request.body.len() > VALUE_BYTES_MAX * 2 {
                     return Err(json_error(413, "cache request is too large"));
                 }
@@ -283,8 +280,6 @@ impl RedDBServer {
                     .query
                     .get("prefix")
                     .ok_or_else(|| json_error(400, "prefix is required"))?;
-                // The transport keeps query values encoded; decode exactly once,
-                // including form-style spaces, before matching literal key bytes.
                 let prefix = percent_decode_path_segment(&prefix.replace('+', " "))
                     .map_err(|_| json_error(400, "invalid cache prefix encoding"))?;
                 validate_cache_text(&prefix, KEY_BYTES_MAX, true)?;
@@ -380,8 +375,6 @@ impl RedDBServer {
                 }
             }
         }
-        // A length-delimited tenant prefix distinguishes platform scope, empty
-        // tenant IDs and caller-controlled namespaces, including separator bytes.
         Ok(match tenant {
             Some(tenant) => format!("http-cache:t{}:{tenant}:{namespace}", tenant.len()),
             None => format!("http-cache:p:{namespace}"),
@@ -468,7 +461,6 @@ mod tests {
         if let Some(token) = token {
             headers.insert("authorization".into(), format!("Bearer {token}"));
         }
-        // Caller-controlled tenant headers cannot select another cache partition.
         headers.insert("x-reddb-tenant".into(), "foreign".into());
         let query = prefix
             .map(|prefix| BTreeMap::from([("prefix".into(), prefix.into())]))
@@ -561,8 +553,6 @@ mod tests {
             None
         ))["value"]
             .is_null());
-        // The authoritative GET removed the expired L2 metadata, but the
-        // no-false-negative Bloom synopsis cannot clear its insertion bits.
         assert_eq!(
             value(request(
                 &server,
@@ -1036,10 +1026,8 @@ mod tests {
             4
         );
 
-        // Wait for `k_expiring` to expire so it exercises expired -> miss conversion in mget.
         std::thread::sleep(Duration::from_millis(15));
 
-        // 1. All-miss batch + Content-Type & Cache-Control header parity.
         let miss_resp = request(
             &server,
             "POST",
@@ -1066,8 +1054,6 @@ mod tests {
             assert_eq!(miss_entries[idx]["stale"], false);
         }
 
-        // 2. Mixed batch with exact order, duplicate hits & misses, escaped/Unicode keys,
-        //    binary payload, empty payload, and expired key.
         let query_keys = vec![
             escaped_key,
             "k_bin",
@@ -1087,13 +1073,11 @@ mod tests {
             .iter()
             .any(|(name, v)| *name == "Cache-Control" && v == "no-store"));
 
-        // Verify compact JSON keys are in canonical BTreeMap order by re-serializing via crate::json!
         let raw_body = String::from_utf8(resp.body.to_vec()).expect("utf8 json");
         let parsed = value(resp);
         let entries = parsed["entries"].as_array().expect("mixed entries");
         assert_eq!(entries.len(), query_keys.len());
 
-        // Entry 0 & 6: escaped/Unicode key hit with TTL & version.
         for idx in [0, 6] {
             assert_eq!(entries[idx]["key"], escaped_key);
             assert_eq!(
@@ -1108,10 +1092,8 @@ mod tests {
                 .as_i64()
                 .is_some_and(|ttl| (0..=600_000).contains(&ttl)));
         }
-        // Entry 0 and Entry 6 must share the same batch logical timestamp (identical ttl_ms).
         assert_eq!(entries[0]["ttl_ms"], entries[6]["ttl_ms"]);
 
-        // Entry 1 & 3: duplicate binary payload hits.
         for idx in [1, 3] {
             assert_eq!(entries[idx]["key"], "k_bin");
             assert_eq!(
@@ -1125,7 +1107,6 @@ mod tests {
             assert_eq!(entries[idx]["stale"], false);
         }
 
-        // Entry 2, 4 (expired), 7: misses.
         for (idx, expected_key) in [(2, "missing_mid"), (4, "k_expiring"), (7, "missing_mid")] {
             assert_eq!(entries[idx]["key"], expected_key);
             assert!(entries[idx]["value"].is_null());
@@ -1136,19 +1117,16 @@ mod tests {
             assert_eq!(entries[idx]["stale"], false);
         }
 
-        // Entry 5: 0-byte payload hit.
         assert_eq!(entries[5]["key"], "k_empty");
         assert_eq!(entries[5]["value"], "");
         assert_eq!(entries[5]["size_bytes"], 0);
         assert_eq!(entries[5]["stale"], false);
 
-        // Canonical JSON round-trip check via crate::json::Value (BTreeMap-sorted keys).
         let canonical = crate::serde_json::from_str::<JsonValue>(&raw_body)
             .expect("valid crate json")
             .to_string_compact();
         assert_eq!(raw_body, canonical);
 
-        // 3. Invalid key inside batch (empty or control char) fails closed with 400.
         for bad_body in [
             r#"{"keys":["k_bin",""]}"#,
             r#"{"keys":["k_bin","bad\u0000key"]}"#,
@@ -1161,7 +1139,6 @@ mod tests {
             );
         }
 
-        // 4. Single GET miss also uses direct JSON writer with exact header & JSON parity.
         let single_miss = request(&server, "GET", "/cache/ns/b101/not-here", "", None);
         assert_eq!(single_miss.status, 200);
         assert_eq!(single_miss.content_type, "application/json");

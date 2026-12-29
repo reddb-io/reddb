@@ -5,20 +5,15 @@ use crate::runtime::graph_dsl::{
 };
 use crate::runtime::rls_injection::{edge_passes_rls, node_passes_rls};
 
-/// Rows read from disk, over all collections, to prove that they are not graph
-/// rows. Enough for the system collections; more is left to the full search.
 const COVERAGE_ROWS_MAX: u64 = 1024;
 const COVERAGE_ROW_BYTES_MAX: usize = 64 * 1024;
 
-/// One collection whose graph rows were all in the in-memory indexes.
 pub(super) struct IndexedSource {
     manager: std::sync::Arc<SegmentManager>,
     backing_revision: Option<u64>,
 }
 
 impl IndexedSource {
-    /// Whether no rows moved to disk since. A checkpoint changes the revision
-    /// before it drops rows from memory.
     pub(super) fn is_current(&self, store: &UnifiedStore, collection: &str) -> bool {
         store
             .get_collection(collection)
@@ -30,10 +25,6 @@ impl IndexedSource {
     }
 }
 
-/// `None` unless the in-memory graph indexes provably hold every graph row of
-/// `collections`. The indexes never include rows on disk, and one edge there
-/// can create or shorten a path. Collection contracts prove nothing here: a
-/// table can hold graph rows, so the rows themselves are checked.
 pub(super) fn indexed_coverage(
     store: &UnifiedStore,
     collections: &[String],
@@ -70,7 +61,6 @@ pub(super) fn indexed_coverage(
         let backing_revision = match checked {
             Ok(None) => None,
             Ok(Some(Some(revision))) => Some(revision),
-            // Graph rows on disk, too many rows, or one that cannot be read here.
             Ok(Some(None)) | Err(_) => return Ok(None),
         };
         sources.push(IndexedSource {
@@ -81,8 +71,6 @@ pub(super) fn indexed_coverage(
     Ok(Some(sources))
 }
 
-/// The rows that the caller may see, reduced to a projection. Policies test the
-/// stored values; a caller with a mask reads the materialized graph instead.
 #[derive(Default)]
 pub(super) struct PathAccess {
     role: Option<crate::auth::Role>,
@@ -111,7 +99,6 @@ impl PathAccess {
         }
     }
 
-    /// A node that [`Self::node_allowed`] accepted.
     pub(super) fn node(&self, id: EntityId) -> Option<&RuntimeGraphNode> {
         self.nodes.get(&id).and_then(Option::as_ref)
     }
@@ -192,7 +179,6 @@ impl PathAccess {
                 else {
                     continue;
                 };
-                // The first visible physical copy wins even when policy denies it.
                 last_seen = Some(*id);
                 let EntityKind::GraphEdge(edge) = &entity.kind else {
                     continue;
@@ -249,8 +235,6 @@ impl PathAccess {
     }
 }
 
-/// An edge while a search runs: numbers instead of text for its two nodes, so
-/// only the edges in the answer pay for text.
 #[derive(Debug)]
 pub(super) struct NumericPathEdge {
     pub(super) source: EntityId,
@@ -268,7 +252,6 @@ pub(super) mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
-    /// Lets a test change storage after the endpoints resolved in memory.
     pub(in crate::runtime::search_graph) fn run_during_indexed_search() {
         if let Some(action) = DURING_INDEXED_SEARCH.take() {
             action();
@@ -321,7 +304,6 @@ pub(super) mod tests {
             .to_string()
     }
 
-    /// Node labels on the path from `a` to `b`, looked up by numeric ID.
     fn route(runtime: &RedDBRuntime) -> Option<Vec<String>> {
         let (a, b) = (node_id(runtime, "a"), node_id(runtime, "b"));
         route_between(runtime, &a, &b).expect("path query")
@@ -364,7 +346,6 @@ pub(super) mod tests {
             .has_backing()
     }
 
-    /// `n0 -> n1` on disk, then `a -> n0` and `n1 -> b` in memory.
     fn bridge_through_disk(path: &std::path::Path, memory_collection: &str) -> RedDBRuntime {
         let runtime = open_paged(path);
         execute(&runtime, "CREATE GRAPH disk");
@@ -437,7 +418,6 @@ pub(super) mod tests {
         }
     }
 
-    /// Whether the search for `a` to `b` got past the coverage check.
     fn uses_indexes(runtime: &RedDBRuntime, expected: &[&str]) -> bool {
         DURING_INDEXED_SEARCH.set(Some(Box::new(|| {})));
         assert_eq!(route(runtime).expect("path"), expected);
@@ -577,7 +557,6 @@ pub(super) mod tests {
         assert_eq!(as_user("no_disk", &a).unwrap().unwrap(), memory_only);
         assert!(as_user("no_disk", &n0).is_err(), "hidden endpoint");
 
-        // A row policy on the paged collection has the same effect.
         for query in [
             "CREATE POLICY nodes ON NODES OF disk USING (label != 'n1')",
             "CREATE POLICY edges ON EDGES OF disk USING (true)",
@@ -621,7 +600,6 @@ pub(super) mod tests {
                 .expect("insert edge");
         };
 
-        // Hub spokes at node 0 + diamond 0 -> {1, 2} -> 3 + chain 3 -> 4 -> 5.
         for spoke in 6..40usize {
             add_edge(0, spoke, "SPOKE", spoke as f32 * 0.25);
         }
@@ -709,7 +687,6 @@ pub(super) mod tests {
             assert_eq!(idx_edges, mat_edges);
         }
 
-        // Tight function budget still rejects cleanly.
         {
             let _budget = function_budget::Scope::enter(2, 10_000).expect("budget");
             let err = runtime
@@ -727,8 +704,6 @@ pub(super) mod tests {
             );
         }
 
-        // Real RLS policy denying one branch of the diamond (`n1`) forces both
-        // indexed and materialized paths onto `0 -> 2 -> 3 -> 4 -> 5` identically.
         for query in [
             "CREATE POLICY nodes ON NODES OF links USING (label != 'n1')",
             "CREATE POLICY edges ON EDGES OF links USING (true)",

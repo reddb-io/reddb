@@ -1,9 +1,3 @@
-//! Scheduled backups: which ones run, and which old ones are removed.
-//!
-//! `backup.enabled` turns them on. So does `RED_BACKUP_INTERVAL_SECS`, but only
-//! together with the number of backups to keep: each one is a full copy, and
-//! nobody should find a full disk because a server began to make them.
-
 use super::*;
 use crate::storage::backend::{BackendError, RemoteBackend};
 use std::path::Path;
@@ -16,13 +10,9 @@ const INTERVAL_ENV: &str = "RED_BACKUP_INTERVAL_SECS";
 const KEEP_ENV: &str = "RED_BACKUP_RETENTION_COUNT";
 const DEFAULT_INTERVAL_SECS: u64 = 3600;
 
-/// Older versions stored these two in every new database, and neither had an
-/// effect. While the second is there, a stored 24 is not a wish of the user, and
-/// nothing may be removed because of it. It goes when the user sets a number.
 const OLD_DEFAULT_KEEP: u64 = 24;
 const OLD_DEFAULT_MARK: &str = "backup.upload";
 
-/// A whole number of at least 1, in every form that a setting can have.
 fn count(value: &Value) -> Option<u64> {
     match value {
         Value::Integer(n) => u64::try_from(*n).ok(),
@@ -54,13 +44,10 @@ fn from_env(name: &str) -> Result<Option<u64>, String> {
     }
 }
 
-/// What `red.config` says.
 #[derive(Debug, Default, Clone)]
 struct Stored {
     enabled: bool,
     interval_secs: Option<u64>,
-    /// An interval that `SET CONFIG` of an older version stored. It had no
-    /// effect: only a signed integer had, the form of every other way to write.
     unused_interval_secs: Option<u64>,
     keep: Option<u64>,
 }
@@ -68,10 +55,8 @@ struct Stored {
 #[derive(Debug, PartialEq)]
 struct Plan {
     on: bool,
-    /// The environment turns the backups on and says how often.
     by_env: bool,
     interval_secs: u64,
-    /// How many scheduled backups stay. `None`: all of them.
     keep: Option<u64>,
     problems: Vec<String>,
 }
@@ -82,7 +67,6 @@ fn plan(
     stored: Stored,
 ) -> Plan {
     let mut problems = Vec::new();
-    // With a wrong number nothing is removed, whatever is stored.
     let keep = match env_keep {
         Ok(keep) => keep.or(stored.keep),
         Err(problem) => {
@@ -101,8 +85,6 @@ fn plan(
              a full copy, so set {KEEP_ENV} too"
         ));
     }
-    // An upgrade must not begin to make more copies than before if nothing
-    // removes them.
     let unused = stored.unused_interval_secs;
     let begins = unused.filter(|secs| *secs >= DEFAULT_INTERVAL_SECS || keep.is_some());
     if let (Some(secs), None, true, false) = (unused, begins, stored.enabled, by_env) {
@@ -151,7 +133,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// Why this setup can't make an online backup.
     pub(super) fn online_backup_problem(&self) -> Option<String> {
         let db = self.inner.db.snapshot();
         if let Some(problem) = db
@@ -165,19 +146,12 @@ impl RedDBRuntime {
         if db.path().is_none() {
             return Some("an in-memory database has no file to upload".into());
         }
-        // This transport archives only the main file. Paged stores need
-        // metadata sidecars even when opened with embedded options, and
-        // operational stores also own manifest/collection/index files in
-        // .ops. Reporting success here would publish an unrestorable snapshot.
-        // A checkpoint-consistent physical bundle is required before this
-        // online path can support operational-directory packaging.
         if !self.inner.embedded_single_file || db.is_paged() {
             return Some("online backup of paged or operational-directory stores requires a checkpoint-consistent physical bundle; use a fenced offline backup of the complete store layout".into());
         }
         None
     }
 
-    /// Why the environment can't turn scheduled backups on here.
     fn scheduled_backup_problem(&self) -> Option<String> {
         let db = self.inner.db.snapshot();
         if db.options().read_only {
@@ -190,8 +164,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Start, change or stop the scheduled backups as the environment and
-    /// `red.config` say now.
     pub(crate) fn apply_backup_schedule(&self) {
         let plan = self.backup_plan();
         let scheduler = &self.inner.backup_scheduler;
@@ -203,7 +175,6 @@ impl RedDBRuntime {
             return;
         }
         scheduler.set_interval(plan.interval_secs);
-        // The thread must not keep a closed database open.
         let (for_age, for_backup) = (Arc::downgrade(&self.inner), Arc::downgrade(&self.inner));
         let runtime = |inner: &std::sync::Weak<RuntimeInner>| {
             inner.upgrade().map(|inner| RedDBRuntime {
@@ -217,8 +188,6 @@ impl RedDBRuntime {
         );
     }
 
-    /// Say in the log which scheduled backups run. Not a part of
-    /// [`Self::apply_backup_schedule`]: a server starts its log later.
     pub(crate) fn log_backup_schedule(&self) {
         let plan = self.backup_plan();
         for problem in &plan.problems {
@@ -245,7 +214,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Refuse a value that can't work, or one that the environment overrides.
     pub(crate) fn check_backup_setting(&self, key: &str, value: &Value) -> RedDBResult<()> {
         let refuse = |why: String| Err(RedDBError::Query(format!("`{key}` {why}")));
         let env = match key {
@@ -268,7 +236,6 @@ impl RedDBRuntime {
         if !value.is_null() && count(value).is_none() {
             return refuse("must be a whole number of at least 1".into());
         }
-        // The interval of the environment counts only if it turns the backups on.
         let decides = key == KEEP || self.backup_plan().by_env;
         match from_env(env) {
             Ok(Some(set)) if decides && count(value) != Some(set) => refuse(format!(
@@ -278,8 +245,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// After settings were written: apply them if one belongs to the schedule.
-    /// Returns what the caller should know about them.
     pub(crate) fn backup_settings_written<'a>(
         &self,
         keys: impl Iterator<Item = &'a str>,
@@ -294,8 +259,6 @@ impl RedDBRuntime {
         if !schedule {
             return None;
         }
-        // `SET CONFIG` stores a form that older versions ignored. The user is here
-        // and sees the answer, so this one counts, also after the next start.
         let unused = self.stored_backup_settings().unused_interval_secs;
         if let Some(secs) = unused.filter(|_| interval) {
             let secs = crate::serde_json::Value::Integer(i64::try_from(secs).unwrap_or(i64::MAX));
@@ -306,7 +269,6 @@ impl RedDBRuntime {
                 );
             }
         }
-        // Both together come from an export of an old database.
         if keep && !mark {
             let marked = matches!(
                 self.inner
@@ -344,9 +306,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// Where backups store the log. Older versions wrote `wal/` into every new
-    /// database, so their log went to the folder where the server was started, or
-    /// to the top of the bucket, and no restore found it. It counts as not set.
     pub(super) fn wal_archive_prefix(&self) -> String {
         let db = self.inner.db.snapshot();
         let default = db.options().default_wal_archive_prefix();
@@ -358,9 +317,7 @@ impl RedDBRuntime {
         }
     }
 
-    /// How old the newest backup in the store is, whoever made it.
     fn newest_backup_age(&self) -> Option<Duration> {
-        // Without a store, or if it doesn't answer, wait a whole interval.
         let unknown = Some(Duration::ZERO);
         let db = self.inner.db.snapshot();
         let Some(backend) = &db.remote_backend else {
@@ -423,12 +380,6 @@ impl RedDBRuntime {
     }
 }
 
-/// Remove the oldest scheduled backups, so that `keep` of them stay. All others
-/// stay too: those made by hand, those of another timeline, and those that
-/// archived WAL segments build on, because restore points need them.
-///
-/// `new` is the ID and time of the backup that was just made. Nothing is removed
-/// unless it can be read back whole.
 fn remove_old_backups(
     backend: &dyn RemoteBackend,
     (snapshot_prefix, wal_prefix): (&str, &str),
@@ -454,7 +405,6 @@ fn remove_old_backups(
         .find(|(_, manifest)| (manifest.snapshot_id, manifest.snapshot_time) == new)
         .cloned()
     else {
-        // The new one has the file of a backup that was made by hand.
         return Ok(0);
     };
     backups.retain(|(_, manifest)| manifest.timeline_id == new_manifest.timeline_id);
@@ -478,7 +428,6 @@ fn remove_old_backups(
     let hash = match backend.local_path(&new_key) {
         Some(path) => sha256_file_hex(&path)?,
         None => {
-            // Next to the database, because the system's temporary folder can be small.
             let folder = data_path
                 .parent()
                 .filter(|folder| !folder.as_os_str().is_empty())
@@ -495,8 +444,6 @@ fn remove_old_backups(
         )));
     }
     for (key, _) in &old {
-        // The manifest first: a snapshot that is left without one is still a
-        // restore point, and is never removed.
         backend.delete(&reddb_file::snapshot_manifest_key(key))?;
         backend.delete(key)?;
     }
@@ -547,7 +494,6 @@ mod tests {
     fn a_new_interval_counts_and_the_answer_says_that_all_copies_stay() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let store = runtime.db().store();
-        // What `SET CONFIG` of an older version stored.
         store.set_config_tree(INTERVAL, &crate::serde_json::Value::Number(300.0));
         let settings = runtime.stored_backup_settings();
         assert_eq!(settings.unused_interval_secs, Some(300), "{settings:?}");
@@ -597,7 +543,6 @@ mod tests {
         let keep = plan(Ok(Some(300)), wrong(), stored(false, Some(7)));
         assert!(!keep.on);
         assert_eq!(keep.keep, None);
-        // Backups that ran before go on, with the interval of before.
         let enabled = plan(wrong(), wrong(), stored(true, Some(7)));
         assert!(enabled.on && !enabled.by_env);
         assert_eq!((enabled.interval_secs, enabled.keep), (900, None));
@@ -682,7 +627,6 @@ mod tests {
         assert!(!runtime.backup_status().running);
     }
 
-    /// Backups at the times 1, 2, …; `true` for one that the schedule made.
     fn backups(folder: &Path, scheduled: &[bool]) -> (String, String) {
         let prefix = |name: &str| format!("{}/", folder.join(name).display());
         let snapshots = prefix("snapshots");

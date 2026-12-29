@@ -1,11 +1,3 @@
-//! Answers for health checks and metrics that never wait for a statement or a
-//! checkpoint (B-1133).
-//!
-//! The whole report needs the locks of the store. A thread of its own makes it,
-//! one at a time. A probe takes the new report if it is ready soon, otherwise
-//! the last one. What says that the server can't write is read at each probe,
-//! without a lock that a statement holds.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,25 +8,18 @@ use crate::application::native::RuntimeReadiness;
 use crate::health::{HealthReport, HealthState};
 use crate::storage::unified::devx::PhysicalAuthorityStatus;
 
-/// How long a health check waits for a new report. Debug builds are slow, and
-/// their tests look for what they have just changed.
 const HEALTH_WAIT: Duration = if cfg!(debug_assertions) {
     Duration::from_secs(20)
 } else {
     Duration::from_millis(50)
 };
-/// The same for `/metrics`, which the scraper asks for once in some seconds.
 pub(crate) const METRICS_WAIT: Duration = if cfg!(debug_assertions) {
     Duration::from_secs(20)
 } else {
     Duration::from_millis(500)
 };
 
-/// The longest checkpoint that was measured blocked the store for three minutes.
-/// After this time the server hangs, and only a restart helps.
 const BLOCKED_AFTER: Duration = Duration::from_secs(5 * 60);
-/// With less free space than this, a failed write means a full disk. The log
-/// grows by up to 16 MiB at once.
 const DISK_FULL_BELOW: u64 = 64 << 20;
 pub(crate) const DISK_FULL: &str = "disk_full";
 
@@ -42,22 +27,15 @@ type Make<T> = Box<dyn FnOnce() -> T + Send>;
 
 struct State<T> {
     last: Option<Arc<T>>,
-    /// Number of the attempt that made `last`.
     last_attempt: u64,
-    /// Attempts that began.
     begun: u64,
     running: bool,
-    /// Asked for after the running attempt began, which may miss what the
-    /// asker has just written.
     next: Option<Make<T>>,
-    /// When somebody first asked for an answer that is still not there.
     waiting_since: Option<Instant>,
 }
 
 pub(crate) struct Answer<T> {
-    /// `None`: there is no answer yet.
     pub(crate) last: Option<Arc<T>>,
-    /// How long a newer answer has been overdue.
     pub(crate) waiting: Duration,
 }
 
@@ -70,7 +48,6 @@ impl<T> State<T> {
     }
 }
 
-/// One answer, made again on request by one thread at a time.
 pub(crate) struct Kept<T> {
     state: Mutex<State<T>>,
     changed: Condvar,
@@ -93,8 +70,6 @@ impl<T> Default for Kept<T> {
 }
 
 impl<T: Send + Sync + 'static> Kept<T> {
-    /// What `make` answers if it is ready within `wait`, otherwise the last
-    /// answer.
     pub(crate) fn get(
         self: &Arc<Self>,
         wait: Duration,
@@ -127,7 +102,6 @@ impl<T: Send + Sync + 'static> Kept<T> {
     }
 
     fn run(&self, first: Make<T>) {
-        /// A panic must not leave the last answer in place for good.
         struct Ended<'a, T>(&'a Kept<T>);
         impl<T> Drop for Ended<'_, T> {
             fn drop(&mut self) {
@@ -145,8 +119,6 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 state.begun
             };
             let ended = Ended(self);
-            // `make` holds the runtime, which is gone when somebody hears of
-            // the answer: a caller may close the database next.
             let answer = Arc::new(make());
             std::mem::forget(ended);
             let mut state = self.state.lock();
@@ -168,12 +140,10 @@ impl<T: Send + Sync + 'static> Kept<T> {
     }
 }
 
-/// Everything that health and readiness checks answer with.
 #[derive(Clone)]
 pub(crate) struct ProbeStatus {
     pub(crate) health: HealthReport,
     pub(crate) readiness: RuntimeReadiness,
-    /// `None` until the first whole report since the start is ready.
     pub(crate) authority: Option<PhysicalAuthorityStatus>,
 }
 
@@ -182,28 +152,20 @@ pub(crate) struct ProbeAnswers {
     status: Arc<Kept<ProbeStatus>>,
 }
 
-/// What a probe reads by itself, because the whole report can be old.
 enum Trouble {
-    /// No report could be made for so long.
     Blocked(Duration),
-    /// A write failed, and no later one is taken. A restart reads the log again.
     WriteFailed(String),
-    /// The same on a full disk. A restart doesn't help before there is space.
     DiskFull(String),
-    /// Statements are refused before they write. They go on without a restart.
     NoRoom(String),
 }
 
 impl RedDBRuntime {
-    /// Health and readiness for a probe.
     pub(crate) fn probe_status(&self) -> ProbeStatus {
         self.probe_status_within(HEALTH_WAIT)
     }
 
     pub(crate) fn probe_status_within(&self, wait: Duration) -> ProbeStatus {
         let runtime = self.clone();
-        // The thread has no caller, so its report holds everything. Each caller
-        // gets the part that is for them.
         let answer = self.inner.probe_answers.status.get(wait, move || {
             use crate::application::ports::RuntimeNativePort;
             let health = runtime.whole_health();
@@ -246,8 +208,6 @@ impl Trouble {
 }
 
 impl ProbeStatus {
-    /// The answer of `/ready`: a server on a full disk still reads, so it is
-    /// healthy enough to go on, but not ready.
     pub(crate) fn is_ready(&self) -> bool {
         self.health.allows_serving_traffic()
             && !self
@@ -336,7 +296,6 @@ mod tests {
         });
         assert_eq!(held.last.as_deref(), Some(&1));
         began.recv_timeout(LONG).expect("the second attempt runs");
-        // Many probes meanwhile: all get the last answer, and no second thread runs.
         for n in 0..20 {
             assert_eq!(
                 kept.get(Duration::ZERO, move || 10 + n).last.as_deref(),
@@ -346,7 +305,6 @@ mod tests {
         assert!(kept.state.lock().running);
         assert_eq!(kept.state.lock().begun, 2);
         open.send(()).expect("held attempt");
-        // This one asks after the held attempt began, so it gets a newer answer.
         assert_eq!(kept.get(LONG, || 99).last.as_deref(), Some(&99));
         assert!(kept.state.lock().last_attempt >= 3);
     }
@@ -392,7 +350,6 @@ mod tests {
         Some(&found.message)
     }
 
-    /// The lock that a large statement and a checkpoint hold.
     #[test]
     fn health_answers_while_the_lock_of_the_store_is_held() {
         const SHORT: Duration = Duration::from_millis(50);
@@ -407,7 +364,6 @@ mod tests {
         for _ in 0..5 {
             let asked = Instant::now();
             let status = runtime.probe_status_within(SHORT);
-            // The goal is 100 ms. The rest is for a busy test machine.
             assert!(asked.elapsed() < Duration::from_secs(2));
             assert!(status.is_ready(), "{:?}", status.health.issues);
             assert!(status.readiness.query && status.readiness.write);
@@ -417,7 +373,6 @@ mod tests {
             "this test needs the lock that the whole report waits for"
         );
 
-        // It hangs for more than five minutes.
         let kept = &runtime.inner.probe_answers.status;
         let earlier = |minutes: u64| Instant::now().checked_sub(Duration::from_secs(minutes * 60));
         kept.state.lock().waiting_since = earlier(4);
@@ -432,8 +387,6 @@ mod tests {
         let status = runtime.probe_status_within(LONG);
         assert!(status.is_ready(), "{:?}", status.health.issues);
 
-        // A failed write is seen at once, also while the store is blocked, and
-        // stays when the whole report is new again.
         let held = store.vault_publication_lock.lock();
         store.fail_writes_for_test("bad sector, on purpose");
         let status = runtime.probe_status_within(SHORT);
@@ -511,8 +464,6 @@ mod tests {
         assert_eq!(wrong, 0, "{wrong} of {answers}: {first:?}");
     }
 
-    /// Nobody asked for a while. The next question must not find a server that
-    /// "hangs" since the last one.
     #[test]
     fn a_pause_between_two_probes_is_no_block() {
         let kept = Arc::new(Kept::default());

@@ -1,95 +1,20 @@
-//! `GrpcAskMessage` — pure builder pinning the typed gRPC `AskReply`
-//! shape (issue #407, PRD #391).
-//!
-//! Deep module: no I/O, no transport, no codegen dependency. Defines
-//! the typed gRPC message shape and a pure converter from the
-//! canonical [`super::ask_response_envelope::AskResult`] to the typed
-//! reply. The proto edit + service-impl wiring slice is deferred —
-//! pinning the shape here means the wiring slice cannot quietly drop
-//! `citations`, reorder field tags, or re-shape `validation` without
-//! the tests in this file failing first.
-//!
-//! ## Why a separate module
-//!
-//! The current gRPC `Ask` RPC (`service_impl.rs::ask`) returns a
-//! generic `PayloadReply { payload_json }` — the legacy bucketed-only
-//! shape. PRD #391's AC for #407 requires the full ASK schema as a
-//! typed gRPC message so existing gRPC clients (Go's `pgx`-style
-//! drivers, JVM `io.grpc.*`, dotnet `Grpc.Net.Client`) get field-typed
-//! deserialisation rather than a JSON blob to parse twice.
-//!
-//! Two things must stay aligned across the slice:
-//!
-//! 1. The proto field numbers are an external API — once a tag is
-//!    shipped, it cannot change without breaking compiled clients.
-//!    Pinned by [`PROTO_TAGS`] + tests.
-//! 2. Field set must match [`super::ask_response_envelope`] one-to-one
-//!    so the JSON envelope (used by JSON-RPC #406, MCP non-stream
-//!    #409, PG-wire #408) and the gRPC reply describe the same data.
-//!    Pinned by `field_set_matches_json_envelope`.
-//!
-//! ## Field tags (proto3)
-//!
-//! `AskReply` (top-level):
-//! - 1 `string answer`
-//! - 2 `string sources_flat_json`   (JSON-encoded array, same bytes as the envelope's `sources_flat`)
-//! - 3 `repeated Citation citations`
-//! - 4 `Validation validation`
-//! - 5 `string provider`
-//! - 6 `string model`
-//! - 7 `uint32 prompt_tokens`
-//! - 8 `uint32 completion_tokens`
-//! - 9 `double cost_usd`
-//! - 10 `bool cache_hit`
-//! - 11 `string mode`               ("strict" | "lenient" — effective)
-//! - 12 `uint32 retry_count`
-//! - 13 `string reasoning_json`
-//! - 14 `string exploratory_queries_json`
-//! - 15 `optional string final_query`
-//! - 16 `string final_query_params_json`
-//!
-//! `Citation`:
-//! - 1 `uint32 marker`
-//! - 2 `string urn`
-//!
-//! `Validation`:
-//! - 1 `bool ok`
-//! - 2 `repeated ValidationItem warnings`
-//! - 3 `repeated ValidationItem errors`
-//!
-//! `ValidationItem`:
-//! - 1 `string kind`     ("malformed" | "out_of_range")
-//! - 2 `string detail`
-//!
-//! `sources_flat` is carried as a single JSON string (`sources_flat_json`)
-//! rather than a `repeated SourceRow` to keep parity with the envelope
-//! shape and avoid forcing per-row payload re-encoding. Clients that
-//! want structured rows parse the JSON; the same bytes already flow on
-//! JSON-RPC #406, MCP #409, and PG-wire #408.
-//!
-//! Determinism = seed (#400) is *not* in the reply. Mirrors the JSON
-//! envelope's omission — see `ask_response_envelope` rationale.
-
 use super::ask_response_envelope::{
     AskResult, Citation as EnvCitation, Mode, SourceRow, Validation as EnvValidation,
     ValidationError, ValidationWarning,
 };
 
-/// One citation row in the typed gRPC reply.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrpcCitation {
     pub marker: u32,
     pub urn: String,
 }
 
-/// One validation item (warning or error).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrpcValidationItem {
     pub kind: String,
     pub detail: String,
 }
 
-/// Validation block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrpcValidation {
     pub ok: bool,
@@ -97,7 +22,6 @@ pub struct GrpcValidation {
     pub errors: Vec<GrpcValidationItem>,
 }
 
-/// Typed gRPC `AskReply` body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrpcAskReply {
     pub answer: String,
@@ -118,9 +42,6 @@ pub struct GrpcAskReply {
     pub final_query_params_json: String,
 }
 
-/// Proto field tags for `AskReply` — pinned constants. Editing any of
-/// these is a wire-breaking change and the tests in this module will
-/// catch it.
 pub mod proto_tags {
     pub mod ask_reply {
         pub const ANSWER: u32 = 1;
@@ -155,13 +76,6 @@ pub mod proto_tags {
     }
 }
 
-/// Build the typed gRPC reply from the canonical `AskResult`.
-///
-/// Citation ordering, `sources_flat` ordering, and field semantics
-/// match [`super::ask_response_envelope::build`] one-to-one. Running
-/// this on byte-equal input is byte-equal output (pinned by
-/// `build_is_deterministic_across_calls`) — required by the ASK
-/// determinism contract (#400).
 pub fn build(result: &AskResult) -> GrpcAskReply {
     let mut citations: Vec<GrpcCitation> = result
         .citations
@@ -223,10 +137,6 @@ fn error_item(e: &ValidationError) -> GrpcValidationItem {
 }
 
 fn sources_flat_json(rows: &[SourceRow]) -> String {
-    // Order preserved verbatim — post-RRF rank is the contract since
-    // citation `[^N]` indexes into the array, and reordering would
-    // silently break grounding. Keys alphabetised (`payload`, `urn`)
-    // to match the envelope's `BTreeMap`-backed encoder.
     let mut out = String::from("[");
     for (i, r) in rows.iter().enumerate() {
         if i > 0 {
@@ -436,7 +346,6 @@ mod tests {
             payload: "{\"k\":\"v\\\"\"}".to_string(),
         }];
         let json = build(&r).sources_flat_json;
-        // Round-trip via serde_json: must parse to a JSON array of one object.
         let parsed: crate::serde_json::Value = crate::serde_json::from_str(&json).unwrap();
         let arr = parsed.as_array().unwrap();
         assert_eq!(arr.len(), 1);
@@ -503,8 +412,6 @@ mod tests {
 
     #[test]
     fn does_not_expose_seed_or_temperature() {
-        // Compile-time pin: `GrpcAskReply` has no seed/temperature fields.
-        // Adding one would break this destructuring.
         let r = sample_result();
         let GrpcAskReply {
             answer: _,
@@ -586,9 +493,6 @@ mod tests {
 
     #[test]
     fn field_set_matches_json_envelope() {
-        // Parity check: every top-level key in the JSON envelope must
-        // map to a GrpcAskReply field. If the envelope grows, this
-        // test forces a matching GrpcAskReply field + proto tag.
         let r = sample_result();
         let envelope = crate::runtime::ai::ask_response_envelope::build(&r);
         let keys: Vec<&str> = envelope

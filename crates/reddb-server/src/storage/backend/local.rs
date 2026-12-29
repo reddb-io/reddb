@@ -1,5 +1,3 @@
-//! Local filesystem backend (default).
-
 use super::{
     AtomicRemoteBackend, BackendError, BackendObjectVersion, ConditionalDelete, ConditionalPut,
     RemoteBackend,
@@ -11,23 +9,12 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Local filesystem backend. Copies files between paths.
-/// This is the default backend -- operates entirely on local disk.
 pub struct LocalBackend;
 
 static LOCAL_UPLOAD_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// When set, every key this backend touches must resolve under this
-/// directory. Relative keys are joined onto it; absolute keys must already
-/// be inside it.
 const ROOT_ENV: &str = "REDDB_LOCAL_BACKEND_ROOT";
 
-/// Resolve a backend key to the filesystem path it names.
-///
-/// Keys are paths by design on this backend, but they arrive from backup
-/// manifests and request bodies as well as from configuration, so a key is
-/// data, not an instruction: a `..` component is refused outright, and when
-/// [`ROOT_ENV`] is set the resolved path must stay under that root.
 fn confined_path(remote_key: &str) -> Result<PathBuf, BackendError> {
     confine(
         remote_key,
@@ -67,8 +54,6 @@ fn confine(remote_key: &str, root: Option<&Path>) -> Result<PathBuf, BackendErro
     Ok(full)
 }
 
-/// [`confined_path`] rendered back to the string form the file-level
-/// helpers take.
 fn confined_key(remote_key: &str) -> Result<String, BackendError> {
     let path = confined_path(remote_key)?;
     path.to_str().map(str::to_string).ok_or_else(|| {
@@ -100,8 +85,6 @@ pub(crate) fn local_cas_lock_path_for(dest: &Path) -> PathBuf {
     lock_path_for(dest)
 }
 
-/// Fast `stat`-only stamp `(mtime, byte_len)` for a local control record,
-/// honoring the same [`confined_path`] boundary as `LocalBackend`.
 pub(crate) fn local_control_record_stamp(
     key: &str,
 ) -> Result<Option<(Option<std::time::SystemTime>, u64)>, BackendError> {
@@ -234,8 +217,6 @@ impl AtomicRemoteBackend for LocalBackend {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(BackendError::Transport(e.to_string())),
         };
-        // Control records are usually small. Stream the freshly opened file
-        // through EOF without querying its length first.
         let mut bytes = Vec::new();
         std::io::copy(&mut std::io::BufReader::new(file), &mut bytes)
             .map_err(|e| BackendError::Transport(e.to_string()))?;
@@ -355,16 +336,6 @@ impl AtomicRemoteBackend for LocalBackend {
     }
 }
 
-/// Shared network filesystem backend for serverless and multi-node deployments
-/// over NFSv3/v4, AWS EFS, GCP Filestore, Azure Files, or CephFS.
-///
-/// Unlike [`LocalBackend`], which relies on advisory `flock(2)` locks (often
-/// node-local or unsupported on `nolock` NFS mounts), `NfsBackend` coordinates
-/// compare-and-swap mutations (`upload_conditional` / `delete_conditional`)
-/// with POSIX `O_CREAT | O_EXCL` (`OpenOptions::create_new(true)`) lockfiles —
-/// atomic across NFS clients per RFC 1813/7530 — plus bounded stale-lock
-/// reaping and globally unique per-process upload temp suffixes so PID-1
-/// containers sharing one NFS mount never collide.
 pub struct NfsBackend;
 
 static NFS_UPLOAD_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -474,8 +445,6 @@ impl RemoteBackend for NfsBackend {
         offset: u64,
         length: usize,
     ) -> Result<Option<Vec<u8>>, BackendError> {
-        // Fresh File::open triggers NFS close-to-open cache revalidation before
-        // seeking directly to the requested hydration window.
         LocalBackend.download_range(remote_key, offset, length)
     }
 
@@ -709,24 +678,20 @@ mod tests {
             .upload_conditional(&src, remote.to_str().unwrap(), ConditionalPut::IfAbsent)
             .unwrap();
         assert!(v1.token.contains("sha256:"));
-        // Lockfile must be cleaned up immediately on release.
         assert!(!nfs_lock_path_for(&remote).exists());
 
-        // Range read returns exact slice without rewriting or downloading whole object.
         let slice = backend
             .download_range(remote.to_str().unwrap(), 10, 6)
             .unwrap()
             .expect("slice present");
         assert_eq!(slice, b"abcdef");
 
-        // Second IfAbsent fails cleanly with PreconditionFailed.
         let err = backend
             .upload_conditional(&src, remote.to_str().unwrap(), ConditionalPut::IfAbsent)
             .unwrap_err();
         assert!(matches!(err, BackendError::PreconditionFailed(_)));
         assert!(!nfs_lock_path_for(&remote).exists());
 
-        // Conditional replace with current version succeeds; stale delete fails.
         fs::write(&src, b"updated-over-nfs").unwrap();
         let v2 = backend
             .upload_conditional(

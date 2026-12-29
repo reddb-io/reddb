@@ -1,17 +1,3 @@
-//! Control Event Ledger — skeleton (issue #652).
-//!
-//! Cross-cutting types + the [`ControlEventLedger`] trait that the
-//! policy / config / user-lifecycle producer slices (issues 665/666/
-//! 667) will call into. Ships ONE implementor — [`RuntimeLedger`] —
-//! which writes one row per `emit()` to the `red.control_events`
-//! collection via the unified entity API.
-//!
-//! This module deliberately does NOT wire `emit()` into any producer
-//! call site (`AuthStore::*`, `ConfigRegistry::*`, etc.); that is the
-//! scope of 652b/c/d. It also does not decide what counts as
-//! sensitive — producers call [`Sensitivity::hashed`] /
-//! [`Sensitivity::redacted`] at their own emit sites.
-
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,15 +10,8 @@ use crate::utils::now_unix_millis;
 use reddb_types::encoding::json_escape;
 use reddb_types::types::Value;
 
-/// Canonical name of the managed control-event collection.
 pub const CONTROL_EVENTS_COLLECTION: &str = "red.control_events";
 
-// ---------------------------------------------------------------------------
-// EventKind
-// ---------------------------------------------------------------------------
-
-/// Strong enum of every control-plane mutation the ledger records.
-/// Mirrors the `kind` column in `red.control_events`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventKind {
     PolicyCreate,
@@ -63,22 +42,11 @@ pub enum EventKind {
     FailoverPromotion,
     ReplicationSafety,
     EvidenceExport,
-    /// Emitted at startup when the `REDDB_POLICY_BREAK_GLASS` env var
-    /// triggers the [`crate::auth::self_lock_guard`] recovery path —
-    /// see issue #713.
     PolicyBreakGlass,
-    /// A password login succeeded.
     AuthLogin,
-    /// A password login was refused (unknown principal, disabled account,
-    /// wrong password). The reason stays generic on purpose.
     AuthLoginFailed,
-    /// Repeated failed logins started a source ban or an account lock. One
-    /// event per ban (rate-limited), never one per refused attempt.
     AuthLoginBan,
-    /// An operator lifted login bans through the admin API.
     AuthLoginBanRelease,
-    /// The server booted with authentication disabled (`--no-auth` /
-    /// `--dev`).
     AuthDisabled,
 }
 
@@ -123,10 +91,6 @@ impl EventKind {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Outcome
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Outcome {
     Allowed,
@@ -144,18 +108,9 @@ impl Outcome {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ActorRef / Context
-// ---------------------------------------------------------------------------
-
-/// Who attempted the mutation. Borrowed so producer call-sites don't
-/// allocate at every emit; the ledger copies into the persisted row.
 #[derive(Debug)]
 pub enum ActorRef<'a> {
     User(&'a UserId),
-    /// A static system label (e.g. `"bootstrap"`, `"wal_replay"`).
-    /// Static-lifetime to keep the enum cheap and to disambiguate from
-    /// user identifiers — never a runtime tenant/user string.
     System(&'static str),
     Anonymous,
 }
@@ -177,18 +132,12 @@ impl<'a> ActorRef<'a> {
     }
 }
 
-/// Request-scoped context attached to every emit. Producer call-sites
-/// fill what they have; missing fields land as `Null` in the row.
 pub struct ControlEventCtx<'a> {
     pub actor: ActorRef<'a>,
     pub scope: Option<Cow<'a, str>>,
     pub request_id: Option<Cow<'a, str>>,
     pub trace_id: Option<Cow<'a, str>>,
 }
-
-// ---------------------------------------------------------------------------
-// ControlEvent
-// ---------------------------------------------------------------------------
 
 pub struct ControlEvent {
     pub kind: EventKind,
@@ -200,23 +149,10 @@ pub struct ControlEvent {
     pub fields: HashMap<String, Sensitivity>,
 }
 
-// ---------------------------------------------------------------------------
-// Sensitivity
-// ---------------------------------------------------------------------------
-
-/// How a payload value is rendered when it lands in `fields_json`.
-/// Producer slices choose per-field; the skeleton does not decide what
-/// counts as sensitive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sensitivity {
-    /// Value persisted as-is. Producer guarantees it isn't sensitive.
     Raw(String),
-    /// Fingerprint instead of the value. `algo` is the hash name
-    /// (always `"blake3"` for the skeleton helper) and `hex` is the
-    /// lowercase hex digest.
     Hashed { algo: &'static str, hex: String },
-    /// Placeholder: "a value existed at this field but we are not
-    /// logging it." Distinguishable from absence (no key at all).
     Redacted,
 }
 
@@ -238,12 +174,6 @@ impl Sensitivity {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Ledger trait
-// ---------------------------------------------------------------------------
-
-/// Opaque id of a persisted event. Producers may store this to chain a
-/// follow-up audit entry to the original.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventId(pub String);
 
@@ -262,13 +192,6 @@ impl std::fmt::Display for ControlEventError {
 
 impl std::error::Error for ControlEventError {}
 
-/// Persistence sink for control events.
-///
-/// `emit` is synchronous. Callers running under
-/// [`ControlEventConfig::compliance_mode`] MUST treat `Err` as
-/// "abort the originating mutation" (fail closed). Callers in the
-/// default mode may log-and-continue, but the trait never swallows
-/// the failure on their behalf — that policy is per-caller.
 pub trait ControlEventLedger: Send + Sync {
     fn emit(
         &self,
@@ -277,35 +200,17 @@ pub trait ControlEventLedger: Send + Sync {
     ) -> Result<EventId, ControlEventError>;
 }
 
-// ---------------------------------------------------------------------------
-// ControlEventConfig
-// ---------------------------------------------------------------------------
-
-/// Runtime knob for the ledger. Lives on
-/// `RedDBOptions::control_events` and is read at boot from
-/// `REDDB_COMPLIANCE_MODE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ControlEventConfig {
-    /// When true, the producer slices MUST abort their originating
-    /// mutation on `emit` failure (fail closed). Default: false.
     pub compliance_mode: bool,
 }
 
 impl ControlEventConfig {
-    /// Convenience: do callers need durable evidence before letting
-    /// the originating mutation complete?
     pub fn require_persistence(&self) -> bool {
         self.compliance_mode
     }
 }
 
-// ---------------------------------------------------------------------------
-// RuntimeLedger — the skeleton's single implementor
-// ---------------------------------------------------------------------------
-
-/// Writes one row per `emit()` to `red.control_events` via the
-/// unified entity API. The collection is created on construction if
-/// it doesn't already exist (idempotent across re-opens).
 pub struct RuntimeLedger {
     store: parking_lot::RwLock<Option<Arc<UnifiedStore>>>,
 }
@@ -318,12 +223,10 @@ impl RuntimeLedger {
         }
     }
 
-    /// Release the pinned store reference before a Windows database-file swap.
     pub fn detach_store(&self) {
         *self.store.write() = None;
     }
 
-    /// Rebind to a freshly swapped [`UnifiedStore`] after online rebootstrap.
     pub fn rebind_store(&self, store: Arc<UnifiedStore>) {
         let _ = store.get_or_create_collection(CONTROL_EVENTS_COLLECTION);
         *self.store.write() = Some(store);
@@ -337,15 +240,9 @@ impl ControlEventLedger for RuntimeLedger {
         event: ControlEvent,
     ) -> Result<EventId, ControlEventError> {
         let ts_ms = now_unix_millis();
-        // ns since epoch: ms * 1e6, clamped to i64 range. The actual
-        // call site doesn't have nanosecond precision today; producer
-        // slices that need it can carry it via `fields`.
         let ts_ns = (ts_ms as i128)
             .saturating_mul(1_000_000)
             .min(i64::MAX as i128) as i64;
-        // UUIDv7 is time-sortable in its first 48 bits, satisfying the
-        // brief's "ULID, sortable by time" requirement without adding
-        // a ulid dep.
         let id = Uuid::new_v7().to_string();
 
         let mut named: HashMap<String, Value> = HashMap::with_capacity(14);
@@ -427,10 +324,6 @@ impl ControlEventLedger for RuntimeLedger {
     }
 }
 
-/// Deterministic JSON serialiser for the `fields` map. Keys are sorted
-/// so two events with the same logical payload hash-compare equal at
-/// the row level (helpful for tests and dedup). Hand-rolled to avoid
-/// pulling serde into the ledger hot path.
 fn serialise_fields(fields: &HashMap<String, Sensitivity>) -> String {
     let mut keys: Vec<&String> = fields.keys().collect();
     keys.sort();
@@ -494,9 +387,6 @@ mod tests {
         let store = Arc::new(UnifiedStore::new());
         let _l1 = RuntimeLedger::new(store.clone());
         assert!(store.get_collection(CONTROL_EVENTS_COLLECTION).is_some());
-        // A second ledger over the same store must not explode —
-        // `create_collection` would error on duplicate, but
-        // `RuntimeLedger::new` goes through `get_or_create_collection`.
         let _l2 = RuntimeLedger::new(store.clone());
         assert!(store.get_collection(CONTROL_EVENTS_COLLECTION).is_some());
     }
@@ -581,8 +471,6 @@ mod tests {
             Sensitivity::Hashed { algo, hex } => {
                 assert_eq!(algo, "blake3");
                 assert_eq!(hex.len(), 64);
-                // Pin the digest so producer-slice tests (652b/c/d)
-                // can rely on it across runs.
                 assert_eq!(hex, blake3::hash(b"hunter2").to_hex().to_string(),);
             }
             other => panic!("expected Hashed, got {other:?}"),
@@ -596,13 +484,6 @@ mod tests {
         let s = serialise_fields(&fields);
         assert_eq!(s, r#"{"password":{"kind":"redacted"}}"#);
     }
-
-    // ---- ComplianceMode caller-decision shape ---------------------------
-    //
-    // The trait never swallows persistence failures; the per-caller
-    // policy (`abort the originating mutation` vs `log and continue`)
-    // is encoded by the caller against [`ControlEventConfig::require_persistence`].
-    // The tests below pin that contract via a deliberately failing fake.
 
     struct FailingLedger;
     impl ControlEventLedger for FailingLedger {
@@ -639,9 +520,7 @@ mod tests {
     fn default_mode_lets_callers_continue_on_persistence_failure() {
         let cfg = ControlEventConfig::default();
         assert!(!cfg.require_persistence());
-        // The trait still surfaces the error...
         assert!(FailingLedger.emit(&anon_ctx(), sample_event()).is_err());
-        // ...but the caller is free to swallow it.
         assert_eq!(caller_decides(cfg, &FailingLedger), Ok(()));
     }
 }

@@ -1,15 +1,3 @@
-//! An `INSERT` that finds its key in the hands of a statement that is still
-//! committing waits for that commit and looks again.
-//!
-//! A document `INSERT` stores its row and its index entries first and commits
-//! after that, without a lock on its keys. Another `INSERT` with the same key
-//! can find the row in between. The commit takes milliseconds, and after it
-//! the ordinary rules give the answer: `ON CONFLICT` applies, the key is a
-//! duplicate, or it is free because the other statement failed.
-//!
-//! The key of an open `BEGIN` is refused at once, as before: nobody knows when
-//! that transaction ends.
-
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
@@ -21,27 +9,18 @@ use crate::storage::transaction::snapshot::Xid;
 use crate::storage::unified::UnifiedStore;
 use reddb_rql::ast::{InsertQuery, OnConflictAction};
 
-/// How long a wait goes on before it looks whether the client has cancelled
-/// the statement.
 const CANCEL_CHECK: Duration = Duration::from_millis(100);
 
 thread_local! {
-    /// The active transaction that owns the key this thread's statement was
-    /// refused for.
     static KEY_OWNER: Cell<Option<Xid>> = const { Cell::new(None) };
 }
 
-/// The error for a key that the active transaction `owner` holds.
 pub(super) fn key_owned_by(owner: Xid, message: String) -> RedDBError {
     KEY_OWNER.set(Some(owner));
     RedDBError::Query(message)
 }
 
 impl RedDBRuntime {
-    /// Runs `insert`, and again after each statement that held its key while
-    /// committing. All waits together take at most the lock timeout. The
-    /// failed attempt has released its locks and undone its rows, so nothing
-    /// that the other statement needs is held here.
     pub(super) fn insert_after_key_owner(
         &self,
         query: &InsertQuery,
@@ -69,8 +48,6 @@ impl RedDBRuntime {
         Err(error)
     }
 
-    /// Whether a refused `INSERT` left nothing behind and holds nothing: it is
-    /// its own transaction, and its rows are stored together or not at all.
     fn insert_can_run_again(&self, query: &InsertQuery) -> bool {
         let one_unit = !Self::has_multiple_insert_rows(query)
             || (self.is_document_batch(query)
@@ -88,7 +65,6 @@ impl RedDBRuntime {
                 .is_owned_by_current_thread()
     }
 
-    /// Returns whether `owner` ended before the deadline.
     fn await_key_owner(&self, owner: Xid, deadline: Instant) -> RedDBResult<bool> {
         let manager = self.snapshot_manager();
         let cancellation = QueryCancellationHandle::capture();
@@ -104,7 +80,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// The statement's snapshot is older than the commit it waited for.
     fn install_fresh_snapshot(&self) -> RedDBResult<Option<CurrentSnapshotGuard>> {
         let Some(mut context) = capture_current_snapshot() else {
             return Ok(None);
@@ -125,7 +100,6 @@ impl RedDBRuntime {
 
 #[cfg(test)]
 thread_local! {
-    /// Runs once between the end of this thread's next `INSERT` and its commit.
     static BEFORE_COMMIT: Cell<Option<Box<dyn FnOnce() -> RedDBResult<()>>>> =
         const { Cell::new(None) };
 }
@@ -184,7 +158,6 @@ mod tests {
             .collect()
     }
 
-    /// Writer 1 has stored `ada` and stands before its commit.
     fn committing(
         runtime: &RedDBRuntime,
         ends: RedDBResult<()>,
@@ -215,7 +188,6 @@ mod tests {
         result
     }
 
-    /// The result of `sql`, which must wait until writer 1 ends as `ends`.
     fn after_writer_1(
         runtime: &RedDBRuntime,
         ends: RedDBResult<()>,
@@ -315,7 +287,6 @@ mod tests {
         assert!(started.elapsed() < limit / 2);
         assert!(error.to_string().contains("serialization conflict"));
 
-        // A savepoint of that transaction owns its keys as well.
         runtime.execute_query("SAVEPOINT s").expect("savepoint");
         runtime
             .execute_query(&insert(&["bob"], 1, ""))

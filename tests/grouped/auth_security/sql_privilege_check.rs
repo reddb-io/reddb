@@ -1,9 +1,3 @@
-//! Privilege-check semantics: granted users can read, ungranted users
-//! get `PermissionDenied`. Drives the algorithm in
-//! `auth::privileges::check_grant` directly so the test does not depend
-//! on the runtime dispatch wiring (which is exercised separately in
-//! `sql_grant_revoke.rs`).
-
 use reddb::auth::privileges::{
     check_grant, Action, AuthzContext, Grant, GrantPrincipal, GrantsView, PermissionCache, Resource,
 };
@@ -49,7 +43,6 @@ fn legacy_fallback_when_no_grants() {
         user_grants: &[],
         public_grants: &[],
     };
-    // Read role can SELECT (legacy behaviour for a pre-grant deployment).
     assert!(check_grant(
         &ctx("alice", Role::Read),
         Action::Select,
@@ -57,7 +50,6 @@ fn legacy_fallback_when_no_grants() {
         &view
     )
     .is_ok());
-    // Read role cannot INSERT.
     assert!(check_grant(
         &ctx("alice", Role::Read),
         Action::Insert,
@@ -85,8 +77,6 @@ fn granted_user_can_select_resource() {
 
 #[test]
 fn ungranted_user_gets_permission_denied() {
-    // A non-empty, non-matching per-user grant disables legacy fallback
-    // without authorising the requested resource.
     let g_alice = grant_select_to("alice", "other_orders");
     let view = GrantsView {
         user_grants: std::slice::from_ref(&g_alice),
@@ -127,11 +117,8 @@ fn permission_cache_populates_on_allow() {
 
     let ctx = ctx("alice", Role::Read);
     let r = Resource::table_from_name("orders");
-    // First check populates the cache.
     assert!(store.check_grant(&ctx, Action::Select, &r).is_ok());
-    // Second check hits the cache and still allows.
     assert!(store.check_grant(&ctx, Action::Select, &r).is_ok());
-    // INSERT was never granted — denied.
     assert!(store.check_grant(&ctx, Action::Insert, &r).is_err());
 }
 
@@ -159,7 +146,6 @@ fn revoke_invalidates_cache() {
     let r = Resource::table_from_name("orders");
     assert!(store.check_grant(&ctx_alice, Action::Select, &r).is_ok());
 
-    // Revoke and confirm the cache is rebuilt as denying.
     store
         .revoke(
             &reddb::auth::UserId::from_parts(None, "platform-admin"),
@@ -169,10 +155,6 @@ fn revoke_invalidates_cache() {
             &[Action::Select],
         )
         .unwrap();
-    // Once the grants disappear the legacy fallback kicks in for Read
-    // role — Read is allowed to Select even without explicit grants
-    // when no other grants exist anywhere. So we must add a sentinel
-    // grant for someone else so the table isn't fully ungated.
     store
         .grant(
             &admin,
@@ -193,7 +175,6 @@ fn revoke_invalidates_cache() {
 
 #[test]
 fn permission_cache_unit_expansion() {
-    // ALL → every concrete action populated.
     let mut actions = std::collections::BTreeSet::new();
     actions.insert(Action::All);
     let g = Grant {

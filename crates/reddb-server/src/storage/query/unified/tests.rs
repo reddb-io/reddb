@@ -26,7 +26,7 @@ fn test_simple_graph_query() {
         .build();
 
     let result = executor.execute(&query).unwrap();
-    assert_eq!(result.records.len(), 2); // Two hosts
+    assert_eq!(result.records.len(), 2);
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn test_graph_query_with_edge() {
         .build();
 
     let result = executor.execute(&query).unwrap();
-    assert_eq!(result.records.len(), 2); // Two service connections from host 192.168.1.1
+    assert_eq!(result.records.len(), 2);
 }
 
 #[test]
@@ -62,8 +62,8 @@ fn test_path_query() {
     .build();
 
     let result = executor.execute(&query).unwrap();
-    assert_eq!(result.records.len(), 1); // One path
-    assert_eq!(result.records[0].paths[0].nodes.len(), 2); // Two nodes in path
+    assert_eq!(result.records.len(), 1);
+    assert_eq!(result.records[0].paths[0].nodes.len(), 2);
 }
 
 #[test]
@@ -171,12 +171,10 @@ fn test_matched_edge_from_tuple() {
 fn test_unified_record_operations() {
     let mut record = UnifiedRecord::new();
 
-    // Test set and get
     record.set("name", Value::text("test".to_string()));
     assert_eq!(record.get("name"), Some(&Value::text("test".to_string())));
     assert_eq!(record.get("missing"), None);
 
-    // Test set_node and get_node
     let node = MatchedNode {
         id: "n1".to_string(),
         label: "Node 1".to_string(),
@@ -187,7 +185,6 @@ fn test_unified_record_operations() {
     assert_eq!(record.get_node("h").unwrap().id, "n1");
     assert!(record.get_node("missing").is_none());
 
-    // Test set_edge
     let edge = MatchedEdge::from_tuple("a", "connects_to", "b", 1.0);
     record.set_edge("e", edge);
     assert!(record.edges.contains_key("e"));
@@ -204,10 +201,8 @@ fn test_unified_result_empty() {
 #[test]
 fn test_path_query_no_path() {
     let graph = GraphStore::new();
-    // Create disconnected nodes
     let _ = graph.add_node_with_label("a", "Node A", "host");
     let _ = graph.add_node_with_label("b", "Node B", "host");
-    // No edge between them
 
     let graph = Arc::new(graph);
     let index = create_test_index();
@@ -218,7 +213,7 @@ fn test_path_query_no_path() {
         .build();
 
     let result = executor.execute(&query).unwrap();
-    assert!(result.is_empty()); // No path exists
+    assert!(result.is_empty());
 }
 
 #[test]
@@ -227,7 +222,6 @@ fn test_table_query_empty() {
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
 
-    // Table queries return empty without table storage
     let query = QueryExpr::table("hosts").build();
     let result = executor.execute(&query).unwrap();
     assert!(result.is_empty());
@@ -245,14 +239,12 @@ fn test_query_stats_tracking() {
         .build();
 
     let result = executor.execute(&query).unwrap();
-    // Stats should track scanned nodes
     assert!(result.stats.nodes_scanned > 0);
 }
 
 #[test]
 fn test_path_max_length_limit() {
     let graph = GraphStore::new();
-    // Create a chain: a -> b -> c -> d
     let _ = graph.add_node_with_label("a", "A", "host");
     let _ = graph.add_node_with_label("b", "B", "host");
     let _ = graph.add_node_with_label("c", "C", "host");
@@ -265,7 +257,6 @@ fn test_path_max_length_limit() {
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
 
-    // max_length=2 should not reach d (3 hops away)
     let query = QueryExpr::path(NodeSelector::by_id("a"), NodeSelector::by_id("d"))
         .max_length(2)
         .build();
@@ -273,14 +264,13 @@ fn test_path_max_length_limit() {
     let result = executor.execute(&query).unwrap();
     assert!(result.is_empty());
 
-    // max_length=3 should reach d
     let query = QueryExpr::path(NodeSelector::by_id("a"), NodeSelector::by_id("d"))
         .max_length(3)
         .build();
 
     let result = executor.execute(&query).unwrap();
     assert_eq!(result.len(), 1);
-    assert_eq!(result.records[0].paths[0].len(), 3); // 3 edges
+    assert_eq!(result.records[0].paths[0].len(), 3);
 }
 
 #[test]
@@ -289,7 +279,6 @@ fn test_graph_query_empty_pattern() {
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
 
-    // Empty pattern should return empty result
     let query = QueryExpr::Graph(GraphQuery {
         alias: None,
         pattern: GraphPattern {
@@ -338,7 +327,6 @@ fn test_node_selector_by_type() {
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
 
-    // Path from any host to any service
     let query = QueryExpr::path(
         NodeSelector::by_label("host"),
         NodeSelector::by_label("service"),
@@ -346,7 +334,6 @@ fn test_node_selector_by_type() {
     .max_length(1)
     .build();
 
-    // No edges, so no paths
     let result = executor.execute(&query).unwrap();
     assert!(result.is_empty());
 }
@@ -357,7 +344,6 @@ fn test_join_query_execution() {
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
 
-    // Join two graph queries
     let left = QueryExpr::graph()
         .node(reddb_rql::ast::NodePattern::new("h").of_label("host"))
         .return_field(FieldRef::node_id("h"))
@@ -368,7 +354,6 @@ fn test_join_query_execution() {
         .return_field(FieldRef::node_id("s"))
         .build();
 
-    // Create join - both return results but no matching condition
     let join = QueryExpr::Join(JoinQuery {
         left: Box::new(left),
         right: Box::new(right),
@@ -392,6 +377,5 @@ fn test_join_query_execution() {
     });
 
     let result = executor.execute(&join).unwrap();
-    // No matches because host ids != service ids
     assert!(result.is_empty());
 }

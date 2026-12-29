@@ -1,11 +1,3 @@
-//! Issue #681 — text vector search routed through the local AI provider.
-//!
-//! Drives `VECTOR SEARCH ... SIMILAR TO '<text>'` with the default
-//! provider set to `local`, against a registered+installed local
-//! embedding model. The deterministic fake backend stands in for a
-//! real candle/onnx engine so the runtime contract is exercised
-//! without downloading anything.
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -82,26 +74,17 @@ fn text(record: &UnifiedRecord, column: &str) -> String {
     }
 }
 
-/// Register a local embedding model entry in `red.config` and stamp it
-/// `installed`. Mirrors what `POST /ai/models` + the cache pull would
-/// land, without going through HTTP — the embedding routing path only
-/// reads the registry KV.
 fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32) {
     let key = format!("ai.models.{name}");
     let payload = format!(
         r#"{{"name":"{name}","provider":"local","source":"sentence-transformers/all-MiniLM-L6-v2","task":"embedding","revision":"main","engine":"candle","dimensions":{dimensions},"status":"installed","pull_policy":"if_missing"}}"#
     );
-    // Model registry entries live in the config store, as production
-    // writes them; red.config is not a KV collection.
     rt.db()
         .store()
         .try_set_config_tree(&key, &reddb::json::Value::String(payload))
         .expect("register model entry");
 }
 
-/// Backend that emits a fixed unit vector aligned with `[1.0, 0.0]`,
-/// regardless of input. Lets the test assert which collection row the
-/// search resolves to.
 struct FixedBackend {
     vector: Vec<f32>,
 }
@@ -112,8 +95,6 @@ impl LocalEmbeddingBackend for FixedBackend {
     }
 }
 
-/// Process-global backend slot serialisation. Mirrors the unit-test
-/// strategy in `handlers_ai.rs::tests`.
 #[test]
 fn text_vector_search_routes_through_local_provider_when_default_provider_is_local() {
     let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -163,7 +144,6 @@ fn text_vector_search_with_local_provider_fails_on_missing_model() {
     }));
 
     let rt = rt();
-    // Collection exists but the named model is not in the registry.
     exec(
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')",
@@ -194,20 +174,12 @@ fn text_vector_search_with_local_provider_fails_on_dimension_mismatch() {
         ("REDDB_AI_PROVIDER", "local".to_string()),
         ("REDDB_AI_MODEL", "wide".to_string()),
     ]);
-    // Backend returns a 4-d vector; the collection contract pins dim=2
-    // (inferred from the first INSERT). The shape validator inside the
-    // vector executor must reject the search before it scores anything.
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0, 0.0, 0.0],
     }));
 
     let rt = rt();
     register_installed_local_model(&rt, "wide", 4);
-    // Pin the collection's dimension contract to 2 via a turbo
-    // declaration. `validate_vector_query_shape` reads the contract;
-    // a plain `INSERT INTO ... VECTOR` does not set it, so without an
-    // explicit DDL the 4-d/2-d mismatch would silently return zero
-    // matches instead of erroring.
     exec(
         &rt,
         "CREATE COLLECTION embeddings KIND vector.turbo DIM 2 METRIC COSINE",
@@ -247,12 +219,7 @@ fn text_vector_search_with_local_provider_fails_on_uninstalled_model() {
     }));
 
     let rt = rt();
-    // Register but leave status != "installed". The runtime path must
-    // never silently fall back to a remote provider when the local
-    // artifacts are missing.
     let payload = r#"{"name":"pending","provider":"local","source":"sentence-transformers/all-MiniLM-L6-v2","task":"embedding","revision":"main","engine":"candle","dimensions":2,"status":"registered","pull_policy":"never"}"#;
-    // Model registry entries live in the config store, as production
-    // writes them; red.config is not a KV collection.
     rt.db()
         .store()
         .try_set_config_tree(
@@ -275,8 +242,6 @@ fn text_vector_search_with_local_provider_fails_on_uninstalled_model() {
         matches!(err, RedDBError::NotFound(_)),
         "expected NotFound for uninstalled local model, got: {message}"
     );
-    // No silent remote fallback: the error must name the local pull
-    // path, not point operators at OpenAI / HuggingFace.
     assert!(
         !message.to_ascii_lowercase().contains("openai"),
         "{message}"

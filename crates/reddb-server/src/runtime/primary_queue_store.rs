@@ -1,17 +1,3 @@
-//! Primary `QueueStore` adapter (slice 7 of PRD #527 / issue #534).
-//!
-//! Production-grade implementation of `lifecycle::QueueStore` against the
-//! real `UnifiedStore`. Lets `QueueLifecycle` drive deliver/ack/nack/dlq
-//! through an actual engine instead of the in-memory fake.
-//!
-//! The adapter owns the production storage implementation for
-//! `QueueLifecycle`. It still understands legacy `queue_pending` rows so
-//! in-flight deliveries created before the cutover can be resolved, but
-//! new lifecycle POP/MOVE/delete paths are owned here.
-//!
-//! Lifecycle policy comes from the indexed queue configuration row, which also
-//! supplies the catalog descriptor. Hot operations never build a full catalog.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,14 +18,12 @@ use super::queue_records::QueueRecords;
 use super::RedDBRuntime;
 
 const QUEUE_META_COLLECTION: &str = super::queue_storage_index::META_COLLECTION;
-/// Most messages that a READ takes from the list in memory in one step.
 const READ_PAGE_MAX: usize = 1024;
 const KIND_PENDING_LC: &str = "queue_pending_lc";
 const KIND_ACKED_LC: &str = "queue_acked_lc";
 const KIND_ATTEMPTS_LC: &str = "queue_attempts_lc";
 pub(super) const KIND_GROUP_OFFSET_LC: &str = "queue_group_offset_lc";
 
-/// Result of repositioning a Fanout consumer group's O(1) offset watermark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GroupSeekOutcome {
     pub committed_position: u64,
@@ -47,25 +31,12 @@ pub(crate) struct GroupSeekOutcome {
     pub lag: u64,
 }
 
-/// Authoritative durable confirmed progress for one Fanout consumer group
-/// `(queue, group)` inside `red.queue.meta` (`B-86`).
-///
-/// Captures ONLY durable confirmed state (never volatile `GroupRead` leases):
-/// - `watermark`: contiguous `(committed_position, committed_message_id)` from
-///   `KIND_GROUP_OFFSET_LC`
-/// - `residual_acked_ids`: sorted, deduplicated out-of-order confirmed
-///   `message_id`s from `KIND_ACKED_LC` strictly above the watermark.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FanoutGroupDurableState {
     pub watermark: Option<(u64, u64)>,
     pub residual_acked_ids: Vec<u64>,
 }
 
-/// Legacy meta-row kind written by the pre-lifecycle delivery path
-/// (`impl_queue::save_queue_pending`). The lifecycle adapter reads these
-/// so a message reserved through the legacy path is visible to
-/// `QueueLifecycle` instead of surfacing `UnknownDelivery` — closing the
-/// parallel-meta-row divergence (issue #625, prereq B for the atomic flip).
 const KIND_PENDING_LEGACY: &str = "queue_pending";
 
 #[derive(Default)]
@@ -74,9 +45,6 @@ struct QueueMetaCdcChanges {
     inserted: Vec<UnifiedEntity>,
 }
 
-/// `QueueStore` implementation backed by `UnifiedStore`. Holds a clone of
-/// the runtime so it can reach the store + catalog without `&Engine`
-/// leaking into `QueueLifecycle`.
 pub(crate) struct PrimaryQueueStore {
     runtime: RedDBRuntime,
 }
@@ -85,9 +53,6 @@ fn queue_error(error: impl std::fmt::Display) -> QueueStoreError {
     QueueStoreError::UnknownQueue(error.to_string())
 }
 
-/// The queue change itself is stored already. An error means that its record
-/// is not, so replicas never get it. A record that only waits for the
-/// replication log is not an error: a later write or a restart sends it.
 fn recorded<T>(result: crate::api::RedDBResult<T>) -> Result<()> {
     match result {
         Ok(_) => Ok(()),
@@ -102,7 +67,6 @@ fn recorded<T>(result: crate::api::RedDBResult<T>) -> Result<()> {
     }
 }
 
-/// An error after some messages were taken: the caller must still get them.
 fn popped_before(
     popped: Vec<(MessageId, Value)>,
     error: QueueStoreError,
@@ -114,8 +78,6 @@ fn popped_before(
     Ok((popped, true))
 }
 
-/// The messages that earlier commands of the same write remove or deliver, for
-/// the group of a FANOUT queue only the deliveries to that group.
 fn taken_in_this_write(
     previous: &[crate::storage::unified::store::RowPublication],
     queue: &str,
@@ -150,10 +112,8 @@ fn taken_in_this_write(
 
 #[cfg(test)]
 thread_local! {
-    /// POP reads the whole queue, as it does inside a transaction.
     pub(super) static POP_READS_THE_QUEUE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-    /// Runs once when a POP has chosen its messages and has not taken them yet.
     pub(super) static BEFORE_TAKE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -170,14 +130,6 @@ impl PrimaryQueueStore {
         Self { runtime }
     }
 
-    /// Mint a [`QueueTxn`] bound to this adapter's runtime connection.
-    ///
-    /// Production callers (the eventual Statement-frame wiring, slice 12)
-    /// hand this txn to `QueueLifecycle` so ack/purge retire the
-    /// underlying message through the runtime's MVCC path
-    /// (`current_xid → set_xmax → record_pending_tombstone`) — making the
-    /// retirement participate in the caller's transaction and revive on
-    /// rollback. No new internal transaction is opened.
     pub(crate) fn new_txn(&self) -> QueueTxn {
         QueueTxn::with_context(Arc::new(RuntimeQueueBridge {
             runtime: self.runtime.clone(),
@@ -188,10 +140,6 @@ impl PrimaryQueueStore {
         self.runtime.db().store()
     }
 
-    /// Snapshot `red.queue.meta` deletes and inserts from a `RowPublication`
-    /// BEFORE it is published so primary-replica replication can emit exact
-    /// outbox CDC records AFTER `vault_publication_lock` is released.
-    /// Zero allocations when `primary_replication()` is `None` (standalone / 3N).
     fn capture_meta_cdc(
         &self,
         rows: &crate::storage::unified::store::RowPublication,
@@ -219,12 +167,6 @@ impl PrimaryQueueStore {
         out
     }
 
-    /// Emit batched `QUEUE_META_COLLECTION` CDC delete + insert records for
-    /// primary-replica replication. Callers MUST NOT hold `vault_publication_lock`.
-    ///
-    /// The change is stored already, so the caller must finish its work before
-    /// it returns this error. A read must not return it at all: that would only
-    /// hide delivered messages from their consumer.
     fn emit_meta_cdc(&self, changes: &QueueMetaCdcChanges) -> Result<()> {
         if self.runtime.primary_replication().is_none() {
             return Ok(());
@@ -254,8 +196,6 @@ impl PrimaryQueueStore {
         sent
     }
 
-    /// Announces a publication: with the records that were logged with its
-    /// rows, or by logging them now. Errors are as for [`Self::emit_meta_cdc`].
     fn send_rows(
         &self,
         records: &Option<Arc<QueueRecords>>,
@@ -267,8 +207,6 @@ impl PrimaryQueueStore {
         }
     }
 
-    /// Removes and adds rows of `red.queue.meta`, in one write if the command
-    /// is not a part of something larger.
     fn change_meta_rows(
         &self,
         removed: &[EntityId],
@@ -302,8 +240,6 @@ impl PrimaryQueueStore {
         recorded(stored.send())
     }
 
-    /// Rows of an operation on a versioned queue go out with the rest of it, see
-    /// `vcs_queue::record_change`.
     fn sends_meta_rows(&self) -> bool {
         self.runtime.primary_replication().is_some()
             && super::vcs_queue::runtime(self.store().as_ref()).is_none()
@@ -324,16 +260,6 @@ impl PrimaryQueueStore {
         Ok(())
     }
 
-    /// Retire the underlying queue message through the runtime MVCC path.
-    ///
-    /// Routes the deletion through `delete_message_with_state`, which —
-    /// inside an open transaction — stamps `xmax` and records a pending
-    /// tombstone (rollback-safe), and under autocommit falls back to a
-    /// hard delete. When the caller supplied a context-bound `txn`
-    /// (production), the retire is driven by `record_pending_tombstone`
-    /// itself; otherwise (no-context unit-test path) we drive it here off
-    /// this adapter's own runtime handle so the adapter stays correct
-    /// standalone. Either way the message is retired exactly once.
     fn retire_message_mvcc(
         &self,
         txn: &QueueTxn,
@@ -356,8 +282,6 @@ impl PrimaryQueueStore {
         Ok(())
     }
 
-    /// Validate the entire ACK set before retiring any message. The publication
-    /// fence protects preimages and keeps all removals in one durable WAL batch.
     pub(crate) fn ack_many(
         &self,
         txn: &QueueTxn,
@@ -399,7 +323,6 @@ impl PrimaryQueueStore {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => return Err(error),
             Err(error) => {
-                // Roll back any optimistic hot-index update on WAL failure.
                 self.runtime.queue_hot_index().invalidate_all();
                 return Err(QueueStoreError::UnknownQueue(error.to_string()));
             }
@@ -411,9 +334,6 @@ impl PrimaryQueueStore {
                     self.retire_message_mvcc(txn, &row.queue, row.message_id)?;
                 }
             } else {
-                // `prepare_and_publish_queue_rows` already durably deleted each message
-                // and its meta rows in one WAL batch; only emit CDC + release
-                // per-message in-memory locks.
                 for (_, row) in &pending {
                     if records.is_none() {
                         sent = sent.and(recorded(self.runtime.cdc_emit(
@@ -434,10 +354,6 @@ impl PrimaryQueueStore {
         sent
     }
 
-    /// Fast-path atomic batch ACK by `(queue, group, message_ids)`: resolves
-    /// all pending deliveries in O(batch) from the hot pending index inside the
-    /// single group-commit publication fence, avoiding double resolution and
-    /// per-message metadata scans.
     pub(crate) fn ack_batch_by_message_ids(
         &self,
         txn: &QueueTxn,
@@ -545,7 +461,6 @@ impl PrimaryQueueStore {
             let target = match hot.resolve_ack_by_key(store, queue, group, message_id) {
                 Some(Some(hit)) => hit,
                 Some(None) => {
-                    // Check legacy pending migration path on miss.
                     if let Some((eid, migrated)) =
                         self.migrate_legacy_pending(queue, message_id, group)
                     {
@@ -575,7 +490,6 @@ impl PrimaryQueueStore {
                     }
                 }
                 None => {
-                    // Stale cached entity_id: re-seed pending cache once and retry.
                     hot.invalidate_pending(queue);
                     self.ensure_pending_seeded(queue);
                     match hot.resolve_ack_by_key(store, queue, group, message_id) {
@@ -944,8 +858,6 @@ impl PrimaryQueueStore {
             );
             fanout_hot_plans.push((queue, group, plan));
         }
-        // Earlier accepted ACKs still exist in the store until the shared
-        // publication. Reject overlap per request, before submitting any rows.
         if Self::deletes_overlap_previous(&rows.deletes, previous) {
             return Err(QueueStoreError::UnknownDelivery(
                 "delivery already acknowledged in this publication".into(),
@@ -996,10 +908,6 @@ impl PrimaryQueueStore {
             && super::vcs_queue::runtime(store.as_ref()).is_none()
     }
 
-    // The `ensure_*_seeded` functions read the queue and keep the result. Both
-    // happen under the publication fence. Otherwise a push or an ACK that was
-    // published between the two would be missing from the result, and a FANOUT
-    // group would skip those messages for good (B-515).
     fn ensure_pending_seeded(&self, queue: &str) {
         let hot = self.runtime.queue_hot_index();
         if hot.is_pending_seeded(queue) {
@@ -1124,9 +1032,6 @@ impl PrimaryQueueStore {
         hot.seed_pending(queue, seed);
     }
 
-    /// Single ACKs at or before the progress of their group are finished: the
-    /// ACK that took them into the progress couldn't delete those of its own
-    /// publication. Hand them to the next ACK, which deletes the old progress.
     fn drop_finished_acks_later(
         &self,
         queue: &str,
@@ -1176,15 +1081,9 @@ impl PrimaryQueueStore {
             .map(|m| (m.id.raw(), m.position))
             .collect();
         let non_empty = !ordered.is_empty();
-        // When seeding a freshly empty queue, delayed/ordering flags start false
-        // (zero metadata lookups on the hot path until a delayed or keyed push
-        // flips them). When seeding a pre-existing queue after restart, keep
-        // them conservatively true so per-candidate metadata checks stay exact.
         hot.seed_ready(queue, ordered, true, non_empty, non_empty, leaving_from);
     }
 
-    // New READ reservations have already excluded legacy pending rows.
-    // Call under the publication fence so validation and planning share a view.
     fn prepare_pending_read_rows(
         &self,
         queue: &str,
@@ -1266,10 +1165,6 @@ impl PrimaryQueueStore {
         (rows, deliveries)
     }
 
-    /// Durable ACK for a batch of messages holding live volatile work leases:
-    /// validates leases across striped RAM partitions, durably deletes ONLY the
-    /// message entities in one WAL group commit (zero `red.queue.meta` writes or
-    /// deletes), then retires the volatile leases on durability confirmation.
     pub(crate) fn ack_volatile_batch(
         &self,
         queue: &str,
@@ -1313,7 +1208,6 @@ impl PrimaryQueueStore {
         sent
     }
 
-    /// Durable single-message ACK for a live volatile delivery lease.
     pub(crate) fn ack_volatile_delivery(
         &self,
         queue: &str,
@@ -1355,10 +1249,6 @@ impl PrimaryQueueStore {
         sent.map(|()| Some(lease))
     }
 
-    /// Durable O(1) watermark ACK for a batch of live volatile Fanout leases:
-    /// validates leases in per-group RAM, commits the single `queue_group_offset_lc`
-    /// watermark update in one `WalDurableGrouped` publication, then clears the
-    /// volatile Fanout leases on durability confirmation.
     pub(crate) fn ack_volatile_fanout_batch(
         &self,
         queue: &str,
@@ -1406,8 +1296,6 @@ impl PrimaryQueueStore {
             }
             adapter.apply_fanout_hot_plan(&queue_owned, &group_owned, plan);
             let meta_cdc = adapter.capture_meta_cdc(&rows);
-            // Discard speculative offsets and ACKs before the next preparation.
-            // Live delivery handles belong to the volatile registry.
             *discard = Some(Box::new(move || {
                 adapter
                     .runtime
@@ -1426,7 +1314,6 @@ impl PrimaryQueueStore {
         }
     }
 
-    /// Durable single-message O(1) watermark ACK for a live volatile Fanout delivery.
     pub(crate) fn ack_volatile_fanout_delivery(
         &self,
         queue: &str,
@@ -1462,8 +1349,6 @@ impl PrimaryQueueStore {
         Ok(())
     }
 
-    /// Plan the source retirement and the destination insert under the same
-    /// fence. An exhausted volatile lease stays live until publication succeeds.
     pub(super) fn retire_exhausted(
         &self,
         queue: &str,
@@ -1594,8 +1479,6 @@ impl PrimaryQueueStore {
         Ok(())
     }
 
-    /// Reposition a Fanout consumer group's O(1) offset watermark atomically,
-    /// clearing any stale in-flight leases and per-message ACK rows for that group.
     pub(crate) fn seek_group_offset(
         &self,
         queue: &str,
@@ -1735,15 +1618,12 @@ impl PrimaryQueueStore {
         Ok(outcome)
     }
 
-    /// Returns `true` if `queue` is configured with `QueueMode::Fanout`.
     pub(crate) fn is_fanout_queue(&self, queue: &str) -> bool {
         let store = self.store();
         super::impl_queue::load_queue_config(store.as_ref(), queue).mode
             == crate::storage::queue::QueueMode::Fanout
     }
 
-    /// Resolve the target consumer group for a Fanout `QUEUE ACK` command
-    /// (including `DELIVERY '<did>'` handles where `group` is omitted in SQL).
     pub(crate) fn resolve_fanout_ack_group(
         &self,
         queue: &str,
@@ -1777,8 +1657,6 @@ impl PrimaryQueueStore {
             .map(|(_, row)| row.group)
     }
 
-    /// Snapshot the authoritative durable confirmed state (`KIND_GROUP_OFFSET_LC`
-    /// watermark + `KIND_ACKED_LC` out-of-order confirmed IDs) for `(queue, group)`.
     pub(crate) fn snapshot_fanout_group_durable_state(
         &self,
         queue: &str,
@@ -1809,9 +1687,6 @@ impl PrimaryQueueStore {
         }
     }
 
-    /// Atomically apply a replicated durable Fanout group state (`watermark` +
-    /// out-of-order `residual_acked_ids`) onto a mirror's `red.queue.meta`
-    /// without re-executing deliveries or touching any other consumer group (`B-86`).
     pub(crate) fn apply_replicated_fanout_group_state(
         &self,
         queue: &str,
@@ -1918,9 +1793,6 @@ impl PrimaryQueueStore {
         Ok(())
     }
 
-    /// Batch ordinary autocommit READs before taking the publication fence.
-    /// Expiry, ordered keys, exhausted attempts and explicit transactions keep
-    /// their existing lifecycle path. No provisional reservation escapes RAM.
     pub(crate) fn try_group_read_batched(
         &self,
         queue: &str,
@@ -1985,12 +1857,10 @@ impl PrimaryQueueStore {
         let (delivered, meta_cdc) = match published {
             Ok(result) => result,
             Err(error) => {
-                // Roll back any optimistic hot-index pending insert on WAL failure.
                 self.runtime.queue_hot_index().invalidate_queue(queue);
                 return Err(QueueStoreError::UnknownQueue(error.to_string()));
             }
         };
-        // The messages are taken, so their consumer gets them in any case.
         let _ = self.send_rows(&records, &meta_cdc);
         if let Some((mode, messages)) = delivered {
             if !messages.is_empty() {
@@ -2029,9 +1899,6 @@ impl PrimaryQueueStore {
         volatile.seed_queue(queue, ordered, non_empty, non_empty);
     }
 
-    /// Zero-fsync, lock-striped work-stealing `QUEUE READ` for Work queues with
-    /// `LEASE_DURABILITY VOLATILE`. Never acquires `vault_publication_lock` or
-    /// writes `red.queue.meta`; keeps `PUSH` and `ACK` 100% durable.
     fn try_group_read_volatile(
         &self,
         queue: &str,
@@ -2046,8 +1913,6 @@ impl PrimaryQueueStore {
         self.ensure_volatile_seeded(queue);
 
         let wall_now_ns = now_unix_ns();
-        // Messages that were being processed when the queue changed from
-        // DURABLE to VOLATILE come back after their deadline (B-517).
         self.ensure_pending_seeded(queue);
         if hot.has_expired_deadline(queue, wall_now_ns).unwrap_or(true) {
             self.reclaim_expired(&self.new_txn(), queue, Instant::now())?;
@@ -2057,8 +1922,6 @@ impl PrimaryQueueStore {
         let snap = super::execution_context::capture_current_snapshot();
         let mut delivered = Vec::with_capacity(count);
         let mut delivered_claims = Vec::with_capacity(count);
-        // Messages that can't be delivered yet. They stay claimed until the end,
-        // so that the next step gets the messages behind them.
         let mut put_back = Vec::new();
         let release = |claims: &[super::queue_striped_volatile::VolatileLeaseSnapshot]| {
             for claim in claims {
@@ -2200,10 +2063,6 @@ impl PrimaryQueueStore {
         Ok(Some(delivered))
     }
 
-    /// Zero-fsync, per-group lock-isolated `QUEUE READ` for Fanout queues with
-    /// `LEASE_DURABILITY VOLATILE`. Starts strictly after the group's O(1)
-    /// committed offset watermark without acquiring `vault_publication_lock` or
-    /// writing `red.queue.meta`.
     fn try_group_read_volatile_fanout(
         &self,
         queue: &str,
@@ -2218,10 +2077,6 @@ impl PrimaryQueueStore {
         self.ensure_ready_seeded(queue);
 
         let wall_now_ns = now_unix_ns();
-        // If pre-existing durable pending rows exist and have expired (e.g.
-        // right after `ALTER QUEUE ... SET LEASE_DURABILITY VOLATILE`),
-        // release them here: the durable path doesn't know which other
-        // messages are leased in memory.
         if hot.has_legacy_pending(queue) {
             return Ok(None);
         }
@@ -2235,7 +2090,6 @@ impl PrimaryQueueStore {
         let snap = super::execution_context::capture_current_snapshot();
         let mut delivered = Vec::with_capacity(count);
         let mut delivered_claims = Vec::with_capacity(count);
-        // As in a WORK queue: claimed until the end.
         let mut put_back = Vec::new();
         let release = |claims: &[super::queue_striped_volatile::VolatileLeaseSnapshot]| {
             for claim in claims {
@@ -2414,8 +2268,6 @@ impl PrimaryQueueStore {
         if hot.has_expired_deadline(queue, now_ns).unwrap_or(true) {
             return Ok((RowPublication::default(), None));
         }
-        // If legacy `queue_pending` rows exist for this queue, keep the
-        // authoritative fallback path until they are migrated/cleared.
         if hot.has_legacy_pending(queue) {
             return Ok((RowPublication::default(), None));
         }
@@ -2427,8 +2279,6 @@ impl PrimaryQueueStore {
         let snap = super::execution_context::capture_current_snapshot();
         let wall_now_ns = now_unix_ns();
         let mut selected: Vec<(MessageId, Value, u32, Vec<EntityId>)> = Vec::with_capacity(count);
-        // Messages that can't be delivered yet, delayed ones for example, must
-        // not hide the others: the search goes on up to the end of the queue.
         let mut page = count.saturating_mul(2);
         let mut after = None;
         let mut refilled = false;
@@ -2520,8 +2370,6 @@ impl PrimaryQueueStore {
             if !selection.needs_refill {
                 break;
             }
-            // The list in memory has only the first messages of the queue, and
-            // too few of them can be delivered: read the whole queue.
             if refilled {
                 return Ok((RowPublication::default(), None));
             }
@@ -2566,9 +2414,6 @@ impl PrimaryQueueStore {
                 None,
             ));
 
-            // Only emit a separate `queue_attempts_lc` row when retrying
-            // (attempts > 1) or replacing a pre-existing attempts row. On
-            // first delivery, `attempts = 1` lives directly on `queue_pending_lc`.
             if count_attempt && (attempts > 1 || !existing_attempts_ids.is_empty()) {
                 for id in existing_attempts_ids {
                     rows.deletes.push((QUEUE_META_COLLECTION.to_string(), id));
@@ -2612,16 +2457,12 @@ impl PrimaryQueueStore {
         Ok((rows, Some((config.mode, messages))))
     }
 
-    /// POP from the list in memory that READ uses, so its cost doesn't depend on
-    /// how many messages wait. The second value is false if the list couldn't
-    /// give everything: the caller then looks for the rest in the whole queue.
     fn pop_listed(
         &self,
         queue: &str,
         side: QueueSide,
         count: usize,
     ) -> Result<(Vec<(MessageId, Value)>, bool)> {
-        // Also false with row policies, so nothing has to be checked for them.
         if !self.hot_index_eligible(queue) {
             return Ok((Vec::new(), false));
         }
@@ -2655,7 +2496,6 @@ impl PrimaryQueueStore {
         while popped.len() < count {
             let selection = hot
                 .select_available_candidates(queue, side, None, &nothing_reserved, after, page)
-                // A long list has only the first messages of the queue.
                 .filter(|selection| selection.complete || side == QueueSide::Left);
             let Some(selection) = selection else {
                 break;
@@ -2694,7 +2534,6 @@ impl PrimaryQueueStore {
                     _ => {}
                 }
             }
-            // QUEUE MOVE keeps these locks until its messages are stored.
             let locks: Vec<_> = found
                 .iter()
                 .map(|&(id, _)| {
@@ -2740,8 +2579,6 @@ impl PrimaryQueueStore {
         Ok((popped, enough))
     }
 
-    /// Deletes those of `ids` that nobody else has taken, in one write, and
-    /// returns them.
     fn take_messages(
         &self,
         queue: &str,
@@ -2768,7 +2605,6 @@ impl PrimaryQueueStore {
                 return Err(queue_error(error));
             }
         };
-        // The messages are taken, so their consumer gets them in any case.
         let _ = self.send_rows(&records, &meta_cdc);
         for &id in &taken {
             if records.is_none() {
@@ -2784,8 +2620,6 @@ impl PrimaryQueueStore {
         Ok(taken.into_iter().collect())
     }
 
-    /// Runs while nobody else can store anything, possibly on the thread of
-    /// another command: a READ can have delivered a message since it was listed.
     fn prepare_take(
         &self,
         store: &UnifiedStore,
@@ -2817,8 +2651,6 @@ impl PrimaryQueueStore {
             else {
                 continue;
             };
-            // The message first: a replica that takes over in between must not
-            // deliver it again.
             rows.deletes.push((queue.to_string(), EntityId::new(id)));
             for row in meta {
                 if !super::queue_records::taken_before(previous, QUEUE_META_COLLECTION, row)
@@ -2835,9 +2667,6 @@ impl PrimaryQueueStore {
         Ok((rows, taken))
     }
 
-    /// Read only this queue's indexed configuration, including its cold base.
-    /// Cached on `QueueHotIndex` for autocommit main-branch calls and
-    /// invalidated immediately on CREATE/ALTER/DROP QUEUE.
     pub(crate) fn lifecycle_config(&self, queue: &str) -> LifecycleConfig {
         let store = self.store();
         let config = if self.hot_index_eligible(queue) {
@@ -2968,23 +2797,9 @@ impl PrimaryQueueStore {
         if lifecycle_hit.is_some() {
             return lifecycle_hit;
         }
-        // Compat path: no lifecycle row exists, but the legacy delivery
-        // path may have reserved this message under a `queue_pending` row.
-        // Migrate it into the lifecycle representation so the rest of the
-        // adapter (ack / release / bump / read_lock_deadline, all keyed by
-        // delivery_id) resolves it through the normal `*_lc` machinery.
         self.migrate_legacy_pending(queue, message_id, group)
     }
 
-    /// One-shot migration of a single legacy `queue_pending` row into the
-    /// lifecycle representation. Forges a `delivery_id`, writes the
-    /// `queue_pending_lc` row (anchoring the lock deadline to the legacy
-    /// `delivered_at_ns` plus the queue's configured lock window), carries
-    /// the legacy `delivery_count` over to `queue_attempts_lc` so the
-    /// attempt counters agree across both views, then deletes the legacy
-    /// row — leaving the message pending in exactly one representation.
-    /// Returns the freshly-written lifecycle entry, or `None` when no
-    /// matching legacy row exists.
     fn migrate_legacy_pending(
         &self,
         queue: &str,
@@ -3026,25 +2841,16 @@ impl PrimaryQueueStore {
         );
         self.insert_meta_row(fields).ok()?;
 
-        // Carry the legacy delivery_count across so the attempt counter
-        // is consistent between the two views for the same message.
         if delivery_count > 0 {
             let _ = self.write_attempts(queue, message_id, group, delivery_count);
         }
 
-        // Drop the legacy row last — only after the lifecycle row is
-        // durably in place, so a failure mid-migration never strands the
-        // message in *neither* representation.
         let _ = super::vcs_queue::delete_metadata(self.store().as_ref(), legacy_eid);
         self.runtime.queue_hot_index().invalidate_pending(queue);
 
         self.find_pending_by_delivery(&delivery_id)
     }
 
-    /// Message ids currently reserved through the legacy `queue_pending`
-    /// path on `queue` (optionally scoped to `group`). Read-only — used to
-    /// keep legacy-pending messages out of the lifecycle "available" view
-    /// without migrating them (migration only happens on explicit resolve).
     fn legacy_pending_message_ids(&self, queue: &str, group: Option<&str>) -> Vec<MessageId> {
         let queue_owned = queue.to_string();
         let group_owned = group.map(|g| g.to_string());
@@ -3078,7 +2884,6 @@ impl PrimaryQueueStore {
         from_attempts.max(from_pending)
     }
 
-    /// Attempts per message of `queue`, for every message delivered at least once.
     pub(crate) fn recorded_attempts(&self, queue: &str) -> HashMap<MessageId, u64> {
         let mut recorded = HashMap::new();
         for kind in [KIND_ATTEMPTS_LC, KIND_PENDING_LC] {
@@ -3111,7 +2916,6 @@ impl PrimaryQueueStore {
         self.change_meta_rows(&old, Some(fields))?;
 
         let store = self.store();
-        // ROLLBACK takes back the row above, not a change of the message.
         if super::vcs_queue::runtime(store.as_ref()).is_some()
             || self.runtime.current_xid().is_some()
         {
@@ -3121,7 +2925,6 @@ impl PrimaryQueueStore {
         Ok(())
     }
 
-    /// The count that the message itself shows. The metadata row decides.
     fn show_attempts(&self, queue: &str, message_id: MessageId, attempts: u32) {
         if let Some(manager) = self.store().get_collection(queue) {
             if let Some(mut entity) = manager.get(EntityId::new(message_id)) {
@@ -3133,16 +2936,10 @@ impl PrimaryQueueStore {
         }
     }
 
-    /// Autocommit has no transaction around the rows of one queue command, so
-    /// each command must publish its rows together.
     fn publishes_alone(&self) -> bool {
         !UnifiedStore::deferred_store_wal_capture_active() && self.runtime.current_xid().is_none()
     }
 
-    /// Take away the reservation of a delivery that failed and store its
-    /// attempt count, both in one WAL batch. Written one after the other, a
-    /// crash in between counted the same delivery again or lost all earlier
-    /// ones. Call under the publication lock, only when `publishes_alone`.
     fn publish_failed_delivery(
         &self,
         pending_id: EntityId,
@@ -3199,10 +2996,6 @@ impl PrimaryQueueStore {
             .into_iter()
             .filter_map(|(_, row)| row_u64(&row, "message_id"))
             .collect();
-        // Union the legacy `queue_pending` reservations so a message
-        // reserved through the legacy delivery path stays out of the
-        // lifecycle "available" set — otherwise `deliver` would forge a
-        // second, parallel pending row for the same message (issue #625).
         ids.extend(self.legacy_pending_message_ids(queue, group));
         ids
     }
@@ -3244,12 +3037,6 @@ impl PrimaryQueueStore {
         let Some(manager) = store.get_collection(queue) else {
             return Vec::new();
         };
-        // Honour the calling connection's MVCC snapshot: a queue message
-        // retired through `delete_message_with_state` inside a transaction
-        // stamps `xmax` and is only invisible to consumers once the txn
-        // commits — same contract the legacy `load_queue_message_views_with_runtime`
-        // applies. Without this, a committed lifecycle ack still surfaces
-        // the message on subsequent reads.
         let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
         let (mut out, _) =
             manager.scan_project_zoned_with_stats(snap_ctx.as_ref(), &[], |entity| {
@@ -3274,9 +3061,6 @@ impl PrimaryQueueStore {
         out
     }
 
-    /// The messages that a consumer may take: the visible ones without those
-    /// that another open transaction is removing. VERSIONED queues find such a
-    /// conflict at COMMIT.
     fn list_free_messages(&self, queue: &str) -> Vec<QueueMessageOrdered> {
         let mut messages = self.list_queue_messages(queue);
         if super::vcs_queue::runtime(self.store().as_ref()).is_none() {
@@ -3285,10 +3069,6 @@ impl PrimaryQueueStore {
         messages
     }
 
-    /// The free messages for a list that every client uses, and the lowest
-    /// position that an open transaction is removing. Call under the publication
-    /// fence. The snapshot of the statement can be older than a COMMIT that has
-    /// already cleared the list: its messages would then be missing for good.
     fn committed_messages(&self, queue: &str) -> (Vec<QueueMessageOrdered>, Option<u64>) {
         let manager = self.runtime.snapshot_manager();
         let (snapshot, _retention) = manager.fresh_retained_snapshot();
@@ -3342,14 +3122,6 @@ impl PrimaryQueueStore {
     }
 }
 
-/// Production [`QueueTxnContext`]: retires the underlying queue message
-/// through the runtime MVCC path (`delete_message_with_state` →
-/// `current_xid → set_xmax → record_pending_tombstone`), so a lifecycle
-/// ack/purge that rolls back leaves the message visible again and a
-/// committed one removes it — parity with the legacy delivery path. Holds
-/// a clone of the runtime; the live xid / connection are resolved from
-/// the caller's Statement-frame thread at retire time. No new transaction
-/// is opened.
 pub(crate) struct RuntimeQueueBridge {
     runtime: RedDBRuntime,
 }
@@ -3377,8 +3149,6 @@ fn delete_message_with_state(
     if let Some(runtime) = runtime {
         if let Some(xid) = runtime.write_xid(queue) {
             let _publication = store.vault_publication_lock.lock();
-            // A checkpoint can have moved the message to disk. Looked for only in
-            // memory, it was deleted at once, and ROLLBACK did not bring it back.
             let entity = store
                 .try_get(queue, entity_id, usize::MAX)
                 .map_err(queue_error)?;
@@ -3394,8 +3164,6 @@ fn delete_message_with_state(
                 }
                 entity.set_xmax(xid);
                 let row = entity.logical_id();
-                // COMMIT writes this to the log with the other changes of the
-                // transaction. Without it, a crash brings the message back.
                 store
                     .persist_entities_to_pager_wal_only(queue, std::slice::from_ref(&entity))
                     .map_err(queue_error)?;
@@ -3421,8 +3189,6 @@ fn delete_message_with_state(
 
     if let Some(runtime) = runtime.filter(|runtime| runtime.queue_autocommit(store)) {
         let mut rows = crate::storage::unified::store::RowPublication::default();
-        // The message first: a replica that takes over in between must not
-        // deliver it again.
         rows.deletes.push((queue.to_string(), entity_id));
         for id in message_state_rows(store, queue, message_id) {
             rows.deletes.push((QUEUE_META_COLLECTION.to_string(), id));
@@ -3462,7 +3228,6 @@ fn remove_message_state(store: &UnifiedStore, queue: &str, message_id: MessageId
     rows
 }
 
-/// The rows of `red.queue.meta` that belong to one message.
 pub(super) fn message_state_rows(
     store: &UnifiedStore,
     queue: &str,
@@ -3524,8 +3289,6 @@ enum FanoutHotApply {
     },
 }
 
-/// The stored progress of the consumer groups of `queue`, as `(position, message)`.
-/// The message itself can be gone, by TTL or `POP` for example.
 pub(super) fn group_progress(
     store: &UnifiedStore,
     queue: &str,
@@ -3554,14 +3317,12 @@ pub(super) fn group_progress(
         .collect())
 }
 
-/// The highest position that a group has finished.
 pub(super) fn finished_position(
     store: &UnifiedStore,
     queue: &str,
 ) -> crate::RedDBResult<Option<u64>> {
     Ok(group_progress(store, queue)?
         .into_iter()
-        // SEEK TO POSITION names a place, which no message needs to have.
         .filter(|(_, message)| *message != u64::MAX)
         .map(|(position, _)| position)
         .max())
@@ -3662,7 +3423,6 @@ impl QueueStore for PrimaryQueueStore {
             .map(|m| m.id.raw())
             .filter(|id| !pending.contains(id))
             .filter(|id| {
-                // Issue #722: skip messages with a future `available_at_ns`.
                 super::impl_queue::read_message_available_at_ns(
                     store.as_ref(),
                     queue,
@@ -3699,7 +3459,6 @@ impl QueueStore for PrimaryQueueStore {
             .map(|m| m.id.raw())
             .filter(|id| !pending.contains(id) && !acked.contains(id))
             .filter(|id| {
-                // Issue #722: skip delayed messages.
                 super::impl_queue::read_message_available_at_ns(
                     store.as_ref(),
                     queue,
@@ -3740,7 +3499,6 @@ impl QueueStore for PrimaryQueueStore {
         if let Some((entity_id, existing)) =
             self.find_pending_entry_by_key(queue, message_id, group)
         {
-            // Refresh deadline; same delivery_id and count.
             let mut fields = HashMap::new();
             fields.insert("kind".into(), Value::text(KIND_PENDING_LC.to_string()));
             fields.insert("queue".into(), Value::text(queue.to_string()));
@@ -3861,7 +3619,6 @@ impl QueueStore for PrimaryQueueStore {
             }
         }
         drop(_publication);
-        // The messages are taken, so their consumer gets them in any case.
         let _ = self.send_rows(&records, &meta_cdc);
         Ok(deliveries)
     }
@@ -3896,16 +3653,9 @@ impl QueueStore for PrimaryQueueStore {
         let (entity_id, row) = self
             .find_pending_by_delivery(delivery_id)
             .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.to_string()))?;
-        // Clear the adapter's own bookkeeping rows eagerly (pending +
-        // attempts): these are lifecycle meta-state, not the durable
-        // message.
         super::vcs_queue::delete_metadata(self.store().as_ref(), entity_id).map_err(queue_error)?;
         let _ = self.emit_meta_delete_ids(&[entity_id]);
         self.clear_attempts(&row.queue, row.message_id, &row.group);
-        // Retire the underlying message through the runtime MVCC path
-        // (current_xid → set_xmax → record_pending_tombstone) rather than
-        // an immediate hard delete, so an ack inside a statement that
-        // rolls back leaves the message visible again.
         self.retire_message_mvcc(txn, &row.queue, row.message_id)?;
         self.runtime.queue_hot_index().invalidate_queue(&row.queue);
         Ok(())
@@ -3969,8 +3719,6 @@ impl QueueStore for PrimaryQueueStore {
         }
         let store = self.store();
         let publication = store.vault_publication_lock.lock();
-        // Looked up under the lock: a second NACK of the same delivery finds
-        // nothing and doesn't count it again.
         let (pending_id, row) = self
             .find_pending_by_delivery(delivery_id)
             .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.to_string()))?;
@@ -4038,8 +3786,6 @@ impl QueueStore for PrimaryQueueStore {
                 })
                 .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
             let (queue, meta_cdc) = res?;
-            // Only this stored delivery changed. Leases that are only in memory,
-            // of this and of other queues, still belong to their consumers.
             self.runtime.queue_hot_index().reload_pending(&queue);
             return self.send_rows(&records, &meta_cdc);
         }
@@ -4073,12 +3819,6 @@ impl QueueStore for PrimaryQueueStore {
     }
 
     fn read_max_attempts(&self, queue: &str, message_id: MessageId) -> u32 {
-        // Mirrors `impl_queue::queue_message_max_attempts`: the value is
-        // stamped onto each `QueueMessageData` at push time from the
-        // descriptor's `max_attempts`. Falling back to the crate-wide
-        // default when the message is missing or the entity isn't a
-        // queue message keeps the trait surface total — the caller
-        // shouldn't have to handle "deleted underneath us" here.
         let store = self.store();
         let Some(entity) = store.get(queue, EntityId::new(message_id)) else {
             return DEFAULT_READ_MAX_ATTEMPTS;
@@ -4099,7 +3839,6 @@ impl QueueStore for PrimaryQueueStore {
         let pending = self.read_pending_attempt(delivery_id)?;
         if self.runtime.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active()
         {
-            // Join an existing transaction instead of starting a second WAL publication.
             if fanout && self.runtime.current_xid().is_some() {
                 return Err(queue_error("FANOUT queue retirement is autocommit-only"));
             }
@@ -4133,8 +3872,6 @@ impl QueueStore for PrimaryQueueStore {
         ordering_key: Option<&str>,
     ) -> Result<()> {
         self.ensure_dlq(dlq_target)?;
-        // The server moves the message, possibly one of another tenant whose
-        // lease expired, so the caller's policies don't apply.
         let command = reddb_rql::ast::QueueCommand::Push {
             queue: dlq_target.to_owned(),
             value: original,
@@ -4154,19 +3891,12 @@ impl QueueStore for PrimaryQueueStore {
     fn read_lock_deadline(&self, delivery_id: &str) -> Option<Instant> {
         let (_, row) = self.find_pending_by_delivery(delivery_id)?;
         let now_ns = now_unix_ns();
-        // Persisted deadline is unix-ns; convert to a live Instant by
-        // anchoring to Instant::now(). Sub-second drift across the
-        // conversion is acceptable — `Instant` is intrinsically wall-
-        // clock-unsafe and lock expiry semantics use this only as an
-        // approximation for the deadline-eviction loop (slice 8).
         let remaining_ns = row.lock_deadline_ns.saturating_sub(now_ns);
         Some(Instant::now() + Duration::from_nanos(remaining_ns))
     }
 
     fn read_message(&self, queue: &str, message_id: MessageId) -> Option<Value> {
         let store = self.store();
-        // Queue selection can return a disk-only message after cold boot.
-        // The store lookup merges the resident overlay with the paged base.
         let entity = match store.try_get(queue, EntityId::new(message_id), usize::MAX) {
             Ok(entity) => entity?,
             Err(error) => {
@@ -4210,14 +3940,6 @@ impl QueueStore for PrimaryQueueStore {
     }
 
     fn purge_queue(&self, txn: &QueueTxn, queue: &str) -> Result<usize> {
-        // Snapshot every message id on the queue so the tombstones we
-        // record match the rows we actually remove. Pending rows may
-        // reference message ids that are still present in
-        // `list_queue_messages` (mark_pending does not remove the
-        // underlying message) so the queue's own listing is the
-        // authoritative source. Anything that *only* lives in the
-        // pending meta-row stream (no backing queue message) gets
-        // tombstoned too — matches the in-memory contract.
         let mut ids: Vec<MessageId> = self
             .list_queue_messages(queue)
             .into_iter()
@@ -4239,17 +3961,11 @@ impl QueueStore for PrimaryQueueStore {
             )
         });
 
-        // Retire each message through the runtime MVCC path (rollback-safe)
-        // rather than an immediate hard delete; `retire_message_mvcc` also
-        // records the per-message tombstone on `txn`, in the same shape
-        // `ack_pending` uses.
         for message_id in &ids {
             self.retire_message_mvcc(txn, queue, *message_id)?;
         }
         let mut old_meta = Vec::new();
         if ids.len() < queued {
-            // Messages that the caller may not remove stay, with their
-            // deliveries and the progress of the groups.
             for message_id in &ids {
                 old_meta.extend(message_state_rows(
                     self.store().as_ref(),
@@ -4258,9 +3974,6 @@ impl QueueStore for PrimaryQueueStore {
                 ));
             }
         } else {
-            // Sweep every meta-row keyed off this queue (pending, acked,
-            // attempts, group offsets) — none of them are meaningful once the
-            // underlying messages are gone.
             for kind in [
                 KIND_PENDING_LC,
                 KIND_ACKED_LC,
@@ -4283,11 +3996,6 @@ impl QueueStore for PrimaryQueueStore {
     }
 
     fn pending_deliveries_for_queue(&self, queue: &str) -> Vec<PendingDeliveryView> {
-        // Walk every `queue_pending_lc` meta-row scoped to this queue and
-        // hydrate it into the trait-level view. The persisted deadline is
-        // unix-ns; convert to a live `Instant` the same way
-        // `read_lock_deadline` does so the caller compares against
-        // `Clock::now()` in a single domain.
         let now_i = Instant::now();
         let now_w = now_unix_ns();
         self.subject_rows(KIND_PENDING_LC, queue, None, None)
@@ -4311,10 +4019,6 @@ impl QueueStore for PrimaryQueueStore {
     }
 
     fn reclaim_expired(&self, txn: &QueueTxn, queue: &str, now: Instant) -> Result<()> {
-        // Persisted deadlines are wall-clock unix-ns (see
-        // `instant_to_unix_ns` at `mark_pending` time). Convert the
-        // monotonic `now` argument the same way so the comparison
-        // happens in a single domain.
         let now_ns = instant_to_unix_ns(now);
         let alone = self.publishes_alone();
         let store = self.store();
@@ -4333,16 +4037,12 @@ impl QueueStore for PrimaryQueueStore {
             if row_text(&row, "kind").as_deref() == Some(KIND_PENDING_LC)
                 && row_u64(&row, "lock_deadline_ns").is_some_and(|deadline| deadline <= now_ns)
             {
-                // Retire an exhausted lease while its handle is still durable. A
-                // failed DLQ write must leave the same pending row available for retry.
                 if let (Some(group), Some(message_id)) =
                     (row_text(&row, "group"), row_u64(&row, "message_id"))
                 {
                     let config = self.lifecycle_config(queue);
                     let fanout = config.mode == crate::storage::queue::QueueMode::Fanout;
                     let prior = self.read_attempts_row_only(queue, message_id, &group);
-                    // WORK embeds deliveries. FANOUT counts failures per group,
-                    // so an expired lease consumes one additional attempt.
                     let attempts = if fanout {
                         prior.saturating_add(1)
                     } else {
@@ -4360,8 +4060,6 @@ impl QueueStore for PrimaryQueueStore {
                     if prior < attempts {
                         if alone {
                             let publication = store.vault_publication_lock.lock();
-                            // Another reader, a NACK or an EXTEND can have changed
-                            // this delivery since the search.
                             let unchanged = row_text(&row, "delivery_id").is_none_or(|delivery| {
                                 self.delivery_rows(&delivery)
                                     .into_iter()
@@ -4373,7 +4071,6 @@ impl QueueStore for PrimaryQueueStore {
                             let (records, meta_cdc) = self
                                 .publish_failed_delivery(id, queue, &group, message_id, attempts)?;
                             drop(publication);
-                            // The change is stored, so the read goes on.
                             let _ = self.send_rows(&records, &meta_cdc);
                             released.push(message_id);
                             continue;
@@ -4391,8 +4088,6 @@ impl QueueStore for PrimaryQueueStore {
         if !released.is_empty() {
             let hot = self.runtime.queue_hot_index();
             hot.reload_pending(queue);
-            // The in-memory list of a WORK queue left these messages out while
-            // they were being processed.
             let released: Vec<(u64, MessageId)> = released
                 .into_iter()
                 .filter_map(|id| {
@@ -4445,15 +4140,12 @@ impl QueueStore for PrimaryQueueStore {
             let Some(_guard) = message_lock.try_lock() else {
                 continue;
             };
-            // A READ publishes its deliveries under this lock. In a transaction
-            // the removal needs no disk write before COMMIT.
             let store = self.store();
             let _publication = self
                 .runtime
                 .current_xid()
                 .is_some()
                 .then(|| store.vault_publication_lock.lock());
-            // Another consumer can have taken the message since it was listed.
             if !super::impl_queue::queue_message_is_free(
                 &self.runtime,
                 store.as_ref(),
@@ -4525,13 +4217,6 @@ impl QueueStore for PrimaryQueueStore {
         side: QueueSide,
         count: usize,
     ) -> Result<usize> {
-        // Atomic-ish move: pop the source-side messages (retiring them
-        // through the MVCC tombstone path), then insert each payload on
-        // `dest` via the same `enqueue` machinery the inline
-        // `impl_queue::execute_queue_move` uses. On insert failure the
-        // already-inserted destination rows are rolled back; the source
-        // pops have already retired, so on rollback they revive via
-        // MVCC when the surrounding statement aborts.
         if count == 0 {
             return Ok(0);
         }
@@ -4831,8 +4516,6 @@ mod tests {
             }
             assert!(batch_ids(&runtime, "competing", "workers", 1).is_empty());
 
-            // Race the same ACK set twice. Exactly one caller may retire it;
-            // unrelated ACKs must still commit successfully.
             let start = Arc::new(std::sync::Barrier::new(CONSUMERS + 1));
             let before_ack = bounded.then(|| committed_queue_batches(&path));
             std::thread::scope(|scope| {
@@ -4874,7 +4557,6 @@ mod tests {
                 );
             }
             drop(runtime);
-            // First boot replays WAL; later boots read checkpointed state.
             for _ in 0..3 {
                 let runtime = RedDBRuntime::with_options(options()).expect("cold boot");
                 assert!(
@@ -4965,7 +4647,6 @@ mod tests {
                 .len(),
             2
         );
-        // As before the transaction: in work with their consumer.
         assert!(batch_ids(&rt, "batch_tx", "workers", 2).is_empty());
         rt.execute_query(&format!(
             "QUEUE ACK batch_tx BATCH GROUP workers ({})",
@@ -5151,7 +4832,6 @@ mod tests {
         )
         .expect("primary");
         let ps = PrimaryQueueStore::new(rt.clone());
-        // Records of a collection that doesn't exist are left out.
         rt.db()
             .store()
             .get_or_create_collection(QUEUE_META_COLLECTION);
@@ -5337,9 +5017,6 @@ mod tests {
             "CREATE QUEUE qcfg MAX_ATTEMPTS 7 LOCK_DEADLINE_MS 4000 WITH DLQ qcfg_dlq",
         )
         .expect("create");
-        // Push a message so the descriptor's `MAX_ATTEMPTS 7` lands on
-        // a `QueueMessageData` row — that's where `read_max_attempts`
-        // now sources the per-message budget.
         push(&rt, "qcfg", "p");
 
         let ps = PrimaryQueueStore::new(rt);
@@ -5452,8 +5129,6 @@ mod tests {
             Duration::from_millis(DEFAULT_QUEUE_LOCK_DEADLINE_MS)
         );
         assert!(cfg.dlq_target.is_none());
-        // No queue → `read_max_attempts` falls back to the crate default
-        // rather than erroring; keeps the trait surface total.
         assert_eq!(
             ps.read_max_attempts("missing", 0),
             DEFAULT_READ_MAX_ATTEMPTS,
@@ -5477,7 +5152,6 @@ mod tests {
         assert_eq!(first[0].payload, Value::text("alpha"));
         assert!(!first[0].delivery_id.is_empty());
 
-        // Pending row blocks redelivery of the same message.
         let second = lc
             .deliver(&QueueTxn::new(), "qround", "workers", 1)
             .expect("deliver-2");
@@ -5488,7 +5162,6 @@ mod tests {
         lc.ack(&QueueTxn::new(), &first[0].delivery_id)
             .expect("ack");
 
-        // After ack the underlying message is gone — only `beta` remains and it's pending.
         let remaining = list_message_ids(&lc.store_ref(), "qround");
         assert_eq!(remaining.len(), 1);
 
@@ -5508,7 +5181,6 @@ mod tests {
         let cfg = ps.lifecycle_config("qdlq");
         let lc = QueueLifecycle::new(ps, cfg);
 
-        // First nack → Requeued.
         let a = lc
             .deliver(&QueueTxn::new(), "qdlq", "workers", 1)
             .expect("deliver-a");
@@ -5516,7 +5188,6 @@ mod tests {
         lc.nack(&QueueTxn::new(), &a[0].delivery_id)
             .expect("nack-a");
 
-        // Second nack → MovedToDlq.
         let b = lc
             .deliver(&QueueTxn::new(), "qdlq", "workers", 1)
             .expect("deliver-b");
@@ -5532,13 +5203,11 @@ mod tests {
             ]
         );
 
-        // Source queue is now empty.
         assert!(lc
             .deliver(&QueueTxn::new(), "qdlq", "workers", 1)
             .unwrap()
             .is_empty());
 
-        // DLQ has the original payload.
         let dlq_msgs = lc.store_ref().list_queue_messages("qdlq_dlq");
         assert_eq!(dlq_msgs.len(), 1);
         assert_eq!(
@@ -5565,10 +5234,8 @@ mod tests {
             .mark_pending(&t, "qpersist", mid, "g", "c", deadline)
             .expect("mark");
         assert!(!id.is_empty());
-        // Persisted delivery_id is base32-lower.
         assert!(id.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));
 
-        // read_lock_deadline returns a live Instant within the expected window.
         let observed = ps.read_lock_deadline(&id).expect("deadline");
         let now = Instant::now();
         assert!(observed >= now, "deadline must be in the future");
@@ -5577,7 +5244,6 @@ mod tests {
             "deadline should be within original window"
         );
 
-        // Idempotent on same key.
         let id2 = ps
             .mark_pending(
                 &t,
@@ -5644,10 +5310,6 @@ mod tests {
                 .attempts,
             1
         );
-        // Publish the one-time result-cache metadata before repeated cold
-        // boots start comparing queue index roots. The queue contract is that
-        // unchanged queue data reuses its roots; a store-format activation is
-        // an unrelated structural checkpoint.
         assert!(runtime.result_cache_snapshot().0.is_some());
         runtime.flush().expect("queue checkpoint");
         drop(seed);
@@ -5764,12 +5426,6 @@ mod tests {
         assert!(matches!(err, QueueStoreError::UnknownDelivery(_)));
     }
 
-    // Issue #625 — legacy `queue_pending` divergence. A message reserved
-    // through the pre-lifecycle delivery path (`QUEUE READ`, which persists
-    // a `queue_pending` meta-row) must be resolvable and ack-able through
-    // the lifecycle adapter. `_work_default` is the WORK-mode default
-    // consumer group the legacy read path auto-creates when GROUP is
-    // omitted (see `impl_queue::WORK_DEFAULT_GROUP`).
     const WORK_DEFAULT_GROUP: &str = "_work_default";
 
     #[test]
@@ -5778,8 +5434,6 @@ mod tests {
         rt.execute_query("CREATE QUEUE qlegacy").expect("create");
         push(&rt, "qlegacy", "legacy-payload");
 
-        // Reserve via the LEGACY delivery path — persists a `queue_pending`
-        // row, never a `queue_pending_lc` row.
         rt.execute_query("QUEUE READ qlegacy CONSUMER c1 COUNT 1")
             .expect("legacy read reserves the message");
 
@@ -5788,21 +5442,17 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         let mid = msgs[0].id.raw();
 
-        // The lifecycle adapter must SEE the legacy pending state.
         let delivery_id = ps
             .find_pending_by_key("qlegacy", mid, WORK_DEFAULT_GROUP)
             .expect("legacy-reserved message must resolve through the lifecycle adapter");
         assert!(!delivery_id.is_empty());
 
-        // Idempotent: a second resolve returns the same handle (the first
-        // call migrated the row into the lifecycle representation).
         assert_eq!(
             ps.find_pending_by_key("qlegacy", mid, WORK_DEFAULT_GROUP)
                 .as_deref(),
             Some(delivery_id.as_str()),
         );
 
-        // ...and the handle is ack-able through the lifecycle adapter.
         let t = QueueTxn::new();
         ps.ack_pending(&t, &delivery_id)
             .expect("ack legacy-reserved message via lifecycle adapter");
@@ -5818,23 +5468,17 @@ mod tests {
         rt.execute_query("CREATE QUEUE qcount").expect("create");
         push(&rt, "qcount", "p");
 
-        // Legacy read reserves the message and stamps delivery_count = 1.
         rt.execute_query("QUEUE READ qcount CONSUMER c1 COUNT 1")
             .expect("legacy read");
 
         let ps = PrimaryQueueStore::new(rt);
         let mid = ps.list_queue_messages("qcount")[0].id.raw();
 
-        // No double-counting: a legacy-pending message must not look
-        // available to the lifecycle adapter, or `deliver` would reserve a
-        // *second*, parallel `queue_pending_lc` row for the same message.
         assert!(
             ps.available_messages("qcount", QueueSide::Left).is_empty(),
             "legacy-pending message must not appear available to the lifecycle adapter",
         );
 
-        // Resolving migrates the row; the lifecycle attempts counter must
-        // agree with the legacy delivery_count (1) for the same message.
         let _ = ps
             .find_pending_by_key("qcount", mid, WORK_DEFAULT_GROUP)
             .expect("resolve");
@@ -5844,8 +5488,6 @@ mod tests {
             "lifecycle attempts must match the legacy delivery_count",
         );
 
-        // Exactly one representation after the slice: the message is
-        // pending once (the legacy row was migrated away, not duplicated).
         let pending = ps.pending_message_ids("qcount", None);
         assert_eq!(
             pending.iter().filter(|&&m| m == mid).count(),
@@ -5853,19 +5495,6 @@ mod tests {
             "message must be pending in exactly one representation",
         );
     }
-
-    // Issue #624 — QueueTxn wired to runtime MVCC (rollback-safe ack).
-    //
-    // A lifecycle ack runs the underlying message retirement through
-    // `current_xid → set_xmax → record_pending_tombstone` instead of an
-    // immediate hard delete. Inside a transaction that rolls back, the
-    // message must be visible again; on commit it must be gone — parity
-    // with the pre-lifecycle delete-with-state behavior.
-    //
-    // Observable through the legacy `QUEUE READ` path, which applies MVCC
-    // snapshot visibility (so a committed tombstone hides the message and
-    // a rolled-back one revives it). `new_txn()` binds the live runtime
-    // connection so `ack_pending` drives the real MVCC retire.
 
     #[test]
     fn lifecycle_ack_rolled_back_revives_message() {
@@ -5876,8 +5505,6 @@ mod tests {
         let ps = PrimaryQueueStore::new(rt.clone());
         let mid = ps.list_queue_messages("qrollback")[0].id.raw();
 
-        // Reserve a lifecycle delivery, then ack it *inside* a transaction
-        // and roll back. The MVCC retire must be undone.
         let txn = ps.new_txn();
         let did = ps
             .mark_pending(
@@ -5937,8 +5564,6 @@ mod tests {
             "committed lifecycle ack must remove the message \
              (parity with delete_message_with_state)",
         );
-        // The retire is also observable on the bound txn — exactly one
-        // tombstone for the acked message.
         assert_eq!(
             txn.recorded_tombstones(),
             vec![crate::storage::queue::lifecycle::TombstoneRecord {
@@ -5971,7 +5596,6 @@ mod tests {
         assert_ne!(a[0].delivery_id, b[0].delivery_id);
 
         lc.ack(&QueueTxn::new(), &a[0].delivery_id).expect("ack-a");
-        // A no longer sees the message; B's pending row remains valid.
         assert!(lc
             .deliver(&QueueTxn::new(), "qfan", "subs.a", 1)
             .unwrap()
@@ -6007,7 +5631,6 @@ mod tests {
             assert_eq!(rec.get("delivery_count"), Some(&Value::UnsignedInteger(1)));
         }
 
-        // Verify zero `queue_attempts_lc` meta rows were written on first delivery.
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(
             ps.subject_rows(KIND_ATTEMPTS_LC, "qbatch", None, None)
@@ -6073,7 +5696,6 @@ mod tests {
         rt.flush().expect("flush");
         drop(rt);
 
-        // Cold reopen must preserve attempts=1 directly from queue_pending_lc.
         let rt2 = RedDBRuntime::with_options(options).expect("reopen");
         let ps2 = PrimaryQueueStore::new(rt2.clone());
         assert_eq!(ps2.read_attempts("qretry", mid, "workers"), 1);
@@ -6082,7 +5704,6 @@ mod tests {
             1
         );
 
-        // The first NACK gives the message back, the second READ is delivery 2.
         rt2.execute_query(&format!("QUEUE NACK qretry WITH delivery_id = '{did1}'"))
             .expect("nack 1");
         let second = rt2
@@ -6098,7 +5719,6 @@ mod tests {
             other => panic!("expected delivery_id, got {other:?}"),
         };
 
-        // Both deliveries are used up, so the second NACK moves it to the DLQ.
         rt2.execute_query(&format!("QUEUE NACK qretry WITH delivery_id = '{did2}'"))
             .expect("nack 2");
         let dlq = rt2
@@ -6330,8 +5950,6 @@ mod tests {
                 assert_eq!(ids.len(), 1, "{durability}, expire={expire}");
                 assert_eq!(ps.read_max_attempts("dead", ids[0]), 7);
                 drop(ps);
-                // A separate group READ after reopen must be able to reserve the
-                // promoted payload. Exercise live and reopened first reads.
                 let rt = if reopen {
                     rt.checkpoint().unwrap();
                     drop(rt);
@@ -6493,7 +6111,6 @@ mod tests {
             .expect("read 25");
         assert_eq!(r1.result.records.len(), 25);
 
-        // Zero pending/attempts rows written to red.queue.meta!
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(ps
             .subject_rows(KIND_PENDING_LC, "qvol", None, None)
@@ -6515,7 +6132,6 @@ mod tests {
         rt.execute_query(&format!("QUEUE ACK qvol BATCH GROUP workers ({ids})"))
             .expect("ack 25");
 
-        // Read 10 more without ACKing (in-flight at simulated crash time).
         let r2 = rt
             .execute_query("QUEUE READ qvol GROUP workers CONSUMER c0 COUNT 10")
             .expect("read 10 in-flight");
@@ -6529,8 +6145,6 @@ mod tests {
         drop(ps);
         drop(rt);
 
-        // Cold reopen: the 25 ACKed messages stay gone; all 25 un-ACKed messages
-        // (including the 10 that were in-flight at crash time) recover immediately.
         let rt2 = RedDBRuntime::with_options(options).expect("reopen");
         let recovered = rt2
             .execute_query("QUEUE READ qvol GROUP workers CONSUMER c1 COUNT 50")
@@ -6578,7 +6192,6 @@ mod tests {
         ))
         .expect("extend volatile lease");
 
-        // Wait past extended deadline -> reclaims cleanly and bumps attempt to 2.
         std::thread::sleep(Duration::from_millis(85));
         let r2 = rt
             .execute_query("QUEUE READ qvol_dlq GROUP workers CONSUMER c1 COUNT 1")
@@ -6593,7 +6206,6 @@ mod tests {
             other => panic!("expected delivery_id: {other:?}"),
         };
 
-        // Delivery 2 of 2 fails -> durably promotes to DLQ!
         rt.execute_query(&format!("QUEUE NACK qvol_dlq WITH delivery_id = '{did2}'"))
             .expect("nack to dlq");
         let dlq = rt
@@ -6748,8 +6360,6 @@ mod tests {
                 .expect("ack 20");
         }
 
-        // O(1) metadata invariant: zero per-message `queue_acked_lc` rows,
-        // exactly ONE `queue_group_offset_lc` watermark row for `analytics`!
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(
             ps.subject_rows(KIND_ACKED_LC, "ev_o1", Some("analytics"), None)
@@ -6762,7 +6372,6 @@ mod tests {
             1
         );
 
-        // `analytics` sees 0 remaining; independent `billing` still sees all 40.
         let a_done = rt
             .execute_query("QUEUE READ ev_o1 GROUP analytics CONSUMER a0 COUNT 10")
             .expect("analytics drained");
@@ -6798,7 +6407,6 @@ mod tests {
             })
             .collect();
 
-        // ACK m2 and m1 out of order (gap at m0).
         rt.execute_query(&format!(
             "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
             dids[2]
@@ -6819,7 +6427,6 @@ mod tests {
             .subject_rows(KIND_GROUP_OFFSET_LC, "ev_ooo", Some("g1"), None)
             .is_empty());
 
-        // Closing the gap at m0 absorbs m0 + m1 + m2 into ONE watermark row!
         rt.execute_query(&format!(
             "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
             dids[0]
@@ -6836,7 +6443,6 @@ mod tests {
             1
         );
 
-        // ACK m3 advances watermark again; still 1 row and 0 remaining.
         rt.execute_query(&format!(
             "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
             dids[3]
@@ -6883,7 +6489,6 @@ mod tests {
         rt.execute_query(&format!("QUEUE PUSH ev_seek BATCH ({vals})"))
             .expect("push 20");
 
-        // Drain all 20 for g1, and first 5 for g2.
         let g1_all = rt
             .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 20")
             .expect("g1 read 20");
@@ -6916,7 +6521,6 @@ mod tests {
         rt.execute_query(&format!("QUEUE ACK ev_seek BATCH GROUP g2 ({g2_ids})"))
             .expect("g2 ack 5");
 
-        // Seek g1 to OFFSET 10 -> lag == 10, read 5 (s-10..s-14), ACK them.
         let seek_off = rt
             .execute_query("QUEUE GROUP SEEK ev_seek g1 TO OFFSET 10")
             .expect("seek offset 10");
@@ -6965,7 +6569,6 @@ mod tests {
         rt.execute_query(&format!("QUEUE ACK ev_seek BATCH GROUP g1 ({mid_ids})"))
             .expect("ack mid 5");
 
-        // Flush + cold reopen: g1 must resume at s-15..s-19, g2 at s-05..s-19.
         rt.flush().expect("flush");
         drop(rt);
         let rt2 = RedDBRuntime::with_options(options).expect("reopen");
@@ -6995,7 +6598,6 @@ mod tests {
             Some(&Value::text("s-05"))
         );
 
-        // Seek g1 TO POSITION (mid_pos + 1) -> starts at s-10 again!
         let seek_pos = rt2
             .execute_query(&format!(
                 "QUEUE GROUP SEEK ev_seek g1 TO POSITION '{}'",
@@ -7014,7 +6616,6 @@ mod tests {
             Some(&Value::text("s-10"))
         );
 
-        // Seek g1 TO EARLIEST -> replays from s-00!
         let seek_early = rt2
             .execute_query("QUEUE GROUP SEEK ev_seek g1 TO EARLIEST")
             .expect("seek earliest");
@@ -7030,7 +6631,6 @@ mod tests {
             Some(&Value::text("s-00"))
         );
 
-        // Seek g1 TO LATEST -> lag == 0; only future pushes delivered.
         let seek_latest = rt2
             .execute_query("QUEUE GROUP SEEK ev_seek g1 TO LATEST")
             .expect("seek latest");
@@ -7132,7 +6732,6 @@ mod tests {
             other[1].delivery_id
         ))
         .expect("extend original lease");
-        // A different delivery may commit without closing the gap left by the failed ACK.
         for lease in [&other[1], &first[2]] {
             ps.ack_volatile_fanout_delivery(Q, &lease.delivery_id)
                 .expect("independent ack")
@@ -7180,7 +6779,6 @@ mod tests {
             .expect("read 15");
         assert_eq!(r1.result.records.len(), 15);
 
-        // Zero durable pending rows written for volatile Fanout READ!
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(ps
             .subject_rows(KIND_PENDING_LC, "ev_vol", None, None)
@@ -7190,7 +6788,6 @@ mod tests {
             .expect("pending");
         assert_eq!(pend.result.records.len(), 15);
 
-        // Extend first delivery purely in RAM.
         let did0 = match r1.result.records[0].get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("expected delivery_id: {other:?}"),
@@ -7199,7 +6796,6 @@ mod tests {
         rt.execute_query(&format!("QUEUE EXTEND ev_vol WITH delivery_id = '{did0}'"))
             .expect("extend volatile fanout");
 
-        // ACK first 10 via batch (leaving 5 in-flight!).
         let ack_ids = r1.result.records[..10]
             .iter()
             .map(|r| match r.get("message_id") {
@@ -7219,8 +6815,6 @@ mod tests {
             1
         );
 
-        // Exhaust one message on g2 via NACK twice -> copies to DLQ & retires
-        // for g2 ONLY without deleting the message for g1!
         let g2_one = rt
             .execute_query("QUEUE READ ev_vol GROUP g2 CONSUMER b0 COUNT 1")
             .expect("g2 read 1");
@@ -7248,8 +6842,6 @@ mod tests {
             Some(&Value::text("vf-00"))
         );
 
-        // Cold reopen: g1 recovers all 15 un-ACKed messages (vf-10..vf-24),
-        // including the 5 that were in-flight at crash time; g2 resumes at vf-01.
         rt.flush().expect("flush");
         drop(ps);
         drop(rt);
@@ -7312,7 +6904,6 @@ mod tests {
             rt.execute_query("ALTER QUEUE switched SET LEASE_DURABILITY VOLATILE")
                 .expect("alter");
 
-            // The worker can still finish what it has, with both forms of ACK.
             rt.execute_query(&format!(
                 "QUEUE ACK switched WITH delivery_id = '{}'",
                 held[0].2
@@ -7361,7 +6952,6 @@ mod tests {
             for index in 0..20 {
                 push(&rt, "first_read", &format!("before-{index}"));
             }
-            // The state right after a start.
             let hot = rt.queue_hot_index();
             hot.invalidate_queue("first_read");
             let store = rt.db().store();
@@ -7396,8 +6986,6 @@ mod tests {
         }
     }
 
-    /// The statement that loads the list can be older than a COMMIT that has just
-    /// cleared it.
     #[test]
     fn a_list_loaded_by_an_older_statement_has_the_committed_messages() {
         use crate::runtime::impl_core::{CurrentSnapshotGuard, SnapshotContext};
@@ -7564,8 +7152,6 @@ mod tests {
         assert!(ps
             .subject_rows(KIND_PENDING_LC, "ev_conc", None, None)
             .is_empty());
-        // The last ACK of a group can share its write with an earlier one. The
-        // row of that one stays until the next ACK, inside the group's progress.
         let positions: HashMap<_, _> = ps
             .list_queue_messages("ev_conc")
             .iter()
@@ -7580,7 +7166,6 @@ mod tests {
                 "group {group} has not finished message {message}"
             );
         }
-        // Fanout retains messages so instant replay works via QUEUE GROUP SEEK.
         let len = rt.execute_query("QUEUE LEN ev_conc").expect("len");
         assert_eq!(
             len.result.records[0].get("len"),
@@ -7588,7 +7173,6 @@ mod tests {
         );
     }
 
-    /// Read and acknowledge the only message that `group` has left.
     fn take_one(rt: &RedDBRuntime, queue: &str, group: &str) {
         let read = rt
             .execute_query(&format!("QUEUE READ {queue} GROUP {group} CONSUMER c"))
@@ -7601,8 +7185,6 @@ mod tests {
             .expect("ack");
     }
 
-    /// The server forgets which records the next ACK has to delete, for example
-    /// at a restart. It finds them again, and keeps those that still count.
     #[test]
     fn single_acks_behind_the_progress_are_deleted_after_a_reload() {
         for lease in ["DURABLE", "VOLATILE"] {

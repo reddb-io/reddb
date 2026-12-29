@@ -1,16 +1,3 @@
-//! Phase 5 PG parity — views over arbitrary query bodies.
-//!
-//! RedDB views store a full `QueryExpr` as the body, not just a
-//! SELECT statement — a view can wrap a filtered SELECT, a JOIN, a
-//! MATCH / graph walk, a vector search, or an ASK. The rewriter
-//! substitutes the body whenever the view name is referenced.
-//!
-//! This test focuses on the shippable core:
-//! * `CREATE VIEW x AS SELECT ... WHERE ...` — body with filter
-//! * `SELECT * FROM x` — rewrites to the body, executes the filter
-//! * `CREATE OR REPLACE VIEW x AS ...` — re-point the view
-//! * `CREATE MATERIALIZED VIEW` + `REFRESH MATERIALIZED VIEW`
-
 use reddb::{RedDBOptions, RedDBRuntime};
 
 fn open_runtime() -> RedDBRuntime {
@@ -54,17 +41,14 @@ fn view_body_filters_rows_via_select_from_view_impl() {
            (3, 'c@x', true)",
     );
 
-    // View wrapping a filtered SELECT.
     exec(
         &rt,
         "CREATE VIEW active_users AS SELECT id, email FROM users WHERE active = true",
     );
 
-    // The view hides the inactive row.
     let result = exec(&rt, "SELECT * FROM active_users");
     assert_eq!(result.result.records.len(), 2);
 
-    // Re-point the view with OR REPLACE.
     exec(
         &rt,
         "CREATE OR REPLACE VIEW active_users AS \
@@ -73,7 +57,6 @@ fn view_body_filters_rows_via_select_from_view_impl() {
     let result = exec(&rt, "SELECT * FROM active_users");
     assert_eq!(result.result.records.len(), 1);
 
-    // DROP VIEW cleans up.
     exec(&rt, "DROP VIEW active_users");
     assert!(
         rt.execute_query("SELECT * FROM active_users").is_err()
@@ -111,15 +94,9 @@ fn materialized_view_refresh_executes_body_impl() {
          SELECT * FROM orders WHERE status = 'paid'",
     );
 
-    // REFRESH runs the body — should succeed without error.
     let result = exec(&rt, "REFRESH MATERIALIZED VIEW paid_orders");
     assert_eq!(result.statement_type, "refresh_materialized_view");
 
-    // Issue #595 slice 9c — REFRESH writes the body's row set into
-    // the backing collection via the new atomic WAL primitive, so
-    // `SELECT FROM mv` now returns the materialised rows (the two
-    // 'paid' orders) instead of the empty backing reads we got
-    // post-9b.
     let result = exec(&rt, "SELECT * FROM paid_orders");
     assert_eq!(result.result.records.len(), 2);
 }
@@ -147,12 +124,10 @@ fn view_chain_resolves_recursively_impl() {
            (4, 'error', 'db')",
     );
 
-    // Base view: errors only.
     exec(
         &rt,
         "CREATE VIEW error_events AS SELECT * FROM events WHERE severity = 'error'",
     );
-    // Stacked view referencing the first one.
     exec(
         &rt,
         "CREATE VIEW auth_errors AS SELECT * FROM error_events WHERE module = 'auth'",

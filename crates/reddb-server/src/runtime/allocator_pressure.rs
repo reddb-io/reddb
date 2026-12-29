@@ -1,6 +1,3 @@
-//! Pace cache reclamation, overlay publication and allocator trimming together.
-//! Logical pool reclamation and allocator residency are different: a freed row
-//! can leave unused pages in malloc arenas after its budget charge is released.
 use super::RedDBRuntime;
 use crate::storage::memory_pools::MemoryPool;
 use std::sync::OnceLock;
@@ -8,19 +5,10 @@ use std::time::{Duration, Instant};
 
 static ALLOCATOR_TRIM_HOOK: OnceLock<fn()> = OnceLock::new();
 
-/// Register a process-global allocator trim callback (e.g. `mi_collect(true)`
-/// when the binary installs `mimalloc` as its `#[global_allocator]`).
-///
-/// Invoked under cgroup/memory pressure and after memory-pressure checkpoints
-/// so static `musl` + `mimalloc` builds return freed arena pages to the OS
-/// instead of letting unused allocator slabs trigger container OOM (`B-46b`).
 pub fn register_allocator_trim_hook(hook: fn()) {
     let _ = ALLOCATOR_TRIM_HOOK.set(hook);
 }
 
-/// Memory of this process and its limit, without the file pages that the kernel
-/// can drop or write to disk when it needs memory. `None`: this system doesn't
-/// tell.
 #[cfg(target_os = "linux")]
 pub(super) fn memory_in_use() -> Option<(u64, u64)> {
     let physical = super::SystemInfo::read_total_memory();
@@ -54,17 +42,13 @@ fn anonymous_memory(status: &str) -> Option<u64> {
     Some(kib * 1024)
 }
 
-/// Which file pages count as memory in use.
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Copy, PartialEq)]
 enum FilePages {
-    /// Those that are not on disk yet.
     UnwrittenCount,
     NoneCounts,
 }
 
-/// Immediately nudge the active allocator to release unused pages after a
-/// memory-pressure checkpoint freed resident segments (`B-46b`).
 pub(crate) fn release_unused_pages_now(used: u64, limit: u64) {
     release_unused_pages(used, limit);
 }
@@ -79,14 +63,7 @@ const PROACTIVE_PRESSURE_MIN_WAL_BYTES: u64 = 8 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PressureCheckpointLevel {
     None,
-    /// `>= 75%` of working-set target on `SegmentArena` or `IndexMemory`:
-    /// yields to active cluster repair, enforces post-checkpoint cooldown, and
-    /// requires a meaningful pending delta so static `IndexMemory` never loops
-    /// 1-row checkpoints every 5 s (`B-35b`).
     Proactive,
-    /// `>= 90%` of `SegmentArena` share, total budget, or cgroup/host memory:
-    /// runs immediately at `threshold = 1` regardless of repair or cooldown
-    /// to preserve strict OOM/memory-cap safety (`B-35b`).
     Critical,
 }
 
@@ -133,9 +110,6 @@ fn proactive_checkpoint_cooldown(
             PROACTIVE_CHECKPOINT_MIN_COOLDOWN,
             PROACTIVE_CHECKPOINT_MAX_COOLDOWN,
         );
-    // If a pressure checkpoint freed < 10% of the pressured pools (e.g., static
-    // IndexMemory metadata remained resident), double backoff up to 60 s so
-    // `AllocatorPressure` never storms every 5 s (`B-35b`).
     let freed = before_bytes.saturating_sub(after_bytes);
     if before_bytes > 0 && freed.saturating_mul(10) < before_bytes {
         base.saturating_mul(2)
@@ -321,8 +295,6 @@ impl AllocatorPressure {
         let db = runtime.db();
         let hypertables = db.hypertables();
         if quarters < 4 {
-            // Drop disposable derived TimeSeries clock-proof hints first under
-            // memory pressure; sealed RDCC bytes and SQL projections stay intact.
             hypertables.set_clock_proof_pressure_shed(true);
             let freed = hypertables.evict_clock_proofs();
             if freed > 0 {
@@ -331,23 +303,14 @@ impl AllocatorPressure {
         } else {
             hypertables.set_clock_proof_pressure_shed(false);
         }
-        // Gracefully step down Frozen RDOC document bitmaps under pressure:
-        // quarters 3 -> drop numeric planes; 2 -> drop exact masks (keep Page-OR);
-        // <= 1 -> evict to 0 B; 4 -> restore normal admission.
         let doc_bitmap_freed = db.shed_doc_bitmap_cache_under_pressure(quarters);
         if doc_bitmap_freed > 0 {
             accounting.record_pressure_reclamation(doc_bitmap_freed as u64);
         }
-        // Gracefully shed cached SQ8 quantized vector indexes under pressure:
-        // quarters 3 -> 50% LRU trim; 2 -> 25% LRU trim; <= 1 -> evict to 0 B.
         let vector_sq8_freed = db.shed_vector_sq8_cache_under_pressure(quarters);
         if vector_sq8_freed > 0 {
             accounting.record_pressure_reclamation(vector_sq8_freed as u64);
         }
-        // Coordinate unified disposable elastic slab pool & SQL projection
-        // caches with memory/governor pressure (and give back free slabs first
-        // on Linux cgroup v2 `workingset_refault_file` thrashing) without
-        // initializing unused pools (`M-14` Stage 3).
         accounting.shed_elastic_accelerators_under_pressure(
             quarters,
             external,
@@ -359,8 +322,6 @@ impl AllocatorPressure {
         cache.retarget_l1(
             accounting.working_set_target(cache.config().l1_bytes_max() as u64) as usize,
         );
-        // Scale down retained KV watch payloads in the CDC ring under memory
-        // pressure and immediately trim excess events (`B-46`).
         let cdc_target = accounting
             .working_set_target(runtime.cdc_kv_payload_budget_bytes() as u64)
             .max(64 * 1024) as usize;
@@ -456,8 +417,6 @@ fn usage_at(root: &std::path::Path, membership: &str, pages: FilePages) -> Optio
     {
         return None;
     }
-    // A service may inherit its actual ceiling from a parent slice. Compare
-    // each controller's own usage with its own limit, including the mount root.
     root.join(relative)
         .ancestors()
         .take_while(|directory| directory.starts_with(root))
@@ -479,10 +438,6 @@ fn read_usage(directory: &std::path::Path, pages: FilePages) -> Option<(u64, u64
         .trim()
         .parse::<u64>()
         .ok()?;
-    // The kernel gives file pages back when memory is needed, also those read
-    // more than once (`active_file`). Counting them would make the server
-    // shrink its own caches for good when the data is larger than the memory.
-    // Pages that are not on disk yet can't be given back at once.
     let stats = std::fs::read_to_string(directory.join("memory.stat")).unwrap_or_default();
     let stat = |name: &str| {
         stats
@@ -524,8 +479,6 @@ fn release_unused_pages_with(used: u64, limit: u64, hook: Option<fn()>) -> bool 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         let started = Instant::now();
-        // SAFETY: GNU malloc_trim is thread-safe, takes no pointers and releases
-        // only free allocator pages. Live storage and query allocations stay owned.
         let released = unsafe { libc::malloc_trim(0) };
         if released != 0 {
             tracing::debug!(
@@ -617,7 +570,6 @@ mod tests {
         pressure.adjust_with_pressure(&runtime, Some((10, 100)), false);
         assert_eq!(pager.cache_target(), capacity);
         assert_eq!(accounting.working_set_target(u64::MAX), u64::MAX);
-        // Governor PSI pressure trims working set smoothly even when local usage is low.
         pressure.adjust_with_pressure(&runtime, Some((10, 100)), true);
         assert_eq!(accounting.working_set_target(1024), 768);
     }
@@ -667,7 +619,6 @@ mod tests {
                 |_, _| panic!("no bounded pressure"),
             );
         }
-        // Governor PSI pressure does request allocator trim even when local usage is low.
         let trimmed = Cell::new(false);
         AllocatorPressure::default().check(
             Instant::now(),
@@ -736,7 +687,6 @@ RssAnon:	       3 kB
     {
         const MIB: u64 = 1024 * 1024;
 
-        // Healthy pools (< 75%) -> no pressure checkpoint.
         assert_eq!(
             classify_checkpoint_pressure(
                 10 * MIB,
@@ -751,8 +701,6 @@ RssAnon:	       3 kB
             PressureCheckpointLevel::None
         );
 
-        // Static IndexMemory sitting at 78% while SegmentArena & total RAM are
-        // healthy -> Proactive only (never Critical 1-row bypass).
         assert_eq!(
             classify_checkpoint_pressure(
                 5 * MIB,
@@ -767,7 +715,6 @@ RssAnon:	       3 kB
             PressureCheckpointLevel::Proactive
         );
 
-        // SegmentArena >= 90% of its share -> Critical (OOM safety).
         assert_eq!(
             classify_checkpoint_pressure(
                 90 * MIB,
@@ -782,7 +729,6 @@ RssAnon:	       3 kB
             PressureCheckpointLevel::Critical
         );
 
-        // Cgroup memory >= 90% -> Critical even when logical pool usage is modest.
         assert_eq!(
             classify_checkpoint_pressure(
                 10 * MIB,
@@ -797,9 +743,6 @@ RssAnon:	       3 kB
             PressureCheckpointLevel::Critical
         );
 
-        // Cooldown pacing: effective reclaim keeps base cooldown (>= 15s),
-        // while an ineffective static-IndexMemory checkpoint (< 10% freed)
-        // doubles backoff up to 60s so it cannot loop every 5s.
         assert_eq!(
             proactive_checkpoint_cooldown(Duration::from_secs(2), 100 * MIB, 50 * MIB),
             Duration::from_secs(15)
@@ -835,7 +778,6 @@ RssAnon:	       3 kB
         );
 
         let mut pressure = AllocatorPressure::default();
-        // First sample establishes baseline (0 delta); subsequent increase triggers give-back.
         assert_eq!(pressure.sample_file_refault_delta(Some(42)), 0);
         assert_eq!(pressure.sample_file_refault_delta(Some(42)), 0);
         assert_eq!(pressure.sample_file_refault_delta(Some(57)), 15);
@@ -856,8 +798,6 @@ RssAnon:	       3 kB
         assert_eq!(pool.stats().free_tiles, 1);
         assert_eq!(pool.stats().live_tiles, 2);
 
-        // Healthy nominal RAM (20%) + non-zero workingset_refault_file delta:
-        // gives back idle free slab while keeping live tile intact and pool unfrozen.
         pressure.adjust_with_pressure_and_refaults(&runtime, Some((20, 100)), false, 15);
         assert_eq!(pool.stats().free_tiles, 0);
         assert_eq!(pool.stats().live_tiles, 1);

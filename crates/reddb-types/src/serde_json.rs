@@ -40,8 +40,6 @@ impl Value {
         }
     }
 
-    /// Allow ordinary rounding, but never turn a finite, nonzero value
-    /// into infinity or zero when narrowing a coordinate.
     pub fn as_f32(&self) -> Option<f32> {
         let n = self.as_f64()?;
         let narrowed = n as f32;
@@ -117,8 +115,6 @@ impl Value {
         out
     }
 
-    /// Encode compact JSON, stopping before the output crosses `limit` bytes.
-    /// No successful partial document is returned.
     pub fn to_string_compact_limited(&self, limit: usize) -> Option<String> {
         let mut out = BoundedJsonString {
             value: String::new(),
@@ -128,7 +124,6 @@ impl Value {
         Some(out.value)
     }
 
-    /// Write canonical compact JSON to a fallible sink without an intermediate string.
     pub fn write_compact_to<W: fmt::Write + ?Sized>(&self, out: &mut W) -> fmt::Result {
         match self {
             Value::Null => out.write_str("null")?,
@@ -243,22 +238,18 @@ impl fmt::Write for BoundedJsonString {
     }
 }
 
-/// Write a signed 64-bit integer without `core::fmt` overhead.
 pub fn write_i64<W: fmt::Write + ?Sized>(out: &mut W, value: i64) -> fmt::Result {
     let mut buf = [0; 20];
     let digits = crate::numeric::format_i64(&mut buf, value);
     out.write_str(std::str::from_utf8(digits).expect("ASCII decimal digits"))
 }
 
-/// Write an unsigned 64-bit integer without `core::fmt` overhead.
 pub fn write_u64<W: fmt::Write + ?Sized>(out: &mut W, value: u64) -> fmt::Result {
     let mut buf = [0; 20];
     let digits = crate::numeric::format_u64(&mut buf, value);
     out.write_str(std::str::from_utf8(digits).expect("ASCII decimal digits"))
 }
 
-/// Write a RFC 8259 JSON-quoted string, flushing contiguous unescaped UTF-8
-/// spans in bulk instead of calling `write_char` per character.
 pub fn write_quoted_string<W: fmt::Write + ?Sized>(out: &mut W, value: &str) -> fmt::Result {
     out.write_str("\"")?;
     let bytes = value.as_bytes();
@@ -352,14 +343,11 @@ mod tests {
         Value::String(s.to_string()).to_string_compact()
     }
 
-    /// Every byte 0x00..0x20 must produce a valid JSON string that round-trips
-    /// through a real JSON parser preserving the original byte.
     #[test]
     fn escape_string_handles_every_control_byte() {
         for byte in 0x00u8..0x20 {
             let original: String = std::char::from_u32(byte as u32).unwrap().to_string();
             let encoded = encode(&original);
-            // Must parse back to the exact same byte (NOT silently dropped).
             let parsed: String = from_str(&encoded).unwrap_or_else(|err| {
                 panic!("byte 0x{byte:02x} encoded as {encoded:?} failed to parse: {err}")
             });
@@ -389,18 +377,11 @@ mod tests {
         assert_eq!(parsed, input);
     }
 
-    /// Regression test for F-01: the "self-disagreeing audit log" exploit.
-    /// An attacker writes audit data containing \x01. The old encoder
-    /// silently dropped \x01, so a downstream auditor that re-parses the
-    /// JSONL would see a different record than what was emitted. The fix
-    /// must encode \x01 as  so it survives the round trip.
     #[test]
     fn audit_log_preserves_low_control_bytes() {
         let payload = "collection\x01name\x07with\x1fbells";
         let encoded = encode(payload);
 
-        // Encoded form must contain explicit \u escapes — NOT raw control bytes,
-        // NOT silent drops.
         assert!(
             encoded.contains("\\u0001"),
             "expected \\u0001 escape in {encoded:?}"
@@ -418,7 +399,6 @@ mod tests {
             "raw \\x01 must not appear in encoded output"
         );
 
-        // Round trip through the in-house parser must reproduce the original bytes.
         let parsed: String = from_str(&encoded).expect("audit payload must parse");
         assert_eq!(parsed, payload);
     }
@@ -717,8 +697,6 @@ impl JsonEncode for bool {
 
 impl JsonEncode for i64 {
     fn to_json_value(&self) -> Value {
-        // Keep the existing Number representation for small integers. Beyond
-        // 53 bits a float cannot distinguish consecutive integer values.
         if self.unsigned_abs() < (1 << f64::MANTISSA_DIGITS) {
             Value::Number(*self as f64)
         } else {
@@ -756,7 +734,6 @@ impl JsonEncode for u64 {
         if let Ok(n) = i64::try_from(*self) {
             return n.to_json_value();
         }
-        // Match the parser's lossless representation above i64::MAX.
         let mut digits = String::with_capacity(20);
         write_u64(&mut digits, *self).expect("writing to a String cannot fail");
         Value::Decimal(digits)
@@ -854,9 +831,6 @@ impl JsonDecode for bool {
     }
 }
 
-// All supported integer destinations fit in 64 bits. Widen before
-// checking the destination so float-to-int saturation cannot turn an
-// out-of-range input into a valid boundary value.
 fn decode_integer<T: TryFrom<i128> + std::str::FromStr>(value: Value) -> Result<T, String> {
     let integer = match value {
         Value::Integer(n) => i128::from(n),
@@ -973,21 +947,13 @@ pub fn to_string<T: JsonEncode + ?Sized>(value: &T) -> Result<String, String> {
     to_value(value).try_compact()
 }
 
-/// RedDB JSON v1 for untrusted document bytes. Sort decoded keys by UTF-8 at
-/// every depth, keep array order and preserve exact decimal tokens retained
-/// by the parser. No Unicode normalization or interpretation of typed tags.
-/// The version names the encoding contract and adds no bytes to the payload.
 pub fn canonicalize_v1(input: &[u8]) -> Result<Vec<u8>, String> {
     let value = from_slice::<Value>(input)?;
-    // A typical compact document fits in the source length. Bound the initial
-    // reservation for a tiny value surrounded by a large amount of whitespace.
     value
         .compact_into(String::with_capacity(input.len().min(16 * 1024)))
         .map(String::into_bytes)
 }
 
-/// The same v1 contract for a transport that owns the frame payload. Parsing
-/// produces owned values, so the writer can reuse the input allocation.
 pub fn canonicalize_v1_owned(input: Vec<u8>) -> Result<Vec<u8>, String> {
     let mut buffer = String::from_utf8(input).map_err(|e| e.to_string())?;
     let value = from_str::<Value>(&buffer)?;
@@ -1012,8 +978,6 @@ pub fn from_str<T: JsonDecode>(input: &str) -> Result<T, String> {
     T::from_json_value(value)
 }
 
-/// Preserve RedDB's historical last-write-wins rule for the outer
-/// time-series tag map. Convert to the canonical map before exposing it.
 pub fn from_timeseries_tags_slice(input: &[u8]) -> Result<Value, String> {
     let text = std::str::from_utf8(input).map_err(|e| e.to_string())?;
     crate::utils::json::parse_document(text, crate::utils::json::Syntax::TimeseriesTags)

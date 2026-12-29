@@ -1,6 +1,3 @@
-//! `body.note` in the `SET` list of an UPDATE is the field `note` of the
-//! document, as it is in a SELECT. The rest of the document stays (B-1028).
-
 use reddb_server::application::entity::{
     PatchEntityInput, PatchEntityOperation, PatchEntityOperationType,
 };
@@ -25,7 +22,6 @@ fn json(text: &str) -> Json {
     from_str(text).expect(text)
 }
 
-/// 5 and 5.0 are the same number here.
 fn whole_numbers(value: Json) -> Json {
     match value {
         Json::Number(n) if n.fract() == 0.0 => value.as_i64().map_or(value, Json::Integer),
@@ -39,7 +35,6 @@ fn whole_numbers(value: Json) -> Json {
     }
 }
 
-/// The value `name` in the only row of `sql`.
 fn value(runtime: &RedDBRuntime, sql: &str, name: &str) -> Value {
     let answer = runtime
         .execute_query(sql)
@@ -59,7 +54,6 @@ fn text(runtime: &RedDBRuntime, field: &str) -> String {
     }
 }
 
-/// What `body` shows of the only document.
 fn body(runtime: &RedDBRuntime) -> Json {
     match value(runtime, "SELECT * FROM docs WHERE id = 1", "body") {
         Value::Json(bytes) => whole_numbers(
@@ -89,7 +83,6 @@ fn runtime(binary: bool, document: &str) -> RedDBRuntime {
     runtime
 }
 
-/// `set` and the document that it leaves.
 const CHANGES: [(&str, &str); 9] = [
     (
         "body.note = 'b'",
@@ -169,8 +162,6 @@ fn an_upsert_and_an_update_from_a_table_too() {
     }
 }
 
-/// `SET _ttl = 1` sets how long a row lives. A field of the document with such
-/// a name would do the same later, when a client sends the document back.
 #[test]
 fn a_field_with_the_name_of_a_lifetime_is_refused() {
     for binary in [true, false] {
@@ -276,7 +267,6 @@ fn a_json_column_called_body_loses_nothing() {
         &runtime,
         r#"INSERT INTO docs (id, note, body) VALUES (1, 'a', {"note": "own", "extra": 1})"#,
     );
-    // A path in a column can't be set. The column `note` is something else.
     let error = runtime
         .execute_query("UPDATE docs SET body.note = 'b' WHERE id = 1")
         .expect_err("a table has no paths")
@@ -359,7 +349,6 @@ fn a_patch_of_fields_stores_no_field_called_fields() {
         );
         assert_eq!(body(&documents), expected);
 
-        // A document can still have such a field, and lose it again.
         patch(&documents, r#"{"body": {"fields": {"a": 1}}}"#, vec![]).expect("patch");
         assert_eq!(text(&documents, "fields.a"), "1");
         patch(&documents, r#"{"fields": {"note": "c"}}"#, vec![]).expect("patch");
@@ -371,7 +360,6 @@ fn a_patch_of_fields_stores_no_field_called_fields() {
     }
 }
 
-/// The last two are what a user stored, not numbers of the server.
 const NUMBERS: &str = r#"{"id": 1, "note": "a", "n": 18446744073709551615,
     "long": 3.14159265358979323846, "low": -9223372036854775809, "safe": 9007199254740993,
     "small": 7, "half": 1.5, "list": [18446744073709551615, 1.5],
@@ -401,8 +389,6 @@ fn found(runtime: &RedDBRuntime, condition: &str) -> usize {
     answer.result.records.len()
 }
 
-/// A number beyond 64 bits, or with many digits, became the object
-/// `{"$decimal": "..."}` when another field of its document changed (B-1199).
 #[test]
 fn numbers_stay_numbers_when_another_field_changes() {
     type Change = (&'static str, fn(&RedDBRuntime));
@@ -461,7 +447,6 @@ fn numbers_stay_numbers_when_another_field_changes() {
                 assert_eq!(before[0], Value::DecimalText("18446744073709551615".into()));
                 assert_eq!(hits, [1, 1, 1]);
             }
-            // The second change reads what the first one stored.
             for _ in 0..2 {
                 change(&runtime);
                 if name == "UPDATE FROM" {
@@ -502,7 +487,6 @@ fn numbers_stay_numbers_after_a_checkpoint_and_a_restart() {
     assert_eq!(found(&runtime, "n = '18446744073709551615'"), 1);
 }
 
-/// The new value of the statement must be a number too.
 #[test]
 fn a_statement_stores_the_number_that_it_gives() {
     let big = || Value::DecimalText("18446744073709551615".into());
@@ -546,7 +530,6 @@ fn a_statement_stores_the_number_that_it_gives() {
     );
 }
 
-/// The same way through JSON changed the other columns of a table.
 #[test]
 fn a_patch_with_operations_leaves_the_other_columns() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");

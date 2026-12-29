@@ -1,5 +1,3 @@
-//! Event operator execution.
-
 use std::collections::HashSet;
 
 use super::*;
@@ -42,7 +40,6 @@ impl RedDBRuntime {
             )?),
             None => None,
         };
-        // A filter that can't be tested is an error here, never "all rows".
         let subscription_filter = match subscription.where_filter.as_deref() {
             Some(text) => Some(super::event_filter::event_filter(
                 &self.db(),
@@ -200,10 +197,6 @@ fn queue_event_ids(store: &UnifiedStore, queue: &str) -> RedDBResult<HashSet<Str
         return Ok(HashSet::new());
     };
     let mut ids = HashSet::new();
-    // Deliberately visibility-free: the backfill dedup set must include
-    // consumed/ACKed messages (committed xmax, pre-vacuum). Filtering by
-    // snapshot would drop them from the set and re-enqueue events that
-    // were already delivered (issue #2137 review).
     for entity in manager.query_all(|entity| matches!(entity.kind, EntityKind::QueueMessage { .. }))
     {
         let EntityData::QueueMessage(message) = entity.data else {

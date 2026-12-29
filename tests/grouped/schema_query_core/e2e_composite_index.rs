@@ -1,9 +1,3 @@
-//! Composite (multi-column) B-tree index — correctness tests.
-//!
-//! Validates that `CREATE INDEX ... ON t (a, b) USING BTREE` builds a
-//! composite index, and that `WHERE a = X AND b [>|BETWEEN|<] Y` picks
-//! up that index instead of falling back to two single-col scans + intersect.
-
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -59,9 +53,6 @@ fn composite_index_matches_and_eq_range() {
         .unwrap();
     }
 
-    // Point+range via composite: city='NYC' AND age BETWEEN 20 AND 40.
-    // Compare the exact result set and the selected access path; a partial
-    // candidate set and a full-scan fallback must both fail this test.
     let q = "SELECT * FROM users WHERE city = 'NYC' AND age BETWEEN 20 AND 40";
     let r = rt.execute_query(q).expect("ok");
     let expected = (0..500)
@@ -102,8 +93,6 @@ fn composite_index_matches_and_eq_gt() {
 
 #[test]
 fn composite_returns_same_rows_as_no_index_baseline() {
-    // Parity guard: run the same query against two runtimes — one with the
-    // composite index and one without — and compare their exact id sets.
     let rt_comp = open_runtime();
     rt_comp
         .execute_query("CREATE TABLE t (id INT, city TEXT, age INT)")

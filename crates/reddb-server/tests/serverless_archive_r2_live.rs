@@ -1,9 +1,5 @@
 #![cfg(feature = "backend-s3")]
 
-//! Live check of the serverless archive's object-store contract on Cloudflare
-//! R2 (or any S3-compatible endpoint): conditional PUTs, version tokens,
-//! generation-head fencing, and a full generation + WAL restore.
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,7 +34,6 @@ fn lease(holder: &str, generation: u64) -> WriterLease {
     }
 }
 
-/// Writes only synthetic objects below a unique run prefix.
 #[test]
 #[ignore = "requires REDDB_SERVERLESS_R2_FIXTURE with scoped staging credentials"]
 fn serverless_archive_contract_holds_on_live_object_storage() {
@@ -65,7 +60,6 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
     );
     let dir = tempfile::tempdir().unwrap();
 
-    // Immutable objects: a second create is refused with 412.
     let body = dir.path().join("body");
     fs::write(&body, b"segment").unwrap();
     backend
@@ -75,7 +69,6 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
         backend.upload_if_absent(&body, "immutable"),
         Err(BackendError::PreconditionFailed(_))
     ));
-    // Version tokens: HEAD returns the ETag; a stale If-Match is refused.
     let version = backend
         .object_version("immutable")
         .expect("HEAD an existing object")
@@ -93,7 +86,6 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
         Err(BackendError::PreconditionFailed(_))
     ));
 
-    // Generation head fencing on the live backend.
     let database_key = "db/main.rdb".to_string();
     let wal = {
         let mut wal = reddb_file::encode_wal_file_header().to_vec();
@@ -162,7 +154,6 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
         .claim_generation_stream(&lease("a", 1), 1, Some(&pointer))
         .expect("first claim");
 
-    // One archived segment, then a successor takes over.
     let mut payload = Vec::new();
     reddb_file::push_serverless_wal_segment_frame(&mut payload, b"f1");
     let (segment, _) = reddb_file::encode_serverless_wal_segment(

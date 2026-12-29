@@ -424,13 +424,11 @@ fn zstd_compact_snapshot_roundtrips_and_rejects_tampered_length() {
     let decoded = native_store_payload_decoded(&framed, ver).unwrap();
     assert_eq!(decoded.as_ref(), expected.as_slice());
 
-    // Tamper declared length (and recompute CRC) -> frame size mismatch rejected.
     let mut bad = framed[..framed.len() - 4].to_vec();
     bad[16..20].copy_from_slice(&999_999u32.to_le_bytes());
     append_native_store_crc32_footer(&mut bad);
     assert!(native_store_payload_decoded(&bad, ver).is_err());
 
-    // Small snapshots stay uncompressed zero-copy.
     let mut small = encode_native_store_header(COMPACT_SNAPSHOT_VERSION);
     small.extend_from_slice(b"tiny payload");
     let small_expected = small.clone();
@@ -443,7 +441,6 @@ fn zstd_compact_snapshot_roundtrips_and_rejects_tampered_length() {
     assert!(matches!(small_decoded, std::borrow::Cow::Borrowed(_)));
     assert_eq!(small_decoded.as_ref(), small_expected.as_slice());
 
-    // Compact BigInt zigzag varint round-trip (tag 0xd9) across boundary values.
     let samples = [
         0i64,
         1,

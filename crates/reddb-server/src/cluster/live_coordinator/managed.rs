@@ -1,5 +1,3 @@
-//! Optional fixed control quorum and online admission of preconfigured data peers.
-//! The inventory describes permissible endpoints, not the set of live copies.
 use super::*;
 use crate::replication::supervisor::SupervisorConfig;
 
@@ -80,7 +78,6 @@ impl ClusterConfig {
                 "bootstrap voters must be able to satisfy the default replication factor".into(),
             );
         }
-        // Compare canonical startup settings before exchanging membership or log entries.
         let bytes = serde_json::to_vec(&(
             &self.cluster_id,
             &inventory,
@@ -195,7 +192,6 @@ impl LiveClusterCoordinator {
         );
     }
 
-    /// Called by the single-flight repair pass, never from the heartbeat task.
     pub(super) async fn reconcile_membership(self: &Arc<Self>, live: &BTreeSet<String>) {
         if !self.supervisor.has_valid_cluster_lease() || self.supervisor.is_stopped() {
             return;
@@ -226,7 +222,6 @@ impl LiveClusterCoordinator {
                 }
             }
         }
-        // Repair missing copies first. Avoid handing an owner back to a flapping pod.
         if live.len() != self.peers.read().len() {
             state.reset_stability();
             return;
@@ -244,9 +239,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Dynamic membership does not imply continuous balancing. After the
-    /// missing copies are restored, move at most one existing range per quiet
-    /// repair pass. Never split a range or admit a peer on this path.
     pub(super) async fn reconcile_return(self: &Arc<Self>, peers: &[String], term: u64) {
         let state = &self.managed;
         if state.displaced.lock().is_empty() {
@@ -279,9 +271,6 @@ impl LiveClusterCoordinator {
                 }
             }
         } else {
-            // A later owner handoff can change the copy counts for a peer
-            // whose earlier collections already looked balanced. Finish all
-            // owner plans first, then use the whole catalog for mirror moves.
             if !state.displaced.lock().is_empty() {
                 return;
             }
@@ -291,8 +280,6 @@ impl LiveClusterCoordinator {
             }
             !moved.is_empty()
         };
-        // Recheck against the next committed catalog, including after a
-        // transient failure. Avoid a tight RPC retry loop on a slow member.
         state.displaced.lock().insert(name);
         if !progressed {
             state.next_balance.store(now + 10_000, Ordering::Relaxed);

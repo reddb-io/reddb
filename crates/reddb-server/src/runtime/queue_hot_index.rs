@@ -1,21 +1,3 @@
-//! Per-queue lock-striped hot in-memory index for O(1) position allocation,
-//! O(1) config/group lookups, O(1) expired-lease detection, O(batch) candidate
-//! selection, and O(batch) ACK resolution.
-//!
-//! Durability & consistency contract:
-//! - `UnifiedStore` + WAL remain the sole authoritative source of truth.
-//! - Every entry starts unseeded (`None`) and lazily hydrates from storage on
-//!   first autocommit main-branch access.
-//! - Explicit transactions, VCS branches, deferred WAL capture, and RLS-enabled
-//!   queues bypass the cache, but take their positions here too, unless they
-//!   work on a branch. Transaction commit/rollback and cold mutations
-//!   (`ALTER`, `DROP`, `PURGE`, `MOVE`, `NACK`, `CLAIM`, `POP`, failed WAL
-//!   publications) invalidate the affected queue immediately.
-//! - Memory footprint is strictly bounded by the boot-time `HardwareEnvelope`
-//!   and `DeployProfile` (serverless stays tightly capped at 4,096 entries/queue;
-//!   larger RAM envelopes expand up to 262,144 entries/queue while keeping each
-//!   queue under a few MiB).
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 #[cfg(test)]
@@ -32,11 +14,8 @@ use super::impl_queue::{QueueRuntimeConfig, QUEUE_POSITION_CENTER};
 
 const GIB: u64 = 1 << 30;
 
-/// How many earlier ACKs one ACK takes into the progress of its group. After a
-/// long transaction there can be very many; the next ACKs take the rest.
 const ABSORBED_PER_ACK: usize = 4_096;
 
-/// Cached copy of a durable `queue_pending_lc` row in `red.queue.meta`.
 #[derive(Debug, Clone)]
 pub(crate) struct HotPendingEntry {
     pub entity_id: EntityId,
@@ -53,19 +32,12 @@ pub(crate) struct HotPendingEntry {
 struct PositionBounds {
     min_pos: u64,
     max_pos: u64,
-    /// No position is in use yet: both bounds are the first one to give out.
     has_any: bool,
-    /// Resident entity count observed at last seed/update; if `manager.count()`
-    /// grows unexpectedly (e.g. a raw storage bypass insert), re-seed.
     observed_count: usize,
-    /// The stored messages can have changed since: the next push reads their
-    /// positions again. The old bounds stay, because positions that a running
-    /// push has reserved are not stored yet.
     stale: bool,
 }
 
 impl PositionBounds {
-    /// The bounds together with those of the stored messages.
     fn with_stored(self, stored: Self) -> Self {
         if !self.has_any {
             return stored;
@@ -91,8 +63,6 @@ impl PositionBounds {
         }
     }
 
-    /// A group never gets a message at or before the position that it has
-    /// finished, so new messages come after it.
     fn after_progress(mut self, finished: u64) -> Self {
         if self.has_any {
             self.max_pos = self.max_pos.max(finished);
@@ -104,55 +74,33 @@ impl PositionBounds {
     }
 }
 
-/// What the store knows about the positions of a queue.
 pub(crate) struct StoredPositions {
-    /// Lowest and highest position of the stored messages.
     pub messages: Option<(u64, u64)>,
-    /// Highest position that a consumer group has finished, if it was read.
     pub finished: Option<u64>,
 }
 
 #[derive(Debug)]
 struct ReadyOrderCache {
-    /// Strict FIFO `(position, message_id)` ordering.
     entries: BTreeMap<(u64, MessageId), ()>,
     id_to_pos: HashMap<MessageId, u64>,
-    /// True when `entries` covers every live unacked message in the queue.
     complete: bool,
-    /// True if any message in the queue may carry `available_at_ns` metadata.
     has_delayed: bool,
-    /// True if any message in the queue may carry an ordering `key` metadata.
     has_ordering_keys: bool,
-    /// Lowest position that an open transaction is removing. `entries` doesn't
-    /// have it, and after ROLLBACK the message is there again.
     leaving_from: Option<u64>,
 }
 
-/// Per-group O(1) contiguous committed offset watermark for Fanout queues.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HotGroupOffset {
-    /// Highest contiguous committed `(position, message_id)` for this group.
     pub watermark: Option<(u64, MessageId)>,
-    /// Durable `queue_group_offset_lc` (plus any deferred-delete absorbed
-    /// `queue_acked_lc`) entity IDs to delete on the next watermark advance.
     pub entity_ids: Vec<EntityId>,
 }
 
-/// Planned O(1) watermark advance for a Fanout consumer group ACK batch.
 #[derive(Debug, Clone)]
 pub(crate) struct FanoutAckWatermarkPlan {
-    /// Updated contiguous watermark when advancing past one or more messages.
     pub new_watermark: Option<(u64, MessageId)>,
-    /// Superseded `queue_group_offset_lc` + absorbed `queue_acked_lc` rows
-    /// eligible for immediate deletion in this publication.
     pub delete_meta_eids: Vec<EntityId>,
-    /// Superseded/absorbed meta rows that were inserted earlier inside the same
-    /// coalesced publication and must be deleted on the next advance instead.
     pub deferred_delete_eids: Vec<EntityId>,
-    /// Out-of-order acked IDs strictly above `new_watermark` that require
-    /// temporary `queue_acked_lc` rows until the gap closes.
     pub residual_acked_ids: Vec<MessageId>,
-    /// Previously out-of-order `acked_by_group` IDs absorbed by `new_watermark`.
     pub absorbed_acked_ids: Vec<MessageId>,
 }
 
@@ -160,23 +108,13 @@ pub(crate) struct FanoutAckWatermarkPlan {
 struct PendingMetaCache {
     by_delivery: HashMap<DeliveryId, HotPendingEntry>,
     by_key: HashMap<(String, MessageId), DeliveryId>,
-    /// All pending message IDs across every group (Work-mode exclusion).
     pending_msg_ids: HashSet<MessageId>,
-    /// Pending message IDs per group (Fanout-mode exclusion).
     pending_by_group: HashMap<String, HashSet<MessageId>>,
-    /// Out-of-order / legacy acked message IDs per group (Fanout-mode exclusion),
-    /// storing their `red.queue.meta` entity IDs for compaction into watermarks.
     acked_by_group: HashMap<String, HashMap<MessageId, Vec<EntityId>>>,
-    /// Per-group O(1) contiguous committed offset watermarks (Fanout mode).
     group_offsets: HashMap<String, HotGroupOffset>,
-    /// Durable `queue_attempts_lc` rows keyed by `(group, message_id)`.
     attempts_by_key: HashMap<(String, MessageId), (u32, Vec<EntityId>)>,
-    /// Extra per-message meta rows (`queue_pending` legacy, `queue_retry`,
-    /// `queue_acked_lc`) to delete alongside the message on Work-mode ACK.
     extra_meta_by_msg: HashMap<MessageId, Vec<EntityId>>,
-    /// Ordered `(lock_deadline_ns, entity_id_raw)` for O(1) expired check.
     deadlines: BTreeMap<(u64, u64), ()>,
-    /// True if any legacy `queue_pending` meta row existed at seed time.
     has_legacy_pending: bool,
 }
 
@@ -287,8 +225,6 @@ impl PendingMetaCache {
     }
 }
 
-/// Seed data supplied by `PrimaryQueueStore` when hydrating a queue's pending
-/// metadata cache from the authoritative store.
 #[derive(Debug, Default)]
 pub(crate) struct PendingSeed {
     pub pending: Vec<HotPendingEntry>,
@@ -299,22 +235,15 @@ pub(crate) struct PendingSeed {
     pub has_legacy_pending: bool,
 }
 
-/// Result of selecting up to `limit` available candidate message IDs from the
-/// hot ready index.
 #[derive(Debug)]
 pub(crate) struct ReadySelection {
-    /// `(position, message)` in the order of the queue.
     pub entries: Vec<(u64, MessageId)>,
     pub has_delayed: bool,
     pub has_ordering_keys: bool,
-    /// True when the ready cache had fewer eligible items than requested AND
-    /// was truncated (`!complete`), signaling the caller to re-seed from store.
     pub needs_refill: bool,
-    /// Whether the list in memory has every message of the queue.
     pub complete: bool,
 }
 
-/// Resolved ACK entry for a single message from the hot pending index.
 #[derive(Debug, Clone)]
 pub(crate) struct HotAckTarget {
     pub entry: HotPendingEntry,
@@ -329,21 +258,12 @@ struct QueueHotState {
     positions: Option<PositionBounds>,
     ready: Option<ReadyOrderCache>,
     pending: Option<PendingMetaCache>,
-    /// Lowest reserved position of each currently in-flight `Push`/`PushBatch`
-    /// that has not yet completed `record_pushed`. Prevents Fanout reads and
-    /// O(1) watermark advances from racing ahead of an earlier concurrent push.
     pending_pushes: BTreeMap<u64, u32>,
-    /// Lowest position that each open transaction, by connection, has pushed.
-    /// Nobody else sees these messages before COMMIT, so the progress of a group
-    /// stops in front of them. Reads go on.
     open_pushes: HashMap<u64, u64>,
-    /// `positions` comes after the stored progress of every group.
     progress_known: bool,
 }
 
 impl QueueHotState {
-    /// Forgets everything that is read from the store again. What only running
-    /// pushes and open transactions know stays.
     fn clear(&mut self) {
         self.forget_positions();
         *self = Self {
@@ -355,8 +275,6 @@ impl QueueHotState {
         };
     }
 
-    /// The progress of a group ends before this position: a message there is
-    /// missing in `ready`, and the group must still get it.
     fn progress_limit(&self) -> Option<u64> {
         let running = self.pending_pushes.first_key_value().map(|(&pos, _)| pos);
         let open = self.open_pushes.values().copied().min();
@@ -371,9 +289,6 @@ impl QueueHotState {
     }
 }
 
-/// RAII guard holding an in-flight push's lowest reserved position in
-/// `QueueHotState::pending_pushes` until `record_pushed` completes (or until
-/// error unwinding).
 pub(crate) struct PushPositionGuard {
     slot: Arc<Mutex<QueueHotState>>,
     min_pos: u64,
@@ -392,7 +307,6 @@ impl Drop for PushPositionGuard {
     }
 }
 
-/// Runtime-owned, per-queue lock-striped hot index.
 pub(crate) struct QueueHotIndex {
     queues: RwLock<HashMap<String, Arc<Mutex<QueueHotState>>>>,
     txn_dirty_queues: RwLock<HashMap<u64, HashSet<String>>>,
@@ -437,7 +351,6 @@ impl QueueHotIndex {
         self.max_ready_entries_per_queue
     }
 
-    /// Longest ready list of one queue. Tests can make it shorter.
     fn ready_entries_max(&self) -> usize {
         #[cfg(test)]
         if let max @ 1.. = self.test_ready_entries_max.load(Ordering::Relaxed) {
@@ -457,8 +370,6 @@ impl QueueHotIndex {
         )
     }
 
-    /// Drop all cached hot state for `queue`. Safe to call on any cold
-    /// mutation, DDL change, or failed WAL publication.
     pub(crate) fn invalidate_queue(&self, queue: &str) {
         self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
@@ -466,28 +377,22 @@ impl QueueHotIndex {
         }
     }
 
-    /// Drop cached pending/attempts metadata for `queue` while retaining config
-    /// and position bounds.
     pub(crate) fn invalidate_pending(&self, queue: &str) {
         self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             let mut state = slot.lock();
             state.pending = None;
-            // Another server can have advanced a group.
             state.progress_known = false;
             state.forget_positions();
         }
     }
 
-    /// Load the stored deliveries of `queue` again at the next use. Deliveries
-    /// that are only in memory stay valid.
     pub(crate) fn reload_pending(&self, queue: &str) {
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             slot.lock().pending = None;
         }
     }
 
-    /// Drop cached ready order + positions for `queue` (e.g. after POP/MOVE/PURGE).
     pub(crate) fn invalidate_messages(&self, queue: &str) {
         self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
@@ -497,8 +402,6 @@ impl QueueHotIndex {
         }
     }
 
-    /// Drop the cached ready order of `queue`, after a push whose position comes
-    /// from [`Self::reserve_positions`].
     pub(crate) fn reload_ready(&self, queue: &str) {
         self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
@@ -506,7 +409,6 @@ impl QueueHotIndex {
         }
     }
 
-    /// Drop all cached queues (e.g. snapshot restore / drop).
     pub(crate) fn invalidate_all(&self) {
         self.volatile.invalidate_all();
         let slots: Vec<_> = self.queues.read().values().cloned().collect();
@@ -517,8 +419,6 @@ impl QueueHotIndex {
         }
     }
 
-    /// Record that `conn_id` mutated `queue` inside an open explicit transaction
-    /// so COMMIT/ROLLBACK invalidates it cleanly.
     pub(crate) fn mark_txn_dirty(&self, conn_id: u64, queue: &str) {
         self.txn_dirty_queues
             .write()
@@ -527,8 +427,6 @@ impl QueueHotIndex {
             .insert(queue.to_string());
     }
 
-    /// ROLLBACK TO a savepoint: the transaction goes on, and its queues can
-    /// have messages again.
     pub(crate) fn invalidate_txn_dirty(&self, conn_id: u64) {
         let queues = self.txn_dirty_queues.read().get(&conn_id).cloned();
         for queue in queues.into_iter().flatten() {
@@ -536,8 +434,6 @@ impl QueueHotIndex {
         }
     }
 
-    /// Flush and invalidate every queue touched by `conn_id`'s transaction. Every
-    /// end of a transaction comes here.
     pub(crate) fn flush_txn_dirty(&self, conn_id: u64) {
         if !self.txn_dirty_queues.read().contains_key(&conn_id) {
             return;
@@ -548,18 +444,12 @@ impl QueueHotIndex {
         for queue in queues {
             self.volatile.invalidate_queue(&queue);
             if let Some(slot) = self.queues.read().get(&queue).cloned() {
-                // At once: a group may only go past the messages when the next
-                // read finds them.
                 let mut state = slot.lock();
                 state.clear();
                 state.open_pushes.remove(&conn_id);
             }
         }
     }
-
-    // ------------------------------------------------------------------
-    // Config & Consumer Group Caches
-    // ------------------------------------------------------------------
 
     pub(super) fn get_or_load_config(
         &self,
@@ -596,18 +486,6 @@ impl QueueHotIndex {
         slot.lock().known_groups.insert(group.to_string());
     }
 
-    // ------------------------------------------------------------------
-    // O(1) Position Allocation
-    // ------------------------------------------------------------------
-
-    /// Reserve `count` strictly ordered positions on `side` in O(1) after the
-    /// initial seed. Returns the starting position for element 0:
-    /// - `QueueSide::Right`: positions are `start, start + 1, ..., start + count - 1`.
-    /// - `QueueSide::Left`: positions are `start, start - 1, ..., start - (count - 1)`.
-    ///
-    /// `transaction` is the connection whose open transaction pushes: see
-    /// [`Self::flush_txn_dirty`]. `seed_bounds` gets whether it must read the
-    /// progress of the groups too.
     pub(crate) fn reserve_positions(
         &self,
         store: &UnifiedStore,
@@ -626,15 +504,12 @@ impl QueueHotIndex {
         let current_resident = store.get_collection(queue).map_or(0, |m| m.count());
         let slot = self.slot(queue);
         let mut state = slot.lock();
-        // If entities appeared outside the hot index (e.g. direct raw manager
-        // insert), re-seed from authoritative storage.
         let known = state
             .positions
             .filter(|bounds| !bounds.stale && current_resident <= bounds.observed_count);
         let known = match known {
             Some(bounds) => bounds,
             None => {
-                // Reading the store can wait for a writer that needs this lock.
                 let read_progress = !state.progress_known;
                 drop(state);
                 let StoredPositions { messages, finished } = seed_bounds(read_progress)?;
@@ -659,8 +534,6 @@ impl QueueHotIndex {
                 }
             }
         };
-        // Another client can change the positions whenever the lock is free, so
-        // they are set and used under the same lock.
         let bounds = state.positions.insert(known);
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
@@ -695,12 +568,6 @@ impl QueueHotIndex {
         Ok((out, Some(PushPositionGuard { slot, min_pos })))
     }
 
-    // ------------------------------------------------------------------
-    // Ready Order Index (O(log N) insert/remove, O(limit) take)
-    // ------------------------------------------------------------------
-
-    /// Record durable enqueued `(position, message_id)` pairs into the ready
-    /// cache if already seeded.
     pub(crate) fn record_pushed(
         &self,
         queue: &str,
@@ -729,8 +596,6 @@ impl QueueHotIndex {
                 let at_the_end = last.is_none_or(|last| last < (pos, id));
                 let full = ready.entries.len() >= self.ready_entries_max();
                 if at_the_end && (full || !ready.complete) {
-                    // Messages that are not in the list come before this one, or
-                    // will: with it, they would be passed over.
                     ready.complete = false;
                     continue;
                 }
@@ -756,8 +621,6 @@ impl QueueHotIndex {
             return false;
         };
         if ready.entries.is_empty() {
-            // Guard against a raw bypass insert or an in-flight push whose
-            // caller has not yet invoked `record_pushed`.
             let resident = store.get_collection(queue).map_or(0, |m| m.count());
             if resident > 0 {
                 return false;
@@ -797,7 +660,6 @@ impl QueueHotIndex {
         });
     }
 
-    /// Remove a message ID that was found missing/acked in authoritative store.
     pub(crate) fn remove_ready_id(&self, queue: &str, message_id: MessageId) {
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             let mut state = slot.lock();
@@ -808,10 +670,6 @@ impl QueueHotIndex {
             }
         }
     }
-
-    // ------------------------------------------------------------------
-    // Pending Metadata Index (O(1) expired check, O(batch) read & ACK)
-    // ------------------------------------------------------------------
 
     pub(crate) fn is_pending_seeded(&self, queue: &str) -> bool {
         self.queues
@@ -868,18 +726,12 @@ impl QueueHotIndex {
         })
     }
 
-    /// Check in O(1) whether `queue` has any expired pending lease at `now_ns`.
-    /// Returns `None` if pending cache is not yet seeded.
     pub(crate) fn has_expired_deadline(&self, queue: &str, now_ns: u64) -> Option<bool> {
         let slot = self.queues.read().get(queue).cloned()?;
         let state = slot.lock();
         state.pending.as_ref().map(|p| p.has_expired(now_ns))
     }
 
-    /// Select up to `limit` available candidate message IDs from the hot ready
-    /// & pending caches in O(limit + skipped). Returns `None` if either cache
-    /// is unseeded. `after` is the entry where the previous selection ended: a
-    /// caller that can't take the first messages goes on behind them.
     pub(crate) fn select_available_candidates(
         &self,
         queue: &str,
@@ -978,8 +830,6 @@ impl QueueHotIndex {
         })
     }
 
-    /// The stored rows about a message that no consumer has, to delete together
-    /// with it. `None` if one has it, or if the deliveries are not in memory.
     pub(crate) fn rows_of_free_message(
         &self,
         queue: &str,
@@ -992,8 +842,6 @@ impl QueueHotIndex {
             .then(|| pending.collect_work_ack_meta_deletes(message_id))
     }
 
-    /// POP has taken these messages. Everything else in memory stays valid.
-    /// Called under `vault_publication_lock`, as for deliveries.
     pub(crate) fn record_popped(&self, queue: &str, message_ids: &[MessageId]) {
         let Some(slot) = self.queues.read().get(queue).cloned() else {
             return;
@@ -1012,8 +860,6 @@ impl QueueHotIndex {
         }
     }
 
-    /// O(1) lookup of prior attempts + any existing `queue_attempts_lc` row IDs
-    /// for `(queue, group, message_id)` when pending cache is seeded.
     pub(crate) fn attempts_info(
         &self,
         queue: &str,
@@ -1032,8 +878,6 @@ impl QueueHotIndex {
         Some((attempts, row_ids))
     }
 
-    /// Record newly prepared pending deliveries into the hot pending cache.
-    /// Called under `vault_publication_lock` during `prepare_group_read`.
     pub(crate) fn record_pending_deliveries(
         &self,
         queue: &str,
@@ -1057,9 +901,6 @@ impl QueueHotIndex {
         }
     }
 
-    /// Resolve a pending delivery by `(queue, group, message_id)` in O(1) from
-    /// the hot pending cache, verifying the `pending.entity_id` still exists in
-    /// `UnifiedStore` (guards against any uncommitted failed publication).
     pub(crate) fn resolve_ack_by_key(
         &self,
         store: &UnifiedStore,
@@ -1076,7 +917,6 @@ impl QueueHotIndex {
         let Some(entry) = pending.by_delivery.get(delivery_id) else {
             return Some(None);
         };
-        // Authoritative O(1) presence validation against store.
         store.get(super::queue_storage_index::META_COLLECTION, entry.entity_id)?;
         let work_meta_deletes = pending.collect_work_ack_meta_deletes(message_id);
         let fanout_attempts_deletes = pending
@@ -1091,8 +931,6 @@ impl QueueHotIndex {
         }))
     }
 
-    /// Resolve a pending delivery by `delivery_id` across all cached queues in
-    /// O(queues) (typically 1–4 queues), verifying authoritative store presence.
     pub(crate) fn resolve_ack_by_delivery(
         &self,
         store: &UnifiedStore,
@@ -1123,8 +961,6 @@ impl QueueHotIndex {
         None
     }
 
-    /// Select up to `limit` available Fanout `(message_id, position)` pairs
-    /// starting strictly after `group`'s O(1) committed watermark.
     pub(crate) fn select_fanout_candidates_with_positions(
         &self,
         queue: &str,
@@ -1177,9 +1013,6 @@ impl QueueHotIndex {
         ))
     }
 
-    /// Compute an O(1) contiguous watermark advance for `group` when ACKing
-    /// `acked_msg_ids`. Returns `None` if `ready` or `pending` is unseeded or
-    /// any acked message falls outside the cached gap-free ready prefix.
     pub(crate) fn plan_fanout_ack_watermark(
         &self,
         queue: &str,
@@ -1193,8 +1026,6 @@ impl QueueHotIndex {
         let ready = state.ready.as_ref()?;
         let pending = state.pending.as_ref()?;
 
-        // Every acked ID must reside in the gap-free ready prefix so we never
-        // advance a watermark across an uncached gap.
         if !acked_msg_ids
             .iter()
             .all(|id| ready.id_to_pos.contains_key(id))
@@ -1288,7 +1119,6 @@ impl QueueHotIndex {
         })
     }
 
-    /// Apply a planned Fanout watermark ACK commit to `PendingMetaCache`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_fanout_watermark_ack(
         &self,
@@ -1357,7 +1187,6 @@ impl QueueHotIndex {
         }
     }
 
-    /// Apply a durable `QUEUE GROUP SEEK` cursor move for `(queue, group)`.
     pub(crate) fn apply_group_seek(
         &self,
         queue: &str,
@@ -1400,7 +1229,6 @@ impl QueueHotIndex {
         }
     }
 
-    /// Apply durable ACK removals to both `ready` and `pending` caches for `queue`.
     pub(crate) fn record_acked(
         &self,
         queue: &str,
@@ -1503,7 +1331,6 @@ mod tests {
         assert!(!sel.has_ordering_keys);
         assert!(!sel.needs_refill);
 
-        // One by one, from both ends.
         for (side, order) in [
             (QueueSide::Left, [101, 103, 104]),
             (QueueSide::Right, [104, 103, 101]),
@@ -1533,7 +1360,6 @@ mod tests {
         hot.seed_ready("bigq", items, true, false, false, None);
         hot.seed_pending("bigq", PendingSeed::default());
 
-        // Mark all 4,096 cached entries reserved to verify needs_refill fires.
         let reserved: HashSet<u64> = (1..=4_096).collect();
         let sel = hot
             .select_available_candidates("bigq", QueueSide::Left, None, &reserved, None, 4)
@@ -1542,8 +1368,6 @@ mod tests {
         assert!(sel.needs_refill);
     }
 
-    /// Too many messages wait for the list in memory. When a consumer makes room
-    /// in it, a new message must not come before the ones that were left out.
     #[test]
     fn a_new_message_never_passes_the_ones_outside_the_list() {
         let hot = QueueHotIndex::new(256 << 20, 2.0, DeployProfile::Serverless);
@@ -1570,7 +1394,6 @@ mod tests {
         hot.record_pushed("q", &[(17, 8)], false, false);
         assert_eq!(entries(), (vec![], false));
 
-        // The same when the list becomes too short later.
         hot.seed_ready("q", vec![(1, 11), (2, 12)], true, false, false, None);
         hot.record_pushed("q", &[(13, 3)], false, false);
         assert_eq!(entries(), (vec![1, 2, 3], true));
@@ -1599,8 +1422,6 @@ mod tests {
         assert!(!hot.is_pending_seeded("q"));
     }
 
-    /// Reserves one position. `meanwhile` runs between the read of the stored
-    /// positions, 10 to 20, and the reservation.
     fn push_position(
         hot: &QueueHotIndex,
         store: &UnifiedStore,
@@ -1618,8 +1439,6 @@ mod tests {
         .0[0]
     }
 
-    /// B-847: the push stopped the server when another client cleared the
-    /// positions between two of its locks.
     #[test]
     fn pushes_go_on_while_other_clients_clear_the_positions() {
         let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
@@ -1663,8 +1482,6 @@ mod tests {
         ] {
             let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
             let store = UnifiedStore::new();
-            // Another push gets its position while this one reads the store, and
-            // its message is not stored when the positions are cleared.
             let mut other = 0;
             let own = push_position(&hot, &store, QueueSide::Right, || {
                 other = push_position(&hot, &store, QueueSide::Right, || {});
@@ -1679,8 +1496,6 @@ mod tests {
         }
     }
 
-    /// After a long transaction there can be very many single ACKs. One ACK takes
-    /// only a part of them, and the next ones the rest.
     #[test]
     fn one_ack_takes_a_part_of_many_earlier_ones() {
         let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);

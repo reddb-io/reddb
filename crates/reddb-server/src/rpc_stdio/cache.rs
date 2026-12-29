@@ -1,4 +1,3 @@
-//! Application cache calls from a database owner over the embedded transport.
 use super::error_code;
 use crate::json::Value;
 use crate::presentation::cache::{
@@ -30,7 +29,6 @@ fn text<'a>(
 
 pub(super) fn dispatch(cache: &BlobCache, method: &str, params: &Value) -> Result<Value, RpcError> {
     let namespace = text(params, "namespace", NAMESPACE_BYTES_MAX, false)?;
-    // Separate owner namespaces from query results and HTTP tenant namespaces.
     let namespace = format!("embedded-cache:{namespace}");
     let key = || text(params, "key", KEY_BYTES_MAX, false);
     Ok(match method {

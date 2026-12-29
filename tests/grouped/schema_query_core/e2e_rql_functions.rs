@@ -1,4 +1,3 @@
-//! Stored functions are invoker-scoped database primitives, with atomic data bodies.
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -298,7 +297,6 @@ fn assert_catalog_rejected(value: Option<Value>) {
     {
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
         define(&runtime, "answer() RETURNS INTEGER EFFECT PURE", "SELECT 1");
-        // Low-level embedded store access is trusted; inject malformed disk metadata.
         runtime
             .db()
             .store()
@@ -495,7 +493,6 @@ fn failed_catalog_flush_blocks_function_operations_until_reopen() {
         )
         .expect("open");
         define(&runtime, "answer() RETURNS INTEGER EFFECT PURE", "SELECT 1");
-        // Force a real publication/rename error on this test's own artifact.
         std::fs::rename(&path, &retained).expect("retain test artifact");
         std::fs::create_dir(&path).expect("block artifact publication with directory");
         let failed = runtime
@@ -594,7 +591,6 @@ fn function_budget_counts_rejected_scan_rows_and_aggregate_inputs() {
     for name in ["filtered", "counted", "grouped"] {
         exhausted(&runtime, &format!("CALL {name}()"));
     }
-    // Ordinary SQL has no CALL budget, including after a failed scan.
     assert_eq!(
         scalar(&runtime, "SELECT COUNT(*) FROM budget_rows"),
         Value::Integer(64)
@@ -625,7 +621,6 @@ fn function_budget_interrupts_join_expansion_before_return_row_limit() {
         "matched() RETURNS TABLE (id INTEGER) EFFECT READ",
         "SELECT a.id AS id FROM budget_rows a JOIN budget_rows b ON a.bucket = b.bucket",
     );
-    // Inputs fit; the 4,096-row expansion does not.
     work_budget(&runtime, 300);
     exhausted(&runtime, "CALL product()");
     exhausted(&runtime, "CALL matched()");
@@ -673,7 +668,6 @@ fn function_budget_charges_mutations_and_table_return_rows() {
         "write_only() RETURNS TABLE (id INTEGER) EFFECT WRITE",
         "UPDATE accounts SET amount = amount + 1 WHERE id = 1; SELECT 1 AS id",
     );
-    // Two statements + one affected row fit, return normalization does not.
     work_budget(&runtime, 3);
     exhausted(&runtime, "CALL write_only()");
     assert_eq!(amount(&runtime), Value::Integer(10));
@@ -759,7 +753,7 @@ fn vector_budget_failure_rolls_back_prior_body_write_and_keeps_caller_transactio
     vector_budget_rows(&runtime, false);
     define(&runtime, "write_then_search() RETURNS TABLE (content TEXT) EFFECT WRITE",
         "UPDATE accounts SET amount = 99 WHERE id = 1; VECTOR SEARCH budget_vectors SIMILAR TO [1.0, 0.0] LIMIT 1");
-    work_budget(&runtime, 80); // ID discovery fits; scoring exhausts the remainder.
+    work_budget(&runtime, 80);
     execute(&runtime, "BEGIN");
     execute(&runtime, "UPDATE accounts SET amount = 20 WHERE id = 1");
     exhausted(&runtime, "CALL write_then_search()");
@@ -813,7 +807,6 @@ fn graph_expansion_budget_rolls_back_after_materialization_succeeds() {
         "materialize_only() RETURNS TABLE (name TEXT) EFFECT READ",
         "MATCH (a) WHERE a.name = 'absent' RETURN a.name AS name",
     );
-    // Internal collections also contribute to the two materialization passes.
     work_budget(&runtime, 2_000);
     assert!(execute(&runtime, "CALL materialize_only()")
         .result
@@ -900,7 +893,6 @@ fn hybrid_children_and_fusion_share_the_call_budget() {
         1
     );
     exhausted(&runtime, "CALL combined()");
-    // Both child scans fit in 200 units; map construction/fusion must also be charged.
     work_budget(&runtime, 200);
     exhausted(&runtime, "CALL combined()");
     work_budget(&runtime, 1_000);

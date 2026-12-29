@@ -14,7 +14,6 @@ pub struct ConsolidationResult {
     pub records_consolidated: u64,
     pub transactions_applied: u64,
     pub errors: u64,
-    /// Why a row couldn't take its amounts. They stay pending.
     pub error: Option<String>,
 }
 
@@ -63,7 +62,6 @@ pub(crate) fn consolidate_with(
         return Ok(ConsolidationResult::default());
     }
 
-    // Group by target_id
     let mut groups: HashMap<u64, Vec<(EntityId, EcTransaction)>> = HashMap::new();
     for (eid, tx) in pending {
         groups.entry(tx.target_id).or_default().push((eid, tx));
@@ -150,12 +148,10 @@ fn consolidate_record(
     entity: UnifiedEntity,
     transactions: &[(EntityId, EcTransaction)],
 ) -> Result<RowPublication, String> {
-    // Find the last SET operation (if any)
     let last_set_idx = transactions
         .iter()
         .rposition(|(_, tx)| tx.operation == EcOperation::Set);
 
-    // Determine base value
     let current_value = field_value(&entity, &config.field);
     let base_value = if let Some(idx) = last_set_idx {
         transactions[idx].1.value
@@ -163,7 +159,6 @@ fn consolidate_record(
         current_value.unwrap_or(config.initial_value)
     };
 
-    // Apply subsequent operations
     let start_idx = last_set_idx.map(|i| i + 1).unwrap_or(0);
     let mut new_value = base_value;
     let mut count = 0u64;
@@ -242,7 +237,6 @@ fn field_value(entity: &UnifiedEntity, field: &str) -> Option<f64> {
     }
 }
 
-/// A status has no place for an error, so an unreadable log only shows here.
 pub(crate) fn pending_for_status(
     store: &UnifiedStore,
     tx_collection: &str,

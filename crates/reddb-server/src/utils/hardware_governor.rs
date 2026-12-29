@@ -1,34 +1,3 @@
-//! Live neighbor-aware runtime hardware governor (`HardwareEnvelope` v2 / `M-12`).
-//!
-//! Boot-time [`super::HardwareEnvelope`] detects static host/container limits
-//! (CPU quota, memory budget, storage tier). This module adds a lightweight
-//! periodic runtime feedback loop that samples live Linux kernel contention
-//! signals (zero `unsafe` code; graceful no-op fallback on non-Linux hosts):
-//!
-//! - **Linux PSI (Pressure Stall Information):**
-//!   - cgroup-scoped `{cpu,memory,io}.pressure` with `/proc/pressure/{cpu,memory,io}` fallback
-//! - **Host scheduler queue depth:**
-//!   - `/proc/loadavg` (`1m`/`5m`/`15m` load and `runnable/total` tasks vs `physical_cpus`)
-//! - **Cgroup CPU usage & CFS throttling deltas:**
-//!   - `/sys/fs/cgroup/cpu.stat` (`usage_usec`, `throttled_usec`, `nr_throttled`)
-//!
-//! Using asymmetric hysteresis (1-sample fast downshift on pressure, 3-sample
-//! calm upshift to prevent oscillation), the governor classifies the runtime
-//! into three operational postures:
-//!
-//! - [`HardwareGreedMode::Greedy`] — uncontended solo host/container: unlocks
-//!   maximum safe elastic memory-pool borrowing and full background/IO capacity
-//!   so available hardware does not sit idle.
-//! - [`HardwareGreedMode::Balanced`] — moderate shared load: keeps conservative
-//!   default reserves and steady cache targets.
-//! - [`HardwareGreedMode::Yielding`] — contended co-tenant host, CFS quota
-//!   throttling, or memory/IO stall pressure: pauses new elastic borrowing,
-//!   widens the safety reserve, asks `AllocatorPressure` to trim cold caches
-//!   smoothly, and sheds non-critical background housekeeping.
-//!
-//! Serverless profiles (`DeployProfile::Serverless`) preserve their strict
-//! static per-pool memory bounds regardless of governor posture.
-
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -38,18 +7,14 @@ use crate::storage::profile::DeployProfile;
 use crate::utils::hardware_envelope::{AutoTuningPlan, HardwareEnvelope, StorageTier};
 use crate::utils::oom_rescue::{global_oom_rescue, OomRescueSnapshot};
 
-/// Default interval between live procfs/cgroup reads on `reddb-maintenance`.
 pub const GOVERNOR_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Consecutive calm ticks required before stepping up toward [`HardwareGreedMode::Greedy`].
 pub const UPGRADE_HYSTERESIS_SAMPLES: u8 = 3;
 
-/// Reserve basis points (of total memory budget) per posture.
-pub const GREEDY_RESERVE_BP: u64 = 1_500; // 15% (capped at 256 MiB)
-pub const BALANCED_RESERVE_BP: u64 = 2_000; // 20% (capped at 256 MiB — matches static default)
-pub const YIELDING_RESERVE_BP: u64 = 3_000; // 30% (capped at 384 MiB)
+pub const GREEDY_RESERVE_BP: u64 = 1_500;
+pub const BALANCED_RESERVE_BP: u64 = 2_000;
+pub const YIELDING_RESERVE_BP: u64 = 3_000;
 
-/// Parsed Linux PSI (`some` + optional `full`) pressure record.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PsiMetric {
     pub some_avg10: f64,
@@ -62,7 +27,6 @@ pub struct PsiMetric {
     pub full_total_us: u64,
 }
 
-/// Parsed Linux `/proc/loadavg` record.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LoadAvgSample {
     pub load_1m: f64,
@@ -72,7 +36,6 @@ pub struct LoadAvgSample {
     pub total_tasks: u32,
 }
 
-/// Raw cumulative counters read from Linux cgroup v2 `cpu.stat`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CgroupCpuTick {
     pub usage_usec: u64,
@@ -80,7 +43,6 @@ pub struct CgroupCpuTick {
     pub nr_throttled: u64,
 }
 
-/// Combined host/container telemetry sample fed into [`HardwareGovernor::evaluate_sample`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HostPressureSample {
     pub cpu_psi: Option<PsiMetric>,
@@ -100,20 +62,15 @@ impl HostPressureSample {
     }
 }
 
-/// Live resource extraction posture selected by [`HardwareGovernor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum HardwareGreedMode {
-    /// Contended neighbor environment, throttling, or memory/IO stalls — shed non-urgent work.
     Yielding = 0,
-    /// Moderate multi-tenant activity — balanced reserves and steady working sets.
     Balanced = 1,
-    /// Uncontended solo host/container — aggressively utilize available RAM & CPU headroom.
     Greedy = 2,
 }
 
 impl HardwareGreedMode {
-    /// Stable Prometheus / `red.stats` label.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Yielding => "yielding",
@@ -122,7 +79,6 @@ impl HardwareGreedMode {
         }
     }
 
-    /// Numeric gauge code (`0 = yielding`, `1 = balanced`, `2 = greedy`).
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
@@ -136,7 +92,6 @@ impl HardwareGreedMode {
     }
 }
 
-/// Actionable bottleneck classification surfaced to `/metrics` and `red.stats`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BottleneckHint {
     None,
@@ -148,7 +103,6 @@ pub enum BottleneckHint {
 }
 
 impl BottleneckHint {
-    /// Stable Prometheus / `red.stats` label.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -161,7 +115,6 @@ impl BottleneckHint {
     }
 }
 
-/// Actionable posture outputs applied to memory pools, cache trimmers, and maintenance loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HardwareGovernorPosture {
     pub mode: HardwareGreedMode,
@@ -172,7 +125,6 @@ pub struct HardwareGovernorPosture {
     pub target_io_concurrency: usize,
 }
 
-/// Read-only observability snapshot exported to `/metrics` and `red.stats`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HardwareGovernorSnapshot {
     pub mode: HardwareGreedMode,
@@ -206,7 +158,6 @@ struct GovernorInner {
     snapshot: HardwareGovernorSnapshot,
 }
 
-/// Periodic neighbor-aware runtime hardware governor attached to [`crate::RedDBRuntime`].
 #[derive(Debug)]
 pub struct HardwareGovernor {
     effective_vcpus: f64,
@@ -258,8 +209,6 @@ fn write_governor_params_for_mode(
 }
 
 impl HardwareGovernor {
-    /// Construct a governor initialized cleanly in [`HardwareGreedMode::Balanced`]
-    /// until live host signals arrive.
     pub fn new(envelope: &HardwareEnvelope, plan: &AutoTuningPlan, profile: DeployProfile) -> Self {
         let is_serverless = matches!(profile, DeployProfile::Serverless);
         let initial_posture = posture_for_mode(
@@ -318,47 +267,37 @@ impl HardwareGovernor {
         }
     }
 
-    /// Snapshot of the process-wide bulk-write dirty-page governor.
     pub fn write_governor_snapshot(&self) -> reddb_file::WriteGovernorSnapshot {
         reddb_file::global_write_governor().snapshot()
     }
 
-    /// Snapshot of the process-wide emergency OOM rescue reserve & condemnation counters.
     pub fn oom_rescue_snapshot(&self) -> OomRescueSnapshot {
         global_oom_rescue().snapshot()
     }
 
-    /// Snapshot of process-wide PMD-safe page give-back telemetry.
     pub fn pagegive_stats_snapshot(&self) -> reddb_file::PageGiveStatsSnapshot {
         reddb_file::pagegive_stats_snapshot()
     }
 
-    /// Lock-free current governor mode.
     #[inline]
     pub fn mode(&self) -> HardwareGreedMode {
         HardwareGreedMode::from_u8(self.mode_code.load(Ordering::Relaxed))
     }
 
-    /// Lock-free check for whether non-critical background housekeeping should yield.
     #[inline]
     pub fn should_shed_background(&self) -> bool {
         self.shed_background.load(Ordering::Relaxed)
     }
 
-    /// Lock-free check for whether neighbor/memory PSI requests proactive cache trimming.
     #[inline]
     pub fn pressure_trim_requested(&self) -> bool {
         self.pressure_trim.load(Ordering::Relaxed)
     }
 
-    /// Read the latest governor telemetry snapshot for `/metrics` and `red.stats`.
     pub fn snapshot(&self) -> HardwareGovernorSnapshot {
         self.inner.lock().snapshot
     }
 
-    /// Sample live Linux host/cgroup telemetry if [`GOVERNOR_SAMPLE_INTERVAL`] has
-    /// elapsed since the previous tick. Returns `None` between intervals or on
-    /// platforms without procfs/cgroup pressure files.
     pub fn tick_live(&self, memory_utilization_ratio: f64) -> Option<HardwareGovernorPosture> {
         let now = Instant::now();
         let elapsed_secs = {
@@ -383,7 +322,6 @@ impl HardwareGovernor {
         Some(self.evaluate_sample(sample, memory_utilization_ratio, elapsed_secs))
     }
 
-    /// The same number of workers from here on, however busy the machine is.
     #[cfg(test)]
     pub(crate) fn stay_balanced_for_test(&self) {
         let mut inner = self.inner.lock();
@@ -393,7 +331,6 @@ impl HardwareGovernor {
             .store(HardwareGreedMode::Balanced.as_u8(), Ordering::Relaxed);
     }
 
-    /// Busy from here on: no live sample is due while the test runs.
     #[cfg(test)]
     pub(crate) fn stay_busy_for_test(&self) {
         let busy = PsiMetric {
@@ -412,7 +349,6 @@ impl HardwareGovernor {
         assert!(self.should_shed_background());
     }
 
-    /// Deterministic state-machine evaluation used by both live ticks and unit tests.
     pub fn evaluate_sample(
         &self,
         sample: HostPressureSample,
@@ -426,7 +362,6 @@ impl HardwareGovernor {
             0.0
         };
 
-        // Compute live CPU utilization & CFS throttling ratio from consecutive cgroup ticks.
         let (cpu_util_ratio, cpu_throttled_ratio) = match (inner.prev_cpu_tick, sample.cgroup_cpu) {
             (Some(prev), Some(curr)) if elapsed_secs > 0.01 => {
                 let d_usage_s = curr.usage_usec.saturating_sub(prev.usage_usec) as f64 / 1e6;
@@ -469,7 +404,6 @@ impl HardwareGovernor {
 
         let prev_mode = inner.mode;
         let next_mode = match (prev_mode, desired) {
-            // Fast 1-tick downshift whenever pressure appears (zero OOM/thrash delay).
             (HardwareGreedMode::Greedy, HardwareGreedMode::Yielding)
             | (HardwareGreedMode::Balanced, HardwareGreedMode::Yielding) => {
                 inner.calm_streak = 0;
@@ -479,7 +413,6 @@ impl HardwareGovernor {
                 inner.calm_streak = 0;
                 HardwareGreedMode::Balanced
             }
-            // Hysteretic step-up: require UPGRADE_HYSTERESIS_SAMPLES consecutive calm ticks.
             (HardwareGreedMode::Yielding, HardwareGreedMode::Balanced)
             | (HardwareGreedMode::Yielding, HardwareGreedMode::Greedy) => {
                 inner.calm_streak = inner.calm_streak.saturating_add(1);
@@ -499,7 +432,6 @@ impl HardwareGovernor {
                     HardwareGreedMode::Balanced
                 }
             }
-            // Steady state.
             (same, _) => {
                 inner.calm_streak = 0;
                 same
@@ -515,12 +447,6 @@ impl HardwareGovernor {
             self.effective_vcpus,
             self.is_serverless,
         );
-        // Only ask `AllocatorPressure` to actively trim cold caches and pause
-        // elastic memory borrowing if memory pressure (or Serverless) is
-        // actually present. Pure CPU throttling / CFS bursts with abundant RAM
-        // must keep disposable elastic accelerators active so repeated scans
-        // cut CPU burn instead of evicting projections and re-decoding rows
-        // serially (`M-14` `c5`).
         let memory_pressure_yielding = next_mode == HardwareGreedMode::Yielding
             && (mem_psi_some >= 5.0 || mem_psi_full >= 2.0 || mem_util >= 0.80);
         posture.pressure_trim_requested = memory_pressure_yielding;
@@ -572,7 +498,6 @@ impl HardwareGovernor {
         self.pressure_trim
             .store(posture.pressure_trim_requested, Ordering::Relaxed);
 
-        // Keep the bulk-write dirty-page governor aligned with live posture.
         if transitioned {
             let (dirty_ceiling, kick_window) = write_governor_params_for_mode(
                 next_mode,
@@ -583,8 +508,6 @@ impl HardwareGovernor {
             reddb_file::global_write_governor().reconfigure(dirty_ceiling, kick_window);
         }
 
-        // Release emergency OOM rescue reserve under imminent OOM pressure,
-        // and opportunistically re-arm once host memory pressure clears.
         if mem_psi_full >= 5.0 || mem_util >= 0.95 {
             let _ = global_oom_rescue().release_reserve();
         } else if next_mode != HardwareGreedMode::Yielding
@@ -722,13 +645,6 @@ fn posture_for_mode(
     }
 }
 
-/// Parse a Linux PSI file (`/proc/pressure/{cpu,memory,io}` or cgroup `*.pressure`).
-///
-/// Format:
-/// ```text
-/// some avg10=1.25 avg60=0.80 avg300=0.45 total=123456
-/// full avg10=0.10 avg60=0.05 avg300=0.01 total=7890
-/// ```
 pub fn parse_psi_file(content: &str) -> Option<PsiMetric> {
     let mut metric = PsiMetric::default();
     let mut found = false;
@@ -775,7 +691,6 @@ pub fn parse_psi_file(content: &str) -> Option<PsiMetric> {
     found.then_some(metric)
 }
 
-/// Parse Linux `/proc/loadavg` (e.g. `0.42 0.38 0.31 2/412 19843`).
 pub fn parse_proc_loadavg(content: &str) -> Option<LoadAvgSample> {
     let mut parts = content.split_whitespace();
     let load_1m = parts
@@ -806,7 +721,6 @@ pub fn parse_proc_loadavg(content: &str) -> Option<LoadAvgSample> {
     })
 }
 
-/// Parse Linux cgroup v2 `cpu.stat` (`usage_usec`, `throttled_usec`, `nr_throttled`).
 pub fn parse_cgroup_cpu_stat_tick(content: &str) -> Option<CgroupCpuTick> {
     let mut tick = CgroupCpuTick::default();
     let mut found = false;
@@ -841,9 +755,6 @@ pub fn parse_cgroup_cpu_stat_tick(content: &str) -> Option<CgroupCpuTick> {
 fn sample_live_host_pressure() -> HostPressureSample {
     let cgroup_dir = resolve_cgroup_v2_dir();
     let read_psi = |name: &str| -> Option<PsiMetric> {
-        // Prefer cgroup-scoped PSI when available, falling back to host-wide /proc/pressure/*.
-        // Combine max of cgroup and host PSI so co-tenant host pressure is visible even inside
-        // a container that isn't itself hitting its own local limit.
         let cg = cgroup_dir
             .as_deref()
             .and_then(|dir| std::fs::read_to_string(dir.join(format!("{name}.pressure"))).ok())
@@ -1014,7 +925,6 @@ mod tests {
         let gov = test_governor(3.0, 4, DeployProfile::Embedded);
         assert_eq!(gov.mode(), HardwareGreedMode::Balanced);
 
-        // 3 calm ticks at ~15% CPU utilization & 10% RAM utilization -> Greedy + UnderutilizedHardware.
         let p1 = gov.evaluate_sample(calm_sample(1_000_000, 0), 0.10, 2.0);
         assert_eq!(p1.mode, HardwareGreedMode::Balanced);
         let p2 = gov.evaluate_sample(calm_sample(1_900_000, 0), 0.10, 2.0);
@@ -1035,13 +945,11 @@ mod tests {
     #[test]
     fn noisy_neighbor_cpu_or_memory_psi_downshifts_immediately_and_recovers_smoothly() {
         let gov = test_governor(3.0, 4, DeployProfile::PrimaryReplica);
-        // Reach Greedy first.
         for i in 1..=3 {
             gov.evaluate_sample(calm_sample(i * 4_000_000, 0), 0.40, 2.0);
         }
         assert_eq!(gov.mode(), HardwareGreedMode::Greedy);
 
-        // Sudden neighbor memory + CPU stall -> immediate 1-sample downshift to Yielding.
         let contended = HostPressureSample {
             cpu_psi: Some(PsiMetric {
                 some_avg10: 28.0,
@@ -1079,7 +987,6 @@ mod tests {
             BottleneckHint::MemoryPressure
         );
 
-        // Recovery requires 3 calm ticks to step Yielding -> Balanced, and 3 more -> Greedy.
         for _ in 0..2 {
             let r = gov.evaluate_sample(calm_sample(18_000_000, 0), 0.40, 2.0);
             assert_eq!(r.mode, HardwareGreedMode::Yielding);
@@ -1105,7 +1012,6 @@ mod tests {
     fn cfs_throttling_triggers_yielding_with_cpu_throttled_hint() {
         let gov = test_governor(2.0, 8, DeployProfile::Cluster);
         gov.evaluate_sample(calm_sample(1_000_000, 0), 0.30, 2.0);
-        // 2s * 2 vCPU = 4s CPU budget; 800ms throttled = 20% throttled ratio (>= 10%).
         let throttled = calm_sample(4_500_000, 800_000);
         let p = gov.evaluate_sample(throttled, 0.30, 2.0);
         assert_eq!(p.mode, HardwareGreedMode::Yielding);
@@ -1136,7 +1042,7 @@ mod tests {
     #[test]
     fn write_governor_params_adapt_across_postures_and_storage_tiers() {
         const MIB: u64 = 1024 * 1024;
-        let budget = 2 * 1024 * MIB; // 2 GiB -> base dirty ceiling 64 MiB
+        let budget = 2 * 1024 * MIB;
 
         let (bal_c, bal_k) = write_governor_params_for_mode(
             HardwareGreedMode::Balanced,
@@ -1164,7 +1070,6 @@ mod tests {
         assert_eq!(yld_c, 32 * MIB);
         assert_eq!(yld_k, MIB);
 
-        // MicroSD / network storage stays at 1 MiB kick window in Balanced mode.
         let (sd_c, sd_k) = write_governor_params_for_mode(
             HardwareGreedMode::Balanced,
             512 * MIB,

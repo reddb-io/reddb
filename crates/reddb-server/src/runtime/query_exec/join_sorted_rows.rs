@@ -1,21 +1,11 @@
-//! `ORDER BY` of a join, with only the rows in memory that can be in the answer.
-//!
-//! `LIMIT` and `OFFSET` run directly after the sort. With `LIMIT 10 OFFSET 5`,
-//! only the first 15 rows of the order can reach the answer. A row that comes
-//! after 15 others is dropped while the join still runs.
-
 use super::*;
 use std::cell::OnceCell;
 
-/// At least so many rows come in before the ones that cannot win are dropped.
 const MIN_SPARE_ROWS: usize = 1024;
 
 struct SortedRow {
-    /// The values of `ORDER BY`, read once.
     keys: Vec<Option<Value>>,
-    /// Orders the rows with equal keys. Built only for them.
     identity: OnceCell<String>,
-    /// The place in the join, for rows that are equal in everything else.
     position: usize,
     record: UnifiedRecord,
 }
@@ -49,18 +39,13 @@ impl SortedRow {
 pub(super) struct SortedRows<'a> {
     db: &'a RedDB,
     query: &'a JoinQuery,
-    /// `LIMIT` plus `OFFSET`.
     keep: usize,
     rows: Vec<SortedRow>,
-    /// The first `keep` rows are the best ones so far, and the worst of them is
-    /// the last one.
     pruned: bool,
     next_position: usize,
     left_key: Option<(&'a str, String)>,
 }
 
-/// Only a bare, qualified left column survives merging without evaluation.
-/// If its value is absent, the merged record can use the other side's value.
 fn left_order_key(query: &JoinQuery) -> Option<(&str, String)> {
     let [clause] = query.order_by.as_slice() else {
         return None;
@@ -167,7 +152,6 @@ impl JoinOutput for SortedRows<'_> {
             return false;
         };
         let clause = &self.query.order_by[0];
-        // Ties still need the identity and position of the merged record.
         reddb_engine::query::runtime::ordering::compare_runtime_optional_values_directed(
             &Some,
             Some(value),
@@ -219,8 +203,6 @@ mod tests {
         }
     }
 
-    /// The order without a limit: compare two rows by the values of `ORDER BY`,
-    /// then by their identity, and keep the order of the join otherwise.
     fn full_order(rows: &[UnifiedRecord], query: &JoinQuery) -> Vec<Option<Value>> {
         let mut rows = rows.to_vec();
         rows.sort_by(|left, right| {
@@ -251,7 +233,6 @@ mod tests {
         let db = runtime.inner.db.snapshot();
         let rows: Vec<UnifiedRecord> = (0..7_000_i64)
             .map(|place| {
-                // Many equal values, NULLs and missing values.
                 let mixed = (place * 7_919) % 7_000;
                 let mut row = UnifiedRecord::with_capacity(4);
                 row.set("place", Value::Integer(place));

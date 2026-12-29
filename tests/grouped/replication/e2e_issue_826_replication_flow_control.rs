@@ -1,11 +1,3 @@
-//! Issue #826 — replication flow control throttles the primary when an
-//! in-quorum replica lags past a soft target, and releases as it recovers.
-//!
-//! Drives the real write-admission path: a registered in-quorum replica
-//! that falls behind the primary's LSN engages the `WriteGate` throttle
-//! (observable via `/metrics` and a rejected DML write); acking the
-//! replica forward releases it.
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -93,16 +85,12 @@ fn metric_value(body: &str, prefix: &str) -> u64 {
 
 #[tokio::test]
 async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
-    // Sync(1) quorum → a registered replica is an in-quorum member, so
-    // its lag drives flow control.
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::in_memory()
             .with_replication(ReplicationConfig::primary().with_quorum(QuorumConfig::sync(1))),
     )
     .expect("runtime");
 
-    // Setup must admit the whole fixture even when admission refreshes
-    // between statements. Exercise the small limit against a fixed lag.
     runtime
         .write_gate()
         .flow_control()
@@ -134,13 +122,11 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
     });
     let mut client = connect_client(port).await;
 
-    // Register replica_a (in-quorum) at LSN 0.
     client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
         .expect("replica_a registers");
 
-    // Initially caught up → no throttle, writes admitted.
     runtime
         .execute_query("CREATE TABLE issue_826_flow (id INTEGER, name TEXT)")
         .expect("create table");
@@ -151,8 +137,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
     );
     assert!(!runtime.write_gate().is_flow_throttled());
 
-    // Advance the primary LSN well past the soft target while replica_a
-    // stays behind (it has not acked the new LSNs).
     for id in 1..=8 {
         runtime
             .execute_query(&format!(
@@ -161,7 +145,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
             .expect("insert row");
     }
 
-    // Scrape refreshes flow control from the live registry → throttled.
     runtime.write_gate().flow_control().configure_soft_target(2);
     let (status, metrics) = get(runtime.clone(), "/metrics");
     assert_eq!(
@@ -182,14 +165,12 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         "observed in-quorum lag should exceed soft target:\n{metrics}"
     );
 
-    // Write admission is throttled: a DML write is now rejected.
     let throttled = runtime.execute_query("INSERT INTO issue_826_flow (id, name) VALUES (99, 'x')");
     assert!(
         throttled.is_err(),
         "write must be throttled while in-quorum replica lags: {throttled:?}"
     );
 
-    // Replica catches up: pull then ack the current LSN.
     let pull = client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
@@ -207,7 +188,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         .await
         .expect("replica_a acks current LSN");
 
-    // Ack-path refresh releases the throttle.
     assert!(
         !runtime.write_gate().is_flow_throttled(),
         "throttle must release once the in-quorum replica catches up"
@@ -219,7 +199,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         "throttle metric should clear after recovery:\n{metrics}"
     );
 
-    // Writes are admitted again.
     runtime
         .execute_query("INSERT INTO issue_826_flow (id, name) VALUES (100, 'ok')")
         .expect("write admitted after recovery");

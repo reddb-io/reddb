@@ -1,11 +1,3 @@
-//! `BatchAggregate` — group by keys + reduce each numeric column.
-//!
-//! The reducer supports COUNT / SUM / AVG / MIN / MAX over Int64 and
-//! Float64 columns. Group keys may be Int64, Float64 bit-patterns,
-//! Bool, or Text. Output is a `Vec<AggregateRow>` — operator-level
-//! primitive; the SQL dispatch layer converts it to a result batch
-//! as part of the B5 (projections) sprint.
-
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -13,13 +5,8 @@ use indexmap::IndexMap;
 
 use super::super::column_batch::{ColumnBatch, ColumnVector, ValueRef};
 
-/// Maximum distinct key domain (or integer span) eligible for flat direct-address
-/// array group accumulation (`M-17` Pillar 2). Domains larger than this threshold
-/// automatically fall back to the hash-map accumulator so sparse `i64` keys
-/// (e.g. `i64::MIN..=i64::MAX`) never over-allocate.
 pub const DENSE_DIRECT_GROUP_MAX_DOMAIN: usize = 65_536;
 
-/// Execution telemetry proving which group-accumulation path fired on each morsel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DenseGroupStats {
     pub direct_int_morsels: usize,
@@ -38,9 +25,6 @@ impl DenseGroupStats {
     }
 }
 
-/// Dictionary-encoded text column (`codes[row]` indexes `dict`) enabling
-/// zero-hash, zero-`String`-clone direct-address `GROUP BY` accumulation
-/// (`M-17` Pillar 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictEncodedColumn {
     pub dict: Vec<String>,
@@ -49,7 +33,6 @@ pub struct DictEncodedColumn {
 }
 
 impl DictEncodedColumn {
-    /// Dictionary-encode a slice of strings (and optional validity bitmap).
     pub fn from_text_slice(values: &[String], validity: Option<&[bool]>) -> Self {
         let mut lookup: HashMap<&str, u32> = HashMap::new();
         let mut dict: Vec<String> = Vec::new();
@@ -112,7 +95,6 @@ pub enum AggregateOp {
 
 #[derive(Debug, Clone)]
 pub struct AggregateSpec {
-    /// Column index to aggregate. For `Count`, ignored (counts rows).
     pub column: usize,
     pub op: AggregateOp,
 }
@@ -161,8 +143,6 @@ pub struct AggregateResult {
     pub op: AggregateOp,
     pub column: usize,
     pub value: f64,
-    /// For averages we also expose the intermediate count so callers
-    /// can merge partial aggregations across batches.
     pub count: u64,
 }
 
@@ -172,9 +152,6 @@ pub struct AggregateRow {
     pub results: Vec<AggregateResult>,
 }
 
-/// Group `batch` by `group_columns` and produce one row per key with
-/// each `AggregateSpec` applied. `group_columns` may be empty, in
-/// which case the whole batch reduces to a single row.
 pub fn batch_aggregate(
     batch: &ColumnBatch,
     group_columns: &[usize],
@@ -195,19 +172,6 @@ pub fn batch_aggregate(
     finalize_group_map(groups, specs)
 }
 
-/// Zero-copy morsel aggregation into a thread-local `groups` map over the
-/// half-open row slice `range` of `batch`.
-///
-/// Automatically selects flat direct-address group accumulators (`M-17` Pillar 2)
-/// for single-column bounded `Int64`, `Bool`, and bounded-cardinality `Text`
-/// keys (up to [`DENSE_DIRECT_GROUP_MAX_DOMAIN`]), cleanly falling back to the
-/// general hash map when cardinality/domain exceeds the threshold or for
-/// multi-column / float keys.
-///
-/// When `selection` is provided, it must align either to `range.len()` (a
-/// morsel-local mask from [`super::filter::evaluate_predicate_range`]) or to
-/// `batch.len()` (a full-batch MVCC visibility bitmap); rows with `false` are
-/// skipped without materializing a filtered [`ColumnBatch`].
 pub fn aggregate_morsel_into(
     batch: &ColumnBatch,
     range: Range<usize>,
@@ -219,9 +183,6 @@ pub fn aggregate_morsel_into(
     aggregate_morsel_into_with_stats(batch, range, selection, group_columns, specs, groups, None);
 }
 
-/// Same as [`aggregate_morsel_into`], optionally recording [`DenseGroupStats`]
-/// telemetry showing whether each morsel used a direct-address flat array or
-/// fell back to the hash map.
 pub fn aggregate_morsel_into_with_stats(
     batch: &ColumnBatch,
     range: Range<usize>,
@@ -239,7 +200,6 @@ pub fn aggregate_morsel_into_with_stats(
     let morsel_len = end - start;
     let selection_is_local = selection.is_some_and(|mask| mask.len() == morsel_len);
 
-    // Un-grouped fast path: avoid constructing an empty Vec<GroupKeyPart> per row.
     if group_columns.is_empty() {
         let mut any_selected = false;
         let mut local_accs: Option<&mut Vec<PartialAggregateState>> = None;
@@ -264,8 +224,6 @@ pub fn aggregate_morsel_into_with_stats(
         return;
     }
 
-    // M-17 Pillar 2: Direct-address flat group accumulators for single-column
-    // Int64 (bounded span), Bool (3-slot), and Text (zero-clone dense dictionary).
     if group_columns.len() == 1 {
         if let Some(col) = batch.columns.get(group_columns[0]) {
             match col {
@@ -345,10 +303,6 @@ pub fn aggregate_morsel_into_with_stats(
     );
 }
 
-/// Aggregate a pre-encoded [`DictEncodedColumn`] directly via a flat
-/// `code -> PartialAggregateState` array when `dict.cardinality() <= DENSE_DIRECT_GROUP_MAX_DOMAIN`,
-/// cleanly falling back to hash-map grouping when dictionary cardinality exceeds
-/// the direct-address ceiling.
 pub fn aggregate_dict_column_into(
     dict_col: &DictEncodedColumn,
     batch: &ColumnBatch,
@@ -443,8 +397,6 @@ pub fn aggregate_dict_column_into(
     }
 }
 
-/// Sparse selection-vector aggregation: visits ONLY surviving row indices from
-/// a [`super::filter::SelectionVector`] without scanning rejected rows.
 pub fn aggregate_selection_into(
     batch: &ColumnBatch,
     selected_rows: &[u32],
@@ -679,11 +631,6 @@ fn aggregate_dense_bool(
     }
 }
 
-/// Zero-clone dense dictionary accumulator over `ColumnVector::Text`: maps
-/// borrowed `&str` keys into dense codes (`0..DENSE_DIRECT_GROUP_MAX_DOMAIN`)
-/// backed by one contiguous flat accumulator buffer. If distinct keys in the
-/// morsel exceed `DENSE_DIRECT_GROUP_MAX_DOMAIN`, flushes accumulated flat
-/// states and finishes the tail in the hash fallback (returning `false`).
 #[allow(clippy::too_many_arguments)]
 fn aggregate_dense_text_dict<'a>(
     batch: &'a ColumnBatch,
@@ -803,8 +750,6 @@ fn aggregate_hash_fallback(
     }
 }
 
-/// Convert accumulated per-group partial states into deterministically sorted
-/// [`AggregateRow`]s.
 pub fn finalize_group_map(
     groups: IndexMap<GroupKey, Vec<PartialAggregateState>>,
     specs: &[AggregateSpec],
@@ -834,12 +779,6 @@ fn group_key_part(batch: &ColumnBatch, row: usize, column: usize) -> GroupKeyPar
     }
 }
 
-/// Thread-local partial aggregate accumulator merged once across parallel
-/// morsels without intermediate `AVG` rounding drift.
-///
-/// Tracks an exact `i128` sum whenever all observed numeric inputs are `Int64`
-/// (strictly associative and commutative across arbitrary morsel scheduling)
-/// and Neumaier compensated `(sum, sum_comp)` summation for `Float64` inputs.
 #[derive(Debug, Clone)]
 pub struct PartialAggregateState {
     count: u64,
@@ -940,9 +879,6 @@ impl PartialAggregateState {
         }
     }
 
-    /// Merge another worker's partial state into `self` with exact `(sum, count)`
-    /// preservation for `AVG`, exact `i128` addition for integer columns, and
-    /// empty-observation handling for `MIN`/`MAX`.
     pub fn merge(&mut self, other: &Self) {
         self.count += other.count;
         if !other.any_observed {
@@ -1102,7 +1038,6 @@ mod tests {
             }],
         );
         assert_eq!(out.len(), 2);
-        // Ordering is deterministic (Text Ord) — eu first, us second.
         assert_eq!(out[0].key[0], GroupKeyPart::Text("eu".into()));
         assert_eq!(out[0].results[0].value, 70.0);
         assert_eq!(out[1].key[0], GroupKeyPart::Text("us".into()));
@@ -1217,7 +1152,6 @@ mod tests {
             }],
         );
         assert_eq!(out.len(), 3);
-        // (a, 1) → 10 + 40 = 50; (a, 2) → 20; (b, 1) → 30.
         let find = |r: &str, t: i64| {
             out.iter()
                 .find(|row| {
@@ -1271,7 +1205,6 @@ mod tests {
             },
         ];
 
-        // 1. Bounded Int64 domain (including negative keys + NULLs) -> fires direct_int_morsels!
         let n = 4_096;
         let keys: Vec<i64> = (0..n).map(|i| (i as i64 % 32) - 16).collect();
         let key_valid: Vec<bool> = (0..n).map(|i| i % 29 != 0).collect();
@@ -1324,7 +1257,6 @@ mod tests {
             &finalize_group_map(dense_map, &specs),
         );
 
-        // 2. Unbounded Int64 domain (i64::MIN..=i64::MAX > 65,536) -> cleanly falls back!
         let sparse_b = ColumnBatch::new(
             schema,
             vec![
@@ -1415,7 +1347,6 @@ mod tests {
             ],
         );
 
-        // Bool direct-address path.
         let mut bool_map = IndexMap::new();
         let mut bool_stats = DenseGroupStats::default();
         aggregate_morsel_into_with_stats(
@@ -1435,7 +1366,6 @@ mod tests {
             &finalize_group_map(bool_map, &specs),
         );
 
-        // Text zero-clone dense dictionary path + pre-encoded DictEncodedColumn path.
         let mut text_map = IndexMap::new();
         let mut text_stats = DenseGroupStats::default();
         aggregate_morsel_into_with_stats(

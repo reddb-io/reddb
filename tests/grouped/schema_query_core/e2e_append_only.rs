@@ -1,15 +1,3 @@
-//! End-to-end tests for `CREATE TABLE ... APPEND ONLY`.
-//!
-//! The feature is a first-class catalog flag: the runtime rejects
-//! UPDATE / DELETE before RLS, before RETURNING, before any scan is
-//! even planned. Error messages name the table and the DDL so the
-//! operator can self-service the fix.
-//!
-//! Non-goal of this sprint: `ALTER TABLE ... SET/UNSET APPEND_ONLY`.
-//! When that lands, add a test here that flips the flag at runtime
-//! and verifies the DML surface reacts correctly — the contract
-//! mutator is the only moving piece.
-
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 
@@ -54,7 +42,6 @@ fn append_only_table_rejects_update_with_clear_message() {
     assert!(err.contains("events"), "error names the table: {err}");
     assert!(err.contains("APPEND ONLY"), "error cites DDL: {err}");
     assert!(err.contains("UPDATE"), "error names the operation: {err}");
-    // Data must be unchanged.
     let sel = q
         .execute(ExecuteQueryInput {
             query: "SELECT v FROM events WHERE id = 1".into(),
@@ -77,7 +64,6 @@ fn append_only_table_rejects_delete_with_clear_message() {
     assert!(err.contains("ledger"));
     assert!(err.contains("APPEND ONLY"));
     assert!(err.contains("DELETE"));
-    // Row still there.
     let sel = q
         .execute(ExecuteQueryInput {
             query: "SELECT id FROM ledger".into(),
@@ -105,7 +91,6 @@ fn non_append_only_table_keeps_mutable_semantics() {
     let q = &rt;
     exec(&q, "CREATE TABLE users (id INT, name TEXT)");
     exec(&q, "INSERT INTO users (id, name) VALUES (1, 'alice')");
-    // UPDATE must succeed — default is mutable.
     exec(&q, "UPDATE users SET name = 'bob' WHERE id = 1");
     let sel = q
         .execute(ExecuteQueryInput {
@@ -118,18 +103,15 @@ fn non_append_only_table_keeps_mutable_semantics() {
 
 #[test]
 fn alter_table_set_append_only_flips_on() {
-    // Start mutable. UPDATE works. Flip to append-only. UPDATE fails.
     let rt = rt();
     let q = &rt;
     exec(&q, "CREATE TABLE flips (id INT, v TEXT)");
     exec(&q, "INSERT INTO flips (id, v) VALUES (1, 'a')");
     exec(&q, "UPDATE flips SET v = 'b' WHERE id = 1");
-    // Now enable append-only via ALTER TABLE.
     exec(&q, "ALTER TABLE flips SET APPEND_ONLY = true");
     let err = exec_err(&q, "UPDATE flips SET v = 'c' WHERE id = 1");
     assert!(err.contains("APPEND ONLY"), "error should cite flag: {err}");
 
-    // Row unchanged: last successful UPDATE set v='b'.
     let sel = q
         .execute(ExecuteQueryInput {
             query: "SELECT v FROM flips WHERE id = 1".into(),
@@ -145,11 +127,8 @@ fn alter_table_unset_append_only_re_enables_mutations() {
     let q = &rt;
     exec(&q, "CREATE TABLE switch (id INT, v TEXT) APPEND ONLY");
     exec(&q, "INSERT INTO switch (id, v) VALUES (1, 'x')");
-    // Append-only rejects UPDATE.
     exec_err(&q, "UPDATE switch SET v = 'y' WHERE id = 1");
-    // Flip the flag off.
     exec(&q, "ALTER TABLE switch SET APPEND_ONLY = false");
-    // Now UPDATE must succeed.
     exec(&q, "UPDATE switch SET v = 'y' WHERE id = 1");
     let sel = q
         .execute(ExecuteQueryInput {

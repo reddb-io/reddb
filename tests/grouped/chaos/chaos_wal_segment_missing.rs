@@ -1,10 +1,3 @@
-//! Chaos test: missing middle WAL segment (PLAN.md Phase 11.3 / 8 slice).
-//!
-//! Archives three segments, then deletes segment 2's payload + sidecar.
-//! Restore enumerates segments 1 and 3 (segment 2 is gone from the
-//! bucket); segment 3's `prev_hash` points to segment 2's sha256, not
-//! segment 1's, so the chain check fires.
-
 use reddb::storage::backend::LocalBackend;
 use reddb::storage::wal::{archive_change_records, publish_snapshot_manifest, PointInTimeRecovery};
 use reddb::storage::RedDB;
@@ -66,9 +59,6 @@ fn restore_fails_closed_on_missing_middle_segment() {
         metas.push(m);
     }
 
-    // Delete segment 2's payload AND sidecar — gone from the bucket
-    // entirely. The LocalBackend stores keys as filesystem paths, so
-    // `metas[1].key` is the on-disk path.
     let seg2_path = std::path::Path::new(&metas[1].key);
     let seg2_sidecar = wal_segment_manifest_key(&metas[1].key);
     let _ = std::fs::remove_file(seg2_path);

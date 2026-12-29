@@ -1,14 +1,3 @@
-//! Issue #525 — `verify_chain` endpoint + `integrity = broken` state.
-//!
-//! Exercises:
-//!   - intact chain (genesis only, multi-block) verifies ok
-//!   - tampered middle block reports the right height
-//!   - tampered tip reports tip height
-//!   - mismatch sets the integrity flag; new INSERTs surface
-//!     `ChainIntegrityBroken`
-//!   - admin clear-integrity-flag unblocks INSERTs
-//!   - integrity flag is durable through repeat reads (mirrors restart lazy-load)
-
 use reddb_server::runtime::blockchain_kind::{
     is_integrity_broken_persisted, persist_integrity_flag, VerifyChainOutcome,
 };
@@ -146,7 +135,6 @@ fn failed_verify_blocks_new_inserts_until_admin_clears_flag() {
     assert!(!outcome.ok);
     assert_eq!(outcome.first_bad_height, Some(1));
 
-    // Subsequent INSERT must surface ChainIntegrityBroken.
     let err = rt
         .execute_query("INSERT INTO audit_log (actor) VALUES ('charlie')")
         .expect_err("expected lock");
@@ -157,7 +145,6 @@ fn failed_verify_blocks_new_inserts_until_admin_clears_flag() {
         other => panic!("expected InvalidOperation, got {other:?}"),
     }
 
-    // Admin clears -> writes resume.
     assert!(rt.clear_chain_integrity_flag("audit_log"));
     rt.execute_query("INSERT INTO audit_log (actor) VALUES ('charlie')")
         .expect("insert after clear");
@@ -191,10 +178,6 @@ fn verify_returns_none_for_non_chain_collection() {
 
 #[test]
 fn canonical_encoder_matches_engine_genesis_hash() {
-    // Alignment regression: collect_blocks rebuilds the canonical payload
-    // from the stored `named` map.  If genesis_fields ever diverges from
-    // canonical_payload (the #524 deferred bug), verify_chain would report
-    // `Inconsistent` at height 0.  This test pins the alignment.
     let rt = rt();
     rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
         .expect("create");

@@ -1,36 +1,6 @@
-//! Runtime VCS command parse + execute.
-//!
-//! Extracted verbatim from `impl_core.rs` (impl_core slice 5/10, issue #1626).
-//! Houses the version-control command surface that PRD #1619 keeps out of the
-//! central dispatch file, next to the rest of the VCS execution family:
-//!
-//! - **Parse helpers** — `strip_explain_prefix`, `parse_vcs_author`,
-//!   `looks_like_commit_hash`, `strip_keyword_ci`, `parse_vcs_quoted`,
-//!   `parse_vcs_atom`, `expect_vcs_end`, `parse_runtime_vcs_command`,
-//!   `peek_top_level_as_of`, `walk_collections`, plus the private
-//!   `RuntimeVcsCommand` / `RuntimeVcsResetMode` /
-//!   `RuntimeVcsConflictResolution` intermediate enums.
-//! - **Execute methods** — `execute_vcs_command`, `execute_vcs_diff_tvf`.
-//!
-//! `impl_core` re-exports the free fns still referenced from the central
-//! dispatch so those call sites need no edits.
 use super::impl_core::peek_top_level_as_of_with_table;
 use super::*;
 
-/// Heuristic: does the raw SQL reference a built-in whose output
-/// varies by connection, clock, or randomness? Such queries must
-/// skip the 30s result cache — see the call site for rationale.
-///
-/// ASCII case-insensitive substring match. False positives (the
-/// token appears in a quoted string) only skip caching, which is
-/// the conservative direction.
-/// If `sql` starts with `EXPLAIN` followed by a generic explainable statement,
-/// return the trimmed inner statement; otherwise `None`.
-///
-/// `EXPLAIN ALTER FOR CREATE TABLE ...` is a separate schema-diff
-/// command handled inside the normal SQL parser, so we leave it
-/// alone here. `EXPLAIN ASK` and `EXPLAIN MIGRATION` are also executable
-/// read paths handled by the parser/runtime directly.
 pub(crate) fn strip_explain_prefix(sql: &str) -> Option<&str> {
     let trimmed = sql.trim_start();
     let (head, rest) = trimmed.split_at(
@@ -45,8 +15,6 @@ pub(crate) fn strip_explain_prefix(sql: &str) -> Option<&str> {
     if rest.is_empty() {
         return None;
     }
-    // Peek the next token; command-specific EXPLAIN forms defer to
-    // the normal parser.
     let next_head_end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
     if rest[..next_head_end].eq_ignore_ascii_case("ALTER")
         || rest[..next_head_end].eq_ignore_ascii_case("ASK")
@@ -118,8 +86,6 @@ pub(crate) enum RuntimeVcsConflictResolution {
 
 fn strip_keyword_ci<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
     let trimmed = input.trim_start();
-    // `get` is None when the offset is past the end or inside a multi-byte
-    // character: indexing there panics, and a release build aborts on panic.
     let head = trimmed.get(..keyword.len())?;
     if !head.eq_ignore_ascii_case(keyword) {
         return None;
@@ -223,7 +189,6 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
             return None;
         }
         return Some((|| {
-            // A branch with this name needs quotes.
             if let Some(rest) = strip_keyword_ci(rest, "ABORT") {
                 expect_vcs_end(rest)?;
                 return Ok(RuntimeVcsCommand::AbortMerge);
@@ -250,10 +215,6 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
         })());
     }
     if let Some(rest) = strip_keyword_ci(trimmed, "RESOLVE") {
-        // Only `RESOLVE CONFLICT …` is a VCS working-set verb. Plain RESOLVE /
-        // `RESOLVE CONFIG …` (config secret resolution) must fall through to the
-        // normal query surface — the `?` early-returns None for non-CONFLICT,
-        // mirroring the RESET/TENANT disambiguation above.
         let rest = strip_keyword_ci(rest, "CONFLICT")?;
         return Some((|| {
             let (key, rest) = parse_vcs_quoted(rest)?;
@@ -275,13 +236,6 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
     None
 }
 
-/// If the query is a plain SELECT whose top-level `TableQuery`
-/// carries an `AS OF` clause, return a typed spec that the runtime
-/// can feed to `vcs_resolve_as_of`. Returns `None` for any other
-/// shape — joins, DML, EXPLAIN, or parse failures — so callers fall
-/// back to the connection's regular MVCC snapshot. A cheap textual
-/// prefilter skips the parse entirely when the source doesn't
-/// mention `AS OF` / `as of`, keeping the autocommit hot path free.
 fn peek_top_level_as_of(sql: &str) -> Option<crate::application::vcs::AsOfSpec> {
     peek_top_level_as_of_with_table(sql).map(|(spec, _)| spec)
 }
@@ -316,10 +270,6 @@ pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
         }
         QueryExpr::QueueSelect(q) => out.push(q.queue.clone()),
 
-        // DDL — include the target collection so DDL takes
-        // `(Collection, X)` and blocks concurrent readers / writers
-        // on the same collection. Other collections stay live
-        // because Global is still IX.
         QueryExpr::CreateTable(q) => out.push(q.name.clone()),
         QueryExpr::CreateCollection(q) => out.push(q.name.clone()),
         QueryExpr::CreateVector(q) => out.push(q.name.clone()),
@@ -354,18 +304,10 @@ pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
         QueryExpr::DropView(q) => out.push(q.name.clone()),
         QueryExpr::RefreshMaterializedView(q) => out.push(q.name.clone()),
 
-        // Vector / Hybrid / Graph / Path / commands reference
-        // collections through fields whose shape varies; without a
-        // uniform accessor we fall back to the global lock only —
-        // benign because every runtime path still holds the global
-        // mode.
         _ => {}
     }
 }
 
-/// Encode an in-house JSON value into a runtime `Value::Json`, falling back to
-/// `Value::Null` on encode failure. Sole caller is `execute_vcs_diff_tvf`
-/// (moved here from `impl_core` alongside it, issue #1626).
 fn json_runtime_value(value: crate::json::Value) -> Value {
     crate::json::to_vec(&value)
         .map(Value::Json)
@@ -590,9 +532,6 @@ impl RedDBRuntime {
 mod tests {
     use super::*;
 
-    /// `strip_keyword_ci` sliced `trimmed[..keyword.len()]`: a byte-index slice
-    /// that panics (and, with `panic = "abort"`, kills the server) when the
-    /// offset lands inside a multi-byte character, e.g. `SELECT 'héllo'`.
     #[test]
     fn multibyte_text_never_panics_the_vcs_keyword_matcher() {
         for pad in 0..24 {

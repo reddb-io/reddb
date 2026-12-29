@@ -1,17 +1,3 @@
-//! [`AggregateQueryPlanner::plan`] entry point.
-//!
-//! Single-column hash GROUP BY. Per-row work is:
-//!
-//! 1. Fetch next [`super::ScanRow`] from the iterator.
-//! 2. Count signed integer keys directly for a lone `COUNT(*)`.
-//! 3. For other keys or aggregates, fold inputs into the accumulator
-//!    indexed by the canonical key.
-//!
-//! The full per-row record is never materialised — only the
-//! aggregate inputs the AST referenced. After the scan ends every
-//! group is finalised (one [`Value::*`] per aggregate slot) and
-//! returned as an [`super::AggregateRowStream`].
-
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 use super::accumulator::GroupAccumulator;
@@ -20,11 +6,9 @@ use super::integer_counts::IntegerCounts;
 use super::scan::{AggregateRow, AggregateRowStream, ScanIterator, ScanRow};
 use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
 
-/// Push-down GROUP BY accumulator. Retains one state per group, not per input.
 pub struct AggregateQueryPlanner<'a> {
     ast: &'a AggregateQueryAst,
     groups: HashMap<GroupKey, (Value, GroupAccumulator)>,
-    /// Signed integer keys and their counts share a bucket for a lone `COUNT(*)`.
     integer_counts: Option<IntegerCounts>,
     groups_max: usize,
 }
@@ -42,13 +26,10 @@ impl<'a> AggregateQueryPlanner<'a> {
         })
     }
 
-    /// Fold an input immediately. Reject a new group before allocating its
-    /// accumulator, so a cardinality ceiling stops the source scan itself.
     pub fn push(&mut self, row: ScanRow) -> Result<(), PlanError> {
         self.push_inputs(row.group_key, &row.agg_inputs)
     }
 
-    /// Borrow reusable input slots; only a new group's key and accumulator are retained.
     pub fn push_inputs(&mut self, group_key: Value, inputs: &[Value]) -> Result<(), PlanError> {
         if let Some(counts) = &mut self.integer_counts {
             if let Value::Integer(key) = group_key {
@@ -75,7 +56,6 @@ impl<'a> AggregateQueryPlanner<'a> {
         }))
     }
 
-    /// Project finalized groups into the caller's output layout as their state is consumed.
     pub(in crate::runtime::query_exec) fn finish_with<T>(
         mut self,
         mut project: impl FnMut(Value, &mut dyn ExactSizeIterator<Item = Value>) -> T,
@@ -99,7 +79,6 @@ impl<'a> AggregateQueryPlanner<'a> {
         emitted
     }
 
-    /// Iterator adapter for callers whose source is already pull-based.
     pub fn plan<S: ScanIterator>(
         ast: &'a AggregateQueryAst,
         mut scan: S,
@@ -123,7 +102,6 @@ pub(super) fn admit_group<K, V>(
     Ok(entry)
 }
 
-/// Plan-time validation. Cheap, runs once before the scan.
 fn validate_ast(ast: &AggregateQueryAst) -> Result<(), PlanError> {
     if ast.aggregates.is_empty() {
         return Err(PlanError::NoAggregates);
@@ -137,19 +115,9 @@ fn validate_ast(ast: &AggregateQueryAst) -> Result<(), PlanError> {
     Ok(())
 }
 
-/// Hashable group key. `CanonicalKey` covers most types; the
-/// fallback for non-canonicalisable values (non-finite floats,
-/// vectors) is a sentinel — they can still group, they just can't
-/// be range-indexed. The fallback is mostly defensive: production
-/// queries rarely group by floats.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum GroupKey {
     Canonical(CanonicalKey),
-    /// Best-effort key for `Value`s that don't canonicalise. The
-    /// `String` is the value's display rendering — collisions are
-    /// possible but vanishingly unlikely for real data; this only
-    /// fires for vector / non-finite-float groupings, which the
-    /// scope notes flag as out-of-scope anyway.
     Fallback(String),
 }
 
@@ -160,8 +128,6 @@ fn canonical_group_key(value: &Value) -> GroupKey {
     }
 }
 
-/// Reachable from sibling files — the dispatcher needs to know
-/// whether an [`AggregateOp`] is supported before lowering.
 pub(crate) fn op_is_supported(op: AggregateOp) -> bool {
     matches!(
         op,

@@ -1,8 +1,3 @@
-//! Shared tokenization utilities for indexing and search.
-//!
-//! Used by the `ContextIndex` and search paths to ensure consistent
-//! token generation across all search operations.
-
 use std::collections::BTreeSet;
 
 use reddb_types::Value;
@@ -121,8 +116,6 @@ pub fn push_json_tokens(tokens: &mut BTreeSet<String>, bytes: &[u8]) {
         }
     }
 
-    // A document body may be the native binary container (PRD-1398); decode it
-    // to JSON so its index tokens match those of an equivalent plain JSON body.
     if let Some(value) = reddb_types::document_body_codec::decode_container_to_json(bytes) {
         let mut budget = MAX_JSON_TOKEN_BUDGET;
         collect(&value, tokens, &mut budget);

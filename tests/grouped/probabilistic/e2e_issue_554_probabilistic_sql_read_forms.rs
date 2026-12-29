@@ -1,25 +1,3 @@
-//! Regression coverage for issue #554 — Probabilistic: SQL-read forms
-//! `CARDINALITY`, `FREQ`, `CONTAINS` + alias respect.
-//!
-//! PRD #449 user stories 23 and 24. Pins the three acceptance bullets:
-//!
-//! 1. `select_cardinality_returns_hll_count` — `SELECT CARDINALITY
-//!    FROM <hll>` returns the same count as the `HLL COUNT` command.
-//! 2. `select_freq_returns_sketch_estimate` — `SELECT FREQ('key')
-//!    FROM <sketch>` returns the same estimate as `SKETCH COUNT`.
-//! 3. `select_contains_returns_filter_membership` — `SELECT
-//!    CONTAINS('item') FROM <filter>` returns the same boolean as
-//!    `FILTER CHECK`.
-//! 4. `select_read_forms_preserve_user_alias` — `AS <alias>` is
-//!    preserved in the result envelope for each of the three forms.
-//!
-//! The implementation predates this issue (shipped under #542); the
-//! contract was anchored under `runtime_query_behavior.rs` for the
-//! command layer, but the SQL-read forms + alias round-trip were
-//! not pinned behind a file named after this issue. This slice anchors
-//! the four acceptance bullets so future regressions surface at the
-//! right test boundary.
-
 #[path = "../../support/mod.rs"]
 mod support;
 

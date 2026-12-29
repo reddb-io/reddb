@@ -71,7 +71,6 @@ fn create_document_rejects_reserved_top_level_body_fields() {
 
     assert_reserved_error(&err.to_string(), "rtenant", "document 'reserved_docs'");
 
-    // Unprefixed domain fields (`kind`, `collection`, `tenant`) are now free for user data.
     EntityUseCases::new(&rt)
         .create_document(CreateDocumentInput {
             collection: "reserved_docs".to_string(),
@@ -144,7 +143,6 @@ fn graph_payloads_reject_reserved_top_level_properties() {
         .expect_err("reserved node property should fail");
     assert_reserved_error(&node_err.to_string(), "rkind", "node 'reserved_graph'");
 
-    // Unprefixed `kind` is now free as a user node property.
     rt.execute_query(
         "INSERT INTO reserved_graph NODE (label, kind, name) VALUES ('a', 'host', 'A')",
     )

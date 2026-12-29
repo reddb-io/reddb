@@ -11,18 +11,9 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const DEFAULT_PREPARED_CAPACITY: usize = 1_024;
-/// How often a prepared statement is planned again when definitions keep
-/// changing while it is planned.
 pub(crate) const MAX_REPLANS: usize = 3;
 pub(crate) const NEEDS_REPLAN: &str = "prepared_needs_replan";
 
-/// Transport-neutral parameter value vocabulary from ADR 0015.
-///
-/// `UInt64` and `DecimalText` extend the ADR's ten-variant enumeration with
-/// the lossless wire/body number vocabulary. The legacy binary protocol
-/// binds unsigned parameters over the full u64 range, while JSON transports
-/// carry beyond-native precision in `$decimal` envelopes; the seam preserves
-/// both instead of narrowing them before execution.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParamValue {
     Null,
@@ -63,15 +54,10 @@ impl From<ParamValue> for Value {
 }
 
 impl ParamValue {
-    /// Normalize a JSON parameter once, before binding or inserting it.
-    /// Drivers can differ in key order, whitespace and Unicode escaping.
     pub(crate) fn from_json_bytes(input: &[u8]) -> Result<Self, String> {
         crate::json::canonicalize_v1(input).map(Self::Json)
     }
 
-    /// Decode the shared JSON parameter vocabulary used by HTTP, MCP, and
-    /// stdio JSON-RPC. Typed single-key envelopes preserve values ordinary
-    /// JSON cannot represent losslessly.
     pub fn decode_json(value: &crate::json::Value) -> Result<Self, String> {
         use crate::json::Value as JsonValue;
 
@@ -80,7 +66,6 @@ impl ParamValue {
             JsonValue::Bool(value) => Ok(Self::Bool(*value)),
             JsonValue::Integer(value) => Ok(Self::Int64(*value)),
             JsonValue::Number(n) if !n.is_finite() => Err("non-finite JSON number".to_string()),
-            // `2.0` stays a float: `5 / $1` is 2.5 and not 2.
             JsonValue::Number(n) => Ok(Self::Float64(*n)),
             JsonValue::Decimal(value) => Ok(Self::DecimalText(value.clone())),
             JsonValue::String(value) => Ok(Self::Text(value.clone())),
@@ -91,9 +76,6 @@ impl ParamValue {
                         JsonValue::Integer(_) | JsonValue::Number(_) | JsonValue::Decimal(_)
                     )
                 }) {
-                    // Float32Array JSON often carries more digits than our
-                    // parser's native-number cutoff and arrives as Decimal.
-                    // It is still a numeric vector, not an opaque JSON value.
                     Ok(Self::Vector(
                         items
                             .iter()
@@ -163,11 +145,7 @@ impl ParamValue {
         }
     }
 
-    /// Decode a general JSON payload while preserving unrecognized typed
-    /// envelopes as JSON. Row insertion historically accepts those objects
-    /// as document values rather than rejecting the request as a bind error.
     pub fn decode_json_lossy(value: &crate::json::Value) -> Self {
-        // Row fields such as a timestamp can arrive as `1700000000000.0`.
         if let (crate::json::Value::Number(_), Some(whole)) = (value, json_i64(value)) {
             return Self::Int64(whole);
         }
@@ -218,9 +196,6 @@ impl QueryRequest {
         }
     }
 
-    /// Refuse a prepared statement after a definition changed instead of
-    /// planning it again. For a caller that has told its client the columns
-    /// and compares them first.
     pub(crate) fn pinned(mut self) -> Self {
         self.pinned = true;
         self
@@ -251,15 +226,9 @@ pub struct PreparedQuery {
     pub parameter_count: usize,
 }
 
-/// How a prepared shape names its parameter slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParamBinding {
-    /// The parser emitted one `Expr::Parameter` per client `$N` placeholder.
     UserPlaceholders,
-    /// The planner's shape cache turned every literal into a parameter slot.
-    /// This is what the legacy binary protocol has always prepared: `WHERE
-    /// id = 5` reports one parameter in PREPARED_OK and clients bind against
-    /// that count.
     AutoParameterizedLiterals,
 }
 
@@ -271,12 +240,9 @@ struct PreparedStatement {
     parameter_count: usize,
     binding: ParamBinding,
     ddl_epoch: u64,
-    /// The user who prepared it, where one registry serves several users.
     owner: Option<crate::auth::UserId>,
 }
 
-/// Connection-owned prepared-statement state. A registry must not be shared
-/// between logical connections; IDs resolve only in the instance that minted them.
 pub struct PreparedRegistry {
     statements: parking_lot::RwLock<BTreeMap<PreparedId, PreparedStatement>>,
     next_id: AtomicU64,
@@ -287,8 +253,6 @@ pub struct PreparedRegistry {
 }
 
 impl PreparedRegistry {
-    /// Build a connection-scoped registry bounded to 1,024 entries. Once
-    /// full, preparing a query evicts the oldest prepared ID.
     pub fn new() -> Self {
         Self::with_nonzero_capacity(
             NonZeroUsize::new(DEFAULT_PREPARED_CAPACITY)
@@ -296,7 +260,6 @@ impl PreparedRegistry {
         )
     }
 
-    /// Build a connection-scoped registry with oldest-ID eviction at `capacity`.
     pub fn with_capacity(capacity: usize) -> RedDBResult<Self> {
         let capacity = NonZeroUsize::new(capacity).ok_or_else(|| {
             RedDBError::InvalidOperation(
@@ -317,8 +280,6 @@ impl PreparedRegistry {
         }
     }
 
-    /// Prepare a statement whose parameters are the client's `$N`
-    /// placeholders (ADR 0015).
     pub fn prepare(&self, runtime: &RedDBRuntime, sql: &str) -> RedDBResult<PreparedQuery> {
         self.ensure_enabled()?;
         #[cfg(test)]
@@ -326,13 +287,6 @@ impl PreparedRegistry {
         self.insert(runtime, sql, ParamBinding::UserPlaceholders, None)
     }
 
-    /// Honor explicit `$N` placeholders. For statements without placeholders,
-    /// retain the legacy protocol's auto-parameterized literal slots.
-    ///
-    /// The legacy binary protocol reports `WHERE id = 5` as one parameter in
-    /// PREPARED_OK and its clients bind positionally against that count, so
-    /// the wire prepares through here. `prepare` stays the entry point for
-    /// transports that speak ADR 0015 placeholders.
     pub fn prepare_auto_parameterized(
         &self,
         runtime: &RedDBRuntime,
@@ -342,8 +296,6 @@ impl PreparedRegistry {
         self.insert(runtime, sql, ParamBinding::AutoParameterizedLiterals, None)
     }
 
-    /// The same for `owner` alone. `None` is everyone without a login. The
-    /// transport asks [`Self::check_owner`] before it runs the statement.
     pub(crate) fn prepare_for(
         &self,
         runtime: &RedDBRuntime,
@@ -354,7 +306,6 @@ impl PreparedRegistry {
         self.insert(runtime, sql, ParamBinding::AutoParameterizedLiterals, owner)
     }
 
-    /// For anyone but the owner of `id`, it is not there.
     pub(crate) fn check_owner(
         &self,
         id: PreparedId,
@@ -368,19 +319,14 @@ impl PreparedRegistry {
         }
     }
 
-    /// Read `sql` into a shape with parameter slots.
     fn plan(
         runtime: &RedDBRuntime,
         sql: &str,
         binding: ParamBinding,
     ) -> RedDBResult<PreparedStatement> {
-        // Read before the text: a definition that changes meanwhile makes the
-        // plan old, never new.
         let ddl_epoch = runtime.ddl_epoch();
-        // Each run applies the scope of a `WITHIN` prefix from the text.
         let statement = super::within_clause::inner_statement(sql).map_err(RedDBError::Query)?;
         let (parsed, vectors) = super::impl_core::parse_for_binding(statement)?;
-        // Here too: PostgreSQL clients ask for the column types of the shape.
         let parsed = runtime.resolve_keyword_columns(parsed);
         let mut indices = user_params::collect_indices(&parsed);
         indices.extend(vectors.indices());
@@ -398,12 +344,6 @@ impl PreparedRegistry {
                 owner: None,
             });
         }
-        // Runtime-side view rewrite runs at execute time, not prepare — view
-        // bodies may change between the two on another thread, and rewriting
-        // here would pin stale bodies into the shape.
-        //
-        // A statement whose values would land in the wrong places reports no
-        // parameters and runs with the values in its text (B-353).
         let (shape, parameter_count) = match parameterize_query_expr(&parsed) {
             Some(form) if !mixes_up_values(statement, &form) => (form.shape, form.parameter_count),
             _ => (parsed, 0),
@@ -441,9 +381,6 @@ impl PreparedRegistry {
         })
     }
 
-    /// The statement as the definitions of now want it. After a change it is
-    /// planned again from its text, never from the shape of before. Rights,
-    /// policies and masks are not part of it: each run checks them.
     fn current(&self, runtime: &RedDBRuntime, id: PreparedId) -> RedDBResult<PreparedStatement> {
         let mut statement = self.get(id)?;
         for _ in 0..MAX_REPLANS {
@@ -466,20 +403,14 @@ impl PreparedRegistry {
         Err(RedDBError::Query(NEEDS_REPLAN.to_string()))
     }
 
-    /// One-way emergency kill switch. Existing entries stay allocated but
-    /// cannot be prepared or executed after this call.
     pub fn disable(&self) {
         self.enabled.store(false, Ordering::Release);
     }
 
-    /// Whether prepared statements are still served on this connection.
-    /// Transports gate their handlers on this so the kill switch keeps its
-    /// own wire error text instead of inheriting an execution error's.
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
     }
 
-    /// Whether the statement reads whole rows of one table: `SELECT *`.
     pub(crate) fn reads_whole_rows(&self, id: PreparedId) -> bool {
         let statements = self.statements.read();
         let shape = statements.get(&id).map(|statement| &statement.shape);
@@ -489,8 +420,6 @@ impl PreparedRegistry {
                 .any(|column| matches!(column, reddb_rql::ast::Projection::All)))
     }
 
-    /// Runs a prepared `SELECT ... WHERE key = $1` on the short way that the
-    /// same text takes unprepared. `None` if it can't: then run it as usual.
     pub(crate) fn try_point_read(
         &self,
         runtime: &RedDBRuntime,
@@ -510,7 +439,6 @@ impl PreparedRegistry {
         runtime.try_fast_param_indexed_lookup(&statement.sql, &[Value::from(param.clone())])
     }
 
-    /// Inspect the parsed statement for transport metadata without reparsing SQL.
     pub(crate) fn with_shape(&self, id: PreparedId, inspect: impl FnOnce(&QueryExpr)) {
         if let Some(statement) = self.statements.read().get(&id) {
             inspect(&statement.shape);
@@ -534,8 +462,6 @@ impl PreparedRegistry {
         Some(insert.clone())
     }
 
-    /// DDL epoch that `id` was last planned at, or `None` when the entry is
-    /// gone.
     pub fn ddl_epoch(&self, id: PreparedId) -> Option<u64> {
         self.statements
             .read()
@@ -548,8 +474,6 @@ impl PreparedRegistry {
         self.parse_count.load(Ordering::Relaxed)
     }
 
-    /// Drop a prepared entry — DEALLOCATE frees the shape, not just the
-    /// transport's wire-id mapping.
     pub fn release(&self, id: PreparedId) {
         self.statements.write().remove(&id);
     }
@@ -578,10 +502,6 @@ fn not_found() -> RedDBError {
     RedDBError::Query("prepared statement not found or expired".to_string())
 }
 
-/// `REDDB_DISABLE_PREPARED=1` forces clients onto the plain query path by
-/// making every registry operation fail. Read once per process: registries are
-/// per-connection and the binary listener builds one per text query, so this
-/// must not cost an environment lookup on the hot path.
 fn prepared_disabled_from_env() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| {
@@ -609,13 +529,10 @@ enum BoundStatement {
         params: Vec<Value>,
         preparsed_batch_insert: Option<Box<super::impl_fast_path::FastLiteralBatchInsert>>,
     },
-    // Boxed: a bound `QueryExpr` dwarfs the text variant.
     Prepared {
         sql: String,
         expr: Box<QueryExpr>,
         params: Vec<Value>,
-        /// Whether `sql` with `params` says all that `expr` does. It doesn't
-        /// when `params` replace values that are written in `sql`.
         text_says_all: bool,
     },
 }
@@ -636,11 +553,6 @@ fn b114a_bind_fast_batch_insert_hits() -> usize {
     TEST_B114A_BIND_FAST_BATCH_INSERT_HITS.with(|c| c.get())
 }
 
-/// A request resolved to the statement that will run, before it runs.
-///
-/// Transports with a zero-copy fast path — the binary listener's direct scan —
-/// need the bound `QueryExpr` to test scan eligibility. Handing it out here
-/// keeps a single binder instead of forking one back into the transport.
 #[derive(Debug, Clone)]
 pub struct BoundRequest {
     statement: BoundStatement,
@@ -649,9 +561,6 @@ pub struct BoundRequest {
 }
 
 impl BoundRequest {
-    /// The bound expression of a prepared request, or `None` for text SQL,
-    /// which the runtime parses inside its own statement frame. It doesn't
-    /// carry the scope of a `WITHIN` prefix; see [`Self::names_a_scope`].
     pub fn prepared_expr(&self) -> Option<&QueryExpr> {
         match &self.statement {
             BoundStatement::Prepared { expr, .. } => Some(expr.as_ref()),
@@ -659,8 +568,6 @@ impl BoundRequest {
         }
     }
 
-    /// Whether the statement has a `WITHIN` prefix. Only `execute_bound`
-    /// applies it, so nothing else may run such a statement.
     pub(crate) fn names_a_scope(&self) -> bool {
         let (BoundStatement::Prepared { sql, .. } | BoundStatement::Sql { sql, .. }) =
             &self.statement;
@@ -678,7 +585,6 @@ impl<'a> QueryRequestExecutor<'a> {
         Self { runtime, prepared }
     }
 
-    /// Resolve a request to its bound statement without executing it.
     pub fn bind(&self, request: QueryRequest) -> RedDBResult<BoundRequest> {
         let commit_policy = request.commit_policy;
         let params = request
@@ -689,10 +595,6 @@ impl<'a> QueryRequestExecutor<'a> {
         let (statement, statement_kind) = match request.source {
             QuerySource::Sql(sql) => {
                 check_session_read_only_sql_with_params(&sql, None, params.len())?;
-                // Single-pass batch INSERT fast path (`B-114a`): parse strict
-                // literal `INSERT INTO t (...) VALUES (...), (...)` ONCE during
-                // bind instead of running full `parse_multi` here and then
-                // scanning the SQL a second time inside execution.
                 let trimmed = sql.trim();
                 let preparsed = if params.is_empty()
                     && trimmed.len() >= 24
@@ -738,13 +640,7 @@ impl<'a> QueryRequestExecutor<'a> {
                         user_params::bind_with_vectors(&prepared.shape, &prepared.vectors, &params)
                             .map_err(|error| RedDBError::Query(error.to_string()))?
                     }
-                    // A shape with no slots is already executable. Statement
-                    // kinds the planner does not auto-parameterize (DML, DDL,
-                    // commands) land here, and the binder rejects those
-                    // outright rather than returning them unchanged.
                     ParamBinding::AutoParameterizedLiterals if prepared.parameter_count == 0 => {
-                        // Never run with the values of the text instead of the
-                        // given ones (B-353).
                         if !params.is_empty() {
                             return Err(RedDBError::Query(format!(
                                 "this prepared statement takes no values, got {}; use $1 for a value",
@@ -784,9 +680,6 @@ impl<'a> QueryRequestExecutor<'a> {
         })
     }
 
-    /// Execute an already-bound request and enforce its commit policy. Returned
-    /// data is immutable: result clones share the complete allocation and keep
-    /// materialized-read admission alive until their last owner drops.
     pub fn execute_bound(&self, bound: BoundRequest) -> RedDBResult<OwnedQueryResult> {
         self.run_bound(bound)
             .and_then(|result| self.runtime.own_query_result(result))
@@ -847,8 +740,6 @@ impl<'a> QueryRequestExecutor<'a> {
         }
         #[cfg(not(target_family = "wasm"))]
         if let Some(cluster) = self.runtime.cluster_coordinator() {
-            // The router reads the text of a statement with `WITHIN`, as it
-            // does when it is sent unprepared.
             let names_a_scope = bound.names_a_scope();
             let (sql_ref, params_slice, preparsed): (&str, &[Value], Option<&QueryExpr>) =
                 match &bound.statement {
@@ -895,9 +786,6 @@ impl<'a> QueryRequestExecutor<'a> {
             }
         };
         let still_in_transaction = self.runtime.current_xid().is_some();
-        // Autocommit reads never insert into `pending_commit_policies`, and
-        // transaction aborts/disconnects clean up via `discard_pending_store_wal_actions`.
-        // Skip the global mutex on pure autocommit reads (`!in_transaction && !is_write && !is_commit`).
         if !still_in_transaction && (in_transaction || is_write || is_commit) {
             self.runtime
                 .inner
@@ -938,13 +826,6 @@ impl<'a> QueryRequestExecutor<'a> {
         self.execute_bound(self.bind(request)?)
     }
 
-    /// Refuse a per-request policy weaker than the resolved floor before the
-    /// write lands.
-    ///
-    /// Gated on mutating statements: a read never consulted the commit path
-    /// before this seam existed, and must not start failing because a client
-    /// attached a weak policy to a SELECT. Writes also validate the configured
-    /// default so unsupported durability fails before mutation.
     fn reject_weaker_commit_policy(
         &self,
         sql: &str,
@@ -959,13 +840,10 @@ impl<'a> QueryRequestExecutor<'a> {
     }
 }
 
-/// What a client reads when it uses a direct write in a cluster (B-635).
 #[cfg(not(target_family = "wasm"))]
 pub(crate) const DIRECT_WRITE_IN_CLUSTER: &str = "this call can't be used in a cluster: it writes on one server only, and the rows would be lost. Send the change as SQL, with query() of the client or with POST /query";
 
 impl RedDBRuntime {
-    /// `execute_query` for a transport that sends plain SQL text. A write answers
-    /// only when the configured commit policy is met.
     pub(crate) fn execute_query_under_commit_policy(
         &self,
         sql: &str,
@@ -978,8 +856,6 @@ impl RedDBRuntime {
         executor.run_bound(executor.bind(QueryRequest::sql(sql, Vec::new()))?)
     }
 
-    /// `execute_client_query` that answers a write only when the configured commit
-    /// policy is met. In a cluster the coordinator applies the policy itself.
     pub(crate) fn execute_client_query_under_commit_policy(
         &self,
         sql: &str,
@@ -991,9 +867,6 @@ impl RedDBRuntime {
         self.execute_query_under_commit_policy(sql)
     }
 
-    /// Run the SQL text of a client. In a cluster it goes to the owners of the
-    /// rows, as over `POST /query`; the plain `execute_query` would change only
-    /// what this server holds (B-635).
     pub(crate) fn execute_client_query(&self, sql: &str) -> RedDBResult<super::RuntimeQueryResult> {
         #[cfg(not(target_family = "wasm"))]
         if let Some(cluster) = self.cluster_coordinator() {
@@ -1007,9 +880,6 @@ impl RedDBRuntime {
         self.execute_query(sql)
     }
 
-    /// Whether `sql` only reads, in a transaction, and this server has a copy
-    /// of every row that it can read. The owners don't know the transaction and
-    /// have no common snapshot, but the one of this server is then enough.
     #[cfg(not(target_family = "wasm"))]
     fn is_complete_local_read(
         &self,
@@ -1030,8 +900,6 @@ impl RedDBRuntime {
             .all(|collection| cluster.has_copy_of_every_range(collection))
     }
 
-    /// Refuse a write without SQL in a cluster: nothing would send its rows to
-    /// their owners.
     pub(crate) fn check_direct_write(&self) -> RedDBResult<()> {
         #[cfg(not(target_family = "wasm"))]
         if self.has_cluster_coordinator()
@@ -1045,7 +913,6 @@ impl RedDBRuntime {
     }
 }
 
-/// The statement that the runtime executes for `sql`, with its CTEs inlined.
 pub(super) fn parse_client_statement(sql: &str) -> Option<QueryExpr> {
     if super::impl_core::has_with_prefix(sql) {
         reddb_rql::parser::parse(sql)
@@ -1056,8 +923,6 @@ pub(super) fn parse_client_statement(sql: &str) -> Option<QueryExpr> {
     }
 }
 
-// Durability cannot rely on the first token: comments and WITHIN wrappers
-// must have the same contract as the statement that the runtime executes.
 fn commit_statement_kind(
     sql: &str,
     prepared: Option<&QueryExpr>,
@@ -1072,7 +937,6 @@ fn commit_statement_kind(
     if prepared.is_none() && is_strict_simple_pk_select(inner, parameter_count) {
         return Ok((false, false));
     }
-    // The first word is enough here, however long the values behind it are.
     if super::statement_frame::statement_is_write(inner) {
         return Ok((true, false));
     }
@@ -1085,10 +949,10 @@ fn commit_statement_kind(
         parse_client_statement(inner)
     };
     let expr = prepared.or(parsed.as_ref());
-    let write = matches!(expr, Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)))
-        || matches!(expr, Some(QueryExpr::CreateTable(create)) if create.collection_model == crate::catalog::CollectionModel::KV)
-        // Extension dispatch may accept a statement absent from parse_multi.
-        // Validate conservatively before such a statement can mutate data.
+    let write = matches!(
+        expr,
+        Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_))
+    ) || matches!(expr, Some(QueryExpr::CreateTable(create)) if create.collection_model == crate::catalog::CollectionModel::KV)
         || expr.is_none();
     let commit = matches!(
         expr,
@@ -1099,11 +963,6 @@ fn commit_statement_kind(
     Ok((write, commit))
 }
 
-/// Fail-closed SQL guard for per-connection read-only sessions (`B-118a`).
-///
-/// Runs before storage mutation and cluster coordinator routing so every
-/// mutating statement, DDL, write command, or read-write transaction escalation
-/// is rejected with `RedDBError::ReadOnly` without touching node-wide state.
 pub(crate) fn check_session_read_only_sql(
     sql: &str,
     prepared: Option<&QueryExpr>,
@@ -1136,7 +995,6 @@ fn check_session_read_only_sql_with_params(
     let parsed = if prepared.is_some() {
         None
     } else {
-        // Only inspect the kind here. Execution still requires all bindings.
         super::impl_core::parse_for_binding(inner)
             .ok()
             .map(|(expr, _)| expr)
@@ -1167,15 +1025,11 @@ fn sql_requests_read_write_escalation(sql: &str) -> bool {
     let Some(first) = tokens.first() else {
         return false;
     };
-    // `BEGIN ... READ WRITE` or `START TRANSACTION ... READ WRITE`
     if word(&first.token, "BEGIN") || word(&first.token, "START") {
         return tokens
             .windows(2)
             .any(|pair| word(&pair[0].token, "READ") && word(&pair[1].token, "WRITE"));
     }
-    // `SET [SESSION|LOCAL] TRANSACTION ... READ WRITE`,
-    // `SET SESSION CHARACTERISTICS AS TRANSACTION ... READ WRITE`, or
-    // `SET [SESSION|LOCAL] default_transaction_read_only = off|false|0|no|default`.
     if word(&first.token, "SET") {
         let has_read_write = tokens
             .windows(2)
@@ -1275,18 +1129,6 @@ fn is_read_only_query_expr(expr: &QueryExpr) -> bool {
     }
 }
 
-/// Strictly restricted, zero-allocation classifier for canonical single-table
-/// PK equality `SELECT` statements (`M-14` Read Scaling):
-///
-/// `SELECT (* | <col> [, <col>]*) FROM <table> WHERE <col> = (<i64> | $<n> | ?)`
-///
-/// Guarantees soundness by construction:
-/// - Rejects comments (`--`, `/*`), quotes, parentheses (functions/subqueries),
-///   extra operators, CTEs, semicolons (including trailing `;` which `parse_multi`
-///   does not accept), `FOR UPDATE`/`UNION`/trailing clauses, or any SQL clause
-///   keyword in identifier positions.
-/// - Any unrecognized, complex, or invalid input returns `false` and falls
-///   through cleanly to full `parse_multi` classification with 100% parity.
 #[inline]
 fn is_strict_simple_pk_select(sql: &str, parameter_count: usize) -> bool {
     parse_strict_simple_pk_select(sql, parameter_count).is_some()
@@ -1300,8 +1142,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
         return None;
     }
 
-    // Fast byte-level pre-screen: forbid quotes, parens, semicolons, comments,
-    // and any non-ASCII or unexpected punctuation.
     let mut prev = 0u8;
     for &b in bytes {
         if prev == b'-' && b == b'-' {
@@ -1361,7 +1201,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
         Some(())
     };
 
-    // 1. Leading `SELECT` keyword followed by whitespace.
     let kw_select = read_ident(&mut pos)?;
     if !kw_select.eq_ignore_ascii_case("SELECT") {
         return None;
@@ -1372,7 +1211,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
         return None;
     }
 
-    // 2. Projection list: `*` OR 1..=64 comma-separated plain/qualified column identifiers.
     if bytes.get(pos) == Some(&b'*') {
         pos += 1;
         let before_from_ws = pos;
@@ -1398,7 +1236,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
         }
     }
 
-    // 3. `FROM <table_ident>`
     let kw_from = read_ident(&mut pos)?;
     if !kw_from.eq_ignore_ascii_case("FROM") {
         return None;
@@ -1418,7 +1255,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
         return None;
     }
 
-    // 4. `WHERE <col_or_qual> = (<signed_i64> | $<pos_digits> | ?)`
     let kw_where = read_ident(&mut pos)?;
     if !kw_where.eq_ignore_ascii_case("WHERE") {
         return None;
@@ -1434,14 +1270,11 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
         return None;
     }
     pos += 1;
-    // Reject `==`.
     if bytes.get(pos) == Some(&b'=') {
         return None;
     }
     skip_ws(&mut pos);
 
-    // 5. Only a single binding can supply an anonymous RHS. Other arities
-    // go through the parser and binder for their usual diagnostics.
     if bytes.get(pos) == Some(&b'?') && parameter_count == 1 {
         pos += 1;
     } else if bytes.get(pos) == Some(&b'$') {
@@ -1470,14 +1303,11 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
         body[start..pos].parse::<i64>().ok()?;
     }
 
-    // 6. Strict end-of-input: reject ANY trailing tokens (`FOR UPDATE`, `UNION`, etc.).
     (pos == bytes.len()).then_some(())
 }
 
 #[inline]
 fn is_reserved_fast_select_keyword(ident: &str) -> bool {
-    // Reject any SQL clause/DML/DDL/boolean keyword in identifier positions so
-    // `parse_multi` is guaranteed to parse every accepted string as `QueryExpr::Table`.
     let mut upper = [0u8; 16];
     let bytes = ident.as_bytes();
     if bytes.len() > upper.len() {
@@ -1621,7 +1451,6 @@ mod fast_classify_tests {
             );
         }
 
-        // Wrapped in WITHIN prefix: still strips WITHIN first, then classifies cleanly!
         let within_sql = "WITHIN TENANT 'acme' SELECT id, amount FROM m14_orders WHERE id = 7";
         assert!(!is_strict_simple_pk_select(within_sql, 0));
         assert_eq!(
@@ -1711,7 +1540,6 @@ mod fast_classify_tests {
                 "{sql}"
             );
         }
-        // A wrong text is refused before anything happens, whatever its kind.
         let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
         runtime
             .execute_query("CREATE VECTOR v DIM 2 METRIC cosine")
@@ -1748,8 +1576,6 @@ mod fast_classify_tests {
         runtime
             .execute_query("CREATE TABLE m14_ovf (id INTEGER PRIMARY KEY, tag TEXT, payload BLOB)")
             .expect("create table");
-        // Small inline rows (ids 1..=8) vs incompressible 9,000 B PRNG rows (ids 9..=16)
-        // that cannot LZ4-compress under the 6,144 B B-tree overflow threshold.
         let inline_payload: Vec<u8> = (0..128u32).map(|i| (i & 0xFF) as u8).collect();
         let mut prng: u64 = 0x9E37_79B9_7F4A_7C15;
         let overflow_payload: Vec<u8> = (0..9_000usize)
@@ -1786,7 +1612,6 @@ mod fast_classify_tests {
         assert!(is_strict_simple_pk_select(inline_sql, 0));
         assert!(is_strict_simple_pk_select(overflow_sql, 0));
 
-        // Warm both inline and overflow paths once.
         let warm_inline = executor
             .execute(QueryRequest::sql(inline_sql, Vec::new()))
             .expect("warm inline read");
@@ -1860,7 +1685,6 @@ mod fast_classify_tests {
             b114a_batch_insert_counters, reset_b114a_batch_insert_counters,
         };
 
-        // 1. Classifier oracle parity on valid, WITHIN-wrapped, and adversarial inputs.
         let valid_batches = [
             "INSERT INTO bulk_t (id, payload) VALUES (1, 'alpha'), (2, 'beta''gamma')",
             "  insert into bulk_t (id, payload) values (1, 'café 東京 🚀');  ",
@@ -1911,8 +1735,6 @@ mod fast_classify_tests {
             );
         }
 
-        // 2. Single-pass execution on 8 KiB multi-row batch: bind parses ONCE,
-        //    execution consumes preparsed batch with 0 reparses, and round-trips cleanly.
         let runtime =
             RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("in-memory rt");
         runtime
@@ -1954,8 +1776,6 @@ mod fast_classify_tests {
             Some(&Value::text(payload_b))
         );
 
-        // 3. Fallback syntax (RETURNING *, backslash escape, CHECK constraint, RLS, tenant)
-        //    must execute via full planner with exact semantics.
         let ret = executor
             .execute(QueryRequest::sql(
                 "INSERT INTO b114a_docs (id, note) VALUES (3, 'ret-row') RETURNING id, note",
@@ -1979,8 +1799,6 @@ mod fast_classify_tests {
             "CHECK constraint must be enforced on fallback"
         );
 
-        // 4. RLS-enabled table with active auth identity must decline fast insert,
-        //    classify cleanly without parse_multi, and enforce RLS via full planner.
         runtime
             .execute_query("CREATE TABLE b114a_rls (id INTEGER PRIMARY KEY, owner TEXT)")
             .expect("create rls table");
@@ -2030,7 +1848,6 @@ mod fast_classify_tests {
             );
         }
 
-        // 5. Commit policy validation on strict batch INSERT must fire in bind().
         let bad_policy_err = executor.bind(
             QueryRequest::sql(
                 "INSERT INTO b114a_docs (id, note) VALUES (99, 'policy-check')",
@@ -2043,7 +1860,6 @@ mod fast_classify_tests {
             "unsupported CommitPolicy must be rejected during bind for strict batch INSERT"
         );
 
-        // 6. Read-only mode must reject strict batch INSERT on an existing table with zero mutation.
         let ro_dir = tempfile::tempdir().expect("ro tempdir");
         let ro_path = ro_dir.path().join("b114a_ro.rdb");
         {
@@ -2177,7 +1993,6 @@ mod fast_classify_tests {
         runtime
             .execute_query("ALTER TABLE planned ADD COLUMN extra TEXT DEFAULT 'new'")
             .unwrap();
-        // A caller that must compare the columns first gets no answer.
         let refused = executor.execute(request().pinned()).unwrap_err();
         assert!(
             matches!(&refused, RedDBError::Query(message) if message == NEEDS_REPLAN),
@@ -2191,7 +2006,6 @@ mod fast_classify_tests {
                 Some(&Value::text("one"))
             );
         }
-        // Once for each change, not once for each run.
         assert_eq!(registry.parse_count(), 2);
         executor.execute(request().pinned()).unwrap();
     }
@@ -2267,7 +2081,6 @@ mod fast_classify_tests {
                         .execute(QueryRequest::prepared(id, Vec::new()))
                         .unwrap();
                     assert_eq!(values(&result, column), expected, "{sql}");
-                    // The next statement of the connection is outside of it.
                     let after = runtime.execute_query(everyone).unwrap();
                     assert_eq!(values(&after, "val"), before, "after {sql}");
                 }
@@ -2282,12 +2095,10 @@ mod fast_classify_tests {
                 .execute(QueryRequest::prepared(id, params.clone()))
                 .unwrap();
             assert_eq!(values(&result, "val"), expected, "row {row}");
-            // The same text with values, not prepared.
             let result = executor.execute(QueryRequest::sql(by_id, params)).unwrap();
             assert_eq!(values(&result, "val"), expected, "row {row}");
         }
 
-        // A failed run leaves no tenant behind either.
         let sql = "WITHIN TENANT 'acme' INSERT INTO ten (id, val) VALUES ($1, $2)";
         let id = registry.prepare(&runtime, sql).unwrap().id;
         assert!(executor
@@ -2352,7 +2163,6 @@ mod fast_classify_tests {
             auth_principal: Some(crate::auth::UserId::platform("reader")),
             tenant: None,
         };
-        // Each change alters what a reader gets from row 2.
         for (changes, rows) in [
             (
                 &["ALTER TABLE notes ALTER COLUMN note SET MASKED WITH REDACT"][..],
@@ -2442,8 +2252,6 @@ mod fast_classify_tests {
                 "INSERT INTO b118a_items (id, val) VALUES ($1, $2)",
             )
             .expect("prepare insert");
-        // Pre-bind a write request before entering read-only mode so we also
-        // prove `execute_bound` enforces fail-closed independently of `bind`.
         let prebound_write = executor
             .bind(QueryRequest::sql(
                 "INSERT INTO b118a_items (id, val) VALUES (50, 'prebound')",
@@ -2456,7 +2264,6 @@ mod fast_classify_tests {
             let _ro = SessionReadOnlyGuard::install(true);
             assert!(session_read_only_active());
 
-            // 1. Read statements and read-only transaction control succeed.
             for sql in [
                 "SELECT id, val FROM b118a_items WHERE id = 1",
                 "SELECT COUNT(*) AS n FROM b118a_items",
@@ -2484,8 +2291,6 @@ mod fast_classify_tests {
                 .expect("prepared select must succeed in read-only session");
             assert_eq!(prep_res.result.records.len(), 1);
 
-            // 2. All writes, DDL, mutating KV/Queue commands, and read-write
-            //    escalations fail closed with `RedDBError::ReadOnly`.
             for sql in [
                 "INSERT INTO b118a_items (id, val) VALUES (3, 'three'), (4, 'four')",
                 "UPDATE b118a_items SET val = 'mut' WHERE id = 1",
@@ -2530,7 +2335,6 @@ mod fast_classify_tests {
             assert!(matches!(prebound_err, RedDBError::ReadOnly(_)));
         }
 
-        // 3. Guard teardown restores read-write mode; node-wide storage was never locked.
         assert!(!session_read_only_active());
         executor
             .execute(QueryRequest::sql(
@@ -2543,8 +2347,6 @@ mod fast_classify_tests {
             .expect("count");
         assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(3)));
 
-        // 4. Cross-crate BLAKE3 16,384-slot parity between `reddb-wire` and
-        //    `reddb-server::cluster::slot` across all golden vectors + 1,000 keys.
         assert_eq!(
             reddb_wire::routing::HASH_SLOT_COUNT,
             crate::cluster::slot::PRODUCTION_HASH_SLOT_COUNT

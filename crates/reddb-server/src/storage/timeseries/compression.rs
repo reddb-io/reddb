@@ -1,24 +1,16 @@
-//! Timestamp and value compression for time-series data
-//!
-//! - Delta-of-delta encoding for timestamps (Facebook Gorilla paper)
-//! - XOR-based compression for floating-point values
-
-/// Delta-of-delta encode a sorted list of timestamps.
-/// Each value is encoded as the difference of differences.
-/// First value stored as-is, second as delta, rest as delta-of-delta.
 pub fn delta_encode_timestamps(timestamps: &[u64]) -> Vec<i64> {
     if timestamps.is_empty() {
         return Vec::new();
     }
     let mut encoded = Vec::with_capacity(timestamps.len());
-    encoded.push(timestamps[0] as i64); // first value as-is
+    encoded.push(timestamps[0] as i64);
 
     if timestamps.len() == 1 {
         return encoded;
     }
 
     let mut prev_delta = timestamps[1] as i64 - timestamps[0] as i64;
-    encoded.push(prev_delta); // second value as delta
+    encoded.push(prev_delta);
 
     for i in 2..timestamps.len() {
         let delta = timestamps[i] as i64 - timestamps[i - 1] as i64;
@@ -30,20 +22,19 @@ pub fn delta_encode_timestamps(timestamps: &[u64]) -> Vec<i64> {
     encoded
 }
 
-/// Decode delta-of-delta encoded timestamps
 pub fn delta_decode_timestamps(encoded: &[i64]) -> Vec<u64> {
     if encoded.is_empty() {
         return Vec::new();
     }
     let mut decoded = Vec::with_capacity(encoded.len());
-    decoded.push(encoded[0] as u64); // first value
+    decoded.push(encoded[0] as u64);
 
     if encoded.len() == 1 {
         return decoded;
     }
 
     let mut prev_delta = encoded[1];
-    decoded.push((encoded[0] + prev_delta) as u64); // second value
+    decoded.push((encoded[0] + prev_delta) as u64);
 
     for val in encoded.iter().skip(2) {
         let delta = prev_delta + val;
@@ -55,8 +46,6 @@ pub fn delta_decode_timestamps(encoded: &[i64]) -> Vec<u64> {
     decoded
 }
 
-/// XOR-encode a series of f64 values (Gorilla-style).
-/// Returns the XOR deltas. First value stored as-is (as u64 bits).
 pub fn xor_encode_values(values: &[f64]) -> Vec<u64> {
     if values.is_empty() {
         return Vec::new();
@@ -72,7 +61,6 @@ pub fn xor_encode_values(values: &[f64]) -> Vec<u64> {
     encoded
 }
 
-/// Decode XOR-encoded f64 values
 pub fn xor_decode_values(encoded: &[u64]) -> Vec<f64> {
     if encoded.is_empty() {
         return Vec::new();
@@ -88,24 +76,6 @@ pub fn xor_decode_values(encoded: &[u64]) -> Vec<f64> {
     decoded
 }
 
-// =============================================================================
-// T64 — bit-packing for integers drawn from a narrow range.
-// =============================================================================
-//
-// For a sequence of `i64`s that all fit into `k` bits of unsigned
-// magnitude (after subtracting the minimum), you only need `k` bits
-// per value instead of 64. The on-wire layout is:
-//
-//   [min: i64] [max: i64] [bit_width: u8] [packed payload bits...]
-//
-// When every value equals `min` (zero bit_width), the payload is
-// empty. Callers reconstruct via `t64_decode` which enforces the
-// bit-width range (0..=64) and the declared length.
-
-/// Encode a slice of i64s into a compact byte vector using T64
-/// bit-packing. Returns `(bytes, length)` — `length` is the number
-/// of values so decode knows how many to emit (bit-packed payloads
-/// don't self-describe length).
 pub fn t64_encode(values: &[i64]) -> (Vec<u8>, usize) {
     if values.is_empty() {
         return (Vec::new(), 0);
@@ -147,8 +117,6 @@ pub fn t64_encode(values: &[i64]) -> (Vec<u8>, usize) {
     (out, values.len())
 }
 
-/// Inverse of [`t64_encode`]. `length` must match the value passed
-/// at encode-time.
 pub fn t64_decode(bytes: &[u8], length: usize) -> Option<Vec<i64>> {
     if length == 0 {
         return Some(Vec::new());
@@ -193,25 +161,12 @@ pub fn t64_decode(bytes: &[u8], length: usize) -> Option<Vec<i64>> {
     Some(out)
 }
 
-// =============================================================================
-// Chunk-wide ZSTD fallback — for payloads that compress poorly with
-// the Delta / XOR / T64 codecs above, apply a final zstd pass.
-// =============================================================================
-
-/// Compress arbitrary bytes with zstd at level 3 (good-enough balance
-/// between ratio and cpu). Small inputs short-circuit: we return the
-/// original bytes with a `0x00` leading marker so decode knows not to
-/// feed them to zstd.
 pub fn zstd_compress(bytes: &[u8]) -> Vec<u8> {
     zstd_compress_at(bytes, 3)
 }
 
-/// Variant that lets the caller pick the zstd level. Level is
-/// clamped to `1..=22`.
 pub fn zstd_compress_at(bytes: &[u8], level: i32) -> Vec<u8> {
     if bytes.len() < 64 {
-        // Smaller than a cache line — compression overhead outweighs
-        // any win. Prefix `0` and emit the raw buffer.
         let mut out = Vec::with_capacity(bytes.len() + 1);
         out.push(0u8);
         out.extend_from_slice(bytes);
@@ -226,8 +181,6 @@ pub fn zstd_compress_at(bytes: &[u8], level: i32) -> Vec<u8> {
             out
         }
         Err(_) => {
-            // zstd shouldn't fail on valid slices; fall back to raw
-            // so roundtrip is still correct.
             let mut out = Vec::with_capacity(bytes.len() + 1);
             out.push(0u8);
             out.extend_from_slice(bytes);
@@ -236,8 +189,6 @@ pub fn zstd_compress_at(bytes: &[u8], level: i32) -> Vec<u8> {
     }
 }
 
-/// Inverse of [`zstd_compress`]. Returns `None` for truncated or
-/// malformed inputs.
 pub fn zstd_decompress(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.is_empty() {
         return None;
@@ -249,37 +200,21 @@ pub fn zstd_decompress(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-// =============================================================================
-// Auto-selector — picks the cheapest codec for a given input shape.
-// =============================================================================
-
-/// Catalogue of codecs the time-series layer can pick between. Kept
-/// in sync with the `CODEC(...)` surface exposed in the DDL sprint
-/// that follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TsIntCodec {
-    /// Raw i64 per value — no compression. Fallback.
     Raw,
-    /// Delta-of-delta (good for monotonic timestamps).
     DeltaOfDelta,
-    /// T64 bit-packing (good for narrow-range integers).
     T64,
 }
 
-/// Pick a codec for an integer series based on its shape. A strictly
-/// monotonic series with small deltas wins with delta-of-delta; a
-/// narrow-range series (regardless of order) wins with T64; anything
-/// else falls back to Raw + zstd fallback at the chunk layer.
 pub fn select_int_codec(values: &[i64]) -> TsIntCodec {
     if values.len() < 4 {
         return TsIntCodec::Raw;
     }
-    // Heuristic 1: monotonic non-decreasing → DeltaOfDelta.
     let monotonic = values.windows(2).all(|w| w[1] >= w[0]);
     if monotonic {
         return TsIntCodec::DeltaOfDelta;
     }
-    // Heuristic 2: narrow range (< 20 bits) → T64.
     let min = *values.iter().min().unwrap();
     let max = *values.iter().max().unwrap();
     let range = (max as i128 - min as i128).max(0) as u128;
@@ -312,10 +247,6 @@ mod tests {
         let encoded = delta_encode_timestamps(&timestamps);
         let decoded = delta_decode_timestamps(&encoded);
         assert_eq!(timestamps, decoded);
-
-        // Delta-of-deltas should mostly be small for regular data
-        // [100, 100, -50, 100, -145, 90] — deltas
-        // Then dod compresses differences of those
     }
 
     #[test]
@@ -336,11 +267,9 @@ mod tests {
 
     #[test]
     fn test_delta_compression_ratio() {
-        // Regular 1-second intervals — should compress very well
         let timestamps: Vec<u64> = (0..1000).map(|i| 1_000_000 + i * 1000).collect();
         let encoded = delta_encode_timestamps(&timestamps);
 
-        // After first two values, all delta-of-deltas should be 0
         for &dod in &encoded[2..] {
             assert_eq!(dod, 0, "Regular intervals should have zero delta-of-delta");
         }
@@ -359,9 +288,7 @@ mod tests {
         let values: Vec<f64> = (0..100).map(|i| 95.0 + (i as f64) * 0.01).collect();
         let encoded = xor_encode_values(&values);
 
-        // XOR of similar floats should have many leading zeros
         let zero_xors = encoded[1..].iter().filter(|&&x| x == 0).count();
-        // Not all will be zero since values differ, but demonstrates compression potential
         let _ = zero_xors;
     }
 
@@ -371,16 +298,12 @@ mod tests {
         assert!(xor_decode_values(&[]).is_empty());
     }
 
-    // ---- T64 tests ----------------------------------------------------
-
     #[test]
     fn t64_round_trips_narrow_range() {
         let values: Vec<i64> = (0..1024).map(|i| 1000 + (i % 128)).collect();
         let (bytes, len) = t64_encode(&values);
         let decoded = t64_decode(&bytes, len).unwrap();
         assert_eq!(values, decoded);
-        // Compression ratio sanity: 7 bits per value + 17-byte header
-        // is way under 8 bytes/value.
         assert!(bytes.len() < values.len() * 8 / 4);
     }
 
@@ -388,7 +311,7 @@ mod tests {
     fn t64_handles_constant_sequence_with_zero_bit_width() {
         let values = vec![42i64; 100];
         let (bytes, len) = t64_encode(&values);
-        assert_eq!(bytes.len(), 17); // header only
+        assert_eq!(bytes.len(), 17);
         let decoded = t64_decode(&bytes, len).unwrap();
         assert_eq!(values, decoded);
     }
@@ -411,18 +334,14 @@ mod tests {
 
     #[test]
     fn t64_rejects_corrupted_payload() {
-        // Length claim exceeds the bytes available.
         let (bytes, _) = t64_encode(&[1i64, 2, 3, 4]);
         assert!(t64_decode(&bytes[..18], 100).is_none());
     }
-
-    // ---- ZSTD fallback tests ------------------------------------------
 
     #[test]
     fn zstd_small_input_passes_through_uncompressed() {
         let data = b"short";
         let compressed = zstd_compress(data);
-        // Header (1 byte) + raw data.
         assert_eq!(compressed[0], 0);
         assert_eq!(&compressed[1..], data);
         assert_eq!(zstd_decompress(&compressed).unwrap(), data.to_vec());
@@ -447,8 +366,6 @@ mod tests {
         assert!(zstd_decompress(&[]).is_none());
     }
 
-    // ---- select_int_codec -------------------------------------------
-
     #[test]
     fn select_int_codec_picks_delta_for_monotonic_timestamps() {
         let ts: Vec<i64> = (0..1000).map(|i| 1_000_000 + i * 1000).collect();
@@ -457,8 +374,6 @@ mod tests {
 
     #[test]
     fn select_int_codec_picks_t64_for_narrow_range() {
-        // Random-looking but bounded in [0, 1024] — fits T64's 20-bit
-        // threshold easily and is not monotonic.
         let vals: Vec<i64> = (0..500).map(|i| ((i * 13 + 7) % 1024) as i64).collect();
         assert_eq!(select_int_codec(&vals), TsIntCodec::T64);
     }

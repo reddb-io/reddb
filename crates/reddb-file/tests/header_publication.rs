@@ -1,5 +1,3 @@
-//! Publication-aware storage keeps the existing Rust header types and preserves
-//! independent authority during ordinary field updates.
 use reddb_file::file_format::{
     database_header_dwb_publication, database_header_manifest_reference, decode_database_header,
     decode_published_database_header, encode_database_header, set_database_header_dwb_publication,
@@ -10,7 +8,6 @@ use reddb_file::file_format::{
 };
 use reddb_file::page_proof::PageReference;
 
-// An exhaustive match is part of the existing published Rust API contract.
 fn classify_header_error(error: DatabaseHeaderError) -> &'static str {
     match error {
         DatabaseHeaderError::ShortPage { .. } => "short page",
@@ -23,8 +20,6 @@ fn classify_header_error(error: DatabaseHeaderError) -> &'static str {
 
 #[test]
 fn existing_header_api_supports_publication_aware_updates() {
-    // Keep the complete pre-extension field list: downstream struct literals
-    // must continue compiling without adopting the new publication API.
     let mut header = DatabaseHeader {
         version: PAGE_FILE_VERSION,
         page_size: PAGED_PAGE_SIZE as u32,
@@ -74,7 +69,6 @@ fn existing_header_api_supports_publication_aware_updates() {
         Some(publication)
     );
 
-    // A valid ordinary header cannot make malformed extension bytes valid.
     slot[256..292].fill(0);
     slot[256] = 70;
     assert!(matches!(
@@ -90,9 +84,6 @@ fn existing_header_api_supports_publication_aware_updates() {
 
 #[test]
 fn legacy_decoder_rejects_publication_capabilities_it_cannot_expose() {
-    // Old engines can depend on a newer compatible file crate while retaining
-    // their fixed page-1 catalog and legacy DWB replay code. The unchanged API
-    // must not silently authorize those readers to consume the new protocols.
     for capability in [
         FILE_CAPABILITY_CATALOG_ROOT,
         FILE_CAPABILITY_DWB_PUBLICATION,

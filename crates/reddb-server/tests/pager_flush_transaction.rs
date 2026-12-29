@@ -1,4 +1,3 @@
-//! Incidental pager flushes must not publish unfinished transaction changes.
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};

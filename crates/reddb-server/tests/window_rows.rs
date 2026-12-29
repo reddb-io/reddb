@@ -1,5 +1,3 @@
-//! Which rows a window function sees, and which rows the statement returns.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -16,7 +14,6 @@ fn runtime() -> RedDBRuntime {
     runtime
 }
 
-/// The columns `id` and `r` of each row.
 fn numbered(runtime: &RedDBRuntime, sql: &str) -> Vec<(i64, i64)> {
     let result = runtime.execute_query(sql).expect(sql).result;
     let number = |value: Option<&Value>| match value {
@@ -34,7 +31,6 @@ fn sorted(mut rows: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     rows
 }
 
-/// The WHERE and the window may use columns that the list leaves out (B-813).
 #[test]
 fn a_window_query_reads_columns_that_it_does_not_select() {
     let runtime = runtime();
@@ -56,7 +52,6 @@ fn a_window_query_reads_columns_that_it_does_not_select() {
     }
 }
 
-/// LIMIT and OFFSET choose from rows that already have their number (B-815).
 #[test]
 fn limit_and_offset_come_after_the_window() {
     let runtime = runtime();
@@ -88,7 +83,6 @@ fn limit_and_offset_come_after_the_window() {
     }
 }
 
-/// `runtime` with a table to join: two rows for the id 3 and none for 4.
 fn runtime_with_orders() -> RedDBRuntime {
     let runtime = runtime();
     for sql in [
@@ -101,7 +95,6 @@ fn runtime_with_orders() -> RedDBRuntime {
     runtime
 }
 
-/// They were NULL in every row, without an error (B-885).
 #[test]
 fn a_join_refuses_a_window_function_in_its_select_list() {
     let runtime = runtime_with_orders();
@@ -143,7 +136,6 @@ fn a_join_refuses_a_window_function_in_its_select_list() {
     assert!(stored.result.records.is_empty());
 }
 
-/// What the error above tells to write, and a window function on one side.
 #[test]
 fn a_window_function_around_or_inside_a_join_numbers_the_rows() {
     let runtime = runtime_with_orders();

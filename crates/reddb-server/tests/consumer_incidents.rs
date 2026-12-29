@@ -1,4 +1,3 @@
-//! Reproductions from Hunter and Red Router. Only disposable stores are opened.
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
 #[test]
@@ -46,8 +45,6 @@ fn historical_empty_system_aliases_survive_runtime_cold_boot() {
     }
 }
 
-/// The retired `red_config` spelling is no longer migrated: a store that still
-/// carries it boots, keeps it untouched beside `red.config`, and reports it.
 #[test]
 fn retired_red_config_collection_boots_untouched_and_is_reported() {
     use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
@@ -272,7 +269,6 @@ fn windows_memory_probe_detects_host_ram() {
 fn cold_boot_fits_one_mib_windows_stack() {
     const CHILD_PATH: &str = "REDDB_CONSUMER_STACK_CHILD_PATH";
     if let Some(path) = std::env::var_os(CHILD_PATH) {
-        // A stack overflow aborts only this subprocess, not the test runner.
         std::thread::Builder::new()
             .stack_size(1024 * 1024)
             .spawn(move || {

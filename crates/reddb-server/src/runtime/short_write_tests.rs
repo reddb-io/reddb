@@ -1,8 +1,3 @@
-//! A one-row write by key takes a short way past the parser and the statement
-//! frame. It must answer and store exactly what the full executor does: for
-//! every caller and beside open transactions. Every statement here runs in two
-//! runtimes with the same history, one of them without the short way.
-
 use std::sync::Arc;
 
 use reddb_types::Value;
@@ -33,9 +28,6 @@ const SET_HIDDEN: &str = "UPDATE t SET hidden = $1 WHERE id = $2";
 const READ_HIDDEN: &str = "UPDATE t SET n = hidden + 1 WHERE id = $1";
 const INSERT: &str = "INSERT INTO t (id, n, hidden) VALUES ($1, $2, $3)";
 
-/// The statements, and whether a caller with every right takes the short way.
-/// An UPDATE of a key that does not exist or with a wrong value is for the full
-/// executor. The short way itself refuses to INSERT a key that exists.
 fn statements() -> Vec<(&'static str, Vec<Value>, bool)> {
     let int = |values: &[i64]| values.iter().copied().map(Value::Integer).collect();
     vec![
@@ -60,7 +52,6 @@ fn statements() -> Vec<(&'static str, Vec<Value>, bool)> {
             vec![],
             false,
         ),
-        // A new key: every caller deletes it again below.
         (INSERT, int(&[50, 1, 1]), true),
         (
             "INSERT INTO t (id, n, hidden) VALUES (51, 1, 1)",
@@ -87,7 +78,6 @@ fn bundle((name, role): Caller) -> SnapshotBundle {
     }
 }
 
-/// The same history twice: with and without the short way.
 struct Pair([RedDBRuntime; 2]);
 
 impl Pair {
@@ -111,7 +101,6 @@ impl Pair {
         assert!(answer.is_ok(), "{sql}: {answer:?}");
     }
 
-    /// The answer, which must be the same both ways.
     fn run(&self, caller: Option<Caller>, sql: &str, params: &[Value]) -> Result<String, String> {
         let [short, long] = [false, true].map(|off| {
             SHORT_WRITES_OFF.set(off);
@@ -150,7 +139,6 @@ impl Pair {
             .expect("rows")
     }
 
-    /// Runs the statement and tells whether it took the short way.
     fn takes_short_way(&self, caller: Caller, sql: &str, params: &[Value]) -> bool {
         let used = || FAST_PARAM_UPDATE_HITS.get() + fast_param_insert_test_counters().0;
         let before = used();
@@ -158,8 +146,6 @@ impl Pair {
         used() > before
     }
 
-    /// Every caller sends every statement twice, so the second time finds the
-    /// plan that the caller before it left.
     fn compare_all(&self, when: &str) {
         for caller in CALLERS.into_iter().chain(CALLERS.into_iter().rev()) {
             for (sql, params, _) in statements() {
@@ -175,7 +161,6 @@ impl Pair {
         }
     }
 
-    /// Two primaries, each with a file of its own in `directory`.
     fn primaries(directory: &std::path::Path) -> Self {
         let number = std::cell::Cell::new(0);
         Self::new(|| {
@@ -230,7 +215,6 @@ const EVERYTHING: &str = r#""table:*","collection:*","column:*""#;
 fn every_caller_gets_the_answer_of_the_full_executor() {
     let one = [Value::Integer(1)];
 
-    // Rights by role and grant.
     let pair = Pair::with_users(PolicyEnforcementMode::LegacyRbac);
     assert!(pair.takes_short_way(ANN, ADD, &one), "ann has the role");
     let new = [60, 1, 1].map(Value::Integer);
@@ -254,7 +238,6 @@ fn every_caller_gets_the_answer_of_the_full_executor() {
     );
     pair.compare_all("after REVOKE");
 
-    // Rights by policy.
     let pair = Pair::with_users(PolicyEnforcementMode::PolicyOnly);
     pair.compare_all("without a policy");
     pair.setup(
@@ -289,8 +272,6 @@ fn every_caller_gets_the_answer_of_the_full_executor() {
     }
 }
 
-/// The check of the statement sees no field inside a value that comes as a
-/// parameter, so the short way leaves such a value to the full executor.
 #[test]
 fn a_denied_field_inside_a_value_is_found() {
     let pair = Pair::with_users(PolicyEnforcementMode::PolicyOnly);
@@ -346,7 +327,6 @@ fn a_denied_field_inside_a_value_is_found() {
     }
 }
 
-/// The plan is warm when the change comes, and the next statement counts it.
 #[test]
 fn a_change_of_rights_counts_on_the_next_write() {
     let one = [Value::Integer(1)];
@@ -368,7 +348,6 @@ fn a_change_of_rights_counts_on_the_next_write() {
             &policy("all", "allow", r#""select","insert","update""#, EVERYTHING),
         );
         pair.setup(Some(ROOT), "ATTACH POLICY 'all' TO USER ann");
-        // A new key each time, also for the statement after the change.
         let new = |id| [id, 1, 1].map(Value::Integer);
         for id in [60, 61] {
             assert!(pair.takes_short_way(ANN, ADD, &one), "before {change:?}");
@@ -378,7 +357,6 @@ fn a_change_of_rights_counts_on_the_next_write() {
             pair.setup(Some(ROOT), sql);
         }
         if change[0].starts_with("ALTER USER") {
-            // The login is checked before a statement gets here.
             pair.compare_all("disabled");
             continue;
         }
@@ -396,8 +374,6 @@ fn a_change_of_rights_counts_on_the_next_write() {
     }
 }
 
-/// A client keeps the token of a prepared INSERT, and the server shares the
-/// plan behind it between callers.
 #[test]
 fn a_prepared_insert_asks_for_the_rights_of_each_caller() {
     let pair = Pair::with_users(PolicyEnforcementMode::LegacyRbac);
@@ -429,7 +405,6 @@ fn a_prepared_insert_asks_for_the_rights_of_each_caller() {
         })
         .map(|answer| answer.expect("insert"))
     };
-    // The full executor accepts both.
     for (caller, id) in [(ROOT, 20), (ANN, 21)] {
         let values = [id, 1, 1].map(Value::Integer);
         assert_eq!(pair.run(Some(caller), INSERT, &values).err(), None);
@@ -438,7 +413,6 @@ fn a_prepared_insert_asks_for_the_rights_of_each_caller() {
     assert_eq!(send(ROOT, 10), Some(1));
     assert_eq!(rows(), 3);
     assert_eq!(send(BOB, 11), None);
-    // The key exists already, and bob does not learn it.
     assert_eq!(send(BOB, 10), None);
     assert_eq!(rows(), 3);
     assert_eq!(send(ANN, 12), Some(1));
@@ -467,7 +441,6 @@ fn a_caller_with_a_tenant_goes_to_the_full_executor() {
         assert!(pair.takes_short_way(ANN, sql, &params), "{sql}");
     }
 
-    // A user of a tenant, an unknown one, and a session inside a tenant.
     let of_tenant = SnapshotBundle {
         auth: Some(("eve".to_string(), Role::Write)),
         auth_principal: Some(UserId::scoped("acme", "eve")),
@@ -496,7 +469,6 @@ fn a_caller_with_a_tenant_goes_to_the_full_executor() {
             with_snapshot_bundle(caller, || pair.run(None, sql, &params)).ok();
         }
     }
-    // The same through the statement.
     with_snapshot_bundle(&bundle(ROOT), || {
         for runtime in &pair.0 {
             runtime.execute_query("SET TENANT 'acme'").expect("tenant");
@@ -512,7 +484,6 @@ fn a_caller_with_a_tenant_goes_to_the_full_executor() {
     pair.rows();
 }
 
-/// Calls `run` as another connection.
 fn as_connection<T>(connection: u64, run: impl FnOnce() -> T) -> T {
     set_current_connection_id(connection);
     let result = run();
@@ -542,7 +513,6 @@ fn an_open_transaction_keeps_its_rows_beside_the_short_way() {
             let what = format!("{level}, primary {primary}, saved {saved}");
             let old = pair.run(None, row, &[]).expect("row");
 
-            // An older reader keeps the version that it has read.
             as_connection(2, || {
                 pair.setup(None, &format!("BEGIN ISOLATION LEVEL {level}"));
                 assert_eq!(pair.run(None, row, &[]).expect("row"), old);
@@ -553,19 +523,16 @@ fn an_open_transaction_keeps_its_rows_beside_the_short_way() {
             as_connection(2, || {
                 let seen = pair.run(None, row, &[]).expect("row");
                 assert_eq!(seen == old, level != "READ COMMITTED", "{what}: {seen}");
-                // By the key, by a scan and in a count.
                 let by_key = pair.run(None, "SELECT n FROM t WHERE id = 1", &[]);
                 let by_scan = pair.run(None, "SELECT n FROM t WHERE hidden = 100", &[]);
                 assert_eq!(by_key, by_scan, "{what}");
                 let _ = pair.run(None, "SELECT COUNT(*) AS n FROM t", &[]);
-                // Changing it now is a conflict for all but READ COMMITTED.
                 let answer = pair.run(None, "UPDATE t SET n = 0 WHERE id = 1", &[]);
                 let _ = answer.and_then(|_| pair.run(None, "COMMIT", &[]));
                 let _ = pair.run(None, "ROLLBACK", &[]);
             });
             pair.rows();
 
-            // A row that the other transaction has changed.
             as_connection(2, || {
                 pair.setup(None, &format!("BEGIN ISOLATION LEVEL {level}"));
                 pair.setup(None, "UPDATE t SET n = 500 WHERE id = 1");
@@ -587,7 +554,6 @@ fn a_locked_row_makes_the_short_way_wait() {
     let runtime = Pair::in_memory().0[0].clone();
     as_connection(2, || {
         runtime.execute_query("BEGIN").expect("begin");
-        // `SELECT … FOR UPDATE` comes over the PostgreSQL protocol only.
         let row = reddb_rql::modes::parse_multi("SELECT * FROM t WHERE id = 1").expect("query");
         runtime.select_for_update(&row, None, false).expect("lock");
     });
@@ -610,7 +576,6 @@ fn a_locked_row_makes_the_short_way_wait() {
     });
 }
 
-/// The replicas get the same record, and readers of changes the same event.
 #[test]
 fn a_primary_records_the_same_change() {
     let directory = tempfile::tempdir().expect("directory");
@@ -653,8 +618,6 @@ fn a_primary_records_the_same_change() {
     assert_eq!(short.0.len(), before.len() + 3, "one record per change");
 }
 
-/// Another writer replaces the row after the short way has read it. The short
-/// way then leaves everything as it is, and the full executor decides.
 #[test]
 fn a_row_that_was_replaced_since_the_read_is_not_overwritten() {
     for (primary, saved) in [(false, false), (false, true), (true, false)] {
@@ -693,7 +656,6 @@ fn a_row_that_was_replaced_since_the_read_is_not_overwritten() {
         assert_eq!(versions[0].xmax, other, "{what}: the other mark stays");
         assert_eq!(runtime.primary_logical_head_lsn(), before, "{what}");
 
-        // The other writer gives up.
         mark(&manager, 0);
         runtime.snapshot_manager().rollback(other);
         let answer = update().expect("the short way").expect("update");

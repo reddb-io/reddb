@@ -1,5 +1,3 @@
-//! Canonical logical entity adapter for native store versions V1 through V14.
-//! Physical record framing and value bytes remain owned by `reddb-file`.
 use super::entity::*;
 use crate::catalog::CollectionContract;
 use reddb_file::native_store::{
@@ -12,7 +10,6 @@ use reddb_file::{
 };
 use std::collections::HashMap;
 
-/// Mandatory paged-file capabilities promised by a persisted collection schema.
 pub fn required_file_capabilities_for_contract(contract: &CollectionContract) -> u64 {
     let foreign_keys = if contract
         .table_def
@@ -39,7 +36,6 @@ fn persistent_name(name: &str) -> &str {
     super::system_collection_names::canonical_or_self(name)
 }
 
-/// Mandatory paged-file capabilities needed by an encoded entity.
 pub fn required_file_capabilities(entity: &UnifiedEntity) -> u64 {
     fn values<'a>(values: impl Iterator<Item = &'a reddb_types::Value>) -> u64 {
         values.fold(0, |required, value| {
@@ -62,12 +58,6 @@ pub fn required_file_capabilities(entity: &UnifiedEntity) -> u64 {
     }
 }
 
-/// Minimum native store format version required to encode `entity` without
-/// silently dropping persisted fields (`B-88a`).
-///
-/// Legacy `< V12` databases must remain readable under their original codec and
-/// fail closed before any write or WAL side effect if asked to persist data
-/// that requires a newer entity codec (such as `TimeSeriesData.fields`).
 pub fn required_format_version(entity: &UnifiedEntity) -> u32 {
     match &entity.data {
         EntityData::TimeSeries(series) if !series.fields.is_empty() => STORE_VERSION_V12,
@@ -75,9 +65,6 @@ pub fn required_format_version(entity: &UnifiedEntity) -> u32 {
     }
 }
 
-/// Maximum `RER2` vocabulary budget for interned table/column/property names so
-/// records remain eligible for single-byte `leaf_vocabulary` sharing in B-tree
-/// leaves and `RER3` slot deduplication in embedded snapshots.
 const COMPACT_NAME_VOCAB_BUDGET: usize = 127;
 
 fn varu32_encoded_len(n: usize) -> usize {
@@ -107,7 +94,6 @@ fn names_fit_compact_vocab<'a>(
     count > 0 && total <= budget
 }
 
-/// Write entity to binary buffer
 pub fn write_entity_binary(buf: &mut Vec<u8>, entity: &UnifiedEntity, format_version: u32) {
     write_entity_impl(buf, entity, format_version, None, write_native_value)
 }
@@ -140,9 +126,6 @@ fn write_entity_impl(
         };
     }
 
-    // Decide up-front whether this paged record should intern its table and
-    // column/property names into the shared RER2 vocabulary (leaving legacy
-    // binary writers and empty/positional entities completely unchanged).
     let intern_table_row_names = paged_writer.is_some()
         && matches!(&entity.kind, EntityKind::TableRow { .. })
         && match &entity.data {
@@ -171,10 +154,8 @@ fn write_entity_impl(
             _ => false,
         };
 
-    // Entity ID
     write_varu64(buf, entity.id.raw());
 
-    // EntityKind
     match &entity.kind {
         EntityKind::TableRow { table, row_id } => {
             let table = persistent_name(table);
@@ -239,7 +220,6 @@ fn write_entity_impl(
         }
     }
 
-    // EntityData
     match &entity.data {
         EntityData::Row(row) => {
             if row.named.is_some()
@@ -248,10 +228,6 @@ fn write_entity_impl(
                     .as_ref()
                     .is_some_and(|schema| schema.len() == row.columns.len())
             {
-                // Fast stack-allocated column ordering for common columnar SQL
-                // tables (<= 16 columns, no `named` map): avoids allocating a
-                // heap `Vec<(&str, &Value)>` + TimSort on every row during
-                // bulk WAL / snapshot serialization.
                 if row.named.is_none() && row.columns.len() <= 16 {
                     let schema = row.schema.as_ref().expect("validated schema");
                     let len = row.columns.len();
@@ -302,8 +278,6 @@ fn write_entity_impl(
                         }
                     }
                 } else {
-                    // Both resident representations encode the same named record.
-                    // Compaction must not lose field names on the next checkpoint.
                     let mut entries: Vec<_> = if let Some(named) = &row.named {
                         named
                             .iter()
@@ -431,11 +405,6 @@ fn write_entity_impl(
             write_varu64(buf, ts.timestamp_ns);
             buf.extend_from_slice(&ts.value.to_le_bytes());
             if format_version >= STORE_VERSION_V11 {
-                // Discriminator: interned series id (1) vs inline tag map (0).
-                // Interned points (dictionary path) persist just the id;
-                // un-interned points (metrics remote-write, rollups) keep
-                // their tags inline so the metrics read paths, which build
-                // labels directly from `tags`, survive a reopen.
                 match ts.series_id {
                     Some(series_id) => {
                         write_varu32(buf, 1);
@@ -484,11 +453,9 @@ fn write_entity_impl(
         }
     }
 
-    // Timestamps
     write_varu64(buf, entity.created_at);
     write_varu64(buf, entity.updated_at);
 
-    // Embeddings
     write_varu32(buf, entity.embeddings().len() as u32);
     for emb in entity.embeddings() {
         write_varu32(buf, emb.name.len() as u32);
@@ -501,7 +468,6 @@ fn write_entity_impl(
         buf.extend_from_slice(emb.model.as_bytes());
     }
 
-    // Cross-refs
     write_varu32(buf, entity.cross_refs().len() as u32);
     for cross_ref in entity.cross_refs() {
         write_varu64(buf, cross_ref.source.raw());
@@ -516,7 +482,6 @@ fn write_entity_impl(
         }
     }
 
-    // Sequence ID
     write_varu64(buf, entity.sequence_id);
 
     if format_version >= STORE_VERSION_V4 {
@@ -553,8 +518,6 @@ fn write_entity_impl(
     }
 }
 
-/// Decode one entity, retaining legacy optional-tail compatibility. All reads
-/// are checked before indexing or allocating from persisted lengths.
 pub fn read_entity_binary(
     bytes: &[u8],
     position: &mut usize,
@@ -588,13 +551,6 @@ struct CachedInternedRowSchema {
     schema: std::sync::Arc<Vec<String>>,
 }
 
-/// Per-collection decode cache used during private snapshot recovery (`B-72c`).
-///
-/// Reuses one shared `Arc<str>` table name and decodes interned/named row
-/// records directly into columnar `RowData` (avoiding per-row `Box<HashMap>`,
-/// cloned column-name `String`s, and post-load column permutation passes) while
-/// preserving exact `RowData { named }` semantics for `red.*` / `red_*`
-/// internal collections and dynamic/duplicate-key edge cases.
 #[cfg(feature = "full")]
 #[derive(Default)]
 pub(super) struct SnapshotRowDecodeContext {
@@ -647,8 +603,6 @@ impl SnapshotRowDecodeContext {
         if count == 0 {
             return None;
         }
-        // Check uniqueness of wire field names so duplicate keys always retain
-        // HashMap last-key-wins semantics.
         for i in 0..count {
             for j in (i + 1)..count {
                 if names[i] == names[j] {
@@ -1212,9 +1166,6 @@ fn read_entity_from_reader_inner(
         entity.set_xmin(reader.variable_u64()?);
         entity.set_xmax(reader.variable_u64()?);
     }
-    // Like the V4/V8/V9 tails above, the V14 provenance tail is optional on
-    // read: WAL records, backups and replication frames written before V14
-    // are replayed by a V14 reader and simply end here.
     if format_version >= STORE_VERSION_V14 && reader.remaining() != 0 {
         match reader.byte()? {
             0 => {}
@@ -1283,13 +1234,9 @@ fn invalid(error: impl std::fmt::Display) -> RdbFileError {
     RdbFileError::InvalidOperation(error.to_string())
 }
 
-/// Maximum number of inline numeric aggregate slots projected directly from a
-/// backed B-tree leaf payload without materializing `UnifiedEntity` (`B-35c`).
 #[cfg(feature = "full")]
 pub const MAX_PROJECTED_AGG_SLOTS: usize = 4;
 
-/// Column projection specification for zero-allocation streaming `GROUP BY`
-/// scans over paged B-tree backing (`B-35c`).
 #[cfg(feature = "full")]
 pub struct GroupAggProjectionSpec<'a> {
     pub group_col_name: &'a str,
@@ -1297,17 +1244,10 @@ pub struct GroupAggProjectionSpec<'a> {
     pub agg_col_names: [&'a str; MAX_PROJECTED_AGG_SLOTS],
     pub agg_col_indices: [Option<usize>; MAX_PROJECTED_AGG_SLOTS],
     pub agg_slot_count: usize,
-    /// Bit per slot that a condition compares. Such a slot may only hold an
-    /// integer or NULL; any other value needs the full row.
     pub compared_slots: u8,
-    /// Bit per slot whose value must come back exactly: NULL, a float with its
-    /// bit in `float_slots`, or an integer that `f64` holds without rounding.
-    /// Any other value needs the full row.
     pub exact_slots: u8,
 }
 
-/// Zero-allocation projected row decoded straight from a pinned B-tree leaf
-/// slice.
 #[cfg(feature = "full")]
 pub struct ProjectedGroupRow<'a> {
     pub id: EntityId,
@@ -1316,14 +1256,10 @@ pub struct ProjectedGroupRow<'a> {
     pub xmax: u64,
     pub group_value: reddb_file::native_value::BorrowedGroupValue<'a>,
     pub agg_values: [Option<f64>; MAX_PROJECTED_AGG_SLOTS],
-    /// Bit per slot of `exact_slots` that is stored as a float.
     pub float_slots: u8,
-    /// Bit per slot of `exact_slots` that is stored as a `BIGINT`.
     pub bigint_slots: u8,
 }
 
-/// Result of attempting zero-allocation group-aggregate projection on a single
-/// backed record.
 #[cfg(feature = "full")]
 pub enum ProjectedRowOutcome<'a> {
     Projected(ProjectedGroupRow<'a>),
@@ -1331,10 +1267,6 @@ pub enum ProjectedRowOutcome<'a> {
     NeedFullDecode,
 }
 
-/// Stack-resident vocabulary cache reused across all rows in a streaming scan.
-/// Keyed by exact byte equality (<= 160 B covers all leaf-shared vocabularies)
-/// so matching interned column names across 56k+ rows parses the vocabulary
-/// once per distinct vocabulary instead of once per row.
 #[cfg(feature = "full")]
 pub struct LeafVocabCache {
     cached_names: [u8; 160],
@@ -1417,12 +1349,9 @@ fn borrowed_group_value_to_agg_f64(
     }
 }
 
-/// Every integer below this size has its own `f64`.
 #[cfg(feature = "full")]
 const EXACT_F64_INTEGERS: u64 = 1 << 53;
 
-/// Whether a group value that is also a compared or exact number is NULL or an
-/// integer, and with `exact` one that `f64` holds without rounding.
 #[cfg(feature = "full")]
 #[inline]
 fn projectable_integer(
@@ -1439,13 +1368,6 @@ fn projectable_integer(
     }
 }
 
-/// Project only the group column, up to `MAX_PROJECTED_AGG_SLOTS` numeric
-/// aggregate columns, moderation state, and MVCC header fields directly out of
-/// an encoded entity byte slice with zero heap allocations (`B-35c`).
-///
-/// Any non-table entity, branch-provenance row, row with embeddings/cross-refs,
-/// compressed group key, or missing group column returns `NeedFullDecode` so
-/// the caller seamlessly falls back to full entity decoding with 100% parity.
 #[cfg(feature = "full")]
 pub(super) fn project_table_row_for_group_agg<'a>(
     entity_bytes: &'a [u8],
@@ -1666,8 +1588,6 @@ pub(super) fn project_table_row_for_group_agg<'a>(
         _ => return Ok(ProjectedRowOutcome::NeedFullDecode),
     }
 
-    // Trailing metadata: created_at, updated_at, embeddings, cross_refs,
-    // sequence_id, optional logical_id (V8+), xmin/xmax (V9+), branch (V14+).
     let _ = reader
         .variable_u64()
         .map_err(super::metadata_codec::decode_error)?;
@@ -1740,9 +1660,6 @@ pub(super) fn project_table_row_for_group_agg<'a>(
     }))
 }
 
-/// Borrowed V14 envelope of a canonical single-source `RDOC` document row
-/// decoded directly from a pinned B-tree leaf slice with zero heap allocations
-/// (`B-42`).
 #[cfg(feature = "full")]
 #[derive(Debug, Clone, Copy)]
 pub struct BorrowedDocumentEnvelope<'a> {
@@ -1754,12 +1671,9 @@ pub struct BorrowedDocumentEnvelope<'a> {
     pub sequence_id: u64,
     pub xmin: u64,
     pub xmax: u64,
-    /// Borrowed `RDOC` container bytes (`MAGIC` already verified).
     pub body: &'a [u8],
 }
 
-/// Result of attempting zero-allocation borrowed V14 document envelope
-/// projection on one backed record (`B-42`).
 #[cfg(feature = "full")]
 #[derive(Debug)]
 pub enum BorrowedDocumentOutcome<'a> {
@@ -1768,9 +1682,6 @@ pub enum BorrowedDocumentOutcome<'a> {
     NeedFullDecode,
 }
 
-/// Tiny stack-resident vocabulary cache for borrowed paged document scans
-/// (`B-42`). Resolves `"body"` and `"_moderation_status"` offsets once per
-/// distinct leaf vocabulary instead of re-parsing vocabulary strings per row.
 #[cfg(feature = "full")]
 pub struct DocLeafVocabCache {
     cached_names: [u8; 160],
@@ -1827,14 +1738,6 @@ impl DocLeafVocabCache {
     }
 }
 
-/// Borrow the canonical V14 envelope and `RDOC` `body` slice directly out of a
-/// pinned B-tree leaf payload without materializing `UnifiedEntity` or cloning
-/// `body` bytes (`B-42`).
-///
-/// Any row carrying extra non-body envelope fields (potential body/envelope
-/// collisions), plain UTF-8 JSON bodies, non-Row kinds, embeddings/cross-refs,
-/// or V14 branch provenance returns [`BorrowedDocumentOutcome::NeedFullDecode`]
-/// so the caller seamlessly falls back to full entity decoding with 100% parity.
 #[cfg(feature = "full")]
 pub(super) fn project_document_row_borrowed<'a>(
     entity_bytes: &'a [u8],
@@ -1931,8 +1834,6 @@ pub(super) fn project_document_row_borrowed<'a>(
                         _ => {}
                     }
                 } else {
-                    // Any extra envelope column falls back to full entity decode so
-                    // body/envelope collisions stay 100% identical to full path.
                     return Ok(BorrowedDocumentOutcome::NeedFullDecode);
                 }
             }
@@ -2146,8 +2047,6 @@ mod named_row_recovery_tests {
 
     #[test]
     fn b190_contextual_named_rows_reject_truncated_and_invalid_properties() {
-        // One empty key followed by an incomplete integer, invalid UTF-8,
-        // and a second declared property missing from the input.
         for bytes in [&[1, 0, 2][..], &[1, 1, 0xff, 0], &[2, 1, b'x', 0, 0]] {
             assert!(read_properties(&mut NativeReader::new(bytes, &mut 0)).is_err());
             assert!(read_named_row_data_with_context(

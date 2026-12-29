@@ -1,5 +1,3 @@
-//! Client-side handshake — Hello → HelloAck → AuthResponse → AuthOk.
-
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::error::{ClientError, ErrorCode, Result};
@@ -25,7 +23,6 @@ pub(super) async fn run<S>(stream: &mut S, opts: &ConnectOptions) -> Result<Hand
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    // 1. Send Hello.
     let methods: Vec<&str> = match &opts.auth {
         Auth::Bearer(_) => vec!["bearer"],
         Auth::Basic { .. } => vec!["scram-sha-256"],
@@ -42,7 +39,6 @@ where
     .map_err(frame_build_err)?;
     io::write_frame(stream, &hello).await?;
 
-    // 2. Read HelloAck.
     let ack = io::read_frame(stream).await?;
     let chosen_auth = match ack.kind {
         MessageKind::HelloAck => parse_hello_ack(&ack.payload)?.auth,
@@ -69,7 +65,6 @@ where
         };
     }
 
-    // 3. Send AuthResponse for the chosen method.
     let resp_payload = match (chosen_auth.as_str(), &opts.auth) {
         ("anonymous", _) => build_auth_response_anonymous_payload(),
         ("bearer", Auth::Bearer(token)) => build_auth_response_bearer_payload(token),
@@ -95,7 +90,6 @@ where
     let resp = build_auth_response_frame(2, resp_payload).map_err(frame_build_err)?;
     io::write_frame(stream, &resp).await?;
 
-    // 4. Read AuthOk / AuthFail.
     let final_frame = io::read_frame(stream).await?;
     match final_frame.kind {
         MessageKind::AuthOk => {

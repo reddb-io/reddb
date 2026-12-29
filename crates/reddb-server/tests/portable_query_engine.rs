@@ -681,7 +681,6 @@ fn shared_entity_codec_preserves_native_dump_payloads_and_metadata() {
     store.set_aux_metadata(b"opaque catalog".to_vec());
     let mut expected = vec![];
     for mut entity in codec_corpus::entities() {
-        // The server stores a secret only encrypted and a password only hashed.
         if let EntityData::Row(row) = &mut entity.data {
             for value in &mut row.columns {
                 match value {
@@ -880,7 +879,6 @@ fn native_table_planning_keeps_catalog_estimates_and_shared_type_authority() {
     let native: reddb_server::storage::query::planner::CardinalityEstimate =
         CardinalityEstimate::full_scan(3.0);
     assert_eq!(native.rows, 3.0);
-    // The generated plan also executes through the production native adapter.
     let result = runtime
         .execute_query(
             "SELECT total FROM shared_plan WHERE total >= 10 ORDER BY -CAST(JSON_EXTRACT_TEXT(JSON_OBJECT('total', total), '$.total') AS BIGINT) ASC LIMIT 1 OFFSET 1",

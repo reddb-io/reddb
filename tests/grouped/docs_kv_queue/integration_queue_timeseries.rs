@@ -491,7 +491,6 @@ fn test_queue_persistent_reopen_retains_messages_and_pending_ownership() {
     assert_eq!(uint(&len.result.records[0], "len"), 1);
     let pending_after = exec(&rt, "QUEUE PENDING tasks GROUP workers");
     assert_eq!(pending_after.result.len(), 1);
-    // The delivery record holds the attempt count.
     assert_eq!(uint(&pending_after.result.records[0], "delivery_count"), 1);
     for field in [
         "message_id",
@@ -555,8 +554,6 @@ fn test_queue_push_dedup_suppresses_retry_until_window_expires() {
     let second_id = text(&second.result.records[0], "message_id");
     exec(&rt, "ALTER QUEUE dedup_jobs SET DEDUP_WINDOW 600 s");
     let third = exec(&rt, "QUEUE PUSH dedup_jobs 'third' DEDUP 'retry-3'");
-    // Both keys span the same delay. Only the key created under the
-    // shorter window may expire, even if the scheduler pauses the test.
     sleep(Duration::from_millis(80));
     let after_expiry = exec(&rt, "QUEUE PUSH dedup_jobs 'new-window' DEDUP 'retry-2'");
     assert_ne!(
@@ -820,36 +817,27 @@ fn test_queue_mode_persists_and_defaults_to_work() {
     assert_eq!(mode("default_tasks"), Some(QueueMode::Fanout));
 }
 
-// Conformance: WORK→FANOUT mode transition.
-// In-flight messages (pending before ALTER) drain with old WORK mode.
-// New messages pushed after ALTER are delivered with FANOUT semantics.
 #[test]
 fn test_alter_queue_work_to_fanout_transition() {
     let rt = rt();
 
     exec(&rt, "CREATE QUEUE alerts WORK");
 
-    // Push 2 messages before the mode switch.
     exec(&rt, "QUEUE PUSH alerts 'pre-1'");
     exec(&rt, "QUEUE PUSH alerts 'pre-2'");
 
-    // Consumer alice reads one message in WORK mode — it lands in _work_default pending.
     let read = exec(&rt, "QUEUE READ alerts CONSUMER alice COUNT 1");
     assert_eq!(read.result.records.len(), 1, "alice should get 1 message");
     let pre_msg_id = text(&read.result.records[0], "message_id");
 
-    // ALTER: switch to FANOUT. In-flight message for alice is still pending (old mode).
     let alter = exec(&rt, "ALTER QUEUE alerts SET MODE FANOUT");
     assert!(
         text(&alter.result.records[0], "message").contains("fanout"),
         "result should confirm new mode"
     );
 
-    // Push a new message after the mode switch.
     exec(&rt, "QUEUE PUSH alerts 'post-1'");
 
-    // Bob reads — should get both the remaining pre-2 AND post-1 in FANOUT semantics
-    // (each fanout consumer gets every message not yet acked for their group).
     let bob_reads: Vec<_> = {
         let mut msgs = Vec::new();
         loop {
@@ -872,7 +860,6 @@ fn test_alter_queue_work_to_fanout_transition() {
         "bob should get post-1 pushed after FANOUT switch"
     );
 
-    // Alice can still ack her in-flight message from the old WORK pending.
     exec(
         &rt,
         &format!("QUEUE ACK alerts GROUP _work_default '{pre_msg_id}'"),
@@ -921,7 +908,6 @@ fn test_work_queue_implicit_consumers_share_default_group() {
     assert_eq!(pending.result.records.len(), 100);
 }
 
-// Conformance: FANOUT semantics — each consumer receives every message independently.
 #[test]
 fn test_fanout_queue_broadcast_all_consumers_get_all_messages() {
     let rt = rt();
@@ -957,7 +943,6 @@ fn test_fanout_queue_broadcast_all_consumers_get_all_messages() {
         per_consumer_ids.insert(consumer, seen);
     }
 
-    // Every consumer must have received all 100 messages.
     for consumer in &consumers {
         assert_eq!(
             per_consumer_ids[consumer].len(),
@@ -974,7 +959,6 @@ fn test_fanout_queue_ack_isolation() {
     exec(&rt, "CREATE QUEUE events FANOUT");
     exec(&rt, "QUEUE PUSH events 'hello'");
 
-    // alice reads and acks
     let read_alice = exec(&rt, "QUEUE READ events CONSUMER alice COUNT 1");
     assert_eq!(read_alice.result.records.len(), 1);
     let msg_id = text(&read_alice.result.records[0], "message_id");
@@ -983,7 +967,6 @@ fn test_fanout_queue_ack_isolation() {
         &format!("QUEUE ACK events GROUP _fanout_alice '{msg_id}'"),
     );
 
-    // bob has not yet read — message must still be visible to bob
     let read_bob = exec(&rt, "QUEUE READ events CONSUMER bob COUNT 1");
     assert_eq!(
         read_bob.result.records.len(),
@@ -1076,25 +1059,20 @@ fn test_ordering_key_rejects_priority_queue_push() {
 fn test_fanout_queue_dlq_per_consumer() {
     let rt = rt();
 
-    // max_attempts=1 so a single nack triggers DLQ
     exec(
         &rt,
         "CREATE QUEUE alerts FANOUT WITH DLQ alerts_dlq MAX_ATTEMPTS 1",
     );
     exec(&rt, "QUEUE PUSH alerts 'critical'");
 
-    // alice reads and nacks — should move to alice's DLQ (group-level ack),
-    // but bob must still be able to read the message.
     let read_alice = exec(&rt, "QUEUE READ alerts CONSUMER alice COUNT 1");
     assert_eq!(read_alice.result.records.len(), 1);
     let msg_id = text(&read_alice.result.records[0], "message_id");
-    // delivery_count=1, max_attempts=1 → nack triggers DLQ
     exec(
         &rt,
         &format!("QUEUE NACK alerts GROUP _fanout_alice '{msg_id}'"),
     );
 
-    // bob must still receive the message
     let read_bob = exec(&rt, "QUEUE READ alerts CONSUMER bob COUNT 1");
     assert_eq!(
         read_bob.result.records.len(),

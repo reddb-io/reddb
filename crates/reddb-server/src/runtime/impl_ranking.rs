@@ -1,20 +1,5 @@
-//! Runtime ranking / metrics / SLO / analytics-source DDL.
-//!
-//! Extracted verbatim from `impl_core.rs` (impl_core slice 6/10, issue #1627).
-//! Houses the ranking, metrics, SLO, and analytics-source execution family:
-//!
-//! - **Free helpers** — `record_column_f64`, `record_rid_u64`, `RankedHeadEntry`.
-//! - **Execute methods** — `execute_create_metric`, `execute_create_ranking`,
-//!   `execute_show_rankings`, `execute_rank_of`, `execute_rank_range`,
-//!   `compute_exact_head_rank`, `compute_ranked_head_entries`,
-//!   `execute_approx_rank_of`, `compute_approx_rank`, `execute_alter_metric`,
-//!   `execute_create_slo`, `execute_create_analytics_source`.
 use super::*;
 
-/// Read a numeric score column out of a result record as `f64`, matching
-/// the column name case-insensitively. Used by the leaderboard-rank head
-/// walk (#918) to compare scores; non-numeric / missing columns yield
-/// `None` so a row with no comparable score never shifts a rank.
 fn record_column_f64(
     rec: &crate::storage::query::unified::UnifiedRecord,
     column: &str,
@@ -72,9 +57,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// A ranking and an analytics source describe a collection as an index does
-    /// and need the rights of `CREATE INDEX`. Their parsers run before the
-    /// general one, so no other check sees these statements.
     fn authorize_description(
         &self,
         name: &str,
@@ -87,7 +69,6 @@ impl RedDBRuntime {
             name: name.to_string(),
             table: collection.to_string(),
             columns,
-            // These parsers keep every name as it was written.
             keyword_columns: Vec::new(),
             method: IndexMethod::BTree,
             unique: false,
@@ -95,11 +76,6 @@ impl RedDBRuntime {
         }))
     }
 
-    /// `CREATE RANKING <name> ON <table> (<column> [ASC|DESC]) [TOP <k>]`
-    /// — declare a Ranking capability over an ordinary table's score
-    /// column (issue #918 / ADR 0035). Persists a WAL-backed catalog
-    /// record; no new Collection model is introduced. Authorized through
-    /// the same DDL write gate as `CREATE METRIC`/`CREATE INDEX`.
     pub(crate) fn execute_create_ranking(
         &self,
         raw_query: &str,
@@ -120,9 +96,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// `SHOW RANKINGS` — project the declared Ranking capabilities back as
-    /// rows, so a declared capability is observable (the Analytics
-    /// "prefer SELECT over admin verbs" rule).
     pub(crate) fn execute_show_rankings(&self, raw_query: &str) -> RedDBResult<RuntimeQueryResult> {
         let store = self.inner.db.snapshot().store();
         let mut entries = super::ranking_descriptor_catalog::list(store.as_ref());
@@ -156,14 +129,6 @@ impl RedDBRuntime {
         Ok(result)
     }
 
-    /// `RANK OF <id> IN <name>` — exact, MVCC-correct rank of a specific
-    /// row within the capability's bounded top-K head (issue #918).
-    ///
-    /// Returns a single `rank` row when the row is visible *and* falls
-    /// inside the exact head; an empty result otherwise (not visible, or
-    /// in the approximate tail — a separate slice). The computation runs
-    /// entirely over the regular read pipeline so it inherits MVCC
-    /// visibility, RLS/policy, and tenant scope from ordinary reads.
     pub(crate) fn execute_rank_of(
         &self,
         raw_query: &str,
@@ -187,11 +152,6 @@ impl RedDBRuntime {
         Ok(result)
     }
 
-    /// `RANK RANGE <lo> TO <hi> IN <name>` — exact, MVCC-correct entries
-    /// occupying a contiguous rank range within the bounded top-K head.
-    ///
-    /// The output is in leaderboard order and includes `rank` plus the
-    /// row columns returned by the canonical exact-head SQL read.
     pub(crate) fn execute_rank_range(
         &self,
         raw_query: &str,
@@ -236,19 +196,6 @@ impl RedDBRuntime {
         Ok(result)
     }
 
-    /// Compute the exact rank of `target_id` within the descriptor's
-    /// bounded top-K head, or `None` if the row is invisible to the
-    /// querying snapshot or beyond the exact head.
-    ///
-    /// Faithful to ADR 0035: it walks the sorted index head
-    /// (`ORDER BY <col> {DESC|ASC} LIMIT k`, served by
-    /// `try_sorted_index_lookup` + the per-row MVCC visibility re-check)
-    /// and counts only rows visible to the current snapshot. Running the
-    /// head scan through `execute_query_inner` keeps it on the same
-    /// snapshot/tenant/policy frame as ordinary reads, so the rank agrees
-    /// with `ORDER BY <col> {DESC|ASC} LIMIT` under that snapshot by
-    /// construction. RANK semantics: tied scores share a rank, so the
-    /// rank is `1 + (number of strictly-better visible rows)`.
     fn compute_exact_head_rank(
         &self,
         descriptor: &super::ranking_descriptor_catalog::RankingDescriptor,
@@ -261,7 +208,6 @@ impl RedDBRuntime {
             .map(|entry| entry.rank))
     }
 
-    /// Return the exact head rows in deterministic rank order.
     fn compute_ranked_head_entries(
         &self,
         descriptor: &super::ranking_descriptor_catalog::RankingDescriptor,
@@ -269,12 +215,6 @@ impl RedDBRuntime {
         let table = &descriptor.table;
         let column = &descriptor.column;
 
-        // The exact head: top-K rows in rank order. Each row here already
-        // passed MVCC visibility *and* RLS/tenant filtering during the
-        // scan, so identifying the target *within* this result (rather
-        // than via a separate `rid` lookup, which takes the
-        // direct entity-fetch path that bypasses the RLS gate) is what
-        // makes the rank honor policy/tenant scope (criterion 5).
         let dir = if descriptor.descending { "DESC" } else { "ASC" };
         let head_sql = format!(
             "SELECT * FROM {table} ORDER BY {column} {dir}, rid ASC LIMIT {}",
@@ -305,16 +245,6 @@ impl RedDBRuntime {
         Ok((head_result.result.columns, entries))
     }
 
-    /// `APPROX RANK OF <id> IN <name>` — the *approximate tail* read
-    /// (issue #923 / ADR 0035). Serves an explicitly-approximate
-    /// percentile / rank for an entry below the exact top-K head from a
-    /// per-`(table, column)` score sketch.
-    ///
-    /// The result is always labeled approximate (`approximate = true`,
-    /// distinct from the exact `RANK OF` surface which returns only a bare
-    /// `rank`) so a caller never reads a tail estimate as an exact head
-    /// position. An invisible / non-existent row yields no row, exactly
-    /// like the exact surface.
     pub(crate) fn execute_approx_rank_of(
         &self,
         raw_query: &str,
@@ -343,30 +273,10 @@ impl RedDBRuntime {
         let mut result =
             RuntimeQueryResult::ok_records(raw_query.to_string(), columns, rows, "select");
         result.statement = "approx_rank_of";
-        // Tag as `runtime-rank` so the 30s result cache skips this read
-        // (see `should_write_result_cache`). The approximate rank is rebuilt
-        // from a live full scan on every call (criterion 4: it must track
-        // score changes); a cached entry, scoped only to the ranking name and
-        // never the underlying table, would otherwise survive inserts into
-        // that table and serve a stale rank.
         result.engine = "runtime-rank";
         Ok(result)
     }
 
-    /// Refresh the per-`(table, column)` score sketch from the rows visible
-    /// to the current snapshot and return the target's approximate rank, or
-    /// `None` if the target row is invisible to this snapshot / tenant.
-    ///
-    /// The sketch is rebuilt from the live column on each read and persisted
-    /// back to `red.config` keyed by `(table, column)` — so it is maintained
-    /// per `(collection, score column)` and stays current as scores change
-    /// (criterion 4). The scan runs through `execute_query_inner`, inheriting
-    /// the same MVCC snapshot, RLS/tenant scope, and policy as ordinary
-    /// reads. The *approximation* is the histogram bucketing in
-    /// [`super::score_sketch::ScoreSketch`], not the data freshness, so the
-    /// estimate carries the documented error band even though it is built
-    /// from a full scan in this v0 (incremental maintenance is an ADR-0035
-    /// implementation detail, left open and reversible).
     fn compute_approx_rank(
         &self,
         descriptor: &super::ranking_descriptor_catalog::RankingDescriptor,
@@ -375,8 +285,6 @@ impl RedDBRuntime {
         let table = &descriptor.table;
         let column = &descriptor.column;
 
-        // Scan the visible rows once: it both feeds the sketch and locates
-        // the target's score under the same snapshot/tenant/policy frame.
         let scan_sql = format!("SELECT * FROM {table}");
         let scan = self.execute_query_inner(&scan_sql)?;
         let records = &scan.result.records;
@@ -399,7 +307,6 @@ impl RedDBRuntime {
         }
 
         let sketch = super::score_sketch::ScoreSketch::from_scores(&scores);
-        // Persist the refreshed sketch per (table, column).
         super::ranking_descriptor_catalog::save_sketch(
             self.inner.db.snapshot().store().as_ref(),
             table,
@@ -408,7 +315,6 @@ impl RedDBRuntime {
         );
 
         let Some(target_score) = target_score else {
-            // Not visible to this snapshot/tenant ⇒ no rank (matches exact).
             return Ok(None);
         };
         Ok(sketch.approx_rank(target_score, descriptor.descending))

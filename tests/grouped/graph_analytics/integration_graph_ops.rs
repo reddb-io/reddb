@@ -1,10 +1,3 @@
-//! Integration tests for RedDB — Graph analytics, admin, catalog, health, and operational features.
-//!
-//! Covers graph neighborhood, traversal, shortest-path, components, centrality, community
-//! detection, cycle detection, clustering coefficients, catalog/admin operations, health
-//! reports, index lifecycle, checkpointing, multi-collection isolation, large batch inserts,
-//! and read-after-write consistency.
-
 use reddb::application::{
     CreateEdgeInput, CreateNodeInput, CreateRowInput, ExecuteQueryInput, GraphCentralityInput,
     GraphClusteringInput, GraphCommunitiesInput, GraphComponentsInput, GraphCyclesInput,
@@ -24,14 +17,11 @@ fn rt() -> RedDBRuntime {
     RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
 }
 
-/// A created node, carrying both the EntityId (for edge creation) and the
-/// string graph-node-id used by the graph analytics APIs.
 struct NodeHandle {
     entity_id: EntityId,
     graph_id: String,
 }
 
-/// Helper: create a named node in a collection and return its handle.
 fn make_node(uc: &EntityUseCases<'_, RedDBRuntime>, collection: &str, label: &str) -> NodeHandle {
     let out = uc
         .create_node(CreateNodeInput {
@@ -51,7 +41,6 @@ fn make_node(uc: &EntityUseCases<'_, RedDBRuntime>, collection: &str, label: &st
     }
 }
 
-/// Helper: create a directed edge between two nodes.
 fn make_edge(
     uc: &EntityUseCases<'_, RedDBRuntime>,
     collection: &str,
@@ -72,10 +61,6 @@ fn make_edge(
     .expect("create_edge should succeed");
 }
 
-// ---------------------------------------------------------------------------
-// 1. Graph Neighborhood
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_graph_neighborhood() {
     let rt = rt();
@@ -84,7 +69,6 @@ fn test_graph_neighborhood() {
 
     let col = "neighborhood_net";
 
-    // Star graph: center + 5 spokes
     let center = make_node(&entity, col, "center");
     let mut spokes = Vec::new();
     for i in 0..5 {
@@ -103,8 +87,6 @@ fn test_graph_neighborhood() {
         })
         .expect("neighborhood should succeed");
 
-    // The neighborhood may include the source node itself, so we filter it out
-    // and count only the actual neighbors.
     let neighbor_count = result
         .nodes
         .iter()
@@ -118,10 +100,6 @@ fn test_graph_neighborhood() {
     assert_eq!(result.source, center.graph_id);
 }
 
-// ---------------------------------------------------------------------------
-// 2. Graph Traversal — BFS
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_graph_traversal_bfs() {
     let rt = rt();
@@ -130,7 +108,6 @@ fn test_graph_traversal_bfs() {
 
     let col = "traversal_chain";
 
-    // Chain: A -> B -> C -> D
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -151,14 +128,12 @@ fn test_graph_traversal_bfs() {
         })
         .expect("BFS traversal should succeed");
 
-    // Should visit at least B, C, D (the source may or may not be in visits)
     let visited_ids: Vec<String> = result.visits.iter().map(|v| v.node.id.clone()).collect();
     assert!(
         visited_ids.len() >= 3,
         "BFS should visit at least B, C, D; got {visited_ids:?}"
     );
 
-    // Verify monotonically non-decreasing depth for BFS ordering
     let depths: Vec<usize> = result.visits.iter().map(|v| v.depth).collect();
     for window in depths.windows(2) {
         assert!(
@@ -168,10 +143,6 @@ fn test_graph_traversal_bfs() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 3. Graph Shortest Path
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_graph_shortest_path() {
     let rt = rt();
@@ -180,9 +151,6 @@ fn test_graph_shortest_path() {
 
     let col = "shortest_path_net";
 
-    // Weighted graph:
-    //   A --(1)--> B --(1)--> D   (short path, total 2)
-    //   A --(5)--> C --(5)--> D   (long path, total 10)
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -262,7 +230,6 @@ fn test_graph_shortest_path_bellman_ford_negative_edges() {
 
     let col = "shortest_path_bellman_ford_net";
 
-    // A -> B -> D beats A -> C -> D because B -> D carries a negative edge.
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -298,10 +265,6 @@ fn test_graph_shortest_path_bellman_ford_negative_edges() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 4. Graph Components
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_graph_components() {
     let rt = rt();
@@ -310,13 +273,11 @@ fn test_graph_components() {
 
     let col = "components_net";
 
-    // Subgraph 1: X1 <-> X2
     let x1 = make_node(&entity, col, "X1");
     let x2 = make_node(&entity, col, "X2");
     make_edge(&entity, col, "connects_to", &x1, &x2, 1.0);
     make_edge(&entity, col, "connects_to", &x2, &x1, 1.0);
 
-    // Subgraph 2: Y1 <-> Y2 <-> Y3
     let y1 = make_node(&entity, col, "Y1");
     let y2 = make_node(&entity, col, "Y2");
     let y3 = make_node(&entity, col, "Y3");
@@ -340,10 +301,6 @@ fn test_graph_components() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 5. Graph Centrality — Degree
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_graph_centrality() {
     let rt = rt();
@@ -352,7 +309,6 @@ fn test_graph_centrality() {
 
     let col = "centrality_star";
 
-    // Star graph: hub + 5 spokes (hub has highest degree)
     let hub = make_node(&entity, col, "hub");
     for i in 0..5 {
         let spoke = make_node(&entity, col, &format!("spoke_{i}"));
@@ -371,8 +327,6 @@ fn test_graph_centrality() {
         })
         .expect("degree centrality should succeed");
 
-    // The hub should appear in the results.  Degree algorithm may populate
-    // either `scores` or `degree_scores` -- check whichever is non-empty.
     if !result.degree_scores.is_empty() {
         let top = &result.degree_scores[0];
         assert_eq!(
@@ -397,10 +351,6 @@ fn test_graph_centrality() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 6. Graph Community Detection
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_graph_community() {
     let rt = rt();
@@ -409,7 +359,6 @@ fn test_graph_community() {
 
     let col = "community_net";
 
-    // Cluster A: fully connected triangle
     let a1 = make_node(&entity, col, "a1");
     let a2 = make_node(&entity, col, "a2");
     let a3 = make_node(&entity, col, "a3");
@@ -420,7 +369,6 @@ fn test_graph_community() {
     make_edge(&entity, col, "connects_to", &a1, &a3, 1.0);
     make_edge(&entity, col, "connects_to", &a3, &a1, 1.0);
 
-    // Cluster B: fully connected triangle
     let b1 = make_node(&entity, col, "b1");
     let b2 = make_node(&entity, col, "b2");
     let b3 = make_node(&entity, col, "b3");
@@ -431,7 +379,6 @@ fn test_graph_community() {
     make_edge(&entity, col, "connects_to", &b1, &b3, 1.0);
     make_edge(&entity, col, "connects_to", &b3, &b1, 1.0);
 
-    // Sparse inter-cluster bridge
     make_edge(&entity, col, "connects_to", &a3, &b1, 0.1);
 
     let result = graph
@@ -449,14 +396,7 @@ fn test_graph_community() {
         "should detect at least 1 community, got {}",
         result.count
     );
-    // With two dense clusters and a weak bridge, label propagation should
-    // ideally find 2 communities -- but the algorithm is non-deterministic,
-    // so we accept >= 1.
 }
-
-// ---------------------------------------------------------------------------
-// 7. Graph Cycle Detection
-// ---------------------------------------------------------------------------
 
 #[test]
 fn test_graph_cycles() {
@@ -466,7 +406,6 @@ fn test_graph_cycles() {
 
     let col = "cycle_net";
 
-    // Cycle: A -> B -> C -> A
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -497,7 +436,6 @@ fn test_graph_properties() {
 
     let col = "properties_net";
 
-    // Complete directed triangle with one negative edge.
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -532,10 +470,6 @@ fn test_graph_properties() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 8. Graph Clustering Coefficient
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_graph_clustering_coefficient() {
     let rt = rt();
@@ -544,7 +478,6 @@ fn test_graph_clustering_coefficient() {
 
     let col = "clustering_net";
 
-    // Fully connected triangle: A <-> B <-> C <-> A
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -564,13 +497,11 @@ fn test_graph_clustering_coefficient() {
         })
         .expect("clustering coefficient should succeed");
 
-    // A fully connected triangle should have a high global clustering coefficient.
     assert!(
         result.global >= 0.0,
         "global clustering coefficient should be non-negative, got {}",
         result.global
     );
-    // When triangles are requested, triangle_count should be present and >= 1.
     if let Some(count) = result.triangle_count {
         assert!(
             count >= 1,
@@ -579,17 +510,12 @@ fn test_graph_clustering_coefficient() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 9. Catalog — Collections
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_catalog_collections() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let catalog = &rt;
 
-    // Create entities in three different collections
     for name in &["cat_alpha", "cat_beta", "cat_gamma"] {
         entity
             .create_row(CreateRowInput {
@@ -611,17 +537,12 @@ fn test_catalog_collections() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 10. Catalog — Stats
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_catalog_stats() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let catalog = &rt;
 
-    // Insert a few entities
     for i in 0..5 {
         entity
             .create_row(CreateRowInput {
@@ -647,16 +568,11 @@ fn test_catalog_stats() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 11. Health Report
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_health_report() {
     let rt = rt();
     let native = NativeUseCases::new(&rt);
 
-    // Fresh runtime should be healthy or degraded
     let report = native.health();
     assert!(
         report.is_healthy() || matches!(report.state, HealthState::Degraded),
@@ -664,7 +580,6 @@ fn test_health_report() {
         report.state
     );
 
-    // After some operations, health should still not be unhealthy
     let entity = EntityUseCases::new(&rt);
     for i in 0..10 {
         entity
@@ -686,15 +601,8 @@ fn test_health_report() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 12. Index Lifecycle — ArtifactState transitions
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_index_lifecycle() {
-    // Verify ArtifactState transitions without touching actual indexes.
-    // The ArtifactState type models Declared -> Building -> Ready.
-
     let declared = ArtifactState::Declared;
     assert!(declared.can_rebuild(), "Declared should allow rebuilding");
     assert!(!declared.is_queryable(), "Declared should not be queryable");
@@ -710,12 +618,10 @@ fn test_index_lifecycle() {
     assert!(ready.is_queryable(), "Ready should be queryable");
     assert!(!ready.can_rebuild(), "Ready should not need rebuild");
 
-    // String round-trips
     assert_eq!(ArtifactState::Declared.to_string(), "declared");
     assert_eq!(ArtifactState::Building.to_string(), "building");
     assert_eq!(ArtifactState::Ready.to_string(), "ready");
 
-    // from_build_state conversions
     assert_eq!(
         ArtifactState::from_build_state("ready", true),
         ArtifactState::Ready
@@ -733,16 +639,11 @@ fn test_index_lifecycle() {
         ArtifactState::Failed
     );
 
-    // Failed -> can_rebuild
     assert!(
         ArtifactState::Failed.can_rebuild(),
         "Failed state should allow rebuild"
     );
 }
-
-// ---------------------------------------------------------------------------
-// 13. Checkpoint
-// ---------------------------------------------------------------------------
 
 #[test]
 fn test_checkpoint() {
@@ -750,7 +651,6 @@ fn test_checkpoint() {
     let entity = EntityUseCases::new(&rt);
     let native = NativeUseCases::new(&rt);
 
-    // Insert some data first
     for i in 0..10 {
         entity
             .create_row(CreateRowInput {
@@ -763,7 +663,6 @@ fn test_checkpoint() {
             .unwrap();
     }
 
-    // Checkpoint should not error
     let result = native.checkpoint();
     assert!(
         result.is_ok(),
@@ -772,17 +671,12 @@ fn test_checkpoint() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 14. Multiple Collections — Isolation
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_multiple_collections() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
 
-    // Create entities in 5 isolated collections
     let collections: Vec<String> = (0..5).map(|i| format!("isolation_col_{i}")).collect();
     for (idx, col) in collections.iter().enumerate() {
         for j in 0..3 {
@@ -801,7 +695,6 @@ fn test_multiple_collections() {
         }
     }
 
-    // Query each collection and verify count
     for col in &collections {
         let result = query
             .execute(ExecuteQueryInput {
@@ -816,10 +709,6 @@ fn test_multiple_collections() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// 15. Large Batch Insert
-// ---------------------------------------------------------------------------
 
 #[test]
 fn test_large_batch_insert() {
@@ -850,7 +739,6 @@ fn test_large_batch_insert() {
         stats.store.total_entities
     );
 
-    // Verify queryable
     let query = &rt;
     let result = query
         .execute(ExecuteQueryInput {
@@ -865,10 +753,6 @@ fn test_large_batch_insert() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 16. Concurrent Read-After-Write Consistency
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_concurrent_read_after_write() {
     let rt = rt();
@@ -877,7 +761,6 @@ fn test_concurrent_read_after_write() {
 
     let col = "raw_consistency";
 
-    // Insert then immediately query -- verify consistency
     for i in 0..20 {
         entity
             .create_row(CreateRowInput {
@@ -889,7 +772,6 @@ fn test_concurrent_read_after_write() {
             })
             .unwrap();
 
-        // Immediately query to verify the just-inserted row is visible
         let result = query
             .execute(ExecuteQueryInput {
                 query: format!("SELECT * FROM {col}"),

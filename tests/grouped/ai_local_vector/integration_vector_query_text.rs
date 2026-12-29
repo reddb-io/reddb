@@ -134,8 +134,6 @@ fn test_vector_search_with_reference_source_uses_stored_vector() {
     assert_eq!(text(&result.result.records[0], "red_entity_type"), "vector");
 }
 
-/// Backend returning a fixed vector for every input — the mock provider for
-/// the CDC enrichment path.
 struct FixedBackend {
     vector: Vec<f32>,
 }
@@ -150,8 +148,6 @@ fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32
     let payload = format!(
         r#"{{"name":"{name}","provider":"local","source":"sentence-transformers/all-MiniLM-L6-v2","task":"embedding","revision":"main","engine":"candle","dimensions":{dimensions},"status":"installed","pull_policy":"if_missing"}}"#
     );
-    // Model registry entries live in the config store, as production
-    // writes them; red.config is not a KV collection.
     rt.db()
         .store()
         .try_set_config_tree(
@@ -161,9 +157,6 @@ fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32
         .expect("register model entry");
 }
 
-/// Issue #1272: a row whose embed-policy enrichment is still pending is
-/// absent from `VECTOR SEARCH`, and appears once the CDC enrichment consumer
-/// attaches its vector.
 #[test]
 fn vector_search_excludes_pending_until_cdc_enrichment_attaches() {
     let _bg = backend_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -181,7 +174,6 @@ fn vector_search_excludes_pending_until_cdc_enrichment_attaches() {
     );
     exec(&rt, "INSERT INTO notes (id, body) VALUES (1, 'alpha')");
 
-    // Pending: no vector yet, so the row is not surfaced.
     let pending = rt
         .execute(ExecuteQueryInput {
             query: "VECTOR SEARCH notes SIMILAR TO [1.0, 0.0] LIMIT 5".to_string(),
