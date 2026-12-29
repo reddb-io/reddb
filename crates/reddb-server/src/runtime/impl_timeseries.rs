@@ -2389,6 +2389,8 @@ fn verified_projection(
     let _scratch = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))?;
     let mut sum = ExactSumBound::new();
     let mut points = Vec::with_capacity(manager.count());
+    let mut bounds =
+        image.map(|_| hypertable_block_cache::HypertableFenceLearner::new(&spec.time_column));
     manager
         .try_for_each_entity(usize::MAX, |entity| {
             let EntityData::Row(row) = &entity.data else {
@@ -2417,6 +2419,9 @@ fn verified_projection(
             }
             let value = row.get_field("value");
             proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
+            if let Some(bounds) = &mut bounds {
+                bounds.observe_sql_row(entity.id, ts as i64, entity.xmin, entity.xmax);
+            }
             points.push((ts, value.and_then(field_as_f64).unwrap_or_default()));
             true
         })
@@ -2468,6 +2473,25 @@ fn verified_projection(
     }
     if !remaining.is_empty() || block_idx != proof.blocks.len() || !current(&proof) {
         return None;
+    }
+    if let Some(fence) = bounds.and_then(|bounds| bounds.finish(proof.rows)) {
+        manager
+            .try_with_pinned_backing(|view| {
+                if Some(view.backing_revision()) == backing_revision
+                    && view.total_entities() == proof.rows
+                    && view.source().sealed_primary_image() == image
+                {
+                    hypertable_block_cache::store_cached_fence(
+                        &spec.name,
+                        &spec.time_column,
+                        view,
+                        fence,
+                        true,
+                    );
+                }
+                Ok(())
+            })
+            .ok()?;
     }
     let seal = image.and_then(|id| projection_seal(id, spec, &sealed_chunks, contract, &proof));
     Some((proof, seal))
@@ -2761,6 +2785,9 @@ pub(crate) mod hypertable_block_cache {
     use crate::storage::unified::ts_block_summary::TS_BLOCK_ROWS;
     use crate::storage::{EntityData, EntityId, UnifiedEntity};
     use parking_lot::Mutex;
+    use reddb_engine::storage::entity_codec::{
+        GroupAggProjectionSpec, LeafVocabCache, ProjectedRowOutcome, MAX_PROJECTED_AGG_SLOTS,
+    };
     use reddb_engine::storage::error::StoreError;
     use reddb_engine::storage::manager::PinnedBackingView;
     use reddb_engine::storage::metadata_codec::SealedTimeFilter;
@@ -3182,12 +3209,6 @@ pub(crate) mod hypertable_block_cache {
             if !self.valid {
                 return;
             }
-            if let Some(prev) = self.prev_id {
-                if entity.id <= prev {
-                    self.valid = false;
-                    return;
-                }
-            }
             let Some(ts) = extract_exact_i64_timestamp(entity, self.time_column) else {
                 self.valid = false;
                 return;
@@ -3200,13 +3221,7 @@ pub(crate) mod hypertable_block_cache {
                             && !matches!(row.get_field("body"), Some(Value::Json(_))))
                     && entity.branch_version().is_none()
                     && crate::storage::unified::SegmentManager::scan_entity_visible(None, entity);
-                if entity.xmin != 0 {
-                    let (lo, hi) = self.writers.get_or_insert((entity.xmin, entity.xmin));
-                    *lo = (*lo).min(entity.xmin);
-                    *hi = (*hi).max(entity.xmin);
-                }
             }
-            self.prev_id = Some(entity.id);
             if let EntityData::TimeSeries(point) = &entity.data {
                 if self.recent.len() == 2 * TS_BLOCK_ROWS {
                     self.recent.pop_front();
@@ -3219,9 +3234,29 @@ pub(crate) mod hypertable_block_cache {
             } else {
                 self.recent.clear();
             }
+            self.observe_time(entity.id, ts, entity.xmin);
+        }
+
+        pub(super) fn observe_sql_row(&mut self, id: EntityId, ts: i64, xmin: u64, xmax: u64) {
+            self.countable &= ts >= 0 && xmax == 0;
+            self.recent.clear();
+            self.observe_time(id, ts, xmin);
+        }
+
+        fn observe_time(&mut self, id: EntityId, ts: i64, xmin: u64) {
+            if self.prev_id.is_some_and(|prev| id <= prev) {
+                self.valid = false;
+                return;
+            }
+            self.prev_id = Some(id);
+            if self.countable && xmin != 0 {
+                let (lo, hi) = self.writers.get_or_insert((xmin, xmin));
+                *lo = (*lo).min(xmin);
+                *hi = (*hi).max(xmin);
+            }
             self.total_rows = self.total_rows.saturating_add(1);
             if self.cur_first_id.is_none() {
-                self.cur_first_id = Some(entity.id);
+                self.cur_first_id = Some(id);
                 self.cur_min_ts = ts;
                 self.cur_max_ts = ts;
             } else {
@@ -3232,7 +3267,7 @@ pub(crate) mod hypertable_block_cache {
                     self.cur_max_ts = ts;
                 }
             }
-            self.cur_last_id = entity.id;
+            self.cur_last_id = id;
             self.cur_count = self.cur_count.saturating_add(1);
             if usize::from(self.cur_count) >= TS_BLOCK_ROWS {
                 self.flush_block();
@@ -3364,16 +3399,52 @@ pub(crate) mod hypertable_block_cache {
         if let Some(existing) = lookup_cached_fence(table_name, time_column, view) {
             return Ok(Some(existing));
         }
-        let mut cursor = view.source().cursor()?;
+        use reddb_file::native_value::BorrowedGroupValue;
+
+        let mut agg_col_names = [""; MAX_PROJECTED_AGG_SLOTS];
+        agg_col_names[0] = "body";
+        let spec = GroupAggProjectionSpec {
+            group_col_name: time_column,
+            group_col_idx: None,
+            agg_col_names,
+            agg_col_indices: [None; MAX_PROJECTED_AGG_SLOTS],
+            agg_slot_count: 1,
+            compared_slots: 1,
+            exact_slots: 0,
+        };
+        let mut vocab = LeafVocabCache::default();
+        let limit = view.read_bytes_max();
+        let mut decode = view.base_record_decoder(limit);
         let mut learner = HypertableFenceLearner::new(time_column);
-        while let Some(record) = cursor.next_record(usize::MAX)? {
-            if learner.cur_count == 0 && cancelled() {
-                return Ok(None);
-            }
-            let entity = view.decode_base_record(&record, usize::MAX)?;
-            learner.observe(&entity);
-            if !learner.valid {
-                return Ok(None);
+        let handled = view
+            .source()
+            .try_visit_all_borrowed_records(limit, &mut |id, payload| {
+                if learner.cur_count == 0 && cancelled() {
+                    return Ok(false);
+                }
+                if let ProjectedRowOutcome::Projected(row) =
+                    view.project_base_record(id, &payload, limit, &spec, &mut vocab)?
+                {
+                    if let BorrowedGroupValue::Int(ts) | BorrowedGroupValue::BigInt(ts) =
+                        row.group_value
+                    {
+                        learner.observe_sql_row(id, ts, row.xmin, row.xmax);
+                        return Ok(learner.valid);
+                    }
+                }
+                learner.observe(&decode(&payload.to_owned_record(id))?);
+                Ok(learner.valid)
+            })?;
+        if !handled {
+            let mut cursor = view.source().cursor()?;
+            while let Some(record) = cursor.next_record(limit)? {
+                if learner.cur_count == 0 && cancelled() {
+                    return Ok(None);
+                }
+                learner.observe(&decode(&record)?);
+                if !learner.valid {
+                    return Ok(None);
+                }
             }
         }
         let Some(fence) = learner.finish(view.total_entities()) else {
@@ -4680,6 +4751,106 @@ mod hydration_tests {
                 "{buffer_points} {wrong_counter}: {reads}"
             );
         }
+    }
+
+    #[test]
+    fn rechecking_a_seal_also_learns_the_physical_time_blocks() {
+        use hypertable_block_cache::lookup_cached_fence;
+        use reddb_engine::storage::scan_metrics::capture;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = RedDBOptions::persistent(dir.path().join("cold.rdb"));
+        opts.bounded_disk_residency = true;
+        {
+            let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
+            rt.execute_query("CREATE HYPERTABLE cold TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+                .unwrap();
+            rt.execute_query("INSERT INTO cold (ts, value) VALUES (5,1),(2,2),(7,3),(1,4)")
+                .unwrap();
+            rt.seal_hypertable_chunks("cold").unwrap();
+            rt.checkpoint().unwrap();
+            let db = rt.db();
+            let mut seal = db.hypertables().projection_seal("cold").unwrap();
+            seal.digest[0] ^= 1;
+            db.hypertables().remember_projection_seal("cold", seal);
+            db.persist_metadata().unwrap();
+        }
+        let (rt, boot) = capture(|| RedDBRuntime::with_options(opts).unwrap());
+        assert_eq!(boot.projection_rows_checked, 4);
+        let manager = rt.db().store().get_collection("cold").unwrap();
+        let fence = manager
+            .try_with_pinned_backing(|view| {
+                Ok(lookup_cached_fence("cold", "ts", view).expect("already learned on reopen"))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(fence.total_rows, 4);
+        assert_eq!((fence.blocks[0].min_ts, fence.blocks[0].max_ts), (1, 7));
+    }
+
+    #[test]
+    fn cold_topk_matches_a_full_decode_and_never_caches_a_cancelled_scan() {
+        use hypertable_block_cache::{
+            get_or_build_fence_for_topk, lookup_cached_fence, HypertableFenceLearner,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = RedDBOptions::persistent(dir.path().join("exact.rdb"));
+        opts.bounded_disk_residency = true;
+        let rt = RedDBRuntime::with_options(opts).unwrap();
+        rt.execute_query("CREATE HYPERTABLE exact_ns TIME_COLUMN ts_ns CHUNK_INTERVAL '1h'")
+            .unwrap();
+        let base = 1_799_944_463_820_000_000i64;
+        for start in (0..1025).step_by(205) {
+            let rows = (start..start + 205)
+                .map(|i| {
+                    let ts = base + if i == 1024 { 1 } else { i };
+                    format!("({ts}, {i})")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!(
+                "INSERT INTO exact_ns (ts_ns, value) VALUES {rows}"
+            ))
+            .unwrap();
+        }
+        rt.checkpoint().unwrap();
+        let manager = rt.db().store().get_collection("exact_ns").unwrap();
+        manager
+            .try_with_pinned_backing(|view| {
+                let mut calls = 0;
+                let cancelled = get_or_build_fence_for_topk("exact_ns", "ts_ns", view, || {
+                    calls += 1;
+                    calls == 2
+                })?;
+                assert!(cancelled.is_none());
+                assert_eq!(calls, 2);
+                assert!(lookup_cached_fence("exact_ns", "ts_ns", view).is_none());
+                let actual =
+                    get_or_build_fence_for_topk("exact_ns", "ts_ns", view, || false)?.unwrap();
+                let mut expected = HypertableFenceLearner::new("ts_ns");
+                let mut cursor = view.source().cursor()?;
+                while let Some(record) = cursor.next_record(usize::MAX)? {
+                    expected.observe(&view.decode_base_record(&record, usize::MAX)?);
+                }
+                let expected = expected.finish(1025).unwrap();
+                assert_eq!(actual.blocks, expected.blocks);
+                assert_eq!(
+                    actual.covers_count(1025, None),
+                    expected.covers_count(1025, None)
+                );
+                Ok(())
+            })
+            .unwrap()
+            .expect("disk backing");
+        let sql = format!("SELECT value FROM exact_ns WHERE ts_ns >= {} AND ts_ns < {} ORDER BY ts_ns DESC LIMIT 10", base+1, base+2);
+        let result = rt.execute_query(&sql).unwrap().result;
+        let mut ids = result
+            .records
+            .iter()
+            .map(|row| field_as_u64(row.get("value").unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 1024]);
     }
 
     /// B-588: a seal of an older version has no value types. The start and the
