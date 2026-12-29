@@ -927,6 +927,10 @@ struct DocumentInputRow<'a> {
 }
 
 impl Row for DocumentInputRow<'_> {
+    fn document_source(&self) -> Option<super::runtime::field_resolution::DocumentSource<'_>> {
+        Some(self.source)
+    }
+
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.row
             .get(field)
@@ -1009,6 +1013,13 @@ fn eval_function(
         .iter()
         .map(|a| evaluate_with_literal_decoder(a, inputs, decode_literal))
         .collect::<Result<Vec<_>, _>>()?;
+    if matches!(sql_name.as_str(), "JSON_TYPEOF" | "JSONB_TYPEOF") {
+        if let Some(kind) =
+            super::runtime::sql_json::document_scalar_type(row.document_source(), args, &arg_values)
+        {
+            return Ok(kind);
+        }
+    }
     if sql_name == "JSON_TYPEOF" || reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
         return super::runtime::sql_json::evaluate(&sql_name, &arg_values).ok_or_else(|| {
             EvalError::UnknownFunction {

@@ -17,50 +17,96 @@ pub(in crate::query) fn takes_document_input(name: &str) -> bool {
     )
 }
 
+fn body_path<'a>(
+    context: super::field_resolution::DocumentSource<'_>,
+    field: &'a reddb_rql::ast::FieldRef,
+) -> Option<&'a str> {
+    use super::field_resolution::runtime_table_context_matches;
+    let reddb_rql::ast::FieldRef::TableColumn { table, column } = field else {
+        return None;
+    };
+    let source = context.record;
+    if !table.is_empty() && source.contains_column(&format!("{table}.{column}")) {
+        return None;
+    }
+    if table.is_empty()
+        || runtime_table_context_matches(table, context.table_name, context.table_alias)
+        || (context.table_name.is_none()
+            && context.table_alias.is_none()
+            && source.contains_column(column))
+    {
+        if column == "body" {
+            return Some("");
+        }
+        if source.contains_column(column) {
+            return None;
+        }
+        return column.strip_prefix("body.");
+    }
+    (table == "body").then_some(column.as_str())
+}
+
+pub(in crate::query) fn document_scalar_type(
+    context: Option<super::field_resolution::DocumentSource<'_>>,
+    args: &[reddb_rql::ast::Expr],
+    values: &[Value],
+) -> Option<Value> {
+    use super::field_resolution::{
+        parse_runtime_document_path, resolve_runtime_document_path_from_value,
+    };
+    let ([reddb_rql::ast::Expr::Column { field, .. }], [value]) = (args, values) else {
+        return None;
+    };
+    let context = context?;
+    let path = body_path(context, field)?;
+    let body = context.record.get("body")?;
+    if path.is_empty() || !matches!(body, Value::Json(_)) {
+        return None;
+    }
+    let kind = match value {
+        Value::Boolean(_) => "boolean",
+        Value::Integer(_)
+        | Value::BigInt(_)
+        | Value::UnsignedInteger(_)
+        | Value::Float(_)
+        | Value::Decimal(_)
+        | Value::DecimalText(_) => "number",
+        Value::Text(_) => "string",
+        Value::Null => {
+            let path = parse_runtime_document_path(path);
+            if !matches!(
+                resolve_runtime_document_path_from_value(body, &path),
+                Some(Value::Null)
+            ) {
+                return None;
+            }
+            "null"
+        }
+        _ => return None,
+    };
+    Some(Value::text(kind))
+}
+
 pub(in crate::query) fn document_input(
     context: super::field_resolution::DocumentSource<'_>,
     field: &reddb_rql::ast::FieldRef,
     mut value: Value,
 ) -> Value {
-    use super::field_resolution::runtime_table_context_matches;
-    use reddb_rql::ast::FieldRef;
     let source = context.record;
     let numbers = source.document_numbers();
-    let FieldRef::TableColumn { table, column } = field else {
-        return value;
-    };
     if numbers.is_empty() {
         return value;
     }
-    if !table.is_empty() && source.contains_column(&format!("{table}.{column}")) {
+    let Some(key) = body_path(context, field) else {
         return value;
-    }
-    let qualified = table.is_empty()
-        || runtime_table_context_matches(table, context.table_name, context.table_alias);
-    let direct = qualified
-        || (context.table_name.is_none()
-            && context.table_alias.is_none()
-            && source.contains_column(column));
-    if direct && column == "body" && source.get("body") != Some(&value) {
+    };
+    if key.is_empty() && source.get("body") != Some(&value) {
         return value;
     }
     let Value::Json(bytes) = &mut value else {
         return value;
     };
-    if !direct || column != "body" {
-        let key = if direct {
-            let Some(key) = column.strip_prefix("body.") else {
-                return value;
-            };
-            if source.contains_column(column) {
-                return value;
-            }
-            key
-        } else if table == "body" {
-            column.as_str()
-        } else {
-            return value;
-        };
+    if !key.is_empty() {
         if key.contains(['.', '[']) {
             return value;
         }

@@ -288,6 +288,13 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                         .unwrap_or(Value::Null),
                 );
             }
+            if matches!(upper.as_str(), "JSON_TYPEOF" | "JSONB_TYPEOF") {
+                if let Some(kind) =
+                    super::sql_json::document_scalar_type(host.document_source(), args, &values)
+                {
+                    return Ok(Some(kind));
+                }
+            }
             let types: Vec<_> = values.iter().map(Value::data_type).collect();
             // Before the call, because some of these change something.
             if reddb_rql::known_functions::has_wrong_argument(&upper, &types) {

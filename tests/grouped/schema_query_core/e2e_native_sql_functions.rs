@@ -1015,6 +1015,117 @@ fn json_types_and_builders_distinguish_qualified_numbers_from_tag_objects() {
 }
 
 #[test]
+fn document_type_filters_preserve_json_scalars_and_distinguish_missing_fields() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    for (i, value) in [
+        "1",
+        "18446744073709551615",
+        "1.5",
+        "false",
+        r#""1""#,
+        r#""hello""#,
+        "null",
+        r#"{"$decimal":"18446744073709551615"}"#,
+        "[]",
+    ]
+    .iter()
+    .enumerate()
+    {
+        exec(
+            &rt,
+            &format!(
+                r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{},"docs":0,"n":{value}}})"#,
+                i + 1
+            ),
+        );
+    }
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"id":10,"docs":0})"#,
+    );
+    for name in ["JSONB_TYPEOF", "JSON_TYPEOF"] {
+        let result = exec(
+            &rt,
+            &format!("SELECT {name}(body.n) AS value FROM docs ORDER BY id"),
+        );
+        let kinds: Vec<_> = result
+            .result
+            .records
+            .iter()
+            .map(|row| row.get("value").and_then(Value::as_text))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                Some("number"),
+                Some("number"),
+                Some("number"),
+                Some("boolean"),
+                Some("string"),
+                Some("string"),
+                Some("null"),
+                Some("object"),
+                Some("array"),
+                None
+            ]
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                &format!("SELECT id AS value FROM docs WHERE {name}(docs.body.n) IS NULL")
+            ),
+            Value::Integer(10)
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                &format!("SELECT id AS value FROM docs WHERE {name}(body.n) = 'null'")
+            ),
+            Value::Integer(7)
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                &format!("SELECT JSON_BUILD_ARRAY({name}(body.n)) AS value FROM docs WHERE id = 5")
+            ),
+            Value::Json(br#"["string"]"#.to_vec())
+        );
+    }
+    assert_eq!(
+        exec(
+            &rt,
+            "UPDATE docs SET id = 11 WHERE JSON_TYPEOF(body.n) = 'boolean'"
+        )
+        .affected_rows,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &rt,
+            "SELECT id AS value FROM docs WHERE JSONB_TYPEOF(body.n)='boolean'"
+        ),
+        Value::Integer(11)
+    );
+    assert_eq!(
+        exec(
+            &rt,
+            "DELETE FROM docs WHERE JSONB_TYPEOF(docs.body.n) = 'number'"
+        )
+        .affected_rows,
+        3
+    );
+    let remaining = exec(&rt, "SELECT id FROM docs ORDER BY id");
+    let ids: Vec<_> = remaining
+        .result
+        .records
+        .iter()
+        .map(|row| row.get("id").cloned().unwrap())
+        .collect();
+    assert_eq!(ids, [5, 6, 7, 8, 9, 10, 11].map(Value::Integer));
+}
+
+#[test]
 fn every_catalog_function_has_a_public_sql_contract() {
     let catalog = FUNCTION_CATALOG
         .iter()
