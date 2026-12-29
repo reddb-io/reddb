@@ -226,6 +226,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {contents: read, actions: read}
     outputs:
+      native_trial: >-
+        ${{ github.repository == 'reddb-io/reddb' && github.event_name == 'workflow_dispatch' &&
+            github.ref == 'refs/heads/main' && inputs.build_only && inputs.channel == 'stable' &&
+            inputs.version == '' && vars.RELEASE_WORKERS == 'native-qualify' && 'true' || 'false' }}
       archives: ${{ steps.promote.outputs.archives }}
       should_skip: ${{ steps.plan.outputs.should_skip }}
       release_channel: ${{ steps.plan.outputs.release_channel }}
@@ -379,7 +383,7 @@ jobs:
     name: Record native release artifacts for v${{ needs.plan.outputs.package_version }}
     needs: [plan, platforms, build, build-static, build-addon, verify-native-sdk]
     if: |-
-      ${{ inputs.build_only && !cancelled() && needs.plan.result == 'success' &&
+      ${{ inputs.build_only && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.native_trial == 'false' &&
           needs.build.result == 'success' && needs.build-addon.result == 'success' &&
           needs.verify-native-sdk.result == 'success' &&
           (needs.platforms.outputs.enabled_static != 'true' || needs.build-static.result == 'success') }}
@@ -403,7 +407,9 @@ jobs:
       - platforms
     if: |-
       ${{ !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_build == 'true')) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ needs.plan.outputs.native_trial == 'true' && matrix.target == 'x86_64-unknown-linux-gnu' &&
+          'reddb-release-linux-x64' || matrix.os }}
     permissions: {contents: read, actions: read}
     timeout-minutes: 90
     continue-on-error: ${{ matrix.optional == true && needs.plan.outputs.archives == '' }}
@@ -412,8 +418,22 @@ jobs:
       matrix: ${{ fromJSON(needs.platforms.outputs.matrix_native) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        if: runner.environment == 'self-hosted'
+        with:
+          node-version: '22'
+      - name: Prepare native build tools on the organization runner
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends cmake wget python-is-python3
+          cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max
 
-      - name: Record standard runner capacity
+      - name: Record build runner capacity
         shell: bash
         run: |
           node <<'JS'
@@ -458,7 +478,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: needs.plan.outputs.archives == ''
         with:
-          shared-key: release-${{ runner.os }}-${{ matrix.target }}
+          shared-key: release-${{ runner.os }}-${{ matrix.target }}${{ runner.environment == 'self-hosted' && '-trial' || '' }}
           cache-on-failure: "true"
           workspaces: |
             . -> target
@@ -471,6 +491,11 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
           set -euo pipefail
+          if [[ "${{ needs.plan.outputs.native_trial }}" == "true" && "${{ matrix.target }}" == "x86_64-pc-windows-msvc" ]]; then
+            cargo build --locked --release --target ${{ matrix.target }} -p reddb-io-ffi -p reddb-io
+            cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
+            exit 0
+          fi
           cargo build --locked --release --target ${{ matrix.target }} -p reddb-io-ffi
           cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
 
@@ -596,7 +621,6 @@ jobs:
             certutil -hashfile "${PACKAGE}.tar.gz" SHA256 > "${PACKAGE}.tar.gz.sha256"
 
       - name: Smoke test
-        if: matrix.smoke != false
         shell: bash
         run: |
           EXT=""; [[ "${{ matrix.target }}" == *windows* ]] && EXT=".exe"

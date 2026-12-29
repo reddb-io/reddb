@@ -407,12 +407,13 @@ test("local DR drill uses the current shell and public make target", () => {
   assert.match(script, /issue #116/);
 });
 
-test("changesets checkout uses the default token before release PAT handoff", () => {
+test("changesets checkout leaves no credentials before release PAT handoff", () => {
   const workflow = read(".github/workflows/changesets.yml");
   const checkoutStep = workflow.match(new RegExp(`- uses: actions/checkout@(?:v\\d+|[0-9a-f]{40} # v\\d+)[\\s\\S]*?(?=\\n\\n      - uses: pnpm/action-setup@(?:v[\\d.]+|[0-9a-f]{40} # v[\\d.]+))`))?.[0] ?? "";
 
   assert.match(checkoutStep, /fetch-depth: 0/);
-  assert.match(checkoutStep, /token: \$\{\{ github\.token \}\}/);
+  assert.match(checkoutStep, /^\s*persist-credentials: false$/m);
+  assert.doesNotMatch(checkoutStep, /^\s*token:/m);
   assert.match(workflow, /GITHUB_TOKEN: \$\{\{ secrets\.RELEASE_PAT \|\| secrets\.GITHUB_TOKEN \}\}/);
 });
 
