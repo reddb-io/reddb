@@ -1507,6 +1507,25 @@ fn append_order_by_columns(cols: &mut Vec<String>, query: &TableQuery) -> bool {
     cols.len() > original_len
 }
 
+// A literal "*" or dotted name can be mistaken for a projection operator.
+// Legacy fields can read a different column on rows predating ADD COLUMN
+// (e.g. red_kind falls back to kind), and vector metadata lives off-row.
+fn filtered_projection_needs_full_row(
+    contract: &crate::physical::CollectionContract,
+    filter: &Filter,
+    table: &str,
+) -> bool {
+    super::helpers::filters_metadata(filter, table)
+        || contract.declared_columns.iter().any(|column| {
+            column.name == "*"
+                || column.name.contains('.')
+                || reddb_engine::query::runtime::field_resolution::legacy_runtime_system_alias(
+                    &column.name,
+                )
+                .is_some()
+        })
+}
+
 fn filtered_source_columns(
     db: &RedDB,
     query: &TableQuery,
@@ -1544,15 +1563,7 @@ fn filtered_source_columns(
         return Vec::new();
     };
     if contract.declared_model != crate::catalog::CollectionModel::TABLE
-        || super::helpers::filters_metadata(filter, table)
-        || contract.declared_columns.iter().any(|column| {
-            column.name == "*"
-                || column.name.contains('.')
-                || reddb_engine::query::runtime::field_resolution::legacy_runtime_system_alias(
-                    &column.name,
-                )
-                .is_some()
-        })
+        || filtered_projection_needs_full_row(&contract, filter, table)
     {
         return Vec::new();
     }
@@ -1758,8 +1769,19 @@ pub(crate) fn table_query_requires_runtime_projection(
     {
         return true;
     }
-    if effective_filter.is_none() || !effective_projections.iter().any(projection_has_alias) {
+    let Some(filter) = effective_filter else {
         return false;
+    };
+    if !effective_projections.iter().any(projection_has_alias) {
+        return false;
+    }
+    // The alias shortcuts project before sorting and cannot recover implicit
+    // inputs afterwards. Keep the same guard as the canonical filtered scan.
+    if db
+        .collection_contract_arc(&query.table)
+        .is_some_and(|contract| filtered_projection_needs_full_row(&contract, filter, &query.table))
+    {
+        return true;
     }
     // `SESSIONIZE` runs after table execution and reads source column names.
     if query.sessionize.is_some() {
@@ -6479,6 +6501,7 @@ mod tests {
         }
         for (sql, expected) in [
             ("SELECT seq AS n FROM evolving WHERE seq > 0 ORDER BY red_kind LIMIT 1", 2),
+            ("SELECT e.seq AS n FROM evolving AS e WHERE e.seq > 0 ORDER BY e.red_kind LIMIT 1", 2),
             (r#"SELECT id AS n FROM named_star WHERE "*" = 7"#, 1),
             ("SELECT id AS n FROM typed_items WHERE metadata IS NULL ORDER BY id", 2),
             ("SELECT seq AS n FROM invoices WHERE segment = 2 ORDER BY score DESC LIMIT 1 OFFSET 1", 4),
