@@ -1265,6 +1265,58 @@ fn document_assignments_keep_json_strings_distinct_from_sql_text_columns() {
         scalar(&rt, "SELECT label AS value FROM plain"),
         Value::text("array")
     );
+    let sql = "SELECT body.body, body.n, JSON_BUILD_ARRAY(JSONB_TYPEOF(body.n), \
+               JSONB_EXTRACT_PATH_TEXT(body.n,'0'), JSON_ARRAY_LENGTH(body.n)) AS value \
+               FROM plain AS body";
+    assert_eq!(
+        scalar(&rt, sql),
+        Value::Json(br#"["array","1",1]"#.to_vec())
+    );
+}
+
+#[test]
+fn document_json_functions_do_not_substitute_row_metadata_for_missing_fields() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    for doc in [
+        r#"{"id":1,"label":"old","items":[1]}"#,
+        r#"{"id":2,"label":"old","items":[1],"kind":"real"}"#,
+        r#"{"id":3,"label":"old","items":[1],"kind":null}"#,
+    ] {
+        exec(&rt, &format!("INSERT INTO docs DOCUMENT VALUES ({doc})"));
+    }
+    let update = "UPDATE docs SET label = CASE WHEN JSONB_TYPEOF(body.kind) = 'string' \
+                  THEN 'changed' ELSE label END";
+    assert_eq!(exec(&rt, update).affected_rows, 3);
+    for (id, label, projected) in [
+        (1, "old", "[null,1]"),
+        (2, "changed", r#"["string",1]"#),
+        (3, "old", r#"["null",1]"#),
+    ] {
+        let sql = format!("SELECT label AS value FROM docs WHERE id = {id}");
+        assert_eq!(scalar(&rt, &sql), Value::text(label), "{sql}");
+        let sql = format!(
+            "SELECT id, body, JSON_BUILD_ARRAY(JSONB_TYPEOF(body.kind), \
+                           JSON_ARRAY_LENGTH(body.items)) AS value FROM docs WHERE id = {id}"
+        );
+        assert_eq!(
+            scalar(&rt, &sql),
+            Value::Json(projected.as_bytes().to_vec()),
+            "{sql}"
+        );
+    }
+    let update = "UPDATE docs SET label = JSON_TYPEOF(COALESCE(docs.body.kind, '[1]'))";
+    assert_eq!(exec(&rt, update).affected_rows, 3);
+    for (id, kind) in [(1, "array"), (2, "string"), (3, "array")] {
+        let sql = format!("SELECT label AS value FROM docs WHERE id = {id}");
+        assert_eq!(scalar(&rt, &sql), Value::text(kind), "{sql}");
+    }
+    let delete = "DELETE FROM docs WHERE JSONB_TYPEOF(body.kind) = 'string'";
+    assert_eq!(exec(&rt, delete).affected_rows, 1);
+    for id in [1, 3] {
+        let sql = format!("SELECT id AS value FROM docs WHERE id = {id}");
+        assert_eq!(scalar(&rt, &sql), Value::Integer(id), "{sql}");
+    }
 }
 
 #[test]
