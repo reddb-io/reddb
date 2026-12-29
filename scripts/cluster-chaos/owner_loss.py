@@ -198,13 +198,15 @@ class Cluster:
         self.journal.event("start", node=n, mode=role, pid=self.children[n].pid)
 
     def stop(self, n, *, require_alive=False):
-        child = self.children.pop(n, None)
+        child = self.children.get(n)
         if require_alive:
             require(child is not None and child.poll() is None, "process exited before fault", n)
         if child is not None:
             if child.poll() is None:
                 child.kill()
-            self.journal.event("stop", node=n, exit=child.wait(timeout=10))
+            code = child.wait(timeout=40)
+            del self.children[n]
+            self.journal.event("stop", node=n, exit=code)
 
     def request(self, n, path, sql=None):
         require(self.children[n].poll() is None, "process exited", n, self.root)
