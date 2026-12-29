@@ -2671,6 +2671,7 @@ pub(crate) enum MutationTestPhase {
     UndoIndexRemoved,
     UndoVersionRemoved,
     DeleteVisibilityCommitted,
+    CounterKeyContended,
     IndexTopologyPublishing,
     IndexTopologyDropping,
 }
