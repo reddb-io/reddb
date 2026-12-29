@@ -26,6 +26,12 @@ thread_local! {
 /// 16 bytes each. A single block may have more.
 const TIME_BLOCK_BUFFER_POINTS: usize = 1 << 20;
 
+#[derive(Clone, Copy)]
+pub(super) enum ProjectionRefresh {
+    Reopen,
+    Checkpoint,
+}
+
 #[cfg(test)]
 pub(super) fn revalidate_sealed_projections_calls_for_test() -> u64 {
     REVALIDATE_SEALED_PROJECTIONS_CALLS.with(std::cell::Cell::get)
@@ -585,7 +591,7 @@ impl RedDBRuntime {
     /// A checkpoint can replace the resident segments with an immutable
     /// backing. At boot the WAL can have changed rows since the block was
     /// written. Neither page locations nor row counts alone prove equivalence.
-    pub(super) fn revalidate_sealed_projections(&self) -> bool {
+    pub(super) fn revalidate_sealed_projections(&self, phase: ProjectionRefresh) -> bool {
         #[cfg(test)]
         REVALIDATE_SEALED_PROJECTIONS_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         let mut changed = false;
@@ -630,7 +636,7 @@ impl RedDBRuntime {
                 continue;
             }
             if let Some((proof, seal)) =
-                verified_projection(self, registry, &spec, &chunks, &manager, &contract)
+                verified_projection(self, registry, &spec, &chunks, &manager, &contract, phase)
             {
                 if let Some(seal) = seal {
                     registry.remember_projection_seal(name, seal);
@@ -2318,6 +2324,7 @@ fn verified_projection(
     chunks: &[crate::storage::timeseries::ChunkMeta],
     manager: &Arc<crate::storage::unified::SegmentManager>,
     contract: &crate::physical::CollectionContract,
+    phase: ProjectionRefresh,
 ) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
     let backing_revision = manager.has_backing().then(|| manager.backing_revision());
     let pin = if backing_revision.is_some() {
@@ -2382,11 +2389,16 @@ fn verified_projection(
         proof.writer_range = None;
         proof.sum_exact = true;
     }
-    // Only a miss needs scratch for the source pairs, chunk and codec buffers.
+    let Some(_scratch) = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))
+    else {
+        if let (ProjectionRefresh::Reopen, Some(image)) = (phase, image) {
+            hypertable_block_cache::recover_time_bounds(runtime, spec, manager, &proof, image);
+        }
+        return None;
+    };
     #[cfg(test)]
     VERIFIED_PROJECTION_FULL_SCANS.with(|c| c.set(c.get().saturating_add(1)));
     hypertable_block_cache::note_projection_rebuild();
-    let _scratch = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))?;
     let mut sum = ExactSumBound::new();
     let mut points = Vec::with_capacity(manager.count());
     let mut bounds =
@@ -2826,6 +2838,7 @@ pub(crate) mod hypertable_block_cache {
     #[derive(Debug)]
     pub(crate) struct HypertableBlockFence {
         pub blocks: Vec<PhysicalTimeBlock>,
+        _reservation: Option<crate::runtime::memory_admission::QueryBufferReservation>,
         pub total_rows: u64,
         recent: Vec<SampleLocation>,
         countable: bool,
@@ -3323,6 +3336,7 @@ pub(crate) mod hypertable_block_cache {
             }
             Some(HypertableBlockFence {
                 blocks: self.blocks,
+                _reservation: None,
                 total_rows: self.total_rows,
                 recent: self.recent.into(),
                 countable: self.countable,
@@ -3401,23 +3415,69 @@ pub(crate) mod hypertable_block_cache {
         cache.push(CachedFenceEntry { key, fence });
     }
 
+    pub(super) fn recover_time_bounds(
+        runtime: &crate::RedDBRuntime,
+        spec: &HypertableSpec,
+        manager: &crate::storage::unified::SegmentManager,
+        proof: &super::SqlProjection,
+        image: (u32, [u8; 32]),
+    ) {
+        let Ok(rows) = usize::try_from(proof.rows) else {
+            return;
+        };
+        let blocks = rows.div_ceil(TS_BLOCK_ROWS);
+        let bytes = blocks.saturating_mul(std::mem::size_of::<PhysicalTimeBlock>());
+        let Some(reservation) = runtime.try_reserve_query_buffer(bytes) else {
+            return;
+        };
+        let _ = manager.try_with_pinned_backing(|view| {
+            if Some(view.backing_revision()) != proof.backing_revision
+                || view.total_entities() != proof.rows
+                || view.source().sealed_primary_image() != Some(image)
+                || lookup_cached_fence(&spec.name, &spec.time_column, view).is_some()
+            {
+                return Ok(());
+            }
+            let mut learner = HypertableFenceLearner::new(&spec.time_column);
+            if learner.blocks.try_reserve_exact(blocks).is_err() {
+                return Ok(());
+            }
+            if let Some(mut fence) = read_fence(view, learner, || false)? {
+                fence._reservation = Some(reservation);
+                cache_verified_fence(&spec.name, &spec.time_column, view, fence);
+                note_projection_rebuild();
+            }
+            Ok(())
+        });
+    }
+
     /// Lazily build a [`HypertableBlockFence`] from an immutable pinned backing
     /// base tree (zero eager write tax; called on cache miss for Top-K).
     pub(crate) fn get_or_build_fence_for_topk(
         table_name: &str,
         time_column: &str,
         view: &PinnedBackingView<'_>,
-        mut cancelled: impl FnMut() -> bool,
+        cancelled: impl FnMut() -> bool,
     ) -> Result<Option<Arc<HypertableBlockFence>>, StoreError> {
         if let Some(existing) = lookup_cached_fence(table_name, time_column, view) {
             return Ok(Some(existing));
         }
+        let learner = HypertableFenceLearner::new(time_column);
+        Ok(read_fence(view, learner, cancelled)?
+            .map(|fence| store_cached_fence(table_name, time_column, view, fence, false)))
+    }
+
+    fn read_fence(
+        view: &PinnedBackingView<'_>,
+        mut learner: HypertableFenceLearner<'_>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<HypertableBlockFence>, StoreError> {
         use reddb_file::native_value::BorrowedGroupValue;
 
         let mut agg_col_names = [""; MAX_PROJECTED_AGG_SLOTS];
         agg_col_names[0] = "body";
         let spec = GroupAggProjectionSpec {
-            group_col_name: time_column,
+            group_col_name: learner.time_column,
             group_col_idx: None,
             agg_col_names,
             agg_col_indices: [None; MAX_PROJECTED_AGG_SLOTS],
@@ -3428,13 +3488,16 @@ pub(crate) mod hypertable_block_cache {
         let mut vocab = LeafVocabCache::default();
         let limit = view.read_bytes_max();
         let mut decode = view.base_record_decoder(limit);
-        let mut learner = HypertableFenceLearner::new(time_column);
         let mut cursor = view.source().cursor()?;
         loop {
             if learner.cur_count == 0 && cancelled() {
                 return Ok(None);
             }
             let visited = cursor.visit_next_record_payload(limit, &mut |id, payload| {
+                if learner.total_rows >= view.total_entities() {
+                    learner.valid = false;
+                    return Ok(());
+                }
                 if let ProjectedRowOutcome::Projected(row) =
                     view.project_base_record(id, &payload, limit, &spec, &mut vocab)?
                 {
@@ -3455,16 +3518,7 @@ pub(crate) mod hypertable_block_cache {
                 return Ok(None);
             }
         }
-        let Some(fence) = learner.finish(view.total_entities()) else {
-            return Ok(None);
-        };
-        Ok(Some(store_cached_fence(
-            table_name,
-            time_column,
-            view,
-            fence,
-            false,
-        )))
+        Ok(learner.finish(view.total_entities()))
     }
 
     /// Coalesced physical ID ranges selected by a time window `[low_ts, high_ts]`.
@@ -4825,6 +4879,93 @@ mod hydration_tests {
     }
 
     #[test]
+    fn low_memory_reopen_learns_only_time_bounds_without_sealing_unverified_data() {
+        use hypertable_block_cache::lookup_cached_fence;
+        use reddb_engine::storage::scan_metrics::capture;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = RedDBOptions::persistent(dir.path().join("bounded-window.rdb"))
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+        let name = "bounded_history";
+        let _original = {
+            let rt = RedDBRuntime::with_options(opts.clone()).expect("create database");
+            rt.execute_query(
+                "CREATE HYPERTABLE bounded_history TIME_COLUMN ts CHUNK_INTERVAL '1h'",
+            )
+            .expect("create hypertable");
+            for start in (0..4096).step_by(256) {
+                let values = (start..start + 256)
+                    .map(|id| {
+                        let ts = if id == 1 { 2046 } else { id / 2 };
+                        format!("({ts}, {}, {id})", id % 2)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO bounded_history (ts, park, value) VALUES {values}"
+                ))
+                .expect("insert history");
+            }
+            rt.seal_hypertable_chunks(name).expect("seal");
+            rt.checkpoint().expect("checkpoint");
+            rt.db()
+                .store()
+                .get_collection(name)
+                .expect("table")
+                .backing_source()
+        };
+        let rt = RedDBRuntime::with_options(opts.with_memory_budget(768 << 20)).expect("reopen");
+        let db = rt.db();
+        let registry = db.hypertables();
+        let manager = db.store().get_collection(name).expect("table");
+        let spec = registry.get(name).expect("spec");
+        let contract = db.collection_contract_arc(name).expect("contract");
+        let chunks = registry.show_chunks(name);
+        let mut stale = registry.projection_seal(name).expect("saved seal");
+        stale.digest[0] ^= 1;
+        registry.remember_projection_seal(name, stale);
+        let cached = || {
+            manager
+                .try_with_pinned_backing(|view| Ok(lookup_cached_fence(name, "ts", view)))
+                .expect("inspect backing")
+                .expect("paged table")
+        };
+        assert!(cached().is_none());
+        rt.refresh_memory_accounting();
+        let free =
+            rt.memory_budget().resolved_bytes - rt.memory_accounting().admission_committed_bytes();
+        let pressure = rt
+            .try_reserve_query_buffer((free - 128 * 1024) as usize)
+            .expect("leave room for bounds");
+        assert!(rt.try_reserve_query_buffer(manager.count() * 128).is_none());
+        let verify =
+            |phase| verified_projection(&rt, registry, &spec, &chunks, &manager, &contract, phase);
+        assert!(verify(ProjectionRefresh::Checkpoint).is_none());
+        assert!(cached().is_none());
+        let (projection, scan) = capture(|| verify(ProjectionRefresh::Reopen));
+        assert!(projection.is_none());
+        assert_eq!(scan.projection_rows_checked, 0);
+        assert_eq!(registry.projection_seal(name), Some(stale));
+        let fence = cached().expect("bounds learned before the first query");
+        assert_eq!(fence.total_rows, 4096);
+        assert_eq!(fence.blocks.len(), 16);
+        assert_eq!(fence.blocks[0].max_ts, 2046);
+        drop(pressure);
+        let rows = rt.execute_query(
+            "SELECT * FROM bounded_history WHERE ts >= 2045 AND park = 1 AND ts < 2047 ORDER BY ts DESC LIMIT 64",
+        ).expect("first filtered window").result.records;
+        let ids = rows
+            .iter()
+            .map(|row| field_as_u64(row.get("value").expect("value")).expect("integer"))
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[2], 4091);
+        assert!(ids[..2].contains(&1) && ids[..2].contains(&4093));
+        assert!(Arc::ptr_eq(&fence, &cached().expect("still cached")));
+    }
+
+    #[test]
     fn revalidation_rejects_a_backing_with_an_unreported_tail() {
         use crate::storage::unified::SegmentManager;
         use hypertable_block_cache::{get_or_build_fence_for_topk, lookup_cached_fence};
@@ -4880,8 +5021,17 @@ mod hydration_tests {
             .unwrap()
             .unwrap();
         assert_eq!(expected, [Value::Integer(42)]);
-        let (projection, scan) =
-            capture(|| verified_projection(&rt, registry, &spec, &chunks, &short, &contract));
+        let (projection, scan) = capture(|| {
+            verified_projection(
+                &rt,
+                registry,
+                &spec,
+                &chunks,
+                &short,
+                &contract,
+                ProjectionRefresh::Reopen,
+            )
+        });
         assert_eq!(scan.projection_rows_checked, 4);
         short
             .try_with_pinned_backing(|view| {
