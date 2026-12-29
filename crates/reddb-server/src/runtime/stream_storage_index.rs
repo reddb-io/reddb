@@ -24,7 +24,70 @@ use reddb_types::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Canonical 7-column alphabetical schema for durable stream events appended via
+/// `STREAM APPEND`, RedWire `StreamAppend`, or CDC `TARGET STREAM`.
+///
+/// Alphabetical order matches `entity_codec.rs`'s zero-allocation stack-sorted
+/// `<= 16` column fast path (zero TimSort heap allocation and zero swaps), and
+/// avoids `SegmentManager::bulk_insert`'s `named -> columnar` payload cloning.
+pub(crate) const COL_CREATED_AT: usize = 0;
+pub(crate) const COL_HEADERS: usize = 1;
+pub(crate) const COL_KEY: usize = 2;
+pub(crate) const COL_OFFSET: usize = 3;
+pub(crate) const COL_PARTITION: usize = 4;
+pub(crate) const COL_PAYLOAD: usize = 5;
+pub(crate) const COL_TIMESTAMP_MS: usize = 6;
+
+pub(crate) fn canonical_stream_schema() -> Arc<Vec<String>> {
+    static SCHEMA: OnceLock<Arc<Vec<String>>> = OnceLock::new();
+    Arc::clone(SCHEMA.get_or_init(|| {
+        Arc::new(vec![
+            "created_at".to_string(),
+            "headers".to_string(),
+            "key".to_string(),
+            "offset".to_string(),
+            "partition".to_string(),
+            "payload".to_string(),
+            "timestamp_ms".to_string(),
+        ])
+    }))
+}
+
+#[inline]
+fn value_as_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::UnsignedInteger(value) => Some(*value),
+        Value::Integer(value) => u64::try_from(*value).ok(),
+        Value::TimestampMs(value) => u64::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_canonical_stream_row(row: &RowData, shared_schema: Option<&[String]>) -> bool {
+    if row.named.is_some() || row.columns.len() != 7 {
+        return false;
+    }
+    let canonical = canonical_stream_schema();
+    if let Some(ref schema) = row.schema {
+        if Arc::ptr_eq(schema, &canonical) {
+            return true;
+        }
+    }
+    let Some(schema) = row.schema.as_deref().map(Vec::as_slice).or(shared_schema) else {
+        return false;
+    };
+    schema.len() == 7
+        && schema[COL_CREATED_AT] == "created_at"
+        && schema[COL_HEADERS] == "headers"
+        && schema[COL_KEY] == "key"
+        && schema[COL_OFFSET] == "offset"
+        && schema[COL_PARTITION] == "partition"
+        && schema[COL_PAYLOAD] == "payload"
+        && schema[COL_TIMESTAMP_MS] == "timestamp_ms"
+}
 
 /// Durable system collection holding stream consumer group offsets, group
 /// declarations, and producer idempotency dedup entries (ADR 0090).
@@ -378,6 +441,35 @@ pub(crate) fn decode_stream_entity(
     shared_schema: Option<&[String]>,
 ) -> Option<StreamEventRow> {
     let row = entity.data.as_row()?;
+    if is_canonical_stream_row(row, shared_schema) {
+        let partition = value_as_u64(&row.columns[COL_PARTITION])
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let offset = value_as_u64(&row.columns[COL_OFFSET]).unwrap_or_else(|| entity.id.raw());
+        let timestamp_ms = value_as_u64(&row.columns[COL_TIMESTAMP_MS])
+            .or_else(|| value_as_u64(&row.columns[COL_CREATED_AT]))
+            .unwrap_or_else(|| entity.created_at.saturating_mul(1_000));
+        let key = match &row.columns[COL_KEY] {
+            Value::Text(s) => Some(s.to_string()),
+            _ => None,
+        };
+        let headers = row.columns[COL_HEADERS].clone();
+        let payload = row.columns[COL_PAYLOAD].clone();
+        let estimated_bytes = 32u64
+            .saturating_add(key.as_deref().map_or(0, |k| k.len() as u64))
+            .saturating_add(estimate_value_bytes(&headers))
+            .saturating_add(estimate_value_bytes(&payload));
+        return Some(StreamEventRow {
+            entity_id: entity.id,
+            partition,
+            offset,
+            timestamp_ms,
+            key,
+            headers,
+            payload,
+            estimated_bytes,
+        });
+    }
     let partition = row_u32_with_schema(row, shared_schema, "partition").unwrap_or(0);
     let offset =
         row_u64_with_schema(row, shared_schema, "offset").unwrap_or_else(|| entity.id.raw());
@@ -458,17 +550,25 @@ fn visit_visible_entities(
     });
 }
 
-/// Find the highest persisted (non-aborted) offset in `(stream, partition)` so
-/// restart recovery never reuses or collides with previously assigned offsets.
+/// Load the highest persisted (non-aborted) offset AND a resident
+/// `offset -> EntityId` index for `(stream, partition)` on first access.
 ///
-/// On paged stores, merges checkpointed postings from the secondary index
-/// (fetched via `try_get` so cold disk pages are read!) with uncheckpointed
-/// resident segments (`for_each_entity`).
-pub(crate) fn max_persisted_offset(store: &UnifiedStore, stream: &str, partition: u32) -> u64 {
+/// - On paged stores with a disk secondary index, cold checkpointed rows are
+///   read via `OFFSET_INDEX_NAME` (not loaded into RAM), while uncheckpointed
+///   resident rows populate the in-memory `offset_index` once.
+/// - On in-memory / unbacked stores, every resident row populates `offset_index`
+///   once so all subsequent range reads and live `StreamSubscribe` polls run in
+///   O(log N + batch) with zero full-segment scans.
+pub(crate) fn load_partition_tail_and_resident_index(
+    store: &UnifiedStore,
+    stream: &str,
+    partition: u32,
+) -> (u64, BTreeMap<u64, EntityId>) {
     let Some(manager) = store.get_collection(stream) else {
-        return 0;
+        return (0, BTreeMap::new());
     };
     let shared_schema = manager.column_schema();
+    let mut resident_index = BTreeMap::new();
     if let Some(index) = store.secondary_index(
         stream,
         OFFSET_INDEX_NAME,
@@ -513,34 +613,72 @@ pub(crate) fn max_persisted_offset(store: &UnifiedStore, stream: &str, partition
                     }
                 }
             }
-            // Merge any uncheckpointed resident rows appended since last checkpoint.
+            // Seed resident index from uncheckpointed resident rows once.
             manager.for_each_entity(|entity| {
                 if entity_visible(None, entity) {
                     if let Some(decoded) =
                         decode_stream_entity(entity, shared_schema.as_deref().map(Vec::as_slice))
                     {
-                        if decoded.partition == partition && decoded.offset > max_off {
-                            max_off = decoded.offset;
+                        if decoded.partition == partition {
+                            if decoded.offset > max_off {
+                                max_off = decoded.offset;
+                            }
+                            resident_index.insert(decoded.offset, entity.id);
                         }
                     }
                 }
                 true
             });
-            return max_off;
+            return (max_off, resident_index);
         }
     }
 
     let mut max_off = 0u64;
+    let record_resident = !manager.has_backing();
     visit_visible_entities(&manager, None, |entity| {
         if let Some(decoded) =
             decode_stream_entity(entity, shared_schema.as_deref().map(Vec::as_slice))
         {
-            if decoded.partition == partition && decoded.offset > max_off {
-                max_off = decoded.offset;
+            if decoded.partition == partition {
+                if decoded.offset > max_off {
+                    max_off = decoded.offset;
+                }
+                if record_resident {
+                    resident_index.insert(decoded.offset, entity.id);
+                }
             }
         }
     });
-    max_off
+    (max_off, resident_index)
+}
+
+fn fetch_stream_event_by_id(
+    manager: &SegmentManager,
+    id: EntityId,
+    snap_ctx: Option<&SnapshotContext>,
+    shared_schema: Option<&[String]>,
+    budget_limit: usize,
+) -> RedDBResult<Option<StreamEventRow>> {
+    // Fast borrowed resident lookup avoids cloning `UnifiedEntity` + payload twice.
+    if let Some(decoded) = manager.get_with(id, |entity| {
+        if !entity_visible(snap_ctx, entity) {
+            return None;
+        }
+        decode_stream_entity(entity, shared_schema)
+    }) {
+        return Ok(decoded);
+    }
+    // Evicted to paged backing: fall back to bounded cold point-get.
+    if !manager.has_backing() {
+        return Ok(None);
+    }
+    let Some(entity) = manager.try_get(id, budget_limit)? else {
+        return Ok(None);
+    };
+    if !entity_visible(snap_ctx, &entity) {
+        return Ok(None);
+    }
+    Ok(decode_stream_entity(&entity, shared_schema))
 }
 
 /// Read visible events in `(stream, partition)` with
@@ -548,6 +686,7 @@ pub(crate) fn max_persisted_offset(store: &UnifiedStore, stream: &str, partition
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_partition_range(
     store: &UnifiedStore,
+    coordinator: &super::stream_coordinator::StreamCoordinator,
     snap_ctx: Option<&SnapshotContext>,
     stream: &str,
     partition: u32,
@@ -563,6 +702,8 @@ pub(crate) fn read_partition_range(
         return Ok(Vec::new());
     };
     let shared_schema = manager.column_schema();
+    let shared_slice = shared_schema.as_deref().map(Vec::as_slice);
+    let budget_limit = read_limit(&manager);
 
     if let Some(index) = store.secondary_index(
         stream,
@@ -584,10 +725,9 @@ pub(crate) fn read_partition_range(
             Bound::Included(upper.as_slice()),
         )?;
         let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX];
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(limit.min(512));
         let mut seen_ids = HashSet::new();
-        let budget_limit = read_limit(&manager);
-        // Fetch up to `limit` checkpointed rows from disk-backed secondary index.
+        // 1. Fetch up to `limit` checkpointed rows from disk-backed secondary index (O(log N + limit)).
         while rows.len() < limit {
             let Some((_, id)) = cursor.next_posting(&mut posting)? else {
                 break;
@@ -601,9 +741,7 @@ pub(crate) fn read_partition_range(
             if !entity_visible(snap_ctx, &entity) {
                 continue;
             }
-            let Some(event) =
-                decode_stream_entity(&entity, shared_schema.as_deref().map(Vec::as_slice))
-            else {
+            let Some(event) = decode_stream_entity(&entity, shared_slice) else {
                 continue;
             };
             if event.partition != partition
@@ -615,23 +753,44 @@ pub(crate) fn read_partition_range(
             seen_ids.insert(id);
             rows.push(event);
         }
-        // Merge any uncheckpointed resident rows appended since last checkpoint.
-        manager.for_each_entity(|entity| {
-            if seen_ids.contains(&entity.id) || !entity_visible(snap_ctx, entity) {
-                return true;
+        // 2. Merge up to `limit` uncheckpointed resident rows via O(log N + limit) offset index.
+        let mut cursor_off = from_offset;
+        let mut resident_added = 0usize;
+        while resident_added < limit && cursor_off <= max_offset {
+            let window = (limit - resident_added).max(32);
+            let candidates = coordinator.collect_indexed_offsets_window(
+                store, stream, partition, cursor_off, max_offset, window,
+            );
+            if candidates.is_empty() {
+                break;
             }
-            if let Some(event) =
-                decode_stream_entity(entity, shared_schema.as_deref().map(Vec::as_slice))
-            {
-                if event.partition == partition
-                    && event.offset >= from_offset
-                    && event.offset <= max_offset
+            let batch_len = candidates.len();
+            let last_off = candidates[batch_len - 1].0;
+            for (_, id) in candidates {
+                if seen_ids.contains(&id) {
+                    continue;
+                }
+                if let Some(event) =
+                    fetch_stream_event_by_id(&manager, id, snap_ctx, shared_slice, budget_limit)?
                 {
-                    rows.push(event);
+                    if event.partition == partition
+                        && event.offset >= from_offset
+                        && event.offset <= max_offset
+                    {
+                        seen_ids.insert(id);
+                        rows.push(event);
+                        resident_added += 1;
+                        if resident_added >= limit {
+                            break;
+                        }
+                    }
                 }
             }
-            true
-        });
+            if batch_len < window || last_off == u64::MAX {
+                break;
+            }
+            cursor_off = last_off.saturating_add(1);
+        }
         rows.sort_by_key(|event| event.offset);
         let mut out = Vec::with_capacity(rows.len().min(limit));
         let mut bytes_acc = 0u64;
@@ -650,12 +809,58 @@ pub(crate) fn read_partition_range(
         return Ok(out);
     }
 
-    // Fallback: scan all resident + paged entities and sort by ascending offset.
+    // Fast path for in-memory / unbacked collections: every live row is tracked
+    // in `StreamCoordinator`'s per-partition O(log N) BTreeMap offset index.
+    if !manager.has_backing() {
+        let mut out = Vec::with_capacity(limit.min(512));
+        let mut bytes_acc = 0u64;
+        let mut cursor_off = from_offset;
+        while out.len() < limit && cursor_off <= max_offset {
+            let window = (limit - out.len()).max(32);
+            let candidates = coordinator.collect_indexed_offsets_window(
+                store, stream, partition, cursor_off, max_offset, window,
+            );
+            if candidates.is_empty() {
+                break;
+            }
+            let batch_len = candidates.len();
+            let last_off = candidates[batch_len - 1].0;
+            for (_, id) in candidates {
+                if let Some(event) =
+                    fetch_stream_event_by_id(&manager, id, snap_ctx, shared_slice, budget_limit)?
+                {
+                    if event.partition != partition
+                        || event.offset < from_offset
+                        || event.offset > max_offset
+                    {
+                        continue;
+                    }
+                    if let Some(budget) = max_bytes {
+                        if !out.is_empty()
+                            && bytes_acc.saturating_add(event.estimated_bytes) > budget
+                        {
+                            return Ok(out);
+                        }
+                    }
+                    bytes_acc = bytes_acc.saturating_add(event.estimated_bytes);
+                    out.push(event);
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+            if batch_len < window || last_off == u64::MAX {
+                break;
+            }
+            cursor_off = last_off.saturating_add(1);
+        }
+        return Ok(out);
+    }
+
+    // Defensive fallback for backed collections without secondary indexes.
     let mut rows: Vec<StreamEventRow> = Vec::new();
     visit_visible_entities(&manager, snap_ctx, |entity| {
-        if let Some(event) =
-            decode_stream_entity(entity, shared_schema.as_deref().map(Vec::as_slice))
-        {
+        if let Some(event) = decode_stream_entity(entity, shared_slice) {
             if event.partition == partition
                 && event.offset >= from_offset
                 && event.offset <= max_offset

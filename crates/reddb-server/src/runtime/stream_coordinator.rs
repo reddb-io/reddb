@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 
 use super::queue_wait_registry::WaitOutcome;
 use super::stream_storage_index;
-use crate::storage::UnifiedStore;
+use crate::storage::{EntityId, UnifiedStore};
 
 /// Default consumer group member heartbeat lease duration (30 s).
 pub(crate) const CONSUMER_LEASE_TTL_MS_DEFAULT: u64 = 30_000;
@@ -27,8 +27,8 @@ pub(crate) const STREAM_MAX_WAIT_MS_DEFAULT: u64 = 60_000;
 /// explicit `DEDUP_WINDOW` (5 minutes, matching SQS/queue defaults).
 pub(crate) const STREAM_DEDUP_WINDOW_MS_DEFAULT: u64 = 300_000;
 
-/// Per-`(stream, partition)` offset allocator and `read_committed` Last Stable
-/// Offset (LSO) visibility fence.
+/// Per-`(stream, partition)` offset allocator, `read_committed` Last Stable
+/// Offset (LSO) visibility fence, and O(log N) resident `offset -> EntityId` index.
 struct PartitionState {
     /// Highest offset allocated so far (committed or uncommitted).
     allocated_tail: u64,
@@ -37,14 +37,18 @@ struct PartitionState {
     /// Active uncommitted or in-flight `(offset, reservation_token)` entries.
     /// `last_stable_offset` never advances past `min(active_uncommitted) - 1`.
     active_uncommitted: BTreeSet<(u64, u64)>,
+    /// O(log N) resident `offset -> EntityId` lookup enabling instant range
+    /// fetches and sub-millisecond live `StreamSubscribe` tailing.
+    offset_index: BTreeMap<u64, EntityId>,
 }
 
 impl PartitionState {
-    fn from_persisted_tail(tail: u64) -> Self {
+    fn from_persisted(tail: u64, offset_index: BTreeMap<u64, EntityId>) -> Self {
         Self {
             allocated_tail: tail,
             committed_tail: tail,
             active_uncommitted: BTreeSet::new(),
+            offset_index,
         }
     }
 
@@ -386,10 +390,67 @@ impl StreamCoordinator {
     ) -> &'a mut PartitionState {
         map.entry((stream.to_string(), partition))
             .or_insert_with(|| {
-                let persisted =
-                    stream_storage_index::max_persisted_offset(store, stream, partition);
-                PartitionState::from_persisted_tail(persisted)
+                let (persisted, resident_index) =
+                    stream_storage_index::load_partition_tail_and_resident_index(
+                        store, stream, partition,
+                    );
+                PartitionState::from_persisted(persisted, resident_index)
             })
+    }
+
+    /// Record newly written `(partition, offset, entity_id)` entries into the
+    /// per-partition O(log N) resident offset index before LSO advances.
+    pub(crate) fn record_appended_entities(
+        &self,
+        store: &UnifiedStore,
+        stream: &str,
+        records: &[(u32, u64, EntityId)],
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let mut map = self.partitions.lock();
+        for &(partition, offset, entity_id) in records {
+            let state = Self::ensure_partition_loaded(&mut map, store, stream, partition);
+            state.offset_index.insert(offset, entity_id);
+        }
+    }
+
+    /// Remove trimmed or log-compacted offsets from the resident offset index.
+    pub(crate) fn remove_indexed_offsets(&self, stream: &str, partition: u32, offsets: &[u64]) {
+        if offsets.is_empty() {
+            return;
+        }
+        let mut map = self.partitions.lock();
+        if let Some(state) = map.get_mut(&(stream.to_string(), partition)) {
+            for off in offsets {
+                state.offset_index.remove(off);
+            }
+        }
+    }
+
+    /// Collect up to `max_count` ascending `(offset, EntityId)` entries within
+    /// `[from_offset, max_offset]` from the O(log N) resident offset index.
+    pub(crate) fn collect_indexed_offsets_window(
+        &self,
+        store: &UnifiedStore,
+        stream: &str,
+        partition: u32,
+        from_offset: u64,
+        max_offset: u64,
+        max_count: usize,
+    ) -> Vec<(u64, EntityId)> {
+        if max_count == 0 || from_offset > max_offset {
+            return Vec::new();
+        }
+        let mut map = self.partitions.lock();
+        let state = Self::ensure_partition_loaded(&mut map, store, stream, partition);
+        state
+            .offset_index
+            .range(from_offset..=max_offset)
+            .take(max_count)
+            .map(|(&off, &id)| (off, id))
+            .collect()
     }
 
     /// Reserve `count` contiguous 1-based monotonic offsets on `(stream, partition)`
@@ -467,6 +528,11 @@ impl StreamCoordinator {
                     if last > state.committed_tail {
                         state.committed_tail = last;
                     }
+                } else {
+                    let last = res.last_offset();
+                    for off in res.first_offset..=last {
+                        state.offset_index.remove(&off);
+                    }
                 }
                 state.last_stable_offset() > before_lso
             } else {
@@ -524,6 +590,10 @@ impl StreamCoordinator {
                     state
                         .active_uncommitted
                         .remove(&(res.first_offset, res.token));
+                    let last = res.last_offset();
+                    for off in res.first_offset..=last {
+                        state.offset_index.remove(&off);
+                    }
                     if state.last_stable_offset() > before_lso {
                         to_notify.insert((scope, res.stream));
                     }

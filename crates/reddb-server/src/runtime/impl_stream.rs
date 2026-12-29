@@ -122,8 +122,10 @@ pub(crate) fn stream_collection_contract(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_stream_entity(
-    stream: &str,
+    table: Arc<str>,
+    schema: Arc<Vec<String>>,
     partition: u32,
     offset: u64,
     timestamp_ms: u64,
@@ -132,37 +134,28 @@ fn build_stream_entity(
     payload: Value,
     xid: Option<crate::storage::transaction::snapshot::Xid>,
 ) -> UnifiedEntity {
-    let mut named = HashMap::with_capacity(8);
-    named.insert("offset".to_string(), Value::UnsignedInteger(offset));
-    named.insert(
-        "partition".to_string(),
-        Value::UnsignedInteger(u64::from(partition)),
-    );
-    named.insert(
-        "timestamp_ms".to_string(),
+    // Alphabetical canonical column layout matching `stream_storage_index`:
+    // [created_at, headers, key, offset, partition, payload, timestamp_ms]
+    // Eliminates per-event HashMap + 7 String allocations, avoids payload
+    // cloning inside `SegmentManager::bulk_insert`, and hits `entity_codec`'s
+    // zero-allocation stack-sorted <= 16 column WAL serialization fast path.
+    let columns = vec![
         Value::UnsignedInteger(timestamp_ms),
-    );
-    named.insert(
-        "created_at".to_string(),
-        Value::UnsignedInteger(timestamp_ms),
-    );
-    named.insert(
-        "key".to_string(),
+        headers.unwrap_or(Value::Null),
         key.map(Value::text).unwrap_or(Value::Null),
-    );
-    named.insert("headers".to_string(), headers.unwrap_or(Value::Null));
-    named.insert("payload".to_string(), payload);
+        Value::UnsignedInteger(offset),
+        Value::UnsignedInteger(u64::from(partition)),
+        payload,
+        Value::UnsignedInteger(timestamp_ms),
+    ];
 
     let mut entity = UnifiedEntity::new(
         EntityId::new(0),
-        EntityKind::TableRow {
-            table: Arc::from(stream),
-            row_id: 0,
-        },
+        EntityKind::TableRow { table, row_id: 0 },
         EntityData::Row(RowData {
-            columns: Vec::new(),
-            named: Some(Box::new(named)),
-            schema: None,
+            columns,
+            named: None,
+            schema: Some(schema),
         }),
     );
     entity.created_at = timestamp_ms / 1_000;
@@ -980,14 +973,22 @@ impl RedDBRuntime {
         }
 
         // Step 2: reserve contiguous monotonic offsets per partition under LSO
-        // fences, insert entities into UnifiedStore, record dedup markers, and
-        // commit autocommit LSO guards (or leave transactional guards fenced
-        // until COMMIT/ROLLBACK).
+        // fences, insert entities into UnifiedStore, record dedup markers and
+        // O(log N) offset-index mappings, and commit autocommit LSO guards (or
+        // leave transactional guards fenced until COMMIT/ROLLBACK).
         let mut autocommit_guards = Vec::new();
         let mut entities_to_insert = Vec::with_capacity(entries.len());
+        let mut entity_coords: Vec<(u32, u64)> = Vec::with_capacity(entries.len());
         let mut dedups_to_record: Vec<(u32, String, u64)> = Vec::new();
         let mut total_bytes = 0u64;
         let mut total_appended = 0u64;
+        let table_arc: Arc<str> = Arc::from(stream);
+        let schema = stream_storage_index::canonical_stream_schema();
+        if let Some(mgr) = store.get_collection(stream) {
+            if mgr.column_schema().is_none() {
+                mgr.set_column_schema_if_empty(schema.as_ref().clone());
+            }
+        }
 
         for (partition, indices) in &by_partition {
             let count =
@@ -1024,7 +1025,8 @@ impl RedDBRuntime {
                     .saturating_add(stream_storage_index::estimate_value_bytes(&entry.payload));
                 total_appended = total_appended.saturating_add(1);
                 entities_to_insert.push(build_stream_entity(
-                    stream,
+                    Arc::clone(&table_arc),
+                    Arc::clone(&schema),
                     *partition,
                     offset,
                     ts,
@@ -1033,6 +1035,7 @@ impl RedDBRuntime {
                     entry.payload.clone(),
                     xid,
                 ));
+                entity_coords.push((*partition, offset));
                 if let Some(dedup_key) = &entry.dedup_key {
                     dedups_to_record.push((*partition, dedup_key.clone(), offset));
                 }
@@ -1045,20 +1048,38 @@ impl RedDBRuntime {
             }
         }
 
-        // Persist all stream records in one atomic store batch!
+        // Persist all stream records in one atomic store batch and register
+        // exact `(partition, offset, EntityId)` entries in the resident index
+        // BEFORE releasing LSO fences and waking live subscribers.
         if entities_to_insert.len() == 1 {
             let entity = entities_to_insert
                 .pop()
                 .expect("invariant: checked len == 1");
-            store.insert_auto(stream, entity).map_err(|err| {
+            let id = store.insert_auto(stream, entity).map_err(|err| {
                 RedDBError::Internal(format!("append to stream '{stream}': {err}"))
             })?;
+            let (partition, offset) = entity_coords[0];
+            self.inner.stream_coordinator.record_appended_entities(
+                store.as_ref(),
+                stream,
+                &[(partition, offset, id)],
+            );
         } else {
-            store
+            let ids = store
                 .bulk_insert(stream, entities_to_insert)
                 .map_err(|err| {
                     RedDBError::Internal(format!("append to stream '{stream}': {err}"))
                 })?;
+            let indexed: Vec<(u32, u64, EntityId)> = entity_coords
+                .into_iter()
+                .zip(ids)
+                .map(|((p, off), id)| (p, off, id))
+                .collect();
+            self.inner.stream_coordinator.record_appended_entities(
+                store.as_ref(),
+                stream,
+                &indexed,
+            );
         }
 
         let dedup_expires = now.saturating_add(dedup_window_ms);
@@ -1334,6 +1355,7 @@ impl RedDBRuntime {
             }
             let batch = stream_storage_index::read_partition_range(
                 store.as_ref(),
+                &self.inner.stream_coordinator,
                 snap.as_ref(),
                 stream,
                 p,
@@ -1474,11 +1496,11 @@ impl RedDBRuntime {
         .filter(|e| e.offset <= lso)
         .collect();
 
-        let to_delete: Vec<EntityId> = match mode {
+        let to_delete: Vec<(u64, EntityId)> = match mode {
             StreamTrimMode::MinOffset(min_offset) => events
                 .iter()
                 .filter(|e| e.offset < min_offset)
-                .map(|e| e.entity_id)
+                .map(|e| (e.offset, e.entity_id))
                 .collect(),
             StreamTrimMode::MaxEvents(max_events) => {
                 let cap = usize::try_from(max_events).unwrap_or(usize::MAX);
@@ -1486,7 +1508,10 @@ impl RedDBRuntime {
                     Vec::new()
                 } else {
                     let drop_count = events.len() - cap;
-                    events[..drop_count].iter().map(|e| e.entity_id).collect()
+                    events[..drop_count]
+                        .iter()
+                        .map(|e| (e.offset, e.entity_id))
+                        .collect()
                 }
             }
             StreamTrimMode::MaxBytes(max_bytes) => {
@@ -1498,7 +1523,7 @@ impl RedDBRuntime {
                         break;
                     }
                     total = total.saturating_sub(ev.estimated_bytes);
-                    drop_ids.push(ev.entity_id);
+                    drop_ids.push((ev.offset, ev.entity_id));
                 }
                 drop_ids
             }
@@ -1518,18 +1543,25 @@ impl RedDBRuntime {
                             .as_deref()
                             .is_some_and(|k| latest_by_key.get(k).copied() != Some(ev.offset))
                     })
-                    .map(|ev| ev.entity_id)
+                    .map(|ev| (ev.offset, ev.entity_id))
                     .collect()
             }
         };
 
         let mut removed = 0u64;
-        for id in to_delete {
+        let mut removed_offsets = Vec::with_capacity(to_delete.len());
+        for (offset, id) in to_delete {
             if store.delete(stream, id).is_ok() {
                 removed = removed.saturating_add(1);
+                removed_offsets.push(offset);
             }
         }
         if removed > 0 {
+            self.inner.stream_coordinator.remove_indexed_offsets(
+                stream,
+                partition,
+                &removed_offsets,
+            );
             let counter = if matches!(mode, StreamTrimMode::Compact) {
                 &self.inner.stream_coordinator.telemetry.compacted_total
             } else {
@@ -1734,9 +1766,12 @@ impl RedDBRuntime {
         &self,
         stream: &str,
         rows: &mut [crate::application::entity::CreateRowInput],
-    ) -> RedDBResult<Vec<super::stream_coordinator::AutoCommitOffsetGuard<'_>>> {
+    ) -> RedDBResult<(
+        Vec<super::stream_coordinator::AutoCommitOffsetGuard<'_>>,
+        Vec<(u32, u64)>,
+    )> {
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let contract = self.require_stream_contract(stream)?;
         let cfg = contract.effective_stream_config();
@@ -1814,6 +1849,7 @@ impl RedDBRuntime {
         }
 
         let mut autocommit_guards = Vec::with_capacity(by_partition.len());
+        let mut row_coords = vec![(0u32, 0u64); rows.len()];
         for (partition, indices) in by_partition {
             let count = u64::try_from(indices.len()).expect("invariant: insert row count fits u64");
             let first_offset = if xid.is_some() {
@@ -1842,6 +1878,7 @@ impl RedDBRuntime {
 
             for (pos, idx) in indices.into_iter().enumerate() {
                 let offset = first_offset.saturating_add(pos as u64);
+                row_coords[idx] = (partition, offset);
                 let fields = &mut rows[idx].fields;
                 // Preserve any caller-provided `created_at` (used by retention tests),
                 // otherwise stamp `now`; keep `timestamp_ms` aligned with it.
@@ -1872,7 +1909,29 @@ impl RedDBRuntime {
                 }
             }
         }
-        Ok(autocommit_guards)
+        Ok((autocommit_guards, row_coords))
+    }
+
+    /// Record persisted `EntityId`s for plain SQL `INSERT INTO <stream>` rows
+    /// into the O(log N) resident offset index before releasing LSO fences.
+    pub(crate) fn register_stream_sql_insert_ids(
+        &self,
+        stream: &str,
+        coords: &[(u32, u64)],
+        ids: &[EntityId],
+    ) {
+        if coords.is_empty() || ids.is_empty() {
+            return;
+        }
+        let store = self.inner.db.snapshot().store();
+        let records: Vec<(u32, u64, EntityId)> = coords
+            .iter()
+            .zip(ids.iter())
+            .map(|(&(p, off), &id)| (p, off, id))
+            .collect();
+        self.inner
+            .stream_coordinator
+            .record_appended_entities(store.as_ref(), stream, &records);
     }
 
     /// Resolve initial per-partition read cursors for a persistent RedWire
@@ -2006,6 +2065,7 @@ impl RedDBRuntime {
             }
             let batch = stream_storage_index::read_partition_range(
                 store.as_ref(),
+                &self.inner.stream_coordinator,
                 snap.as_ref(),
                 stream,
                 p,

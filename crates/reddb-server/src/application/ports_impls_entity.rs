@@ -4660,6 +4660,18 @@ impl RedDBRuntime {
         Ok(count)
     }
 
+    /// Insert a batch of table rows and return persisted `EntityId`s without
+    /// cloning entities back from storage (used by `INSERT INTO <stream>` to
+    /// populate the O(log N) resident stream offset index).
+    pub(crate) fn create_rows_batch_ids(
+        &self,
+        input: CreateRowsBatchInput,
+    ) -> RedDBResult<Vec<crate::storage::EntityId>> {
+        let (_, outputs, pending) = self.create_rows_batch_internal(input, false, false)?;
+        debug_assert!(pending.is_none());
+        Ok(outputs.into_iter().map(|o| o.id).collect())
+    }
+
     /// Variant of [`Self::create_rows_batch_count`] that returns an unawaited
     /// [`crate::runtime::mutation::PendingSingleRowCommit`] when a single-row
     /// insert can release outer `row_constraint_lock` in `execute_insert`
