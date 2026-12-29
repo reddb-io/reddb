@@ -132,11 +132,22 @@ for field in preset profile; do
     -f "${CHART}/ci/serverless-values.yaml" --set "storage.${field}=cluster"
 done
 
-for key in REDDB_TOPOLOGY REDDB_STORAGE_PRESET REDDB_STORAGE_PROFILE; do
+for key in REDDB_TOPOLOGY REDDB_STORAGE_PRESET REDDB_STORAGE_PROFILE REDDB_DEPLOY_PROFILE; do
   assert_template_fails 'cluster and serverless' \
     -f "${CHART}/ci/cluster-values.yaml" \
     --set "config.extraEnv[0].name=${key},config.extraEnv[0].value=serverless"
 done
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/serverless-values.yaml" \
+  --set 'config.extraEnv[0].name=REDDB_STORAGE_PROFILE,config.extraEnv[0].value=Clus-ter'
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/serverless-values.yaml" \
+  --set 'config.extraEnv[0].name=REDDB_STORAGE_PROFILE,config.extraEnv[0].value=' \
+  --set 'config.extraEnv[1].name=REDDB_DEPLOY_PROFILE,config.extraEnv[1].value=cluster'
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/cluster-values.yaml" --set 'config.extraArgs={--storage-profile,server-less}'
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/serverless-values.yaml" --set 'config.extraArgs[0]=--storage-preset=Clus_ter'
 assert_template_fails 'cluster and serverless' \
   -f "${CHART}/ci/cluster-values.yaml" --set 'config.extraArgs[0]=--topology=serverless'
 assert_template_fails 'cluster and serverless' \
