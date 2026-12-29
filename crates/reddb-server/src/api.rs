@@ -1179,11 +1179,22 @@ pub enum RedDBError {
 /// invariants meant for the operator's log, not for a peer; every other
 /// variant is a statement-level message the caller needs verbatim.
 pub fn client_facing_message(err: &RedDBError) -> String {
-    match err {
+    client_facing_message_with_log(err, |err| {
+        tracing::error!(target: "reddb::wire", detail = %err, "internal error");
+    })
+}
+
+pub(crate) fn client_facing_message_with_log(
+    err: &RedDBError,
+    log_hidden: impl FnOnce(&RedDBError),
+) -> String {
+    let shown = match err {
         RedDBError::Io(inner) => format!("io error: {:?}", inner.kind()),
         RedDBError::Internal(_) => "internal error; see the server log".to_string(),
-        other => other.to_string(),
-    }
+        other => return other.to_string(),
+    };
+    log_hidden(err);
+    shown
 }
 
 impl fmt::Display for RedDBError {
@@ -1342,5 +1353,75 @@ mod client_facing_message_tests {
         );
         let query = RedDBError::Query("unknown column `x`".to_string());
         assert_eq!(client_facing_message(&query), query.to_string());
+    }
+
+    fn capture_log(filter: &str, run: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("log").write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let sink = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let _keep_multiple_dispatches =
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = log.0.lock().expect("log").clone();
+        String::from_utf8(bytes).expect("text")
+    }
+
+    fn check_error_log(target: &str, other: &str, show: impl Fn(RedDBError) -> String) {
+        let respond = || {
+            assert_eq!(
+                show(RedDBError::Internal("broken at /srv/db.wal".into())),
+                "internal error; see the server log"
+            );
+            assert_eq!(
+                show(RedDBError::Io(std::io::Error::other("bad disk"))),
+                "io error: Other"
+            );
+            let query = RedDBError::Query("unknown column `x`".into());
+            let expected = query.to_string();
+            assert_eq!(show(query), expected);
+        };
+        for filter in [
+            format!("off,{target}=error"),
+            "off,reddb::grpc=error,reddb::wire=error".to_string(),
+        ] {
+            let text = capture_log(&filter, respond);
+            assert_eq!(text.lines().count(), 2, "{filter}: {text}");
+            assert!(text.contains("broken at /srv/db.wal"), "{text}");
+            assert!(text.contains("bad disk"), "{text}");
+        }
+        let other_only = capture_log(&format!("off,{other}=error"), respond);
+        assert!(other_only.is_empty(), "{other_only}");
+    }
+
+    #[test]
+    fn client_facing_message_logs_what_it_hides() {
+        check_error_log("reddb::wire", "reddb::grpc", |err| {
+            client_facing_message(&err)
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn grpc_status_logs_hidden_details_only_on_its_own_target() {
+        check_error_log("reddb::grpc", "reddb::wire", |err| {
+            let status = crate::grpc::control_support::to_status(err);
+            assert_eq!(status.code(), tonic::Code::Internal);
+            status.message().to_string()
+        });
     }
 }
