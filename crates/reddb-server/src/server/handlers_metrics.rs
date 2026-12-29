@@ -2859,7 +2859,6 @@ fn decode_metric_batch(
                 })),
                 EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                     metric: metric.clone(),
-                    series_id: None,
                     timestamp_ns,
                     value: sample.value,
                     tags: if index + 1 == sample_count {
@@ -2867,7 +2866,7 @@ fn decode_metric_batch(
                     } else {
                         tags.clone()
                     },
-                    fields: HashMap::new(),
+                    ..Default::default()
                 })),
             );
             entities.push(entity);

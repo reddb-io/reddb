@@ -1,3 +1,4 @@
+use crate::runtime_ext::read_frame;
 #[path = "../../common/mod.rs"]
 mod common;
 
@@ -12,8 +13,7 @@ use jwt_mint::Claims;
 
 use reddb::auth::{OAuthConfig, OAuthIdentityMode, OAuthValidator, Role};
 use reddb::wire::redwire::{
-    decode_frame, encode_frame, start_redwire_listener, Frame, MessageKind, RedWireConfig,
-    REDWIRE_MAGIC,
+    encode_frame, start_redwire_listener, Frame, MessageKind, RedWireConfig, REDWIRE_MAGIC,
 };
 use reddb::RedDBRuntime;
 
@@ -108,18 +108,6 @@ async fn run_handshake(addr: std::net::SocketAddr, jwt: &str) -> Frame {
         .await
         .expect("write auth response");
     read_frame(&mut sock).await
-}
-
-async fn read_frame(sock: &mut TcpStream) -> Frame {
-    let mut header = [0u8; 16];
-    sock.read_exact(&mut header).await.expect("read header");
-    let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-    let mut buf = vec![0u8; len];
-    buf[..16].copy_from_slice(&header);
-    if len > 16 {
-        sock.read_exact(&mut buf[16..]).await.expect("read body");
-    }
-    decode_frame(&buf).expect("decode").0
 }
 
 #[tokio::test]

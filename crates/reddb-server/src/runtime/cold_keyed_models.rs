@@ -3458,9 +3458,8 @@ fn cold_chain_malformed_blocks_are_errors_instead_of_skipped_rows() {
                 .collect();
             fields.remove(field);
             *row = RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(fields)),
-                schema: None,
+                ..Default::default()
             };
         });
         assert!(

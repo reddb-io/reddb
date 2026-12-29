@@ -957,9 +957,8 @@ impl TimeseriesBatchInterner {
                         row_id: 0,
                     },
                     EntityData::Row(crate::storage::RowData {
-                        columns: Vec::new(),
                         named: Some(Box::new(fields)),
-                        schema: None,
+                        ..Default::default()
                     }),
                 ),
             )
@@ -1057,9 +1056,8 @@ impl TimeseriesBatchInterner {
                     row_id: 0,
                 },
                 EntityData::Row(crate::storage::RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(fields)),
-                    schema: None,
+                    ..Default::default()
                 }),
             );
             let inserted_id = store
@@ -1319,9 +1317,8 @@ pub(super) fn intern_timeseries_insert(
                     row_id: 0,
                 },
                 EntityData::Row(crate::storage::RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(fields)),
-                    schema: None,
+                    ..Default::default()
                 }),
             ),
         )
@@ -1481,9 +1478,8 @@ fn maintain_timeseries_tag_index(
                         row_id: 0,
                     },
                     EntityData::Row(crate::storage::RowData {
-                        columns: Vec::new(),
                         named: Some(Box::new(fields)),
-                        schema: None,
+                        ..Default::default()
                     }),
                 ),
             )
@@ -2375,9 +2371,8 @@ fn save_timeseries_metadata(
                     row_id: 0,
                 },
                 EntityData::Row(crate::storage::RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(fields)),
-                    schema: None,
+                    ..Default::default()
                 }),
             ),
         )
@@ -3387,8 +3382,7 @@ mod hydration_tests {
                 series_id: Some(42),
                 timestamp_ns: 1,
                 value: 7.0,
-                tags: HashMap::new(),
-                fields: HashMap::new(),
+                ..Default::default()
             })),
         );
         let hydrated = hydrate_timeseries_entity_ref(&store, &point);

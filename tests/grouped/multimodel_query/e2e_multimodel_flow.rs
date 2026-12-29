@@ -1,16 +1,12 @@
+use crate::runtime_ext::rt;
 #[path = "../../support/mod.rs"]
 mod support;
 
-use reddb::RedDBRuntime;
 use support::{
     apply_end_to_end_mutations, assert_end_to_end_query_behavior, assert_shared_query_behavior,
     build_api_fixture, build_sql_fixture, checkpoint_and_reopen, logical_snapshot,
     PersistentDbPath,
 };
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
-}
 
 #[test]
 fn e2e_multimodel_sql_fixture_embedded() {

@@ -1,3 +1,4 @@
+use crate::runtime_ext::as_user;
 use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
@@ -6,7 +7,6 @@ mod support;
 use std::sync::Arc;
 
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 
@@ -66,13 +66,6 @@ fn assert_system_schema_denied(rt: &RedDBRuntime, sql: &str) {
         message.contains("system schema is read-only"),
         "{sql} returned {message}"
     );
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
 }
 
 fn attach_user_policy(auth: &AuthStore, user: &str, id: &str, statements: &str) {

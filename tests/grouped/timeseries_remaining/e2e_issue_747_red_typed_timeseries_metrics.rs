@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use std::collections::HashSet;
 
 use reddb::runtime::RedDBRuntime;
@@ -37,15 +38,6 @@ const METRICS_COLUMNS: [&str; 8] = [
     "supports_prometheus_query",
     "created_at_ms",
 ];
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 fn select(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
     rt.execute_query(sql)

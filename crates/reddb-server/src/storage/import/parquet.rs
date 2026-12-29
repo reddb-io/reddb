@@ -171,9 +171,8 @@ impl ParquetReader {
                 let row_id = entity_id.0;
 
                 let row_data = RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(named)),
-                    schema: None,
+                    ..Default::default()
                 };
 
                 let entity = UnifiedEntity::new(

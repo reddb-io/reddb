@@ -698,9 +698,8 @@ mod tests {
         cfg_named.insert("value".to_owned(), Value::text("v1"));
         let mut cfg_entity = UnifiedEntity::table_row(EntityId::new(500), "red.config", 1, vec![]);
         cfg_entity.data = EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(cfg_named)),
-            schema: None,
+            ..Default::default()
         });
         cfg_entity.ensure_table_logical_id();
         sys.insert(cfg_entity).expect("insert red.config");

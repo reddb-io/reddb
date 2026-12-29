@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec, rt as runtime};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -6,20 +7,11 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
+use reddb::runtime::RedDBRuntime;
 use reddb::server::RedDBServer;
 use reddb::storage::query::UnifiedRecord;
 use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
 
 fn text(record: &UnifiedRecord, column: &str) -> String {
     match record.get(column) {

@@ -1,3 +1,4 @@
+use crate::runtime_ext::{graph_node_id, make_node};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -140,32 +141,9 @@ fn shortest_path_tvf_max_hops_caps_the_route() {
     assert_eq!(capped.last().unwrap().cumulative_weight, 10.0);
 }
 
-fn make_node(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
-    rt.execute_query(&format!(
-        "INSERT INTO {collection} NODE (label, node_type) VALUES ('{label}', 'Host')"
-    ))
-    .unwrap_or_else(|err| panic!("insert node {label}: {err:?}"));
-    graph_node_id(rt, collection, label)
-}
-
 fn make_edge(rt: &RedDBRuntime, collection: &str, from: &str, to: &str, weight: f64) {
     rt.execute_query(&format!(
         "INSERT INTO {collection} EDGE (label, from, to, weight) VALUES ('connects', {from}, {to}, {weight})"
     ))
     .unwrap_or_else(|err| panic!("insert edge {from}->{to}: {err:?}"));
-}
-
-fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
-    use reddb::storage::EntityKind;
-    rt.db()
-        .store()
-        .get_collection(collection)
-        .unwrap_or_else(|| panic!("collection '{collection}' should exist"))
-        .query_all(|_| true)
-        .into_iter()
-        .find_map(|entity| match &entity.kind {
-            EntityKind::GraphNode(node) if node.label == label => Some(entity.id.raw().to_string()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("graph node '{label}' not found in '{collection}'"))
 }

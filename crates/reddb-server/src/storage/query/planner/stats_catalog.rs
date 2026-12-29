@@ -874,9 +874,8 @@ fn insert_stats_row(store: &UnifiedStore, fields: Vec<(String, Value)>) {
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(fields.into_iter().collect())),
-            schema: None,
+            ..Default::default()
         }),
     );
     let _ = store.insert_auto(STATS_COLLECTION, entity);

@@ -56,11 +56,9 @@ fn point_append_needs_a_known_lower_published_id_and_an_undeleted_point() {
         })),
         EntityData::TimeSeries(Box::new(TimeSeriesData {
             metric: "cpu".into(),
-            series_id: None,
             timestamp_ns: 7,
             value: 1.0,
-            tags: Default::default(),
-            fields: Default::default(),
+            ..Default::default()
         })),
     );
     assert!(!classified_row(&point));

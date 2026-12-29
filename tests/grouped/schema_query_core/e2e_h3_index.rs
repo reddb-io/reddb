@@ -71,7 +71,6 @@ fn insert_legacy_index_descriptor(rt: &RedDBRuntime, name: &str, method: &str) {
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(
                 [
                     ("collection".to_string(), Value::text("places")),
@@ -85,7 +84,7 @@ fn insert_legacy_index_descriptor(rt: &RedDBRuntime, name: &str, method: &str) {
                 .into_iter()
                 .collect(),
             )),
-            schema: None,
+            ..Default::default()
         }),
     );
     store

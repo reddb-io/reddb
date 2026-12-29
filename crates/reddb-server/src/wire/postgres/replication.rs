@@ -187,12 +187,10 @@ async fn rows<S: AsyncWrite + Unpin>(
                 .iter()
                 .map(|field| ColumnDescriptor {
                     name: (*field).into(),
-                    table_oid: 0,
-                    column_attr: 0,
                     type_oid: 25,
                     type_size: -1,
                     type_mod: -1,
-                    format: 0,
+                    ..Default::default()
                 })
                 .collect(),
         ),
@@ -301,12 +299,10 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
                         .into_iter()
                         .map(|(name, type_oid, type_size)| ColumnDescriptor {
                             name: name.into(),
-                            table_oid: 0,
-                            column_attr: 0,
                             type_oid,
                             type_size,
                             type_mod: -1,
-                            format: 0,
+                            ..Default::default()
                         })
                         .collect();
                     write_frame(stream, &BackendMessage::RowDescription(descriptors)).await?;

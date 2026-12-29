@@ -5,41 +5,14 @@ mod support {
 use proptest::prelude::*;
 use reddb_rql::parser::{self, ParseError, ParseErrorKind, ParserLimits};
 use support::parser_hardening::{
-    self as harness, assert_no_panic_on, corpus::subquery_adversarial_inputs, subquery_grammar,
-    HardenedParser,
+    self as harness, corpus::subquery_adversarial_inputs, subquery_grammar, HardenedParser,
 };
 
-pub struct SubqueryParser;
-
-impl HardenedParser for SubqueryParser {
-    type Error = ParseError;
-
-    fn parse(input: &str) -> Result<(), Self::Error> {
-        parser::parse(input).map(|_| ())
-    }
-
-    fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
-        let mut p = parser::Parser::with_limits(input, limits)?;
-        p.parse().map(|_| ())
-    }
-}
+type SubqueryParser = harness::RqlHardenedParser;
 
 #[test]
 fn subquery_parser_does_not_panic_on_adversarial_corpus() {
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            for (name, input) in subquery_adversarial_inputs() {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    assert_no_panic_on::<SubqueryParser>(&input);
-                }));
-                if result.is_err() {
-                    panic!("subquery adversarial corpus entry {} panicked", name);
-                }
-            }
-        })
-        .expect("spawn corpus thread");
-    handle.join().expect("corpus thread panic");
+    harness::run_adversarial_corpus("subquery", subquery_adversarial_inputs());
 }
 
 #[test]

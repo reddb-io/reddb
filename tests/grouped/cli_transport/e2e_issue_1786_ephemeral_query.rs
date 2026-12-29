@@ -1,10 +1,6 @@
+use crate::runtime_ext::red_binary;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 fn run_query(file: &str, sql: &str, extra: &[&str]) -> (i32, String, String) {
     let mut cmd = Command::new(red_binary());

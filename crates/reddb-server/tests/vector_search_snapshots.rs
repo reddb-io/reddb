@@ -6,12 +6,7 @@ use reddb_rql::ast::{FusionStrategy, QueryExpr, SearchCommand, VectorSource};
 use reddb_rql::parser;
 use support::parser_hardening::secret_redactor;
 
-fn fmt_parse_error(input: &str) -> String {
-    match parser::parse(input) {
-        Ok(_) => format!("UNEXPECTED OK\ninput: {:?}\n", input),
-        Err(e) => format!("input: {:?}\nkind:  {:?}\nerror: {}\n", input, e.kind, e),
-    }
-}
+use support::parser_hardening::fmt_parse_error;
 
 macro_rules! snap_redacted {
     ($name:ident, $input:expr) => {

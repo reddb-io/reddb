@@ -1,3 +1,4 @@
+use crate::runtime_ext::bind_port;
 use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
@@ -14,12 +15,6 @@ use reddb::replication::ReplicationConfig;
 use reddb::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
 use tonic::metadata::MetadataValue;
 use tonic::transport::Endpoint;
-
-fn bind_port() -> (std::net::TcpListener, u16) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let port = listener.local_addr().expect("gRPC address").port();
-    (listener, port)
-}
 
 async fn wait_for_port(port: u16) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

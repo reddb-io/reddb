@@ -70,9 +70,8 @@ fn commit(runtime: &RedDBRuntime) -> String {
             connection_id: CONNECTION,
             message: "checkpoint".into(),
             author: author(),
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .unwrap()
         .hash

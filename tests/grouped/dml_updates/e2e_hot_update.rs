@@ -1,14 +1,5 @@
 use crate::runtime_ext::RuntimeTestExt;
-use reddb::RedDBRuntime;
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
+use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 
 #[test]
 fn update_on_unindexed_table_works() {

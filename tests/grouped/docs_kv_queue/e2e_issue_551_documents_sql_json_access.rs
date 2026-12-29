@@ -1,11 +1,8 @@
+use crate::runtime_ext::rt as runtime;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::storage::query::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {

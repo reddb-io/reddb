@@ -1,3 +1,4 @@
+use crate::runtime_ext::rt as runtime;
 use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
@@ -5,10 +6,6 @@ mod support;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 use support::PersistentDbPath;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn enable_binary_body(rt: &RedDBRuntime) {
     rt.exec("SET CONFIG storage.binary_document_body = true");

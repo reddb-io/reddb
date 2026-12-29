@@ -1,13 +1,10 @@
+use crate::runtime_ext::red_binary;
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use reddb_client::ClusterHttpClient;
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 #[path = "../../support/free_port.rs"]
 mod free_port;

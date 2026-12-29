@@ -287,7 +287,6 @@ impl LoggedOutbox {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".into(), reddb_types::Value::text(OUTBOX_KEY)),
@@ -304,7 +303,7 @@ impl LoggedOutbox {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         row.set_xmin(xid);
@@ -1187,7 +1186,6 @@ impl RedDBRuntime {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".into(), reddb_types::Value::text(OUTBOX_KEY)),
@@ -1201,7 +1199,7 @@ impl RedDBRuntime {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         outbox.set_xmin(0);
@@ -1406,7 +1404,6 @@ impl RedDBRuntime {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".into(), reddb_types::Value::text(OUTBOX_KEY)),
@@ -1423,7 +1420,7 @@ impl RedDBRuntime {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         outbox.set_xmin(0);
@@ -2112,7 +2109,6 @@ impl RedDBRuntime {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".into(), reddb_types::Value::text(OUTBOX_KEY)),
@@ -2126,7 +2122,7 @@ impl RedDBRuntime {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         let first_lsn = durable_records.first().expect("nonempty outbox").lsn;

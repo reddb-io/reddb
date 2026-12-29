@@ -9076,9 +9076,8 @@ mod aggregate_numeric_route_parity_tests {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(named)),
-                schema: None,
+                ..Default::default()
             }),
         );
         runtime

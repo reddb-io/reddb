@@ -1,11 +1,7 @@
+use crate::runtime_ext::rt;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
-use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 const HOUR_NS: u64 = 3_600_000_000_000;
 

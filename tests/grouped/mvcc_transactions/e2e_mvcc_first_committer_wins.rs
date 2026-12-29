@@ -1,4 +1,5 @@
 use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt};
 use reddb::api::DurabilityMode;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
@@ -6,15 +7,6 @@ use reddb_types::Value;
 use std::collections::HashSet;
 use std::sync::{Arc, Barrier};
 use std::thread;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
     rt.execute_query(sql)

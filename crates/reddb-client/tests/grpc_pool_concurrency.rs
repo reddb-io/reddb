@@ -523,8 +523,7 @@ async fn query_options_route_each_read_consistency_level_with_lagging_replica() 
                 region: "us-east-1".into(),
                 healthy: true,
                 lag_ms: 500,
-                last_applied_lsn: 0,
-                rebootstrapping: false,
+                ..Default::default()
             },
             ReplicaInfo {
                 addr: fresh_url.clone(),
@@ -620,9 +619,8 @@ async fn topology_promotion_moves_strong_reads_and_writes_to_the_new_primary() {
                 addr: old_url.clone(),
                 region: "us-east-1".into(),
                 healthy: true,
-                lag_ms: 0,
                 last_applied_lsn: 100,
-                rebootstrapping: false,
+                ..Default::default()
             }],
             epoch: 2,
         })

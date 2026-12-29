@@ -4752,9 +4752,8 @@ pub(super) fn new_meta_row(
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(fields)),
-            schema: None,
+            ..Default::default()
         }),
     ))
 }

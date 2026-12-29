@@ -121,15 +121,13 @@ fn versioned_vector_as_of_resolves_prior_version() {
     let rid_v1 = insert_vector(&rt, "vvec_asof", "[1.0, 0.0]", "v1");
     let before = rt
         .vcs_commit(CreateCommitInput {
-            connection_id: 0,
             message: "before vector deletion".to_string(),
             author: Author {
                 name: "test".into(),
                 email: "test@reddb.io".into(),
             },
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .expect("commit vector");
     rt.exec(&format!("DELETE FROM vvec_asof WHERE rid = {rid_v1}"));
@@ -162,15 +160,13 @@ fn vector_autocommit_insert_history_survives_reopen() {
         let commit = |message: &str| {
             runtime
                 .vcs_commit(CreateCommitInput {
-                    connection_id: 0,
                     message: message.into(),
                     author: Author {
                         name: "test".into(),
                         email: "test@reddb.io".into(),
                     },
-                    committer: None,
-                    amend: false,
                     allow_empty: true,
+                    ..Default::default()
                 })
                 .expect("commit")
                 .hash

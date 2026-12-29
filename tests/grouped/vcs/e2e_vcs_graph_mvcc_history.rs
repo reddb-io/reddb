@@ -1,8 +1,9 @@
 use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{author, commit};
 use std::sync::Arc;
 
 use reddb::application::{
-    Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, CreateEdgeInput,
+    CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, CreateEdgeInput,
     CreateNodeInput, CreateTagInput, DiffChange, DiffInput, MergeInput, MergeOpts, StatusInput,
     VcsUseCases,
 };
@@ -14,29 +15,8 @@ fn rt() -> Arc<RedDBRuntime> {
     Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
 }
 
-fn author() -> Author {
-    Author {
-        name: "test".to_string(),
-        email: "test@reddb.io".to_string(),
-    }
-}
-
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
     VcsUseCases::new(rt)
-}
-
-fn commit(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
-    vcs(rt)
-        .commit(CreateCommitInput {
-            connection_id: conn,
-            message: msg.to_string(),
-            author: author(),
-            committer: None,
-            amend: false,
-            allow_empty: true,
-        })
-        .expect("commit")
-        .hash
 }
 
 fn insert_node(rt: &RedDBRuntime, collection: &str, label: &str, score: i64) -> u64 {
@@ -1227,9 +1207,8 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
             connection_id: conn,
             message: "must not advance".to_string(),
             author: author(),
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .expect_err("commit must not bypass the pending merge");
     assert!(error.to_string().contains("pending"), "{error}");

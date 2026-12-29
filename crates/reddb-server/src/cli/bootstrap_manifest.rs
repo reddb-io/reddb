@@ -843,7 +843,6 @@ fn insert_config_value(runtime: &RedDBRuntime, key: &str, value: Value) -> Resul
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(
                 [
                     ("key".to_string(), Value::text(key.to_string())),
@@ -852,7 +851,7 @@ fn insert_config_value(runtime: &RedDBRuntime, key: &str, value: Value) -> Resul
                 .into_iter()
                 .collect::<HashMap<_, _>>(),
             )),
-            schema: None,
+            ..Default::default()
         }),
     );
     store

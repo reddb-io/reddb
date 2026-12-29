@@ -1,3 +1,4 @@
+use crate::runtime_ext::as_user;
 use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 #[allow(dead_code)]
@@ -8,7 +9,6 @@ use std::sync::Arc;
 
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb::runtime::control_events::CONTROL_EVENTS_COLLECTION;
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::storage::{EntityData, StorageDeployPreset};
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -58,13 +58,6 @@ fn read_related_bytes(path: &Path) -> Vec<u8> {
             }
         }
     }
-    out
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
     out
 }
 

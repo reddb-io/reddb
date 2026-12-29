@@ -160,9 +160,8 @@ impl JsonlImporter {
             )
         } else {
             let row_data = RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(named)),
-                schema: None,
+                ..Default::default()
             };
             UnifiedEntity::new(
                 entity_id,

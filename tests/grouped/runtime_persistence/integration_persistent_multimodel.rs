@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -240,11 +241,6 @@ fn insert_word_rows(rt: &RedDBRuntime, table: &str, count: usize, batch_size: us
         );
         assert_eq!(result.affected_rows, (end - start) as u64);
     }
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 
 fn text_at(result: &RuntimeQueryResult, row: usize, column: &str) -> String {

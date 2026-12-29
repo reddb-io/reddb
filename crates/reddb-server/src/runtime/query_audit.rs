@@ -246,9 +246,8 @@ impl QueryAuditStream {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(named)),
-                schema: None,
+                ..Default::default()
             }),
         );
         let _ = store.insert_auto(QUERY_AUDIT_COLLECTION, entity);

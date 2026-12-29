@@ -863,7 +863,6 @@ impl RedDBRuntime {
                 row_id: 0,
             },
             EntityData::Row(crate::storage::RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(name.to_string())),
@@ -880,7 +879,7 @@ impl RedDBRuntime {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         )
     }
@@ -3044,7 +3043,6 @@ mod recovery_tests {
                 row_id: 999_999,
             },
             super::EntityData::Row(crate::storage::RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         (
@@ -3063,7 +3061,7 @@ mod recovery_tests {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         runtime

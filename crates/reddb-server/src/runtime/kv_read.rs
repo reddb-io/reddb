@@ -430,7 +430,6 @@ mod tests {
                 row_id: 0,
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
@@ -439,7 +438,7 @@ mod tests {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         )
     }

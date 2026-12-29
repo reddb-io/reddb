@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec_ok as exec, rt};
 use std::collections::HashSet;
 
 use reddb::runtime::RedDBRuntime;
@@ -26,15 +27,6 @@ const TIMESERIES_WRITES_COLUMNS: [&str; 5] = [
     "events_count",
     "writes_count",
 ];
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 fn select(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
     rt.execute_query(sql)

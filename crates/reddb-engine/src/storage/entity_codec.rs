@@ -660,9 +660,8 @@ impl SnapshotRowDecodeContext {
     ) -> RowData {
         if self.preserve_named_rows || props.is_empty() {
             return RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(props)),
-                schema: None,
+                ..Default::default()
             };
         }
         let count = props.len();
@@ -695,9 +694,8 @@ impl SnapshotRowDecodeContext {
                     columns.push(value);
                 } else {
                     return RowData {
-                        columns: Vec::new(),
                         named: Some(Box::new(props)),
-                        schema: None,
+                        ..Default::default()
                     };
                 }
             }
@@ -708,9 +706,8 @@ impl SnapshotRowDecodeContext {
             };
         }
         RowData {
-            columns: Vec::new(),
             named: Some(Box::new(props)),
-            schema: None,
+            ..Default::default()
         }
     }
 }
@@ -730,17 +727,15 @@ fn read_interned_row_data_with_context(
 ) -> RdbFileResult<RowData> {
     if ctx.preserve_named_rows {
         return Ok(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(read_interned_properties(reader)?)),
-            schema: None,
+            ..Default::default()
         });
     }
     let count = reader.count(2)?;
     if count == 0 {
         return Ok(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(HashMap::new())),
-            schema: None,
+            ..Default::default()
         });
     }
     let ref_names = reader.reference_names();
@@ -822,9 +817,8 @@ fn read_interned_row_data_with_context(
         props.insert(name.to_owned(), value);
     }
     Ok(RowData {
-        columns: Vec::new(),
         named: Some(Box::new(props)),
-        schema: None,
+        ..Default::default()
     })
 }
 
@@ -835,17 +829,15 @@ fn read_named_row_data_with_context(
 ) -> RdbFileResult<RowData> {
     if ctx.preserve_named_rows {
         return Ok(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(read_properties(reader)?)),
-            schema: None,
+            ..Default::default()
         });
     }
     let count = reader.count(2)?;
     if count == 0 {
         return Ok(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(HashMap::new())),
-            schema: None,
+            ..Default::default()
         });
     }
     if let Some(declared) = ctx.declared_schema.as_ref().filter(|s| s.len() == count) {
@@ -1052,18 +1044,16 @@ fn read_entity_from_reader_inner(
                 EntityData::Row(read_named_row_data_with_context(reader, ctx)?)
             } else {
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(read_properties(reader)?)),
-                    schema: None,
+                    ..Default::default()
                 })
             }
             #[cfg(not(feature = "full"))]
             {
                 let _ = &mut snapshot_ctx;
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(read_properties(reader)?)),
-                    schema: None,
+                    ..Default::default()
                 })
             }
         }
@@ -1073,18 +1063,16 @@ fn read_entity_from_reader_inner(
                 EntityData::Row(read_interned_row_data_with_context(reader, ctx)?)
             } else {
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(read_interned_properties(reader)?)),
-                    schema: None,
+                    ..Default::default()
                 })
             }
             #[cfg(not(feature = "full"))]
             {
                 let _ = &mut snapshot_ctx;
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(read_interned_properties(reader)?)),
-                    schema: None,
+                    ..Default::default()
                 })
             }
         }

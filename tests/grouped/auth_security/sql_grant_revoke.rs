@@ -1,6 +1,6 @@
+use crate::runtime_ext::as_user;
 use reddb::auth::privileges::{Action, GrantPrincipal, Resource};
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::RedDBRuntime;
 use reddb_rql::ast::{GrantObjectKind, GrantPrincipalRef, QueryExpr};
 use reddb_rql::Parser;
@@ -9,13 +9,6 @@ use std::sync::Arc;
 fn parse(sql: &str) -> QueryExpr {
     let mut p = Parser::new(sql).expect("parser construct");
     p.parse().expect("parse")
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
 }
 
 #[test]

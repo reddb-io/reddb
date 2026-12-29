@@ -225,9 +225,8 @@ fn insert_meta_row(
                     row_id: 0,
                 },
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(fields)),
-                    schema: None,
+                    ..Default::default()
                 }),
             ),
         )
@@ -287,9 +286,8 @@ fn update_migration<const N: usize>(
         fields.insert(key.to_string(), value);
     }
     entity.data = EntityData::Row(RowData {
-        columns: Vec::new(),
         named: Some(Box::new(fields)),
-        schema: None,
+        ..Default::default()
     });
     let _publication = store.vault_publication_lock.lock();
     manager

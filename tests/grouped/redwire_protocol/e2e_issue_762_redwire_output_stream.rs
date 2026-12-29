@@ -1,8 +1,9 @@
+use crate::runtime_ext::read_frame;
 use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb::wire::redwire::{
-    decode_frame, encode_frame, start_redwire_listener_on, Frame, MessageKind, REDWIRE_MAGIC,
+    encode_frame, start_redwire_listener_on, Frame, MessageKind, REDWIRE_MAGIC,
 };
 use reddb::RedDBRuntime;
 
@@ -42,18 +43,6 @@ async fn handshake_anonymous(sock: &mut TcpStream) {
     sock.write_all(&encode_frame(&resp)).await.unwrap();
     let ok = read_frame(sock).await;
     assert_eq!(ok.kind, MessageKind::AuthOk, "expected AuthOk");
-}
-
-async fn read_frame(sock: &mut TcpStream) -> Frame {
-    let mut header = [0u8; 16];
-    sock.read_exact(&mut header).await.expect("read header");
-    let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-    let mut buf = vec![0u8; len];
-    buf[..16].copy_from_slice(&header);
-    if len > 16 {
-        sock.read_exact(&mut buf[16..]).await.expect("read body");
-    }
-    decode_frame(&buf).expect("decode").0
 }
 
 fn open_stream_frame(corr: u64, stream_id: u16, sql: &str) -> Frame {

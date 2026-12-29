@@ -3435,12 +3435,10 @@ fn insert_conflict_columns(
                     };
                     ColumnDescriptor {
                         name,
-                        table_oid: 0,
-                        column_attr: 0,
                         type_oid,
                         type_size: -1,
                         type_mod: -1,
-                        format: 0,
+                        ..Default::default()
                     }
                 })
                 .collect(),
@@ -3851,12 +3849,10 @@ where
         .iter()
         .map(|col| ColumnDescriptor {
             name: col.name.to_string(),
-            table_oid: 0,
-            column_attr: 0,
             type_oid: col.oid.as_u32(),
             type_size: -1,
             type_mod: -1,
-            format: 0,
+            ..Default::default()
         })
         .collect();
     write_frame(stream, &BackendMessage::RowDescription(descriptors)).await

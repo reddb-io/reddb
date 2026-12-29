@@ -53,9 +53,8 @@ fn graph_autocommit_snapshot_excludes_insert_before_wal_publication() {
                     name: "test".into(),
                     email: "test@reddb.io".into(),
                 },
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .unwrap();
         release_send.send(()).unwrap();

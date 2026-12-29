@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec, rt};
 use std::sync::{Arc, Mutex};
 
 use reddb::runtime::ai::cdc_enrichment::{CdcEnrichmentConsumer, EnrichmentConfig};
@@ -8,15 +9,6 @@ use reddb::runtime::ai::local_embedding::{
 use reddb::{RedDBError, RedDBResult, RedDBRuntime};
 
 use super::support::backend_lock;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
-}
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> RedDBError {
     rt.execute_query(sql)

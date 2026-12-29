@@ -68,9 +68,8 @@ fn as_of_errors_on_unversioned_table() {
                 name: "t".to_string(),
                 email: "t@x".to_string(),
             },
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .unwrap();
 
@@ -114,9 +113,8 @@ fn as_of_works_after_opt_in_retroactively() {
                 name: "t".to_string(),
                 email: "t@x".to_string(),
             },
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .unwrap();
     rt.exec("ALTER TABLE products SET VERSIONED = true");
@@ -138,9 +136,8 @@ fn as_of_works_after_opt_in() {
                 name: "t".to_string(),
                 email: "t@x".to_string(),
             },
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .unwrap();
 

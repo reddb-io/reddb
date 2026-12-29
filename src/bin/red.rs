@@ -4028,9 +4028,8 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                 connection_id,
                 message,
                 author,
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .map(|c| {
                 if json_mode {

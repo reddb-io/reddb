@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec, rt as runtime};
 use reddb::runtime::mvcc::{
     clear_current_connection_id, clear_current_tenant, set_current_connection_id,
     set_current_tenant,
@@ -5,15 +6,6 @@ use reddb::runtime::mvcc::{
 use reddb::runtime::RuntimeQueryResult;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
 
 fn ids(result: &RuntimeQueryResult) -> Vec<i64> {
     result

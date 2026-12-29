@@ -1,10 +1,10 @@
 use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt as runtime};
 use reddb::auth::Role;
 use reddb::runtime::mvcc::{
     clear_current_auth_identity, clear_current_connection_id, clear_current_tenant,
     set_current_auth_identity, set_current_connection_id, set_current_tenant,
 };
-use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 const QUEUE_PENDING_COLUMNS: [&str; 8] = [
@@ -17,10 +17,6 @@ const QUEUE_PENDING_COLUMNS: [&str; 8] = [
     "lock_deadline",
     "locked_by",
 ];
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 #[test]
 fn red_queue_pending_exposes_ordering_key() {
@@ -42,11 +38,6 @@ fn red_queue_pending_exposes_ordering_key() {
     assert_eq!(row.get("key"), Some(&Value::text("tenant-7")));
 
     cleanup_scope();
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn cleanup_scope() {

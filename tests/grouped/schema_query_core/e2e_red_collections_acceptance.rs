@@ -1,4 +1,5 @@
 use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -32,15 +33,6 @@ const COLLECTION_COLUMNS: [&str; 19] = [
     "profile",
     "traits",
 ];
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 fn seed_collection_inventory(rt: &RedDBRuntime) {
     exec(rt, "SET TENANT 'acme'");

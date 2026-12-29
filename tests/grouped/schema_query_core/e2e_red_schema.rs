@@ -1,4 +1,5 @@
 use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt as runtime};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -153,15 +154,6 @@ const FORK_COLUMNS: [&str; 8] = [
     "hydrating",
     "hydrated",
 ];
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 fn text<'a>(row: &'a reddb::storage::query::unified::UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {

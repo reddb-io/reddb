@@ -171,9 +171,8 @@ fn relation_search_keeps_branch_and_transaction_snapshots() {
                 name: "test".into(),
                 email: "test@reddb.io".into(),
             },
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .unwrap();
     runtime

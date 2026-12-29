@@ -185,7 +185,7 @@ impl TransactionStatus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ColumnDescriptor {
     pub name: String,
     pub table_oid: u32,
@@ -945,12 +945,10 @@ mod tests {
             &mut out,
             &BackendMessage::RowDescription(vec![ColumnDescriptor {
                 name: "id".to_string(),
-                table_oid: 0,
-                column_attr: 0,
                 type_oid: 23,
                 type_size: 4,
                 type_mod: -1,
-                format: 0,
+                ..Default::default()
             }]),
         )
         .await
@@ -1061,12 +1059,10 @@ mod tests {
             &mut out,
             &BackendMessage::RowDescription(vec![ColumnDescriptor {
                 name: "evil\0col".to_string(),
-                table_oid: 0,
-                column_attr: 0,
                 type_oid: 23,
                 type_size: 4,
                 type_mod: -1,
-                format: 0,
+                ..Default::default()
             }]),
         )
         .await

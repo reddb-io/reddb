@@ -1,3 +1,4 @@
+use crate::runtime_ext::rt as runtime;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -9,12 +10,7 @@ use reddb::server::{RedDBServer, ServerOptions};
 use reddb::service_cli::{
     bind_listener_for_startup, TransportListenerFailure, TransportListenerState, TransportReadiness,
 };
-use reddb::RedDBRuntime;
 use serde_json::{json, Value as JsonValue};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn occupy_random_port() -> (TcpListener, String) {
     let occupier = TcpListener::bind("127.0.0.1:0").expect("seed bind");

@@ -3,43 +3,16 @@ mod support {
 }
 
 use proptest::prelude::*;
-use reddb_rql::parser::{self, ParseError, ParserLimits};
+use reddb_rql::parser::{self, ParserLimits};
 use support::parser_hardening::{
-    self as harness, assert_no_panic_on, corpus::timeseries_adversarial_inputs, timeseries_grammar,
-    HardenedParser,
+    self as harness, corpus::timeseries_adversarial_inputs, timeseries_grammar, HardenedParser,
 };
 
-pub struct TimeseriesParser;
-
-impl HardenedParser for TimeseriesParser {
-    type Error = ParseError;
-
-    fn parse(input: &str) -> Result<(), Self::Error> {
-        parser::parse(input).map(|_| ())
-    }
-
-    fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
-        let mut p = parser::Parser::with_limits(input, limits)?;
-        p.parse().map(|_| ())
-    }
-}
+type TimeseriesParser = harness::RqlHardenedParser;
 
 #[test]
 fn timeseries_parser_does_not_panic_on_adversarial_corpus() {
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            for (name, input) in timeseries_adversarial_inputs() {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    assert_no_panic_on::<TimeseriesParser>(&input);
-                }));
-                if result.is_err() {
-                    panic!("timeseries adversarial corpus entry {} panicked", name);
-                }
-            }
-        })
-        .expect("spawn corpus thread");
-    handle.join().expect("corpus thread panic");
+    harness::run_adversarial_corpus("timeseries", timeseries_adversarial_inputs());
 }
 
 proptest! {

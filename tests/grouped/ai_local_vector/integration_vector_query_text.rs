@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec, rt};
 use reddb::application::{CreateVectorInput, EntityUseCases, ExecuteQueryInput};
 use reddb::runtime::ai::cdc_enrichment::CdcEnrichmentConsumer;
 use reddb::runtime::ai::local_embedding::{
@@ -13,15 +14,6 @@ use std::sync::Arc;
 use std::thread;
 
 use super::support::{backend_lock, with_provider_process};
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
-}
 
 fn text(record: &UnifiedRecord, column: &str) -> String {
     match record.get(column) {

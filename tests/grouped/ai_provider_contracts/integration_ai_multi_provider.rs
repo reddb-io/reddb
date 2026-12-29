@@ -1,3 +1,4 @@
+use crate::runtime_ext::rt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -11,10 +12,6 @@ use reddb::RedDBRuntime;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn assert_local_models_disabled_error(msg: &str) {
     let lower = msg.to_ascii_lowercase();

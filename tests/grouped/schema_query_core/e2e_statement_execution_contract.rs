@@ -1,4 +1,5 @@
 use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt as runtime};
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -10,10 +11,6 @@ use reddb::runtime::mvcc::{
 };
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn persistent_runtime(path: &support::TempDbFile) -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("persistent runtime")
@@ -57,11 +54,6 @@ fn wait_for_result_blob_insertions(
         expected,
         "{message}"
     );
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {

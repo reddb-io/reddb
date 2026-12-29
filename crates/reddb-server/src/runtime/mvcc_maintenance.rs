@@ -2452,15 +2452,13 @@ mod tests {
         }
         let commit = runtime
             .vcs_commit(CreateCommitInput {
-                connection_id: 0,
                 message: "before update".into(),
                 author: Author {
                     name: "test".into(),
                     email: "test@reddb.io".into(),
                 },
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .unwrap();
         let (_, reader) = runtime.snapshot_manager().fresh_retained_snapshot();

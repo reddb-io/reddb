@@ -4961,12 +4961,11 @@ mod tests {
             let mut entity =
                 UnifiedEntity::table_row(EntityId::new(1_000_000 + id), "payload_keys", id, vec![]);
             entity.data = EntityData::Row(RowData {
-                columns: vec![],
-                schema: None,
                 named: Some(Box::new(std::collections::HashMap::from([
                     ("key".into(), Value::text(format!("key{id:04}"))),
                     ("value".into(), Value::Blob(vec![7; 32 * 1024])),
                 ]))),
+                ..Default::default()
             });
             manager.insert(entity).expect("key");
         }

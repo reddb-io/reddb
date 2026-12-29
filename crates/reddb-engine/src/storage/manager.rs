@@ -4900,12 +4900,11 @@ mod tests {
                 let mut entity =
                     UnifiedEntity::table_row(EntityId::new(id), collection, id, vec![]);
                 entity.data = EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(HashMap::from([
                         (field.clone(), Value::Integer(id as i64)),
                         ("id".into(), Value::Integer(id as i64)),
                     ]))),
-                    schema: None,
+                    ..Default::default()
                 });
                 manager.restore_snapshot_row_layout(&mut entity);
                 let row = entity.data.as_row().expect("row");

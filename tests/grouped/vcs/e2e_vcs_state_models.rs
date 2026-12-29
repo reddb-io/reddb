@@ -23,9 +23,8 @@ fn commit(rt: &RedDBRuntime) -> String {
         connection_id: 9101,
         message: "state".into(),
         author: author(),
-        committer: None,
-        amend: false,
         allow_empty: true,
+        ..Default::default()
     })
     .expect("commit")
     .hash

@@ -1,3 +1,4 @@
+use crate::runtime_ext::read_frame;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -5,7 +6,7 @@ use reddb::auth::{OAuthConfig, OAuthIdentityMode, OAuthValidator, Role};
 use reddb::wire::redwire::{start_redwire_listener, RedWireConfig};
 use reddb::RedDBRuntime;
 use reddb_client::redwire::{Frame, MessageKind};
-use reddb_wire::redwire::{decode_frame, encode_frame, supported_client_preface};
+use reddb_wire::redwire::{encode_frame, supported_client_preface};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -314,18 +315,6 @@ async fn run_handshake(addr: SocketAddr, jwt: &str) -> Frame {
         .expect("auth response");
 
     read_frame(&mut sock).await
-}
-
-async fn read_frame(sock: &mut TcpStream) -> Frame {
-    let mut header = [0u8; 16];
-    sock.read_exact(&mut header).await.expect("read header");
-    let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-    let mut buf = vec![0u8; len];
-    buf[..16].copy_from_slice(&header);
-    if len > 16 {
-        sock.read_exact(&mut buf[16..]).await.expect("read body");
-    }
-    decode_frame(&buf).expect("decode").0
 }
 
 #[tokio::test]

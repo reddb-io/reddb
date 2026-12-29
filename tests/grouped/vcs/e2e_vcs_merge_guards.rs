@@ -55,9 +55,8 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
                 connection_id: 8201,
                 message: message.into(),
                 author: author(),
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .expect("commit")
     };

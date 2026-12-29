@@ -1,12 +1,9 @@
+use crate::runtime_ext::rt;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 const HOUR_NS: u64 = 3_600_000_000_000;
 const GEOFENCE_POLYGON: &str =

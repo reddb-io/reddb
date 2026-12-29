@@ -1,12 +1,9 @@
+use crate::runtime_ext::rt as runtime;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     CreateTimeSeriesInput, CreateTimeSeriesPointInput, EntityUseCases, SchemaUseCases,
 };
 use reddb::runtime::RedDBRuntime;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn create_timeseries(rt: &RedDBRuntime, name: &str) {
     SchemaUseCases::new(rt)

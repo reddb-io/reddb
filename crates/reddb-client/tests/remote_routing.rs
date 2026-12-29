@@ -240,11 +240,9 @@ async fn high_level_client_routes_over_tcp_http_websocket_and_tls() {
             membership.primary.addr = primary.clone();
             membership.replicas.push(ReplicaInfo {
                 addr: replica,
-                region: String::new(),
                 healthy: true,
-                lag_ms: 0,
                 last_applied_lsn: 100,
-                rebootstrapping: false,
+                ..Default::default()
             });
         }
         let mut uri = url::Url::parse(&primary).expect("test URI");
@@ -558,11 +556,9 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
             membership.primary.addr = primary.clone();
             membership.replicas.push(ReplicaInfo {
                 addr: replica,
-                region: String::new(),
                 healthy: true,
-                lag_ms: 0,
                 last_applied_lsn: 500,
-                rebootstrapping: false,
+                ..Default::default()
             });
         }
         let mut uri = url::Url::parse(&primary).expect("test URI");
@@ -1160,11 +1156,10 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         t.primary.addr = hp_addr.clone();
         t.replicas = vec![ReplicaInfo {
             addr: hr_addr.clone(),
-            region: String::new(),
             healthy: true,
             lag_ms: 10,
             last_applied_lsn: 50,
-            rebootstrapping: false,
+            ..Default::default()
         }];
     }
 
@@ -1226,11 +1221,9 @@ async fn b118c_single_endpoint_never_dials_advertised_peers_and_pins_to_seed() {
         },
         replicas: vec![ReplicaInfo {
             addr: peer_wire_addr.clone(),
-            region: String::new(),
             healthy: true,
-            lag_ms: 0,
             last_applied_lsn: 10,
-            rebootstrapping: false,
+            ..Default::default()
         }],
     }));
     let (seed_addr, seed_task) = start_node(
@@ -1616,11 +1609,9 @@ async fn b118c_auto_routing_degrades_to_single_endpoint_when_peers_unreachable()
         },
         replicas: vec![ReplicaInfo {
             addr: unreachable_peer,
-            region: String::new(),
             healthy: true,
-            lag_ms: 0,
             last_applied_lsn: 10,
-            rebootstrapping: false,
+            ..Default::default()
         }],
     }));
     let (seed_addr, seed_task) = start_node(

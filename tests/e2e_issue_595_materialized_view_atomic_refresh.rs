@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec;
 #[allow(dead_code)]
 mod support;
 
@@ -8,11 +9,6 @@ use std::time::{Duration, Instant};
 
 fn persistent_path(prefix: &str) -> support::TempDbFile {
     support::temp_db_file(prefix)
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
 }
 
 fn run_with_large_stack(name: &str, f: fn()) {

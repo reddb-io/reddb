@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec_ok as exec;
 use crate::runtime_ext::RuntimeTestExt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -16,11 +17,6 @@ use super::support::PersistentRuntime;
 
 fn open_rt() -> PersistentRuntime {
     super::support::persistent_test_runtime("ask-search-conformance")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn seed_multi_model(rt: &RedDBRuntime) {

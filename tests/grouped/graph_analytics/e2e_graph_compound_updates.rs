@@ -1,25 +1,7 @@
+use crate::runtime_ext::{exec, only_record, rt as runtime};
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
-
-fn only_record(result: &reddb::runtime::RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "{:?}",
-        result.result.records
-    );
-    &result.result.records[0]
-}
 
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {

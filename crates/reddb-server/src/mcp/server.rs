@@ -2126,9 +2126,8 @@ impl McpServer {
                     name: author_name.to_string(),
                     email: format!("{author_name}@reddb.local"),
                 },
-                committer: None,
-                amend: false,
                 allow_empty,
+                ..Default::default()
             })
             .map_err(|e| e.to_string())?;
         let mut obj = Map::new();

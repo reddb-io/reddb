@@ -1,8 +1,10 @@
 #[path = "support/runtime_ext.rs"]
 mod runtime_ext;
+#[path = "support/tracked_alloc.rs"]
+mod tracked_alloc;
 use runtime_ext::RuntimeTestExt;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
+use tracked_alloc::{TrackedAllocator, LIVE_BYTES, PEAK_BYTES};
 
 use reddb_server::{EntityData, RedDBOptions, RedDBRuntime, RedDBServer, ScanCursor};
 use reddb_types::Value;
@@ -10,58 +12,14 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::Duration;
 
-struct TrackedAllocator;
-
 #[global_allocator]
 static ALLOCATOR: TrackedAllocator = TrackedAllocator;
-static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
-static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 static MEASUREMENT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn measurement_lock() -> std::sync::MutexGuard<'static, ()> {
     MEASUREMENT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn account_allocated(bytes: usize) {
-    let live = LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
-}
-
-unsafe impl GlobalAlloc for TrackedAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() {
-            account_allocated(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        if !pointer.is_null() {
-            account_allocated(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) };
-        LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let replacement = unsafe { System.realloc(pointer, layout, size) };
-        if !replacement.is_null() {
-            if size >= layout.size() {
-                account_allocated(size - layout.size());
-            } else {
-                LIVE_BYTES.fetch_sub(layout.size() - size, Ordering::Relaxed);
-            }
-        }
-        replacement
-    }
 }
 
 fn get(addr: std::net::SocketAddr, path: &str) -> serde_json::Value {
@@ -470,9 +428,8 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
         let mut entity =
             UnifiedEntity::table_row(EntityId::new(1_000_000 + id), "wire_rows", id, vec![]);
         entity.data = EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(fields)),
-            schema: None,
+            ..Default::default()
         });
         base.insert(
             &entity.id.raw().to_be_bytes(),
@@ -503,12 +460,11 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
         let mut overlay =
             UnifiedEntity::table_row(EntityId::new(1_000_004), "wire_rows", 4, vec![]);
         overlay.data = EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(HashMap::from([
                 ("id".into(), Value::Integer(4)),
                 ("payload".into(), Value::text("live")),
             ]))),
-            schema: None,
+            ..Default::default()
         });
         runtime
             .db()

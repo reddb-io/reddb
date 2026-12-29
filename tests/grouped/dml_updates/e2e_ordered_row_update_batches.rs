@@ -1,16 +1,8 @@
+use crate::runtime_ext::{exec, rt as runtime};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
 
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {

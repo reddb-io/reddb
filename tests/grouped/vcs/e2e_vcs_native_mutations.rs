@@ -56,9 +56,8 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
                     name: "test".into(),
                     email: "test@reddb.io".into(),
                 },
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .expect("checkpoint");
         runtime

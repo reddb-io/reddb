@@ -1882,11 +1882,9 @@ mod tests {
                     })),
                     EntityData::TimeSeries(Box::new(TimeSeriesData {
                         metric: "idle".into(),
-                        series_id: None,
                         timestamp_ns: 7,
                         value: 0.5,
-                        tags: Default::default(),
-                        fields: Default::default(),
+                        ..Default::default()
                     })),
                 ),
                 (

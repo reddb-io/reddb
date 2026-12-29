@@ -1,10 +1,11 @@
+use crate::runtime_ext::author;
 use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb::application::vcs::{
-    AsOfSpec, Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput,
-    CreateTagInput, DiffInput, LogInput, LogRange, MergeInput, MergeOpts, MergeStrategy,
-    ResetInput, ResetMode, StatusInput,
+    AsOfSpec, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, CreateTagInput,
+    DiffInput, LogInput, LogRange, MergeInput, MergeOpts, MergeStrategy, ResetInput, ResetMode,
+    StatusInput,
 };
 use reddb::application::VcsUseCases;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -14,21 +15,13 @@ fn rt() -> Arc<RedDBRuntime> {
     Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime boots"))
 }
 
-fn author() -> Author {
-    Author {
-        name: "test".to_string(),
-        email: "test@reddb.io".to_string(),
-    }
-}
-
 fn commit_input(conn: u64, msg: &str) -> CreateCommitInput {
     CreateCommitInput {
         connection_id: conn,
         message: msg.to_string(),
         author: author(),
-        committer: None,
-        amend: false,
         allow_empty: true,
+        ..Default::default()
     }
 }
 

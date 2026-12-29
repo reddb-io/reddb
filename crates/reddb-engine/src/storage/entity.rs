@@ -151,7 +151,7 @@ impl EntityData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RowData {
     pub columns: Vec<Value>,
     pub named: Option<Box<HashMap<String, Value>>>,
@@ -162,8 +162,7 @@ impl RowData {
     pub fn new(columns: Vec<Value>) -> Self {
         Self {
             columns,
-            named: None,
-            schema: None,
+            ..Default::default()
         }
     }
 
@@ -444,7 +443,7 @@ impl VectorData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TimeSeriesData {
     pub metric: String,
     pub series_id: Option<u64>,

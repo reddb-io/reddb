@@ -3845,8 +3845,7 @@ mod tests {
                 series_id: Some(id),
                 timestamp_ns: 1,
                 value: 42.0,
-                tags: Default::default(),
-                fields: Default::default(),
+                ..Default::default()
             })),
         );
         let change = change_record_from_entity(
@@ -3897,14 +3896,13 @@ mod tests {
                 })),
                 EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                     metric: metric.into(),
-                    series_id: None,
                     timestamp_ns: id * 100,
                     value: id as f64,
-                    tags: Default::default(),
                     fields: std::collections::HashMap::from([(
                         "region".to_string(),
                         reddb_types::Value::text(format!("r{id}")),
                     )]),
+                    ..Default::default()
                 })),
             )
         };

@@ -7,7 +7,7 @@ pub type CommitHash = String;
 
 pub type RefName = String;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Author {
     pub name: String,
     pub email: String,
@@ -41,7 +41,7 @@ pub struct Ref {
     pub protected: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateCommitInput {
     pub connection_id: u64,
     pub message: String,

@@ -1,12 +1,8 @@
+use crate::runtime_ext::rt;
 use reddb::application::{
     CreateTableColumnInput, CreateTableInput, CreateTablePartitionKind, CreateTablePartitionSpec,
     SchemaUseCases,
 };
-use reddb::RedDBRuntime;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn column(name: &str, ty: &str) -> CreateTableColumnInput {
     CreateTableColumnInput {
@@ -24,16 +20,11 @@ fn create_table_accepts_partition_by_range() {
         .create_table(CreateTableInput {
             name: "events".to_string(),
             columns: vec![column("id", "INTEGER"), column("event_ts", "INTEGER")],
-            if_not_exists: false,
-            default_ttl_ms: None,
-            context_index_fields: Vec::new(),
-            timestamps: false,
             partition_by: Some(CreateTablePartitionSpec {
                 kind: CreateTablePartitionKind::Range,
                 column: "event_ts".to_string(),
             }),
-            tenant_by: None,
-            append_only: false,
+            ..Default::default()
         })
         .expect("partitioned table should land via app-level port");
 }
@@ -46,13 +37,8 @@ fn create_table_accepts_tenant_by() {
         .create_table(CreateTableInput {
             name: "tenant_rows".to_string(),
             columns: vec![column("id", "INTEGER"), column("tenant_id", "TEXT")],
-            if_not_exists: false,
-            default_ttl_ms: None,
-            context_index_fields: Vec::new(),
-            timestamps: false,
-            partition_by: None,
             tenant_by: Some("tenant_id".to_string()),
-            append_only: false,
+            ..Default::default()
         })
         .expect("tenant-scoped table should land via app-level port");
 }

@@ -33,9 +33,8 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
                 name: "test".into(),
                 email: "test@reddb.io".into(),
             },
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .expect("commit");
     runtime
@@ -148,9 +147,8 @@ fn timeseries_branch_merges_preserve_history_after_recovery() {
                 connection_id: 9003,
                 message: "snapshot".into(),
                 author: author(),
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .expect("commit")
             .hash
@@ -283,9 +281,8 @@ fn check_branch_history_profile(
                     name: "test".into(),
                     email: "test@reddb.io".into(),
                 },
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .expect("commit")
             .hash
@@ -497,9 +494,8 @@ fn vcs_typed_divergent_merge_delete_and_recovery() {
                 connection_id: 9001,
                 message: "snapshot".into(),
                 author: author(),
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .expect("commit")
             .hash
@@ -615,9 +611,8 @@ fn timeseries_read_bridge_ignores_shared_chunks_after_branching() {
                     connection_id: connection,
                     message: "points".into(),
                     author: author(),
-                    committer: None,
-                    amend: false,
                     allow_empty: true,
+                    ..Default::default()
                 })
                 .expect("commit")
         };

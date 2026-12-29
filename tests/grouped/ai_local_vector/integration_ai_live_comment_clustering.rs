@@ -1,3 +1,4 @@
+use crate::runtime_ext::rt;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{CreateRowInput, EntityUseCases, ExecuteQueryInput};
 use reddb::json::{from_str, to_string, Map, Value as JsonValue};
@@ -68,10 +69,6 @@ struct ClusterAssignment {
     cluster_id: i32,
     linked_row_id: u64,
     content: String,
-}
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
 }
 
 fn required_env(key: &str) -> String {

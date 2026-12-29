@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec_ok as exec;
 use crate::runtime_ext::RuntimeTestExt;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -21,11 +22,6 @@ mod evidence_review;
 
 fn open_rt() -> PersistentRuntime {
     super::support::persistent_test_runtime("ask-planner-core")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn configure_planner(rt: &RedDBRuntime) {

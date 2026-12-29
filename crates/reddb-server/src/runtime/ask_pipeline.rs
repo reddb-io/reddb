@@ -1193,13 +1193,12 @@ mod tests {
                     row_id: id,
                 },
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(
                         [("body".to_string(), Value::text("ticket FDD-1".to_string()))]
                             .into_iter()
                             .collect(),
                     )),
-                    schema: None,
+                    ..Default::default()
                 }),
             ),
             matched_literal: "FDD-1".to_string(),

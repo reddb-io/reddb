@@ -1,16 +1,13 @@
+use crate::runtime_ext::{exec, rt as runtime};
 #[path = "../../support/mod.rs"]
 mod support;
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
+use reddb::runtime::RuntimeQueryResult;
 use reddb::storage::query::UnifiedRecord;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn red_queues_test_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -23,11 +20,6 @@ fn unique_ident(prefix: &str) -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("{prefix}_{unique}")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
 }
 
 fn rows(result: &RuntimeQueryResult) -> &[UnifiedRecord] {

@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec, only_record, read_event_payload, rt as runtime};
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -5,20 +6,6 @@ mod support;
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
-
-fn only_record(result: &reddb::runtime::RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(result.result.records.len(), 1, "expected one row");
-    &result.result.records[0]
-}
 
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {
@@ -31,25 +18,6 @@ fn float_field(record: &UnifiedRecord, field: &str) -> f64 {
     match record.get(field) {
         Some(Value::Float(value)) => *value,
         other => panic!("expected {field} float field, got {other:?} in {record:?}"),
-    }
-}
-
-fn read_event_payload(rt: &RedDBRuntime, queue: &str) -> serde_json::Value {
-    let result = exec(
-        rt,
-        &format!("QUEUE READ {queue} GROUP evt_readers CONSUMER c1 COUNT 1"),
-    );
-    let record = result
-        .result
-        .records
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("no event in queue {queue}"));
-    match record.get("payload") {
-        Some(Value::Json(bytes)) => {
-            serde_json::from_slice(bytes).expect("event payload should be valid JSON")
-        }
-        other => panic!("expected Json payload, got {other:?}"),
     }
 }
 

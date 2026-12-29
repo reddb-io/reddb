@@ -1,3 +1,4 @@
+use crate::runtime_ext::wait_for_port;
 use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,20 +15,6 @@ use reddb::{GrpcServerOptions, RedDBGrpcServer};
 
 use tonic::transport::Endpoint;
 use tonic::Code;
-
-async fn wait_for_port(port: u16, max_ms: u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(max_ms);
-    while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("gRPC server never came up on port {port}");
-}
 
 fn build_runtime_and_server(
     table_ddl: &str,

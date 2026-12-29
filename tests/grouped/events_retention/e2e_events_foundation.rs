@@ -1,40 +1,13 @@
+use crate::runtime_ext::{exec, read_event_payload, rt};
 use reddb::catalog::{CollectionModel, SubscriptionOperation};
 use reddb::runtime::mvcc::{clear_current_tenant, set_current_tenant};
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err}"))
-}
-
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
     match rt.execute_query(sql) {
         Ok(_) => panic!("expected error for {sql}"),
         Err(err) => err.to_string(),
-    }
-}
-
-fn read_event_payload(rt: &RedDBRuntime, queue: &str) -> serde_json::Value {
-    let result = exec(
-        rt,
-        &format!("QUEUE READ {queue} GROUP evt_readers CONSUMER c1 COUNT 1"),
-    );
-    let record = result
-        .result
-        .records
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("no event in queue {queue}"));
-    match record.get("payload") {
-        Some(Value::Json(bytes)) => {
-            serde_json::from_slice(bytes).expect("event payload should be valid JSON")
-        }
-        other => panic!("expected Json payload, got {other:?}"),
     }
 }
 

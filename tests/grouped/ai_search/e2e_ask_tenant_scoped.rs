@@ -1,18 +1,13 @@
+use crate::runtime_ext::exec_ok as exec;
 use reddb::application::SearchContextInput;
 use reddb::runtime::mvcc::{
     clear_current_connection_id, set_current_connection_id, set_current_tenant,
 };
-use reddb::RedDBRuntime;
 
 use super::support::PersistentRuntime;
 
 fn open_runtime() -> PersistentRuntime {
     super::support::persistent_test_runtime("ask-tenant-scoped")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 #[test]

@@ -335,11 +335,10 @@ mod aux_metadata_dump_tests {
                     })),
                     EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                         metric: "cpu.idle".to_string(),
-                        series_id: None,
                         timestamp_ns,
                         value: 94.8,
                         tags: tags.clone(),
-                        fields: HashMap::new(),
+                        ..Default::default()
                     })),
                 );
                 UnifiedStore::serialize_entity_record(&entity, None, reddb_file::STORE_VERSION_V10)
@@ -371,9 +370,8 @@ mod aux_metadata_dump_tests {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(dictionary_fields)),
-                schema: None,
+                ..Default::default()
             }),
         );
         let dictionary_bytes =
@@ -392,8 +390,7 @@ mod aux_metadata_dump_tests {
                             series_id: Some(0),
                             timestamp_ns,
                             value: 94.8,
-                            tags: HashMap::new(),
-                            fields: HashMap::new(),
+                            ..Default::default()
                         })),
                     );
                     UnifiedStore::serialize_entity_record(&entity, None, STORE_VERSION_V11).len()

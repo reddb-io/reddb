@@ -1,4 +1,5 @@
 use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt};
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
@@ -13,15 +14,6 @@ const EXPLAIN_ANALYZE_COLUMNS: &[&str] = &[
     "actual_ms",
     "depth",
 ];
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 fn explain_plan_ops(result: &reddb::runtime::RuntimeQueryResult) -> Vec<&str> {
     result

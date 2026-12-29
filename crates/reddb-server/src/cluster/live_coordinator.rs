@@ -26239,7 +26239,6 @@ mod tests {
                 },
                 crate::storage::unified::entity::EntityData::Row(
                     crate::storage::unified::entity::RowData {
-                        columns: Vec::new(),
                         named: Some(Box::new(
                             [
                                 ("id".to_string(), Value::Integer(eid as i64)),
@@ -26248,7 +26247,7 @@ mod tests {
                             .into_iter()
                             .collect(),
                         )),
-                        schema: None,
+                        ..Default::default()
                     },
                 ),
             );
@@ -26717,7 +26716,6 @@ mod tests {
             },
             crate::storage::unified::entity::EntityData::Row(
                 crate::storage::unified::entity::RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(
                         [
                             ("id".to_string(), Value::Integer(eid as i64)),
@@ -26726,7 +26724,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                     )),
-                    schema: None,
+                    ..Default::default()
                 },
             ),
         );

@@ -163,12 +163,10 @@ pub(super) fn column_descriptor(name: &str, oid: u32) -> ColumnDescriptor {
     };
     ColumnDescriptor {
         name: name.to_owned(),
-        table_oid: 0,
-        column_attr: 0,
         type_oid: oid,
         type_size: size,
         type_mod: -1,
-        format: 0,
+        ..Default::default()
     }
 }
 

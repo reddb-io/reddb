@@ -309,8 +309,6 @@ fn assert_catalog_rejected(value: Option<Value>) {
                         row_id: 0,
                     },
                     EntityData::Row(RowData {
-                        columns: Vec::new(),
-                        schema: None,
                         named: Some(Box::new(
                             std::iter::once((
                                 "key".to_string(),
@@ -319,6 +317,7 @@ fn assert_catalog_rejected(value: Option<Value>) {
                             .chain(value.map(|v| ("value".to_string(), v)))
                             .collect(),
                         )),
+                        ..Default::default()
                     }),
                 ),
             )

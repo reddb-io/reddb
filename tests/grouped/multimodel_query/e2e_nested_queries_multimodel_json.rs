@@ -1,14 +1,6 @@
+use crate::runtime_ext::{exec, rt as runtime};
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
 
 fn first_record<'a>(
     result: &'a reddb::runtime::RuntimeQueryResult,

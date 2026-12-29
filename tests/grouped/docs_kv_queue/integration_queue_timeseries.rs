@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec, rt};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -15,15 +16,6 @@ use reddb_types::Value;
 use std::collections::{HashMap, HashSet};
 
 use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
-}
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
     rt.execute_query(sql)
@@ -1450,11 +1442,9 @@ fn test_timeseries_time_bucket_aggregate_query() {
             })),
             EntityData::TimeSeries(Box::new(TimeSeriesData {
                 metric: "cpu.usage".to_string(),
-                series_id: None,
                 timestamp_ns,
                 value,
-                tags: HashMap::new(),
-                fields: HashMap::new(),
+                ..Default::default()
             })),
         );
         store

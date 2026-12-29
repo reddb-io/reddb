@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec, only_record, rt as runtime, uint_value};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -6,7 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use reddb::api::DurabilityMode;
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
+use reddb::runtime::RedDBRuntime;
 use reddb::server::RedDBServer;
 use reddb::storage::query::UnifiedRecord;
 use reddb::storage::wal::{WalReader, WalRecord};
@@ -20,33 +21,6 @@ const PROB_HLL_STATE_PREFIX: &str = "probabilistic.hll.";
 const PROB_SKETCH_STATE_PREFIX: &str = "probabilistic.sketch.";
 const PROB_FILTER_STATE_PREFIX: &str = "probabilistic.filter.";
 const PROB_ENCODING_MARKER_KEY: &str = "probabilistic.state_encoding";
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
-    &result.result.records[0]
-}
-
-fn uint_value(row: &UnifiedRecord, column: &str) -> u64 {
-    match row.get(column) {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer column {column}, got {other:?}"),
-    }
-}
 
 fn bool_value(row: &UnifiedRecord, column: &str) -> bool {
     match row.get(column) {
@@ -179,7 +153,6 @@ fn insert_config_value(rt: &RedDBRuntime, key: &str, value: Value) {
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(
                 [
                     ("key".to_string(), Value::text(key.to_string())),
@@ -188,7 +161,7 @@ fn insert_config_value(rt: &RedDBRuntime, key: &str, value: Value) {
                 .into_iter()
                 .collect(),
             )),
-            schema: None,
+            ..Default::default()
         }),
     );
     store

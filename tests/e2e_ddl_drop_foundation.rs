@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec_ok as exec, rt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,10 +17,6 @@ use reddb_types::Value;
 mod support;
 
 const TEST_CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn ddl_drop_test_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -64,11 +61,6 @@ fn text_field(row: &UnifiedRecord, field: &str) -> String {
         Some(Value::Text(value)) => value.to_string(),
         other => panic!("expected text field {field}, got {other:?}"),
     }
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err}"));
 }
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {

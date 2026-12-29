@@ -741,9 +741,8 @@ mod tests {
                 row_id: id,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(named)),
-                schema: None,
+                ..Default::default()
             }),
         )
     }

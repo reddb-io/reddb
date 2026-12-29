@@ -1,3 +1,4 @@
+use crate::runtime_ext::red_binary;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -6,10 +7,6 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 #[path = "../../support/free_port.rs"]
 mod free_port;

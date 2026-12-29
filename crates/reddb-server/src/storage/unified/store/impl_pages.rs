@@ -6407,11 +6407,10 @@ mod checkpoint_work_tests {
                             row_id: id,
                         },
                         EntityData::Row(RowData {
-                            columns: vec![],
                             named: Some(Box::new(
                                 fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
                             )),
-                            schema: None,
+                            ..Default::default()
                         }),
                     );
                     store.insert_auto(name, entity).unwrap();

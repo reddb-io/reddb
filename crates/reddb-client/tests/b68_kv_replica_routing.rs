@@ -456,9 +456,8 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
                 addr: drop_replica,
                 region: "us-east".into(),
                 healthy: true,
-                lag_ms: 0,
                 last_applied_lsn: 100,
-                rebootstrapping: false,
+                ..Default::default()
             });
         }
         let mut drop_uri = url::Url::parse(&drop_primary).expect("drop URI");

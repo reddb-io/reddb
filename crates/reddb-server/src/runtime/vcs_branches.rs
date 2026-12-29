@@ -38,9 +38,8 @@ mod tests {
                 connection_id: connection,
                 message: "test".into(),
                 author: author(),
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .expect("commit")
     }
@@ -561,9 +560,8 @@ pub(super) fn stage_metadata(
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(fields)),
-            schema: None,
+            ..Default::default()
         }),
     );
     publication.inserts.push((collection.into(), entity, None));

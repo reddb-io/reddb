@@ -1,6 +1,6 @@
+use crate::runtime_ext::{bind_port, wait_for_port};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 #[path = "../../support/mod.rs"]
 mod support;
@@ -16,12 +16,6 @@ use reddb::grpc::proto::Empty;
 use reddb::{GrpcServerOptions, RedDBGrpcServer};
 
 use tonic::metadata::MetadataValue;
-
-fn bind_port() -> (std::net::TcpListener, u16) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let port = listener.local_addr().expect("gRPC address").port();
-    (listener, port)
-}
 
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -88,20 +82,6 @@ fn encode_jwt(claims: &serde_json::Value) -> String {
     let p = b64url(&serde_json::to_vec(claims).unwrap());
     let s = b64url(&[1u8, 2, 3, 4]);
     format!("{h}.{p}.{s}")
-}
-
-async fn wait_for_port(port: u16, max_ms: u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(max_ms);
-    while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("server never came up on port {port}");
 }
 
 fn make_server(

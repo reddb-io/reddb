@@ -1,11 +1,7 @@
+use crate::runtime_ext::rt;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
-use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 #[test]
 fn returning_star_on_insert_returns_inserted_row() {

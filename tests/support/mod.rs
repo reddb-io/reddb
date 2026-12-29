@@ -470,13 +470,10 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                     ..Default::default()
                 },
             ],
-            if_not_exists: false,
             default_ttl_ms: Some(ACCOUNTS_TTL_MS),
             context_index_fields: vec!["username".into(), "status".into()],
             timestamps: true,
-            partition_by: None,
-            tenant_by: None,
-            append_only: false,
+            ..Default::default()
         })
         .expect("api create_table accounts should succeed");
 

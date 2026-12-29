@@ -1,3 +1,4 @@
+use crate::runtime_ext::rt;
 use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
@@ -13,10 +14,6 @@ use reddb::json::Value as JsonValue;
 use reddb::MetadataValue;
 use reddb::{EntityUseCases, NativeUseCases, RedDBRuntime};
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
-}
 
 #[test]
 fn test_row_create_and_query() {
@@ -226,12 +223,11 @@ fn test_table_row_logical_identity_compatibility() {
             row_id: 1,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(HashMap::from([
                 ("name".to_string(), Value::text("legacy")),
                 ("seen".to_string(), Value::Integer(1)),
             ]))),
-            schema: None,
+            ..Default::default()
         }),
     );
     assert!(!legacy.has_explicit_logical_id());
@@ -244,12 +240,11 @@ fn test_table_row_logical_identity_compatibility() {
             row_id: 2,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(HashMap::from([
                 ("name".to_string(), Value::text("versioned")),
                 ("seen".to_string(), Value::Integer(1)),
             ]))),
-            schema: None,
+            ..Default::default()
         }),
     );
     versioned.set_logical_id(EntityId::new(100));

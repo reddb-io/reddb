@@ -1,13 +1,9 @@
+use crate::runtime_ext::rt as runtime;
 use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
-use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 #[test]
 fn document_body_param_bound_string_is_rejected() {

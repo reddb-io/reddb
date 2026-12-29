@@ -3,43 +3,17 @@ mod support {
 }
 
 use proptest::prelude::*;
-use reddb_rql::parser::{self, ParseError, ParserLimits};
+use reddb_rql::parser::ParserLimits;
 use support::parser_hardening::{
-    self as harness, assert_no_panic_on, corpus::vector_search_adversarial_inputs,
-    vector_search_grammar, HardenedParser,
+    self as harness, corpus::vector_search_adversarial_inputs, vector_search_grammar,
+    HardenedParser,
 };
 
-pub struct VectorParser;
-
-impl HardenedParser for VectorParser {
-    type Error = ParseError;
-
-    fn parse(input: &str) -> Result<(), Self::Error> {
-        parser::parse(input).map(|_| ())
-    }
-
-    fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
-        let mut p = parser::Parser::with_limits(input, limits)?;
-        p.parse().map(|_| ())
-    }
-}
+type VectorParser = harness::RqlHardenedParser;
 
 #[test]
 fn vector_parser_does_not_panic_on_adversarial_corpus() {
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            for (name, input) in vector_search_adversarial_inputs() {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    assert_no_panic_on::<VectorParser>(&input);
-                }));
-                if result.is_err() {
-                    panic!("vector-search adversarial corpus entry {} panicked", name);
-                }
-            }
-        })
-        .expect("spawn corpus thread");
-    handle.join().expect("corpus thread panic");
+    harness::run_adversarial_corpus("vector-search", vector_search_adversarial_inputs());
 }
 
 proptest! {

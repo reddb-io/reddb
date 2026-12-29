@@ -307,9 +307,8 @@ impl ControlEventLedger for RuntimeLedger {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(named)),
-                schema: None,
+                ..Default::default()
             }),
         );
         let store = self

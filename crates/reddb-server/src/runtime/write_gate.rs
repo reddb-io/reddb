@@ -1087,12 +1087,8 @@ mod tests {
             last_acked_lsn,
             last_sent_lsn: last_acked_lsn,
             last_durable_lsn: last_acked_lsn,
-            apply_error_count: 0,
-            divergence_count: 0,
-            connected_at_unix_ms: 0,
-            last_seen_at_unix_ms: 0,
             region: region.map(String::from),
-            rebootstrapping: false,
+            ..Default::default()
         }
     }
 

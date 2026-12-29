@@ -1,3 +1,4 @@
+use crate::runtime_ext::red_binary;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -18,10 +19,6 @@ const SUPERVISOR_TIMINGS: [(&str, &str); 5] = [
     ("REDDB_SUPERVISOR_LEASE_WINDOW_MS", "5000"),
     ("REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS", "4000"),
 ];
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 #[path = "../../support/free_port.rs"]
 mod free_port;

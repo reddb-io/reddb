@@ -59,9 +59,8 @@ fn tamper_block_actor(rt: &RedDBRuntime, collection: &str, height: u64, new_acto
         target.id,
         target.kind.clone(),
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(new_named),
-            schema: None,
+            ..Default::default()
         }),
     );
     manager.update(tampered).expect("update");

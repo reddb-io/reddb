@@ -56,9 +56,8 @@ pub(crate) fn view_records_to_entities(
                 row_id: 0,
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(named)),
-                schema: None,
+                ..Default::default()
             }),
         );
         out.push(entity);

@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec, rt};
 mod support;
 
 use reddb::application::ExecuteQueryInput;
@@ -6,15 +7,6 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
-}
 
 fn uint(result: &reddb::runtime::RuntimeQueryResult, column: &str) -> u64 {
     match result.result.records[0].get(column) {

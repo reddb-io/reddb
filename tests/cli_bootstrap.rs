@@ -1,13 +1,9 @@
+use crate::runtime_ext::red_binary;
 #[allow(dead_code)]
 mod support;
 
 use std::io::{ErrorKind, Write};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 fn run_bootstrap(args: &[&str], password: Option<&str>) -> (i32, String, String) {
     let mut cmd = Command::new(red_binary());

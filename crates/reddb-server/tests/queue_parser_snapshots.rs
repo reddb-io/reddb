@@ -5,12 +5,7 @@ mod support {
 use reddb_rql::parser;
 use support::parser_hardening::secret_redactor;
 
-fn fmt_parse_error(input: &str) -> String {
-    match parser::parse(input) {
-        Ok(_) => format!("UNEXPECTED OK\ninput: {:?}\n", input),
-        Err(e) => format!("input: {:?}\nkind:  {:?}\nerror: {}\n", input, e.kind, e),
-    }
-}
+use support::parser_hardening::fmt_parse_error;
 
 fn fmt_parse_error_with_limits(input: &str, limits: parser::ParserLimits) -> String {
     let result = parser::Parser::with_limits(input, limits).and_then(|mut p| p.parse());

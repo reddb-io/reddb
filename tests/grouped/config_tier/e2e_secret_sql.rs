@@ -1,3 +1,4 @@
+use crate::runtime_ext::as_user;
 use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
@@ -7,7 +8,6 @@ use std::sync::Arc;
 use reddb::auth::enforcement_mode::PolicyEnforcementMode;
 use reddb::auth::vault::Vault;
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::storage::StorageDeployPreset;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -58,13 +58,6 @@ fn attach_vault(rt: &RedDBRuntime, certificate_hex: &str) -> Arc<AuthStore> {
     );
     rt.set_auth_store(Arc::clone(&auth));
     auth
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
 }
 
 fn attach_secret_policy(auth: &AuthStore, id: &str, actions: &[&str], resources: &[&str]) {

@@ -1,3 +1,4 @@
+use crate::runtime_ext::{graph_node_id, make_edge, make_node};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -84,40 +85,10 @@ fn louvain_tvf_accepts_resolution_named_arg() {
     assert_ne!(map[&a[0]], map[&b[0]]);
 }
 
-fn make_node(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
-    rt.execute_query(&format!(
-        "INSERT INTO {collection} NODE (label, node_type) VALUES ('{label}', 'Host')"
-    ))
-    .unwrap_or_else(|err| panic!("insert node {label}: {err:?}"));
-    graph_node_id(rt, collection, label)
-}
-
-fn make_edge(rt: &RedDBRuntime, collection: &str, from: &str, to: &str) {
-    rt.execute_query(&format!(
-        "INSERT INTO {collection} EDGE (label, from, to, weight) VALUES ('connects', {from}, {to}, 1.0)"
-    ))
-    .unwrap_or_else(|err| panic!("insert edge {from}->{to}: {err:?}"));
-}
-
 fn clique(rt: &RedDBRuntime, collection: &str, nodes: &[String]) {
     for i in 0..nodes.len() {
         for j in (i + 1)..nodes.len() {
             make_edge(rt, collection, &nodes[i], &nodes[j]);
         }
     }
-}
-
-fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
-    use reddb::storage::EntityKind;
-    rt.db()
-        .store()
-        .get_collection(collection)
-        .unwrap_or_else(|| panic!("collection '{collection}' should exist"))
-        .query_all(|_| true)
-        .into_iter()
-        .find_map(|entity| match &entity.kind {
-            EntityKind::GraphNode(node) if node.label == label => Some(entity.id.raw().to_string()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("graph node '{label}' not found in '{collection}'"))
 }

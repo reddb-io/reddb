@@ -29,7 +29,7 @@ pub struct CreateTablePartitionSpec {
     pub column: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateTableInput {
     pub name: String,
     pub columns: Vec<CreateTableColumnInput>,

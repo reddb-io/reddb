@@ -272,7 +272,6 @@ impl RedDBRuntime {
                 row_id: 0,
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         (
@@ -306,7 +305,7 @@ impl RedDBRuntime {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         store
@@ -330,7 +329,6 @@ impl RedDBRuntime {
                 row_id: 0,
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         (
@@ -346,7 +344,7 @@ impl RedDBRuntime {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         store

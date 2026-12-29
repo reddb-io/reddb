@@ -1,3 +1,4 @@
+use crate::runtime_ext::red_binary;
 #[allow(unused_imports)]
 use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
@@ -13,10 +14,6 @@ use std::time::{Duration, Instant};
 
 const PROCESS_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const REPLICATION_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 #[path = "../../support/free_port.rs"]
 mod free_port;

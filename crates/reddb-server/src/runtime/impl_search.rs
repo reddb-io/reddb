@@ -4206,9 +4206,8 @@ impl RedDBRuntime {
                         row_id: 0,
                     },
                     EntityData::Row(crate::storage::unified::entity::RowData {
-                        columns: Vec::new(),
                         named: Some(Box::new(fields)),
-                        schema: None,
+                        ..Default::default()
                     }),
                 ),
             )
@@ -6192,13 +6191,12 @@ mod render_prompt_tests {
                 row_id: 1,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [("notes".to_string(), Value::text(body.to_string()))]
                         .into_iter()
                         .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         FilteredRow {
@@ -6442,13 +6440,12 @@ mod citation_wedge_tests {
                 row_id: 42,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [("body".to_string(), Value::text("ticket FDD-1".to_string()))]
                         .into_iter()
                         .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         let row = FilteredRow {
@@ -8079,11 +8076,9 @@ mod search_scan_tests {
             })),
             EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                 metric: "needle".into(),
-                series_id: None,
                 timestamp_ns: 3000,
                 value: 1.0,
-                tags: HashMap::new(),
-                fields: HashMap::new(),
+                ..Default::default()
             })),
         );
         store.insert("readings", point).expect("stored point");

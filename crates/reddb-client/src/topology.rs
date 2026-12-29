@@ -46,11 +46,8 @@ impl ClusterMembership {
                 .into_iter()
                 .map(|addr| ReplicaInfo {
                     addr,
-                    region: String::new(),
                     healthy: true,
-                    lag_ms: 0,
-                    last_applied_lsn: 0,
-                    rebootstrapping: false,
+                    ..Default::default()
                 })
                 .collect(),
             epoch: 0,
@@ -316,10 +313,9 @@ mod tests {
                 ReplicaInfo {
                     addr: "replica-b.example.com:5050".into(),
                     region: "us-west-2".into(),
-                    healthy: false,
                     lag_ms: 999,
                     last_applied_lsn: 4100,
-                    rebootstrapping: false,
+                    ..Default::default()
                 },
             ],
         }

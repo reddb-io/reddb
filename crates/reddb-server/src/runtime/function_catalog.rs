@@ -220,8 +220,6 @@ impl FunctionCatalog {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
-                schema: None,
                 named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(REGISTRY_KEY)),
@@ -230,6 +228,7 @@ impl FunctionCatalog {
                     .into_iter()
                     .collect(),
                 )),
+                ..Default::default()
             }),
         );
         store.insert_auto("red.config", entity).map_err(error)?;

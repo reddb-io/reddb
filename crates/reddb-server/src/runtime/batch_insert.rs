@@ -258,9 +258,8 @@ pub(crate) fn insert_receipt_by_digest(
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(fields)),
-            schema: None,
+            ..Default::default()
         }),
     );
     if let Some(xid) = runtime.write_xid(RECEIPT_COLLECTION) {

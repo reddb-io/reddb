@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec_ok as exec;
 use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 mod support;
@@ -22,11 +23,6 @@ fn db_open(db: &support::TempDbFile) -> RedDBRuntime {
 
 fn db_wal_path(db: &support::TempDbFile) -> PathBuf {
     reddb_file::unified_wal_path(db.path())
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn label_for_id(rt: &RedDBRuntime, table: &str, id: i64) -> Option<String> {

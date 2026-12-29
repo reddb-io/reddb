@@ -1,3 +1,4 @@
+use crate::runtime_ext::red_binary;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -13,10 +14,6 @@ static BOOT_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_boot() -> MutexGuard<'static, ()> {
     BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
 }
 
 fn red_client_binary() -> PathBuf {

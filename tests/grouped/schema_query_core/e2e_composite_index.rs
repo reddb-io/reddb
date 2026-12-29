@@ -1,10 +1,7 @@
+use crate::runtime_ext::rt as open_runtime;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn selected_ids(result: &reddb::runtime::RuntimeQueryResult) -> Vec<i64> {
     let mut ids = result

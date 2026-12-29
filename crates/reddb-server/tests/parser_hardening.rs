@@ -3,26 +3,13 @@ mod support {
 }
 
 use proptest::prelude::*;
-use reddb_rql::parser::{self, ParseError, ParserLimits};
+use reddb_rql::parser::{self, ParserLimits};
 use std::time::{Duration, Instant};
 use support::parser_hardening::{
     self as harness, assert_no_panic_on, corpus::adversarial_inputs, sql_grammar, HardenedParser,
 };
 
-pub struct SqlParser;
-
-impl HardenedParser for SqlParser {
-    type Error = ParseError;
-
-    fn parse(input: &str) -> Result<(), Self::Error> {
-        parser::parse(input).map(|_| ())
-    }
-
-    fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
-        let mut p = parser::Parser::with_limits(input, limits)?;
-        p.parse().map(|_| ())
-    }
-}
+type SqlParser = harness::RqlHardenedParser;
 
 #[test]
 fn parser_does_not_panic_on_adversarial_corpus() {

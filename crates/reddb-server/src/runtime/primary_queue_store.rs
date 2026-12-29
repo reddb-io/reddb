@@ -4310,9 +4310,8 @@ fn queue_meta_entity_with_id(id: EntityId, fields: HashMap<String, Value>) -> Un
             row_id: id.raw(),
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(fields)),
-            schema: None,
+            ..Default::default()
         }),
     )
 }

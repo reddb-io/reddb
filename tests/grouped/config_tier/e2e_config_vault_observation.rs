@@ -1,10 +1,10 @@
+use crate::runtime_ext::as_user;
 use crate::runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use reddb::auth::{AuthConfig, AuthStore, Role};
 use reddb::replication::cdc::ChangeOperation;
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 
@@ -67,13 +67,6 @@ fn tags(row: &reddb::storage::query::unified::UnifiedRecord) -> Vec<String> {
             .collect(),
         other => panic!("expected tag array, got {other:?}"),
     }
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
 }
 
 fn attach_alice_policy(auth: &AuthStore, id: &str, statements: &str) {

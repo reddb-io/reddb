@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec, text};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -40,18 +41,6 @@ struct Sample {
     value: f64,
     #[prost(int64, tag = "2")]
     timestamp: i64,
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn text<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> &'a str {
-    match row.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text, got {other:?} in {row:?}"),
-    }
 }
 
 fn uint(row: &reddb::storage::query::UnifiedRecord, field: &str) -> u64 {

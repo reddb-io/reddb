@@ -1,9 +1,6 @@
+use crate::runtime_ext::rt;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::RedDBRuntime;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn affected_rows(rt: &RedDBRuntime, sql: &str) -> u64 {
     rt.exec(sql).affected_rows

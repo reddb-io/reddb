@@ -43,12 +43,11 @@ fn replica_state(id: &str, region: &str, frontier: u64, rebootstrapping: bool) -
         last_acked_lsn: frontier,
         last_sent_lsn: frontier,
         last_durable_lsn: frontier,
-        apply_error_count: 0,
-        divergence_count: 0,
         connected_at_unix_ms: NOW_MS,
         last_seen_at_unix_ms: NOW_MS,
         region: Some(region.to_string()),
         rebootstrapping,
+        ..Default::default()
     }
 }
 

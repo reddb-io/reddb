@@ -20,9 +20,8 @@ fn alternating_committers_keep_one_branch_history() {
                     name: "test".to_string(),
                     email: "test@reddb.io".to_string(),
                 },
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .expect("commit")
     };
@@ -54,9 +53,8 @@ fn simultaneous_committers_do_not_lose_branch_heads() {
                                 name: "test".into(),
                                 email: "test@reddb.io".into(),
                             },
-                            committer: None,
-                            amend: false,
                             allow_empty: true,
+                            ..Default::default()
                         })
                         .expect("concurrent commit")
                 })

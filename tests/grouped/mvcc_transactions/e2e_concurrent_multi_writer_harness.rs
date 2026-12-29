@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec_ok as exec, rt};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -19,15 +20,6 @@ struct WriterOutcome {
     row_id: usize,
     committed: bool,
     error: Option<String>,
-}
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
 }
 
 fn selected_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {

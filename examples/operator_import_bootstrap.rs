@@ -213,9 +213,8 @@ fn insert_rows(runtime: &reddb::RedDBRuntime, collection: &str, rows: &[Json]) -
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(decode_fields(row)?)),
-                schema: None,
+                ..Default::default()
             }),
         );
         store.insert_auto(collection, entity)?;

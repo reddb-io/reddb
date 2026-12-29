@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -10,11 +11,6 @@ use support::prometheus::get;
 
 fn rt(tag: &str) -> support::PersistentRuntime {
     support::persistent_test_runtime(tag)
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 
 fn message_id_of(result: &reddb::runtime::RuntimeQueryResult) -> String {

@@ -454,7 +454,6 @@ pub(crate) mod tests {
                 row_id: store.get_or_create_collection("red.config").next_row_id(),
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
@@ -463,7 +462,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         entity.ensure_table_logical_id();
@@ -483,7 +482,6 @@ pub(crate) mod tests {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
@@ -492,7 +490,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         )
     }
@@ -526,7 +524,6 @@ pub(crate) mod tests {
                 row_id: manager.next_row_id(),
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
@@ -538,7 +535,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         entity.created_at = 100 + version as u64;
@@ -833,7 +830,6 @@ pub(crate) mod tests {
                     row_id: 0,
                 },
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(
                         [
                             ("key".to_string(), Value::text("red.auth.enabled")),
@@ -842,7 +838,7 @@ pub(crate) mod tests {
                         .into_iter()
                         .collect(),
                     )),
-                    schema: None,
+                    ..Default::default()
                 }),
             )
         };

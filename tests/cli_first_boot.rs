@@ -1,3 +1,4 @@
+use crate::runtime_ext::red_binary;
 #[allow(dead_code)]
 mod support;
 
@@ -9,10 +10,6 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TEST_VAULT_PASSPHRASE: &str = "integration-test-vault-passphrase";
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 #[test]
 fn official_dockerfiles_default_to_durable_authenticated_bootstrap() {

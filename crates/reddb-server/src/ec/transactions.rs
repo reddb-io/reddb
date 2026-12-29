@@ -121,9 +121,8 @@ pub(crate) fn transaction_row(
             row_id: store.get_or_create_collection(tx_collection).next_row_id(),
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(named)),
-            schema: None,
+            ..Default::default()
         }),
     )
 }
@@ -307,9 +306,8 @@ pub(crate) fn set_applied(
         .collect();
     named.insert("applied".to_string(), Value::Boolean(applied));
     *row = RowData {
-        columns: Vec::new(),
         named: Some(Box::new(named)),
-        schema: None,
+        ..Default::default()
     };
     Ok(())
 }

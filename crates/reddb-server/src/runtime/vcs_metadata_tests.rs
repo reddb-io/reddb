@@ -13,9 +13,8 @@ fn commit(runtime: &RedDBRuntime, connection: u64) -> Commit {
             connection_id: connection,
             message: "checkpoint".into(),
             author: author(),
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .unwrap()
 }

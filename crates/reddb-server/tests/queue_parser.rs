@@ -3,43 +3,16 @@ mod support {
 }
 
 use proptest::prelude::*;
-use reddb_rql::parser::{self, ParseError, ParserLimits};
+use reddb_rql::parser::{self, ParserLimits};
 use support::parser_hardening::{
-    self as harness, assert_no_panic_on, corpus::queue_adversarial_inputs, queue_grammar,
-    HardenedParser,
+    self as harness, corpus::queue_adversarial_inputs, queue_grammar, HardenedParser,
 };
 
-pub struct QueueParser;
-
-impl HardenedParser for QueueParser {
-    type Error = ParseError;
-
-    fn parse(input: &str) -> Result<(), Self::Error> {
-        parser::parse(input).map(|_| ())
-    }
-
-    fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
-        let mut p = parser::Parser::with_limits(input, limits)?;
-        p.parse().map(|_| ())
-    }
-}
+type QueueParser = harness::RqlHardenedParser;
 
 #[test]
 fn queue_parser_does_not_panic_on_adversarial_corpus() {
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            for (name, input) in queue_adversarial_inputs() {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    assert_no_panic_on::<QueueParser>(&input);
-                }));
-                if result.is_err() {
-                    panic!("queue adversarial corpus entry {} panicked", name);
-                }
-            }
-        })
-        .expect("spawn corpus thread");
-    handle.join().expect("corpus thread panic");
+    harness::run_adversarial_corpus("queue", queue_adversarial_inputs());
 }
 
 proptest! {

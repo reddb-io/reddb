@@ -338,9 +338,8 @@ impl RedDBRuntime {
                     connection_id: conn_id,
                     message: message.clone(),
                     author,
-                    committer: None,
-                    amend: false,
                     allow_empty: true,
+                    ..Default::default()
                 })?;
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),

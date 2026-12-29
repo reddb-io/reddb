@@ -2,7 +2,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use reddb_rql::parser::ParserLimits;
+use reddb_rql::parser::{self, ParseError, ParserLimits};
 
 pub mod ask_grammar;
 pub mod corpus;
@@ -24,6 +24,46 @@ pub trait HardenedParser {
     fn parse(input: &str) -> Result<(), Self::Error>;
 
     fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error>;
+}
+
+pub struct RqlHardenedParser;
+
+impl HardenedParser for RqlHardenedParser {
+    type Error = ParseError;
+
+    fn parse(input: &str) -> Result<(), Self::Error> {
+        parser::parse(input).map(|_| ())
+    }
+
+    fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
+        let mut p = parser::Parser::with_limits(input, limits)?;
+        p.parse().map(|_| ())
+    }
+}
+
+pub fn run_adversarial_corpus(label: &str, inputs: Vec<(&'static str, String)>) {
+    let label = label.to_string();
+    let handle = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            for (name, input) in inputs {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    assert_no_panic_on::<RqlHardenedParser>(&input);
+                }));
+                if result.is_err() {
+                    panic!("{label} adversarial corpus entry {name} panicked");
+                }
+            }
+        })
+        .expect("spawn corpus thread");
+    handle.join().expect("corpus thread panic");
+}
+
+pub fn fmt_parse_error(input: &str) -> String {
+    match parser::parse(input) {
+        Ok(_) => format!("UNEXPECTED OK\ninput: {:?}\n", input),
+        Err(e) => format!("input: {:?}\nkind:  {:?}\nerror: {}\n", input, e.kind, e),
+    }
 }
 
 pub fn test_safe_limits() -> ParserLimits {

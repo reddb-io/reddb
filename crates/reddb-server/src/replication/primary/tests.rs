@@ -764,24 +764,18 @@ fn replication_progress_uses_sent_applied_and_durable_registry_lsns() {
             last_acked_lsn: 90,
             last_sent_lsn: 120,
             last_durable_lsn: 80,
-            apply_error_count: 0,
-            divergence_count: 0,
             connected_at_unix_ms: now,
             last_seen_at_unix_ms: now,
-            region: None,
-            rebootstrapping: false,
+            ..Default::default()
         },
         ReplicaState {
             id: "slow".to_string(),
             last_acked_lsn: 70,
             last_sent_lsn: 100,
             last_durable_lsn: 60,
-            apply_error_count: 0,
-            divergence_count: 0,
             connected_at_unix_ms: now,
             last_seen_at_unix_ms: now,
-            region: None,
-            rebootstrapping: false,
+            ..Default::default()
         },
     ];
 

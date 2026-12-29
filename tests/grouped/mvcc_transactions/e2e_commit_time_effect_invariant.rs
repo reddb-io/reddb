@@ -1,19 +1,11 @@
 use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::RedDBRuntime;
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 fn read_count(rt: &RedDBRuntime, sql: &str) -> usize {
     rt.execute_query(sql)

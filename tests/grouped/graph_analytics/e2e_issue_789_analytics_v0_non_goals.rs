@@ -1,12 +1,9 @@
+use crate::runtime_ext::rt as runtime;
 use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
 use reddb::RedDBRuntime;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn err_for(rt: &RedDBRuntime, sql: &str) -> String {
     match rt.execute_query(sql) {

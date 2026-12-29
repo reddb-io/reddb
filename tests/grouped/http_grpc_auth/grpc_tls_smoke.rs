@@ -1,3 +1,4 @@
+use crate::runtime_ext::{bind_port, wait_for_port};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,12 +12,6 @@ use reddb::grpc::proto::Empty;
 use reddb::{GrpcServerOptions, GrpcTlsOptions, RedDBGrpcServer};
 
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
-
-fn bind_port() -> (std::net::TcpListener, u16) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let port = listener.local_addr().expect("gRPC address").port();
-    (listener, port)
-}
 
 fn fresh_cert() -> (String, String) {
     reddb::wire::tls::generate_self_signed_cert("localhost").expect("self-signed cert")
@@ -32,20 +27,6 @@ fn make_server(
         db,
         RedDBGrpcServer::with_options(runtime, GrpcServerOptions { bind_addr, tls }, auth_store),
     )
-}
-
-async fn wait_for_port(port: u16, max_ms: u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(max_ms);
-    while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("server never came up on port {port}");
 }
 
 #[tokio::test]

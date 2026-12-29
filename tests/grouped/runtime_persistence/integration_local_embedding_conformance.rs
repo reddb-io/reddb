@@ -1,3 +1,4 @@
+use crate::runtime_ext::rt;
 use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
@@ -56,10 +57,6 @@ impl Drop for EnvGuard {
             }
         }
     }
-}
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
 fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32) {

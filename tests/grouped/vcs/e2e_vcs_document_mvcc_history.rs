@@ -1,9 +1,10 @@
 use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{author, commit};
 use std::sync::Arc;
 
 use reddb::application::{
-    Author, CreateCommitInput, PatchEntityInput, PatchEntityOperation, PatchEntityOperationType,
-    RuntimeEntityPort, VcsUseCases,
+    PatchEntityInput, PatchEntityOperation, PatchEntityOperationType, RuntimeEntityPort,
+    VcsUseCases,
 };
 use reddb::json::Value as RedJsonValue;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -15,29 +16,8 @@ fn rt() -> Arc<RedDBRuntime> {
     Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
 }
 
-fn author() -> Author {
-    Author {
-        name: "test".to_string(),
-        email: "test@reddb.io".to_string(),
-    }
-}
-
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
     VcsUseCases::new(rt)
-}
-
-fn commit(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
-    vcs(rt)
-        .commit(CreateCommitInput {
-            connection_id: conn,
-            message: msg.to_string(),
-            author: author(),
-            committer: None,
-            amend: false,
-            allow_empty: true,
-        })
-        .expect("commit")
-        .hash
 }
 
 fn insert_doc(rt: &RedDBRuntime, collection: &str, a: i64) -> u64 {

@@ -850,7 +850,7 @@ impl LogicalWalSpool {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ReplicaState {
     pub id: String,
     pub last_acked_lsn: u64,
@@ -2126,12 +2126,10 @@ impl PrimaryReplication {
             last_acked_lsn: resume_lsn,
             last_sent_lsn: resume_lsn,
             last_durable_lsn: resume_lsn,
-            apply_error_count: 0,
-            divergence_count: 0,
             connected_at_unix_ms: now_ms,
             last_seen_at_unix_ms: now_ms,
             region,
-            rebootstrapping: false,
+            ..Default::default()
         });
         drop(replicas);
         self.bump_topology_epoch();

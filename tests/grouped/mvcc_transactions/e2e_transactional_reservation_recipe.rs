@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -36,11 +37,6 @@ fn persistent_runtime(db: &support::TempDbFile) -> RedDBRuntime {
             .expect("primary-replica operational profile"),
     )
     .expect("persistent runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
 }
 
 fn setup_reservation_schema(rt: &RedDBRuntime) {

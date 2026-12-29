@@ -579,7 +579,6 @@ impl UnifiedStore {
                                         row_id: 0,
                                     },
                                     EntityData::Row(RowData {
-                                        columns: Vec::new(),
                                         named: Some(Box::new(
                                             [
                                                 ("key".to_string(), reddb_types::Value::text(key)),
@@ -588,7 +587,7 @@ impl UnifiedStore {
                                             .into_iter()
                                             .collect(),
                                         )),
-                                        schema: None,
+                                        ..Default::default()
                                     }),
                                 );
                                 self.resident.entity_cache.remove(existing_id.raw());
@@ -816,7 +815,6 @@ impl UnifiedStore {
                     row_id: 0,
                 },
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(
                         [
                             ("key".to_string(), reddb_types::Value::text(key)),
@@ -825,7 +823,7 @@ impl UnifiedStore {
                         .into_iter()
                         .collect(),
                     )),
-                    schema: None,
+                    ..Default::default()
                 }),
             );
             if let Some(rows) = &mut publication {

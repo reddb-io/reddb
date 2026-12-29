@@ -1,3 +1,4 @@
+use crate::runtime_ext::rt as runtime;
 use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
@@ -11,10 +12,6 @@ use reddb::application::{
 };
 use reddb::json::json;
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
-}
 
 fn persistent_path(prefix: &str) -> support::TempDbFile {
     support::temp_db_file(prefix)

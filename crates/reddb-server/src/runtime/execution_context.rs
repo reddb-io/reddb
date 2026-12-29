@@ -894,13 +894,12 @@ mod tests {
             let mut entity =
                 UnifiedEntity::table_row(EntityId::new(2_000_000 + id), "red.config", id, vec![]);
             entity.data = EntityData::Row(RowData {
-                columns: vec![],
-                schema: None,
                 named: Some(Box::new(HashMap::from([
                     ("key".into(), Value::text(key)),
                     ("value".into(), Value::text(value)),
                     ("tombstone".into(), Value::Boolean(tombstone)),
                 ]))),
+                ..Default::default()
             });
             manager.insert(entity).expect("config row");
         }

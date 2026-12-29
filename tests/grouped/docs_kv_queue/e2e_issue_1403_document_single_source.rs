@@ -251,9 +251,8 @@ fn commit(rt: &RedDBRuntime, conn: u64, message: &str) -> String {
                 name: "t".to_string(),
                 email: "t@reddb.io".to_string(),
             },
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .expect("commit")
         .hash

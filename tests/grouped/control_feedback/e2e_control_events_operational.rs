@@ -1,9 +1,9 @@
+use crate::runtime_ext::as_user;
 use crate::runtime_ext::RuntimeTestExt;
 use std::collections::HashMap;
 
 use reddb::auth::{AuthConfig, AuthStore, Role};
 use reddb::runtime::control_events::CONTROL_EVENTS_COLLECTION;
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::storage::EntityData;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -24,13 +24,6 @@ fn control_event_rows(rt: &RedDBRuntime) -> Vec<HashMap<String, Value>> {
             _ => None,
         })
         .collect()
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
 }
 
 #[test]

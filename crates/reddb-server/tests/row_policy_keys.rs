@@ -347,13 +347,12 @@ fn duplicated(before: &[&str]) -> RedDBRuntime {
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(
                 [("key", Value::text("n")), ("value", Value::Integer(1))]
                     .map(|(name, value)| (name.to_string(), value))
                     .into(),
             )),
-            schema: None,
+            ..Default::default()
         }),
     );
     second.set_xmin(rows.query_all(|_| true)[0].xmin);

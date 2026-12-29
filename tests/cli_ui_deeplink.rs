@@ -1,9 +1,5 @@
-use std::path::PathBuf;
+use crate::runtime_ext::red_binary;
 use std::process::{Command, Stdio};
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 fn xdg_open_present() -> bool {
     Command::new("xdg-open")

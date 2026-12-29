@@ -4,43 +4,16 @@ mod support {
 
 use proptest::prelude::*;
 use reddb_rql::ast::{QueryExpr, SearchCommand};
-use reddb_rql::parser::{self, ParseError, ParserLimits};
+use reddb_rql::parser::{self, ParserLimits};
 use support::parser_hardening::{
-    self as harness, ask_grammar, assert_no_panic_on, corpus::ask_adversarial_inputs,
-    HardenedParser,
+    self as harness, ask_grammar, corpus::ask_adversarial_inputs, HardenedParser,
 };
 
-pub struct AskParser;
-
-impl HardenedParser for AskParser {
-    type Error = ParseError;
-
-    fn parse(input: &str) -> Result<(), Self::Error> {
-        parser::parse(input).map(|_| ())
-    }
-
-    fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
-        let mut p = parser::Parser::with_limits(input, limits)?;
-        p.parse().map(|_| ())
-    }
-}
+type AskParser = harness::RqlHardenedParser;
 
 #[test]
 fn ask_parser_does_not_panic_on_adversarial_corpus() {
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            for (name, input) in ask_adversarial_inputs() {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    assert_no_panic_on::<AskParser>(&input);
-                }));
-                if result.is_err() {
-                    panic!("ask adversarial corpus entry {} panicked", name);
-                }
-            }
-        })
-        .expect("spawn corpus thread");
-    handle.join().expect("corpus thread panic");
+    harness::run_adversarial_corpus("ask", ask_adversarial_inputs());
 }
 
 proptest! {

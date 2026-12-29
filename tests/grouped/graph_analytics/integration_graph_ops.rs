@@ -1,3 +1,4 @@
+use crate::runtime_ext::rt;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     CreateEdgeInput, CreateNodeInput, CreateRowInput, ExecuteQueryInput, GraphCentralityInput,
@@ -13,10 +14,6 @@ use reddb::{
     RedDBRuntime,
 };
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
-}
 
 struct NodeHandle {
     entity_id: EntityId,

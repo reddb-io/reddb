@@ -1,10 +1,7 @@
+use crate::runtime_ext::rt;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn exec(q: &RedDBRuntime, sql: &str) {
     q.execute(ExecuteQueryInput { query: sql.into() })

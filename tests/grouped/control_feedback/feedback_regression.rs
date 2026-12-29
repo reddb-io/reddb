@@ -1,5 +1,6 @@
 #![allow(clippy::needless_raw_string_hashes)]
 
+use crate::runtime_ext::{exec, only_record, rt as runtime};
 use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb_types::Value;
@@ -7,28 +8,8 @@ use reddb_types::Value;
 const MATRIX: &str =
     include_str!("../../../docs/legacy/conformance/public-surface-contract-matrix.md");
 
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
 fn try_exec(rt: &RedDBRuntime, sql: &str) -> Result<RuntimeQueryResult, String> {
     rt.execute_query(sql).map_err(|err| format!("{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`, got {}",
-        result.query,
-        result.result.records.len(),
-    );
-    &result.result.records[0]
 }
 
 fn text(row: &UnifiedRecord, column: &str) -> String {

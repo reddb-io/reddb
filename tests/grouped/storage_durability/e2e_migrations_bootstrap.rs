@@ -1,14 +1,11 @@
 use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{author, rt};
 use reddb::application::vcs::{
-    Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput,
+    CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput,
 };
 use reddb::application::VcsUseCases;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn text(value: Option<&Value>) -> &str {
     match value {
@@ -17,21 +14,13 @@ fn text(value: Option<&Value>) -> &str {
     }
 }
 
-fn author() -> Author {
-    Author {
-        name: "test".to_string(),
-        email: "test@reddb.io".to_string(),
-    }
-}
-
 fn commit_input(conn: u64, msg: &str) -> CreateCommitInput {
     CreateCommitInput {
         connection_id: conn,
         message: msg.to_string(),
         author: author(),
-        committer: None,
-        amend: false,
         allow_empty: true,
+        ..Default::default()
     }
 }
 

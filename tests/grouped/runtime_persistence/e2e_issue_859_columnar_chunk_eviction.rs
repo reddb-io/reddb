@@ -1,15 +1,11 @@
+use crate::runtime_ext::rt;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
 use reddb::storage::engine::PageLocation;
 use reddb::storage::timeseries::{ChunkId, ChunkMeta};
-use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 const HOUR_NS: u64 = 3_600_000_000_000;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn columnar_chunk(hypertable: &str, start_ns: u64, max_ts_ns: u64) -> ChunkMeta {
     let mut meta = ChunkMeta::new(

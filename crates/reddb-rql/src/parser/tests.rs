@@ -161,10 +161,7 @@ fn test_parse_create_graph_document_and_collection_forms() {
 
 #[test]
 fn test_parse_alter_collection_set_unset_retention() {
-    let q = parse("ALTER COLLECTION events SET RETENTION 7 DAYS").unwrap();
-    let QueryExpr::AlterTable(alter) = q else {
-        panic!("Expected AlterTable for SET RETENTION");
-    };
+    let alter = parse_as!("ALTER COLLECTION events SET RETENTION 7 DAYS", AlterTable);
     assert_eq!(alter.name, "events");
     assert_eq!(alter.operations.len(), 1);
     match &alter.operations[0] {
@@ -177,10 +174,7 @@ fn test_parse_alter_collection_set_unset_retention() {
         other => panic!("expected SetRetention, got {other:?}"),
     }
 
-    let q = parse("ALTER COLLECTION events SET RETENTION 30 m").unwrap();
-    let QueryExpr::AlterTable(alter) = q else {
-        panic!("Expected AlterTable for SET RETENTION minutes");
-    };
+    let alter = parse_as!("ALTER COLLECTION events SET RETENTION 30 m", AlterTable);
     match &alter.operations[0] {
         crate::ast::AlterOperation::SetRetention {
             duration_ms,
@@ -191,10 +185,7 @@ fn test_parse_alter_collection_set_unset_retention() {
         other => panic!("expected SetRetention, got {other:?}"),
     }
 
-    let q = parse("ALTER COLLECTION events UNSET RETENTION").unwrap();
-    let QueryExpr::AlterTable(alter) = q else {
-        panic!("Expected AlterTable for UNSET RETENTION");
-    };
+    let alter = parse_as!("ALTER COLLECTION events UNSET RETENTION", AlterTable);
     assert!(matches!(
         alter.operations[0],
         crate::ast::AlterOperation::UnsetRetention
@@ -246,11 +237,10 @@ fn test_parse_unsupported_recognized_tokens_in_other_statement_positions() {
 
 #[test]
 fn qualified_keyword_columns_preserve_quoted_case() {
-    let query = parse(r#"SELECT p.KEY, p."KEY" FROM peers p WHERE p.key = 'peer'"#)
-        .expect("qualified keyword columns parse");
-    let QueryExpr::Table(table) = query else {
-        panic!("expected a table query");
-    };
+    let table = parse_as!(
+        r#"SELECT p.KEY, p."KEY" FROM peers p WHERE p.key = 'peer'"#,
+        Table
+    );
     assert!(matches!(
         table.columns.as_slice(),
         [
@@ -278,23 +268,19 @@ fn test_parse_aggregate_keywords_as_column_identifiers() {
         vec!["word", "count", "sum", "avg", "min", "max"]
     );
 
-    let insert =
-        parse("INSERT INTO tw (word, count, sum, avg, min, max) VALUES ('wolf', 5, 6, 7, 8, 9)")
-            .unwrap();
-    let QueryExpr::Insert(insert) = insert else {
-        panic!("Expected InsertQuery");
-    };
+    let insert = parse_as!(
+        "INSERT INTO tw (word, count, sum, avg, min, max) VALUES ('wolf', 5, 6, 7, 8, 9)",
+        Insert
+    );
     assert_eq!(
         insert.columns,
         vec!["word", "count", "sum", "avg", "min", "max"]
     );
 
-    let select =
-        parse("SELECT count, sum, avg, min, max, SUM(count), AVG(avg), MIN(min), MAX(max) FROM tw")
-            .unwrap();
-    let QueryExpr::Table(table) = select else {
-        panic!("Expected TableQuery");
-    };
+    let table = parse_as!(
+        "SELECT count, sum, avg, min, max, SUM(count), AVG(avg), MIN(min), MAX(max) FROM tw",
+        Table
+    );
     assert!(matches!(
         &table.columns[0],
         Projection::Field(FieldRef::TableColumn { column, .. }, _) if column == "count"
@@ -350,11 +336,10 @@ fn insert_on_conflict_do_select_requires_target_returning_and_single_row() {
 
 #[test]
 fn insert_on_conflict_do_nothing_is_preserved_in_the_ast() {
-    let query = parse("INSERT INTO users (email) VALUES ('a@example.com') ON CONFLICT DO NOTHING")
-        .expect("ON CONFLICT DO NOTHING should parse");
-    let QueryExpr::Insert(insert) = query else {
-        panic!("expected insert query");
-    };
+    let insert = parse_as!(
+        "INSERT INTO users (email) VALUES ('a@example.com') ON CONFLICT DO NOTHING",
+        Insert
+    );
 
     assert!(matches!(
         insert.on_conflict,
@@ -367,14 +352,10 @@ fn insert_on_conflict_do_nothing_is_preserved_in_the_ast() {
 
 #[test]
 fn insert_on_conflict_column_target_is_preserved_in_the_ast() {
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO users (tenant_id, email) VALUES (7, 'a@example.com') \
          ON CONFLICT (tenant_id, email) DO NOTHING",
-    )
-    .expect("ON CONFLICT column target should parse");
-    let QueryExpr::Insert(insert) = query else {
-        panic!("expected insert query");
-    };
+    , Insert);
 
     assert!(matches!(
         insert.on_conflict,
@@ -387,14 +368,10 @@ fn insert_on_conflict_column_target_is_preserved_in_the_ast() {
 
 #[test]
 fn insert_on_conflict_do_update_preserves_excluded_assignments() {
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO users (email, name) VALUES ('a@example.com', 'Ada') \
          ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name",
-    )
-    .expect("ON CONFLICT DO UPDATE should parse");
-    let QueryExpr::Insert(insert) = query else {
-        panic!("expected insert query");
-    };
+    , Insert);
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
         action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
@@ -415,14 +392,10 @@ fn insert_on_conflict_do_update_preserves_excluded_assignments() {
 
 #[test]
 fn insert_on_conflict_do_update_accepts_a_bound_parameter() {
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO messages (id, payload) VALUES (?, ?) \
          ON CONFLICT (id) DO UPDATE SET payload = ?",
-    )
-    .expect("ON CONFLICT DO UPDATE with a bound parameter should parse");
-    let QueryExpr::Insert(insert) = query else {
-        panic!("expected insert query");
-    };
+    , Insert);
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
         action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
@@ -1173,34 +1146,24 @@ fn test_parse_left_join() {
 
 #[test]
 fn test_parse_table_join_variants_and_from_subquery() {
-    let query =
-        parse("FROM users u RIGHT OUTER JOIN orders o ON u.id = o.user_id RETURN u.id, o.id")
-            .unwrap();
-    let QueryExpr::Join(join) = query else {
-        panic!("Expected JoinQuery");
-    };
+    let join = parse_as!(
+        "FROM users u RIGHT OUTER JOIN orders o ON u.id = o.user_id RETURN u.id, o.id",
+        Join
+    );
     assert_eq!(join.join_type, JoinType::RightOuter);
     assert_eq!(join.return_.len(), 2);
 
-    let query =
-        parse("FROM users u FULL OUTER JOIN profiles p ON u.id = p.user_id WHERE p.id IS NOT NULL")
-            .unwrap();
-    let QueryExpr::Join(join) = query else {
-        panic!("Expected JoinQuery");
-    };
+    let join = parse_as!(
+        "FROM users u FULL OUTER JOIN profiles p ON u.id = p.user_id WHERE p.id IS NOT NULL",
+        Join
+    );
     assert_eq!(join.join_type, JoinType::FullOuter);
     assert!(join.filter.is_some());
-    let query = parse("FROM ANY LIMIT $1 OFFSET $2").unwrap();
-    let QueryExpr::Table(table) = query else {
-        panic!("Expected TableQuery");
-    };
+    let table = parse_as!("FROM ANY LIMIT $1 OFFSET $2", Table);
     assert_eq!((table.limit, table.limit_param), (None, Some(0)));
     assert_eq!((table.offset, table.offset_param), (None, Some(1)));
 
-    let query = parse("FROM users u CROSS JOIN regions r LIMIT 5 OFFSET 2").unwrap();
-    let QueryExpr::Join(join) = query else {
-        panic!("Expected JoinQuery");
-    };
+    let join = parse_as!("FROM users u CROSS JOIN regions r LIMIT 5 OFFSET 2", Join);
     assert_eq!(join.join_type, JoinType::Cross);
     assert_eq!(join.limit, Some(5));
     assert_eq!(join.offset, Some(2));
@@ -1264,15 +1227,11 @@ fn test_parse_select_led_table_join_variants() {
 
 #[test]
 fn test_parse_select_led_multiple_table_joins() {
-    let query = parse(
+    let join = parse_as!(
         "SELECT u.name, o.total, r.name \
          FROM users u JOIN orders o ON u.id = o.user_id \
          JOIN regions r ON o.region_id = r.id",
-    )
-    .unwrap();
-    let QueryExpr::Join(join) = query else {
-        panic!("expected SELECT-led JOIN");
-    };
+    , Join);
     assert_eq!(join.return_items.len(), 3);
     assert!(matches!(join.left.as_ref(), QueryExpr::Join(_)));
 }
@@ -1381,14 +1340,10 @@ fn test_parse_join_vector_query() {
 
 #[test]
 fn test_parse_vector_search_join_graph() {
-    let query = parse(
+    let join = parse_as!(
         "FROM (VECTOR SEARCH embeddings SIMILAR TO [1, 0] LIMIT 5) AS sim \
          JOIN GRAPH (n:Person) ON sim.content = n.id RETURN sim.score, n.name",
-    )
-    .expect("vector-to-graph join");
-    let QueryExpr::Join(join) = query else {
-        panic!("expected join");
-    };
+    , Join);
     let QueryExpr::Vector(vector) = join.left.as_ref() else {
         panic!("expected vector source");
     };
@@ -1896,9 +1851,9 @@ fn test_parse_insert_with_secret_literal_constructor() {
 
 #[test]
 fn quoted_gateway_providers_preserve_identity_in_ai_clauses() {
-    let QueryExpr::Insert(insert) = parse(
+    let insert = parse_as!(
         "INSERT INTO docs (body) VALUES ('hello') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Provider/Embedding'",
-    ).expect("insert") else { panic!("expected insert") };
+    , Insert);
     let auto_embed = insert.auto_embed.expect("auto embed");
     assert_eq!(auto_embed.provider, "red-router");
     assert_eq!(auto_embed.model.as_deref(), Some("Provider/Embedding"));
@@ -1915,50 +1870,37 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
     use crate::ast::{Expr, ReturningItem};
     use reddb_types::types::Value;
 
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body) USING ollama MODEL 'nomic-embed-text'",
-    )
-    .unwrap();
-    let QueryExpr::Insert(insert) = query else {
-        panic!("Expected InsertQuery");
-    };
+    , Insert);
     let auto_embed = insert.auto_embed.expect("auto embed config");
     assert_eq!(auto_embed.fields, vec!["body"]);
     assert_eq!(auto_embed.provider, "ollama");
     assert_eq!(auto_embed.model.as_deref(), Some("nomic-embed-text"));
 
-    let query = parse("INSERT INTO docs (body) VALUES ('hello') WITH AUTO EMBED (body)").unwrap();
-    let QueryExpr::Insert(insert) = query else {
-        panic!("Expected InsertQuery");
-    };
+    let insert = parse_as!(
+        "INSERT INTO docs (body) VALUES ('hello') WITH AUTO EMBED (body)",
+        Insert
+    );
     let auto_embed = insert.auto_embed.expect("auto embed config");
     assert_eq!(auto_embed.provider, "");
     assert_eq!(auto_embed.model, None);
 
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO payloads (tags, body) VALUES (['a', true, null], {'kind' = 'event', count: 2})",
-    )
-    .unwrap();
-    let QueryExpr::Insert(insert) = query else {
-        panic!("Expected InsertQuery");
-    };
+    , Insert);
     assert!(matches!(insert.values[0][0], Value::Array(_)));
     assert!(matches!(insert.values[0][1], Value::Json(_)));
 
-    let query =
-        parse("INSERT INTO cache (key) VALUES ('k') WITH EXPIRES AT '1735689600000'").unwrap();
-    let QueryExpr::Insert(insert) = query else {
-        panic!("Expected InsertQuery");
-    };
+    let insert = parse_as!(
+        "INSERT INTO cache (key) VALUES ('k') WITH EXPIRES AT '1735689600000'",
+        Insert
+    );
     assert_eq!(insert.expires_at_ms, Some(1_735_689_600_000));
 
-    let query = parse(
+    let insert = parse_as!(
         "INSERT INTO events (name) VALUES ('login') WITH TTL 42 WITH METADATA (empty = [], mixed = ['a', true, null, 3, 1.5], nested = {kind: 'event', attrs: {ok: true}}, raw = {\"x\":1})",
-    )
-    .unwrap();
-    let QueryExpr::Insert(insert) = query else {
-        panic!("Expected InsertQuery");
-    };
+    , Insert);
     assert_eq!(insert.ttl_ms, Some(42_000));
     assert_eq!(insert.with_metadata.len(), 4);
     assert!(insert
@@ -1966,11 +1908,10 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
         .iter()
         .all(|(_, value)| matches!(value, Value::Json(_) | Value::Array(_))));
 
-    let query =
-        parse("UPDATE counters SET value = value + 1 WHERE id = 7 LIMIT 50 RETURNING id").unwrap();
-    let QueryExpr::Update(update) = query else {
-        panic!("Expected UpdateQuery");
-    };
+    let update = parse_as!(
+        "UPDATE counters SET value = value + 1 WHERE id = 7 LIMIT 50 RETURNING id",
+        Update
+    );
     assert_eq!(update.limit, Some(50));
     assert_eq!(update.assignment_exprs.len(), 1);
     assert!(update.assignments.is_empty());
@@ -1998,68 +1939,38 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
                 && ask.temperature.is_none()
                 && ask.seed.is_none()
     ));
-    let query = parse("ASK 'q' TEMPERATURE 0.7 SEED 42").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' TEMPERATURE 0.7 SEED 42", Ask);
     assert_eq!(ask.temperature, Some(0.7_f32));
     assert_eq!(ask.seed, Some(42_u64));
-    let query = parse("ASK 'q' SEED 7 USING openai TEMPERATURE 0").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' SEED 7 USING openai TEMPERATURE 0", Ask);
     assert_eq!(ask.provider.as_deref(), Some("openai"));
     assert_eq!(ask.temperature, Some(0.0_f32));
     assert_eq!(ask.seed, Some(7_u64));
 
-    let query = parse("ASK 'q' USING 'groq,openai'").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' USING 'groq,openai'", Ask);
     assert_eq!(ask.provider.as_deref(), Some("groq,openai"));
-    let query = parse("ASK $1 USING openai LIMIT 1").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK $1 USING openai LIMIT 1", Ask);
     assert_eq!(ask.question_param, Some(0));
     assert!(ask.question.is_empty());
     assert_eq!(ask.provider.as_deref(), Some("openai"));
-    let query = parse("ASK 'q' STRICT OFF").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' STRICT OFF", Ask);
     assert!(!ask.strict);
 
-    let query = parse("ASK 'q' STRICT ON").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' STRICT ON", Ask);
     assert!(ask.strict);
 
-    let query = parse("ASK 'q' STREAM").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' STREAM", Ask);
     assert!(ask.stream);
     assert!(!ask.explain);
 
-    let query = parse("ASK 'q' CACHE TTL '5m'").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' CACHE TTL '5m'", Ask);
     assert!(matches!(
         ask.cache,
         crate::ast::AskCacheClause::CacheTtl(ref ttl) if ttl == "5m"
     ));
-    let query = parse("ASK 'q' NOCACHE").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'q' NOCACHE", Ask);
     assert!(matches!(ask.cache, crate::ast::AskCacheClause::NoCache));
-    let query = parse("ASK 'who owns passport FDD-12313?' PLAN").unwrap();
-    let QueryExpr::Ask(ask) = query else {
-        panic!("Expected AskQuery");
-    };
+    let ask = parse_as!("ASK 'who owns passport FDD-12313?' PLAN", Ask);
     assert!(ask.plan_only);
     assert!(!ask.explain);
 
@@ -2700,21 +2611,13 @@ fn test_parse_zrange_withscores_desugars_to_rank_range() {
 
 #[test]
 fn test_parse_canonical_rank_reads() {
-    match parse("RANK OF 7 IN top_players").unwrap() {
-        QueryExpr::RankOf(rank) => {
-            assert_eq!(rank.ranking, "top_players");
-            assert_eq!(rank.entity_id, 7);
-        }
-        other => panic!("Expected RankOf, got {other:?}"),
-    }
-    match parse("RANK RANGE 2 TO 4 IN top_players").unwrap() {
-        QueryExpr::RankRange(range) => {
-            assert_eq!(range.ranking, "top_players");
-            assert_eq!(range.lo, 2);
-            assert_eq!(range.hi, 4);
-        }
-        other => panic!("Expected RankRange, got {other:?}"),
-    }
+    let rank = parse_as!("RANK OF 7 IN top_players", RankOf);
+    assert_eq!(rank.ranking, "top_players");
+    assert_eq!(rank.entity_id, 7);
+    let range = parse_as!("RANK RANGE 2 TO 4 IN top_players", RankRange);
+    assert_eq!(range.ranking, "top_players");
+    assert_eq!(range.lo, 2);
+    assert_eq!(range.hi, 4);
 }
 
 #[test]
@@ -2802,31 +2705,23 @@ fn test_parse_create_keyed_models() {
             false,
         ),
     ] {
-        match parse(sql).unwrap() {
-            QueryExpr::CreateTable(query) => {
-                assert_eq!(query.name, name);
-                assert_eq!(query.collection_model, model);
-                assert_eq!(query.if_not_exists, if_not_exists);
-                assert!(query.columns.is_empty());
-            }
-            other => panic!("unexpected parse result for {sql}: {other:?}"),
-        }
+        let query = parse_as!(sql, CreateTable);
+        assert_eq!(query.name, name);
+        assert_eq!(query.collection_model, model);
+        assert_eq!(query.if_not_exists, if_not_exists);
+        assert!(query.columns.is_empty());
     }
 }
 
 #[test]
 fn test_parse_create_vault_with_own_master_key() {
-    match parse("CREATE VAULT secrets WITH OWN MASTER KEY").unwrap() {
-        QueryExpr::CreateTable(query) => {
-            assert_eq!(query.name, "secrets");
-            assert_eq!(
-                query.collection_model,
-                reddb_types::catalog::CollectionModel::VAULT
-            );
-            assert!(query.vault_own_master_key);
-        }
-        other => panic!("unexpected parse result: {other:?}"),
-    }
+    let query = parse_as!("CREATE VAULT secrets WITH OWN MASTER KEY", CreateTable);
+    assert_eq!(query.name, "secrets");
+    assert_eq!(
+        query.collection_model,
+        reddb_types::catalog::CollectionModel::VAULT
+    );
+    assert!(query.vault_own_master_key);
 }
 
 #[test]
@@ -2902,13 +2797,9 @@ fn test_parse_create_table_with_events_default_queue() {
 
 #[test]
 fn test_parse_create_table_with_events_options() {
-    let query = parse(
+    let ct = parse_as!(
         "CREATE TABLE users (id INT, email TEXT, phone TEXT, status TEXT) WITH EVENTS (INSERT, UPDATE) TO audit_log REDACT (email, phone) WHERE status = 'active'",
-    )
-    .unwrap();
-    let QueryExpr::CreateTable(ct) = query else {
-        panic!("Expected CreateTableQuery");
-    };
+    , CreateTable);
     let subscription = &ct.subscriptions[0];
     assert_eq!(subscription.target_queue, "audit_log");
     assert_eq!(
@@ -2961,11 +2852,10 @@ fn an_event_filter_keeps_its_text() {
             crate::parser::parse_event_filter(filter).expect(filter);
         }
     }
-    let QueryExpr::EventsBackfill(backfill) =
-        parse("EVENTS BACKFILL t WHERE a = 'it''s' AND b IN (1, 2) TO q").unwrap()
-    else {
-        panic!("not a backfill")
-    };
+    let backfill = parse_as!(
+        "EVENTS BACKFILL t WHERE a = 'it''s' AND b IN (1, 2) TO q",
+        EventsBackfill
+    );
     assert_eq!(
         backfill.where_filter.as_deref(),
         Some("a = 'it''s' AND b IN (1, 2)")
@@ -2997,13 +2887,9 @@ fn test_parse_events_backfill_status_stub() {
 fn test_parse_create_graph_with_analytics_full_grammar() {
     use reddb_types::catalog::{AnalyticsOutput, CollectionModel};
 
-    let query = parse(
+    let ct = parse_as!(
         "CREATE GRAPH g WITH ANALYTICS (communities (using = louvain, resolution = 1.5), components, centrality (using = pagerank, max_iterations = 100))",
-    )
-    .unwrap();
-    let QueryExpr::CreateTable(ct) = query else {
-        panic!("Expected CreateTableQuery for CREATE GRAPH");
-    };
+    , CreateTable);
     assert_eq!(ct.collection_model, CollectionModel::GRAPH);
     assert_eq!(ct.analytics_config.len(), 3);
 
@@ -3025,13 +2911,9 @@ fn test_parse_create_graph_with_analytics_full_grammar() {
 
 #[test]
 fn test_parse_create_graph_with_analytics_centrality_tolerance() {
-    let query = parse(
+    let ct = parse_as!(
         "CREATE GRAPH g WITH ANALYTICS (centrality (using = eigenvector, tolerance = 0.0001))",
-    )
-    .unwrap();
-    let QueryExpr::CreateTable(ct) = query else {
-        panic!("Expected CreateTableQuery");
-    };
+    , CreateTable);
     assert_eq!(ct.analytics_config.len(), 1);
     let centrality = &ct.analytics_config[0];
     assert_eq!(centrality.algorithm.as_deref(), Some("eigenvector"));
@@ -3076,13 +2958,9 @@ fn test_parse_alter_graph_add_analytics() {
     use crate::ast::AlterOperation;
     use reddb_types::catalog::AnalyticsOutput;
 
-    let query = parse(
+    let alter = parse_as!(
         "ALTER GRAPH g ADD ANALYTICS (communities (using = louvain, resolution = 1.5), centrality)",
-    )
-    .unwrap();
-    let QueryExpr::AlterTable(alter) = query else {
-        panic!("Expected AlterTableQuery for ALTER GRAPH");
-    };
+    , AlterTable);
     assert_eq!(alter.name, "g");
     assert_eq!(alter.operations.len(), 1);
     match &alter.operations[0] {
@@ -3263,14 +3141,10 @@ fn test_parse_polymorphic_truncate_models() {
     ];
 
     for (sql, name, if_exists, model) in cases {
-        match parse(sql).unwrap() {
-            QueryExpr::Truncate(query) => {
-                assert_eq!(query.name, name);
-                assert_eq!(query.if_exists, if_exists);
-                assert_eq!(query.model, model);
-            }
-            other => panic!("unexpected parse result for {sql}: {other:?}"),
-        }
+        let query = parse_as!(sql, Truncate);
+        assert_eq!(query.name, name);
+        assert_eq!(query.if_exists, if_exists);
+        assert_eq!(query.model, model);
     }
 }
 
@@ -3347,7 +3221,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
         QueryExpr::DropTable(drop) if drop.name == "legacy" && drop.if_exists
     ));
 
-    let query = parse(
+    let table = parse_as!(
         "CREATE TABLE IF NOT EXISTS audit (\
          id DECIMAL(10) PRIMARY KEY, \
          tags ARRAY(TEXT), \
@@ -3355,11 +3229,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
          score FLOAT DEFAULT = 1.5, \
          deleted_at TEXT DEFAULT = null\
          ) WITH (tenant_by = 'tenant_id', append_only = true, timestamps = true, context_index = false)",
-    )
-    .unwrap();
-    let QueryExpr::CreateTable(table) = query else {
-        panic!("Expected CreateTableQuery");
-    };
+    , CreateTable);
     assert_eq!(table.name, "audit");
     assert!(table.if_not_exists);
     assert_eq!(table.tenant_by.as_deref(), Some("tenant_id"));
@@ -3372,12 +3242,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
     assert_eq!(table.columns[3].default.as_deref(), Some("1.5"));
     assert_eq!(table.columns[4].default.as_deref(), Some("null"));
 
-    let query =
-        parse("CREATE TABLE events (id INT) PARTITION BY HASH (id) APPEND ONLY TENANT BY (metadata.tenant)")
-            .unwrap();
-    let QueryExpr::CreateTable(table) = query else {
-        panic!("Expected CreateTableQuery");
-    };
+    let table = parse_as!("CREATE TABLE events (id INT) PARTITION BY HASH (id) APPEND ONLY TENANT BY (metadata.tenant)", CreateTable);
     assert_eq!(
         table.partition_by.expect("partition").kind,
         PartitionKind::Hash
@@ -3394,13 +3259,9 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
             && explain.target.name == "users"
     ));
 
-    let query = parse(
+    let alter = parse_as!(
         "ALTER TABLE users ADD nickname TEXT DEFAULT = 'n/a', DROP old_name, RENAME nickname TO display_name",
-    )
-    .unwrap();
-    let QueryExpr::AlterTable(alter) = query else {
-        panic!("Expected AlterTableQuery");
-    };
+    , AlterTable);
     assert_eq!(alter.operations.len(), 3);
     assert!(matches!(alter.operations[0], AlterOperation::AddColumn(_)));
     assert!(matches!(alter.operations[1], AlterOperation::DropColumn(_)));
@@ -3420,10 +3281,10 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
         QueryExpr::AlterTable(alter)
             if matches!(alter.operations[0], AlterOperation::DisableTenancy)
     ));
-    let query = parse("ALTER TABLE users ENABLE EVENTS (DELETE) TO audit_log").unwrap();
-    let QueryExpr::AlterTable(alter) = query else {
-        panic!("Expected AlterTableQuery");
-    };
+    let alter = parse_as!(
+        "ALTER TABLE users ENABLE EVENTS (DELETE) TO audit_log",
+        AlterTable
+    );
     match &alter.operations[0] {
         AlterOperation::EnableEvents(subscription) => {
             assert_eq!(subscription.source, "users");
@@ -4531,32 +4392,27 @@ fn test_parse_create_timeseries_with_downsample() {
 
 #[test]
 fn test_parse_timeseries_duration_downsample_and_hypertable_forms() {
-    let query =
-        parse("CREATE TIMESERIES IF NOT EXISTS metrics CHUNK_SIZE 2048 RETENTION 5 min").unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+    let ts = parse_as!(
+        "CREATE TIMESERIES IF NOT EXISTS metrics CHUNK_SIZE 2048 RETENTION 5 min",
+        CreateTimeSeries
+    );
     assert_eq!(ts.name, "metrics");
     assert!(ts.if_not_exists);
     assert_eq!(ts.chunk_size, Some(2048));
     assert_eq!(ts.retention_ms, Some(5 * 60_000));
 
-    let query = parse("CREATE TIMESERIES metrics DOWNSAMPLE 1.5h:raw, 10m:1m:sum").unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+    let ts = parse_as!(
+        "CREATE TIMESERIES metrics DOWNSAMPLE 1.5h:raw, 10m:1m:sum",
+        CreateTimeSeries
+    );
     assert_eq!(
         ts.downsample_policies,
         vec!["1.5h:raw:avg".to_string(), "10m:1m:sum".to_string()]
     );
 
-    let query = parse(
+    let ts = parse_as!(
         "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '2h' RETENTION 7 day",
-    )
-    .unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+    , CreateTimeSeries);
     let hypertable = ts.hypertable.expect("hypertable ddl");
     assert_eq!(hypertable.time_column, "ts");
     assert_eq!(hypertable.chunk_interval_ns, 86_400_000_000_000);
@@ -4584,27 +4440,20 @@ fn test_parse_timeseries_duration_downsample_and_hypertable_forms() {
 
 #[test]
 fn test_parse_create_timeseries_with_session_clause() {
-    let query =
-        parse("CREATE TIMESERIES events RETENTION 7 d WITH SESSION_KEY user_id SESSION_GAP 30 m")
-            .unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+    let ts = parse_as!(
+        "CREATE TIMESERIES events RETENTION 7 d WITH SESSION_KEY user_id SESSION_GAP 30 m",
+        CreateTimeSeries
+    );
     assert_eq!(ts.session_key.as_deref(), Some("user_id"));
     assert_eq!(ts.session_gap_ms, Some(30 * 60_000));
     assert_eq!(ts.retention_ms, Some(7 * 86_400_000));
-    let query = parse("CREATE TIMESERIES events RETENTION 7 d").unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+    let ts = parse_as!("CREATE TIMESERIES events RETENTION 7 d", CreateTimeSeries);
     assert_eq!(ts.session_key, None);
     assert_eq!(ts.session_gap_ms, None);
-    let query =
-        parse("CREATE TIMESERIES events WITH SESSION_KEY uid SESSION_GAP 15 s RETENTION 1 d")
-            .unwrap();
-    let QueryExpr::CreateTimeSeries(ts) = query else {
-        panic!("Expected CreateTimeSeriesQuery");
-    };
+    let ts = parse_as!(
+        "CREATE TIMESERIES events WITH SESSION_KEY uid SESSION_GAP 15 s RETENTION 1 d",
+        CreateTimeSeries
+    );
     assert_eq!(ts.session_key.as_deref(), Some("uid"));
     assert_eq!(ts.session_gap_ms, Some(15_000));
     assert_eq!(ts.retention_ms, Some(86_400_000));
@@ -5246,20 +5095,19 @@ fn test_parse_hll_commands() {
 fn test_parse_auth_grant_revoke_and_alter_user_forms() {
     use crate::ast::{AlterUserAttribute, GrantObjectKind, GrantPrincipalRef};
 
-    let query = parse("CREATE USER tenant1.alice WITH PASSWORD 'pw' ROLE write").unwrap();
-    let QueryExpr::CreateUser(stmt) = query else {
-        panic!("Expected CreateUser");
-    };
+    let stmt = parse_as!(
+        "CREATE USER tenant1.alice WITH PASSWORD 'pw' ROLE write",
+        CreateUser
+    );
     assert_eq!(stmt.tenant.as_deref(), Some("tenant1"));
     assert_eq!(stmt.username, "alice");
     assert_eq!(stmt.password, "pw");
     assert_eq!(stmt.role, "write");
 
-    let query =
-        parse("GRANT ALL PRIVILEGES ON DATABASE maindb TO PUBLIC WITH GRANT OPTION").unwrap();
-    let QueryExpr::Grant(grant) = query else {
-        panic!("Expected Grant");
-    };
+    let grant = parse_as!(
+        "GRANT ALL PRIVILEGES ON DATABASE maindb TO PUBLIC WITH GRANT OPTION",
+        Grant
+    );
     assert!(grant.all);
     assert_eq!(grant.actions, vec!["ALL"]);
     assert_eq!(grant.object_kind, GrantObjectKind::Database);
@@ -5267,11 +5115,10 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
     assert!(matches!(grant.principals[0], GrantPrincipalRef::Public));
     assert!(grant.with_grant_option);
 
-    let query =
-        parse("GRANT SELECT, UPDATE (name, email) ON TABLE public.users TO tenant1.alice").unwrap();
-    let QueryExpr::Grant(grant) = query else {
-        panic!("Expected Grant");
-    };
+    let grant = parse_as!(
+        "GRANT SELECT, UPDATE (name, email) ON TABLE public.users TO tenant1.alice",
+        Grant
+    );
     assert_eq!(grant.actions, vec!["SELECT", "UPDATE"]);
     assert_eq!(
         grant.columns.as_deref(),
@@ -5284,10 +5131,10 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
         &grant.principals[0],
         GrantPrincipalRef::User { tenant: Some(t), name } if t == "tenant1" && name == "alice"
     ));
-    let query = parse("REVOKE GRANT OPTION FOR USAGE ON SCHEMA analytics FROM analysts").unwrap();
-    let QueryExpr::Revoke(revoke) = query else {
-        panic!("Expected Revoke");
-    };
+    let revoke = parse_as!(
+        "REVOKE GRANT OPTION FOR USAGE ON SCHEMA analytics FROM analysts",
+        Revoke
+    );
     assert!(revoke.grant_option_for);
     assert_eq!(revoke.actions, vec!["USAGE"]);
     assert_eq!(revoke.object_kind, GrantObjectKind::Schema);
@@ -5296,13 +5143,9 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
         GrantPrincipalRef::User { tenant: None, name } if name == "analysts"
     ));
 
-    let query = parse(
+    let stmt = parse_as!(
         "ALTER USER tenant1.alice VALID UNTIL '2030-01-01' CONNECTION LIMIT 5 DISABLE SET search_path = 'public,analytics' ADD GROUP analysts DROP GROUP temp PASSWORD 'newpw'",
-    )
-    .unwrap();
-    let QueryExpr::AlterUser(stmt) = query else {
-        panic!("Expected AlterUser");
-    };
+    , AlterUser);
     assert_eq!(stmt.tenant.as_deref(), Some("tenant1"));
     assert_eq!(stmt.username, "alice");
     assert!(
@@ -5320,13 +5163,9 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
     assert!(matches!(stmt.attributes[5], AlterUserAttribute::DropGroup(ref g) if g == "temp"));
     assert!(matches!(stmt.attributes[6], AlterUserAttribute::Password(ref p) if p == "newpw"));
 
-    let query = parse(
+    let grant = parse_as!(
         "GRANT INSERT, DELETE, TRUNCATE, REFERENCES, EXECUTE ON FUNCTION public.recalc TO GROUP analysts, bob",
-    )
-    .unwrap();
-    let QueryExpr::Grant(grant) = query else {
-        panic!("Expected Grant");
-    };
+    , Grant);
     assert_eq!(
         grant.actions,
         vec!["INSERT", "DELETE", "TRUNCATE", "REFERENCES", "EXECUTE"]
@@ -5341,10 +5180,10 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
         &grant.principals[1],
         GrantPrincipalRef::User { tenant: None, name } if name == "bob"
     ));
-    let query = parse("REVOKE ALL ON public.users, audit.events FROM GROUP analysts").unwrap();
-    let QueryExpr::Revoke(revoke) = query else {
-        panic!("Expected Revoke");
-    };
+    let revoke = parse_as!(
+        "REVOKE ALL ON public.users, audit.events FROM GROUP analysts",
+        Revoke
+    );
     assert!(revoke.all);
     assert_eq!(revoke.object_kind, GrantObjectKind::Table);
     assert_eq!(revoke.objects.len(), 2);
@@ -5499,13 +5338,9 @@ fn test_parse_auth_error_forms() {
 fn test_parse_migration_forms() {
     use crate::ast::ApplyMigrationTarget;
 
-    let query = parse(
+    let migration = parse_as!(
         "CREATE MIGRATION m2 DEPENDS ON m0, m1 BATCH 500 ROWS NO ROLLBACK AS CREATE TABLE accounts (id INTEGER)",
-    )
-    .unwrap();
-    let QueryExpr::CreateMigration(migration) = query else {
-        panic!("Expected CreateMigration");
-    };
+    , CreateMigration);
     assert_eq!(migration.name, "m2");
     assert_eq!(migration.depends_on, vec!["m0", "m1"]);
     assert_eq!(migration.batch_size, Some(500));
@@ -7646,11 +7481,7 @@ fn test_parse_canonical_vault_reveal_and_secret_namespaces() {
         ("$secrets.platform.app.api.token", "platform/app.api.token"),
         ("$secret.api.token", "red.vault/api.token"),
     ] {
-        let QueryExpr::Table(query) =
-            parse(&format!("SELECT {reference} AS value")).expect("reference")
-        else {
-            panic!("table query");
-        };
+        let query = parse_as!(&format!("SELECT {reference} AS value"), Table);
         let Projection::Function(name, args) = &query.columns[0] else {
             panic!("secret reference function");
         };
@@ -7807,13 +7638,10 @@ fn queue_group_seek_ddl_parses_all_targets() {
 
 #[test]
 fn hash_is_a_column_in_dex_migrations_and_queries() {
-    let QueryExpr::CreateTable(table) = parse(
+    let table = parse_as!(
         "CREATE TABLE password (email TEXT NOT NULL PRIMARY KEY, \
          hash BYTEA NOT NULL, username TEXT NOT NULL, user_id TEXT NOT NULL)",
-    )
-    .unwrap() else {
-        panic!("expected password table");
-    };
+    , CreateTable);
     assert_eq!(table.columns[1].name, "hash");
     assert!(table.columns[1].not_null);
 
@@ -7870,13 +7698,9 @@ fn dex_refresh_column_and_statement_do_not_conflict() {
 
 #[test]
 fn dex_utf8_bytea_default_is_a_literal() {
-    let converted = parse(
+    let alter = parse_as!(
         "ALTER TABLE password ADD COLUMN groups BYTEA NOT NULL DEFAULT convert_to('[]','UTF8')",
-    )
-    .unwrap();
-    let QueryExpr::AlterTable(alter) = converted else {
-        panic!("expected alter")
-    };
+    , AlterTable);
     let [crate::ast::AlterOperation::AddColumn(column)] = alter.operations.as_slice() else {
         panic!("expected column")
     };

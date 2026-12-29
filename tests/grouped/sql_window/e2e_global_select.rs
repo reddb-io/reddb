@@ -1,15 +1,6 @@
 use crate::runtime_ext::RuntimeTestExt;
-use reddb::RedDBRuntime;
+use crate::runtime_ext::{exec_ok as exec, rt as runtime};
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 fn text(record: &reddb::storage::query::unified::UnifiedRecord, field: &str) -> Option<String> {
     record.get(field).and_then(|value| match value {

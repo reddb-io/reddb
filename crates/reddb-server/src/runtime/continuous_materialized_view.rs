@@ -91,9 +91,8 @@ impl MaterializedViewDescriptor {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(named)),
-                schema: None,
+                ..Default::default()
             }),
         )
     }
@@ -375,9 +374,8 @@ pub(crate) fn record_owner_tenant(
                     row_id: 0,
                 },
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(named)),
-                    schema: None,
+                    ..Default::default()
                 }),
             ),
         )

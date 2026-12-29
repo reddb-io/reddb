@@ -1,13 +1,4 @@
-use reddb::RedDBRuntime;
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
+use crate::runtime_ext::{exec, rt as open_runtime};
 
 fn run_with_large_stack(name: &str, f: fn()) {
     std::thread::Builder::new()

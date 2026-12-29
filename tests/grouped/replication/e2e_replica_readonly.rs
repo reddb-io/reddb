@@ -126,12 +126,10 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
         let checkpoint = |message: &str| {
             VcsUseCases::new(&rt)
                 .commit(CreateCommitInput {
-                    connection_id: 0,
                     message: message.into(),
                     author: author(),
-                    committer: None,
-                    amend: false,
                     allow_empty: true,
+                    ..Default::default()
                 })
                 .expect("checkpoint")
                 .hash
@@ -184,12 +182,10 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
     }
 
     let commit = vcs.commit(CreateCommitInput {
-        connection_id: 0,
         message: "own".into(),
         author: author(),
-        committer: None,
-        amend: false,
         allow_empty: true,
+        ..Default::default()
     });
     assert_read_only_err(commit, "commit", REFUSED);
     let branch = vcs.branch_create(CreateBranchInput {

@@ -1,11 +1,8 @@
+use crate::runtime_ext::rt;
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn try_exec(rt: &RedDBRuntime, sql: &str) -> Result<(), String> {
     rt.execute_query(sql).map(|_| ()).map_err(|e| e.to_string())

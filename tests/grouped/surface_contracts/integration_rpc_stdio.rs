@@ -1,12 +1,8 @@
+use crate::runtime_ext::red_binary;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 struct StdioSession {
     child: std::process::Child,

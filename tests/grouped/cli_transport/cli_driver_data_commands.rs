@@ -1,16 +1,13 @@
+use crate::runtime_ext::red_binary;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 
 use reddb_client::{format_query_result, QueryResult, Reddb, RowFormat};
 
 use crate::support;
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 fn file_uri(path: &Path) -> String {
     format!("file://{}", path.display())
