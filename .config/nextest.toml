@@ -19,6 +19,11 @@
 [nextest-version]
 recommended = "0.9.78"
 
+# Live multi-process ADR 0089 cluster qualification binaries share loopback
+# I/O and supervisor lease timers; serialize them within a single test group.
+[test-groups.adr0089-cluster]
+max-threads = 1
+
 [profile.default]
 # A test exceeding `period` is flagged slow; after `terminate-after` such
 # periods (2 * 60s = 120s) nextest terminates the test process and reports it
@@ -94,6 +99,11 @@ filter = 'test(storage::unified::store::checkpoint_delta::reader_deferral_tests:
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 6 }
 
+[[profile.default.overrides]]
+filter = 'binary(/^adr0089_live_/)'
+test-group = 'adr0089-cluster'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 # CI profile: fail on the first execution so intermittent regressions stay
 # visible. Keep a hard per-test timeout and the runner's JUnit report. It is
 # twice the local one: public runners differ by a factor of two, and about
@@ -146,6 +156,12 @@ retries = 0
 filter = 'test(storage::unified::store::checkpoint_delta::reader_deferral_tests::)'
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 6 }
+retries = 0
+
+[[profile.ci.overrides]]
+filter = 'binary(/^adr0089_live_/)'
+test-group = 'adr0089-cluster'
+slow-timeout = { period = "60s", terminate-after = 4 }
 retries = 0
 
 [profile.ci.junit]
