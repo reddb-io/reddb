@@ -573,14 +573,17 @@ test('error codes match legacy JSON-RPC on direct async and sync paths', nativeO
       (e) => e instanceof RedDBError && e.code === 'QUERY_ERROR',
     )
 
-    // Unsupported parameter types -> UNSUPPORTED_PARAM (synchronous throw)
+    // Unsupported parameter types -> UNSUPPORTED_PARAM (synchronous throw).
+    // Pass as a 1-element `[bad]` params array so an array value like
+    // `['not-a-number']` is bound as `$1` rather than unpacked as the legacy
+    // `query(sql, paramsArray)` form.
     for (const bad of [Symbol('s'), new Date(Number.NaN), ['not-a-number'], 1n << 80n, new Map()]) {
       assert.throws(
-        () => db.query('SELECT $1', bad),
+        () => db.query('SELECT $1', [bad]),
         (e) => e instanceof RedDBError && e.code === 'UNSUPPORTED_PARAM',
       )
       assert.throws(
-        () => db.querySync('SELECT $1', bad),
+        () => db.querySync('SELECT $1', [bad]),
         (e) => e instanceof RedDBError && e.code === 'UNSUPPORTED_PARAM',
       )
     }

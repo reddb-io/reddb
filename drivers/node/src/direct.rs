@@ -85,12 +85,13 @@ pub(crate) struct SqlFlags {
     pub(crate) session_scoped: bool,
     pub(crate) is_select: bool,
     pub(crate) is_insert: bool,
+    pub(crate) has_star: bool,
 }
 
 pub(crate) fn analyze_sql(sql: &str) -> SqlFlags {
     let (keyword_buf, keyword_len) = leading_sql_keyword(sql);
     let keyword = &keyword_buf[..keyword_len];
-    let (uses_user_placeholders, has_multi_statement) = scan_sql_tokens(sql);
+    let (uses_user_placeholders, has_multi_statement, has_star) = scan_sql_tokens(sql);
 
     let leading_session_scoped = matches!(
         keyword,
@@ -112,6 +113,7 @@ pub(crate) fn analyze_sql(sql: &str) -> SqlFlags {
         session_scoped: leading_session_scoped || has_multi_statement,
         is_select: !has_multi_statement && keyword == b"SELECT",
         is_insert: !has_multi_statement && keyword == b"INSERT",
+        has_star,
     }
 }
 
@@ -155,12 +157,13 @@ fn leading_sql_keyword(sql: &str) -> ([u8; 16], usize) {
 /// Scan `sql` outside string literals, quoted identifiers, and SQL comments to
 /// detect positional bind placeholders (`$1..`, `?`) and non-trailing `;`
 /// statement separators.
-fn scan_sql_tokens(sql: &str) -> (bool, bool) {
+fn scan_sql_tokens(sql: &str) -> (bool, bool, bool) {
     let bytes = sql.as_bytes();
     let mut index = 0;
     let mut has_placeholder = false;
     let mut seen_semicolon = false;
     let mut has_multi_statement = false;
+    let mut has_star = false;
 
     while index < bytes.len() {
         let byte = bytes[index];
@@ -221,6 +224,10 @@ fn scan_sql_tokens(sql: &str) -> (bool, bool) {
                 seen_semicolon = true;
                 index += 1;
             }
+            b'*' => {
+                has_star = true;
+                index += 1;
+            }
             b'?' => {
                 has_placeholder = true;
                 index += 1;
@@ -235,7 +242,7 @@ fn scan_sql_tokens(sql: &str) -> (bool, bool) {
         }
     }
 
-    (has_placeholder, has_multi_statement)
+    (has_placeholder, has_multi_statement, has_star)
 }
 
 // ---------------------------------------------------------------------------
@@ -288,7 +295,14 @@ pub(crate) fn resolve_fast_select_slot(
     flags: SqlFlags,
     ddl_epoch: u64,
 ) -> FastSelectSlot {
-    if !flags.uses_user_placeholders || !flags.is_select || sql.trim_start().len() < 16 {
+    // `SELECT *` includes RedDB envelope columns (`rid`, `rcollection`, ...) on
+    // the JSON-RPC path, while `FastPointLookupPlan` emits only user columns;
+    // route `SELECT *` through `DirectQueryOutcome::Direct` for 100% column parity.
+    if !flags.uses_user_placeholders
+        || !flags.is_select
+        || flags.has_star
+        || sql.trim_start().len() < 16
+    {
         return FastSelectSlot::NotSelect;
     }
     match runtime.resolve_prepared_fast_select_token(sql) {
