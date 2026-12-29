@@ -62,6 +62,10 @@ helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml" --set router.enabled=true --set router.autoscaling.enabled=true
 
 helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" >"${TMP}/standalone.yaml"
+helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" \
+  --set primary.persistence.existingClaim=restored.data >"${TMP}/existing-claim.yaml"
+helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" \
+  --set primary.persistence.enabled=false >"${TMP}/ephemeral.yaml"
 helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" --set probes.type=exec >"${TMP}/exec.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/primary-replica-values.yaml" >"${TMP}/primary-replica.yaml"
@@ -106,6 +110,32 @@ assert_grep 'value: "embedded"' "${TMP}/standalone.yaml"
 assert_grep 'value: "primary-replica-production-ha"' "${TMP}/primary-replica.yaml"
 assert_grep 'name: smoke-reddb-replica' "${TMP}/primary-replica.yaml"
 assert_not_grep 'app.kubernetes.io/component: replica' "${TMP}/primary-replica-zero.yaml"
+
+assert_grep 'volumeClaimTemplates:' "${TMP}/standalone.yaml"
+assert_grep 'claimName: "restored.data"' "${TMP}/existing-claim.yaml"
+assert_not_grep 'volumeClaimTemplates:|kind: PersistentVolumeClaim' "${TMP}/existing-claim.yaml"
+assert_not_grep 'volumeClaimTemplates:|claimName:' "${TMP}/ephemeral.yaml"
+for mode in cluster primary-replica serverless; do
+  assert_template_fails 'existingClaim requires mode=standalone' \
+    -f "${CHART}/ci/${mode}-values.yaml" --set primary.persistence.existingClaim=restored
+done
+for override in storage.profile=cluster storage.preset=primary-replica-dev \
+    'config.extraArgs[0]=--topology=server-less' \
+    'config.extraEnv[0].name=REDDB_STORAGE_PROFILE,config.extraEnv[0].value=Clus_ter'; do
+  assert_template_fails 'existingClaim requires standalone storage' "${VAULT[@]}" \
+    --set primary.persistence.existingClaim=restored --set "$override"
+done
+for conflict in enabled=false storageClass=fast size=8Gi 'accessModes[0]=ReadWriteMany' annotations.owner=test; do
+  assert_template_fails 'existingClaim requires' "${VAULT[@]}" \
+    --set primary.persistence.existingClaim=restored --set "primary.persistence.${conflict}"
+done
+for role in cluster replica; do
+  assert_template_fails 'Only primary.persistence.existingClaim' "${VAULT[@]}" \
+    --set "${role}.persistence.existingClaim=restored"
+done
+for name in 'bad/name' 'bad..name' '-claim' 'Claim' ' ' "$(printf '%0254d' 0)"; do
+  assert_template_fails 'existingClaim' "${VAULT[@]}" --set-string "primary.persistence.existingClaim=${name}"
+done
 
 assert_grep 'kind: ConfigMap' "${TMP}/serverless.yaml"
 assert_grep 'name: REDDB_CONFIG_FILE' "${TMP}/serverless.yaml"
@@ -462,6 +492,17 @@ def check_k8s_docs(label: str, path: pathlib.Path, require_anti_affinity: bool =
 
 # Validate all 4 rendered Helm topologies + optional stateless router tier (`B-118e`)
 check_k8s_docs("helm:standalone", tmp_dir / "standalone.yaml")
+for filename, expected_volume in [
+    ("existing-claim.yaml", {"name": "data", "persistentVolumeClaim": {"claimName": "restored.data"}}),
+    ("ephemeral.yaml", {"name": "data", "emptyDir": {}}),
+]:
+    docs = yaml.safe_load_all((tmp_dir / filename).read_text(encoding="utf-8"))
+    sts, = [doc["spec"] for doc in docs if doc and doc["kind"] == "StatefulSet"]
+    assert sts["replicas"] == 1 and "volumeClaimTemplates" not in sts
+    pod = sts["template"]["spec"]
+    assert [v for v in pod["volumes"] if v["name"] == "data"] == [expected_volume]
+    assert {"name": "data", "mountPath": "/data"} in pod["containers"][0]["volumeMounts"]
+
 exec_docs = yaml.safe_load_all((tmp_dir / "exec.yaml").read_text(encoding="utf-8"))
 workload = next(d for d in exec_docs if d and d.get("kind") in ("Deployment", "StatefulSet"))
 container = next(c for c in workload["spec"]["template"]["spec"]["containers"] if "readinessProbe" in c)

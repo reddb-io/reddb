@@ -338,6 +338,7 @@ primary:
 
   persistence:
     enabled: true
+    existingClaim: ""
     storageClass: ""
     accessModes: ["ReadWriteOnce"]
     size: 10Gi

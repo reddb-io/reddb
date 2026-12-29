@@ -179,7 +179,11 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
-        {{- if not .Values.primary.persistence.enabled }}
+        {{- if .Values.primary.persistence.existingClaim }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.primary.persistence.existingClaim | quote }}
+        {{- else if not .Values.primary.persistence.enabled }}
         - name: data
           emptyDir: {}
         {{- end }}
@@ -211,7 +215,7 @@ spec:
         {{- include "reddb.configFileVolume" . | nindent 8 }}
         {{- include "reddb.vaultVolume" . | nindent 8 }}
         {{- include "reddb.extraSecretVolumes" . | nindent 8 }}
-  {{- if .Values.primary.persistence.enabled }}
+  {{- if and .Values.primary.persistence.enabled (not .Values.primary.persistence.existingClaim) }}
   volumeClaimTemplates:
     - metadata:
         name: data
