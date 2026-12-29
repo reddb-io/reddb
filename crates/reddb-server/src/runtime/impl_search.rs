@@ -6666,12 +6666,10 @@ mod planner_scope_tests {
         let (json, urns, bytes) = planner_sources_from_rows([row(), row()], usize::MAX).unwrap();
         assert_eq!(bytes, crate::json::to_vec(&json).unwrap().len());
         assert_eq!(urns, ["urn:reddb:ask-row:1", "urn:reddb:ask-row:2"]);
-        assert_eq!(json[1]["payload"]["name"].as_str(), Some("café \"x\"\n"));
+        let payload = &json.as_array().unwrap()[1]["payload"];
+        assert_eq!(payload["name"].as_str(), Some("café \"x\"\n"));
         let prompt = build_planner_synthesis_prompt("which?", "SELECT name FROM t", &json);
-        assert!(prompt.contains(&format!(
-            "[^2] {}\n",
-            json[1]["payload"].to_string_compact()
-        )));
+        assert!(prompt.contains(&format!("[^2] {}\n", payload.to_string_compact())));
         assert!(planner_sources_from_rows([row(), row()], bytes).is_ok());
         let mut seen = 0;
         let rows = (0..1000).map(|_| {
