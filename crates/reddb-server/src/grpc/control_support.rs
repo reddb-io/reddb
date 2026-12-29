@@ -249,7 +249,10 @@ pub(crate) fn to_status(err: crate::api::RedDBError) -> Status {
 /// [`crate::api::client_facing_message`] allows: statement-level messages
 /// verbatim (clients act on them), `Io` / `Internal` detail to the log.
 pub(crate) fn redacted_internal(err: crate::api::RedDBError) -> Status {
-    Status::internal(crate::api::client_facing_message(&err))
+    let shown = crate::api::client_facing_message_with_log(&err, |err| {
+        tracing::error!(target: "reddb::grpc", detail = %err, "internal error");
+    });
+    Status::internal(shown)
 }
 
 /// Map an unexpected failure to `Status::internal` without handing the
