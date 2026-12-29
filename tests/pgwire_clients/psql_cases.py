@@ -270,6 +270,28 @@ CASES = [
         SHOW transaction_read_only;
         COMMIT;
     """),
+    ("session_isolation_level", """
+        SET default_transaction_isolation = 'serializable';
+        SHOW default_transaction_isolation;
+        BEGIN;
+        SHOW transaction_isolation;
+        SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED;
+        SHOW transaction_isolation;
+        SHOW default_transaction_isolation;
+        ROLLBACK;
+        SHOW default_transaction_isolation;
+        BEGIN;
+        SET LOCAL default_transaction_isolation TO 'read committed';
+        SHOW default_transaction_isolation;
+        COMMIT;
+        SHOW transaction_isolation;
+        BEGIN ISOLATION LEVEL REPEATABLE READ;
+        SHOW transaction_isolation;
+        COMMIT;
+    """),
+    ("session_isolation_level_wrong_value", """
+        SET default_transaction_isolation = 'chaos';
+    """, "22023"),
     ("read_only_transaction_insert", """
         CREATE TABLE matrix_snapshot_write (id INTEGER PRIMARY KEY);
         BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
