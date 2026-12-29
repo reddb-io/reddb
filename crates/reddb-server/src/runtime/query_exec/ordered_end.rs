@@ -13,6 +13,9 @@ use crate::storage::query::planner::{CanonicalLogicalNode, CanonicalPlanner};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
+#[path = "covering_scan.rs"]
+pub(super) mod covering_scan;
+
 /// A smaller table is read as fast as it is looked up.
 const ROWS_MIN: usize = 256;
 /// Postings read beyond `OFFSET` and `LIMIT`, for rows that don't fit.
@@ -160,6 +163,9 @@ pub(super) fn try_read(
     if tests::OFF.with(std::cell::Cell::get) {
         tests::FULL_READS.with(|reads| reads.set(reads.get() + 1));
         return Ok(None);
+    }
+    if let Some(records) = covering_scan::try_read(db, query, indexes)? {
+        return Ok(Some(records));
     }
     let Some((mut end, top)) = plan(db, query, indexes) else {
         return Ok(None);
