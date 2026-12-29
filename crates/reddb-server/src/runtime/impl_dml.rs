@@ -720,6 +720,13 @@ impl RedDBRuntime {
         if super::execution_context::VisitorInsert::active() {
             return Err(TableLockReason::Other);
         }
+        if self
+            .db()
+            .collection_contract_arc(&query.table)
+            .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Stream)
+        {
+            return Err(TableLockReason::Other);
+        }
         let plan = self.bound_row_insert_plan(query)?;
         // The order of these checks is the order of the errors below.
         if let Err(error) = crate::runtime::collection_contract::CollectionContractGate::check(
@@ -1660,6 +1667,12 @@ impl RedDBRuntime {
                         contract.enforce_row_uniqueness(&row.fields, None)?;
                     }
                 }
+                let stream_autocommit_guards =
+                    if declared_model == Some(crate::catalog::CollectionModel::Stream) {
+                        self.prepare_stream_sql_insert_rows(&query.table, &mut rows)?
+                    } else {
+                        Vec::new()
+                    };
                 let returning = select_returning.as_deref().or(query.returning.as_deref());
                 let batch = CreateRowsBatchInput {
                     collection: query.table.clone(),
@@ -1705,6 +1718,13 @@ impl RedDBRuntime {
                     inserted_count += self.create_rows_batch_count(batch)? as u64;
                     None
                 };
+                if !stream_autocommit_guards.is_empty() {
+                    self.commit_stream_sql_insert_guards(
+                        &query.table,
+                        stream_autocommit_guards,
+                        inserted_count,
+                    );
+                }
                 #[cfg(not(target_family = "wasm"))]
                 if capture_ids {
                     if let Some(outputs) = &outputs {

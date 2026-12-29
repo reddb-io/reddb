@@ -671,9 +671,10 @@ fn check_system_catalog_access(collection: &str, write: bool) -> Result<(), Stri
 }
 
 /// Lists that the server stores and that hold the names of other collections.
-const NAME_LISTS: [&str; 3] = [
+const NAME_LISTS: [&str; 4] = [
     "red.index.registry",
     "red.queue.meta",
+    "red.stream.meta",
     "red.timeseries.meta",
 ];
 /// The statistics of `ANALYZE`: values of every column.
@@ -814,6 +815,23 @@ fn statement_write_targets(expr: &reddb_rql::ast::QueryExpr) -> Vec<&str> {
         ) => vec![collection],
         QueryExpr::CreateQueue(q) => q.dlq.iter().chain([&q.name]).map(String::as_str).collect(),
         QueryExpr::AlterQueue(q) => q.dlq.iter().chain([&q.name]).map(String::as_str).collect(),
+        QueryExpr::CreateStream(s) => vec![s.name.as_str()],
+        QueryExpr::AlterStream(s) => vec![s.name.as_str()],
+        QueryExpr::StreamCommand(cmd) => match cmd {
+            reddb_rql::ast::StreamCommand::Read {
+                auto_commit: false, ..
+            }
+            | reddb_rql::ast::StreamCommand::GetOffset { .. }
+            | reddb_rql::ast::StreamCommand::Len { .. } => Vec::new(),
+            reddb_rql::ast::StreamCommand::Append { stream, .. }
+            | reddb_rql::ast::StreamCommand::AppendBatch { stream, .. }
+            | reddb_rql::ast::StreamCommand::Read { stream, .. }
+            | reddb_rql::ast::StreamCommand::CommitOffset { stream, .. }
+            | reddb_rql::ast::StreamCommand::Seek { stream, .. }
+            | reddb_rql::ast::StreamCommand::GroupCreate { stream, .. }
+            | reddb_rql::ast::StreamCommand::GroupDrop { stream, .. }
+            | reddb_rql::ast::StreamCommand::Trim { stream, .. } => vec![stream.as_str()],
+        },
         QueryExpr::CreateTable(q) => q
             .subscriptions
             .iter()
@@ -995,6 +1013,8 @@ fn changed_collections(expr: &reddb_rql::ast::QueryExpr) -> Option<(&'static str
         QueryExpr::DropCollection(q) => ("drop", vec![q.name.as_str()]),
         QueryExpr::DropTimeSeries(q) => ("drop", vec![q.name.as_str()]),
         QueryExpr::DropQueue(q) => ("drop", vec![q.name.as_str()]),
+        QueryExpr::DropStream(s) => ("drop", vec![s.name.as_str()]),
+        QueryExpr::AlterStream(s) => ("alter", vec![s.name.as_str()]),
         QueryExpr::DropView(q) => ("drop", vec![q.name.as_str()]),
         QueryExpr::DropTree(q) => ("drop", vec![q.collection.as_str()]),
         QueryExpr::DropPolicy(q) => ("drop", vec![q.table.as_str()]),
@@ -2321,6 +2341,43 @@ impl RedDBRuntime {
                     queue,
                 );
             }
+            QueryExpr::StreamCommand(cmd) => {
+                use reddb_rql::ast::StreamCommand;
+                let (stream, required_role, action_verb) = match cmd {
+                    StreamCommand::Read {
+                        stream,
+                        auto_commit: false,
+                        ..
+                    }
+                    | StreamCommand::GetOffset { stream, .. }
+                    | StreamCommand::Len { stream, .. } => {
+                        (stream.as_str(), crate::auth::Role::Read, "select")
+                    }
+                    StreamCommand::Append { stream, .. }
+                    | StreamCommand::AppendBatch { stream, .. }
+                    | StreamCommand::Read { stream, .. }
+                    | StreamCommand::CommitOffset { stream, .. }
+                    | StreamCommand::Seek { stream, .. }
+                    | StreamCommand::GroupCreate { stream, .. }
+                    | StreamCommand::GroupDrop { stream, .. } => {
+                        (stream.as_str(), crate::auth::Role::Write, "insert")
+                    }
+                    StreamCommand::Trim { stream, .. } => {
+                        (stream.as_str(), crate::auth::Role::Write, "delete")
+                    }
+                };
+                return self.check_ddl_object_privilege(
+                    &auth_store,
+                    &principal_id,
+                    role,
+                    tenant.as_deref(),
+                    &username,
+                    action_verb,
+                    "collection",
+                    stream,
+                    required_role,
+                );
+            }
             QueryExpr::Graph(g) => {
                 // MATCH … RETURN is the explorer's pattern-traversal
                 // surface — gate on `graph:traverse` (#757).
@@ -3107,6 +3164,45 @@ impl RedDBRuntime {
                     "drop",
                     "collection",
                     &q.name,
+                    crate::auth::Role::Write,
+                );
+            }
+            QueryExpr::CreateStream(s) => {
+                return self.check_ddl_object_privilege(
+                    &auth_store,
+                    &principal_id,
+                    role,
+                    tenant.as_deref(),
+                    &username,
+                    "create",
+                    "collection",
+                    &s.name,
+                    crate::auth::Role::Write,
+                );
+            }
+            QueryExpr::AlterStream(s) => {
+                return self.check_ddl_object_privilege(
+                    &auth_store,
+                    &principal_id,
+                    role,
+                    tenant.as_deref(),
+                    &username,
+                    "alter",
+                    "collection",
+                    &s.name,
+                    crate::auth::Role::Write,
+                );
+            }
+            QueryExpr::DropStream(s) => {
+                return self.check_ddl_object_privilege(
+                    &auth_store,
+                    &principal_id,
+                    role,
+                    tenant.as_deref(),
+                    &username,
+                    "drop",
+                    "collection",
+                    &s.name,
                     crate::auth::Role::Write,
                 );
             }

@@ -149,6 +149,16 @@ pub enum MessageKind {
     QueueAck = 0x35,
     /// Express binary queue single-or-batch push (bypasses RQL parser).
     QueuePush = 0x36,
+    /// Express binary durable stream single-or-batch append (ADR 0090).
+    StreamAppend = 0x37,
+    /// Express binary durable stream range fetch / live wait (ADR 0090).
+    StreamFetch = 0x38,
+    /// Express binary durable stream monotonic offset commit + optional credit refill (ADR 0090).
+    StreamCommitOffset = 0x39,
+    /// Persistent credit-based durable stream push/prefetch subscription (ADR 0090).
+    StreamSubscribe = 0x3A,
+    /// Server-pushed durable stream event batch on an active `StreamSubscribe` stream_id (ADR 0090).
+    StreamEventPush = 0x3B,
 }
 
 /// Coarse routing class for a `MessageKind`.
@@ -209,6 +219,9 @@ impl MessageKind {
             | Self::TypedInsert
             | Self::QueueAck
             | Self::QueuePush
+            | Self::StreamAppend
+            | Self::StreamFetch
+            | Self::StreamCommitOffset
             | Self::MovedRedirect => MessageClass::DataPlane,
 
             // BulkStream* + RowDescription/StreamEnd describe an
@@ -235,7 +248,10 @@ impl MessageKind {
             // class, multiplexed by `stream_id`.
             | Self::QueueWaitTimeout
             // Persistent credit-based queue push subscription (M-11 Wave 3).
-            | Self::QueueSubscribe => MessageClass::Streamed,
+            | Self::QueueSubscribe
+            // Persistent credit-based durable stream push subscription (ADR 0090).
+            | Self::StreamSubscribe
+            | Self::StreamEventPush => MessageClass::Streamed,
 
             // 0x10..0x1F — handshake / lifecycle.
             Self::Hello
@@ -329,11 +345,15 @@ impl MessageKind {
             | Self::Topology
             | Self::OpenStream
             | Self::StreamCancel
-            // Client opens a live queue wait (issue #917) or binary queue ops (M-11).
+            // Client opens a live queue wait (issue #917) or binary queue/stream ops (M-11 / ADR 0090).
             | Self::QueueWaitOpen
             | Self::QueueSubscribe
             | Self::QueueAck
-            | Self::QueuePush => MessageDirection::ClientToServer,
+            | Self::QueuePush
+            | Self::StreamAppend
+            | Self::StreamFetch
+            | Self::StreamCommitOffset
+            | Self::StreamSubscribe => MessageDirection::ClientToServer,
 
             // `StreamChunk` is symmetric (issue #764 / PRD #759 S5):
             // the server emits chunks on an *output* stream, and the
@@ -362,6 +382,7 @@ impl MessageKind {
             // and the distinct wait-timeout outcome (issue #919).
             | Self::QueueEventPush
             | Self::QueueWaitTimeout
+            | Self::StreamEventPush
             | Self::MovedRedirect => MessageDirection::ServerToClient,
 
             // Symmetric — either peer may initiate. (`StreamChunk` is
@@ -423,6 +444,11 @@ impl MessageKind {
             0x34 => Some(Self::QueueSubscribe),
             0x35 => Some(Self::QueueAck),
             0x36 => Some(Self::QueuePush),
+            0x37 => Some(Self::StreamAppend),
+            0x38 => Some(Self::StreamFetch),
+            0x39 => Some(Self::StreamCommitOffset),
+            0x3A => Some(Self::StreamSubscribe),
+            0x3B => Some(Self::StreamEventPush),
             _ => None,
         }
     }
@@ -521,6 +547,11 @@ mod catalog_tests {
         MessageKind::QueueSubscribe,
         MessageKind::QueueAck,
         MessageKind::QueuePush,
+        MessageKind::StreamAppend,
+        MessageKind::StreamFetch,
+        MessageKind::StreamCommitOffset,
+        MessageKind::StreamSubscribe,
+        MessageKind::StreamEventPush,
     ];
 
     #[test]
@@ -553,6 +584,12 @@ mod catalog_tests {
         assert_eq!(MessageKind::TypedInsert.class(), MessageClass::DataPlane);
         assert_eq!(MessageKind::QueueAck.class(), MessageClass::DataPlane);
         assert_eq!(MessageKind::QueuePush.class(), MessageClass::DataPlane);
+        assert_eq!(MessageKind::StreamAppend.class(), MessageClass::DataPlane);
+        assert_eq!(MessageKind::StreamFetch.class(), MessageClass::DataPlane);
+        assert_eq!(
+            MessageKind::StreamCommitOffset.class(),
+            MessageClass::DataPlane
+        );
         assert_eq!(MessageKind::MovedRedirect.class(), MessageClass::DataPlane);
 
         // Streamed envelopes.
@@ -585,6 +622,14 @@ mod catalog_tests {
             MessageClass::Streamed
         );
         assert_eq!(MessageKind::QueueSubscribe.class(), MessageClass::Streamed);
+        assert_eq!(
+            MessageKind::StreamSubscribe.class(),
+            MessageClass::Streamed
+        );
+        assert_eq!(
+            MessageKind::StreamEventPush.class(),
+            MessageClass::Streamed
+        );
 
         // Control plane.
         assert_eq!(MessageKind::Cancel.class(), MessageClass::ControlPlane);
@@ -716,6 +761,10 @@ mod catalog_tests {
             MessageKind::QueueSubscribe,
             MessageKind::QueueAck,
             MessageKind::QueuePush,
+            MessageKind::StreamAppend,
+            MessageKind::StreamFetch,
+            MessageKind::StreamCommitOffset,
+            MessageKind::StreamSubscribe,
         ] {
             assert_eq!(
                 k.direction(),
@@ -743,6 +792,7 @@ mod catalog_tests {
             MessageKind::StreamError,
             MessageKind::QueueEventPush,
             MessageKind::QueueWaitTimeout,
+            MessageKind::StreamEventPush,
         ] {
             assert_eq!(
                 k.direction(),

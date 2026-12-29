@@ -696,3 +696,189 @@ fn row_u64(row: &crate::storage::unified::entity::RowData, field: &str) -> Optio
         _ => None,
     }
 }
+
+/// ADR 0090 — per-stream overview backing `red.streams` and `SHOW STREAMS`.
+pub(super) fn streams_snapshot(
+    runtime: &RedDBRuntime,
+    tenant: Option<&str>,
+    visible_collections: Option<&HashSet<String>>,
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    let db = runtime.db();
+    let store = db.store();
+    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
+    let schema = Arc::new(
+        STREAM_COLUMNS
+            .iter()
+            .map(|name| Arc::<str>::from(*name))
+            .collect::<Vec<_>>(),
+    );
+
+    let lag_rows = runtime.stream_group_lag_snapshot(visible_collections);
+    let mut group_counts: HashMap<String, HashSet<String>> = HashMap::new();
+    for row in &lag_rows {
+        group_counts
+            .entry(row.stream.clone())
+            .or_default()
+            .insert(row.group.clone());
+    }
+
+    let mut contracts: Vec<_> = db
+        .collection_contracts()
+        .into_iter()
+        .filter(|c| c.declared_model == CollectionModel::Stream)
+        .filter(|c| visible_collections.is_none_or(|visible| visible.contains(&c.name)))
+        .filter(|c| {
+            tenant.is_none_or(|t| {
+                collection_tenant(store.as_ref(), &c.name)
+                    .as_deref()
+                    .is_none_or(|owner| owner == t)
+            })
+        })
+        .collect();
+    contracts.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut records = Vec::with_capacity(contracts.len());
+    for contract in contracts {
+        let cfg = contract.effective_stream_config();
+        let partitions = runtime.stream_partition_rows(&contract.name, cfg.partitions);
+        let mut head_offset = 0u64;
+        let mut tail_offset = 0u64;
+        let mut lso_sum = 0u64;
+        let mut event_count = 0u64;
+        for (_, b, lso) in &partitions {
+            if b.head_offset > 0 && (head_offset == 0 || b.head_offset < head_offset) {
+                head_offset = b.head_offset;
+            }
+            if b.tail_offset > tail_offset {
+                tail_offset = b.tail_offset;
+            }
+            lso_sum = lso_sum.saturating_add(*lso);
+            event_count = event_count.saturating_add(b.event_count);
+        }
+        let active_groups = group_counts
+            .get(&contract.name)
+            .map(|s| s.len() as u64)
+            .unwrap_or(0);
+        let internal = internal_registry.is_internal(&contract.name);
+        records.push(UnifiedRecord::with_schema(
+            Arc::clone(&schema),
+            vec![
+                Value::text(contract.name.clone()),
+                Value::UnsignedInteger(u64::from(cfg.partitions)),
+                contract
+                    .retention_duration_ms
+                    .map(Value::UnsignedInteger)
+                    .unwrap_or(Value::Null),
+                cfg.max_events
+                    .map(Value::UnsignedInteger)
+                    .unwrap_or(Value::Null),
+                cfg.max_bytes
+                    .map(Value::UnsignedInteger)
+                    .unwrap_or(Value::Null),
+                Value::text(cfg.cleanup_policy.as_str()),
+                Value::UnsignedInteger(head_offset),
+                Value::UnsignedInteger(tail_offset),
+                Value::UnsignedInteger(lso_sum),
+                Value::UnsignedInteger(event_count),
+                Value::UnsignedInteger(active_groups),
+                Value::Boolean(internal),
+            ],
+        ));
+    }
+    Ok(records)
+}
+
+/// ADR 0090 — per-partition introspection backing `red.stream_partitions`.
+pub(super) fn stream_partitions_snapshot(
+    runtime: &RedDBRuntime,
+    tenant: Option<&str>,
+    visible_collections: Option<&HashSet<String>>,
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    let db = runtime.db();
+    let store = db.store();
+    let schema = Arc::new(
+        STREAM_PARTITION_COLUMNS
+            .iter()
+            .map(|name| Arc::<str>::from(*name))
+            .collect::<Vec<_>>(),
+    );
+
+    let mut contracts: Vec<_> = db
+        .collection_contracts()
+        .into_iter()
+        .filter(|c| c.declared_model == CollectionModel::Stream)
+        .filter(|c| visible_collections.is_none_or(|visible| visible.contains(&c.name)))
+        .filter(|c| {
+            tenant.is_none_or(|t| {
+                collection_tenant(store.as_ref(), &c.name)
+                    .as_deref()
+                    .is_none_or(|owner| owner == t)
+            })
+        })
+        .collect();
+    contracts.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut records = Vec::new();
+    for contract in contracts {
+        let cfg = contract.effective_stream_config();
+        for (p, b, lso) in runtime.stream_partition_rows(&contract.name, cfg.partitions) {
+            records.push(UnifiedRecord::with_schema(
+                Arc::clone(&schema),
+                vec![
+                    Value::text(contract.name.clone()),
+                    Value::UnsignedInteger(u64::from(p)),
+                    Value::UnsignedInteger(b.head_offset),
+                    Value::UnsignedInteger(b.tail_offset),
+                    Value::UnsignedInteger(lso),
+                    Value::UnsignedInteger(b.event_count),
+                    Value::UnsignedInteger(b.bytes_estimated),
+                    b.oldest_timestamp_ms
+                        .map(Value::UnsignedInteger)
+                        .unwrap_or(Value::Null),
+                    b.newest_timestamp_ms
+                        .map(Value::UnsignedInteger)
+                        .unwrap_or(Value::Null),
+                ],
+            ));
+        }
+    }
+    Ok(records)
+}
+
+/// ADR 0090 — per-`(stream, group, partition)` consumer offset and lag view
+/// backing `red.stream_groups`.
+pub(super) fn stream_groups_snapshot(
+    runtime: &RedDBRuntime,
+    visible_collections: Option<&HashSet<String>>,
+) -> Vec<UnifiedRecord> {
+    let schema = Arc::new(
+        STREAM_GROUP_COLUMNS
+            .iter()
+            .map(|name| Arc::<str>::from(*name))
+            .collect::<Vec<_>>(),
+    );
+    runtime
+        .stream_group_lag_snapshot(visible_collections)
+        .into_iter()
+        .map(|row| {
+            UnifiedRecord::with_schema(
+                Arc::clone(&schema),
+                vec![
+                    Value::text(row.stream),
+                    Value::text(row.group),
+                    Value::UnsignedInteger(u64::from(row.partition)),
+                    Value::UnsignedInteger(row.committed_offset),
+                    Value::UnsignedInteger(row.head_offset),
+                    Value::UnsignedInteger(row.tail_offset),
+                    Value::UnsignedInteger(row.last_stable_offset),
+                    Value::UnsignedInteger(row.lag),
+                    Value::UnsignedInteger(row.expired_gap),
+                    row.owner_consumer
+                        .map(Value::text)
+                        .unwrap_or(Value::Null),
+                    Value::UnsignedInteger(row.updated_at_ms),
+                ],
+            )
+        })
+        .collect()
+}

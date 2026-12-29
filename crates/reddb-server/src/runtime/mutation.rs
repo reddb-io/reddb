@@ -2031,8 +2031,13 @@ impl crate::RedDBRuntime {
                     &after,
                     subscription.descriptor.redact_fields.as_slice(),
                 )?;
-                self.enqueue_event_payload(
-                    &effective_queue_name(&subscription.descriptor),
+                let key = format!("{collection}:{}", entity.logical_id().raw());
+                emit_subscription_event(
+                    self,
+                    &subscription.descriptor,
+                    collection,
+                    "insert",
+                    Some(key),
                     Value::Json(payload),
                 )?;
             }
@@ -2092,8 +2097,13 @@ impl crate::RedDBRuntime {
                     &after,
                     subscription.descriptor.redact_fields.as_slice(),
                 )?;
-                self.enqueue_event_payload(
-                    &effective_queue_name(&subscription.descriptor),
+                let key = format!("{collection}:{}", mutation.entity.logical_id().raw());
+                emit_subscription_event(
+                    self,
+                    &subscription.descriptor,
+                    collection,
+                    "update",
+                    Some(key),
                     Value::Json(payload),
                 )?;
             }
@@ -2148,13 +2158,57 @@ impl crate::RedDBRuntime {
                     &before,
                     subscription.descriptor.redact_fields.as_slice(),
                 )?;
-                self.enqueue_event_payload(
-                    &effective_queue_name(&subscription.descriptor),
+                let key = format!("{collection}:{}", id.raw());
+                emit_subscription_event(
+                    self,
+                    &subscription.descriptor,
+                    collection,
+                    "delete",
+                    Some(key),
                     Value::Json(payload),
                 )?;
             }
         }
         Ok(())
+    }
+}
+
+/// Dispatch a CDC event to either a queue (`TO <queue>`) or a durable stream
+/// (`TARGET STREAM <stream>`), preserving transactional atomicity with the
+/// caller's active transaction.
+pub(crate) fn emit_subscription_event(
+    runtime: &crate::RedDBRuntime,
+    subscription: &crate::catalog::SubscriptionDescriptor,
+    source_collection: &str,
+    op: &str,
+    key: Option<String>,
+    payload: Value,
+) -> RedDBResult<()> {
+    let target = effective_queue_name(subscription);
+    match subscription.target_kind {
+        crate::catalog::SubscriptionTargetKind::Queue => {
+            runtime.enqueue_event_payload(&target, payload).map(|_| ())
+        }
+        crate::catalog::SubscriptionTargetKind::Stream => {
+            let mut hdr = JsonMap::new();
+            hdr.insert(
+                "source".to_string(),
+                JsonValue::String(source_collection.to_string()),
+            );
+            hdr.insert("op".to_string(), JsonValue::String(op.to_string()));
+            if !subscription.name.is_empty() {
+                hdr.insert(
+                    "subscription".to_string(),
+                    JsonValue::String(subscription.name.clone()),
+                );
+            }
+            let headers = crate::json::to_vec(&JsonValue::Object(hdr))
+                .map(Value::Json)
+                .unwrap_or(Value::Null);
+            runtime
+                .append_cdc_event_to_stream(&target, key, headers, payload)
+                .map(|_| ())
+        }
     }
 }
 
@@ -2778,7 +2832,14 @@ pub(crate) fn emit_truncate_event_for_collection(
     )?;
     for subscription in &subscriptions {
         let payload = truncate_event_payload(collection, lsn, entities_count)?;
-        runtime.enqueue_event_payload(&effective_queue_name(subscription), Value::Json(payload))?;
+        emit_subscription_event(
+            runtime,
+            subscription,
+            collection,
+            "truncate",
+            Some(collection.to_string()),
+            Value::Json(payload),
+        )?;
     }
     Ok(())
 }
@@ -2814,7 +2875,14 @@ pub(crate) fn emit_collection_dropped_event_for_collection(
     )?;
     for subscription in &subscriptions {
         let payload = collection_dropped_event_payload(collection, lsn, final_entities_count)?;
-        runtime.enqueue_event_payload(&effective_queue_name(subscription), Value::Json(payload))?;
+        emit_subscription_event(
+            runtime,
+            subscription,
+            collection,
+            "collection_dropped",
+            Some(collection.to_string()),
+            Value::Json(payload),
+        )?;
     }
     Ok(())
 }

@@ -87,7 +87,14 @@ impl RedDBRuntime {
         entities.sort_by_key(|entity| entity.id.raw());
 
         let effective_queue = crate::runtime::mutation::effective_queue_name(&subscription);
-        let mut existing_event_ids = queue_event_ids(store.as_ref(), &effective_queue)?;
+        let mut existing_event_ids = match subscription.target_kind {
+            crate::catalog::SubscriptionTargetKind::Queue => {
+                queue_event_ids(store.as_ref(), &effective_queue)?
+            }
+            crate::catalog::SubscriptionTargetKind::Stream => {
+                stream_event_ids(store.as_ref(), &effective_queue)?
+            }
+        };
         let subscription_id = subscription_identity(&subscription);
         let mut matched = 0u64;
         let mut enqueued = 0u64;
@@ -129,7 +136,14 @@ impl RedDBRuntime {
                 continue;
             }
 
-            self.enqueue_event_payload(&effective_queue, Value::Json(payload))?;
+            crate::runtime::mutation::emit_subscription_event(
+                self,
+                &subscription,
+                &query.collection,
+                "backfill",
+                Some(format!("{}:{}", query.collection, entity.id.raw())),
+                Value::Json(payload),
+            )?;
             existing_event_ids.insert(event_id);
             enqueued += 1;
         }
@@ -213,6 +227,29 @@ fn queue_event_ids(store: &UnifiedStore, queue: &str) -> RedDBResult<HashSet<Str
             continue;
         };
         let Ok(json) = crate::json::from_slice::<crate::json::Value>(&bytes) else {
+            continue;
+        };
+        if let Some(event_id) = json.get("event_id").and_then(|value| value.as_str()) {
+            ids.insert(event_id.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+fn stream_event_ids(store: &UnifiedStore, stream: &str) -> RedDBResult<HashSet<String>> {
+    let Some(manager) = store.get_collection(stream) else {
+        return Ok(HashSet::new());
+    };
+    let mut ids = HashSet::new();
+    for entity in manager.query_all(|entity| matches!(entity.kind, EntityKind::TableRow { .. })) {
+        let Some(Value::Json(bytes)) = entity
+            .data
+            .as_row()
+            .and_then(|row| row.get_field("payload"))
+        else {
+            continue;
+        };
+        let Ok(json) = crate::json::from_slice::<crate::json::Value>(bytes) else {
             continue;
         };
         if let Some(event_id) = json.get("event_id").and_then(|value| value.as_str()) {

@@ -68,6 +68,15 @@ pub(super) const QUEUE_PENDING_INTERNAL: &str = "__red_schema_queue_pending";
 // `red.collections.internal` contract.
 pub(super) const QUEUES: &str = "red.queues";
 pub(super) const QUEUES_INTERNAL: &str = "__red_schema_queues";
+// ADR 0090 — durable stream introspection views (`red.streams`,
+// `red.stream_partitions`, `red.stream_groups`). `SHOW STREAMS` desugars to
+// `red.streams` hiding `internal = true` unless `INCLUDING INTERNAL`.
+pub(super) const STREAMS: &str = "red.streams";
+pub(super) const STREAMS_INTERNAL: &str = "__red_schema_streams";
+pub(super) const STREAM_PARTITIONS: &str = "red.stream_partitions";
+pub(super) const STREAM_PARTITIONS_INTERNAL: &str = "__red_schema_stream_partitions";
+pub(super) const STREAM_GROUPS: &str = "red.stream_groups";
+pub(super) const STREAM_GROUPS_INTERNAL: &str = "__red_schema_stream_groups";
 // Issue #1777 — store-fork observability. One row per fork rooted
 // under the current persistent store's operational manifest.
 pub(super) const FORKS: &str = "red.forks";
@@ -281,6 +290,47 @@ const QUEUE_COLUMNS: [&str; 8] = [
     "dlq_target",
     "attention",
     "internal",
+];
+
+const STREAM_COLUMNS: [&str; 12] = [
+    "name",
+    "partitions",
+    "retention_ms",
+    "max_events",
+    "max_bytes",
+    "cleanup_policy",
+    "head_offset",
+    "tail_offset",
+    "last_stable_offset",
+    "event_count",
+    "active_groups",
+    "internal",
+];
+
+const STREAM_PARTITION_COLUMNS: [&str; 9] = [
+    "stream",
+    "partition",
+    "head_offset",
+    "tail_offset",
+    "last_stable_offset",
+    "event_count",
+    "bytes_estimated",
+    "oldest_timestamp_ms",
+    "newest_timestamp_ms",
+];
+
+const STREAM_GROUP_COLUMNS: [&str; 11] = [
+    "stream",
+    "group_name",
+    "partition",
+    "committed_offset",
+    "head_offset",
+    "tail_offset",
+    "last_stable_offset",
+    "lag",
+    "expired_gap",
+    "owner_consumer",
+    "updated_at_ms",
 ];
 
 const FORK_COLUMNS: [&str; 8] = [
@@ -704,6 +754,9 @@ const VIEW_NAMES: &[(&str, &str)] = &[
     (MATERIALIZED_VIEWS, MATERIALIZED_VIEWS_INTERNAL),
     (QUEUE_PENDING, QUEUE_PENDING_INTERNAL),
     (QUEUES, QUEUES_INTERNAL),
+    (STREAM_PARTITIONS, STREAM_PARTITIONS_INTERNAL),
+    (STREAM_GROUPS, STREAM_GROUPS_INTERNAL),
+    (STREAMS, STREAMS_INTERNAL),
     (FORKS, FORKS_INTERNAL),
     (ANALYTICS_METRICS, ANALYTICS_METRICS_INTERNAL),
     (ANALYTICS_SLOS, ANALYTICS_SLOS_INTERNAL),
@@ -863,6 +916,12 @@ pub(super) fn is_virtual_table(table: &str) -> bool {
         || table.eq_ignore_ascii_case(QUEUE_PENDING)
         || table.eq_ignore_ascii_case(QUEUES_INTERNAL)
         || table.eq_ignore_ascii_case(QUEUES)
+        || table.eq_ignore_ascii_case(STREAMS_INTERNAL)
+        || table.eq_ignore_ascii_case(STREAMS)
+        || table.eq_ignore_ascii_case(STREAM_PARTITIONS_INTERNAL)
+        || table.eq_ignore_ascii_case(STREAM_PARTITIONS)
+        || table.eq_ignore_ascii_case(STREAM_GROUPS_INTERNAL)
+        || table.eq_ignore_ascii_case(STREAM_GROUPS)
         || table.eq_ignore_ascii_case(FORKS_INTERNAL)
         || table.eq_ignore_ascii_case(FORKS)
         || table.eq_ignore_ascii_case(ANALYTICS_METRICS_INTERNAL)
@@ -1261,6 +1320,15 @@ pub(super) fn red_query(
         VirtualTableKind::Queues => {
             ops_views::queues_snapshot(runtime, tenant, visible_collections)?
         }
+        VirtualTableKind::Streams => {
+            ops_views::streams_snapshot(runtime, tenant, visible_collections)?
+        }
+        VirtualTableKind::StreamPartitions => {
+            ops_views::stream_partitions_snapshot(runtime, tenant, visible_collections)?
+        }
+        VirtualTableKind::StreamGroups => {
+            ops_views::stream_groups_snapshot(runtime, visible_collections)
+        }
         VirtualTableKind::Forks => ops_views::forks_snapshot(runtime)?,
         VirtualTableKind::AnalyticsMetrics => ops_views::analytics_metrics_snapshot(runtime),
         VirtualTableKind::AnalyticsSlos => ops_views::analytics_slos_snapshot(runtime),
@@ -1483,6 +1551,9 @@ enum VirtualTableKind {
     MaterializedViews,
     QueuePending,
     Queues,
+    Streams,
+    StreamPartitions,
+    StreamGroups,
     Forks,
     AnalyticsMetrics,
     AnalyticsSlos,
@@ -1530,6 +1601,9 @@ impl VirtualTableKind {
             Self::MaterializedViews => &MATERIALIZED_VIEW_COLUMNS,
             Self::QueuePending => &QUEUE_PENDING_COLUMNS,
             Self::Queues => &QUEUE_COLUMNS,
+            Self::Streams => &STREAM_COLUMNS,
+            Self::StreamPartitions => &STREAM_PARTITION_COLUMNS,
+            Self::StreamGroups => &STREAM_GROUP_COLUMNS,
             Self::Forks => &FORK_COLUMNS,
             Self::AnalyticsMetrics => &ANALYTICS_METRIC_COLUMNS,
             Self::AnalyticsSlos => &ANALYTICS_SLO_COLUMNS,
@@ -1576,6 +1650,9 @@ impl VirtualTableKind {
             Self::MaterializedViews => MATERIALIZED_VIEWS,
             Self::QueuePending => QUEUE_PENDING,
             Self::Queues => QUEUES,
+            Self::Streams => STREAMS,
+            Self::StreamPartitions => STREAM_PARTITIONS,
+            Self::StreamGroups => STREAM_GROUPS,
             Self::Forks => FORKS,
             Self::AnalyticsMetrics => ANALYTICS_METRICS,
             Self::AnalyticsSlos => ANALYTICS_SLOS,
@@ -1652,6 +1729,19 @@ fn virtual_table_kind(name: &str) -> RedDBResult<VirtualTableKind> {
     }
     if name.eq_ignore_ascii_case(QUEUES_INTERNAL) || name.eq_ignore_ascii_case(QUEUES) {
         return Ok(VirtualTableKind::Queues);
+    }
+    if name.eq_ignore_ascii_case(STREAMS_INTERNAL) || name.eq_ignore_ascii_case(STREAMS) {
+        return Ok(VirtualTableKind::Streams);
+    }
+    if name.eq_ignore_ascii_case(STREAM_PARTITIONS_INTERNAL)
+        || name.eq_ignore_ascii_case(STREAM_PARTITIONS)
+    {
+        return Ok(VirtualTableKind::StreamPartitions);
+    }
+    if name.eq_ignore_ascii_case(STREAM_GROUPS_INTERNAL)
+        || name.eq_ignore_ascii_case(STREAM_GROUPS)
+    {
+        return Ok(VirtualTableKind::StreamGroups);
     }
     if name.eq_ignore_ascii_case(FORKS_INTERNAL) || name.eq_ignore_ascii_case(FORKS) {
         return Ok(VirtualTableKind::Forks);

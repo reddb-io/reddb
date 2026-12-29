@@ -390,6 +390,15 @@ impl RedDBRuntime {
                 continue;
             }
             let Some(retention_ms) = contract.retention_duration_ms else {
+                // Enforce stream count/byte retention & log compaction even when
+                // no time-based `RETENTION` duration is set (Range-Owner-only in
+                // cluster mode per ADR 0087 / ADR 0090).
+                if contract.declared_model == crate::catalog::CollectionModel::Stream
+                    && self.owns_collection_range_for_sweep(name)
+                {
+                    let cfg = contract.effective_stream_config();
+                    self.sweep_stream_policies(name, &cfg);
+                }
                 // Even without a declarative retention policy, hypertables
                 // with `HYPERTABLE_SET_TTL` expire sealed chunks in O(1) on
                 // the range owner (never on hot mirrors).
@@ -407,6 +416,12 @@ impl RedDBRuntime {
                 }
                 continue;
             };
+            if contract.declared_model == crate::catalog::CollectionModel::Stream
+                && self.owns_collection_range_for_sweep(name)
+            {
+                let cfg = contract.effective_stream_config();
+                self.sweep_stream_policies(name, &cfg);
+            }
             let Some(ts_column) =
                 crate::runtime::retention_filter::resolve_timestamp_column(&contract)
             else {

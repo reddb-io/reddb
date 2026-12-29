@@ -240,7 +240,8 @@ pub fn statement_capability(sql: &str) -> McpCapability {
 /// Exhaustive capability classification for a parsed RQL [`QueryExpr`].
 fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
     use reddb_rql::ast::{
-        ConfigCommand, KvCommand, ProbabilisticCommand, QueryExpr, QueueCommand, TreeCommand,
+        ConfigCommand, KvCommand, ProbabilisticCommand, QueryExpr, QueueCommand, StreamCommand,
+        TreeCommand,
     };
     use reddb_rql::stored_function::FunctionCommand;
     use reddb_types::catalog::CollectionModel;
@@ -322,6 +323,24 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
             | QueueCommand::Extend { .. }
             | QueueCommand::Nack { .. }
             | QueueCommand::Move { .. } => McpCapability::Write,
+        },
+
+        QueryExpr::StreamCommand(cmd) => match cmd {
+            StreamCommand::Read {
+                auto_commit: false, ..
+            }
+            | StreamCommand::GetOffset { .. }
+            | StreamCommand::Len { .. } => McpCapability::ReadOnly,
+            StreamCommand::Append { .. }
+            | StreamCommand::AppendBatch { .. }
+            | StreamCommand::Read {
+                auto_commit: true, ..
+            }
+            | StreamCommand::CommitOffset { .. }
+            | StreamCommand::Seek { .. }
+            | StreamCommand::GroupCreate { .. }
+            | StreamCommand::GroupDrop { .. }
+            | StreamCommand::Trim { .. } => McpCapability::Write,
         },
 
         QueryExpr::KvCommand(cmd) => match cmd {
@@ -423,6 +442,9 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
         | QueryExpr::CreateQueue(_)
         | QueryExpr::AlterQueue(_)
         | QueryExpr::DropQueue(_)
+        | QueryExpr::CreateStream(_)
+        | QueryExpr::AlterStream(_)
+        | QueryExpr::DropStream(_)
         | QueryExpr::CreateTree(_)
         | QueryExpr::DropTree(_)
         | QueryExpr::SetConfig { .. }
