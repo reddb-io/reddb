@@ -999,7 +999,8 @@ fn eval_function(
 
     let sql_name = name.to_ascii_uppercase();
     let document_row;
-    let inputs = match row.document_source() {
+    let source = row.document_source();
+    let input_row = match source {
         Some(source)
             if !source.record.document_numbers().is_empty()
                 && super::runtime::sql_json::takes_document_input(&sql_name) =>
@@ -1009,17 +1010,14 @@ fn eval_function(
         }
         _ => row,
     };
-    let arg_values: Vec<Value> = args
-        .iter()
-        .map(|a| evaluate_with_literal_decoder(a, inputs, decode_literal))
-        .collect::<Result<Vec<_>, _>>()?;
-    if matches!(sql_name.as_str(), "JSON_TYPEOF" | "JSONB_TYPEOF") {
-        if let Some(kind) =
-            super::runtime::sql_json::document_scalar_type(row.document_source(), args, &arg_values)
-        {
-            return Ok(kind);
-        }
+    let inputs =
+        super::runtime::sql_json::function_inputs(&sql_name, args, source, 0, |arg, _| {
+            evaluate_with_literal_decoder(arg, input_row, decode_literal)
+        })?;
+    if let Some(kind) = inputs.document_type {
+        return Ok(kind);
     }
+    let arg_values = inputs.values;
     if sql_name == "JSON_TYPEOF" || reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
         return super::runtime::sql_json::evaluate(&sql_name, &arg_values).ok_or_else(|| {
             EvalError::UnknownFunction {

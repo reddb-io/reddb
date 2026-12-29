@@ -2,6 +2,7 @@
 
 use super::json_functions::{value_as_json, value_to_json};
 use crate::json::Value as Json;
+use reddb_rql::ast::{Expr, FieldRef};
 use reddb_rql::limits::JSON_LITERAL_MAX_DEPTH;
 use reddb_types::{value_compare::partial_compare_values, Value};
 
@@ -46,21 +47,103 @@ fn body_path<'a>(
     (table == "body").then_some(column.as_str())
 }
 
-pub(in crate::query) fn document_scalar_type(
-    context: Option<super::field_resolution::DocumentSource<'_>>,
-    args: &[reddb_rql::ast::Expr],
-    values: &[Value],
+fn selected_input<'a, E>(
+    expr: &'a Expr,
+    depth: u32,
+    evaluate: &impl Fn(&Expr, u32) -> Result<Value, E>,
+) -> Result<(Value, Option<&'a FieldRef>), E> {
+    if depth > JSON_LITERAL_MAX_DEPTH {
+        return Ok((evaluate(expr, depth)?, None));
+    }
+    match expr {
+        Expr::Column { field, .. } => Ok((evaluate(expr, depth)?, Some(field))),
+        Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("COALESCE") => {
+            for arg in args {
+                let selected = selected_input(arg, depth + 1, evaluate)?;
+                if !selected.0.is_null() {
+                    return Ok(selected);
+                }
+            }
+            Ok((Value::Null, None))
+        }
+        Expr::Case {
+            branches, else_, ..
+        } => {
+            for (condition, result) in branches {
+                if matches!(evaluate(condition, depth + 1)?, Value::Boolean(true)) {
+                    return selected_input(result, depth + 1, evaluate);
+                }
+            }
+            match else_ {
+                Some(result) => selected_input(result, depth + 1, evaluate),
+                None => Ok((Value::Null, None)),
+            }
+        }
+        _ => Ok((evaluate(expr, depth)?, None)),
+    }
+}
+
+pub(in crate::query) struct FunctionInputs {
+    pub values: Vec<Value>,
+    pub document_type: Option<Value>,
+}
+
+pub(in crate::query) fn function_inputs<E>(
+    name: &str,
+    args: &[Expr],
+    source: Option<super::field_resolution::DocumentSource<'_>>,
+    depth: u32,
+    evaluate: impl Fn(&Expr, u32) -> Result<Value, E>,
+) -> Result<FunctionInputs, E> {
+    let mut values = Vec::with_capacity(args.len());
+    let mut document_type = None;
+    let inspect = matches!(name, "JSON_TYPEOF" | "JSONB_TYPEOF") && args.len() == 1;
+    let extract =
+        matches!(name, "JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT") && args.len() >= 2;
+    let mut remaining = args.iter();
+    if let Some(context) = source.filter(|ctx| {
+        (inspect || extract) && matches!(ctx.record.get("body"), Some(Value::Json(_)))
+    }) {
+        if let Some(arg) = remaining.next() {
+            let (mut value, field) = selected_input(arg, depth, &evaluate)?;
+            if let Some(field) = field {
+                if inspect {
+                    document_type = document_scalar_type(context, field, &value);
+                } else if !matches!(value, Value::Json(_) | Value::Array(_) | Value::Null)
+                    && body_path(context, field).is_some_and(|p| !p.is_empty())
+                {
+                    value = Value::Null;
+                }
+            } else if inspect
+                && value.is_null()
+                && (matches!(arg, Expr::Case { .. })
+                    || matches!(arg, Expr::FunctionCall {name,..} if name.eq_ignore_ascii_case("COALESCE")))
+            {
+                document_type = Some(Value::Null);
+            }
+            values.push(value);
+        }
+    }
+    for arg in remaining {
+        values.push(evaluate(arg, depth)?);
+    }
+    Ok(FunctionInputs {
+        values,
+        document_type,
+    })
+}
+
+fn document_scalar_type(
+    context: super::field_resolution::DocumentSource<'_>,
+    field: &FieldRef,
+    value: &Value,
 ) -> Option<Value> {
     use super::field_resolution::{
         parse_runtime_document_path, resolve_runtime_document_path_from_value,
     };
-    let ([reddb_rql::ast::Expr::Column { field, .. }], [value]) = (args, values) else {
-        return None;
-    };
-    let context = context?;
     let path = body_path(context, field)?;
     let body = context.record.get("body")?;
-    if path.is_empty() || !matches!(body, Value::Json(_)) {
+    if path.is_empty() {
         return None;
     }
     let kind = match value {
@@ -78,7 +161,7 @@ pub(in crate::query) fn document_scalar_type(
                 resolve_runtime_document_path_from_value(body, &path),
                 Some(Value::Null)
             ) {
-                return None;
+                return Some(Value::Null);
             }
             "null"
         }

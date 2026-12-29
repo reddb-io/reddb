@@ -280,21 +280,21 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                 }
                 return Ok(Some(Value::Null));
             }
-            let mut values = Vec::with_capacity(args.len());
             let as_document = document_input || super::sql_json::takes_document_input(&upper);
-            for argument in args {
-                values.push(
-                    evaluate_runtime_expr_at_depth(host, argument, depth + 1, as_document)?
-                        .unwrap_or(Value::Null),
-                );
+            let inputs = super::sql_json::function_inputs(
+                &upper,
+                args,
+                host.document_source(),
+                depth + 1,
+                |arg, arg_depth| {
+                    evaluate_runtime_expr_at_depth(host, arg, arg_depth, as_document)
+                        .map(|v| v.unwrap_or(Value::Null))
+                },
+            )?;
+            if let Some(kind) = inputs.document_type {
+                return Ok(Some(kind));
             }
-            if matches!(upper.as_str(), "JSON_TYPEOF" | "JSONB_TYPEOF") {
-                if let Some(kind) =
-                    super::sql_json::document_scalar_type(host.document_source(), args, &values)
-                {
-                    return Ok(Some(kind));
-                }
-            }
+            let values = inputs.values;
             let types: Vec<_> = values.iter().map(Value::data_type).collect();
             // Before the call, because some of these change something.
             if reddb_rql::known_functions::has_wrong_argument(&upper, &types) {
