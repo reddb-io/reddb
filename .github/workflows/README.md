@@ -16,12 +16,18 @@ issue "The nightly run is red", and the next green night closes it.
 
 | Change | Required |
 | --- | --- |
-| Documentation, workflows, benchmarks | `Quick checks` |
-| Rust tests | the same, `Compile all tests` and `Tests` |
-| Program | the same and a changeset, see [Changesets](../../.changeset/README.md) |
+| README | Quick checks including install commands, documentation assets and bookmarks |
+| Documentation pages | README checks plus generated contract matrix and analytics checks |
+| CI policy and workflow files | Workflow and release rules. Editing the test workflow runs the suite. Editing quick checks exercises the shared primitives. |
+| Rust tests | Quick checks, workspace and browser compilation, and the full suite once ready. No changeset required. |
+| Rust program | The same checks plus a [changeset](../../.changeset/README.md) |
+| Driver, package or deployment code | Quick checks, compilation and a changeset. The Rust suite runs if the change also touches a Rust suite input. |
 | Storage, log, recovery, replication | the same, and a kill test for the new case in the PR |
 
 [`pr_rules.py`](../scripts/pr_rules.py) tells them apart by the changed files.
+Mixed changes combine the checks. A rename counts both the old and new path.
+The `Compile all tests` and `Tests` jobs still report their required results when
+no Rust work is needed. Unrecognized files keep the workspace compilation.
 `Tests` includes the existing kill and power cut tests. It takes about 35 minutes
 and starts when the PR is no draft. To run it on a branch before:
 
@@ -186,6 +192,32 @@ pnpm --filter @reddb-io/browser exec playwright install --with-deps chromium fir
 ```
 
 ## Standard public runners
+
+### Nightly qualification
+
+The ordinary public group must admit both
+`reddb-io/reddb/.github/workflows/ci.yml@refs/heads/main` and
+`reddb-io/reddb/.github/workflows/tests.yml@refs/heads/main`.
+After an operator verifies both entries, set the repository Actions variable
+`REDDB_NIGHTLY_RUNNERS=trial` and run `gh workflow run ci.yml --ref main`.
+Check the job runner names, queue times, test counts and storage reports.
+Compare a second run of the same commit for cache reuse. If both pass and
+the unit jobs fit, set the variable to `true` for the schedule. Unset it to
+restore the previous routing. Trial mode leaves the schedule unchanged.
+
+The organization runs selection, lint, version and contract checks, Helm,
+the validation sidecar, three unit partitions and test reporting. The four
+integration shards alone used 52–54 GiB each in run 52533340678. Keep them
+and the other heavy jobs on hosted runners until larger workers are verified.
+The issue reporter stays hosted so a worker failure can still be reported.
+PRs and release publishing keep their existing runners.
+
+Each worker starts fresh. All seven partitions can restore Rust dependencies
+from Actions cache. Only integration shard 3 saves the shared snapshot because
+it also builds the persistent tests. The compiler cache has separate statistics
+in each job's `Show sccache stats` step.
+
+### Contract and release runners
 
 After the public runner group admits `reddb-io/reddb/.github/workflows/ci.yml@refs/heads/main`,
 set the repository Actions variable `REDDB_USE_PUBLIC_RUNNERS=true` for the

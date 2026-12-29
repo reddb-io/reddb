@@ -20,7 +20,7 @@ NOT_PROGRAM = re.compile(
     r"|\.md$|^packages/(docs-site|browser-example)/|^crates/unreliable-libc/"
 )
 TESTED = re.compile(
-    r"^(crates|src|tests|testdata|vendor)/(?!.*\.md$)|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^\.config/"
+    r"^(crates|src|tests|testdata|vendor)/(?!.*\.md$)|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^\.(config|cargo)/"
     r"|^scripts/nextest-e2e-shard\.sh$|^\.github/workflows/tests\.yml$"
 )
 KILL = re.compile(
@@ -41,13 +41,36 @@ Run `pnpm changeset --empty` instead when nobody who uses RedDB can notice the c
 
 
 def needs(changes):
-    """For (status, path) pairs: program files without a changeset, whether the tests run, and
-    whether a kill test belongs to the change."""
+    """Return undescribed program files, selected checks and the kill test warning."""
     program = [path for _, path in changes if PROGRAM.search(path) and not NOT_PROGRAM.search(path)]
     # A version pull request takes the changesets away.
     described = any(CHANGESET.search(path) for _, path in changes)
-    return ([] if described else program, any(TESTED.search(path) for _, path in changes),
+    return ([] if described else program, routes(changes),
             any(KILL.search(path) for path in program))
+
+
+def routes(changes):
+    selected = set()
+    for _, path in changes:
+        if TESTED.search(path):
+            selected.update(("compile", "primitives", "tests"))
+        elif path.startswith(("docs/", "packages/docs-site/")):
+            selected.add("docs")
+            if path.endswith((".rs", ".proto", "/Cargo.toml", "/Cargo.lock")):
+                selected.update(("compile", "primitives"))
+        elif path == "README.md" or path.endswith("/README.md"):
+            selected.add("readme")
+        elif path == ".github/workflows/quick-checks.yml":
+            selected.add("primitives")
+        elif not (path.endswith(".md") or path.startswith((
+            "bench/", "reports/", ".changeset/", ".red/", ".github/workflows/",
+        )) or path in {
+            ".github/scripts/pr_rules.py", ".github/scripts/test_pr_rules.py",
+            ".github/scripts/test_runner_policy.py", ".github/scripts/quick-check.py",
+            "scripts/ci-contract.test.mjs", "scripts/release_tooling_contract.test.mjs",
+        }):
+            selected.update(("compile", "primitives"))
+    return selected
 
 
 def git(*args):
@@ -55,13 +78,22 @@ def git(*args):
 
 
 def main(base, head):
-    lines = git("diff", "--no-renames", "--name-status", base, head).splitlines()
-    missing, tests, kill = needs([tuple(line.split("\t", 1)) for line in lines])
-    # Everything in the version pull request has passed the tests before.
-    tests = tests and os.environ.get("VERSION_PR") != "true"
+    fields = git("diff", "--no-renames", "--name-status", "-z", base, head, "--").split("\0")
+    changes = list(zip(fields[:-1:2], fields[1::2], strict=True))
+    missing, selected, kill = needs(changes)
+    event = os.environ.get("GITHUB_EVENT_NAME", "pull_request")
+    if event != "pull_request" or os.environ.get("VERSION_PR") == "true":
+        selected.discard("tests")
+    if event in ("workflow_dispatch", "merge_group") or (
+        event == "push" and os.environ.get("PUSH_BASE") != git("rev-parse", base).strip()
+    ):
+        selected.update(("compile", "primitives", "docs", "readme"))
     if output := os.environ.get("GITHUB_OUTPUT"):
         with open(output, "a", encoding="utf-8") as file:
-            print(f"tests={str(tests).lower()}", file=file)
+            for check in ("tests", "compile", "primitives", "docs", "readme"):
+                print(f"{check}={str(check in selected).lower()}", file=file)
+    if event != "pull_request":
+        return
     if kill and not KILL_TEST.search(git("diff", base, head, "--", "*.rs")):
         print("::warning::This changes storage, log, recovery or replication and brings no kill test. "
               "Say in the pull request which one covers it.")

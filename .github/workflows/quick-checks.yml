@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 6
     outputs:
       tests: ${{ steps.rules.outputs.tests }}
+      compile: ${{ steps.rules.outputs.compile }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -40,10 +41,10 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
-      - name: Check that a change of the program has a changeset
+      - name: Select checks and verify the PR changeset
         id: rules
-        if: github.event_name == 'pull_request'
         env:
+          PUSH_BASE: ${{ github.event.before }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           VERSION_PR: ${{ github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository }}
         run: python .github/scripts/pr_rules.py HEAD^ HEAD
@@ -52,11 +53,13 @@ jobs:
       - name: Check the release and pull request rules
         run: |
           python -B -m unittest discover -s .github/scripts -p test_pr_rules.py
+          node --test scripts/ci-contract.test.mjs
           python -B scripts/test-changesets-tag-release.py
           python -B scripts/test-release-next-version.py
       - name: Reject vulnerable browser build dependencies
         run: node --test scripts/vite-security.test.mjs
       - name: Test shared Rust primitives without workspace dependencies
+        if: steps.rules.outputs.primitives != 'false'
         working-directory: crates/reddb-types/src
         run: |
           for source in encoding/base64.rs encoding/hex.rs numeric.rs text.rs; do
@@ -64,6 +67,7 @@ jobs:
             "$RUNNER_TEMP/primitive-tests"
           done
       - name: Differential fuzzing of the six shared modules
+        if: steps.rules.outputs.primitives != 'false'
         env:
           RUSTUP_TOOLCHAIN: stable
         run: |
@@ -71,12 +75,14 @@ jobs:
           PRIMITIVE_FUZZ_SEED="$GITHUB_RUN_ID" cargo test --release --locked \
             --manifest-path scripts/primitive_compat/Cargo.toml --test compat differential_mutations
       - name: Check RedDB JSON v1 using the JavaScript and Python RedWire drivers
+        if: steps.rules.outputs.primitives != 'false'
         env:
           RUSTUP_TOOLCHAIN: stable
         run: |
           python -m pip install --disable-pip-version-check "httpx[http2]==0.28.1"
           python -B scripts/primitive_compat/driver_json.py
       - name: Compare shared primitives and enforce coverage per source file
+        if: steps.rules.outputs.primitives != 'false'
         run: |
           if ! git diff --quiet HEAD^ HEAD -- scripts/primitive_compat .github/workflows/quick-checks.yml \
             crates/reddb-types/src/{encoding,encoding.rs,json.rs,numeric.rs,serde_json.rs,text.rs,utils/json.rs}; then
@@ -92,6 +98,14 @@ jobs:
           python -m unittest discover -s scripts -p test_check_images.py
       - name: Verify native release promotion offline
         run: python -B -m unittest discover -s scripts -p test_release_artifacts.py -v
+      - name: Check install commands, documentation assets and bookmarks
+        if: steps.rules.outputs.readme == 'true' || steps.rules.outputs.docs == 'true'
+        run: node --test scripts/docs-site.test.mjs
+      - name: Verify published documentation against the contract matrix
+        if: steps.rules.outputs.docs == 'true'
+        run: |
+          node scripts/gen-docs-from-matrix.mjs --check
+          node --test scripts/docs_matrix_contract.test.mjs scripts/docs-analytics-boundaries.test.mjs
       - name: Check that the docs name every type and function
         run: node --test scripts/docs-coverage.test.mjs
       - name: Verify npm platform executable packaging
@@ -135,31 +149,28 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
+      - name: Report when no workspace build is needed
+        if: needs.quick-checks.outputs.compile == 'false'
+        run: echo "No workspace build inputs changed." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        if: needs.quick-checks.outputs.compile != 'false'
         with:
-          fetch-depth: 2
           persist-credentials: false
-      - name: Skip when only documentation or workflows changed
-        id: changes
-        run: |
-          if git diff --name-only HEAD^ HEAD | grep -qvE '^(docs|bench|reports|\.changeset|\.github/workflows|\.red)/|\.md$'; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          fi
       - uses: ./.github/actions/install-protoc
-        if: steps.changes.outputs.code == 'true'
+        if: needs.quick-checks.outputs.compile != 'false'
         with:
           version: '28.3'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: steps.changes.outputs.code == 'true'
+        if: needs.quick-checks.outputs.compile != 'false'
         with:
           shared-key: ubuntu-check-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compile the tests of every crate
-        if: steps.changes.outputs.code == 'true'
+        if: needs.quick-checks.outputs.compile != 'false'
         run: cargo check --locked --workspace --tests
       - name: Check the browser package for WebAssembly
         # The release builds it only after the tag.
-        if: steps.changes.outputs.code == 'true'
+        if: needs.quick-checks.outputs.compile != 'false'
         run: node packages/browser/scripts/check-rust.mjs
 
   release-checks:

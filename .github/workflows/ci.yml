@@ -116,7 +116,7 @@ jobs:
   platforms:
     if: ${{ inputs.preview_platforms || github.event_name == 'schedule' || (!inputs.server_libc && inputs.component == 'none') }}
     name: Select platforms
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && ((github.event_name == 'schedule' && vars.REDDB_NIGHTLY_RUNNERS == 'true') || (github.event_name == 'workflow_dispatch' && vars.REDDB_NIGHTLY_RUNNERS == 'trial')) && 'reddb-public-linux-x64' || 'ubuntu-24.04' }}
     timeout-minutes: 3
     permissions: {}
     outputs:
@@ -133,7 +133,7 @@ jobs:
     steps:
       - id: select
         name: Filter platforms before allocating runners
-        shell: python
+        shell: python3 {0}
         env:
           PLATFORM_DEFAULTS: '{"linux_x64":true,"linux_arm64":true,"windows_x64":true,"windows_arm64":false,"macos_x64":false,"macos_arm64":false,"linux_armv7":false,"linux_x86":false}'
           PLATFORM_AVAILABLE: '["linux_x64", "macos_arm64", "windows_x64"]'
@@ -172,7 +172,7 @@ jobs:
                   handle.write(f"- {key}: {str(enabled[key]).lower()}\n")
   gate:
     name: gate
-    runs-on: ubuntu-latest
+    runs-on: &nightly ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && ((github.event_name == 'schedule' && vars.REDDB_NIGHTLY_RUNNERS == 'true') || (github.event_name == 'workflow_dispatch' && vars.REDDB_NIGHTLY_RUNNERS == 'trial')) && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
     timeout-minutes: 2
     if: ${{ !inputs.nano_only && !inputs.preview_platforms && needs.platforms.outputs.any == 'true' }}
     outputs:
@@ -227,7 +227,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: *nightly
     timeout-minutes: 5
     continue-on-error: true
     steps:
@@ -271,7 +271,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: *nightly
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -294,7 +294,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && vars.REDDB_USE_PUBLIC_RUNNERS == 'true' && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
+    runs-on: &contracts ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && (vars.REDDB_USE_PUBLIC_RUNNERS == 'true' || ((github.event_name == 'schedule' && vars.REDDB_NIGHTLY_RUNNERS == 'true') || (github.event_name == 'workflow_dispatch' && vars.REDDB_NIGHTLY_RUNNERS == 'trial'))) && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -416,7 +416,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && vars.REDDB_USE_PUBLIC_RUNNERS == 'true' && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
+    runs-on: *contracts
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -434,11 +434,17 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: *nightly
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5
+      - name: Install the YAML parser for structural chart checks
+        if: runner.environment == 'self-hosted'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/helm-env"
+          "$RUNNER_TEMP/helm-env/bin/python" -m pip install PyYAML==6.0.3
+          echo "$RUNNER_TEMP/helm-env/bin" >> "$GITHUB_PATH"
       - name: Lint and render topology matrix
         run: make check-helm
 
@@ -451,7 +457,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: *nightly
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -787,7 +793,7 @@ jobs:
       - client-size-budget
       - platforms
     if: ${{ !inputs.preview_platforms && ((always() && needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: *nightly
     timeout-minutes: 5
     steps:
       - name: Require every Test Suite shard and client-size gate
