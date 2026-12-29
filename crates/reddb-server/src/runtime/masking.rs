@@ -874,7 +874,7 @@ pub(super) mod tests {
     }
 
     pub(in crate::runtime) fn setup_auth_runtime() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
         auth.bootstrap("admin", "admin-pw").expect("bootstrap");
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
@@ -901,9 +901,8 @@ pub(super) mod tests {
     fn dynamic_pii_masking_all_functions_roles_and_null_preservation() {
         let (runtime, _auth) = setup_auth_runtime();
         as_user("admin", Role::Admin, || {
-            runtime
-                .execute_query(
-                    "CREATE TABLE customers (\
+            runtime.exec(
+                "CREATE TABLE customers (\
                         id INT PRIMARY KEY, \
                         name TEXT, \
                         email TEXT MASKED WITH (FUNCTION = 'email()'), \
@@ -915,20 +914,16 @@ pub(super) mod tests {
                         note TEXT MASKED WITH NULL, \
                         secret_code TEXT MASKED WITH REDACT\
                     )",
-                )
-                .expect("create masked table");
+            );
             runtime
-                .execute_query(
+                .exec(
                     "INSERT INTO customers (id, name, email, phone, ssn, card, token, salary, note, secret_code) VALUES \
                      (1, 'Alice', 'alice@example.com', '+1 (415) 555-1234', '123-45-6789', '4111-1111-1111-4242', 'tok_live_abc', 180000, 'vip', 'op-secret'), \
                      (2, 'Bob', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
-                )
-                .expect("insert customers");
+                );
         });
         as_user("admin", Role::Admin, || {
-            let res = runtime
-                .execute_query("SELECT * FROM customers WHERE id = 1")
-                .expect("admin select");
+            let res = runtime.exec("SELECT * FROM customers WHERE id = 1");
             assert_eq!(res.result.records.len(), 1);
             assert_eq!(single_str(&res, "email"), "alice@example.com");
             assert_eq!(single_str(&res, "ssn"), "123-45-6789");
@@ -939,15 +934,11 @@ pub(super) mod tests {
         });
         clear_current_auth_identity();
         set_anonymous_request(false);
-        let embedded = runtime
-            .execute_query("SELECT email, ssn FROM customers WHERE id = 1")
-            .expect("embedded select");
+        let embedded = runtime.exec("SELECT email, ssn FROM customers WHERE id = 1");
         assert_eq!(single_str(&embedded, "email"), "alice@example.com");
         assert_eq!(single_str(&embedded, "ssn"), "123-45-6789");
         as_user("analyst", Role::Read, || {
-            let res = runtime
-                .execute_query("SELECT * FROM customers WHERE id = 1")
-                .expect("analyst select");
+            let res = runtime.exec("SELECT * FROM customers WHERE id = 1");
             assert_eq!(res.result.records.len(), 1);
             let row = &res.result.records[0];
             assert_eq!(row.get("name"), Some(&Value::text("Alice")));
@@ -968,10 +959,7 @@ pub(super) mod tests {
             assert_eq!(row.get("note"), Some(&Value::Null));
             assert_eq!(row.get("secret_code"), Some(&Value::text("REDACTED")));
             let null_row = runtime
-                .execute_query(
-                    "SELECT email, phone, ssn, salary, secret_code FROM customers WHERE id = 2",
-                )
-                .expect("analyst null row");
+                .exec("SELECT email, phone, ssn, salary, secret_code FROM customers WHERE id = 2");
             assert_eq!(null_row.result.records.len(), 1);
             for col in ["email", "phone", "ssn", "salary", "secret_code"] {
                 assert_eq!(
@@ -982,9 +970,7 @@ pub(super) mod tests {
             }
         });
         as_anonymous(|| {
-            let res = runtime
-                .execute_query("SELECT email, ssn FROM customers WHERE id = 1")
-                .expect("anonymous select");
+            let res = runtime.exec("SELECT email, ssn FROM customers WHERE id = 1");
             assert_eq!(single_str(&res, "email"), "a***@example.com");
             assert_eq!(single_str(&res, "ssn"), "***-**-6789");
         });
@@ -995,77 +981,53 @@ pub(super) mod tests {
         let (runtime, auth) = setup_auth_runtime();
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         as_user("admin", Role::Admin, || {
-            runtime
-                .execute_query(
-                    "CREATE TABLE users (\
+            runtime.exec(
+                "CREATE TABLE users (\
                         id INT PRIMARY KEY, \
                         email TEXT MASKED WITH EMAIL, \
                         ssn TEXT MASKED WITH PARTIAL(0, '***-**-', 4)\
                     )",
-                )
-                .expect("create users");
-            runtime
-                .execute_query(
-                    "INSERT INTO users (id, email, ssn) VALUES (1, 'alice@example.com', '123-45-6789')",
-                )
-                .expect("insert user");
-            runtime
-                .execute_query("GRANT ALL ON TABLE users TO analyst")
-                .expect("grant all");
+            );
+            runtime.exec(
+                "INSERT INTO users (id, email, ssn) VALUES (1, 'alice@example.com', '123-45-6789')",
+            );
+            runtime.exec("GRANT ALL ON TABLE users TO analyst");
         });
 
         as_user("analyst", Role::Read, || {
-            let res = runtime
-                .execute_query("SELECT email, ssn FROM users WHERE id = 1")
-                .expect("analyst after grant all");
+            let res = runtime.exec("SELECT email, ssn FROM users WHERE id = 1");
             assert_eq!(single_str(&res, "email"), "a***@example.com");
             assert_eq!(single_str(&res, "ssn"), "***-**-6789");
         });
         as_user("admin", Role::Admin, || {
-            runtime
-                .execute_query("GRANT UNMASK (email) ON TABLE users TO analyst")
-                .expect("grant unmask email");
+            runtime.exec("GRANT UNMASK (email) ON TABLE users TO analyst");
         });
         as_user("analyst", Role::Read, || {
-            let res = runtime
-                .execute_query("SELECT email, ssn FROM users WHERE id = 1")
-                .expect("analyst after column unmask");
+            let res = runtime.exec("SELECT email, ssn FROM users WHERE id = 1");
             assert_eq!(single_str(&res, "email"), "alice@example.com");
             assert_eq!(single_str(&res, "ssn"), "***-**-6789");
         });
         as_user("admin", Role::Admin, || {
-            runtime
-                .execute_query("REVOKE UNMASK (email) ON TABLE users FROM analyst")
-                .expect("revoke unmask email");
+            runtime.exec("REVOKE UNMASK (email) ON TABLE users FROM analyst");
         });
         as_user("analyst", Role::Read, || {
-            let res = runtime
-                .execute_query("SELECT email, ssn FROM users WHERE id = 1")
-                .expect("analyst after revoke column unmask");
+            let res = runtime.exec("SELECT email, ssn FROM users WHERE id = 1");
             assert_eq!(single_str(&res, "email"), "a***@example.com");
             assert_eq!(single_str(&res, "ssn"), "***-**-6789");
         });
         as_user("admin", Role::Admin, || {
-            runtime
-                .execute_query("GRANT UNMASK ON TABLE users TO analyst")
-                .expect("grant table unmask");
+            runtime.exec("GRANT UNMASK ON TABLE users TO analyst");
         });
         as_user("analyst", Role::Read, || {
-            let res = runtime
-                .execute_query("SELECT email, ssn FROM users WHERE id = 1")
-                .expect("analyst after table unmask");
+            let res = runtime.exec("SELECT email, ssn FROM users WHERE id = 1");
             assert_eq!(single_str(&res, "email"), "alice@example.com");
             assert_eq!(single_str(&res, "ssn"), "123-45-6789");
         });
         as_user("admin", Role::Admin, || {
-            runtime
-                .execute_query("REVOKE UNMASK ON TABLE users FROM analyst")
-                .expect("revoke table unmask");
+            runtime.exec("REVOKE UNMASK ON TABLE users FROM analyst");
         });
         as_user("analyst", Role::Read, || {
-            let res = runtime
-                .execute_query("SELECT email, ssn FROM users WHERE id = 1")
-                .expect("analyst after revoke table unmask");
+            let res = runtime.exec("SELECT email, ssn FROM users WHERE id = 1");
             assert_eq!(single_str(&res, "email"), "a***@example.com");
             assert_eq!(single_str(&res, "ssn"), "***-**-6789");
         });
@@ -1075,83 +1037,54 @@ pub(super) mod tests {
     fn dynamic_pii_masking_anti_leak_where_index_expr_group_join_cte_cache_and_dml() {
         let (runtime, _auth) = setup_auth_runtime();
         as_user("admin", Role::Admin, || {
-            runtime
-                .execute_query("SET CONFIG runtime.result_cache.enabled = true")
-                .expect("enable result cache");
-            runtime
-                .execute_query(
-                    "CREATE TABLE accounts (\
+            runtime.exec("SET CONFIG runtime.result_cache.enabled = true");
+            runtime.exec(
+                "CREATE TABLE accounts (\
                         id INT PRIMARY KEY, \
                         name TEXT, \
                         email TEXT MASKED WITH EMAIL, \
                         ssn TEXT MASKED WITH PARTIAL(0, '***-**-', 4)\
                     )",
-                )
-                .expect("create accounts");
-            runtime
-                .execute_query("CREATE INDEX idx_accounts_email ON accounts (email)")
-                .expect("create email index");
-            runtime
-                .execute_query("CREATE INDEX idx_accounts_ssn ON accounts (ssn)")
-                .expect("create ssn index");
-            runtime
-                .execute_query(
-                    "CREATE TABLE orders (id INT PRIMARY KEY, account_id INT, total INT)",
-                )
-                .expect("create orders");
-            runtime
-                .execute_query(
-                    "INSERT INTO accounts (id, name, email, ssn) VALUES \
+            );
+            runtime.exec("CREATE INDEX idx_accounts_email ON accounts (email)");
+            runtime.exec("CREATE INDEX idx_accounts_ssn ON accounts (ssn)");
+            runtime.exec("CREATE TABLE orders (id INT PRIMARY KEY, account_id INT, total INT)");
+            runtime.exec(
+                "INSERT INTO accounts (id, name, email, ssn) VALUES \
                      (1, 'Alice', 'alice@example.com', '123-45-6789'), \
                      (2, 'Aaron', 'aaron@example.com', '987-65-6789')",
-                )
-                .expect("insert accounts");
-            runtime
-                .execute_query("INSERT INTO orders (id, account_id, total) VALUES (10, 1, 500)")
-                .expect("insert order");
+            );
+            runtime.exec("INSERT INTO orders (id, account_id, total) VALUES (10, 1, 500)");
         });
         as_user("admin", Role::Admin, || {
-            let res = runtime
-                .execute_query("SELECT id, email, ssn FROM accounts WHERE id = 1")
-                .expect("admin prime");
+            let res = runtime.exec("SELECT id, email, ssn FROM accounts WHERE id = 1");
             assert_eq!(single_str(&res, "email"), "alice@example.com");
         });
 
         as_user("analyst", Role::Read, || {
-            let res = runtime
-                .execute_query("SELECT id, email, ssn FROM accounts WHERE id = 1")
-                .expect("analyst same query");
+            let res = runtime.exec("SELECT id, email, ssn FROM accounts WHERE id = 1");
             assert_eq!(single_str(&res, "email"), "a***@example.com");
             assert_eq!(single_str(&res, "ssn"), "***-**-6789");
-            let expr = runtime
-                .execute_query(
-                    "SELECT email AS contact, UPPER(email) AS up_email FROM accounts WHERE id = 1",
-                )
-                .expect("analyst expr");
+            let expr = runtime.exec(
+                "SELECT email AS contact, UPPER(email) AS up_email FROM accounts WHERE id = 1",
+            );
             assert_eq!(single_str(&expr, "contact"), "a***@example.com");
             assert_eq!(single_str(&expr, "up_email"), "A***@EXAMPLE.COM");
-            let raw_probe = runtime
-                .execute_query("SELECT id FROM accounts WHERE ssn = '123-45-6789'")
-                .expect("raw ssn probe");
+            let raw_probe = runtime.exec("SELECT id FROM accounts WHERE ssn = '123-45-6789'");
             assert_eq!(raw_probe.result.records.len(), 0);
-            let raw_email_probe = runtime
-                .execute_query("SELECT id FROM accounts WHERE email = 'alice@example.com'")
-                .expect("raw email probe");
+            let raw_email_probe =
+                runtime.exec("SELECT id FROM accounts WHERE email = 'alice@example.com'");
             assert_eq!(raw_email_probe.result.records.len(), 0);
-            let raw_count_probe = runtime
-                .execute_query("SELECT COUNT(*) AS cnt FROM accounts WHERE ssn = '123-45-6789'")
-                .expect("raw count probe");
+            let raw_count_probe =
+                runtime.exec("SELECT COUNT(*) AS cnt FROM accounts WHERE ssn = '123-45-6789'");
             assert_eq!(
                 raw_count_probe.result.records[0].get("cnt"),
                 Some(&Value::Integer(0))
             );
-            let masked_probe = runtime
-                .execute_query("SELECT id FROM accounts WHERE ssn = '***-**-6789'")
-                .expect("masked ssn probe");
+            let masked_probe = runtime.exec("SELECT id FROM accounts WHERE ssn = '***-**-6789'");
             assert_eq!(masked_probe.result.records.len(), 2);
-            let grouped = runtime
-                .execute_query("SELECT email, COUNT(*) AS cnt FROM accounts GROUP BY email")
-                .expect("group by masked email");
+            let grouped =
+                runtime.exec("SELECT email, COUNT(*) AS cnt FROM accounts GROUP BY email");
             assert_eq!(grouped.result.records.len(), 1);
             assert_eq!(single_str(&grouped, "email"), "a***@example.com");
             assert_eq!(
@@ -1159,37 +1092,31 @@ pub(super) mod tests {
                 Some(&Value::Integer(2))
             );
             let joined = runtime
-                .execute_query(
+                .exec(
                     "SELECT o.id, a.email AS email, a.ssn AS ssn FROM orders o JOIN accounts a ON o.account_id = a.id",
-                )
-                .expect("join masked table");
+                );
             assert_eq!(joined.result.records.len(), 1);
             assert_eq!(single_str(&joined, "email"), "a***@example.com");
             assert_eq!(single_str(&joined, "ssn"), "***-**-6789");
             let cte = runtime
-                .execute_query(
+                .exec(
                     "WITH c AS (SELECT id, email, ssn FROM accounts WHERE id = 1) SELECT email, ssn FROM c",
-                )
-                .expect("cte masked table");
+                );
             assert_eq!(cte.result.records.len(), 1);
             assert_eq!(single_str(&cte, "email"), "a***@example.com");
             assert_eq!(single_str(&cte, "ssn"), "***-**-6789");
         });
         as_user("writer", Role::Write, || {
-            let updated = runtime
-                .execute_query(
-                    "UPDATE accounts SET name = 'Alicia' WHERE id = 1 RETURNING name, email, ssn",
-                )
-                .expect("writer update returning");
+            let updated = runtime.exec(
+                "UPDATE accounts SET name = 'Alicia' WHERE id = 1 RETURNING name, email, ssn",
+            );
             assert_eq!(updated.result.records.len(), 1);
             assert_eq!(single_str(&updated, "name"), "Alicia");
             assert_eq!(single_str(&updated, "email"), "a***@example.com");
             assert_eq!(single_str(&updated, "ssn"), "***-**-6789");
         });
         as_user("admin", Role::Admin, || {
-            let check = runtime
-                .execute_query("SELECT name, email, ssn FROM accounts WHERE id = 1")
-                .expect("admin verify raw after update");
+            let check = runtime.exec("SELECT name, email, ssn FROM accounts WHERE id = 1");
             assert_eq!(single_str(&check, "name"), "Alicia");
             assert_eq!(single_str(&check, "email"), "alice@example.com");
             assert_eq!(single_str(&check, "ssn"), "123-45-6789");
@@ -1211,35 +1138,22 @@ pub(super) mod tests {
                 RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("open");
             runtime.set_auth_store(Arc::clone(&auth));
             as_user("admin", Role::Admin, || {
+                runtime.exec("CREATE TABLE profiles (id INT PRIMARY KEY, email TEXT, phone TEXT)");
                 runtime
-                    .execute_query(
-                        "CREATE TABLE profiles (id INT PRIMARY KEY, email TEXT, phone TEXT)",
-                    )
-                    .expect("create profiles");
-                runtime
-                    .execute_query(
+                    .exec(
                         "INSERT INTO profiles (id, email, phone) VALUES (1, 'bob@acme.io', '555-867-5309')",
-                    )
-                    .expect("insert profile");
-                runtime
-                    .execute_query(
-                        "ALTER TABLE profiles \
+                    );
+                runtime.exec(
+                    "ALTER TABLE profiles \
                          ALTER COLUMN email ADD MASKED WITH (FUNCTION = 'email()'), \
                          ALTER COLUMN phone SET MASKED WITH LAST(4)",
-                    )
-                    .expect("alter add masking");
-                runtime
-                    .execute_query("ALTER TABLE profiles ADD COLUMN backup TEXT MASKED WITH REDACT")
-                    .expect("alter add masked column");
-                runtime
-                    .execute_query("UPDATE profiles SET backup = 'top-secret' WHERE id = 1")
-                    .expect("set backup");
+                );
+                runtime.exec("ALTER TABLE profiles ADD COLUMN backup TEXT MASKED WITH REDACT");
+                runtime.exec("UPDATE profiles SET backup = 'top-secret' WHERE id = 1");
             });
 
             as_user("analyst", Role::Read, || {
-                let res = runtime
-                    .execute_query("SELECT email, phone, backup FROM profiles WHERE id = 1")
-                    .expect("analyst before reopen");
+                let res = runtime.exec("SELECT email, phone, backup FROM profiles WHERE id = 1");
                 assert_eq!(single_str(&res, "email"), "b***@acme.io");
                 assert_eq!(single_str(&res, "phone"), "********5309");
                 assert_eq!(single_str(&res, "backup"), "REDACTED");
@@ -1252,29 +1166,21 @@ pub(super) mod tests {
             assert!(reopened.has_masked_tables());
 
             as_user("analyst", Role::Read, || {
-                let res = reopened
-                    .execute_query("SELECT email, phone, backup FROM profiles WHERE id = 1")
-                    .expect("analyst after reopen");
+                let res = reopened.exec("SELECT email, phone, backup FROM profiles WHERE id = 1");
                 assert_eq!(single_str(&res, "email"), "b***@acme.io");
                 assert_eq!(single_str(&res, "phone"), "********5309");
                 assert_eq!(single_str(&res, "backup"), "REDACTED");
             });
             as_user("admin", Role::Admin, || {
-                reopened
-                    .execute_query("ALTER TABLE profiles ALTER COLUMN email DROP MASKED")
-                    .expect("drop masking on email");
+                reopened.exec("ALTER TABLE profiles ALTER COLUMN email DROP MASKED");
             });
             as_user("analyst", Role::Read, || {
-                let res = reopened
-                    .execute_query("SELECT email, phone FROM profiles WHERE id = 1")
-                    .expect("analyst after drop mask");
+                let res = reopened.exec("SELECT email, phone FROM profiles WHERE id = 1");
                 assert_eq!(single_str(&res, "email"), "bob@acme.io");
                 assert_eq!(single_str(&res, "phone"), "********5309");
             });
             as_user("admin", Role::Admin, || {
-                reopened
-                    .execute_query("DROP TABLE profiles")
-                    .expect("drop table");
+                reopened.exec("DROP TABLE profiles");
             });
             assert!(!reopened.has_masked_tables());
         }
@@ -1318,7 +1224,7 @@ pub(super) mod tests {
                     .execute_query(statement)
                     .unwrap_or_else(|error| panic!("{statement}: {error}"));
             }
-            let stored = runtime.execute_query("SELECT * FROM docs").expect("stored");
+            let stored = runtime.exec("SELECT * FROM docs");
             assert_eq!(stored.result.records.len(), 2);
             let body = stored.result.records[0].get("body");
             if let Some(Value::Json(bytes)) = body {
@@ -1746,9 +1652,7 @@ pub(super) mod tests {
             };
             check(&runtime);
             as_user("writer", Role::Write, || {
-                let gone = runtime
-                    .execute_query("DELETE FROM docs WHERE rid = 999999 RETURNING *")
-                    .expect("delete");
+                let gone = runtime.exec("DELETE FROM docs WHERE rid = 999999 RETURNING *");
                 assert_eq!(gone.result.records.len(), 0);
             });
             runtime.checkpoint().expect("checkpoint");
@@ -1756,26 +1660,16 @@ pub(super) mod tests {
 
             let runtime = open();
             check(&runtime);
-            let rows = as_user("writer", Role::Write, || {
-                runtime
-                    .execute_query("SELECT * FROM docs")
-                    .expect("after a restart")
-            });
+            let rows = as_user("writer", Role::Write, || runtime.exec("SELECT * FROM docs"));
             let text = seen(&rows);
             assert!(
                 !text.contains(RAW) && text.contains(MASKED),
                 "{binary}: {text}"
             );
             as_user("admin", Role::Admin, || {
-                runtime
-                    .execute_query("GRANT UNMASK ON docs TO writer")
-                    .expect("grant");
+                runtime.exec("GRANT UNMASK ON docs TO writer");
             });
-            let rows = as_user("writer", Role::Write, || {
-                runtime
-                    .execute_query("SELECT * FROM docs")
-                    .expect("with UNMASK")
-            });
+            let rows = as_user("writer", Role::Write, || runtime.exec("SELECT * FROM docs"));
             assert!(
                 seen(&rows).contains(RAW),
                 "{binary}: UNMASK shows the value"

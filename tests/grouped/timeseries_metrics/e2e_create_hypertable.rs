@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 
@@ -9,8 +10,7 @@ fn rt() -> RedDBRuntime {
 fn create_hypertable_registers_spec() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'")
-        .expect("create hypertable ok");
+    q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'");
     let db = rt.db();
     let reg = db.hypertables();
     let spec = reg.get("metrics").expect("hypertable registered");
@@ -23,8 +23,7 @@ fn create_hypertable_registers_spec() {
 fn create_hypertable_with_ttl() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '7d'")
-        .expect("create hypertable with ttl ok");
+    q.exec("CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '7d'");
     let db = rt.db();
     let spec = db.hypertables().get("events").expect("registered");
     assert_eq!(spec.chunk_interval_ns, 3_600_000_000_000);
@@ -57,8 +56,7 @@ fn create_hypertable_requires_chunk_interval() {
 fn create_hypertable_backing_collection_exists() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '5m'")
-        .expect("create hypertable ok");
+    q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '5m'");
     let db = rt.db();
     assert!(
         db.store().get_collection("metrics").is_some(),
@@ -70,13 +68,9 @@ fn create_hypertable_backing_collection_exists() {
 fn list_hypertables_surfaces_registered_entries() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'")
-        .expect("ok");
-    q.execute_query("CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-        .expect("ok");
-    let r = q
-        .execute_query("SELECT LIST_HYPERTABLES() AS names")
-        .expect("list ok");
+    q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'");
+    q.exec("CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL '1h'");
+    let r = q.exec("SELECT LIST_HYPERTABLES() AS names");
     let names = r.result.records[0].get("names").expect("names");
     use reddb_types::Value;
     let arr = match names {
@@ -102,12 +96,11 @@ fn list_hypertables_surfaces_registered_entries() {
 fn drop_hypertable_removes_registry_entry() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'")
-        .expect("create ok");
+    q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'");
     let db = rt.db();
     assert!(db.hypertables().get("metrics").is_some());
 
-    q.execute_query("DROP HYPERTABLE metrics").expect("drop ok");
+    q.exec("DROP HYPERTABLE metrics");
     let db = rt.db();
     assert!(
         db.hypertables().get("metrics").is_none(),
@@ -123,10 +116,8 @@ fn drop_hypertable_removes_registry_entry() {
 fn plain_create_timeseries_registers_default_chunk_spec_and_routes_points() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE TIMESERIES legacy RETENTION 30 DAYS")
-        .expect("create timeseries ok");
-    q.execute_query("INSERT INTO legacy (metric, value, timestamp) VALUES ('cpu.idle', 94.8, 1704067200000000000)")
-    .expect("insert timeseries point");
+    q.exec("CREATE TIMESERIES legacy RETENTION 30 DAYS");
+    q.exec("INSERT INTO legacy (metric, value, timestamp) VALUES ('cpu.idle', 94.8, 1704067200000000000)");
     let db = rt.db();
     let spec = db
         .hypertables()
@@ -145,8 +136,7 @@ fn plain_create_timeseries_registers_default_chunk_spec_and_routes_points() {
 fn plain_create_timeseries_batch_insert_seals_columnar_and_keeps_sql_reads() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE TIMESERIES cpu RETENTION 7 DAYS")
-        .expect("create timeseries ok");
+    q.exec("CREATE TIMESERIES cpu RETENTION 7 DAYS");
     q.execute(ExecuteQueryInput {
         query: "INSERT INTO cpu (metric, value, tags, timestamp) VALUES \
                 ('cpu.usage', 10.0, {host: 'srv1'}, 0), \
@@ -168,8 +158,7 @@ fn plain_create_timeseries_batch_insert_seals_columnar_and_keeps_sql_reads() {
     assert_eq!(rows.result.records.len(), 2);
 
     let tag_filtered = q
-        .execute_query("SELECT metric, value, timestamp, tags FROM cpu WHERE tags.host = 'srv1' ORDER BY timestamp ASC")
-        .expect("tag filtered read");
+        .exec("SELECT metric, value, timestamp, tags FROM cpu WHERE tags.host = 'srv1' ORDER BY timestamp ASC");
     assert_eq!(tag_filtered.result.records.len(), 2);
 
     let db = rt.db();

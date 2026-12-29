@@ -1,8 +1,11 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::query_request::{
     ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
 use reddb_server::{json, replication::CommitPolicy, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::time::Duration;
 
 #[test]
@@ -187,9 +190,7 @@ fn prepared_execution_survives_a_definition_change() {
         .prepare(&runtime, "SELECT $1 AS value")
         .expect("prepare query");
 
-    runtime
-        .execute_query("CREATE TABLE request_epoch_guard (id INTEGER)")
-        .expect("execute DDL");
+    runtime.exec("CREATE TABLE request_epoch_guard (id INTEGER)");
 
     let result = QueryRequestExecutor::new(&runtime, &registry)
         .execute(QueryRequest::prepared(
@@ -292,9 +293,7 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
             .with_replication(reddb_server::replication::ReplicationConfig::primary()),
     )
     .expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE request_commit_policy (id INTEGER)")
-        .expect("create table");
+    runtime.exec("CREATE TABLE request_commit_policy (id INTEGER)");
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
 
@@ -345,8 +344,6 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
         .expect_err("a weaker per-request override must be rejected");
     assert!(error.to_string().contains("weaker than resolved floor"));
 
-    let rows = runtime
-        .execute_query("SELECT id FROM request_commit_policy WHERE id = 2")
-        .expect("read committed rows");
+    let rows = runtime.exec("SELECT id FROM request_commit_policy WHERE id = 2");
     assert!(rows.result.records.is_empty());
 }

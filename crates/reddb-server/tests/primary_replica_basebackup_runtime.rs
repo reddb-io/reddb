@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -18,9 +21,7 @@ fn runtime_creates_chunked_primary_replica_basebackup() {
 
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    runtime
-        .execute_query("INSERT INTO backup_items (id, name) VALUES (1, 'alpha')")
-        .expect("insert row");
+    runtime.exec("INSERT INTO backup_items (id, name) VALUES (1, 'alpha')");
 
     let manifest = runtime
         .create_primary_replica_basebackup(64)
@@ -129,9 +130,7 @@ fn runtime_creates_chunked_primary_replica_basebackup() {
     assert_eq!(checkpoint_lsn, manifest.checkpoint_lsn);
     let restored = RedDBRuntime::with_options(RedDBOptions::persistent(&restore_path))
         .expect("restored runtime opens");
-    let result = restored
-        .execute_query("SELECT id, name FROM backup_items WHERE id = 1")
-        .expect("query restored basebackup");
+    let result = restored.exec("SELECT id, name FROM backup_items WHERE id = 1");
     assert_eq!(result.result.len(), 1);
 
     let _ = fs::remove_file(&restore_path);
@@ -148,9 +147,7 @@ fn late_replica_replays_only_writes_after_the_backup_and_reopens() {
     use reddb_server::ReplicationConfig;
 
     fn labels(runtime: &RedDBRuntime) -> Vec<String> {
-        let result = runtime
-            .execute_query("SELECT label FROM recovery_items ORDER BY id")
-            .expect("read recovered rows");
+        let result = runtime.exec("SELECT label FROM recovery_items ORDER BY id");
         result
             .result
             .records
@@ -192,9 +189,7 @@ fn late_replica_replays_only_writes_after_the_backup_and_reopens() {
     };
     create("recovery_items");
     check_owner(&primary, "recovery_items");
-    primary
-        .execute_query("INSERT INTO recovery_items (id, label) VALUES (1, 'before')")
-        .expect("seed backup");
+    primary.exec("INSERT INTO recovery_items (id, label) VALUES (1, 'before')");
     primary.flush().expect("checkpoint initial row");
     let manifest = primary
         .create_primary_replica_basebackup(64 * 1024)
@@ -205,7 +200,7 @@ fn late_replica_replays_only_writes_after_the_backup_and_reopens() {
         "INSERT INTO recovery_items (id, label) VALUES (3, 'third')",
         "INSERT INTO recovery_items (id, label) VALUES (2, 'second')",
     ] {
-        primary.execute_query(sql).expect("write after backup");
+        primary.exec(sql);
     }
     create("made_later");
     primary.flush().expect("publish logical changes");
@@ -262,9 +257,7 @@ fn runtime_basebackup_retry_recovers_orphaned_parts_after_crash() {
     {
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path))
             .expect("runtime boots");
-        runtime
-            .execute_query("INSERT INTO backup_items (id, name) VALUES (1, 'alpha')")
-            .expect("insert row");
+        runtime.exec("INSERT INTO backup_items (id, name) VALUES (1, 'alpha')");
         runtime.flush().expect("flush runtime");
     }
 
@@ -313,8 +306,7 @@ fn runtime_basebackup_retry_recovers_orphaned_parts_after_crash() {
         .expect("restored runtime opens");
     assert_eq!(
         restored
-            .execute_query("SELECT id, name FROM backup_items WHERE id = 1")
-            .expect("query restored row")
+            .exec("SELECT id, name FROM backup_items WHERE id = 1")
             .result
             .len(),
         1
@@ -353,9 +345,7 @@ fn runtime_classifies_catchup_mode_from_available_basebackups() {
         "without a usable basebackup, a replica behind retention must reclone"
     );
 
-    runtime
-        .execute_query("INSERT INTO catchup_items (id, name) VALUES (1, 'alpha')")
-        .expect("insert row");
+    runtime.exec("INSERT INTO catchup_items (id, name) VALUES (1, 'alpha')");
     let manifest = runtime
         .create_primary_replica_basebackup(64)
         .expect("create basebackup")
@@ -379,9 +369,7 @@ fn runtime_catchup_mode_uses_visible_basebackup_or_reclone_after_wal_gap() {
 
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    runtime
-        .execute_query("INSERT INTO catchup_gap_items (id, name) VALUES (1, 'alpha')")
-        .expect("insert row");
+    runtime.exec("INSERT INTO catchup_gap_items (id, name) VALUES (1, 'alpha')");
     let manifest = runtime
         .create_primary_replica_basebackup(64)
         .expect("create basebackup")

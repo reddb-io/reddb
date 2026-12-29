@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
 use reddb::storage::ml::classifier::{
     IncrementalClassifier, LogisticRegression, LogisticRegressionConfig, TrainingExample,
@@ -59,17 +60,13 @@ fn ml_classify_returns_predicted_class_from_sql() {
     let rt = rt();
     train_and_register(&rt, "xor_toy");
     let q = rt.runtime();
-    let r = q
-        .execute_query("SELECT ML_CLASSIFY('xor_toy', [3.0, 0.1]) AS cls")
-        .expect("ML_CLASSIFY should run");
+    let r = q.exec("SELECT ML_CLASSIFY('xor_toy', [3.0, 0.1]) AS cls");
     let cls = r.result.records[0].get("cls").expect("cls present");
     assert!(
         matches!(cls, Value::Integer(0)),
         "expected class 0, got {cls:?}"
     );
-    let r = q
-        .execute_query("SELECT ML_CLASSIFY('xor_toy', [0.1, 3.0]) AS cls")
-        .expect("ML_CLASSIFY should run");
+    let r = q.exec("SELECT ML_CLASSIFY('xor_toy', [0.1, 3.0]) AS cls");
     let cls = r.result.records[0].get("cls").expect("cls present");
     assert!(
         matches!(cls, Value::Integer(1)),
@@ -82,9 +79,7 @@ fn ml_predict_proba_returns_normalised_probabilities() {
     let rt = rt();
     train_and_register(&rt, "xor_toy2");
     let q = rt.runtime();
-    let r = q
-        .execute_query("SELECT ML_PREDICT_PROBA('xor_toy2', [3.0, 0.1]) AS probs")
-        .expect("ML_PREDICT_PROBA should run");
+    let r = q.exec("SELECT ML_PREDICT_PROBA('xor_toy2', [3.0, 0.1]) AS probs");
     let probs = r.result.records[0].get("probs").expect("probs present");
     let arr = match probs {
         Value::Array(v) => v,
@@ -110,9 +105,7 @@ fn ml_predict_proba_returns_normalised_probabilities() {
 fn ml_classify_unknown_model_returns_null() {
     let rt = rt();
     let q = rt.runtime();
-    let r = q
-        .execute_query("SELECT ML_CLASSIFY('does_not_exist', [1.0, 2.0]) AS cls")
-        .expect("call should not error — NULL on missing model");
+    let r = q.exec("SELECT ML_CLASSIFY('does_not_exist', [1.0, 2.0]) AS cls");
     let cls = r.result.records[0].get("cls").expect("cls present");
     assert!(matches!(cls, Value::Null), "expected Null, got {cls:?}");
 }
@@ -128,9 +121,7 @@ fn semantic_cache_roundtrip_via_sql() {
             .into(),
     })
     .expect("cache put ok");
-    let r = q
-        .execute_query("SELECT SEMANTIC_CACHE_GET('qa', [0.1, 0.2, 0.3, 0.4]) AS cached")
-        .expect("cache get ok");
+    let r = q.exec("SELECT SEMANTIC_CACHE_GET('qa', [0.1, 0.2, 0.3, 0.4]) AS cached");
     let cached = r.result.records[0].get("cached").expect("cached present");
     assert!(
         matches!(cached, Value::Text(s) if s.as_ref() == "AI-first multi-model db"),
@@ -190,9 +181,7 @@ fn model_register_then_classify_roundtrip() {
         matches!(v, Value::Integer(n) if *n >= 1),
         "expected version id >= 1, got {v:?}"
     );
-    let r = q
-        .execute_query("SELECT ML_CLASSIFY('sql_reg_model', [0.1, 3.0]) AS cls")
-        .expect("classify ok");
+    let r = q.exec("SELECT ML_CLASSIFY('sql_reg_model', [0.1, 3.0]) AS cls");
     let cls = r.result.records[0].get("cls").expect("cls");
     assert!(
         matches!(cls, Value::Integer(1)),
@@ -205,11 +194,8 @@ fn model_drop_archives_versions() {
     let rt = rt();
     train_and_register(&rt, "drop_me");
     let q = rt.runtime();
-    q.execute_query("SELECT MODEL_DROP('drop_me') AS ok")
-        .expect("drop ok");
-    let r = q
-        .execute_query("SELECT ML_CLASSIFY('drop_me', [1.0, 2.0]) AS cls")
-        .expect("ok");
+    q.exec("SELECT MODEL_DROP('drop_me') AS ok");
+    let r = q.exec("SELECT ML_CLASSIFY('drop_me', [1.0, 2.0]) AS cls");
     let cls = r.result.records[0].get("cls").expect("cls");
     assert!(matches!(cls, Value::Null), "expected Null, got {cls:?}");
 }
@@ -218,9 +204,7 @@ fn model_drop_archives_versions() {
 fn semantic_cache_miss_returns_null() {
     let rt = rt();
     let q = rt.runtime();
-    let r = q
-        .execute_query("SELECT SEMANTIC_CACHE_GET('qa', [0.99, 0.0, 0.0, 0.0]) AS cached")
-        .expect("cache get ok");
+    let r = q.exec("SELECT SEMANTIC_CACHE_GET('qa', [0.99, 0.0, 0.0, 0.0]) AS cached");
     let cached = r.result.records[0].get("cached").expect("cached present");
     assert!(
         matches!(cached, Value::Null),

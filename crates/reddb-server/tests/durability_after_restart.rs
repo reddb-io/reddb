@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -29,9 +32,7 @@ fn set(runtime: &RedDBRuntime, mode: &str) {
 }
 
 fn mode(runtime: &RedDBRuntime) -> DurabilityMode {
-    let shown = runtime
-        .execute_query("SHOW CONFIG durability.mode")
-        .expect("setting");
+    let shown = runtime.exec("SHOW CONFIG durability.mode");
     let rows = &shown.result.records;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let Some(Value::Text(shown)) = rows[0].get("value") else {
@@ -156,8 +157,6 @@ fn a_kill_after_the_restart_loses_no_confirmed_row() {
     assert!(!process.wait().expect("reap writer").success());
 
     let runtime = open(RedDBOptions::persistent(&path), START);
-    let rows = runtime
-        .execute_query("SELECT id FROM kept")
-        .expect("read rows");
+    let rows = runtime.exec("SELECT id FROM kept");
     assert_eq!(rows.result.records.len(), 40);
 }

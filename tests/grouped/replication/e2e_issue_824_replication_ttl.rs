@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -55,12 +56,8 @@ fn primary_ttl_sweep_replicates_delete_to_replica() {
             RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
         )
         .expect("open primary");
-        primary
-            .execute_query("CREATE TABLE sessions (id INT, token TEXT)")
-            .expect("create table");
-        primary
-            .execute_query("INSERT INTO sessions (id, token, _ttl_ms) VALUES (1, 'a', 1)")
-            .expect("insert ttl row");
+        primary.exec("CREATE TABLE sessions (id INT, token TEXT)");
+        primary.exec("INSERT INTO sessions (id, token, _ttl_ms) VALUES (1, 'a', 1)");
 
         NativeUseCases::new(&primary)
             .apply_retention_policy()
@@ -97,12 +94,8 @@ fn lagging_replica_filters_expired_row_before_delete_arrives() {
             RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
         )
         .expect("open primary");
-        primary
-            .execute_query("CREATE TABLE sessions (id INT, token TEXT)")
-            .expect("create table");
-        primary
-            .execute_query("INSERT INTO sessions (id, token, _expires_at) VALUES (1, 'a', 1)")
-            .expect("insert expired row");
+        primary.exec("CREATE TABLE sessions (id INT, token TEXT)");
+        primary.exec("INSERT INTO sessions (id, token, _expires_at) VALUES (1, 'a', 1)");
         primary.db().flush().expect("flush primary");
     }
 
@@ -127,9 +120,7 @@ fn lagging_replica_filters_expired_row_before_delete_arrives() {
     )
     .expect("open replica runtime");
 
-    let read = replica
-        .execute_query("SELECT * FROM sessions")
-        .expect("replica select");
+    let read = replica.exec("SELECT * FROM sessions");
     assert_eq!(
         read.result.records.len(),
         0,
@@ -177,18 +168,15 @@ fn replica_hypertable_expiry_sweep_is_read_only_noop() {
         .route("metrics", 0)
         .expect("route replica chunk fixture");
 
-    let sweep = replica
-        .execute_query("SELECT HYPERTABLE_SWEEP_EXPIRED('metrics', 7200000000000) AS dropped")
-        .expect("replica sweep scalar");
+    let sweep =
+        replica.exec("SELECT HYPERTABLE_SWEEP_EXPIRED('metrics', 7200000000000) AS dropped");
     assert_eq!(
         sweep.result.records[0].get("dropped"),
         Some(&reddb_types::Value::Integer(0)),
         "replica sweep scalar must report no local drops"
     );
 
-    let chunks = replica
-        .execute_query("SELECT HYPERTABLE_SHOW_CHUNKS('metrics') AS chunks")
-        .expect("show chunks");
+    let chunks = replica.exec("SELECT HYPERTABLE_SHOW_CHUNKS('metrics') AS chunks");
     let chunk_count = match chunks.result.records[0].get("chunks") {
         Some(reddb_types::Value::Array(items)) => items.len(),
         other => panic!("expected chunks array, got {other:?}"),

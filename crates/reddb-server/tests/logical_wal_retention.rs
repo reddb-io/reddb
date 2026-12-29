@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
@@ -126,9 +129,7 @@ fn retention_replay_journey(directory: &Path) {
     let options = RedDBOptions::persistent(&replica_path);
     {
         let replica = RedDBRuntime::with_options(options.clone()).expect("replica");
-        replica
-            .execute_query("CREATE TABLE retained_rows (id INT PRIMARY KEY, label TEXT)")
-            .expect("replicated schema");
+        replica.exec("CREATE TABLE retained_rows (id INT PRIMARY KEY, label TEXT)");
         LogicalChangeApplier::new(0)
             .apply(
                 replica.db().as_ref(),
@@ -154,9 +155,7 @@ fn retention_replay_journey(directory: &Path) {
     eprintln!("retention replay: checking cold index reads before scan");
     let replica = RedDBRuntime::with_options(options).expect("cold replica reopen");
     for id in [1, 2, 64, 128, 192, 193] {
-        let result = replica
-            .execute_query(&format!("SELECT label FROM retained_rows WHERE id = {id}"))
-            .expect("cold indexed row");
+        let result = replica.exec(&format!("SELECT label FROM retained_rows WHERE id = {id}"));
         assert_eq!(result.result.records.len(), 1, "acknowledged row {id}");
         assert_eq!(
             result.result.records[0].get("label"),
@@ -164,8 +163,7 @@ fn retention_replay_journey(directory: &Path) {
         );
     }
     let rows = replica
-        .execute_query("SELECT id, label FROM retained_rows ORDER BY id")
-        .expect("authoritative replica scan")
+        .exec("SELECT id, label FROM retained_rows ORDER BY id")
         .result
         .records;
     assert_eq!(rows.len(), 193);

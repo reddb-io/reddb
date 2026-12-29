@@ -5,7 +5,7 @@ use reddb_server::grpc::proto::{red_db_client::RedDbClient, QueryRequest};
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
 use reddb_server::wire::redwire::start_redwire_listener_on;
-use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime, RedDBServer};
 use reddb_wire::query_with_params::{encode_query_with_params, FEATURE_PARAMS};
 use reddb_wire::redwire::{
     build_auth_response_bearer_payload, build_auth_response_frame, build_client_hello_frame,
@@ -215,7 +215,7 @@ struct Server {
 
 impl Server {
     fn new() -> Self {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in SETUP {
             runtime.execute_query(sql).expect(sql);
         }

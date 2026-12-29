@@ -2254,8 +2254,7 @@ mod b109a_document_mvcc_tests {
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped),
         )
         .unwrap();
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .unwrap();
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt
     }
 
@@ -2551,10 +2550,8 @@ mod b109a_document_mvcc_tests {
         {
             let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
                 .expect("open persistent rt");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
-            rt.execute_query("CREATE COLLECTION b109_docs KIND document")
-                .expect("create document collection");
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            rt.exec("CREATE COLLECTION b109_docs KIND document");
             let values = (1i64..=40)
                 .map(|i| {
                     let score = ((i * 37) % 100) + 10;
@@ -2590,8 +2587,7 @@ mod b109a_document_mvcc_tests {
         {
             let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
                 .expect("reopen persistent rt");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             verify_rr_cycle(&rt, 51, 34, 15);
             rt.graceful_shutdown(true).expect("shutdown reopened");
         }

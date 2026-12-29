@@ -1,7 +1,10 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 struct TrackedAllocator;
@@ -53,14 +56,9 @@ unsafe impl GlobalAlloc for TrackedAllocator {
 
 #[test]
 fn limited_offset_scan_keeps_materialization_bounded() {
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory fixture opens");
-    runtime
-        .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .expect("disable result caching for the allocation measurement");
-    runtime
-        .execute_query("CREATE TABLE wide_rows (id INTEGER, payload JSON)")
-        .expect("create fixture table");
+    let runtime = RedDBRuntime::in_memory().expect("in-memory fixture opens");
+    runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
+    runtime.exec("CREATE TABLE wide_rows (id INTEGER, payload JSON)");
     let payload = format!("{{\"value\":\"{}\"}}", "x".repeat(16 * 1024)).into_bytes();
     for start in (0_i64..5_000).step_by(100) {
         let mut params = Vec::with_capacity(200);
@@ -83,9 +81,7 @@ fn limited_offset_scan_keeps_materialization_bounded() {
             eprintln!("seeded_rows={}", start + 100);
         }
     }
-    let all = runtime
-        .execute_query("SELECT id FROM wide_rows")
-        .expect("read fixture identifiers");
+    let all = runtime.exec("SELECT id FROM wide_rows");
     assert_eq!(all.result.records.len(), 5_000);
     let expected = all.result.records[4_095]
         .get("id")
@@ -95,9 +91,7 @@ fn limited_offset_scan_keeps_materialization_bounded() {
 
     let baseline = LIVE_BYTES.load(Ordering::Relaxed);
     PEAK_BYTES.store(baseline, Ordering::Relaxed);
-    let page = runtime
-        .execute_query("SELECT id, payload FROM wide_rows LIMIT 1 OFFSET 4095")
-        .expect("read a one-row window across the parallel-scan threshold");
+    let page = runtime.exec("SELECT id, payload FROM wide_rows LIMIT 1 OFFSET 4095");
     let extra_peak = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
     eprintln!("limited_offset_extra_peak_bytes={extra_peak}");
     assert_eq!(page.result.records.len(), 1);

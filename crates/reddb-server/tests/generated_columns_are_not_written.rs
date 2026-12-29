@@ -1,9 +1,9 @@
 use reddb_server::storage::query::UnifiedRecord;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn database() -> RedDBRuntime {
-    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE g (id INTEGER PRIMARY KEY, n INTEGER, \
          virt INTEGER GENERATED ALWAYS AS (n * 2) VIRTUAL, \

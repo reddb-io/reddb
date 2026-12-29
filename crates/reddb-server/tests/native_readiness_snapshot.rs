@@ -1,5 +1,9 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::application::{NativeUseCases, RuntimeReadiness};
 use reddb_server::{HealthReport, RedDBOptions, RedDBRuntime, StorageDeployPreset};
+#[allow(unused_imports)]
+use runtime_ext::RuntimeTestExt;
 
 fn scalar_readiness(runtime: &RedDBRuntime) -> RuntimeReadiness {
     RuntimeReadiness {
@@ -26,9 +30,7 @@ fn catalog_health_and_readiness_preserve_scalar_decisions_across_profiles() {
     ];
     for options in options {
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE readiness_probe (value INT)")
-            .expect("collection");
+        runtime.exec("CREATE TABLE readiness_probe (value INT)");
         let expected = scalar_readiness(&runtime);
         let native = NativeUseCases::new(&runtime);
         assert_eq!(native.readiness(), expected);
@@ -50,7 +52,7 @@ fn catalog_health_and_readiness_preserve_scalar_decisions_across_profiles() {
 
 #[test]
 fn supplied_unhealthy_report_is_not_replaced_by_another_health_check() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     assert!(
         runtime.readiness_for_write(),
         "healthy baseline permits writes"
@@ -79,9 +81,7 @@ fn internal_metadata_keeps_large_registries_queryable() {
         .unwrap();
     let runtime = RedDBRuntime::with_options(options).unwrap();
     for index in 0..34 {
-        runtime
-            .execute_query(&format!("CREATE TABLE large_registry_{index} (id INT)"))
-            .unwrap();
+        runtime.exec(&format!("CREATE TABLE large_registry_{index} (id INT)"));
     }
     runtime.checkpoint().unwrap();
     let authority = runtime.physical_authority_status();
@@ -134,7 +134,7 @@ fn an_export_leaves_the_server_healthy() {
                 "{preset:?}, {when}: {:?}",
                 health.issues
             );
-            let found = runtime.execute_query("SELECT id FROM items").expect("read");
+            let found = runtime.exec("SELECT id FROM items");
             assert_eq!(found.result.records.len(), rows, "{preset:?}, {when}");
         };
         let runtime = RedDBRuntime::with_options(options(folder.join("data.rdb"))).expect("start");
@@ -153,9 +153,7 @@ fn an_export_leaves_the_server_healthy() {
             assert!(std::path::Path::new(&export.data_path).exists());
             check(&runtime, 2, &format!("after export {number}"));
         }
-        runtime
-            .execute_query("INSERT INTO items (id, name) VALUES (3, 'three')")
-            .expect("insert after the export");
+        runtime.exec("INSERT INTO items (id, name) VALUES (3, 'three')");
         check(&runtime, 3, "after a write");
 
         let killed = root.path().join("killed");

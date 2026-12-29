@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -59,12 +62,10 @@ fn insert_thousand(primary: &RedDBRuntime, first: u64) {
     let rows: Vec<_> = (first..first + 1_000)
         .map(|id| format!("({id}, 'row {id}')"))
         .collect();
-    primary
-        .execute_query(&format!(
-            "INSERT INTO items (id, note) VALUES {}",
-            rows.join(",")
-        ))
-        .expect("insert rows");
+    primary.exec(&format!(
+        "INSERT INTO items (id, note) VALUES {}",
+        rows.join(",")
+    ));
 }
 
 fn oldest(primary: &RedDBRuntime) -> u64 {
@@ -108,9 +109,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 async fn the_log_gets_shorter_while_a_replica_follows() {
     let directory = tempfile::tempdir().expect("folder");
     let primary = open_primary(directory.path());
-    primary
-        .execute_query("CREATE TABLE items (id INTEGER, note TEXT)")
-        .expect("create table");
+    primary.exec("CREATE TABLE items (id INTEGER, note TEXT)");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = listener.local_addr().expect("address").to_string();
     let server = serve(&primary, listener);
@@ -137,20 +136,16 @@ async fn the_log_gets_shorter_while_a_replica_follows() {
         log.ack_replica_lsn("away", head, head);
         let mut id = 5_000;
         wait_for("the log gets shorter", || {
-            primary
-                .execute_query(&format!(
-                    "INSERT INTO items (id, note) VALUES ({id}, 'more')"
-                ))
-                .expect("insert one row");
+            primary.exec(&format!(
+                "INSERT INTO items (id, note) VALUES ({id}, 'more')"
+            ));
             id += 1;
             oldest(&primary) > away_since + 2_048
         });
 
         wait_for("the replica has every row", has_all);
         assert_kept(&primary, head, primary.primary_logical_head_lsn());
-        let rows = replica
-            .execute_query("SELECT id FROM items")
-            .expect("read the replica");
+        let rows = replica.exec("SELECT id FROM items");
         assert_eq!(rows.result.records.len() as u64, id);
     })
     .await
@@ -165,9 +160,7 @@ fn child_that_stops_inside_the_cleanup() {
     };
     let directory = Path::new(&directory);
     let primary = open_primary(directory);
-    primary
-        .execute_query("CREATE TABLE items (id INTEGER, note TEXT)")
-        .expect("create table");
+    primary.exec("CREATE TABLE items (id INTEGER, note TEXT)");
     let base = primary.primary_logical_head_lsn();
     let log = primary.primary_replication().expect("primary");
     log.ensure_replica_registered("fast", base);
@@ -201,11 +194,9 @@ fn child_that_stops_inside_the_cleanup() {
     let writer = primary.clone();
     std::thread::spawn(move || {
         for id in 10_000..13_000 {
-            writer
-                .execute_query(&format!(
-                    "INSERT INTO items (id, note) VALUES ({id}, 'beside')"
-                ))
-                .expect("insert one row");
+            writer.exec(&format!(
+                "INSERT INTO items (id, note) VALUES ({id}, 'beside')"
+            ));
             inserted.write_all(b".").expect("count the row");
             let _ = started.send(());
         }
@@ -390,9 +381,7 @@ fn a_cleanup_keeps_what_the_next_backup_needs() {
         );
     let primary = RedDBRuntime::with_options(options).expect("primary");
     clean_up_small_logs(&primary);
-    primary
-        .execute_query("CREATE TABLE items (id INTEGER, note TEXT)")
-        .expect("create table");
+    primary.exec("CREATE TABLE items (id INTEGER, note TEXT)");
     let log = primary.primary_replication().expect("primary");
     log.ensure_replica_registered("fast", primary.primary_logical_head_lsn());
     insert_thousand(&primary, 0);

@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::mvcc::set_current_connection_id;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn small_bulk_append_with_pending_writer_keeps_checkpoint_bounded() {
@@ -15,7 +18,7 @@ fn small_bulk_append_with_pending_writer_keeps_checkpoint_bounded() {
         "SET CONFIG runtime.mvcc.autovacuum.enabled = false",
         "CREATE TABLE ingest_payload (id INT, n INT, payload TEXT)",
     ] {
-        runtime.execute_query(query).expect("schema");
+        runtime.exec(query);
     }
     let mut seed = 0x7b3d_5961_a902_4c85_u64;
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-";
@@ -34,25 +37,17 @@ fn small_bulk_append_with_pending_writer_keeps_checkpoint_bounded() {
             })
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO ingest_payload (id,n,payload) VALUES {rows}"
-            ))
-            .expect("payload history");
+        runtime.exec(&format!(
+            "INSERT INTO ingest_payload (id,n,payload) VALUES {rows}"
+        ));
     }
     runtime.checkpoint().expect("baseline");
     runtime.checkpoint().expect("retire baseline generation");
     set_current_connection_id(9364);
-    runtime.execute_query("BEGIN").expect("pending writer");
-    runtime
-        .execute_query("UPDATE ingest_payload SET n=999 WHERE id=1999")
-        .expect("pending update");
+    runtime.exec("BEGIN");
+    runtime.exec("UPDATE ingest_payload SET n=999 WHERE id=1999");
     set_current_connection_id(9365);
-    runtime
-        .execute_query(
-            "INSERT INTO ingest_payload (id,n,payload) VALUES (2000,7,'new'),(2001,8,'new')",
-        )
-        .expect("committed micro batch");
+    runtime.exec("INSERT INTO ingest_payload (id,n,payload) VALUES (2000,7,'new'),(2001,8,'new')");
     let pager = runtime.db().store().pager().expect("pager").clone();
     let before = pager.cache_stats();
     runtime
@@ -65,15 +60,13 @@ fn small_bulk_append_with_pending_writer_keeps_checkpoint_bounded() {
     eprintln!("small bulk append checkpoint page reads: {reads}");
     runtime.checkpoint().expect("publish runtime metadata");
     set_current_connection_id(9364);
-    runtime.execute_query("ROLLBACK").expect("rollback");
+    runtime.exec("ROLLBACK");
     set_current_connection_id(0);
     drop(pager);
     drop(runtime);
     let recovered = RedDBRuntime::with_options(options()).expect("cold reopen");
     for (id, expected) in [(1999, "0"), (2000, "7"), (2001, "8")] {
-        let result = recovered
-            .execute_query(&format!("SELECT n FROM ingest_payload WHERE id={id}"))
-            .expect("read recovered row");
+        let result = recovered.exec(&format!("SELECT n FROM ingest_payload WHERE id={id}"));
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("n").expect("n").to_string(),

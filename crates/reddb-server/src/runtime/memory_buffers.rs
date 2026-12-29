@@ -216,9 +216,7 @@ mod tests {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(1024 * 1024))
                 .unwrap();
-        runtime
-            .execute_query("CREATE TABLE direct_response_budget (payload TEXT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE direct_response_budget (payload TEXT)");
         runtime
             .execute_query_with_params(
                 "INSERT INTO direct_response_budget (payload) VALUES ($1)",
@@ -329,9 +327,7 @@ mod tests {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(1024 * 1024))
                 .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE binary_response_budget (payload TEXT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE binary_response_budget (payload TEXT)");
         runtime
             .execute_query_with_params(
                 "INSERT INTO binary_response_budget (payload) VALUES ($1)",

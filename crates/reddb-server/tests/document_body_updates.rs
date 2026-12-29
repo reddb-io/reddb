@@ -78,7 +78,7 @@ fn fill(runtime: &RedDBRuntime, binary: bool, document: &str) {
 }
 
 fn runtime(binary: bool, document: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     fill(&runtime, binary, document);
     runtime
 }
@@ -261,7 +261,7 @@ fn a_document_can_have_a_field_body_of_its_own() {
 
 #[test]
 fn a_json_column_called_body_loses_nothing() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(&runtime, "CREATE TABLE docs (id INT, note TEXT, body JSON)");
     run(
         &runtime,
@@ -531,7 +531,7 @@ fn a_statement_stores_the_number_that_it_gives() {
 
 #[test]
 fn a_patch_with_operations_leaves_the_other_columns() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(
         &runtime,
         "CREATE TABLE t (id INT, note TEXT, price DECIMAL, bytes BLOB, at TIMESTAMP, big BIGINT)",

@@ -1,9 +1,12 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::control_events::{
     ActorRef, ControlEvent, ControlEventCtx, ControlEventLedger, EventKind, Outcome, RuntimeLedger,
     Sensitivity,
 };
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::{borrow::Cow, collections::HashMap};
 
 fn emit(runtime: &RedDBRuntime, action: String, scope: Option<&str>, payload_bytes: usize) {
@@ -46,17 +49,14 @@ fn audit_view_reads_cold_and_new_events_after_reopen() {
     }
     let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
     let before = runtime
-        .execute_query(
-            "SELECT action FROM red.control_events WHERE action LIKE 'cold.%' ORDER BY action",
-        )
-        .expect("audit query");
+        .exec("SELECT action FROM red.control_events WHERE action LIKE 'cold.%' ORDER BY action");
     assert_eq!(
         before.result.records.len(),
         4,
         "persisted audit rows must remain visible"
     );
     emit(&runtime, "cold.4".into(), Some("tenant-a"), 128);
-    let result = runtime.execute_query("SELECT e.action AS event FROM red.control_events AS e WHERE e.action LIKE 'cold.%' ORDER BY e.action DESC LIMIT 2 OFFSET 1").expect("cold and overlay query");
+    let result = runtime.exec("SELECT e.action AS event FROM red.control_events AS e WHERE e.action LIKE 'cold.%' ORDER BY e.action DESC LIMIT 2 OFFSET 1");
     assert_eq!(
         result
             .result
@@ -121,17 +121,14 @@ fn cold_audit_scope_filters_before_limit() {
     let (_directory, runtime) = cold_fixture(3, 128);
     let _scope = Scope;
     set_current_tenant("tenant-a".into());
-    let result = runtime
-        .execute_query("SELECT scope, action FROM red.control_events ORDER BY action DESC LIMIT 10")
-        .expect("tenant query");
+    let result =
+        runtime.exec("SELECT scope, action FROM red.control_events ORDER BY action DESC LIMIT 10");
     assert_eq!(result.result.records.len(), 3);
     for row in &result.result.records {
         assert_eq!(row.get("scope"), Some(&Value::text("tenant-a")));
     }
     set_current_tenant("tenant-b".into());
-    let result = runtime
-        .execute_query("SELECT action FROM red.control_events LIMIT 1")
-        .expect("other tenant");
+    let result = runtime.exec("SELECT action FROM red.control_events LIMIT 1");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("action"),
@@ -139,8 +136,7 @@ fn cold_audit_scope_filters_before_limit() {
     );
     set_current_tenant("tenant-empty".into());
     assert!(runtime
-        .execute_query("SELECT * FROM red.control_events")
-        .expect("empty scope")
+        .exec("SELECT * FROM red.control_events")
         .result
         .records
         .is_empty());
@@ -150,11 +146,9 @@ fn cold_audit_scope_filters_before_limit() {
 #[test]
 fn cold_audit_top_window_is_bounded_and_unlimited_reads_obey_cap() {
     let (_directory, runtime) = cold_fixture(1024, 16384);
-    runtime
-        .execute_query("SET CONFIG stream.executor.max_materialized_rows = 32")
-        .expect("small sort cap");
+    runtime.exec("SET CONFIG stream.executor.max_materialized_rows = 32");
     for _ in 0..3 {
-        let result = runtime.execute_query("SELECT action FROM red.control_events WHERE action LIKE 'cold.%' ORDER BY action DESC LIMIT 5 OFFSET 7").expect("bounded window over a larger history");
+        let result = runtime.exec("SELECT action FROM red.control_events WHERE action LIKE 'cold.%' ORDER BY action DESC LIMIT 5 OFFSET 7");
         let actual: Vec<_> = result
             .result
             .records
@@ -183,28 +177,22 @@ fn cold_audit_top_window_is_bounded_and_unlimited_reads_obey_cap() {
         "{error:?}"
     );
     assert_no_query_buffers(&runtime);
-    let result = runtime
-        .execute_query(
-            "SELECT action FROM red.control_events WHERE action LIKE 'cold.%' LIMIT 4 OFFSET 1000",
-        )
-        .expect("stream offset without retaining skipped rows");
+    let result = runtime.exec(
+        "SELECT action FROM red.control_events WHERE action LIKE 'cold.%' LIMIT 4 OFFSET 1000",
+    );
     assert_eq!(result.result.records.len(), 4);
     assert!(runtime
-        .execute_query("SELECT * FROM red.control_events LIMIT 0")
-        .expect("zero limit")
+        .exec("SELECT * FROM red.control_events LIMIT 0")
         .result
         .records
         .is_empty());
     assert!(runtime
-        .execute_query("SELECT * FROM red.control_events LIMIT 1 OFFSET 100000")
-        .expect("past end")
+        .exec("SELECT * FROM red.control_events LIMIT 1 OFFSET 100000")
         .result
         .records
         .is_empty());
     assert_no_query_buffers(&runtime);
-    runtime
-        .execute_query("SET CONFIG stream.executor.max_materialized_rows = 0")
-        .expect("disable row cap only");
+    runtime.exec("SET CONFIG stream.executor.max_materialized_rows = 0");
     let error = runtime
         .execute_query("SELECT * FROM red.control_events ORDER BY action")
         .expect_err("growing workspace must still obey the shared byte budget");
@@ -222,8 +210,7 @@ fn cold_audit_top_window_is_bounded_and_unlimited_reads_obey_cap() {
     assert_no_query_buffers(&runtime);
     assert_eq!(
         runtime
-            .execute_query("SELECT action FROM red.control_events ORDER BY action LIMIT 1")
-            .expect("failed sort returned its reservation")
+            .exec("SELECT action FROM red.control_events ORDER BY action LIMIT 1")
             .result
             .records
             .len(),
@@ -245,8 +232,7 @@ fn cold_audit_rejects_oversized_decode_and_releases_scratch() {
     );
     assert_no_query_buffers(&runtime);
     assert!(runtime
-        .execute_query("SELECT * FROM red.control_events LIMIT 0")
-        .expect("zero limit")
+        .exec("SELECT * FROM red.control_events LIMIT 0")
         .result
         .records
         .is_empty());
@@ -288,8 +274,7 @@ fn cold_audit_does_not_hide_corrupt_backing_pages() {
     let runtime = RedDBRuntime::with_options(options).expect("reopen after repair");
     assert_eq!(
         runtime
-            .execute_query("SELECT * FROM red.control_events")
-            .expect("restored fixture")
+            .exec("SELECT * FROM red.control_events")
             .result
             .records
             .len(),
@@ -321,8 +306,7 @@ fn cold_audit_shares_admission_with_other_queries() {
     );
     assert_eq!(
         runtime
-            .execute_query("SELECT * FROM red.control_events")
-            .expect("headroom returned")
+            .exec("SELECT * FROM red.control_events")
             .result
             .records
             .len(),
@@ -366,7 +350,7 @@ fn newest_audit_page_reads_only_its_index_candidates() {
         }
     }
     let (_directory, runtime) = cold_fixture(128, 128);
-    let reference = runtime.execute_query("SELECT id, ts, action FROM red.control_events ORDER BY ts DESC, id DESC, action DESC LIMIT 7 OFFSET 3").expect("reference scan");
+    let reference = runtime.exec("SELECT id, ts, action FROM red.control_events ORDER BY ts DESC, id DESC, action DESC LIMIT 7 OFFSET 3");
     let store = runtime.db().store();
     let root = store
         .get_collection("red.control_events")
@@ -390,7 +374,9 @@ fn newest_audit_page_reads_only_its_index_candidates() {
         2 * 1024 * 1024,
         130,
     );
-    let result = runtime.execute_query("SELECT id, ts, action FROM red.control_events ORDER BY ts DESC, id DESC LIMIT 7 OFFSET 3").expect("bounded index read instead of a complete scan");
+    let result = runtime.exec(
+        "SELECT id, ts, action FROM red.control_events ORDER BY ts DESC, id DESC LIMIT 7 OFFSET 3",
+    );
     assert_eq!(result.result.records.len(), reference.result.records.len());
     for (actual, expected) in result.result.records.iter().zip(&reference.result.records) {
         for column in ["id", "ts", "action"] {
@@ -404,10 +390,9 @@ fn newest_audit_page_reads_only_its_index_candidates() {
     emit(&runtime, "hot.after-reopen".into(), Some("tenant-a"), 128);
     reads.store(0, Ordering::Relaxed);
     let hot = runtime
-        .execute_query(
+        .exec(
             "SELECT e.action AS action FROM red.control_events AS e ORDER BY e.ts DESC, e.id DESC LIMIT 1",
-        )
-        .expect("merge new overlay without scanning base");
+        );
     assert_eq!(
         hot.result.records[0].get("action"),
         Some(&Value::text("hot.after-reopen"))
@@ -438,12 +423,8 @@ fn assert_latest_matches_scan(runtime: &RedDBRuntime) {
             let prefix = format!(
                 "SELECT id, ts, action FROM red.control_events {filter} ORDER BY ts DESC, id DESC"
             );
-            let expected = runtime
-                .execute_query(&format!("{prefix}, action DESC LIMIT 7 OFFSET 1"))
-                .expect("full-scan reference");
-            let actual = runtime
-                .execute_query(&format!("{prefix} LIMIT 7 OFFSET 1"))
-                .expect("indexed page");
+            let expected = runtime.exec(&format!("{prefix}, action DESC LIMIT 7 OFFSET 1"));
+            let actual = runtime.exec(&format!("{prefix} LIMIT 7 OFFSET 1"));
             assert_eq!(actual.result.records.len(), expected.result.records.len());
             for (actual, expected) in actual.result.records.iter().zip(&expected.result.records) {
                 for key in ["id", "ts", "action"] {
@@ -526,12 +507,7 @@ fn audit_index_falls_back_for_legacy_ids_in_overlay_and_on_disk() {
         .expect("legacy row");
     let sql = "SELECT id FROM red.control_events ORDER BY ts DESC, id DESC LIMIT 1";
     assert_eq!(
-        runtime
-            .execute_query(sql)
-            .expect("overlay fallback")
-            .result
-            .records[0]
-            .get("id"),
+        runtime.exec(sql).result.records[0].get("id"),
         Some(&Value::text("legacy-short-id"))
     );
     runtime.checkpoint().expect("publish fallback marker");
@@ -545,12 +521,7 @@ fn audit_index_falls_back_for_legacy_ids_in_overlay_and_on_disk() {
     )
     .expect("reopen marker");
     assert_eq!(
-        runtime
-            .execute_query(sql)
-            .expect("persisted fallback")
-            .result
-            .records[0]
-            .get("id"),
+        runtime.exec(sql).result.records[0].get("id"),
         Some(&Value::text("legacy-short-id"))
     );
     assert_no_query_buffers(&runtime);
@@ -566,22 +537,14 @@ fn crash_reopen_with_new_collection_keeps_prepared_audit_roots() {
                 .with_bounded_disk_residency(true),
         )
         .expect("child reopen");
-        runtime
-            .execute_query("CREATE KV audit_recovery_pending_count")
-            .expect("acknowledged new collection");
-        runtime
-            .execute_query("KV PUT audit_recovery_pending_count.marker = 'acknowledged'")
-            .expect("acknowledged KV");
+        runtime.exec("CREATE KV audit_recovery_pending_count");
+        runtime.exec("KV PUT audit_recovery_pending_count.marker = 'acknowledged'");
         emit(&runtime, "cold.after-crash".into(), Some("tenant-a"), 128);
         std::process::exit(71);
     }
     let (directory, runtime) = cold_fixture(2048, 2048);
-    runtime
-        .execute_query("CREATE TABLE audit_boot_catalog (id INT, bucket INT)")
-        .expect("catalog table");
-    runtime
-        .execute_query("CREATE INDEX audit_boot_bucket ON audit_boot_catalog (bucket) USING BTREE")
-        .expect("persisted index registry");
+    runtime.exec("CREATE TABLE audit_boot_catalog (id INT, bucket INT)");
+    runtime.exec("CREATE INDEX audit_boot_bucket ON audit_boot_catalog (bucket) USING BTREE");
     runtime
         .checkpoint()
         .expect("prepared ledger with a runtime index registry");
@@ -625,12 +588,11 @@ fn crash_reopen_with_new_collection_keeps_prepared_audit_roots() {
     assert_eq!(recovered_root, root, "a missing projection on a new collection must not rewrite historical audit data before its projector is registered");
     assert_eq!(
         runtime
-            .execute_query("KV GET audit_recovery_pending_count.marker")
-            .expect("recovered KV")
+            .exec("KV GET audit_recovery_pending_count.marker")
             .result
             .records[0]
             .get("value"),
         Some(&Value::text("acknowledged"))
     );
-    assert_eq!(runtime.execute_query("SELECT action FROM red.control_events WHERE action = 'cold.after-crash' ORDER BY ts DESC,id DESC LIMIT 1").expect("recovered audit").result.records.len(), 1);
+    assert_eq!(runtime.exec("SELECT action FROM red.control_events WHERE action = 'cold.after-crash' ORDER BY ts DESC,id DESC LIMIT 1").result.records.len(), 1);
 }

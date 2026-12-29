@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -446,22 +447,14 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
             .with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE replication_probe (id TEXT, value INTEGER)")
-        .expect("schema");
-    primary
-        .execute_query("INSERT INTO replication_probe (id, value) VALUES ('before', 1)")
-        .expect("seed");
-    primary
-        .execute_query("CREATE TABLE snapshot_payload (id TEXT, body TEXT)")
-        .expect("payload schema");
+    primary.exec("CREATE TABLE replication_probe (id TEXT, value INTEGER)");
+    primary.exec("INSERT INTO replication_probe (id, value) VALUES ('before', 1)");
+    primary.exec("CREATE TABLE snapshot_payload (id TEXT, body TEXT)");
     for index in 0..5 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO snapshot_payload (id, body) VALUES ('large-{index}', '{}')",
-                "x".repeat(450_000)
-            ))
-            .expect("payload seed");
+        primary.exec(&format!(
+            "INSERT INTO snapshot_payload (id, body) VALUES ('large-{index}', '{}')",
+            "x".repeat(450_000)
+        ));
     }
 
     let store = Arc::new(AuthStore::new(AuthConfig {
@@ -562,8 +555,7 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     .expect("bootstrap task");
     assert_eq!(
         replica
-            .execute_query("SELECT id FROM replication_probe")
-            .expect("snapshot rows")
+            .exec("SELECT id FROM replication_probe")
             .result
             .records
             .len(),
@@ -571,8 +563,7 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     );
     assert_eq!(
         replica
-            .execute_query("SELECT id FROM snapshot_payload")
-            .expect("large snapshot imported")
+            .exec("SELECT id FROM snapshot_payload")
             .result
             .records
             .len(),
@@ -582,26 +573,18 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
         .execute_query("INSERT INTO replication_probe (id, value) VALUES ('forbidden', 9)")
         .is_err());
 
-    primary
-        .execute_query("INSERT INTO replication_probe (id, value) VALUES ('after', 2)")
-        .expect("insert");
-    primary
-        .execute_query("UPDATE replication_probe SET value = 3 WHERE id = 'after'")
-        .expect("update");
-    primary
-        .execute_query("DELETE FROM replication_probe WHERE id = 'before'")
-        .expect("delete");
+    primary.exec("INSERT INTO replication_probe (id, value) VALUES ('after', 2)");
+    primary.exec("UPDATE replication_probe SET value = 3 WHERE id = 'after'");
+    primary.exec("DELETE FROM replication_probe WHERE id = 'before'");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
         let found = replica
-            .execute_query("SELECT id FROM replication_probe WHERE id = 'after' AND value = 3")
-            .expect("replica query")
+            .exec("SELECT id FROM replication_probe WHERE id = 'after' AND value = 3")
             .result
             .records
             .len();
         let total = replica
-            .execute_query("SELECT id FROM replication_probe")
-            .expect("replica total")
+            .exec("SELECT id FROM replication_probe")
             .result
             .records
             .len();

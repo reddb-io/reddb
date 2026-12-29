@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{CreateRowInput, EntityUseCases, ExecuteQueryInput};
 use reddb::json::{from_str, to_string, Map, Value as JsonValue};
 use reddb::server::RedDBServer;
@@ -523,8 +524,7 @@ fn check_comment_pipeline() {
     }
 
     let grouped = query
-        .execute_query("SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC")
-        .expect("grouped category query should succeed");
+        .exec("SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC");
 
     assert_eq!(grouped.result.records.len(), TOPIC_COUNT);
     for record in &grouped.result.records {

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -13,7 +14,7 @@ use reddb::grpc::proto::QueryRequest;
 use reddb::server::RedDBServer;
 use reddb::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
 use reddb::wire::redwire::start_redwire_listener_on;
-use reddb::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
+use reddb::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime};
 use reddb_types::Value as StorageValue;
 
 use reddb_client::redwire::{Auth, ConnectOptions, RedWireClient};
@@ -112,7 +113,7 @@ fn drive_embedded(runtime: &RedDBRuntime) -> NormResult {
 }
 
 fn drive_embedded_sql(runtime: &RedDBRuntime, sql: &str) -> NormResult {
-    norm_from_runtime_query_result(runtime.execute_query(sql).expect("embedded execute_query"))
+    norm_from_runtime_query_result(runtime.exec(sql))
 }
 
 fn drive_http(addr: SocketAddr) -> NormResult {
@@ -473,27 +474,18 @@ async fn run_pgwire_document_crud(addr: SocketAddr, collection: &str) -> Documen
 
 #[tokio::test]
 async fn cross_transport_select_results_are_equivalent() {
-    let runtime =
-        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
 
-    runtime
-        .execute_query(&format!("CREATE TABLE {TABLE} (id INTEGER, label TEXT)"))
-        .expect("create table");
-    runtime
-        .execute_query(&format!(
-            "INSERT INTO {TABLE} (id, label) VALUES (1, 'alpha')"
-        ))
-        .expect("insert 1");
-    runtime
-        .execute_query(&format!(
-            "INSERT INTO {TABLE} (id, label) VALUES (2, 'beta')"
-        ))
-        .expect("insert 2");
-    runtime
-        .execute_query(&format!(
-            "INSERT INTO {TABLE} (id, label) VALUES (3, 'gamma')"
-        ))
-        .expect("insert 3");
+    runtime.exec(&format!("CREATE TABLE {TABLE} (id INTEGER, label TEXT)"));
+    runtime.exec(&format!(
+        "INSERT INTO {TABLE} (id, label) VALUES (1, 'alpha')"
+    ));
+    runtime.exec(&format!(
+        "INSERT INTO {TABLE} (id, label) VALUES (2, 'beta')"
+    ));
+    runtime.exec(&format!(
+        "INSERT INTO {TABLE} (id, label) VALUES (3, 'gamma')"
+    ));
     let embedded = drive_embedded(&runtime);
     let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
     let http_addr = http_listener.local_addr().expect("http addr");
@@ -591,8 +583,7 @@ async fn cross_transport_select_results_are_equivalent() {
 
 #[tokio::test]
 async fn cross_transport_document_crud_results_are_equivalent() {
-    let runtime =
-        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
     let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
     let http_addr = http_listener.local_addr().expect("http addr");
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
@@ -724,22 +715,18 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
 
 #[tokio::test]
 async fn cross_transport_bigint_results_are_equivalent() {
-    let runtime =
-        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
 
     runtime
-        .execute_query(
+        .exec(
             "CREATE TABLE xport_bigint (id BIGSERIAL PRIMARY KEY, big_num BIGINT NOT NULL, note TEXT NULL)",
-        )
-        .expect("create bigint table");
-    runtime
-        .execute_query(
-            "INSERT INTO xport_bigint (big_num, note) VALUES \
+        );
+    runtime.exec(
+        "INSERT INTO xport_bigint (big_num, note) VALUES \
              (42, 'small'), \
              (9007199254740993, 'beyond_js_safe'), \
              (-123456789012345, NULL)",
-        )
-        .expect("insert bigint rows");
+    );
 
     let sql = "SELECT id, big_num, note FROM xport_bigint ORDER BY id";
     let sql_redwire = "SELECT id, big_num, note FROM xport_bigint WHERE id > $1 ORDER BY id";
@@ -776,12 +763,8 @@ async fn cross_transport_bigint_results_are_equivalent() {
             "BIGINT cross-transport result diverged for {name}: embedded={embedded:?}, {name}={actual:?}"
         );
     }
-    runtime
-        .execute_query("CREATE TABLE xport_document (id INT, doc JSON)")
-        .expect("create document table");
-    runtime
-        .execute_query(r#"INSERT INTO xport_document (id, doc) VALUES (1, {"$int":"5"})"#)
-        .expect("insert document");
+    runtime.exec("CREATE TABLE xport_document (id INT, doc JSON)");
+    runtime.exec(r#"INSERT INTO xport_document (id, doc) VALUES (1, {"$int":"5"})"#);
     let sql = "SELECT doc FROM xport_document";
     let expected = vec![vec![r#"{"$int":"5"}"#.to_string()]];
     assert_eq!(drive_http_sql(http_addr, sql).1, expected);
@@ -792,8 +775,7 @@ async fn cross_transport_bigint_results_are_equivalent() {
 
 #[tokio::test]
 async fn every_transport_returns_the_columns_of_a_changed_row() {
-    let runtime =
-        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
     for sql in [
         "CREATE TABLE xport_upsert (id INTEGER PRIMARY KEY, name TEXT, n INTEGER)",
         "INSERT INTO xport_upsert (id, name, n) VALUES (1, 'kept', 1)",

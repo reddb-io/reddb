@@ -26,7 +26,7 @@ fn each_database(
     test: impl Fn(&RedDBRuntime, &str) -> Vec<String>,
     after: impl Fn(&RedDBRuntime, &str) -> Vec<String>,
 ) {
-    let memory = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let memory = RedDBRuntime::in_memory().expect("runtime");
     let mut wrong = test(&memory, "in memory");
     wrong.extend(after(&memory, "in memory"));
     let folder = tempfile::tempdir().expect("folder");

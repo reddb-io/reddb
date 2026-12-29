@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 
 fn count(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
     let result = runtime
@@ -9,7 +9,7 @@ fn count(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
 }
 
 fn runtime_with_rows() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(&runtime, "CREATE TABLE big (id INT, n INT)");
     for part in 0..40 {
         let rows: Vec<String> = (part * 500..(part + 1) * 500)

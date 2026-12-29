@@ -2,6 +2,8 @@
 
 #[path = "chaos/chaos_replica_apply_divergence.rs"]
 mod chaos_replica_apply_divergence;
+#[path = "../support/runtime_ext.rs"]
+pub mod runtime_ext;
 
 #[path = "chaos/chaos_replica_apply_gap.rs"]
 mod chaos_replica_apply_gap;

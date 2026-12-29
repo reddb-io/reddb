@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -52,15 +53,10 @@ fn err_string<T: std::fmt::Debug>(result: Result<T, reddb::RedDBError>) -> Strin
 
 fn seed_graph(rt: &RedDBRuntime) {
     as_user("admin", Role::Admin, || {
-        rt.execute_query("CREATE GRAPH tales").unwrap();
-        rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-            .unwrap();
-        rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
-            .unwrap();
-        rt.execute_query(
-            "INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', 'bob')",
-        )
-        .unwrap();
+        rt.exec("CREATE GRAPH tales");
+        rt.exec("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')");
+        rt.exec("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')");
+        rt.exec("INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', 'bob')");
     });
 }
 
@@ -215,8 +211,8 @@ fn graph_wildcard_grants_every_operation() {
     );
 
     as_user("alice", Role::Read, || {
-        rt.execute_query("GRAPH PROPERTIES").unwrap();
-        rt.execute_query("GRAPH NEIGHBORHOOD 'alice'").unwrap();
-        rt.execute_query("GRAPH CENTRALITY").unwrap();
+        rt.exec("GRAPH PROPERTIES");
+        rt.exec("GRAPH NEIGHBORHOOD 'alice'");
+        rt.exec("GRAPH CENTRALITY");
     });
 }

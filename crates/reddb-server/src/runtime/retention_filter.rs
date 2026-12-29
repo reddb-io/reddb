@@ -130,20 +130,10 @@ mod tests {
         }
         let select = "SELECT id FROM retention_boundary";
         runtime.sweep_retention_tick_at(1024, event_time + 1_499);
-        assert_eq!(
-            runtime.execute_query(select).unwrap().result.records.len(),
-            1
-        );
+        assert_eq!(runtime.exec(select).result.records.len(), 1);
         runtime.sweep_retention_tick_at(1024, event_time + 1_500);
-        runtime
-            .execute_query("ALTER COLLECTION retention_boundary UNSET RETENTION")
-            .unwrap();
-        assert!(runtime
-            .execute_query(select)
-            .unwrap()
-            .result
-            .records
-            .is_empty());
+        runtime.exec("ALTER COLLECTION retention_boundary UNSET RETENTION");
+        assert!(runtime.exec(select).result.records.is_empty());
     }
 
     #[test]
@@ -159,17 +149,11 @@ mod tests {
             ),
             "ALTER COLLECTION deadlines SET RETENTION 1500 ms ON at_ms".to_string(),
         ] {
-            runtime.execute_query(&sql).unwrap();
+            runtime.exec(&sql);
         }
         runtime.sweep_retention_tick_at(1024, event + 1_500);
-        runtime
-            .execute_query("ALTER COLLECTION deadlines UNSET RETENTION")
-            .unwrap();
-        let rows = runtime
-            .execute_query("SELECT id FROM deadlines")
-            .unwrap()
-            .result
-            .records;
+        runtime.exec("ALTER COLLECTION deadlines UNSET RETENTION");
+        let rows = runtime.exec("SELECT id FROM deadlines").result.records;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(3)));
     }
@@ -177,17 +161,11 @@ mod tests {
     #[test]
     fn per_row_ttl_sweeps_at_the_projected_deadline() {
         let runtime = crate::RedDBRuntime::in_memory().unwrap();
-        runtime
-            .execute_query("CREATE TABLE ttl_boundary (id INT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE ttl_boundary (id INT)");
         let before_ms = super::current_unix_ms() as u64;
-        runtime
-            .execute_query("INSERT INTO ttl_boundary (id) VALUES (1) WITH TTL 1 h")
-            .unwrap();
+        runtime.exec("INSERT INTO ttl_boundary (id) VALUES (1) WITH TTL 1 h");
         let after_ms = super::current_unix_ms() as u64;
-        runtime
-            .execute_query("INSERT INTO ttl_boundary (id) VALUES (2)")
-            .unwrap();
+        runtime.exec("INSERT INTO ttl_boundary (id) VALUES (2)");
         let db = runtime.db();
         let manager = db.store().get_collection("ttl_boundary").unwrap();
         let entries = manager.metadata_expiry_entries();
@@ -209,11 +187,7 @@ mod tests {
             .unwrap());
         assert_eq!(runtime.sweep_individual_ttl_tick_at(1024, deadline - 1), 0);
         assert_eq!(runtime.sweep_individual_ttl_tick_at(1024, deadline), 1);
-        let rows = runtime
-            .execute_query("SELECT id FROM ttl_boundary")
-            .unwrap()
-            .result
-            .records;
+        let rows = runtime.exec("SELECT id FROM ttl_boundary").result.records;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(2)));
     }
@@ -230,16 +204,14 @@ mod tests {
                 .execute_query(sql)
                 .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
-        let rows = |sql: &str| runtime.execute_query(sql).unwrap().result.records.len();
+        let rows = |sql: &str| runtime.exec(sql).result.records.len();
         assert_eq!(rows("SELECT * FROM clicks"), 2);
         assert_eq!(rows("SELECT page FROM clicks"), 2);
         assert_eq!(rows("SELECT page FROM clicks WHERE page = 'a'"), 1);
         assert_eq!(rows("SELECT page FROM clicks ORDER BY page"), 2);
         let later = super::current_unix_ms() as u64 + 8 * 86_400_000;
         runtime.sweep_retention_tick_at(64, later);
-        runtime
-            .execute_query("ALTER COLLECTION clicks UNSET RETENTION")
-            .unwrap();
+        runtime.exec("ALTER COLLECTION clicks UNSET RETENTION");
         assert_eq!(rows("SELECT * FROM clicks"), 0);
     }
 

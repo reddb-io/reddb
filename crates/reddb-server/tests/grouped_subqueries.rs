@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 
 const SETUP: &[&str] = &[
     "CREATE TABLE o (o_id INT, note TEXT, n INT)",
@@ -10,7 +10,7 @@ const SETUP: &[&str] = &[
 const COUNTED: &str = "SELECT note, COUNT(*) AS c FROM o GROUP BY note";
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in SETUP {
         rows(&runtime, sql);
     }

@@ -1229,10 +1229,8 @@ mod tests {
             RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
         )
         .expect("runtime");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query("CREATE VECTOR embeddings DIM 64 METRIC cosine")
-            .expect("create vector collection");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec("CREATE VECTOR embeddings DIM 64 METRIC cosine");
 
         const N: usize = 96;
         const DIM: usize = 64;
@@ -1243,10 +1241,9 @@ mod tests {
                 .map(|x| format!("{x:.5}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO embeddings VECTOR (embedding, content) VALUES ([{lit}], 'doc_{idx}')"
-            ))
-            .expect("insert vector");
+            ));
         }
 
         let query_lit = vecs[11]
@@ -1260,7 +1257,7 @@ mod tests {
             format!("VECTOR SEARCH embeddings SIMILAR TO [{query_lit}] MODE APPROXIMATE LIMIT 5");
         let baseline_ids: Vec<String> = {
             let _off = ScopedVectorSq8Override::force(false);
-            let res = rt.execute_query(&exact_sql).expect("baseline exact");
+            let res = rt.exec(&exact_sql);
             res.result
                 .records
                 .iter()
@@ -1270,7 +1267,7 @@ mod tests {
         assert_eq!(baseline_ids.len(), 5);
 
         let before = vector_sq8_stats_snapshot();
-        let r1 = rt.execute_query(&exact_sql).expect("1st exact builds sq8");
+        let r1 = rt.exec(&exact_sql);
         let ids1: Vec<String> = r1
             .result
             .records
@@ -1289,7 +1286,7 @@ mod tests {
                 >= rt.db().vector_sq8_cache_bytes_in_use()
         );
         let pre_hit = vector_sq8_stats_snapshot();
-        let r2 = rt.execute_query(&exact_sql).expect("2nd exact hits sq8");
+        let r2 = rt.exec(&exact_sql);
         let ids2: Vec<String> = r2
             .result
             .records
@@ -1301,18 +1298,17 @@ mod tests {
         assert!(post_hit.hits_total > pre_hit.hits_total);
         assert!(post_hit.candidates_pruned_total > pre_hit.candidates_pruned_total);
         assert!(post_hit.exact_reranks_total > pre_hit.exact_reranks_total);
-        let r_approx = rt.execute_query(&approx_sql).expect("approx sq8 rerank");
+        let r_approx = rt.exec(&approx_sql);
         assert_eq!(r_approx.result.records.len(), 5);
         assert_eq!(
             format!("{:?}", r_approx.result.records[0].get("entity_id")),
             baseline_ids[0]
         );
         let pre_evict = vector_sq8_stats_snapshot().evictions_total;
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO embeddings VECTOR (embedding, content) VALUES ([{query_lit}], 'exact_twin')"
-        ))
-        .expect("insert exact twin");
-        let r3 = rt.execute_query(&exact_sql).expect("post-insert exact");
+        ));
+        let r3 = rt.exec(&exact_sql);
         assert!(
             vector_sq8_stats_snapshot().evictions_total > pre_evict,
             "insert must invalidate stale SQ8 cache entry"
@@ -1328,7 +1324,7 @@ mod tests {
             let _off = ScopedVectorSq8Override::force(false);
             let snap_pre = vector_sq8_stats_snapshot();
             assert!(!snap_pre.enabled);
-            let r_off = rt.execute_query(&exact_sql).expect("rollback exact");
+            let r_off = rt.exec(&exact_sql);
             assert_eq!(r_off.result.records.len(), 5);
             let snap_post = vector_sq8_stats_snapshot();
             assert_eq!(snap_post.builds_total, snap_pre.builds_total);

@@ -1138,7 +1138,7 @@ mod b146_tests {
     #[test]
     fn b146_drop_by_name_targets_only_that_collection() {
         on_large_stack(|| {
-            let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
             let store = runtime.db().store();
             store.create_collection("keep").expect("collection");
             for name in [

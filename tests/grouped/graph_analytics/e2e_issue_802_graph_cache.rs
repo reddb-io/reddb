@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -7,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use support::PersistentDbPath;
 
 fn run_louvain(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, i64> {
-    let result = rt.execute_query(sql).expect("louvain query");
+    let result = rt.exec(sql);
     assert_eq!(
         result.engine, "runtime-graph-tvf",
         "louvain(...) must route through the graph-collection TVF executor"
@@ -128,12 +129,8 @@ fn result_cache_capacity_evicts_and_counts() {
         .set_config_tree("runtime.result_cache.capacity_entries", &reddb::json!(1));
 
     let (_, _, e0) = rt.result_cache_metrics();
-    let _ = rt
-        .execute_query("SELECT * FROM louvain(g)")
-        .expect("louvain query");
-    let _ = rt
-        .execute_query("SELECT * FROM components(g)")
-        .expect("components query");
+    let _ = rt.exec("SELECT * FROM louvain(g)");
+    let _ = rt.exec("SELECT * FROM components(g)");
     let (_, _, e1) = rt.result_cache_metrics();
 
     assert!(

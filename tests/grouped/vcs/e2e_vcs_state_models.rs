@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, MergeInput,
     MergeOpts,
@@ -66,10 +67,8 @@ fn config_native_branches_merge_rollback_and_recovery() {
         let base;
         {
             let rt = RedDBRuntime::with_options(options()).expect("runtime");
-            rt.execute_query("PUT CONFIG items theme = 'old'")
-                .expect("legacy config");
-            rt.execute_query("PUT CONFIG items theme = 'base'")
-                .expect("legacy history");
+            rt.exec("PUT CONFIG items theme = 'old'");
+            rt.exec("PUT CONFIG items theme = 'base'");
             rt.vcs_set_versioned("items", true).expect("versioned");
             base = commit(&rt);
             rt.vcs_branch_create(CreateBranchInput {
@@ -79,19 +78,14 @@ fn config_native_branches_merge_rollback_and_recovery() {
             })
             .expect("fork");
             checkout(&rt, "agent");
-            rt.execute_query("ROTATE CONFIG items theme = 'agent'")
-                .expect("rotate");
+            rt.exec("ROTATE CONFIG items theme = 'agent'");
             assert_eq!(
                 value(&rt, "GET CONFIG items theme", "value"),
                 Value::text("agent")
             );
             commit(&rt);
             assert_eq!(
-                rt.execute_query("HISTORY CONFIG items theme")
-                    .unwrap()
-                    .result
-                    .records
-                    .len(),
+                rt.exec("HISTORY CONFIG items theme").result.records.len(),
                 3
             );
             checkout(&rt, "main");
@@ -100,27 +94,21 @@ fn config_native_branches_merge_rollback_and_recovery() {
                 Value::text("base")
             );
             assert_eq!(
-                rt.execute_query("HISTORY CONFIG items theme")
-                    .unwrap()
-                    .result
-                    .records
-                    .len(),
+                rt.exec("HISTORY CONFIG items theme").result.records.len(),
                 2
             );
-            rt.execute_query("BEGIN").expect("begin");
-            rt.execute_query("PUT CONFIG items theme = 'discard'")
-                .expect("pending write");
+            rt.exec("BEGIN");
+            rt.exec("PUT CONFIG items theme = 'discard'");
             assert_eq!(
                 value(&rt, "GET CONFIG items theme", "value"),
                 Value::text("discard")
             );
-            rt.execute_query("ROLLBACK").expect("rollback");
+            rt.exec("ROLLBACK");
             assert_eq!(
                 value(&rt, "GET CONFIG items theme", "value"),
                 Value::text("base")
             );
-            rt.execute_query("PUT CONFIG items locale = 'pt-BR'")
-                .expect("independent key");
+            rt.exec("PUT CONFIG items locale = 'pt-BR'");
             commit(&rt);
             let merged = rt
                 .vcs_merge(MergeInput {
@@ -139,8 +127,7 @@ fn config_native_branches_merge_rollback_and_recovery() {
                 value(&rt, "GET CONFIG items locale", "value"),
                 Value::text("pt-BR")
             );
-            rt.execute_query("DELETE CONFIG items theme")
-                .expect("delete");
+            rt.exec("DELETE CONFIG items theme");
             assert_eq!(
                 value(&rt, "GET CONFIG items theme", "tombstone"),
                 Value::Boolean(true)
@@ -220,8 +207,7 @@ fn metrics_remote_write_branches_and_queries_recover_history() {
         set_current_connection_id(9101);
         {
             let rt = RedDBRuntime::with_options(options()).expect("runtime");
-            rt.execute_query("CREATE METRICS items RETENTION 1 d DOWNSAMPLE 60s:raw:avg")
-                .expect("metrics");
+            rt.exec("CREATE METRICS items RETENTION 1 d DOWNSAMPLE 60s:raw:avg");
             insert(&rt, 1.0, 1_704_067_200_000);
             rt.vcs_set_versioned("items", true).expect("versioned");
             base = commit(&rt);
@@ -272,11 +258,9 @@ fn metrics_remote_write_branches_and_queries_recover_history() {
             (target, vec![1.0, 3.0]),
             (merged, vec![1.0, 2.0, 3.0]),
         ] {
-            let result = rt
-                .execute_query(&format!(
-                    "SELECT value FROM items AS OF COMMIT '{hash}' ORDER BY value"
-                ))
-                .expect("sample history");
+            let result = rt.exec(&format!(
+                "SELECT value FROM items AS OF COMMIT '{hash}' ORDER BY value"
+            ));
             let values: Vec<_> = result
                 .result
                 .records
@@ -310,7 +294,7 @@ fn independently_created_keys_conflict_instead_of_duplicating_state() {
     ] {
         let rt = RedDBRuntime::in_memory().expect("runtime");
         set_current_connection_id(9101);
-        rt.execute_query(create).expect("create");
+        rt.exec(create);
         rt.vcs_set_versioned("items", true).expect("versioned");
         commit(&rt);
         rt.vcs_branch_create(CreateBranchInput {
@@ -320,10 +304,10 @@ fn independently_created_keys_conflict_instead_of_duplicating_state() {
         })
         .expect("fork");
         checkout(&rt, "agent");
-        rt.execute_query(source_write).expect("source insert");
+        rt.exec(source_write);
         commit(&rt);
         checkout(&rt, "main");
-        rt.execute_query(target_write).expect("target insert");
+        rt.exec(target_write);
         commit(&rt);
         let outcome = rt
             .vcs_merge(MergeInput {
@@ -391,10 +375,9 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
         let (base, source);
         {
             let rt = open();
-            rt.execute_query("CREATE VAULT items").expect("vault");
+            rt.exec("CREATE VAULT items");
             rt.vcs_set_versioned("items", true).expect("versioned");
-            rt.execute_query("VAULT PUT items.token = 'synthetic-base'")
-                .expect("base secret");
+            rt.exec("VAULT PUT items.token = 'synthetic-base'");
             base = commit(&rt);
             rt.vcs_branch_create(CreateBranchInput {
                 connection_id: 9101,
@@ -403,8 +386,7 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
             })
             .expect("fork");
             checkout(&rt, "agent");
-            rt.execute_query("VAULT ROTATE items.token = 'synthetic-agent'")
-                .expect("rotate");
+            rt.exec("VAULT ROTATE items.token = 'synthetic-agent'");
             source = commit(&rt);
             assert_eq!(
                 value(&rt, "VAULT REVEAL items.token", "value"),
@@ -419,16 +401,14 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
                 value(&rt, "VAULT REVEAL items.token", "value"),
                 Value::text("synthetic-base")
             );
-            rt.execute_query("BEGIN").expect("begin");
-            rt.execute_query("VAULT ROTATE items.token = 'synthetic-discard'")
-                .expect("pending rotate");
-            rt.execute_query("ROLLBACK").expect("rollback");
+            rt.exec("BEGIN");
+            rt.exec("VAULT ROTATE items.token = 'synthetic-discard'");
+            rt.exec("ROLLBACK");
             assert_eq!(
                 value(&rt, "VAULT REVEAL items.token", "value"),
                 Value::text("synthetic-base")
             );
-            rt.execute_query("VAULT PUT items.second = 'synthetic-second'")
-                .expect("target secret");
+            rt.exec("VAULT PUT items.second = 'synthetic-second'");
             commit(&rt);
             let diff = rt
                 .vcs_diff(reddb::application::DiffInput {
@@ -458,12 +438,10 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
                 value(&rt, "VAULT REVEAL items.second", "value"),
                 Value::text("synthetic-second")
             );
-            rt.execute_query("BEGIN").expect("begin rotations");
-            rt.execute_query("VAULT ROTATE items.token = 'synthetic-third'")
-                .expect("first staged rotation");
-            rt.execute_query("VAULT ROTATE items.token = 'synthetic-fourth'")
-                .expect("second staged rotation");
-            rt.execute_query("COMMIT").expect("commit rotations");
+            rt.exec("BEGIN");
+            rt.exec("VAULT ROTATE items.token = 'synthetic-third'");
+            rt.exec("VAULT ROTATE items.token = 'synthetic-fourth'");
+            rt.exec("COMMIT");
             commit(&rt);
             assert_eq!(
                 value(&rt, "VAULT REVEAL items.token", "value"),
@@ -498,11 +476,9 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
 fn history_opt_in_refuses_pending_writers() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
     set_current_connection_id(9101);
-    rt.execute_query("CREATE TABLE items (value INT)")
-        .expect("table");
-    rt.execute_query("BEGIN").expect("begin");
-    rt.execute_query("INSERT INTO items (value) VALUES (1)")
-        .expect("pending insert");
+    rt.exec("CREATE TABLE items (value INT)");
+    rt.exec("BEGIN");
+    rt.exec("INSERT INTO items (value) VALUES (1)");
     set_current_connection_id(9102);
     assert!(rt
         .vcs_set_versioned("items", true)
@@ -511,7 +487,7 @@ fn history_opt_in_refuses_pending_writers() {
         .contains("active transactions"));
     assert!(!rt.vcs_is_versioned("items").expect("unchanged setting"));
     set_current_connection_id(9101);
-    rt.execute_query("ROLLBACK").expect("rollback");
+    rt.exec("ROLLBACK");
     rt.vcs_set_versioned("items", true)
         .expect("enable after writer finishes");
     clear_current_connection_id();
@@ -526,8 +502,7 @@ fn merge_reset_and_diff_enforce_tenant_policies() {
     for divergent in [false, true] {
         let rt = RedDBRuntime::in_memory().expect("runtime");
         set_current_connection_id(9101);
-        rt.execute_query("CREATE TABLE items (value INT, tenant_id TEXT) TENANT BY (tenant_id)")
-            .expect("tenant table");
+        rt.exec("CREATE TABLE items (value INT, tenant_id TEXT) TENANT BY (tenant_id)");
         rt.vcs_set_versioned("items", true).expect("versioned");
         let base = commit(&rt);
         rt.vcs_branch_create(CreateBranchInput {
@@ -537,13 +512,11 @@ fn merge_reset_and_diff_enforce_tenant_policies() {
         })
         .expect("fork");
         checkout(&rt, "agent");
-        rt.execute_query("INSERT INTO items (value, tenant_id) VALUES (1, 'globex')")
-            .expect("foreign change");
+        rt.exec("INSERT INTO items (value, tenant_id) VALUES (1, 'globex')");
         let source = commit(&rt);
         checkout(&rt, "main");
         let head = if divergent {
-            rt.execute_query("INSERT INTO items (value, tenant_id) VALUES (2, 'acme')")
-                .expect("local change");
+            rt.exec("INSERT INTO items (value, tenant_id) VALUES (2, 'acme')");
             commit(&rt)
         } else {
             base.clone()

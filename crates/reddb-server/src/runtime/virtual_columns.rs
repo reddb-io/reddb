@@ -691,7 +691,7 @@ mod tests {
     #[test]
     fn wave_4b_virtual_generated_columns_pure_functions_and_alter_add() {
         let rt = RedDBRuntime::in_memory().expect("in_memory");
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE v_orders (\
                 id UUID DEFAULT uuidv7() PRIMARY KEY, \
                 email TEXT NOT NULL, \
@@ -700,8 +700,7 @@ mod tests {
                 total INTEGER GENERATED ALWAYS AS (price * qty) VIRTUAL CHECK (total > 0), \
                 email_domain TEXT GENERATED ALWAYS AS (LOWER(SPLIT_PART(email, '@', 2))) VIRTUAL\
             )",
-        )
-        .expect("create table with virtual generated columns and uuidv7 default");
+        );
         assert!(rt
             .execute_query("CREATE INDEX idx_v_total ON v_orders (total)")
             .is_err());
@@ -709,14 +708,8 @@ mod tests {
             .execute_query("INSERT INTO v_orders (email, price, qty) VALUES ('a@RedDB.IO', 10, 0)")
             .is_err());
 
-        rt.execute_query(
-            "INSERT INTO v_orders (email, price, qty) VALUES ('Alice@RedDB.IO', 25, 4)",
-        )
-        .expect("insert valid row 1");
-        rt.execute_query(
-            "INSERT INTO v_orders (email, price, qty) VALUES ('Bob@Stone.COM', 15, 2)",
-        )
-        .expect("insert valid row 2");
+        rt.exec("INSERT INTO v_orders (email, price, qty) VALUES ('Alice@RedDB.IO', 25, 4)");
+        rt.exec("INSERT INTO v_orders (email, price, qty) VALUES ('Bob@Stone.COM', 15, 2)");
         let mgr = rt
             .db()
             .store()
@@ -733,9 +726,7 @@ mod tests {
                 "VIRTUAL generated columns must NOT be stored on disk/WAL: {fields:?}"
             );
         }
-        let all = rt
-            .execute_query("SELECT * FROM v_orders ORDER BY total DESC")
-            .expect("select * order by virtual");
+        let all = rt.exec("SELECT * FROM v_orders ORDER BY total DESC");
         assert_eq!(all.result.records.len(), 2);
         assert_eq!(
             all.result.records[0].get("total"),
@@ -767,21 +758,16 @@ mod tests {
             id1 > id0,
             "second row's UUIDv7 must sort after first row's UUIDv7"
         );
-        let filtered = rt
-            .execute_query("SELECT email_domain, total FROM v_orders WHERE total >= 50")
-            .expect("where virtual");
+        let filtered = rt.exec("SELECT email_domain, total FROM v_orders WHERE total >= 50");
         assert_eq!(filtered.result.records.len(), 1);
         assert_eq!(
             filtered.result.records[0].get("email_domain"),
             Some(&Value::text("reddb.io"))
         );
-        rt.execute_query(
+        rt.exec(
             "ALTER TABLE v_orders ADD COLUMN taxed_total INTEGER GENERATED ALWAYS AS (total + 5) VIRTUAL",
-        )
-        .expect("instant ALTER ADD VIRTUAL column");
-        let after_alter = rt
-            .execute_query("SELECT taxed_total FROM v_orders ORDER BY taxed_total DESC")
-            .expect("select newly added nested virtual column");
+        );
+        let after_alter = rt.exec("SELECT taxed_total FROM v_orders ORDER BY taxed_total DESC");
         assert_eq!(after_alter.result.records.len(), 2);
         assert_eq!(
             after_alter.result.records[0].get("taxed_total"),
@@ -792,10 +778,9 @@ mod tests {
             Some(&Value::Integer(35))
         );
         let ret = rt
-            .execute_query(
+            .exec(
                 "INSERT INTO v_orders (email, price, qty) VALUES ('Carol@Dev.ORG', 40, 3) RETURNING id, total, email_domain",
-            )
-            .expect("insert returning virtual columns");
+            );
         assert_eq!(ret.result.records.len(), 1);
         assert!(matches!(
             ret.result.records[0].get("id"),
@@ -809,12 +794,8 @@ mod tests {
             ret.result.records[0].get("email_domain"),
             Some(&Value::text("dev.org"))
         );
-        let u1 = rt
-            .execute_query("SELECT uuidv7() AS id")
-            .expect("select uuidv7 1");
-        let u2 = rt
-            .execute_query("SELECT uuidv7() AS id")
-            .expect("select uuidv7 2");
+        let u1 = rt.exec("SELECT uuidv7() AS id");
+        let u2 = rt.exec("SELECT uuidv7() AS id");
         let b1 = match u1.result.records[0].get("id") {
             Some(Value::Uuid(b)) => *b,
             other => panic!("expected Value::Uuid, got {other:?}"),
@@ -828,11 +809,8 @@ mod tests {
             b2 > b1,
             "repeated SELECT uuidv7() must never be result-cached and must stay monotonic"
         );
-        let analyzed = rt
-            .execute_query(
-                "EXPLAIN ANALYZE SELECT email_domain, total FROM v_orders WHERE total >= 50",
-            )
-            .expect("explain analyze general select");
+        let analyzed =
+            rt.exec("EXPLAIN ANALYZE SELECT email_domain, total FROM v_orders WHERE total >= 50");
         assert!(!analyzed.result.records.is_empty());
         assert_eq!(
             analyzed.result.records[0].get("actual_rows"),

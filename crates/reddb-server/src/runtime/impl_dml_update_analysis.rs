@@ -388,23 +388,18 @@ mod tests {
             RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024),
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE counters (id INTEGER, n INTEGER)")
-            .expect("table");
+        runtime.exec("CREATE TABLE counters (id INTEGER, n INTEGER)");
         let values: Vec<_> = (0..rows).map(|id| format!("({id}, 0)")).collect();
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO counters (id, n) VALUES {}",
-                values.join(",")
-            ))
-            .expect("rows");
+        runtime.exec(&format!(
+            "INSERT INTO counters (id, n) VALUES {}",
+            values.join(",")
+        ));
         runtime
     }
 
     fn values(runtime: &RedDBRuntime) -> Vec<i64> {
         runtime
-            .execute_query("SELECT n FROM counters ORDER BY id")
-            .expect("read")
+            .exec("SELECT n FROM counters ORDER BY id")
             .result
             .records
             .iter()
@@ -420,9 +415,7 @@ mod tests {
         let runtime = counters(400);
         for round in 1..=2 {
             let before = PRE_IMAGE_SNAPSHOTS.with(std::cell::Cell::get);
-            let update = runtime
-                .execute_query("UPDATE counters SET n = n + 1")
-                .expect("update");
+            let update = runtime.exec("UPDATE counters SET n = n + 1");
             assert_eq!(update.affected_rows, 400);
             assert_eq!(
                 PRE_IMAGE_SNAPSHOTS.with(std::cell::Cell::get) - before,
@@ -456,7 +449,7 @@ mod tests {
             .map(|id| if id < 25 { 11_101 } else { 11_001 })
             .collect();
         assert_eq!(values(&runtime), expected);
-        runtime.execute_query("COMMIT").expect("commit");
+        runtime.exec("COMMIT");
         clear_current_connection_id();
         assert_eq!(values(&runtime), expected);
     }
@@ -534,14 +527,13 @@ mod tests {
         let peer = runtime.clone();
         let writer = std::thread::spawn(move || {
             set_current_connection_id(875_300);
-            peer.execute_query("BEGIN").expect("begin");
-            peer.execute_query("UPDATE counters SET n = 7 WHERE id = 11")
-                .expect("peer update");
+            peer.exec("BEGIN");
+            peer.exec("UPDATE counters SET n = 7 WHERE id = 11");
             written.send(()).expect("written");
             wait_commit
                 .recv_timeout(Duration::from_secs(60))
                 .expect("the statement reached its rows");
-            peer.execute_query("COMMIT").expect("commit");
+            peer.exec("COMMIT");
             clear_current_connection_id();
             committed.send(()).expect("committed");
         });
@@ -564,9 +556,7 @@ mod tests {
                     }
                 }
             })));
-        let update = runtime
-            .execute_query("UPDATE counters SET n = n + 1")
-            .expect("update");
+        let update = runtime.exec("UPDATE counters SET n = n + 1");
         runtime.index_store_ref().set_mutation_test_hook(None);
         writer.join().expect("writer");
         assert_eq!(update.affected_rows, 20);

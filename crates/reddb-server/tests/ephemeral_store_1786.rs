@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::fs;
 use std::path::Path;
 
@@ -32,26 +35,16 @@ fn csv_materializes_as_row_table_addressable_by_stem_and_alias() {
     assert_eq!(table.collection, "people");
     assert_eq!(table.alias, POSITIONAL_ALIAS);
     assert_eq!(table.rows_imported, 2);
-    let by_stem = rt
-        .execute_query("SELECT * FROM people")
-        .expect("select by stem");
+    let by_stem = rt.exec("SELECT * FROM people");
     assert_eq!(by_stem.result.records.len(), 2);
-    let by_alias = rt
-        .execute_query("SELECT * FROM t")
-        .expect("select by alias");
+    let by_alias = rt.exec("SELECT * FROM t");
     assert_eq!(by_alias.result.records.len(), 2);
-    let filtered_stem = rt
-        .execute_query("SELECT name FROM people WHERE age > 26")
-        .expect("numeric filter by stem");
+    let filtered_stem = rt.exec("SELECT name FROM people WHERE age > 26");
     assert_eq!(filtered_stem.result.records.len(), 1);
 
-    let filtered_alias = rt
-        .execute_query("SELECT name FROM t WHERE age > 26")
-        .expect("numeric filter by alias");
+    let filtered_alias = rt.exec("SELECT name FROM t WHERE age > 26");
     assert_eq!(filtered_alias.result.records.len(), 1);
-    let count_alias = rt
-        .execute_query("SELECT count(*) AS n FROM t")
-        .expect("aggregate by alias");
+    let count_alias = rt.exec("SELECT count(*) AS n FROM t");
     assert_eq!(count_alias.result.records.len(), 1);
 }
 
@@ -65,9 +58,7 @@ fn tsv_materializes_with_tab_delimiter() {
     assert_eq!(table.collection, "places");
     assert_eq!(table.rows_imported, 2);
 
-    let rows = rt
-        .execute_query("SELECT city FROM t WHERE city = 'Porto'")
-        .expect("query tsv");
+    let rows = rt.exec("SELECT city FROM t WHERE city = 'Porto'");
     assert_eq!(rows.result.records.len(), 1);
 }
 
@@ -87,19 +78,13 @@ fn ndjson_materializes_as_document_collection() {
     assert_eq!(table.collection, "events");
     assert_eq!(table.alias, POSITIONAL_ALIAS);
     assert_eq!(table.rows_imported, 2);
-    let by_stem = rt
-        .execute_query("SELECT name FROM events WHERE UserId = 8")
-        .expect("query ndjson by exact body key");
+    let by_stem = rt.exec("SELECT name FROM events WHERE UserId = 8");
     assert_eq!(by_stem.result.records.len(), 1);
 
-    let by_alias = rt
-        .execute_query("SELECT name FROM t WHERE event_type = 'login'")
-        .expect("query ndjson by alias");
+    let by_alias = rt.exec("SELECT name FROM t WHERE event_type = 'login'");
     assert_eq!(by_alias.result.records.len(), 1);
 
-    let wrong_case = rt
-        .execute_query("SELECT name FROM events WHERE userid = 8")
-        .expect("query ndjson wrong case");
+    let wrong_case = rt.exec("SELECT name FROM events WHERE userid = 8");
     assert_eq!(
         wrong_case.result.records.len(),
         0,
@@ -124,14 +109,10 @@ fn json_array_materializes_as_document_collection() {
     assert_eq!(table.collection, "products");
     assert_eq!(table.rows_imported, 2);
 
-    let rows = rt
-        .execute_query("SELECT sku FROM products WHERE qty > 5")
-        .expect("query json array documents");
+    let rows = rt.exec("SELECT sku FROM products WHERE qty > 5");
     assert_eq!(rows.result.records.len(), 1);
 
-    let alias_rows = rt
-        .execute_query("SELECT sku FROM t WHERE qty = 3")
-        .expect("query json array alias");
+    let alias_rows = rt.exec("SELECT sku FROM t WHERE qty = 3");
     assert_eq!(alias_rows.result.records.len(), 1);
 }
 
@@ -143,9 +124,7 @@ fn file_stem_is_sanitized_into_a_collection_name() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let table = rt.materialize_data_file(&path).expect("materialize");
     assert_eq!(table.collection, "vendas_2026_v2");
-    let rows = rt
-        .execute_query("SELECT * FROM vendas_2026_v2")
-        .expect("query sanitized name");
+    let rows = rt.exec("SELECT * FROM vendas_2026_v2");
     assert_eq!(rows.result.records.len(), 1);
 }
 

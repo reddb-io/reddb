@@ -2293,10 +2293,8 @@ pub(crate) mod tests {
                     );
                 }
                 "auto-embed" => {
-                    runtime.execute_query("INSERT INTO gateway_batch (body) VALUES ('hi') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Gateway/Embedding'").expect("auto embed");
-                    let rows = runtime
-                        .execute_query("SELECT * FROM gateway_batch")
-                        .expect("rows");
+                    runtime.exec("INSERT INTO gateway_batch (body) VALUES ('hi') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Gateway/Embedding'");
+                    let rows = runtime.exec("SELECT * FROM gateway_batch");
                     assert_eq!(
                         rows.result.records.len(),
                         2,
@@ -2316,9 +2314,7 @@ pub(crate) mod tests {
                     ] {
                         runtime.execute_query(sql).expect(sql);
                     }
-                    let rows = runtime
-                        .execute_query("SELECT e FROM gateway_vector")
-                        .expect("rows");
+                    let rows = runtime.exec("SELECT e FROM gateway_vector");
                     assert_eq!(
                         rows.result.records[0].get("e"),
                         Some(&reddb_types::Value::Vector(vec![0.1, 0.2]))
@@ -2558,16 +2554,12 @@ pub(crate) mod tests {
     #[test]
     fn auto_embed_missing_gateway_connection_fails_before_row_write() {
         let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE gateway_docs (id INT, body TEXT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE gateway_docs (id INT, body TEXT)");
         let error = runtime.execute_query(
             "INSERT INTO gateway_docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Gateway/Embedding'",
         ).expect_err("missing connection");
         assert!(error.to_string().contains("endpoint"), "{error}");
-        let result = runtime
-            .execute_query("SELECT * FROM gateway_docs")
-            .expect("rows");
+        let result = runtime.exec("SELECT * FROM gateway_docs");
         assert!(
             result.result.records.is_empty(),
             "invalid connection must leave no rows"
@@ -2640,11 +2632,9 @@ pub(crate) mod tests {
         let (base, count) = spawn_counting_embeddings();
         std::env::set_var("REDDB_VENICE_API_KEY", "synthetic");
         let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query(&format!(
-                "SET CONFIG ai.providers.venice.base_url = '{base}'"
-            ))
-            .expect("base url");
+        runtime.exec(&format!(
+            "SET CONFIG ai.providers.venice.base_url = '{base}'"
+        ));
         (runtime, count)
     }
 
@@ -2727,19 +2717,13 @@ pub(crate) mod tests {
     fn embed_in_where_works_on_a_table_that_is_scanned_in_parallel() {
         use crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
         let (runtime, count) = runtime_with_counting_embeddings();
-        runtime
-            .execute_query("CREATE TABLE many (id INT, body TEXT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE many (id INT, body TEXT)");
         let rows = (1..=2 * MIN_PARALLEL_ROWS)
             .map(|id| format!("({id}, '{}')", if id == 1 { "hello" } else { "" }))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!("INSERT INTO many (id, body) VALUES {rows}"))
-            .expect("rows");
-        let found = runtime
-            .execute_query("SELECT id FROM many WHERE EMBED(body, 'venice') IS NOT NULL")
-            .expect("select");
+        runtime.exec(&format!("INSERT INTO many (id, body) VALUES {rows}"));
+        let found = runtime.exec("SELECT id FROM many WHERE EMBED(body, 'venice') IS NOT NULL");
         assert_eq!(found.result.records.len(), 1);
         assert_eq!(
             found.result.records[0].get("id"),
@@ -2812,14 +2796,12 @@ pub(crate) mod tests {
                 .count()
         };
         let (before, audited_before) = (requests(), audited());
-        runtime.execute_query(refresh).expect("allowed owner");
+        runtime.exec(refresh);
         assert!(requests() >= before + 3, "EMBED runs for every row");
         assert_eq!(audited(), audited_before + 1, "one entry per statement");
 
         policy("writer", &format!("{ALL},{NO_VENICE}"));
-        runtime
-            .execute_query("INSERT INTO notes (id, body) VALUES (4, 'later')")
-            .expect("insert");
+        runtime.exec("INSERT INTO notes (id, body) VALUES (4, 'later')");
         let before = requests();
         for (by, result) in [
             ("scheduler", runtime.execute_query(refresh)),

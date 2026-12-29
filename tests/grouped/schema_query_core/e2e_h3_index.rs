@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -9,9 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 fn show_index(rt: &RedDBRuntime, table: &str, name: &str) -> Option<(String, u64)> {
-    let res = rt
-        .execute_query("SELECT name, table, kind, entries_indexed FROM red.show_indexes")
-        .expect("red.show_indexes must be queryable");
+    let res = rt.exec("SELECT name, table, kind, entries_indexed FROM red.show_indexes");
     res.result.records.iter().find_map(|r| {
         let r_name = match r.get("name") {
             Some(Value::Text(t)) => t.to_string(),
@@ -38,9 +37,7 @@ fn show_index(rt: &RedDBRuntime, table: &str, name: &str) -> Option<(String, u64
 }
 
 fn show_index_kinds(rt: &RedDBRuntime) -> Vec<String> {
-    let res = rt
-        .execute_query("SELECT kind FROM red.show_indexes")
-        .expect("red.show_indexes must be queryable");
+    let res = rt.exec("SELECT kind FROM red.show_indexes");
     res.result
         .records
         .iter()
@@ -52,17 +49,15 @@ fn show_index_kinds(rt: &RedDBRuntime) -> Vec<String> {
 }
 
 fn seed_places(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE TABLE places (id INT, loc GEOPOINT)")
-        .unwrap();
+    rt.exec("CREATE TABLE places (id INT, loc GEOPOINT)");
     for (id, loc) in [
         (1, "48.8566,2.3522"),
         (2, "-23.550520,-46.633308"),
         (3, "51.5074,-0.1278"),
     ] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO places (id, loc) VALUES ({id}, '{loc}')"
-        ))
-        .unwrap();
+        ));
     }
 }
 
@@ -100,10 +95,9 @@ fn insert_legacy_index_descriptor(rt: &RedDBRuntime, name: &str, method: &str) {
 
 #[test]
 fn h3_index_builds_and_surfaces_in_introspection() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_places(&rt);
-    rt.execute_query("CREATE INDEX idx_loc ON places (loc) USING H3")
-        .unwrap();
+    rt.exec("CREATE INDEX idx_loc ON places (loc) USING H3");
     let (kind, entries) =
         show_index(&rt, "places", "idx_loc").expect("idx_loc must appear in red.show_indexes");
     assert_eq!(kind, "H3", "index kind must render as H3");
@@ -117,10 +111,9 @@ fn h3_index_builds_and_surfaces_in_introspection() {
 
 #[test]
 fn h3_index_accepts_explicit_resolution() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_places(&rt);
-    rt.execute_query("CREATE INDEX idx_loc12 ON places (loc) USING H3 (12)")
-        .unwrap();
+    rt.exec("CREATE INDEX idx_loc12 ON places (loc) USING H3 (12)");
     let (kind, entries) =
         show_index(&rt, "places", "idx_loc12").expect("idx_loc12 must appear in introspection");
     assert_eq!(kind, "H3");
@@ -129,16 +122,13 @@ fn h3_index_accepts_explicit_resolution() {
 
 #[test]
 fn h3_index_write_path_is_single_btree_key_update() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_places(&rt);
-    rt.execute_query("CREATE INDEX idx_loc ON places (loc) USING H3")
-        .unwrap();
-    rt.execute_query("INSERT INTO places (id, loc) VALUES (4, '40.7128,-74.0060')")
-        .unwrap();
+    rt.exec("CREATE INDEX idx_loc ON places (loc) USING H3");
+    rt.exec("INSERT INTO places (id, loc) VALUES (4, '40.7128,-74.0060')");
     let (_, after_insert) = show_index(&rt, "places", "idx_loc").unwrap();
     assert_eq!(after_insert, 4, "insert must add exactly one B-tree key");
-    rt.execute_query("UPDATE places SET loc = '35.6895,139.6917' WHERE id = 1")
-        .unwrap();
+    rt.exec("UPDATE places SET loc = '35.6895,139.6917' WHERE id = 1");
     let (_, after_update) = show_index(&rt, "places", "idx_loc").unwrap();
     assert_eq!(
         after_update, 4,
@@ -158,15 +148,14 @@ fn h3_index_survives_restart_rebuilt_from_catalog() {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
         seed_places(&rt);
-        rt.execute_query("CREATE INDEX idx_loc ON places (loc) USING H3 (10)")
-            .unwrap();
+        rt.exec("CREATE INDEX idx_loc ON places (loc) USING H3 (10)");
         let (kind, entries) = show_index(&rt, "places", "idx_loc").unwrap();
         assert_eq!(kind, "H3");
         assert_eq!(entries, 3, "pre-restart sanity");
     }
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
 
-    let total = rt.execute_query("SELECT * FROM places").unwrap();
+    let total = rt.exec("SELECT * FROM places");
     assert_eq!(
         total.result.records.len(),
         3,
@@ -201,20 +190,18 @@ const GEO_CORPUS: &[(i64, &str)] = &[
 ];
 
 fn seed_geo_corpus(table: &str) -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query(&format!("CREATE TABLE {table} (id INT, loc GEOPOINT)"))
-        .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec(&format!("CREATE TABLE {table} (id INT, loc GEOPOINT)"));
     for (id, loc) in GEO_CORPUS {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO {table} (id, loc) VALUES ({id}, '{loc}')"
-        ))
-        .unwrap();
+        ));
     }
     rt
 }
 
 fn spatial_rows(rt: &RedDBRuntime, query: &str) -> Vec<(u64, u64)> {
-    let res = rt.execute_query(query).expect("spatial query must execute");
+    let res = rt.exec(query);
     res.result
         .records
         .iter()
@@ -247,9 +234,7 @@ fn float_field(record: &reddb::storage::query::UnifiedRecord, field: &str) -> f6
 }
 
 fn geo_distance_select_signature(rt: &RedDBRuntime, query: &str) -> Vec<(i64, u64)> {
-    let res = rt
-        .execute_query(query)
-        .expect("geo distance SELECT executes");
+    let res = rt.exec(query);
     res.result
         .records
         .iter()
@@ -265,8 +250,7 @@ fn geo_distance_select_signature(rt: &RedDBRuntime, query: &str) -> Vec<(i64, u6
 }
 
 fn explain_ops(rt: &RedDBRuntime, query: &str) -> Vec<String> {
-    rt.execute_query(query)
-        .expect("EXPLAIN executes")
+    rt.exec(query)
         .result
         .records
         .iter()
@@ -309,7 +293,7 @@ fn spatial_entity_ids(rt: &RedDBRuntime, query: &str) -> Vec<u64> {
 fn assert_h3_parity(create_index: &str, queries: &[String]) {
     let rt = seed_geo_corpus("places");
     let baseline: Vec<Vec<(u64, u64)>> = queries.iter().map(|q| spatial_rows(&rt, q)).collect();
-    rt.execute_query(create_index).unwrap();
+    rt.exec(create_index);
     for (q, expected) in queries.iter().zip(&baseline) {
         assert_eq!(
             &spatial_rows(&rt, q),
@@ -320,9 +304,8 @@ fn assert_h3_parity(create_index: &str, queries: &[String]) {
 }
 
 fn seed_document_geo_corpus(collection: &str) -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query(&format!("CREATE DOCUMENT {collection}"))
-        .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec(&format!("CREATE DOCUMENT {collection}"));
     for (id, loc) in GEO_CORPUS {
         let (lat, lon) = loc
             .split_once(',')
@@ -332,19 +315,17 @@ fn seed_document_geo_corpus(collection: &str) -> RedDBRuntime {
         } else {
             format!(r#"{{"lat":{lat},"lon":{lon}}}"#)
         };
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             r#"INSERT INTO {collection} DOCUMENT VALUES
                ({{"id":{id},"gpsLocation":{gps_location}}})"#
-        ))
-        .unwrap();
+        ));
     }
     rt
 }
 
 fn seed_geofence_rows() -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE TABLE couriers (id INT, loc GEOPOINT)")
-        .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE TABLE couriers (id INT, loc GEOPOINT)");
     for (id, loc) in [
         (1, "38.75,-77.15"),
         (2, "38.70,-77.20"),
@@ -355,10 +336,9 @@ fn seed_geofence_rows() -> RedDBRuntime {
         (7, "38.75,-77.04"),
         (8, "39.00,-77.15"),
     ] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO couriers (id, loc) VALUES ({id}, '{loc}')"
-        ))
-        .unwrap();
+        ));
     }
     rt
 }
@@ -366,7 +346,7 @@ fn seed_geofence_rows() -> RedDBRuntime {
 fn assert_h3_document_parity(create_index: &str, queries: &[String]) {
     let rt = seed_document_geo_corpus("events");
     let baseline: Vec<Vec<(u64, u64)>> = queries.iter().map(|q| spatial_rows(&rt, q)).collect();
-    rt.execute_query(create_index).unwrap();
+    rt.exec(create_index);
     for (q, expected) in queries.iter().zip(&baseline) {
         assert_eq!(
             &spatial_rows(&rt, q),
@@ -379,7 +359,7 @@ fn assert_h3_document_parity(create_index: &str, queries: &[String]) {
 fn assert_polygon_parity(create_index: &str, queries: &[String]) {
     let rt = seed_geofence_rows();
     let baseline: Vec<Vec<u64>> = queries.iter().map(|q| spatial_entity_ids(&rt, q)).collect();
-    rt.execute_query(create_index).unwrap();
+    rt.exec(create_index);
     for (q, expected) in queries.iter().zip(&baseline) {
         assert_eq!(
             &spatial_entity_ids(&rt, q),
@@ -394,7 +374,7 @@ fn assert_h3_geo_distance_select_parity(rt: &RedDBRuntime, create_index: &str, q
         .iter()
         .map(|q| geo_distance_select_signature(rt, q))
         .collect();
-    rt.execute_query(create_index).unwrap();
+    rt.exec(create_index);
     for (q, expected) in queries.iter().zip(&baseline) {
         assert_eq!(
             &geo_distance_select_signature(rt, q),
@@ -406,12 +386,9 @@ fn assert_h3_geo_distance_select_parity(rt: &RedDBRuntime, create_index: &str, q
 
 #[test]
 fn spatial_full_scan_reads_document_body_column() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
-        r#"INSERT INTO events DOCUMENT VALUES ({"gpsLocation":{"lat":38.76,"lon":-77.15}})"#,
-    )
-    .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(r#"INSERT INTO events DOCUMENT VALUES ({"gpsLocation":{"lat":38.76,"lon":-77.15}})"#);
 
     let radius = spatial_rows(
         &rt,
@@ -456,12 +433,11 @@ fn spatial_full_scan_reads_document_body_column() {
 
 #[test]
 fn spatial_reads_document_body_with_the_reported_literals() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES ({"gpsLocation":{"lat":38.76000000,"lon":-77.15000000}})"#,
-    )
-    .unwrap();
+    );
 
     let radius = spatial_rows(
         &rt,
@@ -481,42 +457,36 @@ fn spatial_reads_document_body_with_the_reported_literals() {
 
 #[test]
 fn h3_cell_projects_and_groups_row_geopoints() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE TABLE events (id INT, gpsLocation GEOPOINT, event_kind TEXT)")
-        .unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE TABLE events (id INT, gpsLocation GEOPOINT, event_kind TEXT)");
+    rt.exec(
         "INSERT INTO events (id, gpsLocation, event_kind) VALUES \
          (1, '38.760000,-77.150000', 'seen'), \
          (2, '38.760100,-77.150100', 'seen'), \
          (3, '40.712800,-74.006000', 'seen'), \
          (4, NULL, 'seen')",
-    )
-    .unwrap();
+    );
 
     let expected_dc_cell = reddb::geo::h3::lat_lng_to_cell(38.76, -77.15, 7);
     let expected_ny_cell = reddb::geo::h3::lat_lng_to_cell(40.7128, -74.006, 7);
 
-    let projected = rt
-        .execute_query(
-            "SELECT H3_CELL(gpsLocation, 7) AS cell \
+    let projected = rt.exec(
+        "SELECT H3_CELL(gpsLocation, 7) AS cell \
              FROM events WHERE id = 1",
-        )
-        .expect("H3_CELL should project over row GEOPOINT");
+    );
     assert_eq!(projected.result.records.len(), 1);
     assert_eq!(
         uint_field(&projected.result.records[0], "cell"),
         expected_dc_cell
     );
 
-    let heatmap = rt
-        .execute_query(
-            "SELECT H3_CELL(gpsLocation, 7) AS cell, COUNT(*) AS events \
+    let heatmap = rt.exec(
+        "SELECT H3_CELL(gpsLocation, 7) AS cell, COUNT(*) AS events \
              FROM events \
              GROUP BY cell \
              ORDER BY events DESC \
              LIMIT 50",
-        )
-        .expect("issue heatmap query should run as written over rows");
+    );
     let rows = heatmap
         .result
         .records
@@ -532,30 +502,27 @@ fn h3_cell_projects_and_groups_row_geopoints() {
 
 #[test]
 fn h3_cell_groups_document_body_and_dotted_path_values() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES
         ({"id":1,"gpsLocation":{"lat":38.76,"lon":-77.15},"location":{"gps":{"lat":38.76,"lon":-77.15}}}),
         ({"id":2,"gpsLocation":{"lat":38.7601,"lon":-77.1501},"location":{"gps":{"lat":38.7601,"lon":-77.1501}}}),
         ({"id":3,"gpsLocation":{"lat":40.7128,"lon":-74.0060},"location":{"gps":{"lat":40.7128,"lon":-74.0060}}}),
         ({"id":4,"gpsLocation":"not-geo","location":{"gps":"not-geo"}}),
         ({"id":5})"#,
-    )
-    .unwrap();
+    );
 
     let expected_dc_cell = reddb::geo::h3::lat_lng_to_cell(38.76, -77.15, 7);
     let expected_ny_cell = reddb::geo::h3::lat_lng_to_cell(40.7128, -74.006, 7);
 
-    let bare = rt
-        .execute_query(
-            "SELECT H3_CELL(gpsLocation, 7) AS cell, COUNT(*) AS events \
+    let bare = rt.exec(
+        "SELECT H3_CELL(gpsLocation, 7) AS cell, COUNT(*) AS events \
              FROM events \
              GROUP BY cell \
              ORDER BY events DESC \
              LIMIT 50",
-        )
-        .expect("issue heatmap query should run as written over documents");
+    );
     let bare_rows = bare
         .result
         .records
@@ -567,15 +534,13 @@ fn h3_cell_groups_document_body_and_dotted_path_values() {
         vec![(expected_dc_cell, 2), (expected_ny_cell, 1)]
     );
 
-    let dotted = rt
-        .execute_query(
-            "SELECT H3_CELL(body.location.gps, 7) AS cell, COUNT(*) AS events \
+    let dotted = rt.exec(
+        "SELECT H3_CELL(body.location.gps, 7) AS cell, COUNT(*) AS events \
              FROM events \
              GROUP BY cell \
              ORDER BY events DESC \
              LIMIT 50",
-        )
-        .expect("H3_CELL should resolve dotted document body paths");
+    );
     let dotted_rows = dotted
         .result
         .records
@@ -587,31 +552,27 @@ fn h3_cell_groups_document_body_and_dotted_path_values() {
 
 #[test]
 fn h3_parent_rolls_child_cells_up_to_documented_parent() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE TABLE events (id INT, gpsLocation GEOPOINT)")
-        .unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE TABLE events (id INT, gpsLocation GEOPOINT)");
+    rt.exec(
         "INSERT INTO events (id, gpsLocation) VALUES \
          (1, '38.760000,-77.150000'), \
          (2, '38.760100,-77.150100'), \
          (3, '38.761000,-77.151000'), \
          (4, '40.712800,-74.006000')",
-    )
-    .unwrap();
+    );
 
     let expected_dc_region =
         reddb::geo::h3::cell_to_parent(reddb::geo::h3::lat_lng_to_cell(38.76, -77.15, 9), 4);
     let expected_ny_region =
         reddb::geo::h3::cell_to_parent(reddb::geo::h3::lat_lng_to_cell(40.7128, -74.006, 9), 4);
 
-    let rollup = rt
-        .execute_query(
-            "SELECT H3_PARENT(H3_CELL(gpsLocation, 9), 4) AS region, COUNT(*) AS events \
+    let rollup = rt.exec(
+        "SELECT H3_PARENT(H3_CELL(gpsLocation, 9), 4) AS region, COUNT(*) AS events \
              FROM events \
              GROUP BY region \
              ORDER BY events DESC",
-        )
-        .expect("issue rollup query should run as written");
+    );
     let rows = rollup
         .result
         .records
@@ -620,14 +581,12 @@ fn h3_parent_rolls_child_cells_up_to_documented_parent() {
         .collect::<Vec<_>>();
     assert_eq!(rows, vec![(expected_dc_region, 3), (expected_ny_region, 1)]);
 
-    let fine = rt
-        .execute_query(
-            "SELECT H3_CELL(gpsLocation, 9) AS cell, COUNT(*) AS events \
+    let fine = rt.exec(
+        "SELECT H3_CELL(gpsLocation, 9) AS cell, COUNT(*) AS events \
              FROM events \
              GROUP BY cell \
              ORDER BY events DESC",
-        )
-        .expect("child-cell heatmap should execute");
+    );
     let dc_child_total = fine
         .result
         .records
@@ -644,11 +603,9 @@ fn h3_parent_rolls_child_cells_up_to_documented_parent() {
 
 #[test]
 fn h3_cell_and_parent_reject_invalid_resolutions() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE TABLE events (id INT, gpsLocation GEOPOINT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO events (id, gpsLocation) VALUES (1, '38.76,-77.15')")
-        .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE TABLE events (id INT, gpsLocation GEOPOINT)");
+    rt.exec("INSERT INTO events (id, gpsLocation) VALUES (1, '38.76,-77.15')");
 
     for query in [
         "SELECT H3_CELL(gpsLocation, -1) AS cell, COUNT(*) AS events FROM events GROUP BY cell",
@@ -666,31 +623,25 @@ fn h3_cell_and_parent_reject_invalid_resolutions() {
 
 #[test]
 fn geo_distance_predicate_projects_and_orders_row_geopoint() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query(
-        "CREATE TABLE events (id INT, name TEXT, event_kind TEXT, gpsLocation GEOPOINT)",
-    )
-    .unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE TABLE events (id INT, name TEXT, event_kind TEXT, gpsLocation GEOPOINT)");
+    rt.exec(
         "INSERT INTO events (id, name, event_kind, gpsLocation) VALUES \
          (1, 'centre', 'signup', '38.760000,-77.150000'), \
          (2, 'near', 'signup', '38.770000,-77.150000'), \
          (3, 'wrong-kind', 'purchase', '38.760000,-77.150000'), \
          (4, 'far', 'signup', '39.200000,-77.150000'), \
          (5, 'missing', 'signup', NULL)",
-    )
-    .unwrap();
+    );
 
-    let res = rt
-        .execute_query(
-            "SELECT name, GEO_DISTANCE(gpsLocation, 38.76, -77.15) AS dist \
+    let res = rt.exec(
+        "SELECT name, GEO_DISTANCE(gpsLocation, 38.76, -77.15) AS dist \
              FROM events \
              WHERE GEO_DISTANCE(gpsLocation, 38.76, -77.15) < 10.0 \
                AND event_kind = 'signup' \
              ORDER BY dist \
              LIMIT 2",
-        )
-        .expect("GEO_DISTANCE predicate query over row GEOPOINT should execute");
+    );
 
     assert_eq!(res.result.records.len(), 2);
     assert_eq!(text_field(&res.result.records[0], "name"), "centre");
@@ -736,9 +687,7 @@ fn h3_accelerates_geo_distance_row_predicate_with_parity_and_explain() {
     );
 
     let indexed = seed_geo_corpus("places");
-    indexed
-        .execute_query("CREATE INDEX idx_loc ON places (loc) USING H3")
-        .unwrap();
+    indexed.exec("CREATE INDEX idx_loc ON places (loc) USING H3");
     let indexed_ops = explain_ops(
         &indexed,
         "EXPLAIN SELECT id FROM places \
@@ -752,9 +701,9 @@ fn h3_accelerates_geo_distance_row_predicate_with_parity_and_explain() {
 
 #[test]
 fn geo_distance_predicate_resolves_document_body_and_dotted_path() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT doc_events").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT doc_events");
+    rt.exec(
         r#"INSERT INTO doc_events DOCUMENT VALUES
         ({"name":"centre","category":"signup","gpsLocation":{"lat":38.76,"lon":-77.15},"location":{"gps":{"lat":38.76,"lon":-77.15}}}),
         ({"name":"near","category":"signup","gpsLocation":{"lat":38.77,"lon":-77.15},"location":{"gps":{"lat":38.77,"lon":-77.15}}}),
@@ -762,34 +711,29 @@ fn geo_distance_predicate_resolves_document_body_and_dotted_path() {
         ({"name":"far","category":"signup","gpsLocation":{"lat":39.20,"lon":-77.15},"location":{"gps":{"lat":39.20,"lon":-77.15}}}),
         ({"name":"missing","category":"signup"}),
         ({"name":"not-geo","category":"signup","gpsLocation":"not-geo","location":{"gps":"not-geo"}})"#,
-    )
-    .unwrap();
+    );
 
-    let bare = rt
-        .execute_query(
-            "SELECT name, GEO_DISTANCE(gpsLocation, 38.76, -77.15) AS dist \
+    let bare = rt.exec(
+        "SELECT name, GEO_DISTANCE(gpsLocation, 38.76, -77.15) AS dist \
              FROM doc_events \
              WHERE GEO_DISTANCE(gpsLocation, 38.76, -77.15) < 10.0 \
                AND category = 'signup' \
              ORDER BY dist \
              LIMIT 2",
-        )
-        .expect("GEO_DISTANCE should resolve a bare document body field");
+    );
     assert_eq!(bare.result.records.len(), 2);
     assert_eq!(text_field(&bare.result.records[0], "name"), "centre");
     assert_eq!(text_field(&bare.result.records[1], "name"), "near");
 
-    let dotted = rt
-        .execute_query(
-            "SELECT name, GEO_DISTANCE(body.location.gps, 38.76, -77.15) AS dist \
+    let dotted = rt.exec(
+        "SELECT name, GEO_DISTANCE(body.location.gps, 38.76, -77.15) AS dist \
              FROM doc_events \
              WHERE (GEO_DISTANCE(body.location.gps, 38.76, -77.15) = 0.0 \
                     OR GEO_DISTANCE(body.location.gps, 38.76, -77.15) < 2.0) \
                AND category = 'signup' \
              ORDER BY dist \
              LIMIT 2",
-        )
-        .expect("GEO_DISTANCE should resolve a dotted document body field");
+    );
     assert_eq!(dotted.result.records.len(), 2);
     assert_eq!(text_field(&dotted.result.records[0], "name"), "centre");
     assert_eq!(float_field(&dotted.result.records[0], "dist"), 0.0);
@@ -817,12 +761,11 @@ fn h3_accelerates_geo_distance_document_predicate_with_parity() {
 
 #[test]
 fn spatial_full_scan_document_column_discriminates_geo_fields() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT couriers").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT couriers");
+    rt.exec(
         r#"INSERT INTO couriers DOCUMENT VALUES ({"home":{"lat":38.7,"lon":-77.1},"current":{"lat":40.7,"lon":-74.0}})"#,
-    )
-    .unwrap();
+    );
 
     let current = spatial_rows(
         &rt,
@@ -842,12 +785,11 @@ fn spatial_full_scan_document_column_discriminates_geo_fields() {
 
 #[test]
 fn spatial_full_scan_document_column_resolves_dotted_path() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES ({"location":{"gps":{"lat":38.76,"lon":-77.15}}})"#,
-    )
-    .unwrap();
+    );
 
     let nearest = spatial_rows(
         &rt,
@@ -867,16 +809,15 @@ fn spatial_full_scan_document_column_resolves_dotted_path() {
 
 #[test]
 fn spatial_full_scan_skips_non_geo_named_document_values() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES
         ({"gpsLocation":"not-geo","fallback":{"lat":38.76,"lon":-77.15}}),
         ({"fallback":{"lat":38.76,"lon":-77.15}}),
         ({"gpsLocation":{"type":"Polygon","coordinates":[[[-77.15,38.76]]]}}),
         ({"gpsLocation":{"type":"Point","coordinates":[-77.15]}})"#,
-    )
-    .unwrap();
+    );
 
     let hits = spatial_rows(
         &rt,
@@ -890,14 +831,13 @@ fn spatial_full_scan_skips_non_geo_named_document_values() {
 
 #[test]
 fn spatial_full_scan_document_column_accepts_geojson_point_lon_lat_order() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES
         ({"name":"dc","gpsLocation":{"type":"Point","coordinates":[-77.15,38.76]}}),
         ({"name":"antarctic-mirror","gpsLocation":{"type":"Point","coordinates":[38.76,-77.15]}})"#,
-    )
-    .unwrap();
+    );
 
     let dc = spatial_rows(
         &rt,
@@ -922,16 +862,11 @@ fn spatial_full_scan_document_column_accepts_geojson_point_lon_lat_order() {
 
 #[test]
 fn h3_create_index_reports_existing_geo_coverage() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
-        r#"INSERT INTO events DOCUMENT VALUES ({"gpsLocation":{"lat":38.76,"lon":-77.15}})"#,
-    )
-    .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(r#"INSERT INTO events DOCUMENT VALUES ({"gpsLocation":{"lat":38.76,"lon":-77.15}})"#);
 
-    let res = rt
-        .execute_query("CREATE INDEX idx_loc ON events (gpsLocation) USING H3")
-        .unwrap();
+    let res = rt.exec("CREATE INDEX idx_loc ON events (gpsLocation) USING H3");
     assert_eq!(
         result_message(&res),
         "index 'idx_loc' created on 'events' (gpsLocation) using H3 (1 of 1 entities indexed)"
@@ -940,19 +875,16 @@ fn h3_create_index_reports_existing_geo_coverage() {
 
 #[test]
 fn h3_create_index_reports_zero_coverage_shape_hint_for_non_empty_collection() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES
            ({"gpsLocation":"not-geo"}),
            ({"name":"missing"}),
            ({"gpsLocation":{"type":"LineString","coordinates":[[-77.15,38.76],[-77.2,38.8]]}})"#,
-    )
-    .unwrap();
+    );
 
-    let res = rt
-        .execute_query("CREATE INDEX idx_loc ON events (gpsLocation) USING H3")
-        .unwrap();
+    let res = rt.exec("CREATE INDEX idx_loc ON events (gpsLocation) USING H3");
     assert_eq!(
         result_message(&res),
         "index 'idx_loc' created on 'events' (gpsLocation) using H3 (0 of 3 entities indexed — no indexable geo value in 'gpsLocation'; expected GEO_POINT, {lat, lon} object, or GeoJSON Point)"
@@ -961,12 +893,10 @@ fn h3_create_index_reports_zero_coverage_shape_hint_for_non_empty_collection() {
 
 #[test]
 fn h3_create_index_reports_plain_zero_for_empty_collection() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
 
-    let res = rt
-        .execute_query("CREATE INDEX idx_loc ON events (gpsLocation) USING H3")
-        .unwrap();
+    let res = rt.exec("CREATE INDEX idx_loc ON events (gpsLocation) USING H3");
     assert_eq!(
         result_message(&res),
         "index 'idx_loc' created on 'events' (gpsLocation) using H3 (0 of 0 entities indexed)"
@@ -975,21 +905,17 @@ fn h3_create_index_reports_plain_zero_for_empty_collection() {
 
 #[test]
 fn spatial_search_reports_zero_geo_notice_only_for_shape_mismatch() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES
            ({"gpsLocation":"not-geo"}),
            ({"name":"missing"}),
            ({"gpsLocation":{"type":"LineString","coordinates":[[-77.15,38.76],[-77.2,38.8]]}})"#,
-    )
-    .unwrap();
+    );
 
-    let res = rt
-        .execute_query(
-            "SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation",
-        )
-        .unwrap();
+    let res =
+        rt.exec("SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation");
     assert!(res.result.records.is_empty());
     assert_eq!(
         res.notice.as_deref(),
@@ -997,13 +923,9 @@ fn spatial_search_reports_zero_geo_notice_only_for_shape_mismatch() {
             "no entity in 'events' has an indexable geo value in column 'gpsLocation' (expected GEO_POINT, {lat, lon} object, or GeoJSON Point)."
         )
     );
-    rt.execute_query("CREATE INDEX idx_loc ON events (gpsLocation) USING H3")
-        .unwrap();
-    let res = rt
-        .execute_query(
-            "SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation",
-        )
-        .unwrap();
+    rt.exec("CREATE INDEX idx_loc ON events (gpsLocation) USING H3");
+    let res =
+        rt.exec("SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation");
     assert!(res.result.records.is_empty());
     assert_eq!(
         res.notice.as_deref(),
@@ -1012,40 +934,27 @@ fn spatial_search_reports_zero_geo_notice_only_for_shape_mismatch() {
         )
     );
 
-    let empty = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    empty.execute_query("CREATE DOCUMENT events").unwrap();
-    let res = empty
-        .execute_query(
-            "SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation",
-        )
-        .unwrap();
+    let empty = RedDBRuntime::in_memory().unwrap();
+    empty.exec("CREATE DOCUMENT events");
+    let res =
+        empty.exec("SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation");
     assert!(res.result.records.is_empty());
     assert_eq!(res.notice, None);
 
-    let miss = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    miss.execute_query("CREATE DOCUMENT events").unwrap();
-    miss.execute_query(
-        r#"INSERT INTO events DOCUMENT VALUES ({"gpsLocation":{"lat":40.7,"lon":-74.0}})"#,
-    )
-    .unwrap();
-    let res = miss
-        .execute_query(
-            "SEARCH SPATIAL RADIUS 38.76 -77.15 1.0 COLLECTION events COLUMN gpsLocation",
-        )
-        .unwrap();
+    let miss = RedDBRuntime::in_memory().unwrap();
+    miss.exec("CREATE DOCUMENT events");
+    miss.exec(r#"INSERT INTO events DOCUMENT VALUES ({"gpsLocation":{"lat":40.7,"lon":-74.0}})"#);
+    let res =
+        miss.exec("SEARCH SPATIAL RADIUS 38.76 -77.15 1.0 COLLECTION events COLUMN gpsLocation");
     assert!(res.result.records.is_empty());
     assert_eq!(res.notice, None);
 }
 
 #[test]
 fn spatial_row_named_column_wins_and_missing_column_uses_legacy_fallback() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE TABLE vehicles (id INT, home GEOPOINT, live_loc GEOPOINT)")
-        .unwrap();
-    rt.execute_query(
-        "INSERT INTO vehicles (id, home, live_loc) VALUES (1, '38.76,-77.15', '40.7,-74.0')",
-    )
-    .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE TABLE vehicles (id INT, home GEOPOINT, live_loc GEOPOINT)");
+    rt.exec("INSERT INTO vehicles (id, home, live_loc) VALUES (1, '38.76,-77.15', '40.7,-74.0')");
 
     let home = spatial_rows(
         &rt,
@@ -1062,10 +971,8 @@ fn spatial_row_named_column_wins_and_missing_column_uses_legacy_fallback() {
         "legacy any-geo fallback must not override a resolvable row column"
     );
 
-    rt.execute_query("CREATE TABLE fallback_places (id INT, loc GEOPOINT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO fallback_places (id, loc) VALUES (1, '38.76,-77.15')")
-        .unwrap();
+    rt.exec("CREATE TABLE fallback_places (id INT, loc GEOPOINT)");
+    rt.exec("INSERT INTO fallback_places (id, loc) VALUES (1, '38.76,-77.15')");
     let missing = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 1.0 COLLECTION fallback_places COLUMN missing_geo",
@@ -1079,14 +986,12 @@ fn spatial_row_named_column_wins_and_missing_column_uses_legacy_fallback() {
 
 #[test]
 fn h3_document_body_repro_backfills_existing_documents() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES ({"gpsLocation":{"type":"Point","coordinates":[-77.15,38.76]}})"#,
-    )
-    .unwrap();
-    rt.execute_query("CREATE INDEX idx_loc ON events (gpsLocation) USING H3")
-        .unwrap();
+    );
+    rt.exec("CREATE INDEX idx_loc ON events (gpsLocation) USING H3");
     let (kind, entries) = show_index(&rt, "events", "idx_loc")
         .expect("document H3 index must appear in red.show_indexes");
     assert_eq!(kind, "H3");
@@ -1108,15 +1013,13 @@ fn h3_document_body_repro_backfills_existing_documents() {
 
 #[test]
 fn h3_document_body_indexes_live_inserts() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query("CREATE INDEX idx_loc ON events (gpsLocation) USING H3")
-        .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec("CREATE INDEX idx_loc ON events (gpsLocation) USING H3");
 
-    rt.execute_query(
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES ({"gpsLocation":{"type":"Point","coordinates":[-77.15,38.76]}})"#,
-    )
-    .unwrap();
+    );
 
     let (_, entries) = show_index(&rt, "events", "idx_loc").unwrap();
     assert_eq!(
@@ -1133,15 +1036,13 @@ fn h3_document_body_indexes_live_inserts() {
 
 #[test]
 fn h3_document_geojson_point_lon_lat_order_is_adversarial() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query("CREATE INDEX idx_loc ON events (gpsLocation) USING H3")
-        .unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec("CREATE INDEX idx_loc ON events (gpsLocation) USING H3");
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES
         ({"name":"dc","gpsLocation":{"type":"Point","coordinates":[-77.15,38.76]}})"#,
-    )
-    .unwrap();
+    );
 
     let correct = spatial_rows(
         &rt,
@@ -1165,17 +1066,15 @@ fn h3_document_geojson_point_lon_lat_order_is_adversarial() {
 
 #[test]
 fn h3_document_body_update_delete_and_missing_value_lifecycle() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES
            ({"name":"moving","gpsLocation":{"lat":38.76,"lon":-77.15}}),
            ({"name":"missing"}),
            ({"name":"bad","gpsLocation":"not-geo"})"#,
-    )
-    .unwrap();
-    rt.execute_query("CREATE INDEX idx_loc ON events (gpsLocation) USING H3")
-        .unwrap();
+    );
+    rt.exec("CREATE INDEX idx_loc ON events (gpsLocation) USING H3");
 
     let (_, entries) = show_index(&rt, "events", "idx_loc").unwrap();
     assert_eq!(
@@ -1183,10 +1082,9 @@ fn h3_document_body_update_delete_and_missing_value_lifecycle() {
         "missing and non-geo document values must be absent from H3"
     );
 
-    rt.execute_query(
+    rt.exec(
         r#"UPDATE events SET gpsLocation = JSON_PARSE('{"lat":40.7,"lon":-74.0}') WHERE name = 'moving'"#,
-    )
-    .unwrap();
+    );
     assert!(
         spatial_rows(
             &rt,
@@ -1205,10 +1103,9 @@ fn h3_document_body_update_delete_and_missing_value_lifecycle() {
         "document UPDATE must insert the new H3 cell"
     );
 
-    rt.execute_query(
+    rt.exec(
         r#"UPDATE events SET gpsLocation = JSON_PARSE('{"lat":38.76,"lon":-77.15}') WHERE name = 'missing'"#,
-    )
-    .unwrap();
+    );
     assert_eq!(
         spatial_rows(
             &rt,
@@ -1219,8 +1116,7 @@ fn h3_document_body_update_delete_and_missing_value_lifecycle() {
         "a document that gains a valid geo field must appear in H3"
     );
 
-    rt.execute_query("DELETE FROM events WHERE name = 'moving'")
-        .unwrap();
+    rt.exec("DELETE FROM events WHERE name = 'moving'");
     assert!(
         spatial_rows(
             &rt,
@@ -1233,15 +1129,13 @@ fn h3_document_body_update_delete_and_missing_value_lifecycle() {
 
 #[test]
 fn h3_document_body_dotted_path_backfills_and_searches() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT events").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT events");
+    rt.exec(
         r#"INSERT INTO events DOCUMENT VALUES
            ({"location":{"gps":{"lat":38.76,"lon":-77.15}}})"#,
-    )
-    .unwrap();
-    rt.execute_query("CREATE INDEX idx_loc ON events (location.gps) USING H3")
-        .unwrap();
+    );
+    rt.exec("CREATE INDEX idx_loc ON events (location.gps) USING H3");
 
     let (_, entries) = show_index(&rt, "events", "idx_loc").unwrap();
     assert_eq!(entries, 1, "dotted document H3 path must backfill");
@@ -1346,9 +1240,8 @@ fn h3_nearest_parity_with_full_scan() {
 }
 
 fn seed_tied_places(far_rows: usize) -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE TABLE places (id INT, loc GEOPOINT)")
-        .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE TABLE places (id INT, loc GEOPOINT)");
     let mut points = Vec::new();
     for _ in 0..3 {
         for degrees in [0.006, 0.003] {
@@ -1359,10 +1252,9 @@ fn seed_tied_places(far_rows: usize) -> RedDBRuntime {
     }
     points.extend((0..far_rows).map(|_| "51.5074,-0.1278".to_string()));
     for (id, point) in points.iter().enumerate() {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO places (id, loc) VALUES ({id}, '{point}')"
-        ))
-        .unwrap();
+        ));
     }
     rt
 }
@@ -1392,8 +1284,7 @@ fn spatial_ties_keep_one_order_at_every_limit_with_and_without_h3() {
 
         for route in ["full scan", "H3"] {
             if route == "H3" {
-                rt.execute_query("CREATE INDEX idx ON places (loc) USING H3 (9)")
-                    .unwrap();
+                rt.exec("CREATE INDEX idx ON places (loc) USING H3 (9)");
             }
             for limit in 1..=NEAR_ROWS {
                 let context = format!("{route}, {far_rows} far rows, limit {limit}");
@@ -1432,14 +1323,12 @@ fn spatial_ties_keep_one_order_at_every_limit_with_and_without_h3() {
 
 #[test]
 fn h3_nearest_finds_a_closer_row_two_rings_away() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE TABLE places (id INT, loc GEOPOINT)")
-        .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE TABLE places (id INT, loc GEOPOINT)");
     for (id, loc) in [(1, "-34.61113,-58.38155"), (2, "-34.61060,-58.38297")] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO places (id, loc) VALUES ({id}, '{loc}')"
-        ))
-        .unwrap();
+        ));
     }
     let query = "SEARCH SPATIAL NEAREST -34.60943 -58.38186 K 1 COLLECTION places COLUMN loc";
     let expected = spatial_rows(&rt, query);
@@ -1450,8 +1339,7 @@ fn h3_nearest_finds_a_closer_row_two_rings_away() {
         "the full scan must return the closest row, got {distance_km} km"
     );
 
-    rt.execute_query("CREATE INDEX idx ON places (loc) USING H3")
-        .unwrap();
+    rt.exec("CREATE INDEX idx ON places (loc) USING H3");
     assert_eq!(spatial_rows(&rt, query), expected);
 }
 
@@ -1486,15 +1374,14 @@ fn h3_polygon_parity_with_full_scan_for_adversarial_shapes() {
 
 #[test]
 fn spatial_within_polygon_reads_document_body_column_with_and_without_h3() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT couriers").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT couriers");
+    rt.exec(
         r#"INSERT INTO couriers DOCUMENT VALUES
         ({"current":{"lat":38.75,"lon":-77.15},"name":"inside"}),
         ({"current":{"lat":38.69,"lon":-77.15},"name":"outside"}),
         ({"home":{"lat":38.75,"lon":-77.15},"name":"wrong-field"})"#,
-    )
-    .unwrap();
+    );
 
     let q = "SEARCH SPATIAL WITHIN POLYGON ((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (38.70 -77.05)) COLLECTION couriers COLUMN current";
     let baseline = spatial_entity_ids(&rt, q);
@@ -1504,8 +1391,7 @@ fn spatial_within_polygon_reads_document_body_column_with_and_without_h3() {
         "full scan must read only the named document body field"
     );
 
-    rt.execute_query("CREATE INDEX idx_current ON couriers (current) USING H3")
-        .unwrap();
+    rt.exec("CREATE INDEX idx_current ON couriers (current) USING H3");
     assert_eq!(
         spatial_entity_ids(&rt, q),
         baseline,
@@ -1515,9 +1401,8 @@ fn spatial_within_polygon_reads_document_body_column_with_and_without_h3() {
 
 #[test]
 fn spatial_within_polygon_rejects_degenerate_and_antimeridian_inputs() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE TABLE places (id INT, loc GEOPOINT)")
-        .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE TABLE places (id INT, loc GEOPOINT)");
     for (sql, needle) in [
         (
             "SEARCH SPATIAL WITHIN POLYGON ((0 0), (1 1)) COLLECTION places COLUMN loc",
@@ -1592,11 +1477,8 @@ fn names(rt: &RedDBRuntime, query: &str) -> Vec<String> {
 }
 
 fn seed_courier_fleet() -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query(
-        "CREATE TABLE couriers (id INT, name TEXT, status TEXT, shift TEXT, loc GEOPOINT)",
-    )
-    .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE TABLE couriers (id INT, name TEXT, status TEXT, shift TEXT, loc GEOPOINT)");
     for (id, name, status, shift, loc) in [
         (1, "ada", "available", "night", "38.75,-77.15"),
         (2, "bo", "available", "night", "38.79,-77.19"),
@@ -1606,27 +1488,25 @@ fn seed_courier_fleet() -> RedDBRuntime {
         (6, "fen", "available", "night", "39.00,-77.15"),
         (7, "gus", "available", "night", "38.70,-77.20"),
     ] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO couriers (id, name, status, shift, loc) \
              VALUES ({id}, '{name}', '{status}', '{shift}', '{loc}')"
-        ))
-        .unwrap();
+        ));
     }
     rt
 }
 
 fn seed_courier_documents() -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE DOCUMENT couriers").unwrap();
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE DOCUMENT couriers");
+    rt.exec(
         r#"INSERT INTO couriers DOCUMENT VALUES
         ({"name":"ada","status":"available","current":{"lat":38.75,"lon":-77.15}}),
         ({"name":"bo","status":"available","current":{"lat":38.79,"lon":-77.19}}),
         ({"name":"cy","status":"busy","current":{"lat":38.75,"lon":-77.10}}),
         ({"name":"eve","status":"available","current":{"lat":38.69,"lon":-77.15}}),
         ({"name":"hal","status":"available","home":{"lat":38.75,"lon":-77.15}})"#,
-    )
-    .unwrap();
+    );
     rt
 }
 
@@ -1693,8 +1573,7 @@ fn geo_within_predicate_composes_over_documents_with_keyword_column() {
         "the document body field `current` must survive the keyword token"
     );
 
-    rt.execute_query("CREATE INDEX idx_current ON couriers (current) USING H3")
-        .unwrap();
+    rt.exec("CREATE INDEX idx_current ON couriers (current) USING H3");
     assert_eq!(
         names(&rt, &query),
         ["ada", "bo"],
@@ -1728,8 +1607,7 @@ fn geo_within_predicate_indexed_and_scan_routes_are_identical() {
 
     let rt = seed_geofence_rows();
     let baseline: Vec<Vec<i64>> = queries.iter().map(|q| int_ids(&rt, q)).collect();
-    rt.execute_query("CREATE INDEX idx ON couriers (loc) USING H3 (15)")
-        .unwrap();
+    rt.exec("CREATE INDEX idx ON couriers (loc) USING H3 (15)");
     for (query, expected) in queries.iter().zip(&baseline) {
         assert_eq!(
             &int_ids(&rt, query),
@@ -1747,7 +1625,7 @@ fn geo_within_predicate_agrees_with_within_polygon_verb() {
     ] {
         let rt = seed_geofence_rows();
         if let Some(create_index) = create_index {
-            rt.execute_query(create_index).unwrap();
+            rt.exec(create_index);
         }
 
         let verb_hits = spatial_hit_keys(
@@ -1792,9 +1670,7 @@ fn geo_within_explain_distinguishes_accelerated_from_scan_plans() {
     );
 
     let indexed = seed_geofence_rows();
-    indexed
-        .execute_query("CREATE INDEX idx ON couriers (loc) USING H3 (9)")
-        .unwrap();
+    indexed.exec("CREATE INDEX idx ON couriers (loc) USING H3 (9)");
     let indexed_ops = explain_ops(
         &indexed,
         &format!("EXPLAIN SELECT id FROM couriers WHERE GEO_WITHIN(loc, {GEOFENCE_POLYGON})"),
@@ -1845,10 +1721,9 @@ fn geo_within_predicate_rejects_degenerate_and_antimeridian_polygons() {
 
 #[test]
 fn bare_spatial_index_defaults_to_h3() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_places(&rt);
-    rt.execute_query("CREATE INDEX idx_loc ON places (loc) USING SPATIAL")
-        .unwrap();
+    rt.exec("CREATE INDEX idx_loc ON places (loc) USING SPATIAL");
     let (kind, entries) = show_index(&rt, "places", "idx_loc")
         .expect("generic spatial index must appear in red.show_indexes");
     assert_eq!(
@@ -1880,7 +1755,7 @@ fn bare_spatial_index_defaults_to_h3() {
 
 #[test]
 fn explicit_rtree_is_rejected_with_didactic_message() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_places(&rt);
 
     let err = rt
@@ -1902,11 +1777,8 @@ fn explicit_rtree_is_rejected_with_didactic_message() {
 #[test]
 fn h3_radius_uses_disk_btree_not_rtree() {
     let rt = seed_geo_corpus("places");
-    rt.execute_query("CREATE INDEX idx ON places (loc) USING H3")
-        .unwrap();
-    let _ = rt
-        .execute_query("SEARCH SPATIAL RADIUS 48.8566 2.3522 5.0 COLLECTION places COLUMN loc")
-        .unwrap();
+    rt.exec("CREATE INDEX idx ON places (loc) USING H3");
+    let _ = rt.exec("SEARCH SPATIAL RADIUS 48.8566 2.3522 5.0 COLLECTION places COLUMN loc");
     assert!(
         !show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"),
         "an H3 radius query must not create or advertise a retired RTREE index"
@@ -1914,7 +1786,7 @@ fn h3_radius_uses_disk_btree_not_rtree() {
 }
 
 fn spatial_hit_keys(rt: &RedDBRuntime, collection: &str, query: &str) -> HashSet<String> {
-    let res = rt.execute_query(query).expect("spatial query must execute");
+    let res = rt.exec(query);
     let store = rt.db().store();
     res.result
         .records
@@ -1971,16 +1843,14 @@ fn assert_subset(full_scan: &HashSet<String>, indexed: &HashSet<String>, label: 
 
 #[test]
 fn graph_node_h3_index_is_maintained_after_public_insert_update_delete() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    rt.execute_query("CREATE GRAPH places").unwrap();
-    rt.execute_query("CREATE INDEX idx_node_loc ON places (loc) USING H3")
-        .unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.exec("CREATE GRAPH places");
+    rt.exec("CREATE INDEX idx_node_loc ON places (loc) USING H3");
 
-    rt.execute_query(
+    rt.exec(
         "INSERT INTO places NODE (label, node_type, name, loc) \
          VALUES ('city', 'city', 'paris', {lat: 48.8566, lon: 2.3522})",
-    )
-    .unwrap();
+    );
     assert!(
         spatial_hit_keys(
             &rt,
@@ -1991,12 +1861,11 @@ fn graph_node_h3_index_is_maintained_after_public_insert_update_delete() {
         "single-row INSERT NODE after CREATE INDEX must be searchable through H3"
     );
 
-    rt.execute_query(
+    rt.exec(
         "INSERT INTO places NODE (label, node_type, name, loc) VALUES \
          ('city', 'city', 'rome', {lat: 41.9028, lon: 12.4964}), \
          ('city', 'city', 'singapore', {lat: 1.3521, lon: 103.8198})",
-    )
-    .unwrap();
+    );
     assert!(
         spatial_hit_keys(
             &rt,
@@ -2007,10 +1876,7 @@ fn graph_node_h3_index_is_maintained_after_public_insert_update_delete() {
         "multi-row INSERT NODE after CREATE INDEX must be searchable through H3"
     );
 
-    rt.execute_query(
-        "UPDATE places NODES SET loc = {lat: 35.6895, lon: 139.6917} WHERE name = 'rome'",
-    )
-    .unwrap();
+    rt.exec("UPDATE places NODES SET loc = {lat: 35.6895, lon: 139.6917} WHERE name = 'rome'");
     let old_rome = spatial_hit_keys(
         &rt,
         "places",
@@ -2030,8 +1896,7 @@ fn graph_node_h3_index_is_maintained_after_public_insert_update_delete() {
         "UPDATE NODES must insert the new H3 cell"
     );
 
-    rt.execute_query("DELETE FROM places WHERE name = 'paris'")
-        .unwrap();
+    rt.exec("DELETE FROM places WHERE name = 'paris'");
     assert!(
         !spatial_hit_keys(
             &rt,
@@ -2058,59 +1923,50 @@ enum IndexTiming {
 
 fn setup_spatial_collection(rt: &RedDBRuntime, kind: SpatialEntityKind) {
     match kind {
-        SpatialEntityKind::Row => rt
-            .execute_query("CREATE TABLE spatial_items (id INT, name TEXT, loc GEOPOINT)")
-            .unwrap(),
-        SpatialEntityKind::Node => rt.execute_query("CREATE GRAPH spatial_items").unwrap(),
-        SpatialEntityKind::TimeSeries => rt
-            .execute_query("CREATE HYPERTABLE spatial_items TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-            .unwrap(),
+        SpatialEntityKind::Row => {
+            rt.exec("CREATE TABLE spatial_items (id INT, name TEXT, loc GEOPOINT)")
+        }
+        SpatialEntityKind::Node => rt.exec("CREATE GRAPH spatial_items"),
+        SpatialEntityKind::TimeSeries => {
+            rt.exec("CREATE HYPERTABLE spatial_items TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        }
     };
 }
 
 fn create_spatial_index(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE INDEX idx_loc ON spatial_items (loc) USING H3")
-        .unwrap();
+    rt.exec("CREATE INDEX idx_loc ON spatial_items (loc) USING H3");
 }
 
 fn insert_spatial_item(rt: &RedDBRuntime, kind: SpatialEntityKind, id: i64, name: &str, loc: &str) {
     match kind {
-        SpatialEntityKind::Row => rt
-            .execute_query(&format!(
-                "INSERT INTO spatial_items (id, name, loc) VALUES ({id}, '{name}', '{loc}')"
-            ))
-            .unwrap(),
-        SpatialEntityKind::Node => rt
-            .execute_query(&format!(
-                "INSERT INTO spatial_items NODE (label, node_type, name, loc) \
+        SpatialEntityKind::Row => rt.exec(&format!(
+            "INSERT INTO spatial_items (id, name, loc) VALUES ({id}, '{name}', '{loc}')"
+        )),
+        SpatialEntityKind::Node => rt.exec(&format!(
+            "INSERT INTO spatial_items NODE (label, node_type, name, loc) \
                  VALUES ('site', 'site', '{name}', {})",
-                geo_json_expr(loc)
-            ))
-            .unwrap(),
-        SpatialEntityKind::TimeSeries => rt
-            .execute_query(&format!(
-                "INSERT INTO spatial_items (metric, value, tags, ts, name, loc) \
+            geo_json_expr(loc)
+        )),
+        SpatialEntityKind::TimeSeries => rt.exec(&format!(
+            "INSERT INTO spatial_items (metric, value, tags, ts, name, loc) \
                  VALUES ('position', 1.0, '{{\"asset\":\"{name}\"}}', {id}, '{name}', {})",
-                geo_json_expr(loc)
-            ))
-            .unwrap(),
+            geo_json_expr(loc)
+        )),
     };
 }
 
 fn update_spatial_item(rt: &RedDBRuntime, kind: SpatialEntityKind, name: &str, loc: &str) {
     match kind {
         SpatialEntityKind::Row => {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "UPDATE spatial_items SET loc = '{loc}' WHERE name = '{name}'"
-            ))
-            .unwrap();
+            ));
         }
         SpatialEntityKind::Node => {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "UPDATE spatial_items NODES SET loc = {} WHERE name = '{name}'",
                 geo_json_expr(loc)
-            ))
-            .unwrap();
+            ));
         }
         SpatialEntityKind::TimeSeries => {}
     };
@@ -2126,8 +1982,7 @@ fn geo_json_expr(loc: &str) -> String {
 fn delete_spatial_item(rt: &RedDBRuntime, kind: SpatialEntityKind, name: &str) {
     match kind {
         SpatialEntityKind::Row | SpatialEntityKind::Node => {
-            rt.execute_query(&format!("DELETE FROM spatial_items WHERE name = '{name}'"))
-                .unwrap();
+            rt.exec(&format!("DELETE FROM spatial_items WHERE name = '{name}'"));
         }
         SpatialEntityKind::TimeSeries => {}
     }
@@ -2147,7 +2002,7 @@ fn apply_spatial_tail_mutations(rt: &RedDBRuntime, kind: SpatialEntityKind) {
 }
 
 fn build_spatial_case(kind: SpatialEntityKind, timing: IndexTiming, indexed: bool) -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     setup_spatial_collection(&rt, kind);
     if indexed && matches!(timing, IndexTiming::BeforeData) {
         create_spatial_index(&rt);
@@ -2204,12 +2059,5 @@ fn retired_rtree_descriptors_are_dropped_on_load() {
         show_index(&rt, "places", "idx_legacy_rtree").is_none(),
         "legacy rtree descriptor must be dropped during load"
     );
-    assert!(
-        rt.execute_query("SELECT * FROM places")
-            .expect("store must open and serve queries after dropping descriptors")
-            .result
-            .records
-            .len()
-            == 3
-    );
+    assert!(rt.exec("SELECT * FROM places").result.records.len() == 3);
 }

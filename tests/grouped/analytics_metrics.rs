@@ -1,5 +1,7 @@
 #![allow(dead_code, unexpected_cfgs)]
 
+#[path = "../support/runtime_ext.rs"]
+pub mod runtime_ext;
 #[path = "timeseries_remaining/shared.rs"]
 mod timeseries_remaining_shared;
 

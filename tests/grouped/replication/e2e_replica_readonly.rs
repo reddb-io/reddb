@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -30,19 +31,15 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
             RedDBOptions::persistent(&primary_path).with_bounded_disk_residency(false),
         )
         .expect("primary open");
-        rt.execute_query("CREATE TABLE accounts (id INT, name TEXT)")
-            .expect("primary CREATE TABLE");
-        rt.execute_query("INSERT INTO accounts (id, name) VALUES (1, 'alice')")
-            .expect("primary INSERT");
+        rt.exec("CREATE TABLE accounts (id INT, name TEXT)");
+        rt.exec("INSERT INTO accounts (id, name) VALUES (1, 'alice')");
     }
     let opts = RedDBOptions::persistent(&primary_path)
         .with_bounded_disk_residency(false)
         .with_replication(ReplicationConfig::replica("http://primary:55055"));
     let rt = RedDBRuntime::with_options(opts).expect("replica open");
 
-    let read = rt
-        .execute_query("SELECT id, name FROM accounts")
-        .expect("replica reads still work");
+    let read = rt.exec("SELECT id, name FROM accounts");
     assert!(
         !read.result.records.is_empty(),
         "replica must serve reads from the existing table"
@@ -241,10 +238,8 @@ fn explicit_read_only_flag_rejects_writes_on_standalone() {
     let path = support::temp_db_file("readonly-flag");
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("seed open");
-        rt.execute_query("CREATE TABLE flag_test (id INT)")
-            .expect("seed CREATE");
-        rt.execute_query("INSERT INTO flag_test (id) VALUES (1)")
-            .expect("seed INSERT");
+        rt.exec("CREATE TABLE flag_test (id INT)");
+        rt.exec("INSERT INTO flag_test (id) VALUES (1)");
     }
 
     let opts = RedDBOptions::persistent(&path).with_read_only(true);
@@ -266,10 +261,8 @@ fn standalone_primary_default_is_writable() {
     let path = support::temp_db_file("primary-writable");
 
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("primary open");
-    rt.execute_query("CREATE TABLE writable (id INT)")
-        .expect("CREATE TABLE on standalone");
-    rt.execute_query("INSERT INTO writable (id) VALUES (1)")
-        .expect("INSERT on standalone");
+    rt.exec("CREATE TABLE writable (id INT)");
+    rt.exec("INSERT INTO writable (id) VALUES (1)");
 
     let writable_gate = !rt.write_gate().is_read_only();
     assert!(
@@ -288,8 +281,7 @@ fn replica_internal_apply_path_remains_privileged() {
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
         .expect("primary open");
-        rt.execute_query("CREATE TABLE shipped (id INT, payload TEXT)")
-            .expect("primary CREATE TABLE");
+        rt.exec("CREATE TABLE shipped (id INT, payload TEXT)");
     }
 
     let opts = RedDBOptions::persistent(&path)
@@ -328,9 +320,7 @@ fn replica_internal_apply_path_remains_privileged() {
     let _ = store
         .insert_auto("shipped", entity)
         .expect("privileged store insert must succeed on replica");
-    let read = rt
-        .execute_query("SELECT id, payload FROM shipped WHERE id = 7")
-        .expect("replica read");
+    let read = rt.exec("SELECT id, payload FROM shipped WHERE id = 7");
     assert_eq!(
         read.result.records.len(),
         1,

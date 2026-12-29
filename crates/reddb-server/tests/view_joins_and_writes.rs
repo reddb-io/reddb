@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 
 const VIEWS: &[(&str, &str)] = &[
     (
@@ -138,7 +138,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Result<Vec<String>, String> {
 }
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE sales (shop TEXT, n INTEGER)".to_string(),
         "CREATE TABLE renamed_sales (shop_id TEXT, n INTEGER)".to_string(),

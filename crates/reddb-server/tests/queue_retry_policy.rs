@@ -1,11 +1,14 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 use std::thread;
 use std::time::Duration;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -80,7 +83,7 @@ fn a_work_queue_counts_each_delivery_once_even_after_nack() {
                 exec(&rt, "QUEUE PUSH jobs 'job'");
                 let read = "QUEUE READ jobs GROUP workers CONSUMER w COUNT 1";
                 for attempt in 1..=limit {
-                    let result = rt.execute_query(read).expect("read");
+                    let result = rt.exec(read);
                     let rows = result.result.records;
                     assert_eq!(rows.len(), 1, "{create}, delivery {attempt}");
                     assert_eq!(
@@ -97,9 +100,7 @@ fn a_work_queue_counts_each_delivery_once_even_after_nack() {
                         rt = open();
                     }
                     if with_dlq {
-                        let dead = rt
-                            .execute_query("QUEUE PEEK failed_jobs 2")
-                            .expect("peek DLQ");
+                        let dead = rt.exec("QUEUE PEEK failed_jobs 2");
                         assert_eq!(
                             dead.result.records.len(),
                             usize::from(attempt == limit),
@@ -110,15 +111,8 @@ fn a_work_queue_counts_each_delivery_once_even_after_nack() {
                         }
                     }
                 }
-                assert!(
-                    rt.execute_query(read)
-                        .expect("exhausted")
-                        .result
-                        .records
-                        .is_empty(),
-                    "{create}"
-                );
-                let len = rt.execute_query("QUEUE LEN jobs").expect("length");
+                assert!(rt.exec(read).result.records.is_empty(), "{create}");
+                let len = rt.exec("QUEUE LEN jobs");
                 assert_eq!(text_value(&len.result.records[0], "len"), "0", "{create}");
             }
         }
@@ -140,18 +134,14 @@ fn default_retry_delay_defers_requeue_after_nack() {
         &rt,
         &format!("QUEUE NACK qretry_default GROUP workers '{mid}'"),
     );
-    let after = rt
-        .execute_query("QUEUE READ qretry_default GROUP workers CONSUMER c1 COUNT 1")
-        .expect("read");
+    let after = rt.exec("QUEUE READ qretry_default GROUP workers CONSUMER c1 COUNT 1");
     assert!(
         after.result.records.is_empty(),
         "default RETRY_DELAY should defer requeued message, got {:?}",
         after.result.records
     );
     thread::sleep(Duration::from_millis(650));
-    let later = rt
-        .execute_query("QUEUE READ qretry_default GROUP workers CONSUMER c1 COUNT 1")
-        .expect("read");
+    let later = rt.exec("QUEUE READ qretry_default GROUP workers CONSUMER c1 COUNT 1");
     assert_eq!(
         later.result.records.len(),
         1,
@@ -176,18 +166,14 @@ fn retry_delay_keeps_ordering_key_blocked_after_nack() {
         &rt,
         &format!("QUEUE NACK qretry_keyed GROUP workers '{mid}'"),
     );
-    let early = rt
-        .execute_query("QUEUE READ qretry_keyed GROUP workers CONSUMER c1 COUNT 1")
-        .expect("read");
+    let early = rt.exec("QUEUE READ qretry_keyed GROUP workers CONSUMER c1 COUNT 1");
     assert!(
         early.result.records.is_empty(),
         "same-key message must not overtake delayed retry, got {:?}",
         early.result.records
     );
     thread::sleep(Duration::from_millis(650));
-    let later = rt
-        .execute_query("QUEUE READ qretry_keyed GROUP workers CONSUMER c1 COUNT 1")
-        .expect("read");
+    let later = rt.exec("QUEUE READ qretry_keyed GROUP workers CONSUMER c1 COUNT 1");
     assert_eq!(
         later.result.records.len(),
         1,
@@ -212,9 +198,7 @@ fn nack_delay_override_takes_precedence_over_queue_default() {
     );
 
     thread::sleep(Duration::from_millis(150));
-    let early = rt
-        .execute_query("QUEUE READ qretry_override GROUP workers CONSUMER c1 COUNT 1")
-        .expect("read");
+    let early = rt.exec("QUEUE READ qretry_override GROUP workers CONSUMER c1 COUNT 1");
     assert!(
         early.result.records.is_empty(),
         "NACK WITH DELAY 1s must override queue default 10ms, got {:?}",
@@ -268,17 +252,13 @@ fn nack_promotes_to_dlq_once_max_attempts_reached() {
     thread::sleep(Duration::from_millis(50));
     let mid2 = delivered_message_id(&rt, "qretry_dlq", "workers");
     assert_eq!(mid1, mid2, "same message must be re-delivered");
-    let nack_result = rt
-        .execute_query(&format!("QUEUE NACK qretry_dlq GROUP workers '{mid2}'"))
-        .expect("nack");
+    let nack_result = rt.exec(&format!("QUEUE NACK qretry_dlq GROUP workers '{mid2}'"));
     let nack_msg = format!("{:?}", nack_result.result);
     assert!(
         nack_msg.contains("dead-letter"),
         "second NACK should report DLQ promotion, got: {nack_msg}"
     );
-    let after = rt
-        .execute_query("SELECT * FROM QUEUE qretry_dlq")
-        .expect("select");
+    let after = rt.exec("SELECT * FROM QUEUE qretry_dlq");
     assert!(
         after.result.records.is_empty(),
         "source queue should be empty after DLQ promotion, got {:?}",
@@ -310,16 +290,12 @@ fn terminal_nack_carries_ordering_key_to_dlq_and_unblocks_successor() {
         &format!("QUEUE NACK qretry_keyed_dlq GROUP workers '{mid}'"),
     );
 
-    let dlq = rt
-        .execute_query("SELECT payload, key FROM QUEUE qretry_keyed_dead")
-        .expect("select dlq");
+    let dlq = rt.exec("SELECT payload, key FROM QUEUE qretry_keyed_dead");
     assert_eq!(dlq.result.records.len(), 1);
     assert_eq!(text_value(&dlq.result.records[0], "payload"), "payload-1");
     assert_eq!(text_value(&dlq.result.records[0], "key"), "account-7");
 
-    let successor = rt
-        .execute_query("QUEUE READ qretry_keyed_dlq GROUP workers CONSUMER c1 COUNT 1")
-        .expect("read successor");
+    let successor = rt.exec("QUEUE READ qretry_keyed_dlq GROUP workers CONSUMER c1 COUNT 1");
     assert_eq!(
         successor.result.records.len(),
         1,
@@ -342,9 +318,7 @@ fn nack_drop_when_no_dlq_configured_at_max_attempts() {
     exec(&rt, "QUEUE PUSH qretry_drop 'payload-1'");
 
     let mid = delivered_message_id(&rt, "qretry_drop", "workers");
-    let nack = rt
-        .execute_query(&format!("QUEUE NACK qretry_drop GROUP workers '{mid}'"))
-        .expect("nack");
+    let nack = rt.exec(&format!("QUEUE NACK qretry_drop GROUP workers '{mid}'"));
     let nack_msg = format!("{:?}", nack.result);
     assert!(
         nack_msg.contains("dropped"),
@@ -365,9 +339,7 @@ fn alter_queue_set_retry_delay_persists_to_config() {
         &rt,
         &format!("QUEUE NACK qretry_alter GROUP workers '{mid}'"),
     );
-    let early = rt
-        .execute_query("QUEUE READ qretry_alter GROUP workers CONSUMER c1 COUNT 1")
-        .expect("read");
+    let early = rt.exec("QUEUE READ qretry_alter GROUP workers CONSUMER c1 COUNT 1");
     assert!(
         early.result.records.is_empty(),
         "ALTER SET RETRY_DELAY 250ms should defer requeue, got {:?}",

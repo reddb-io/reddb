@@ -1,5 +1,5 @@
 use reddb_server::grpc::{proto, GrpcServerOptions, RedDBGrpcServer};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ struct ServerHandle {
 }
 
 async fn start_grpc_server() -> ServerHandle {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions::default(),

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     CreateEdgeInput, CreateNodeInput, CreateRowInput, ExecuteQueryInput, GraphCentralityInput,
     GraphClusteringInput, GraphCommunitiesInput, GraphComponentsInput, GraphCyclesInput,
@@ -650,9 +651,7 @@ fn test_multiple_collections() {
         }
     }
     for col in &collections {
-        let result = query
-            .execute_query(&format!("SELECT * FROM {col}"))
-            .expect("query should succeed");
+        let result = query.exec(&format!("SELECT * FROM {col}"));
 
         let count = result.result.records.len();
         assert_eq!(
@@ -689,9 +688,7 @@ fn test_large_batch_insert() {
         stats.store.total_entities
     );
     let query = &rt;
-    let result = query
-        .execute_query(&format!("SELECT * FROM {col}"))
-        .expect("query after large batch should succeed");
+    let result = query.exec(&format!("SELECT * FROM {col}"));
     assert_eq!(
         result.result.records.len(),
         500,
@@ -715,9 +712,7 @@ fn test_concurrent_read_after_write() {
                 ..Default::default()
             })
             .unwrap();
-        let result = query
-            .execute_query(&format!("SELECT * FROM {col}"))
-            .expect("immediate read-after-write should succeed");
+        let result = query.exec(&format!("SELECT * FROM {col}"));
 
         let count = result.result.records.len();
         assert_eq!(

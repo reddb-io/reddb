@@ -292,10 +292,9 @@ mod tests {
 
         let source = RedDBRuntime::in_memory().expect("source");
         let create = |rt: &RedDBRuntime, name: &str| {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "CREATE HYPERTABLE {name} TIME_COLUMN ts CHUNK_INTERVAL '1s'"
-            ))
-            .expect("create hypertable");
+            ));
         };
         let names = ["ht_stable", "ht_reused"];
         set_current_tenant("acme".into());
@@ -306,9 +305,7 @@ mod tests {
                 .store()
                 .set_config_tree(&creator_key(name), &crate::json!(null));
         }
-        source
-            .execute_query("CREATE TIMESERIES ordinary RETENTION 7 d")
-            .expect("series");
+        source.exec("CREATE TIMESERIES ordinary RETENTION 7 d");
         clear_current_tenant();
         source
             .db()
@@ -375,8 +372,7 @@ mod tests {
         let rt = open();
         set_current_tenant("acme".into());
         for name in ["stable", "reused", "unlogged"] {
-            rt.execute_query(&format!("CREATE TABLE {name} (id INT)"))
-                .expect("create");
+            rt.exec(&format!("CREATE TABLE {name} (id INT)"));
             rt.db()
                 .store()
                 .set_config_tree(&creator_key(name), &crate::json!(null));
@@ -427,7 +423,7 @@ mod tests {
             );
         };
         check(&rt);
-        rt.execute_query("VACUUM").expect("vacuum");
+        rt.exec("VACUUM");
         rt.checkpoint().expect("checkpoint");
         drop(rt);
         check(&open());
@@ -436,13 +432,13 @@ mod tests {
     #[test]
     fn a_restored_owner_counts_only_with_its_record() {
         use crate::runtime::mvcc::{clear_current_tenant, set_current_tenant};
-        let open = || RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let open = || RedDBRuntime::in_memory().expect("runtime");
         let tables = ["certain", "older", "wrong"];
         let source = open();
         set_current_tenant("acme".into());
         for name in tables {
             let create = format!("CREATE TABLE {name} (id INT)");
-            source.execute_query(&create).expect("create");
+            source.exec(&create);
         }
         clear_current_tenant();
         let store = source.db().store();
@@ -466,7 +462,7 @@ mod tests {
         }
         for name in tables {
             let create = format!("CREATE TABLE {name} (id INT)");
-            target.execute_query(&create).expect("create");
+            target.exec(&create);
         }
         owners.store(&target).expect("owners");
         let creator = |name| collection_creator(&target.db(), name);

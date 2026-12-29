@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::storage::profile::StorageDeployPreset;
 use reddb_server::{RedDBOptions, RedDBRuntime, ReplicationConfig};
+use runtime_ext::RuntimeTestExt;
 
 const NODES: usize = 2_048;
 
@@ -57,10 +60,9 @@ fn restart_with(
 
 fn reached(runtime: &RedDBRuntime, from: usize) -> usize {
     runtime
-        .execute_query(&format!(
+        .exec(&format!(
             "GRAPH TRAVERSE FROM 'n_{from}' STRATEGY bfs DIRECTION outgoing MAX_DEPTH 3"
         ))
-        .expect("traverse")
         .result
         .records
         .len()
@@ -71,17 +73,15 @@ fn an_edge_finds_by_label_a_node_that_is_only_on_disk() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("graph.rdb");
     let runtime = open(&path);
-    runtime.execute_query("CREATE GRAPH g").expect("create");
+    runtime.exec("CREATE GRAPH g");
     for first in (0..NODES).step_by(256) {
         let nodes: Vec<String> = (first..first + 256)
             .map(|node| format!("('n_{node}', 'Service')"))
             .collect();
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO g NODE (label, node_type) VALUES {}",
-                nodes.join(",")
-            ))
-            .expect("nodes");
+        runtime.exec(&format!(
+            "INSERT INTO g NODE (label, node_type) VALUES {}",
+            nodes.join(",")
+        ));
     }
     connect(&runtime, 10);
     assert_eq!(reached(&runtime, 10), 2);

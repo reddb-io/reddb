@@ -546,10 +546,8 @@ mod tests {
     fn a_policy_finds_a_column_in_another_spelling() {
         let (runtime, _auth) = setup_auth_runtime();
         as_user("admin", Role::Admin, || {
-            runtime.execute_query("CREATE TABLE own (id INT)").unwrap();
-            runtime
-                .execute_query("INSERT INTO own (id) VALUES (1), (2), (3), (4), (5), (6), (7)")
-                .unwrap();
+            runtime.exec("CREATE TABLE own (id INT)");
+            runtime.exec("INSERT INTO own (id) VALUES (1), (2), (3), (4), (5), (6), (7)");
         });
         let mut wrong = Vec::new();
         for (number, policy) in POLICIES.iter().enumerate() {
@@ -1283,9 +1281,7 @@ mod tests {
     fn other_policies_do_not_change() {
         let (runtime, _auth) = setup_auth_runtime();
         as_user("admin", Role::Admin, || {
-            runtime
-                .execute_query(r#"CREATE TABLE t (id INT, salary TEXT, "level" TEXT)"#)
-                .unwrap();
+            runtime.exec(r#"CREATE TABLE t (id INT, salary TEXT, "level" TEXT)"#);
         });
         let filter = |sql: &str| reddb_rql::Parser::new(sql).unwrap().parse_filter().unwrap();
         for (policy, changes) in [

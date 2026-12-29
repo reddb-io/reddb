@@ -130,9 +130,7 @@ async fn binary_response_blocked_send_and_failed_framing_release_owned_reservati
 #[tokio::test]
 async fn blocked_output_stream_retains_result_admission_until_cancelled() {
     let runtime = runtime();
-    runtime
-        .execute_query("CREATE TABLE stream_owners (payload TEXT)")
-        .unwrap();
+    runtime.exec("CREATE TABLE stream_owners (payload TEXT)");
     for _ in 0..16 {
         runtime
             .execute_query_with_params(
@@ -197,9 +195,7 @@ async fn oversized_stream_row_reports_error_instead_of_empty_success() {
         )
         .unwrap(),
     );
-    runtime
-        .execute_query("CREATE TABLE stream_oversize (payload TEXT)")
-        .unwrap();
+    runtime.exec("CREATE TABLE stream_oversize (payload TEXT)");
     runtime
         .execute_query_with_params(
             "INSERT INTO stream_oversize (payload) VALUES ($1)",

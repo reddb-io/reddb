@@ -1,7 +1,10 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 struct TrackedAllocator;
@@ -53,14 +56,9 @@ unsafe impl GlobalAlloc for TrackedAllocator {
 
 #[test]
 fn vacuum_does_not_materialize_wide_live_payloads() {
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory fixture opens");
-    runtime
-        .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .expect("disable result caching for the allocation measurement");
-    runtime
-        .execute_query("CREATE TABLE wide_rows (id INTEGER, payload JSON)")
-        .expect("create fixture table");
+    let runtime = RedDBRuntime::in_memory().expect("in-memory fixture opens");
+    runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
+    runtime.exec("CREATE TABLE wide_rows (id INTEGER, payload JSON)");
     let payload = format!("{{\"value\":\"{}\"}}", "x".repeat(16 * 1024)).into_bytes();
     for start in (0_i64..5_000).step_by(100) {
         let mut params = Vec::with_capacity(200);
@@ -86,18 +84,14 @@ fn vacuum_does_not_materialize_wide_live_payloads() {
 
     let baseline = LIVE_BYTES.load(Ordering::Relaxed);
     PEAK_BYTES.store(baseline, Ordering::Relaxed);
-    runtime
-        .execute_query("VACUUM wide_rows")
-        .expect("vacuum succeeds");
+    runtime.exec("VACUUM wide_rows");
     let extra_peak = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
     eprintln!("vacuum_extra_peak_bytes={extra_peak}");
     assert!(
         extra_peak < 16 * 1024 * 1024,
         "header inspection allocated {extra_peak} extra bytes"
     );
-    let count = runtime
-        .execute_query("SELECT COUNT(*) AS total FROM wide_rows")
-        .expect("count survives vacuum");
+    let count = runtime.exec("SELECT COUNT(*) AS total FROM wide_rows");
     assert_eq!(
         count.result.records[0]
             .get("total")

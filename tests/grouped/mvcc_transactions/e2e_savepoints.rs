@@ -1,9 +1,10 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -16,7 +17,7 @@ fn try_exec(rt: &RedDBRuntime, sql: &str) -> Result<(), String> {
 }
 
 fn ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
-    let result = rt.execute_query(sql).expect("select ids");
+    let result = rt.exec(sql);
     let mut ids: Vec<i64> = result
         .result
         .records
@@ -50,9 +51,7 @@ fn savepoint_release_keeps_inner_writes() {
     exec(&rt, "RELEASE SAVEPOINT sp1");
     exec(&rt, "COMMIT");
 
-    let result = rt
-        .execute_query("SELECT id FROM sp_release")
-        .expect("select after commit");
+    let result = rt.exec("SELECT id FROM sp_release");
     assert_eq!(
         result.result.records.len(),
         2,
@@ -81,9 +80,7 @@ fn rollback_to_savepoint_discards_inner_writes() {
     exec(&rt, "ROLLBACK TO SAVEPOINT sp1");
     exec(&rt, "COMMIT");
 
-    let result = rt
-        .execute_query("SELECT id FROM sp_rollback")
-        .expect("select after commit");
+    let result = rt.exec("SELECT id FROM sp_rollback");
     assert_eq!(
         result.result.records.len(),
         1,
@@ -147,7 +144,7 @@ fn nested_savepoints_release_pops_inner() {
     );
     exec(&rt, "COMMIT");
 
-    let result = rt.execute_query("SELECT id FROM sp_nested").unwrap();
+    let result = rt.exec("SELECT id FROM sp_nested");
     assert_eq!(
         result.result.records.len(),
         2,
@@ -172,7 +169,7 @@ fn rollback_to_outer_savepoint_drops_inner_nested() {
     exec(&rt, "ROLLBACK TO SAVEPOINT outer_sp");
     exec(&rt, "COMMIT");
 
-    let result = rt.execute_query("SELECT id FROM sp_cascade").unwrap();
+    let result = rt.exec("SELECT id FROM sp_cascade");
     assert_eq!(
         result.result.records.len(),
         1,

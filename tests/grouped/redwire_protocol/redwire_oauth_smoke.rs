@@ -1,7 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use reddb::api::RedDBOptions;
 use reddb::auth::{OAuthConfig, OAuthIdentityMode, OAuthValidator, Role};
 use reddb::wire::redwire::{start_redwire_listener, RedWireConfig};
 use reddb::RedDBRuntime;
@@ -256,7 +255,7 @@ async fn start_fixture() -> Fixture {
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let cfg = RedWireConfig {
         bind_addr: addr.to_string(),
         auth_store: None,

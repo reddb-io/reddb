@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_file::{WalFrames, WAL_FILE_HEADER_BYTES};
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
@@ -15,9 +18,7 @@ fn open(folder: &Path) -> Result<RedDBRuntime, String> {
 }
 
 fn ids(runtime: &RedDBRuntime) -> Vec<String> {
-    let rows = runtime
-        .execute_query("SELECT id FROM t ORDER BY id")
-        .expect("rows");
+    let rows = runtime.exec("SELECT id FROM t ORDER BY id");
     let ids = rows.result.records.iter();
     ids.map(|row| row.get("id").expect("id").display_string())
         .collect()
@@ -116,9 +117,7 @@ fn a_write_that_never_finished_does_not_stop_the_start() {
         std::fs::write(cut.join(name), &bytes).expect("log");
         let runtime = open(&cut).unwrap_or_else(|error| panic!("block {block}: {error}"));
         assert_eq!(ids(&runtime).len(), ROWS - 1, "block {block}");
-        runtime
-            .execute_query("INSERT INTO t (id, v) VALUES (100, 'x')")
-            .expect("insert");
+        runtime.exec("INSERT INTO t (id, v) VALUES (100, 'x')");
         let stored = ids(&runtime);
         drop(runtime);
         let runtime = open(&cut).unwrap_or_else(|error| panic!("block {block}, again: {error}"));
@@ -146,9 +145,7 @@ fn a_log_without_a_header_does_not_stop_the_start() {
         }
         let runtime = open(&cut).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(ids(&runtime).len(), ROWS, "{name}");
-        runtime
-            .execute_query("INSERT INTO t (id, v) VALUES (100, 'x')")
-            .expect("insert");
+        runtime.exec("INSERT INTO t (id, v) VALUES (100, 'x')");
         drop(runtime);
         let runtime = open(&cut).unwrap_or_else(|error| panic!("{name}, again: {error}"));
         assert_eq!(ids(&runtime).len(), ROWS + 1, "{name}");

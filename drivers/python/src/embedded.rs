@@ -53,8 +53,7 @@ impl EmbeddedRuntime {
     }
 
     pub fn temporary() -> Result<Self, String> {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::temporary()).map_err(|e| e.to_string())?;
+        let rt = RedDBRuntime::in_memory().map_err(|e| e.to_string())?;
         Ok(Self {
             runtime: Arc::new(rt),
         })

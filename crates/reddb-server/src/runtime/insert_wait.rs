@@ -113,14 +113,13 @@ pub(super) fn run_before_commit() -> RedDBResult<()> {
 mod tests {
     use super::*;
     use crate::runtime::mvcc::set_current_connection_id;
-    use crate::RedDBOptions;
     use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
     use std::thread::JoinHandle;
 
     const LONG: Duration = Duration::from_secs(30);
 
     fn profiles() -> RedDBRuntime {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
             "CREATE DOCUMENT profiles",
             "CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH",
@@ -140,9 +139,7 @@ mod tests {
     }
 
     fn writers(runtime: &RedDBRuntime) -> Vec<String> {
-        let rows = runtime
-            .execute_query("SELECT email, writer FROM profiles ORDER BY email")
-            .expect("read");
+        let rows = runtime.exec("SELECT email, writer FROM profiles ORDER BY email");
         rows.result
             .records
             .iter()
@@ -271,10 +268,8 @@ mod tests {
     fn an_insert_does_not_wait_for_an_open_transaction() {
         let runtime = profiles();
         set_current_connection_id(28_703);
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query(&insert(&["ada"], 1, ""))
-            .expect("insert in the transaction");
+        runtime.exec("BEGIN");
+        runtime.exec(&insert(&["ada"], 1, ""));
         let limit = runtime.inner.lock_manager.config().default_timeout;
         let started = Instant::now();
         let error = start(
@@ -286,17 +281,15 @@ mod tests {
         .expect_err("the key belongs to an open transaction");
         assert!(started.elapsed() < limit / 2);
         assert!(error.to_string().contains("serialization conflict"));
-        runtime.execute_query("SAVEPOINT s").expect("savepoint");
-        runtime
-            .execute_query(&insert(&["bob"], 1, ""))
-            .expect("insert in the savepoint");
+        runtime.exec("SAVEPOINT s");
+        runtime.exec(&insert(&["bob"], 1, ""));
         let started = Instant::now();
         start(&runtime, insert(&["bob"], 2, ""))
             .recv_timeout(LONG)
             .expect("the INSERT ended")
             .expect_err("the key belongs to an open savepoint");
         assert!(started.elapsed() < limit / 2);
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("ROLLBACK");
     }
 
     #[test]

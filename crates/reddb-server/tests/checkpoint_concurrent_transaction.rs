@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +21,7 @@ fn open(path: &Path) -> RedDBRuntime {
 }
 
 fn sql(runtime: &RedDBRuntime, query: &str) {
-    runtime.execute_query(query).expect("fixture SQL");
+    runtime.exec(query);
 }
 
 fn checkpoint_child(path: &Path, explicit: bool, insert_batch: bool) {
@@ -160,9 +163,7 @@ fn crash_case(name: &str, explicit: bool, insert_batch: bool) {
     let expected = if explicit { "0" } else { "9" };
     for table in 0..16 {
         if insert_batch {
-            let result = restored
-                .execute_query(&format!("SELECT id,n FROM target_{table} ORDER BY id"))
-                .expect("recovered inserted rows");
+            let result = restored.exec(&format!("SELECT id,n FROM target_{table} ORDER BY id"));
             let expected = if explicit {
                 vec![(1, 0)]
             } else {
@@ -179,9 +180,7 @@ fn crash_case(name: &str, explicit: bool, insert_batch: bool) {
             }
             continue;
         }
-        let result = restored
-            .execute_query(&format!("SELECT n FROM target_{table} WHERE id=1"))
-            .expect("recovered row");
+        let result = restored.exec(&format!("SELECT n FROM target_{table} WHERE id=1"));
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("n").expect("n").to_string(),

@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -358,12 +361,8 @@ fn primary_runtime_materializes_reddb_file_wal_segments_for_commits() {
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("runtime boots");
-    runtime
-        .execute_query("INSERT INTO redwal_items (id, name) VALUES (1, 'alpha')")
-        .expect("insert row");
-    runtime
-        .execute_query("INSERT INTO redwal_items (id, name) VALUES (2, 'beta')")
-        .expect("insert second row");
+    runtime.exec("INSERT INTO redwal_items (id, name) VALUES (1, 'alpha')");
+    runtime.exec("INSERT INTO redwal_items (id, name) VALUES (2, 'beta')");
 
     let head_lsn = runtime.primary_logical_head_lsn();
     assert!(head_lsn >= 2, "primary should advance logical WAL");
@@ -481,9 +480,7 @@ fn primary_runtime_writes_redwal_to_promoted_timeline() {
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("runtime boots");
-    runtime
-        .execute_query("INSERT INTO promoted_wal_items (id, name) VALUES (1, 'before')")
-        .expect("insert before promotion");
+    runtime.exec("INSERT INTO promoted_wal_items (id, name) VALUES (1, 'before')");
     runtime
         .record_failover_timeline_promotion("replica-a", runtime.primary_logical_head_lsn())
         .expect("record promotion timeline");
@@ -498,9 +495,7 @@ fn primary_runtime_writes_redwal_to_promoted_timeline() {
         .expect("promoted primary-replica file plan");
     assert_eq!(promoted_plan.timeline, reddb_file::TimelineId(2));
 
-    runtime
-        .execute_query("INSERT INTO promoted_wal_items (id, name) VALUES (2, 'after')")
-        .expect("insert after promotion");
+    runtime.exec("INSERT INTO promoted_wal_items (id, name) VALUES (2, 'after')");
     let head_lsn = runtime.primary_logical_head_lsn();
     runtime
         .primary_replication()

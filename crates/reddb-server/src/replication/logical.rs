@@ -2322,11 +2322,9 @@ mod tests {
         let replica = RedDB::new();
         for turn in 0..20 {
             let name = format!("made{turn}");
-            primary
-                .execute_query(&format!(
-                    "CREATE TABLE {name} (id INTEGER PRIMARY KEY, note TEXT)"
-                ))
-                .expect("create");
+            primary.exec(&format!(
+                "CREATE TABLE {name} (id INTEGER PRIMARY KEY, note TEXT)"
+            ));
             let contract = primary.db().collection_contract(&name).expect("contract");
             let record = |contract: crate::physical::CollectionContract| {
                 let mut record = record(1, b"");
@@ -2352,12 +2350,9 @@ mod tests {
     fn transaction_members_become_visible_together() {
         let replica =
             crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("replica");
-        replica
-            .execute_query("CREATE TABLE users (id INT, payload BLOB)")
-            .expect("schema");
+        replica.exec("CREATE TABLE users (id INT, payload BLOB)");
         assert!(replica
-            .execute_query("SELECT id FROM users")
-            .expect("initialize read metadata")
+            .exec("SELECT id FROM users")
             .result
             .records
             .is_empty());
@@ -2382,15 +2377,7 @@ mod tests {
             .expect("apply worker")
             .expect("apply transaction");
         assert!(during.expect("concurrent query").result.records.is_empty());
-        assert_eq!(
-            replica
-                .execute_query("SELECT id FROM users")
-                .expect("query")
-                .result
-                .records
-                .len(),
-            2
-        );
+        assert_eq!(replica.exec("SELECT id FROM users").result.records.len(), 2);
     }
 
     #[test]
@@ -2427,9 +2414,7 @@ mod tests {
     fn transaction_retry_supersedes_versions_from_aborted_apply() {
         let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
             .expect("in-memory replica should open");
-        replica
-            .execute_query("CREATE TABLE users (id INT, payload BLOB)")
-            .expect("users table should be created");
+        replica.exec("CREATE TABLE users (id INT, payload BLOB)");
         let applier = LogicalChangeApplier::new(0);
         applier
             .apply(
@@ -2462,15 +2447,7 @@ mod tests {
         assert!(applier
             .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
             .is_err());
-        assert_eq!(
-            replica
-                .execute_query("SELECT * FROM users")
-                .expect("users query should succeed after failed apply")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(replica.exec("SELECT * FROM users").result.records.len(), 1);
         applier
             .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
             .expect("transaction retry should apply");
@@ -2481,12 +2458,7 @@ mod tests {
             .expect("users collection should exist")
             .query_all(|_| true);
         assert_eq!(
-            replica
-                .execute_query("SELECT * FROM users")
-                .expect("users query should succeed after retry")
-                .result
-                .records
-                .len(),
+            replica.exec("SELECT * FROM users").result.records.len(),
             1,
             "versions: {:?}",
             versions
@@ -2598,12 +2570,8 @@ mod tests {
     #[test]
     fn failed_same_id_replay_restores_the_secondary_index() {
         let receiver = crate::RedDBRuntime::in_memory().expect("receiver");
-        receiver
-            .execute_query("CREATE TABLE users (balance INT)")
-            .expect("table");
-        receiver
-            .execute_query("CREATE INDEX by_balance ON users (balance) USING BTREE")
-            .expect("index");
+        receiver.exec("CREATE TABLE users (balance INT)");
+        receiver.exec("CREATE INDEX by_balance ON users (balance) USING BTREE");
         let db = receiver.db();
         let change = |lsn, operation, value| {
             let mut row = table_row_entity(1);
@@ -2630,10 +2598,9 @@ mod tests {
                 .any(|index| index.name == "by_balance"));
             let counts = [10, 17].map(|value| {
                 receiver
-                    .execute_query(&format!(
+                    .exec(&format!(
                         "SELECT balance FROM users WHERE balance = {value}"
                     ))
-                    .expect("indexed read")
                     .result
                     .records
                     .len()
@@ -3112,9 +3079,7 @@ mod tests {
     fn failed_replay_cannot_hide_an_already_committed_transaction() {
         let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
             .expect("in-memory replica should open");
-        replica
-            .execute_query("CREATE TABLE users (id INT, payload BLOB)")
-            .expect("users table should be created");
+        replica.exec("CREATE TABLE users (id INT, payload BLOB)");
         let transaction =
             ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
         LogicalChangeApplier::new(0)
@@ -3128,15 +3093,7 @@ mod tests {
         assert!(LogicalChangeApplier::new(0)
             .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
             .is_err());
-        assert_eq!(
-            replica
-                .execute_query("SELECT * FROM users")
-                .expect("users query should succeed after failed replay")
-                .result
-                .records
-                .len(),
-            2
-        );
+        assert_eq!(replica.exec("SELECT * FROM users").result.records.len(), 2);
     }
 
     #[test]
@@ -3867,7 +3824,7 @@ mod tests {
     #[test]
     fn range_batches_reject_foreign_series_ids_before_publishing_progress() {
         let replica = crate::RedDBRuntime::in_memory().unwrap();
-        replica.execute_query("CREATE TIMESERIES samples").unwrap();
+        replica.exec("CREATE TIMESERIES samples");
         let db = replica.db();
         let store = db.store();
         let id = crate::runtime::intern_timeseries_series(
@@ -3962,10 +3919,10 @@ mod tests {
         ];
         for index in indexes {
             let replica = crate::RedDBRuntime::in_memory().unwrap();
-            replica.execute_query("CREATE TIMESERIES samples").unwrap();
+            replica.exec("CREATE TIMESERIES samples");
             if !index.is_empty() {
                 let sql = format!("CREATE INDEX i ON samples ({index}");
-                replica.execute_query(&sql).unwrap();
+                replica.exec(&sql);
             }
             let db = replica.db();
             let applier = LogicalChangeApplier::new(0);
@@ -3984,7 +3941,7 @@ mod tests {
             }
             let found = conditions.map(|condition| {
                 let sql = format!("SELECT metric FROM samples WHERE {condition}");
-                replica.execute_query(&sql).unwrap().result.records.len()
+                replica.exec(&sql).result.records.len()
             });
             assert_eq!(found, [2, 2, 1], "index ({index}");
         }
@@ -4048,9 +4005,7 @@ mod tests {
     ) {
         let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
             .expect("in-memory replica");
-        replica
-            .execute_query("CREATE TABLE metrics (id INT, val INT)")
-            .expect("create table");
+        replica.exec("CREATE TABLE metrics (id INT, val INT)");
         let db = replica.db();
         let format_version = db.store().format_version();
         let applier = LogicalChangeApplier::new(0);
@@ -4098,12 +4053,7 @@ mod tests {
         assert_eq!(applied, 64);
         assert_eq!(applier.last_applied_lsn(), 64);
         assert_eq!(
-            replica
-                .execute_query("SELECT id FROM metrics")
-                .expect("query metrics")
-                .result
-                .records
-                .len(),
+            replica.exec("SELECT id FROM metrics").result.records.len(),
             64
         );
         let divergent_cross = vec![make_row_record(
@@ -4155,8 +4105,7 @@ mod tests {
         assert_eq!(applied_upd, 1);
         assert_eq!(applier.last_applied_lsn(), 65);
         let live_after = replica
-            .execute_query("SELECT id, val FROM metrics WHERE id = 1")
-            .expect("select updated row")
+            .exec("SELECT id, val FROM metrics WHERE id = 1")
             .result
             .records;
         assert_eq!(
@@ -4165,12 +4114,7 @@ mod tests {
             "MVCC update must supersede old physical version, leaving exactly 1 live row for id=1"
         );
         assert_eq!(
-            replica
-                .execute_query("SELECT id FROM metrics")
-                .expect("count all live rows")
-                .result
-                .records
-                .len(),
+            replica.exec("SELECT id FROM metrics").result.records.len(),
             64
         );
     }
@@ -4267,8 +4211,7 @@ mod tests {
         replica.index_store_ref().set_mutation_test_hook(None);
         for runtime in [&replica, &open(&copy.path().join("replica.rdb"))] {
             let rows = runtime
-                .execute_query("SELECT value FROM cache ORDER BY key")
-                .expect("read")
+                .exec("SELECT value FROM cache ORDER BY key")
                 .result
                 .records;
             let values: Vec<_> = rows.iter().map(|row| row.get("value").cloned()).collect();
@@ -4348,12 +4291,7 @@ mod tests {
             )
             .expect("seed insert applies");
         assert_eq!(
-            replica
-                .execute_query("KV GET cache.alpha")
-                .expect("read seed")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
             Some(&Value::text("v0"))
         );
         let wave = vec![
@@ -4373,12 +4311,7 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(applier.last_applied_lsn(), 1);
         assert_eq!(
-            replica
-                .execute_query("KV GET cache.alpha")
-                .expect("read after rollback")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
             Some(&Value::text("v0")),
             "failed wave must roll back transaction XIDs and preserve prior live value"
         );
@@ -4406,27 +4339,16 @@ mod tests {
         );
         assert_eq!(applier.last_applied_lsn(), 4);
         assert_eq!(
-            replica
-                .execute_query("KV GET cache.alpha")
-                .expect("read alpha")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
             Some(&Value::text("v2"))
         );
         assert_eq!(
-            replica
-                .execute_query("KV GET cache.beta")
-                .expect("read beta")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET cache.beta").result.records[0].get("value"),
             Some(&Value::text("b0"))
         );
         assert_eq!(
             replica
-                .execute_query("SELECT key, value FROM cache")
-                .expect("select live cache rows")
+                .exec("SELECT key, value FROM cache")
                 .result
                 .records
                 .len(),

@@ -25,14 +25,10 @@ fn metadata_wal_failures_leave_branches_checkout_tags_and_reset_unchanged() {
     let runtime = RedDBRuntime::in_memory().unwrap();
     let connection = 9701;
     crate::runtime::execution_context::set_current_connection_id(connection);
-    runtime
-        .execute_query("CREATE TABLE items (value INT)")
-        .unwrap();
+    runtime.exec("CREATE TABLE items (value INT)");
     runtime.vcs_set_versioned("items", true).unwrap();
     let base = commit(&runtime, connection);
-    runtime
-        .execute_query("INSERT INTO items (value) VALUES (1)")
-        .unwrap();
+    runtime.exec("INSERT INTO items (value) VALUES (1)");
     let head = commit(&runtime, connection);
     let store = runtime.db().store();
     let fail = || {

@@ -829,9 +829,7 @@ mod pruning_tests {
             .expect("persistent graph runtime")
         };
         let read = |runtime: &RedDBRuntime| {
-            let reply = runtime
-                .execute_query("MATCH (n:person) RETURN n.title AS title")
-                .expect("read graph nodes");
+            let reply = runtime.exec("MATCH (n:person) RETURN n.title AS title");
             assert_eq!(reply.result.records.len(), 1);
             assert_eq!(
                 reply.result.records[0].get("title"),
@@ -839,31 +837,23 @@ mod pruning_tests {
             );
         };
         let runtime = open();
-        runtime.execute_query("CREATE GRAPH people").expect("graph");
-        runtime
-            .execute_query(
-                "INSERT INTO people NODE (label,node_type,title) VALUES ('alice','person','Alice')",
-            )
-            .expect("graph node");
-        runtime
-            .execute_query("CREATE VECTOR embeddings DIM 2 METRIC cosine")
-            .unwrap();
+        runtime.exec("CREATE GRAPH people");
+        runtime.exec(
+            "INSERT INTO people NODE (label,node_type,title) VALUES ('alice','person','Alice')",
+        );
+        runtime.exec("CREATE VECTOR embeddings DIM 2 METRIC cosine");
         for content in ["Alice", "Alice", "missing"] {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO embeddings VECTOR (dense,content) VALUES ([1,0],'{content}')"
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "INSERT INTO embeddings VECTOR (dense,content) VALUES ([1,0],'{content}')"
+            ));
         }
         let check_join = |runtime: &RedDBRuntime| {
             for (join, expected) in [("JOIN", 2), ("LEFT JOIN", 3)] {
-                let reply = runtime
-                    .execute_query(&format!(
-                        "FROM (VECTOR SEARCH embeddings SIMILAR TO [1,0] MODE EXACT LIMIT 3) AS v \
+                let reply = runtime.exec(&format!(
+                    "FROM (VECTOR SEARCH embeddings SIMILAR TO [1,0] MODE EXACT LIMIT 3) AS v \
                          {join} GRAPH (n:person) ON v.content = n.title \
                          RETURN v.content AS name, n.title AS title"
-                    ))
-                    .expect("join vector candidates to graph");
+                ));
                 let rows = &reply.result.records;
                 assert_eq!(rows.len(), expected, "{join}: {rows:?}");
                 let alice = Value::text("Alice");

@@ -2323,9 +2323,7 @@ mod recovery_tests {
             .with_bounded_disk_residency(true);
         let runtime =
             std::sync::Arc::new(RedDBRuntime::with_options(options.clone()).expect("runtime"));
-        runtime
-            .execute_query("CREATE SKETCH frequencies")
-            .expect("create sketch");
+        runtime.exec("CREATE SKETCH frequencies");
         runtime.checkpoint().expect("baseline checkpoint");
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
         let mut workers = Vec::new();
@@ -2335,9 +2333,7 @@ mod recovery_tests {
             workers.push(std::thread::spawn(move || {
                 barrier.wait();
                 for _ in 0..10 {
-                    runtime
-                        .execute_query("SKETCH ADD frequencies 'red' 1")
-                        .expect("add");
+                    runtime.exec("SKETCH ADD frequencies 'red' 1");
                 }
             }));
         }
@@ -2352,9 +2348,7 @@ mod recovery_tests {
         runtime.graceful_shutdown(false).expect("shutdown");
         drop(runtime);
         let reopened = RedDBRuntime::with_options(options).expect("reopen");
-        let count = reopened
-            .execute_query("SKETCH COUNT frequencies 'red'")
-            .expect("sketch count");
+        let count = reopened.exec("SKETCH COUNT frequencies 'red'");
         assert_eq!(
             count.result.records[0]
                 .get("estimate")
@@ -2381,7 +2375,7 @@ mod recovery_tests {
                 "CREATE SKETCH frequencies",
                 "CREATE FILTER seen",
             ] {
-                runtime.execute_query(query).expect("create structure");
+                runtime.exec(query);
             }
             runtime.checkpoint().expect("baseline checkpoint");
             for query in [
@@ -2390,7 +2384,7 @@ mod recovery_tests {
                 "FILTER ADD seen 'alice'",
                 "CREATE TABLE ordinary (id INT)",
             ] {
-                runtime.execute_query(query).expect("acknowledged mutation");
+                runtime.exec(query);
             }
             let hook = std::env::var("REDDB_TEST_PROBABILISTIC_SNAPSHOT_HOOK").expect("fault hook");
             std::env::set_var(hook, "1");
@@ -2421,9 +2415,7 @@ mod recovery_tests {
                 .with_bounded_disk_residency(true);
             for _ in 0..2 {
                 let runtime = RedDBRuntime::with_options(options.clone()).expect("recover runtime");
-                let hll = runtime
-                    .execute_query("HLL COUNT visitors")
-                    .expect("HLL count");
+                let hll = runtime.exec("HLL COUNT visitors");
                 assert_eq!(
                     hll.result.records[0]
                         .get("count")
@@ -2431,9 +2423,7 @@ mod recovery_tests {
                         .display_string(),
                     "3"
                 );
-                let sketch = runtime
-                    .execute_query("SKETCH COUNT frequencies 'red'")
-                    .expect("sketch count");
+                let sketch = runtime.exec("SKETCH COUNT frequencies 'red'");
                 assert_eq!(
                     sketch.result.records[0]
                         .get("estimate")
@@ -2441,9 +2431,7 @@ mod recovery_tests {
                         .display_string(),
                     "3"
                 );
-                let filter = runtime
-                    .execute_query("FILTER CHECK seen 'alice'")
-                    .expect("filter check");
+                let filter = runtime.exec("FILTER CHECK seen 'alice'");
                 assert_eq!(
                     filter.result.records[0]
                         .get("exists")
@@ -2969,7 +2957,7 @@ mod recovery_tests {
             "SKETCH ADD top_endpoints_sketch '/v1/metrics' 15",
             "FILTER ADD dedup_events_filter 'evt-seed'",
         ] {
-            runtime.execute_query(query).expect("seed query");
+            runtime.exec(query);
         }
         assert_red_config_clean(&runtime);
         runtime.checkpoint().expect("checkpoint 1");
@@ -2979,16 +2967,14 @@ mod recovery_tests {
             "SKETCH ADD top_endpoints_sketch '/v1/metrics' 5",
             "FILTER ADD dedup_events_filter 'evt-sigkill'",
         ] {
-            runtime.execute_query(query).expect("delta query");
+            runtime.exec(query);
         }
         assert_red_config_clean(&runtime);
         drop(runtime);
 
         let reopened = RedDBRuntime::with_options(options.clone()).expect("reopen runtime");
         assert_red_config_clean(&reopened);
-        let sketch = reopened
-            .execute_query("SKETCH COUNT top_endpoints_sketch '/v1/metrics'")
-            .expect("sketch count");
+        let sketch = reopened.exec("SKETCH COUNT top_endpoints_sketch '/v1/metrics'");
         assert_eq!(
             sketch.result.records[0]
                 .get("estimate")
@@ -2997,9 +2983,7 @@ mod recovery_tests {
             "20"
         );
         for elem in ["evt-seed", "evt-sigkill"] {
-            let filter = reopened
-                .execute_query(&format!("FILTER CHECK dedup_events_filter '{elem}'"))
-                .expect("filter check");
+            let filter = reopened.exec(&format!("FILTER CHECK dedup_events_filter '{elem}'"));
             assert_eq!(
                 filter.result.records[0]
                     .get("exists")
@@ -3008,9 +2992,7 @@ mod recovery_tests {
                 "true"
             );
         }
-        let hll = reopened
-            .execute_query("HLL COUNT active_tenants_hll")
-            .expect("hll count");
+        let hll = reopened.exec("HLL COUNT active_tenants_hll");
         assert_eq!(
             hll.result.records[0]
                 .get("count")
@@ -3018,9 +3000,7 @@ mod recovery_tests {
                 .display_string(),
             "4"
         );
-        reopened
-            .execute_query("DROP SKETCH top_endpoints_sketch")
-            .expect("drop sketch");
+        reopened.exec("DROP SKETCH top_endpoints_sketch");
         reopened.checkpoint().expect("checkpoint after drop");
         assert_red_config_clean(&reopened);
         reopened.graceful_shutdown(false).expect("shutdown");
@@ -3047,9 +3027,7 @@ mod recovery_tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("open runtime");
-        runtime
-            .execute_query("CREATE FILTER ddl_filter CAPACITY 1000")
-            .expect("create filter");
+        runtime.exec("CREATE FILTER ddl_filter CAPACITY 1000");
         runtime.checkpoint().expect("baseline checkpoint");
         let mut live_filter = crate::storage::primitives::cuckoo_filter::CuckooFilter::new(1000);
         assert!(live_filter.insert(b"evt-seed"));
@@ -3099,9 +3077,7 @@ mod recovery_tests {
 
         let reopened = RedDBRuntime::with_options(options).expect("reopen runtime");
         for elem in ["evt-seed", "evt-sigkill"] {
-            let res = reopened
-                .execute_query(&format!("FILTER CHECK ddl_filter '{elem}'"))
-                .expect("filter check");
+            let res = reopened.exec(&format!("FILTER CHECK ddl_filter '{elem}'"));
             assert_eq!(
                 res.result.records[0]
                     .get("exists")
@@ -3122,7 +3098,7 @@ mod b148_tests {
 
     #[test]
     fn b148_oversized_create_statements_are_rejected_before_allocation() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for (name, statement, bound) in [
             (
                 "s",

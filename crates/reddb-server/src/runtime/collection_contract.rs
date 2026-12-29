@@ -109,9 +109,7 @@ mod tests {
 
     fn rows(runtime: &RedDBRuntime, table: &str, value: &str) -> Vec<(u64, String)> {
         runtime.invalidate_result_cache();
-        let answer = runtime
-            .execute_query(&format!("SELECT * FROM {table}"))
-            .expect("read");
+        let answer = runtime.exec(&format!("SELECT * FROM {table}"));
         let mut rows: Vec<_> = answer
             .result
             .records

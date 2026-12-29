@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 const TOO_LARGE: &[&str] = &[
@@ -46,7 +46,7 @@ fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
 }
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE t (id INT, big BIGINT, small BIGINT, huge FLOAT, part FLOAT, v BIGINT)",
         "CREATE TABLE other (id INT)",
@@ -180,7 +180,7 @@ fn counters_unsigned_and_identity_columns_stop_at_their_end() {
 const MANY: usize = 5_000;
 
 fn many() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE many (id INT PRIMARY KEY, a BIGINT, v BIGINT)",
         "CREATE INDEX many_a ON many (a) USING BTREE",

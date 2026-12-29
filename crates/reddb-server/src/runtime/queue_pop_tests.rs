@@ -361,7 +361,7 @@ fn a_read_during_a_pop_does_not_get_the_same_message() {
     let mut wrong = Vec::new();
     for create in ["CREATE QUEUE q", "CREATE QUEUE q FANOUT"] {
         for reads_the_queue in [false, true] {
-            let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+            let rt = RedDBRuntime::in_memory().expect("runtime");
             run(&rt, create);
             run(&rt, "QUEUE GROUP CREATE q g");
             for message in ["one", "two"] {
@@ -394,7 +394,7 @@ fn a_read_during_a_pop_does_not_get_the_same_message() {
 
 #[test]
 fn a_limited_queue_takes_no_message_too_many() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     run(&rt, "CREATE QUEUE q MAX_SIZE 3");
     for round in 0..3 {
         for message in 0..3 {

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb::application::vcs::{
@@ -7,12 +8,10 @@ use reddb::application::vcs::{
 };
 use reddb::application::VcsUseCases;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime boots"),
-    )
+    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime boots"))
 }
 
 fn author() -> Author {
@@ -469,9 +468,8 @@ fn a_finished_insert_does_not_stop_a_merge() {
                 rt.execute_query(sql).expect(sql);
             }
         }
-        rt.execute_query("INSERT INTO plain (id) VALUES (1)")
-            .expect("insert");
-        rt.execute_query("MERGE 'feature'").expect("merge");
+        rt.exec("INSERT INTO plain (id) VALUES (1)");
+        rt.exec("MERGE 'feature'");
         let rows = if diverge { 3 } else { 2 };
         assert_eq!(count(&rt, "kept"), rows, "diverge {diverge}");
         for sql in [
@@ -482,7 +480,7 @@ fn a_finished_insert_does_not_stop_a_merge() {
         }
         assert_eq!(count(&rt, "plain"), 2);
         assert_eq!(count(&rt, "kept"), rows + 1, "diverge {diverge}");
-        rt.execute_query("CHECKOUT feature").expect("checkout");
+        rt.exec("CHECKOUT feature");
         assert_eq!(count(&rt, "kept"), 2, "diverge {diverge}");
     }
     clear_current_connection_id();
@@ -527,8 +525,7 @@ fn an_open_transaction_still_stops_a_merge() {
 fn uncommitted_rows_of_a_versioned_table_still_stop_a_merge() {
     set_current_connection_id(5893);
     let rt = branch_ahead();
-    rt.execute_query("INSERT INTO kept (id) VALUES (3)")
-        .expect("insert");
+    rt.exec("INSERT INTO kept (id) VALUES (3)");
     let error = rt
         .execute_query("MERGE 'feature'")
         .expect_err("changes without a commit")

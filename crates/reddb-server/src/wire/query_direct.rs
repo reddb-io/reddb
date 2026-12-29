@@ -1585,8 +1585,7 @@ mod tests {
     }
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory())
-            .expect("runtime should open in-memory")
+        RedDBRuntime::in_memory().expect("runtime should open in-memory")
     }
 
     fn decode_wire_header(bytes: &[u8]) -> (Vec<String>, u32, usize) {
@@ -1606,16 +1605,13 @@ mod tests {
     }
 
     fn seed_users(rt: &RedDBRuntime) {
-        rt.execute_query("CREATE TABLE users (id INT, name TEXT, city TEXT, age INT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_age ON users (age) USING BTREE")
-            .unwrap();
-        rt.execute_query(
+        rt.exec("CREATE TABLE users (id INT, name TEXT, city TEXT, age INT)");
+        rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
+        rt.exec(
             "INSERT INTO users (id, name, city, age) VALUES \
              (1, 'a', 'NYC', 25), (2, 'b', 'LA', 30), (3, 'c', 'NYC', 35), \
              (4, 'd', 'NYC', 40), (5, 'e', 'LA', 45)",
-        )
-        .unwrap();
+        );
     }
 
     fn scans_serve(rt: &RedDBRuntime) -> [bool; 6] {
@@ -1691,8 +1687,7 @@ mod tests {
             );
         }
 
-        rt.execute_query("ALTER TABLE scans ENABLE ROW LEVEL SECURITY")
-            .unwrap();
+        rt.exec("ALTER TABLE scans ENABLE ROW LEVEL SECURITY");
         assert_eq!(scans_serve(&rt), [false; 6], "a table with row policies");
     }
 
@@ -1729,9 +1724,7 @@ mod tests {
                 started_rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("query started");
-                writer_rt
-                    .execute_query("UPDATE users SET age = 26 WHERE id = 1")
-                    .expect("publish indexed update");
+                writer_rt.exec("UPDATE users SET age = 26 WHERE id = 1");
                 published_tx.send(()).expect("release query");
             });
             let response = try_handle_query_binary_direct(&rt, sql);
@@ -1947,8 +1940,7 @@ mod tests {
 
         let rt = mk_runtime();
         seed_users(&rt);
-        rt.execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
+        rt.exec("CREATE INDEX idx_id ON users (id) USING HASH");
 
         let sql = "SELECT id, name FROM users WHERE id = 3";
         let resp = try_handle_query_binary_direct(&rt, sql)
@@ -1966,8 +1958,7 @@ mod tests {
     fn fast_path_returns_empty_hash_result_without_fallback() {
         let rt = mk_runtime();
         seed_users(&rt);
-        rt.execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
+        rt.exec("CREATE INDEX idx_id ON users (id) USING HASH");
 
         let sql = "SELECT id, name FROM users WHERE id = 999";
         let resp = try_handle_query_binary_direct(&rt, sql)
@@ -1981,7 +1972,7 @@ mod tests {
     fn answered_rows(rt: &RedDBRuntime, sql: &str) -> u32 {
         match try_handle_query_binary_direct(rt, sql) {
             Some(response) => decode_wire_header(&response).1,
-            None => rt.execute_query(sql).unwrap().result.records.len() as u32,
+            None => rt.exec(sql).result.records.len() as u32,
         }
     }
 
@@ -2002,7 +1993,7 @@ mod tests {
                     format!("INSERT INTO {table} (id, c) VALUES (1, {seven}), (2, NULL)"),
                     format!("CREATE INDEX ix_{table} ON {table} (c) USING {index}"),
                 ] {
-                    rt.execute_query(&sql).unwrap();
+                    rt.exec(&sql);
                 }
                 for tail in ["", " LIMIT 5"] {
                     let sql = format!("SELECT id FROM {table} WHERE c = 7{tail}");
@@ -2015,17 +2006,14 @@ mod tests {
     #[test]
     fn b410_deleted_rows_do_not_count_towards_the_limit() {
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE jobs (id INT, n INT)")
-            .unwrap();
+        rt.exec("CREATE TABLE jobs (id INT, n INT)");
         let rows: Vec<String> = (0..100).map(|i| format!("({i}, {i})")).collect();
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO jobs (id, n) VALUES {}",
             rows.join(", ")
-        ))
-        .unwrap();
-        rt.execute_query("CREATE INDEX ix_jobs_n ON jobs (n) USING BTREE")
-            .unwrap();
-        rt.execute_query("DELETE FROM jobs WHERE id < 50").unwrap();
+        ));
+        rt.exec("CREATE INDEX ix_jobs_n ON jobs (n) USING BTREE");
+        rt.exec("DELETE FROM jobs WHERE id < 50");
         for (condition, right) in [("n >= 0", 10), ("n BETWEEN 45 AND 52", 3)] {
             let sql = format!("SELECT id FROM jobs WHERE {condition} LIMIT 10");
             assert_eq!(answered_rows(&rt, &sql), right, "{sql}");
@@ -2075,8 +2063,7 @@ mod tests {
 
         let rt = mk_runtime();
         seed_users(&rt);
-        rt.execute_query("CREATE INDEX idx_city_age ON users (city, age) USING BTREE")
-            .unwrap();
+        rt.exec("CREATE INDEX idx_city_age ON users (city, age) USING BTREE");
 
         let sql = "SELECT id, city, age FROM users WHERE city = 'NYC' AND age > 30";
         let resp = try_handle_query_binary_direct(&rt, sql)
@@ -2099,20 +2086,17 @@ mod tests {
         use crate::wire::protocol::decode_value;
 
         let rt = mk_runtime();
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE users (id INT, name TEXT, email TEXT, age INT, city TEXT, score FLOAT, created_txt TEXT)",
-        )
-        .unwrap();
-        rt.execute_query("CREATE INDEX idx_city_age ON users (city, age) USING BTREE")
-            .unwrap();
-        rt.execute_query(
+        );
+        rt.exec("CREATE INDEX idx_city_age ON users (city, age) USING BTREE");
+        rt.exec(
             "INSERT INTO users (id, name, email, age, city, score, created_txt) VALUES \
              (1, 'a', 'a@example.com', 30, 'NYC', 80.0, 't1'), \
              (2, 'b', 'b@example.com', 35, 'NYC', 95.0, 't2'), \
              (3, 'c', 'c@example.com', 40, 'NYC', 60.0, 't3'), \
              (4, 'd', 'd@example.com', 30, 'LA', 99.0, 't4')",
-        )
-        .unwrap();
+        );
 
         let sql = "SELECT id, score FROM users WHERE city = 'NYC' AND age BETWEEN 20 AND 45 \
                    AND score > 70 ORDER BY score DESC LIMIT 2";
@@ -2153,19 +2137,16 @@ mod tests {
     #[test]
     fn fast_path_pure_between_with_limit_row_count_parity() {
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE t (id INT, age INT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_age ON t (age) USING BTREE")
-            .unwrap();
+        rt.exec("CREATE TABLE t (id INT, age INT)");
+        rt.exec("CREATE INDEX idx_age ON t (age) USING BTREE");
         for i in 0..500 {
             let age = 18 + (i % 50);
-            rt.execute_query(&format!("INSERT INTO t (id, age) VALUES ({i}, {age})"))
-                .unwrap();
+            rt.exec(&format!("INSERT INTO t (id, age) VALUES ({i}, {age})"));
         }
         let sql = "SELECT * FROM t WHERE age BETWEEN 25 AND 45 LIMIT 100";
 
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
-        let standard = rt.execute_query(sql).unwrap();
+        let standard = rt.exec(sql);
         let standard_rows = standard.result.records.len() as u32;
         let body = &fast[5..];
         let ncols = u16::from_le_bytes([body[0], body[1]]);
@@ -2183,25 +2164,21 @@ mod tests {
     #[test]
     fn fast_path_and_with_limit_returns_same_row_count_as_standard() {
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE u (id INT, city TEXT, age INT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_age ON u (age) USING BTREE")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_city ON u (city) USING HASH")
-            .unwrap();
+        rt.exec("CREATE TABLE u (id INT, city TEXT, age INT)");
+        rt.exec("CREATE INDEX idx_age ON u (age) USING BTREE");
+        rt.exec("CREATE INDEX idx_city ON u (city) USING HASH");
         let cities = ["NYC", "LA", "CHI", "HOU", "PHX"];
         for i in 0..500 {
             let city = cities[i % cities.len()];
             let age = 18 + (i % 50);
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO u (id, city, age) VALUES ({i}, '{city}', {age})"
-            ))
-            .unwrap();
+            ));
         }
 
         let sql = "SELECT * FROM u WHERE city = 'NYC' AND age > 20 LIMIT 100";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
-        let standard = rt.execute_query(sql).expect("standard path ok");
+        let standard = rt.exec(sql);
         let standard_rows = standard.result.records.len() as u32;
         let body = &fast[5..];
         let ncols = u16::from_le_bytes([body[0], body[1]]);
@@ -2221,47 +2198,37 @@ mod tests {
     #[test]
     fn fallback_predicate_is_applied_across_scan_strategies() {
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE fallback_rows (id INT, role TEXT, age INT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_fallback_age ON fallback_rows (age) USING BTREE")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_fallback_id ON fallback_rows (id) USING HASH")
-            .unwrap();
-        rt.execute_query(
+        rt.exec("CREATE TABLE fallback_rows (id INT, role TEXT, age INT)");
+        rt.exec("CREATE INDEX idx_fallback_age ON fallback_rows (age) USING BTREE");
+        rt.exec("CREATE INDEX idx_fallback_id ON fallback_rows (id) USING HASH");
+        rt.exec(
             "INSERT INTO fallback_rows (id, role, age) VALUES \
              (1, 'admin', 20), (2, 'guest', 30), (3, 'admin', 40)",
-        )
-        .unwrap();
+        );
 
         let predicate = "age BETWEEN 0 AND 100 AND role = CONFIG(app.missing.role, guest)";
         let select_sql = format!("SELECT id FROM fallback_rows WHERE {predicate}");
-        let standard = rt
-            .execute_query(&select_sql)
-            .expect("standard scan succeeds");
+        let standard = rt.exec(&select_sql);
         assert_eq!(standard.result.records.len(), 1);
         assert_eq!(
             standard.result.records[0].get("id"),
             Some(&Value::Integer(2))
         );
 
-        let full_scan = rt
-            .execute_query(
-                "SELECT id FROM fallback_rows \
+        let full_scan = rt.exec(
+            "SELECT id FROM fallback_rows \
                  WHERE role = CONFIG(app.missing.role, guest) ORDER BY id",
-            )
-            .expect("full scan succeeds");
+        );
         assert_eq!(full_scan.result.records.len(), 1);
         assert_eq!(
             full_scan.result.records[0].get("id"),
             Some(&Value::Integer(2))
         );
 
-        let hash_scan = rt
-            .execute_query(
-                "SELECT id FROM fallback_rows \
+        let hash_scan = rt.exec(
+            "SELECT id FROM fallback_rows \
                  WHERE id = 1 AND role = CONFIG(app.missing.role, guest)",
-            )
-            .expect("hash-index scan succeeds");
+        );
         assert!(
             hash_scan.result.records.is_empty(),
             "hash-index scan must reject a candidate that fails the fallback predicate"
@@ -2275,11 +2242,9 @@ mod tests {
             "direct indexed scan must apply the runtime fallback predicate"
         );
 
-        let aggregate = rt
-            .execute_query(&format!(
-                "SELECT role, COUNT(*) FROM fallback_rows WHERE {predicate} GROUP BY role"
-            ))
-            .expect("aggregate scan succeeds");
+        let aggregate = rt.exec(&format!(
+            "SELECT role, COUNT(*) FROM fallback_rows WHERE {predicate} GROUP BY role"
+        ));
         assert_eq!(
             aggregate.result.records.len(),
             1,
@@ -2312,7 +2277,7 @@ mod tests {
 
         let sql = "SELECT * FROM users WHERE age BETWEEN 30 AND 40";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
-        let standard_result = rt.execute_query(sql).expect("standard path ok");
+        let standard_result = rt.exec(sql);
         let expected_rows = standard_result.result.records.len() as u32;
         assert!(fast.len() > 5);
         let body = &fast[5..];
@@ -2340,12 +2305,9 @@ mod tests {
         use reddb_types::Value;
 
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE t (id INT, age INT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_age ON t (age) USING BTREE")
-            .unwrap();
-        rt.execute_query("INSERT INTO t (id, age) VALUES (1, 25), (2, 30), (3, 35)")
-            .unwrap();
+        rt.exec("CREATE TABLE t (id INT, age INT)");
+        rt.exec("CREATE INDEX idx_age ON t (age) USING BTREE");
+        rt.exec("INSERT INTO t (id, age) VALUES (1, 25), (2, 30), (3, 35)");
 
         let sql = "SELECT age AS years, id AS ident FROM t WHERE age BETWEEN 30 AND 30";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
@@ -2361,19 +2323,16 @@ mod tests {
     #[test]
     fn fast_path_full_range_after_create_index_matches_standard_count() {
         let rt = mk_runtime();
-        rt.execute_query("CREATE TABLE users (id INT, age INT)")
-            .unwrap();
+        rt.exec("CREATE TABLE users (id INT, age INT)");
         for i in 0..500 {
             let age = 18 + (i % 60);
-            rt.execute_query(&format!("INSERT INTO users (id, age) VALUES ({i}, {age})"))
-                .unwrap();
+            rt.exec(&format!("INSERT INTO users (id, age) VALUES ({i}, {age})"));
         }
-        rt.execute_query("CREATE INDEX idx_age ON users (age) USING BTREE")
-            .unwrap();
+        rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
 
         let sql = "SELECT * FROM users WHERE age BETWEEN 0 AND 200";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
-        let standard = rt.execute_query(sql).unwrap();
+        let standard = rt.exec(sql);
         let (_cols, nrows, _pos) = decode_wire_header(&fast);
 
         assert_eq!(nrows, 500);

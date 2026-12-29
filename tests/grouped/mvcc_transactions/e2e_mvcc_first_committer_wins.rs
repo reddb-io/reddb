@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::api::DurabilityMode;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
@@ -7,7 +8,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -22,9 +23,7 @@ fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
 }
 
 fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
-    let result = rt
-        .execute_query(&format!("SELECT rid FROM {table} WHERE id = {id}"))
-        .expect("select rid");
+    let result = rt.exec(&format!("SELECT rid FROM {table} WHERE id = {id}"));
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
@@ -33,9 +32,7 @@ fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
 }
 
 fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> Option<String> {
-    let result = rt
-        .execute_query(&format!("SELECT label FROM {table} WHERE rid = {rid}"))
-        .expect("select label");
+    let result = rt.exec(&format!("SELECT label FROM {table} WHERE rid = {rid}"));
     result
         .result
         .records
@@ -105,7 +102,7 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
         );
         for session in sessions {
             set_current_connection_id(session);
-            let update = rt.execute_query(&sql).expect("stage update");
+            let update = rt.exec(&sql);
             assert_eq!(update.affected_rows, 1);
         }
         clear_current_connection_id();
@@ -137,25 +134,19 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
                 .expect("second writer conflicts"),
         );
 
-        let rows = rt
-            .execute_query(&format!(
-                "SELECT id, revision, rid FROM fcw_simultaneous WHERE id = 'case_{attempt}'"
-            ))
-            .expect("indexed read");
+        let rows = rt.exec(&format!(
+            "SELECT id, revision, rid FROM fcw_simultaneous WHERE id = 'case_{attempt}'"
+        ));
         assert_eq!(rows.result.records.len(), 1);
         assert_eq!(uint(&rows.result.records[0], "revision"), 1);
-        let scanned = rt
-            .execute_query("SELECT id, revision, rid FROM fcw_simultaneous")
-            .expect("full scan");
+        let scanned = rt.exec("SELECT id, revision, rid FROM fcw_simultaneous");
         assert_eq!(scanned.result.records.len(), (attempt + 1) as usize);
     }
 
     rt.checkpoint().expect("checkpoint committed rows");
     drop(rt);
     let reopened = open();
-    let scanned = reopened
-        .execute_query("SELECT id, revision, rid FROM fcw_simultaneous")
-        .expect("full scan after reopen");
+    let scanned = reopened.exec("SELECT id, revision, rid FROM fcw_simultaneous");
     let ids = scanned
         .result
         .records
@@ -191,12 +182,7 @@ fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
 
     set_current_connection_id(43971);
     exec(&rt, "BEGIN");
-    assert_eq!(
-        rt.execute_query(update)
-            .expect("stage increment")
-            .affected_rows,
-        1
-    );
+    assert_eq!(rt.exec(update).affected_rows, 1);
     set_current_connection_id(43972);
     assert_conflict(&exec_err(&rt, update));
     assert_conflict(&exec_err(&rt, "DELETE FROM fcw_mixed_writers WHERE id = 1"));
@@ -209,12 +195,7 @@ fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
     assert_conflict(&exec_err(&rt, update));
     set_current_connection_id(43972);
     exec(&rt, "ROLLBACK");
-    assert_eq!(
-        rt.execute_query(update)
-            .expect("retry increment")
-            .affected_rows,
-        1
-    );
+    assert_eq!(rt.exec(update).affected_rows, 1);
     clear_current_connection_id();
 
     let verify = |rt: &RedDBRuntime| {
@@ -222,7 +203,7 @@ fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
             "SELECT id, rev, rid FROM fcw_mixed_writers",
             "SELECT id, rev, rid FROM fcw_mixed_writers WHERE id = 1",
         ] {
-            let result = rt.execute_query(query).expect("read committed row");
+            let result = rt.exec(query);
             assert_eq!(result.result.records.len(), 1, "{query}");
             assert_eq!(uint(&result.result.records[0], "rev"), 2);
             assert_eq!(uint(&result.result.records[0], "rid"), original);
@@ -259,9 +240,7 @@ fn concurrent_updates_same_logical_row_conflict_on_second_commit() {
     );
     for (session, expected) in [(43902, "first"), (43903, "second"), (43904, "base")] {
         set_current_connection_id(session);
-        let visible = rt
-            .execute_query("SELECT label FROM fcw_update")
-            .expect("staged views");
+        let visible = rt.exec("SELECT label FROM fcw_update");
         assert_eq!(visible.result.records.len(), 1);
         assert_eq!(text(&visible.result.records[0], "label"), expected);
     }
@@ -436,9 +415,7 @@ fn enclosing_rollback_discards_released_writes_on_reopen() {
     );
     drop(rt);
     let reopened = open();
-    let rows = reopened
-        .execute_query("SELECT id, label, rid FROM released_writes")
-        .unwrap();
+    let rows = reopened.exec("SELECT id, label, rid FROM released_writes");
     assert_eq!(rows.result.records.len(), 1);
     assert_eq!(text(&rows.result.records[0], "label"), "keep");
     assert_eq!(uint(&rows.result.records[0], "rid"), row);
@@ -471,15 +448,11 @@ fn stale_transaction_conflicts_with_autocommit_update() {
         &rt,
         &format!("UPDATE fcw_autocommit SET label = 'stale' WHERE rid = {eid}"),
     );
-    let own = rt
-        .execute_query("SELECT label FROM fcw_autocommit")
-        .expect("own staged row");
+    let own = rt.exec("SELECT label FROM fcw_autocommit");
     assert_eq!(own.result.records.len(), 1);
     assert_eq!(text(&own.result.records[0], "label"), "stale");
     set_current_connection_id(43944);
-    let scanned = rt
-        .execute_query("SELECT label FROM fcw_autocommit")
-        .expect("fresh reader");
+    let scanned = rt.exec("SELECT label FROM fcw_autocommit");
     assert_eq!(scanned.result.records.len(), 1);
     assert_eq!(text(&scanned.result.records[0], "label"), "auto");
     set_current_connection_id(43942);
@@ -493,14 +466,10 @@ fn stale_transaction_conflicts_with_autocommit_update() {
         &format!("DELETE FROM fcw_autocommit WHERE rid = {eid}"),
     );
     exec(&rt, "RELEASE SAVEPOINT inner_delete");
-    let own = rt
-        .execute_query("SELECT label FROM fcw_autocommit")
-        .expect("own deletion");
+    let own = rt.exec("SELECT label FROM fcw_autocommit");
     assert!(own.result.records.is_empty());
     set_current_connection_id(43944);
-    let scanned = rt
-        .execute_query("SELECT label FROM fcw_autocommit")
-        .expect("fresh reader during delete");
+    let scanned = rt.exec("SELECT label FROM fcw_autocommit");
     assert_eq!(scanned.result.records.len(), 1);
     assert_eq!(text(&scanned.result.records[0], "label"), "auto");
     set_current_connection_id(43945);
@@ -527,16 +496,12 @@ fn queue_push_dedup_key_is_first_committer_wins_under_transactions() {
 
     set_current_connection_id(43962);
     exec(&rt, "BEGIN");
-    let first = rt
-        .execute_query("QUEUE PUSH fcw_dedup 'first' DEDUP 'producer-1'")
-        .expect("first transactional dedup push");
+    let first = rt.exec("QUEUE PUSH fcw_dedup 'first' DEDUP 'producer-1'");
     let first_id = text(&first.result.records[0], "message_id");
 
     set_current_connection_id(43963);
     exec(&rt, "BEGIN");
-    let second = rt
-        .execute_query("QUEUE PUSH fcw_dedup 'second' DEDUP 'producer-1'")
-        .expect("second transactional dedup push");
+    let second = rt.exec("QUEUE PUSH fcw_dedup 'second' DEDUP 'producer-1'");
     let second_id = text(&second.result.records[0], "message_id");
     assert_ne!(
         second_id, first_id,
@@ -550,37 +515,27 @@ fn queue_push_dedup_key_is_first_committer_wins_under_transactions() {
 
     set_current_connection_id(43964);
     exec(&rt, "BEGIN");
-    let retry = rt
-        .execute_query("QUEUE PUSH fcw_dedup 'retry' DEDUP 'producer-1'")
-        .expect("retry observes committed dedup outcome");
+    let retry = rt.exec("QUEUE PUSH fcw_dedup 'retry' DEDUP 'producer-1'");
     assert_eq!(text(&retry.result.records[0], "message_id"), first_id);
     exec(&rt, "COMMIT");
 
-    let len = rt
-        .execute_query("QUEUE LEN fcw_dedup")
-        .expect("queue len after retry");
+    let len = rt.exec("QUEUE LEN fcw_dedup");
     assert_eq!(uint(&len.result.records[0], "len"), 1);
 
     set_current_connection_id(43965);
     exec(&rt, "BEGIN");
-    let rolled_back = rt
-        .execute_query("QUEUE PUSH fcw_dedup 'rolled-back' DEDUP 'producer-rollback'")
-        .expect("rolled-back dedup push");
+    let rolled_back = rt.exec("QUEUE PUSH fcw_dedup 'rolled-back' DEDUP 'producer-rollback'");
     let rolled_back_id = text(&rolled_back.result.records[0], "message_id");
     exec(&rt, "ROLLBACK");
 
     set_current_connection_id(43966);
-    let after_rollback = rt
-        .execute_query("QUEUE PUSH fcw_dedup 'after-rollback' DEDUP 'producer-rollback'")
-        .expect("dedup key should be reusable after rollback");
+    let after_rollback = rt.exec("QUEUE PUSH fcw_dedup 'after-rollback' DEDUP 'producer-rollback'");
     assert_ne!(
         text(&after_rollback.result.records[0], "message_id"),
         rolled_back_id,
         "rolled-back dedup outcome must not be reused"
     );
-    let len = rt
-        .execute_query("QUEUE LEN fcw_dedup")
-        .expect("queue len after rollback reuse");
+    let len = rt.exec("QUEUE LEN fcw_dedup");
     assert_eq!(uint(&len.result.records[0], "len"), 2);
 
     clear_current_connection_id();

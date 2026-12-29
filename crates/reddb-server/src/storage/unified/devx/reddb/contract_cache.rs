@@ -11,9 +11,7 @@ mod tests {
 
     fn fixture() -> CollectionContract {
         let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("KV PUT catalog.item = 1")
-            .expect("seed");
+        runtime.exec("KV PUT catalog.item = 1");
         runtime
             .db()
             .collection_contract("catalog")
@@ -168,8 +166,7 @@ mod tests {
                 .expect("cluster preset"),
         )
         .expect("open persistent runtime");
-        rt.execute_query("CREATE TABLE seed_tbl (id INT PRIMARY KEY)")
-            .expect("create seed_tbl");
+        rt.exec("CREATE TABLE seed_tbl (id INT PRIMARY KEY)");
 
         let db = rt.db();
         let store = db.store();
@@ -249,15 +246,11 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let rt_ddl = Arc::clone(&rt);
         let ddl = std::thread::spawn(move || {
-            rt_ddl
-                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
+            rt_ddl.exec("SET CONFIG runtime.result_cache.enabled = false");
             for i in 0..16 {
-                rt_ddl
-                    .execute_query(&format!(
-                        "CREATE TABLE t{i} (id INT PRIMARY KEY, body TEXT)"
-                    ))
-                    .expect("create table");
+                rt_ddl.exec(&format!(
+                    "CREATE TABLE t{i} (id INT PRIMARY KEY, body TEXT)"
+                ));
             }
             let _ = done_tx.send(());
         });

@@ -2,11 +2,11 @@ use reddb::runtime::mvcc::{
     clear_current_connection_id, clear_current_tenant, set_current_connection_id,
     set_current_tenant,
 };
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {

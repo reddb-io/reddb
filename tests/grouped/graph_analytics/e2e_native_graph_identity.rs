@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::VcsUseCases;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::runtime::{RuntimeGraphDirection, RuntimeGraphPathAlgorithm, RuntimeGraphProjection};
@@ -26,9 +27,7 @@ fn fixture(runtime: &RedDBRuntime) -> String {
 }
 
 fn node_id(runtime: &RedDBRuntime, label: &str) -> String {
-    let result = runtime
-        .execute_query(&format!("GRAPH PROPERTIES '{label}'"))
-        .expect("properties");
+    let result = runtime.exec(&format!("GRAPH PROPERTIES '{label}'"));
     result.result.records[0]
         .get("node_id")
         .expect("node id")
@@ -64,11 +63,9 @@ fn assert_native(runtime: &RedDBRuntime, rid: &str, score: i64, node_type: &str)
     ] {
         assert_eq!(labels(runtime, query), ["alice", "bob"], "{query}");
     }
-    let path = runtime
-        .execute_query(&format!(
-            "GRAPH SHORTEST_PATH 'alice' TO '{rid}' ALGORITHM dijkstra"
-        ))
-        .expect("stable target");
+    let path = runtime.exec(&format!(
+        "GRAPH SHORTEST_PATH 'alice' TO '{rid}' ALGORITHM dijkstra"
+    ));
     assert_eq!(
         path.result.records[0].get("path_found"),
         Some(&Value::Boolean(true))
@@ -95,9 +92,7 @@ fn assert_native(runtime: &RedDBRuntime, rid: &str, score: i64, node_type: &str)
         node_type.to_ascii_lowercase()
     );
     assert_eq!(indexed_path.hop_count, 1);
-    let props = runtime
-        .execute_query("GRAPH PROPERTIES 'bob'")
-        .expect("visible properties");
+    let props = runtime.exec("GRAPH PROPERTIES 'bob'");
     assert_eq!(props.result.records.len(), 1);
     assert_eq!(
         props.result.records[0].get("node_id"),
@@ -111,9 +106,7 @@ fn assert_native(runtime: &RedDBRuntime, rid: &str, score: i64, node_type: &str)
         props.result.records[0].get("node_type"),
         Some(&Value::text(node_type))
     );
-    let components = runtime
-        .execute_query("SELECT * FROM components(links)")
-        .expect("components");
+    let components = runtime.exec("SELECT * FROM components(links)");
     assert_eq!(components.result.records.len(), 2);
     assert_eq!(
         components.result.records[0].get("island_id"),
@@ -191,8 +184,7 @@ fn native_graph_rls_matches_pattern_visibility() {
     );
     assert_eq!(
         runtime
-            .execute_query("SELECT * FROM components(links)")
-            .expect("components")
+            .exec("SELECT * FROM components(links)")
             .result
             .records
             .len(),
@@ -216,9 +208,7 @@ fn native_graph_rls_matches_pattern_visibility() {
         labels(&runtime, "GRAPH NEIGHBORHOOD 'alice' DEPTH 2"),
         ["alice"]
     );
-    let denied = runtime
-        .execute_query(&query)
-        .expect("denied edge is absent");
+    let denied = runtime.exec(&query);
     assert_eq!(
         denied.result.records[0].get("path_found"),
         Some(&Value::Boolean(false))
@@ -352,9 +342,7 @@ fn native_properties_preserve_id_precedence_and_label_ambiguity() {
         &runtime,
         &format!("INSERT INTO links NODE (label,node_type,score) VALUES ('{rid}','Person',9)"),
     );
-    let properties = runtime
-        .execute_query(&format!("GRAPH PROPERTIES '{rid}'"))
-        .expect("ID takes precedence over a numeric label");
+    let properties = runtime.exec(&format!("GRAPH PROPERTIES '{rid}'"));
     assert_eq!(
         properties.result.records[0].get("label"),
         Some(&Value::text("bob"))

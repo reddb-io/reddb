@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -498,19 +500,15 @@ fn two_replicas_at_one_frontier_recover_a_single_counter() {
         )
         .expect("open without a replication source");
         for (sql, expected) in [("KV GET late.hot", 7), ("KV INCR late.hot BY 4", 11)] {
-            let reply = runtime.execute_query(sql).expect("recovered late KV");
+            let reply = runtime.exec(sql);
             assert_eq!(
                 reply.result.records[0].get("value"),
                 Some(&reddb_types::Value::Integer(expected))
             );
         }
-        let rows = runtime
-            .execute_query("SELECT value FROM counters")
-            .expect("live counters");
+        let rows = runtime.exec("SELECT value FROM counters");
         assert_eq!(rows.result.len(), 1);
-        let next = runtime
-            .execute_query("KV INCR counters.hot BY 1")
-            .expect("recovered increment");
+        let next = runtime.exec("KV INCR counters.hot BY 1");
         assert_eq!(
             next.result.records[0].get("value"),
             Some(&reddb_types::Value::Integer(102))
@@ -591,9 +589,7 @@ fn cli_replication_snapshots_preserve_independent_native_generations() {
                 .with_read_only(true),
         )
         .expect("cold open transferred native generation");
-        let point = reader
-            .execute_query("SELECT name FROM snapshot_probe WHERE id = 1")
-            .expect("cold snapshot point before scan");
+        let point = reader.exec("SELECT name FROM snapshot_probe WHERE id = 1");
         assert_eq!(point.result.len(), 1);
         assert_eq!(
             point.result.records[0]
@@ -601,9 +597,7 @@ fn cli_replication_snapshots_preserve_independent_native_generations() {
                 .and_then(|value| value.as_text()),
             Some(expected)
         );
-        let scan = reader
-            .execute_query("SELECT name FROM snapshot_probe")
-            .expect("snapshot scan");
+        let scan = reader.exec("SELECT name FROM snapshot_probe");
         assert_eq!(scan.result.len(), 1);
         assert_eq!(
             scan.result.records[0]
@@ -1015,9 +1009,7 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         .primary_replica_wal_retention_plan()
         .expect("promoted backup retains a usable retention catalog")
         .expect("backup retention plan");
-    let restored = backup
-        .execute_query("SELECT id, name FROM failover_probe ORDER BY id")
-        .expect("read all acknowledged rows from the backup");
+    let restored = backup.exec("SELECT id, name FROM failover_probe ORDER BY id");
     assert_eq!(restored.result.records.len(), 3);
     let names: Vec<_> = restored
         .result

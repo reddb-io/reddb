@@ -1,3 +1,7 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+#[allow(unused_imports)]
+use runtime_ext::RuntimeTestExt;
 #[path = "support/fixture_tree_proof.rs"]
 mod fixture_tree_proof;
 use fixture_tree_proof::publish_fixture_tree_proof;
@@ -517,7 +521,7 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
         .with_bounded_disk_residency(true);
     for _ in 0..2 {
         let runtime = RedDBRuntime::with_options(recovered.clone()).unwrap();
-        let count = runtime.execute_query("HLL COUNT visitors").unwrap();
+        let count = runtime.exec("HLL COUNT visitors");
         assert_eq!(
             count.result.records[0]
                 .get("count")
@@ -525,9 +529,7 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
                 .display_string(),
             "3"
         );
-        let sketch = runtime
-            .execute_query("SKETCH COUNT frequencies 'red'")
-            .unwrap();
+        let sketch = runtime.exec("SKETCH COUNT frequencies 'red'");
         assert_eq!(
             sketch.result.records[0]
                 .get("estimate")
@@ -535,7 +537,7 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
                 .display_string(),
             "3"
         );
-        let filter = runtime.execute_query("FILTER CHECK seen 'alice'").unwrap();
+        let filter = runtime.exec("FILTER CHECK seen 'alice'");
         assert_eq!(
             filter.result.records[0]
                 .get("exists")
@@ -545,11 +547,9 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
         );
         assert!(runtime.execute_query("HLL COUNT obsolete_hll").is_err());
         for mode in ["EXACT", "APPROXIMATE"] {
-            let vectors = runtime
-                .execute_query(&format!(
-                    "VECTOR SEARCH embeddings SIMILAR TO [1, 0] MODE {mode} LIMIT 2"
-                ))
-                .unwrap();
+            let vectors = runtime.exec(&format!(
+                "VECTOR SEARCH embeddings SIMILAR TO [1, 0] MODE {mode} LIMIT 2"
+            ));
             assert!(
                 vectors
                     .result
@@ -869,15 +869,9 @@ fn physical_wal_recovery_keeps_secondary_index_consistent_with_changed_data() {
         .with_bounded_disk_residency(true);
     {
         let runtime = RedDBRuntime::with_options(options).unwrap();
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO records (id, value) VALUES (1, 'before')")
-            .unwrap();
+        runtime.exec("CREATE TABLE records (id INT, value TEXT)");
+        runtime.exec("CREATE INDEX record_value ON records (value) USING HASH");
+        runtime.exec("INSERT INTO records (id, value) VALUES (1, 'before')");
         runtime.graceful_shutdown(false).unwrap();
     }
     let modified = directory.path().join("modified.rdb");
@@ -961,9 +955,7 @@ fn physical_wal_recovery_keeps_secondary_index_consistent_with_changed_data() {
         .with_bounded_disk_residency(true);
     for _ in 0..2 {
         let runtime = RedDBRuntime::with_options(options.clone()).unwrap();
-        let row = runtime
-            .execute_query("SELECT id FROM records WHERE value = 'after'")
-            .unwrap();
+        let row = runtime.exec("SELECT id FROM records WHERE value = 'after'");
         assert_eq!(
             row.result.records.len(),
             1,
@@ -973,9 +965,7 @@ fn physical_wal_recovery_keeps_secondary_index_consistent_with_changed_data() {
             row.result.records[0].get("id").unwrap().display_string(),
             "1"
         );
-        let row = runtime
-            .execute_query("SELECT id FROM records WHERE value = 'before'")
-            .unwrap();
+        let row = runtime.exec("SELECT id FROM records WHERE value = 'before'");
         assert!(row.result.records.is_empty());
         let explain = runtime
             .explain_query("SELECT id FROM records WHERE value = 'after'")
@@ -1433,9 +1423,7 @@ fn pending_runtime_wal_child() {
             .with_bounded_disk_residency(true),
     )
     .unwrap();
-    runtime
-        .execute_query("INSERT INTO records (id, value) VALUES (2, 'after-crash')")
-        .unwrap();
+    runtime.exec("INSERT INTO records (id, value) VALUES (2, 'after-crash')");
     std::process::exit(0);
 }
 
@@ -1449,15 +1437,9 @@ fn recover_pending_runtime_wal_preserves_sql_and_index_results() {
         .with_bounded_disk_residency(true);
     {
         let runtime = RedDBRuntime::with_options(options).unwrap();
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO records (id, value) VALUES (1, 'before-crash')")
-            .unwrap();
+        runtime.exec("CREATE TABLE records (id INT, value TEXT)");
+        runtime.exec("CREATE INDEX record_value ON records (value) USING HASH");
+        runtime.exec("INSERT INTO records (id, value) VALUES (1, 'before-crash')");
         runtime.graceful_shutdown(false).unwrap();
     }
     let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1489,9 +1471,7 @@ fn recover_pending_runtime_wal_preserves_sql_and_index_results() {
         .with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(true);
     let runtime = RedDBRuntime::with_options(options).unwrap();
-    let row = runtime
-        .execute_query("SELECT id FROM records WHERE value = 'after-crash'")
-        .unwrap();
+    let row = runtime.exec("SELECT id FROM records WHERE value = 'after-crash'");
     assert_eq!(row.result.records.len(), 1);
     assert_eq!(
         row.result.records[0].get("id").unwrap().display_string(),
@@ -1522,19 +1502,11 @@ fn pending_schema_wal_child() {
             .with_bounded_disk_residency(true),
     )
     .unwrap();
-    runtime
-        .execute_query("CREATE TABLE customers (id INT, name TEXT)")
-        .unwrap();
-    runtime
-        .execute_query("CREATE INDEX customer_name ON customers (name) USING HASH")
-        .unwrap();
-    runtime
-        .execute_query("ALTER TABLE customers ADD COLUMN points INT")
-        .unwrap();
-    runtime
-        .execute_query("INSERT INTO customers (id, name, points) VALUES (7, 'Ada', 42)")
-        .unwrap();
-    runtime.execute_query("DROP TABLE obsolete").unwrap();
+    runtime.exec("CREATE TABLE customers (id INT, name TEXT)");
+    runtime.exec("CREATE INDEX customer_name ON customers (name) USING HASH");
+    runtime.exec("ALTER TABLE customers ADD COLUMN points INT");
+    runtime.exec("INSERT INTO customers (id, name, points) VALUES (7, 'Ada', 42)");
+    runtime.exec("DROP TABLE obsolete");
     std::process::exit(0);
 }
 
@@ -1548,12 +1520,8 @@ fn recover_schema_wal_preserves_created_and_dropped_tables_and_index() {
         .with_bounded_disk_residency(true);
     {
         let runtime = RedDBRuntime::with_options(options).unwrap();
-        runtime
-            .execute_query("CREATE TABLE obsolete (id INT)")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO obsolete (id) VALUES (99)")
-            .unwrap();
+        runtime.exec("CREATE TABLE obsolete (id INT)");
+        runtime.exec("INSERT INTO obsolete (id) VALUES (99)");
         runtime.graceful_shutdown(false).unwrap();
     }
     let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1597,9 +1565,7 @@ fn recover_schema_wal_preserves_created_and_dropped_tables_and_index() {
         .with_bounded_disk_residency(true);
     for _ in 0..2 {
         let runtime = RedDBRuntime::with_options(recovered.clone()).unwrap();
-        let row = runtime
-            .execute_query("SELECT id, points FROM customers WHERE name = 'Ada'")
-            .unwrap();
+        let row = runtime.exec("SELECT id, points FROM customers WHERE name = 'Ada'");
         assert_eq!(row.result.records.len(), 1);
         assert_eq!(
             row.result.records[0].get("id").unwrap().display_string(),
@@ -2268,15 +2234,9 @@ fn salvage_authenticates_vault_before_and_after_relocation() {
                 .with_bounded_disk_residency(true),
         )
         .unwrap();
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO records (id, value) VALUES (1, 'saved')")
-            .unwrap();
+        runtime.exec("CREATE TABLE records (id INT, value TEXT)");
+        runtime.exec("CREATE INDEX record_value ON records (value) USING HASH");
+        runtime.exec("INSERT INTO records (id, value) VALUES (1, 'saved')");
         runtime.graceful_shutdown(false).unwrap();
     }
     let pager = Pager::open(
@@ -3064,25 +3024,15 @@ fn compact_real_runtime_preserves_resume_indexes_and_subsequent_writes() {
         .with_bounded_disk_residency(true);
     {
         let runtime = RedDBRuntime::with_options(options).expect("native runtime");
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .expect("index");
+        runtime.exec("CREATE TABLE records (id INT, value TEXT)");
+        runtime.exec("CREATE INDEX record_value ON records (value) USING HASH");
         for id in 0..80 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO records (id, value) VALUES ({id}, 'value-{id}')"
-                ))
-                .expect("insert");
+            runtime.exec(&format!(
+                "INSERT INTO records (id, value) VALUES ({id}, 'value-{id}')"
+            ));
         }
-        runtime
-            .execute_query("UPDATE records SET value = 'changed' WHERE id = 10")
-            .expect("update version");
-        runtime
-            .execute_query("DELETE FROM records WHERE id = 20")
-            .expect("delete version");
+        runtime.exec("UPDATE records SET value = 'changed' WHERE id = 10");
+        runtime.exec("DELETE FROM records WHERE id = 20");
         runtime
             .graceful_shutdown(false)
             .expect("shutdown before compaction");
@@ -3097,9 +3047,7 @@ fn compact_real_runtime_preserves_resume_indexes_and_subsequent_writes() {
         .with_bounded_disk_residency(true);
     for round in 0..2 {
         let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen runtime");
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM records")
-            .expect("count");
+        let count = runtime.exec("SELECT COUNT(*) AS n FROM records");
         assert_eq!(
             count.result.records[0]
                 .get("n")
@@ -3107,9 +3055,7 @@ fn compact_real_runtime_preserves_resume_indexes_and_subsequent_writes() {
                 .display_string(),
             if round == 0 { "79" } else { "80" }
         );
-        let indexed = runtime
-            .execute_query("SELECT id FROM records WHERE value = 'changed'")
-            .expect("indexed lookup");
+        let indexed = runtime.exec("SELECT id FROM records WHERE value = 'changed'");
         assert_eq!(indexed.result.records.len(), 1);
         assert_eq!(
             indexed.result.records[0]
@@ -3119,9 +3065,7 @@ fn compact_real_runtime_preserves_resume_indexes_and_subsequent_writes() {
             "10"
         );
         if round == 0 {
-            runtime
-                .execute_query("INSERT INTO records (id, value) VALUES (99, 'after')")
-                .expect("post-compact write");
+            runtime.exec("INSERT INTO records (id, value) VALUES (99, 'after')");
         }
         runtime
             .graceful_shutdown(false)
@@ -3141,28 +3085,16 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
         .with_bounded_disk_residency(true);
     {
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_id ON records (id) USING HASH")
-            .unwrap();
+        runtime.exec("CREATE TABLE records (id INT, value TEXT)");
+        runtime.exec("CREATE INDEX record_value ON records (value) USING HASH");
+        runtime.exec("CREATE INDEX record_id ON records (id) USING HASH");
         for id in 0..80 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO records (id, value) VALUES ({id}, 'value-{id}')"
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "INSERT INTO records (id, value) VALUES ({id}, 'value-{id}')"
+            ));
         }
-        runtime
-            .execute_query("UPDATE records SET value = 'changed' WHERE id = 10")
-            .unwrap();
-        runtime
-            .execute_query("DELETE FROM records WHERE id = 20")
-            .unwrap();
+        runtime.exec("UPDATE records SET value = 'changed' WHERE id = 10");
+        runtime.exec("DELETE FROM records WHERE id = 20");
         runtime.graceful_shutdown(false).expect("checkpoint");
     }
     let pager = Pager::open(
@@ -3228,16 +3160,12 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
         .with_bounded_disk_residency(true);
     for round in 0..2 {
         let runtime = RedDBRuntime::with_options(recovered.clone()).expect("open recovered store");
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM records")
-            .unwrap();
+        let count = runtime.exec("SELECT COUNT(*) AS n FROM records");
         assert_eq!(
             count.result.records[0].get("n").unwrap().display_string(),
             "79"
         );
-        let row = runtime
-            .execute_query("SELECT id FROM records WHERE value = 'changed'")
-            .unwrap();
+        let row = runtime.exec("SELECT id FROM records WHERE value = 'changed'");
         assert_eq!(row.result.records.len(), 1);
         assert_eq!(
             row.result.records[0].get("id").unwrap().display_string(),
@@ -3258,8 +3186,7 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
             explain.logical_plan.root
         );
         assert!(runtime
-            .execute_query("SELECT id FROM records WHERE value = 'value-20'")
-            .unwrap()
+            .exec("SELECT id FROM records WHERE value = 'value-20'")
             .result
             .records
             .is_empty());
@@ -3377,9 +3304,7 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
             .with_bounded_disk_residency(true),
     )
     .expect("open the store without lost pages");
-    let rows = runtime
-        .execute_query("SELECT id, value FROM records ORDER BY id")
-        .unwrap();
+    let rows = runtime.exec("SELECT id, value FROM records ORDER BY id");
     let rows: Vec<_> = rows
         .result
         .records
@@ -3459,21 +3384,13 @@ fn salvage_rebuilds_valid_crc_indexes_only_with_intact_generation_authority() {
                 .with_bounded_disk_residency(true),
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX record_hash ON records (value) USING HASH")
-            .expect("hash index");
-        runtime
-            .execute_query("CREATE INDEX record_tree ON records (id) USING BTREE")
-            .expect("B-tree index");
+        runtime.exec("CREATE TABLE records (id INT, value TEXT)");
+        runtime.exec("CREATE INDEX record_hash ON records (value) USING HASH");
+        runtime.exec("CREATE INDEX record_tree ON records (id) USING BTREE");
         for id in 1..=3 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO records (id, value) VALUES ({id}, 'value-{id}')"
-                ))
-                .expect("row");
+            runtime.exec(&format!(
+                "INSERT INTO records (id, value) VALUES ({id}, 'value-{id}')"
+            ));
         }
         runtime.graceful_shutdown(false).expect("checkpoint");
     }
@@ -3526,11 +3443,9 @@ fn salvage_rebuilds_valid_crc_indexes_only_with_intact_generation_authority() {
             let runtime =
                 RedDBRuntime::with_options(options.clone()).expect("cold recovered runtime");
             for id in 1..=3 {
-                let result = runtime
-                    .execute_query(&format!(
-                        "SELECT id FROM records WHERE value = 'value-{id}'"
-                    ))
-                    .expect("hash lookup");
+                let result = runtime.exec(&format!(
+                    "SELECT id FROM records WHERE value = 'value-{id}'"
+                ));
                 assert_eq!(result.result.records.len(), 1);
                 assert_eq!(
                     result.result.records[0]
@@ -3539,9 +3454,7 @@ fn salvage_rebuilds_valid_crc_indexes_only_with_intact_generation_authority() {
                         .display_string(),
                     id.to_string()
                 );
-                let result = runtime
-                    .execute_query(&format!("SELECT value FROM records WHERE id = {id}"))
-                    .expect("B-tree lookup");
+                let result = runtime.exec(&format!("SELECT value FROM records WHERE id = {id}"));
                 assert_eq!(result.result.records.len(), 1);
                 assert_eq!(
                     result.result.records[0].get("value"),
@@ -3581,20 +3494,14 @@ fn salvage_rebuilds_a_multi_page_secondary_index_after_leaf_damage() {
         .with_bounded_disk_residency(true);
     {
         let runtime = RedDBRuntime::with_options(options).unwrap();
-        runtime
-            .execute_query("CREATE TABLE records (id INT, value TEXT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX record_value ON records (value) USING HASH")
-            .unwrap();
+        runtime.exec("CREATE TABLE records (id INT, value TEXT)");
+        runtime.exec("CREATE INDEX record_value ON records (value) USING HASH");
         for start in (0..1500).step_by(300) {
             let tuples = (start..start + 300)
                 .map(|id| format!("({id}, 'value-{id:04}')"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO records (id, value) VALUES {tuples}"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO records (id, value) VALUES {tuples}"));
         }
         runtime.graceful_shutdown(false).unwrap();
     }
@@ -3646,16 +3553,12 @@ fn salvage_rebuilds_a_multi_page_secondary_index_after_leaf_damage() {
         .with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(true);
     let runtime = RedDBRuntime::with_options(recovered).unwrap();
-    let count = runtime
-        .execute_query("SELECT COUNT(*) AS n FROM records")
-        .unwrap();
+    let count = runtime.exec("SELECT COUNT(*) AS n FROM records");
     assert_eq!(
         count.result.records[0].get("n").unwrap().display_string(),
         "1500"
     );
-    let row = runtime
-        .execute_query("SELECT id FROM records WHERE value = 'value-0777'")
-        .unwrap();
+    let row = runtime.exec("SELECT id FROM records WHERE value = 'value-0777'");
     assert_eq!(row.result.records.len(), 1);
     assert_eq!(
         row.result.records[0].get("id").unwrap().display_string(),
@@ -3830,9 +3733,7 @@ fn compact_retires_legacy_turbo_snapshot_and_cold_opens_vectors() {
     let legacy_vectors;
     {
         let runtime = RedDBRuntime::with_options(options(&source)).expect("runtime");
-        runtime
-            .execute_query("CREATE COLLECTION embeddings KIND vector.turbo DIM 2 METRIC cosine")
-            .expect("turbo collection");
+        runtime.exec("CREATE COLLECTION embeddings KIND vector.turbo DIM 2 METRIC cosine");
         let old = runtime
             .db()
             .vector("embeddings")
@@ -3879,9 +3780,8 @@ fn compact_retires_legacy_turbo_snapshot_and_cold_opens_vectors() {
     );
     for _ in 0..2 {
         let runtime = RedDBRuntime::with_options(options(&compacted)).expect("cold open compacted");
-        let result = runtime
-            .execute_query("VECTOR SEARCH embeddings SIMILAR TO [0, 1] MODE APPROXIMATE LIMIT 1")
-            .expect("rebuild turbo index from compacted entities");
+        let result =
+            runtime.exec("VECTOR SEARCH embeddings SIMILAR TO [0, 1] MODE APPROXIMATE LIMIT 1");
         assert!(
             matches!(result.result.records[0].get("content"), Some(Value::Text(content)) if content.as_ref() == "new"),
             "a stale one-vector cache must not hide the newer persisted vector"
@@ -4088,17 +3988,9 @@ fn compact_relocates_internal_vector_metadata_without_sidecars() {
     };
     {
         let runtime = RedDBRuntime::with_options(options(&source)).expect("runtime");
-        runtime
-            .execute_query("CREATE VECTOR embeddings DIM 2 METRIC cosine")
-            .expect("vector collection");
-        runtime
-            .execute_query(
-                "INSERT INTO embeddings VECTOR (embedding, content) VALUES ([1, 0], 'kept')",
-            )
-            .expect("vector");
-        runtime
-            .execute_query("VECTOR SEARCH embeddings SIMILAR TO [1,0] LIMIT 1")
-            .expect("build index");
+        runtime.exec("CREATE VECTOR embeddings DIM 2 METRIC cosine");
+        runtime.exec("INSERT INTO embeddings VECTOR (embedding, content) VALUES ([1, 0], 'kept')");
+        runtime.exec("VECTOR SEARCH embeddings SIMILAR TO [1,0] LIMIT 1");
         runtime.checkpoint().expect("checkpoint");
         runtime
             .db()
@@ -4123,9 +4015,7 @@ fn compact_relocates_internal_vector_metadata_without_sidecars() {
     assert!(!reddb_file::physical_metadata_binary_path(&compacted).exists());
     for _ in 0..2 {
         let runtime = RedDBRuntime::with_options(options(&compacted)).expect("cold boot");
-        let result = runtime
-            .execute_query("VECTOR SEARCH embeddings SIMILAR TO [1,0] LIMIT 1")
-            .expect("native index after relocation");
+        let result = runtime.exec("VECTOR SEARCH embeddings SIMILAR TO [1,0] LIMIT 1");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("content"),

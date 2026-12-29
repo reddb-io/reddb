@@ -3,7 +3,7 @@ use reddb_server::auth::{policies::Policy, store::PrincipalRef};
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb_server::grpc::proto::{red_db_client::RedDbClient, QueryRequest};
 use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
-use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime, RedDBServer};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -50,7 +50,7 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in SETUP {
             runtime.execute_query(sql).expect(sql);
         }

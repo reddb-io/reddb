@@ -1,11 +1,11 @@
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use std::hint::black_box;
 
 const ROWS: usize = 1_000;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {

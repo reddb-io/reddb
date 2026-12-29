@@ -769,12 +769,8 @@ mod tests {
     fn runtime_index_registry_uses_canonical_control_collection_name() {
         assert_eq!(RUNTIME_INDEX_REGISTRY_COLLECTION, "red.index.registry");
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE registry_name_probe (id INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX registry_name_idx ON registry_name_probe (id)")
-            .expect("index");
+        runtime.exec("CREATE TABLE registry_name_probe (id INTEGER)");
+        runtime.exec("CREATE INDEX registry_name_idx ON registry_name_probe (id)");
         let collections = runtime.db().store().list_collections();
         assert!(collections.iter().any(|name| name == "red.index.registry"));
         assert!(!collections.iter().any(|name| name == "red_index_registry"));
@@ -787,20 +783,14 @@ mod tests {
             crate::api::RedDBOptions::in_memory().with_memory_budget(256 * MIB),
         )
         .unwrap();
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER)")
-            .unwrap();
+        runtime.exec("CREATE TABLE t (id INTEGER)");
         for part in 0..50 {
             let rows: Vec<_> = (0..1000)
                 .map(|i| format!("({})", part * 1000 + i))
                 .collect();
-            runtime
-                .execute_query(&format!("INSERT INTO t (id) VALUES {}", rows.join(",")))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO t (id) VALUES {}", rows.join(",")));
         }
-        runtime
-            .execute_query("CREATE INDEX t_id ON t (id) USING BTREE")
-            .unwrap();
+        runtime.exec("CREATE INDEX t_id ON t (id) USING BTREE");
         let manager = runtime.db().store().get_collection("t").unwrap();
         let (growth, rows) = runtime
             .inner
@@ -816,9 +806,7 @@ mod tests {
             .unwrap();
         runtime.rehydrate_runtime_index_registry().unwrap();
         drop(held);
-        let found = runtime
-            .execute_query("SELECT id FROM t WHERE id = 49999")
-            .unwrap();
+        let found = runtime.exec("SELECT id FROM t WHERE id = 49999");
         assert_eq!(found.result.records.len(), 1);
     }
 
@@ -829,12 +817,8 @@ mod tests {
             crate::api::RedDBOptions::in_memory().with_memory_budget(64 * MIB),
         )
         .expect("resident runtime");
-        runtime
-            .execute_query("CREATE TABLE eager_scan_payloads (id INTEGER, payload BLOB)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX eager_scan_id ON eager_scan_payloads (id) USING BTREE")
-            .expect("index");
+        runtime.exec("CREATE TABLE eager_scan_payloads (id INTEGER, payload BLOB)");
+        runtime.exec("CREATE INDEX eager_scan_id ON eager_scan_payloads (id) USING BTREE");
         let manager = runtime
             .db()
             .store()
@@ -908,9 +892,7 @@ mod tests {
             .expect_err("minimum scan scratch still competes with retained query workspace");
         assert!(error.to_string().contains("workspace exceeds"), "{error}");
         drop(held);
-        let result = runtime
-            .execute_query("SELECT id FROM eager_scan_payloads WHERE id = 17")
-            .expect("prior complete index survives denied rebuild");
+        let result = runtime.exec("SELECT id FROM eager_scan_payloads WHERE id = 17");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("id"),

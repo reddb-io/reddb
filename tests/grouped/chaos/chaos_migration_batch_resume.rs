@@ -1,32 +1,27 @@
-use reddb::{RedDBOptions, RedDBRuntime};
+use crate::runtime_ext::RuntimeTestExt;
+use reddb::RedDBRuntime;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
 fn affected_rows(rt: &RedDBRuntime, sql: &str) -> u64 {
-    rt.execute_query(sql)
-        .expect("query should not error")
-        .affected_rows
+    rt.exec(sql).affected_rows
 }
 
 fn count_with_predicate(rt: &RedDBRuntime, table: &str, where_clause: &str) -> u64 {
-    let res = rt
-        .execute_query(&format!("SELECT * FROM {table} WHERE {where_clause}"))
-        .expect("count select");
+    let res = rt.exec(&format!("SELECT * FROM {table} WHERE {where_clause}"));
     res.result.records.len() as u64
 }
 
 #[test]
 fn batched_migration_idempotent_where_clause_protects_against_replay() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE replay_targets (id BIGINT, status TEXT)")
-        .expect("create");
+    rt.exec("CREATE TABLE replay_targets (id BIGINT, status TEXT)");
     for i in 0..20u64 {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO replay_targets (id, status) VALUES ({i}, 'pending')"
-        ))
-        .expect("seed");
+        ));
     }
     let r1 = affected_rows(
         &rt,
@@ -51,13 +46,11 @@ fn batched_migration_idempotent_where_clause_protects_against_replay() {
 #[test]
 fn update_limit_caps_affected_rows() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE limit_targets (id BIGINT, status TEXT)")
-        .expect("create");
+    rt.exec("CREATE TABLE limit_targets (id BIGINT, status TEXT)");
     for i in 0..50u64 {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO limit_targets (id, status) VALUES ({i}, 'pending')"
-        ))
-        .expect("seed");
+        ));
     }
 
     let r = affected_rows(
@@ -73,24 +66,20 @@ fn update_limit_caps_affected_rows() {
 #[test]
 fn apply_migration_batched_runs_to_completion_in_chunks() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE batch_targets (id BIGINT, status TEXT)")
-        .expect("create");
+    rt.exec("CREATE TABLE batch_targets (id BIGINT, status TEXT)");
     for i in 0..25u64 {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO batch_targets (id, status) VALUES ({i}, 'pending')"
-        ))
-        .expect("seed");
+        ));
     }
 
-    rt.execute_query(
+    rt.exec(
         "CREATE MIGRATION mark_pending_done \
          BATCH 7 ROWS AS \
          UPDATE batch_targets SET status = 'done' WHERE status = 'pending'",
-    )
-    .expect("create migration");
+    );
 
-    rt.execute_query("APPLY MIGRATION mark_pending_done")
-        .expect("apply migration");
+    rt.exec("APPLY MIGRATION mark_pending_done");
 
     let done = count_with_predicate(&rt, "batch_targets", "status = 'done'");
     assert_eq!(done, 25, "every row should be 'done' after batched apply");

@@ -1549,16 +1549,14 @@ mod tests {
                         let mut rt =
                             RedDBRuntime::with_options(options.clone()).expect("open runtime");
                         rt.stop_background_tasks_for_test();
-                        rt.execute_query(
+                        rt.exec(
                             "CREATE TABLE b33a_items (id INTEGER PRIMARY KEY, val BIGINT, tag TEXT)",
-                        )
-                        .expect("create table");
+                        );
                         for id in 1..=8i64 {
-                            rt.execute_query(&format!(
+                            rt.exec(&format!(
                                 "INSERT INTO b33a_items (id, val, tag) VALUES ({id}, {}, 'v1')",
                                 100 + id
-                            ))
-                            .expect("seed row");
+                            ));
                         }
                         rt.checkpoint().expect("baseline checkpoint");
                         let _ = take_republished_collections();
@@ -1573,15 +1571,13 @@ mod tests {
                             .clone();
                         assert_eq!(old_row3_before.4, 103);
                         assert_eq!(old_row3_before.5, "v1");
-                        rt.execute_query(
+                        rt.exec(
                             "UPDATE b33a_items SET val = 203, tag = 'v2' WHERE id = 3",
-                        )
-                        .expect("update v2");
-                        rt.execute_query(
+                        );
+                        rt.exec(
                             "INSERT INTO b33a_items (id, val, tag) VALUES (3, 303, 'v3') \
                              ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, tag = EXCLUDED.tag",
-                        )
-                        .expect("upsert v3");
+                        );
                         for _ in 0..4 {
                             rt.try_reclaim_history_burst_for_test();
                         }
@@ -1645,11 +1641,10 @@ mod tests {
                             "dead versions must prune back to 8 live rows once old snapshot drops"
                         );
 
-                        rt.execute_query(
+                        rt.exec(
                             "INSERT INTO b33a_items (id, val, tag) VALUES (3, 403, 'v4') \
                              ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, tag = EXCLUDED.tag",
-                        )
-                        .expect("upsert v4");
+                        );
                         for _ in 0..8 {
                             rt.try_reclaim_history_burst_for_test();
                         }
@@ -1686,8 +1681,7 @@ mod tests {
                             assert_eq!(got.6, want.6, "canonical row bytes mismatch after reopen");
                         }
                         let row3_sql = reopened
-                            .execute_query("SELECT id, val, tag FROM b33a_items WHERE id = 3")
-                            .expect("sql point read after reopen")
+                            .exec("SELECT id, val, tag FROM b33a_items WHERE id = 3")
                             .result
                             .records;
                         assert_eq!(row3_sql.len(), 1);

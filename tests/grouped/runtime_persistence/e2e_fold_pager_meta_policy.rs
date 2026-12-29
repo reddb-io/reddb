@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -25,10 +26,8 @@ fn folded_meta_skips_meta_shadow_and_data_round_trips() {
     {
         let rt =
             RedDBRuntime::with_options(pager_meta_options(path)).expect("persistent runtime opens");
-        rt.execute_query("CREATE TABLE fold_on_a (name TEXT)")
-            .expect("ddl");
-        rt.execute_query("INSERT INTO fold_on_a (name) VALUES ('alpha')")
-            .expect("insert");
+        rt.exec("CREATE TABLE fold_on_a (name TEXT)");
+        rt.exec("INSERT INTO fold_on_a (name) VALUES ('alpha')");
         rt.checkpoint().expect("flush");
     }
 
@@ -40,9 +39,7 @@ fn folded_meta_skips_meta_shadow_and_data_round_trips() {
     {
         let rt = RedDBRuntime::with_options(pager_meta_options(path))
             .expect("persistent runtime reopens");
-        let _ = rt
-            .execute_query("SELECT name FROM fold_on_a")
-            .expect("select");
+        let _ = rt.exec("SELECT name FROM fold_on_a");
     }
 }
 
@@ -59,8 +56,7 @@ fn massive_catalog_forces_meta_overflow_chain() {
         let rt =
             RedDBRuntime::with_options(pager_meta_options(path)).expect("persistent runtime opens");
         for name in &names {
-            rt.execute_query(&format!("CREATE TABLE {name} (id INTEGER)"))
-                .expect("ddl");
+            rt.exec(&format!("CREATE TABLE {name} (id INTEGER)"));
         }
         rt.checkpoint().expect("flush");
     }

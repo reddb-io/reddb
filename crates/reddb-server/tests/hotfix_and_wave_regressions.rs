@@ -1,29 +1,25 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_engine::storage::entity::GraphNodeKind;
 use reddb_server::api::DurabilityMode;
 use reddb_server::storage::{EntityData, EntityId, EntityKind, NodeData, UnifiedEntity};
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn p1_warm_plan_cache_update_select_delete_preserves_utf8_after_escaped_apostrophe() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
-    rt.execute_query("CREATE TABLE labels (id BIGINT PRIMARY KEY, name TEXT)")
-        .expect("create table");
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().expect("in-memory rt");
+    rt.exec("CREATE TABLE labels (id BIGINT PRIMARY KEY, name TEXT)");
+    rt.exec(
         "INSERT INTO labels (id, name) VALUES \
          (1, 'init1'), (2, 'init2'), (3, 'init3'), (4, 'init4')",
-    )
-    .expect("seed rows");
-    rt.execute_query("UPDATE labels SET name = 'd''água' WHERE id = 1")
-        .expect("cold update");
-    rt.execute_query("UPDATE labels SET name = 'd''água' WHERE id = 2")
-        .expect("warm update #1");
-    rt.execute_query("UPDATE labels SET name = 'São Paulo''s café''s ação 🚀' WHERE id = 3")
-        .expect("warm update #2");
+    );
+    rt.exec("UPDATE labels SET name = 'd''água' WHERE id = 1");
+    rt.exec("UPDATE labels SET name = 'd''água' WHERE id = 2");
+    rt.exec("UPDATE labels SET name = 'São Paulo''s café''s ação 🚀' WHERE id = 3");
 
-    let rows = rt
-        .execute_query("SELECT id, name FROM labels ORDER BY id ASC")
-        .expect("select all");
+    let rows = rt.exec("SELECT id, name FROM labels ORDER BY id ASC");
     assert_eq!(
         rows.result.records[0].get("name"),
         Some(&Value::text("d'água"))
@@ -37,27 +33,18 @@ fn p1_warm_plan_cache_update_select_delete_preserves_utf8_after_escaped_apostrop
         rows.result.records[2].get("name"),
         Some(&Value::text("São Paulo's café's ação 🚀"))
     );
-    let sel_cold = rt
-        .execute_query("SELECT id FROM labels WHERE name = 'd''água' ORDER BY id ASC")
-        .expect("cold select");
+    let sel_cold = rt.exec("SELECT id FROM labels WHERE name = 'd''água' ORDER BY id ASC");
     assert_eq!(sel_cold.result.records.len(), 2);
     let sel_warm = rt
-        .execute_query(
-            "SELECT id FROM labels WHERE name = 'São Paulo''s café''s ação 🚀' ORDER BY id ASC",
-        )
-        .expect("warm select");
+        .exec("SELECT id FROM labels WHERE name = 'São Paulo''s café''s ação 🚀' ORDER BY id ASC");
     assert_eq!(sel_warm.result.records.len(), 1);
     assert_eq!(
         sel_warm.result.records[0].get("id"),
         Some(&Value::BigInt(3))
     );
-    rt.execute_query("DELETE FROM labels WHERE name = 'São Paulo''s café''s ação 🚀'")
-        .expect("cold delete");
-    rt.execute_query("DELETE FROM labels WHERE name = 'd''água'")
-        .expect("warm delete");
-    let remaining = rt
-        .execute_query("SELECT id FROM labels ORDER BY id ASC")
-        .expect("remaining");
+    rt.exec("DELETE FROM labels WHERE name = 'São Paulo''s café''s ação 🚀'");
+    rt.exec("DELETE FROM labels WHERE name = 'd''água'");
+    let remaining = rt.exec("SELECT id FROM labels ORDER BY id ASC");
     assert_eq!(remaining.result.records.len(), 1);
     assert_eq!(
         remaining.result.records[0].get("id"),
@@ -67,24 +54,19 @@ fn p1_warm_plan_cache_update_select_delete_preserves_utf8_after_escaped_apostrop
 
 #[test]
 fn p1_warm_plan_cache_negative_literals_preserve_sign_in_select_update_and_delete() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
-    rt.execute_query("CREATE TABLE ledger (id BIGINT PRIMARY KEY, val BIGINT, tag TEXT)")
-        .expect("create table");
-    rt.execute_query("CREATE INDEX idx_val ON ledger (val) USING BTREE")
-        .expect("create btree index");
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().expect("in-memory rt");
+    rt.exec("CREATE TABLE ledger (id BIGINT PRIMARY KEY, val BIGINT, tag TEXT)");
+    rt.exec("CREATE INDEX idx_val ON ledger (val) USING BTREE");
+    rt.exec(
         "INSERT INTO ledger (id, val, tag) VALUES \
          (1, -20, 'orig'), (2, -10, 'orig'), (3, -5, 'orig'), (4, -2, 'orig'), (5, -1, 'orig'), \
          (6, 1, 'orig'), (7, 2, 'orig'), (8, 5, 'orig'), (9, 10, 'orig'), (10, 20, 'orig')",
-    )
-    .expect("seed ledger");
-    let cold_between = rt
-        .execute_query("SELECT val FROM ledger WHERE val BETWEEN -10 AND -1 ORDER BY val ASC")
-        .expect("cold between");
+    );
+    let cold_between =
+        rt.exec("SELECT val FROM ledger WHERE val BETWEEN -10 AND -1 ORDER BY val ASC");
     assert_eq!(cold_between.result.records.len(), 4);
-    let warm_between = rt
-        .execute_query("SELECT val FROM ledger WHERE val BETWEEN -20 AND -5 ORDER BY val ASC")
-        .expect("warm between");
+    let warm_between =
+        rt.exec("SELECT val FROM ledger WHERE val BETWEEN -20 AND -5 ORDER BY val ASC");
     let vals: Vec<i64> = warm_between
         .result
         .records
@@ -96,22 +78,16 @@ fn p1_warm_plan_cache_negative_literals_preserve_sign_in_select_update_and_delet
         vec![-20, -10, -5],
         "warm plan-cache BETWEEN with negative bounds must preserve minus signs"
     );
-    rt.execute_query("UPDATE ledger SET tag = 'neg1', val = -100 WHERE val = -1")
-        .expect("cold neg update");
-    rt.execute_query("UPDATE ledger SET tag = 'neg2', val = -200 WHERE val = -2")
-        .expect("warm neg update");
-    let pos2 = rt
-        .execute_query("SELECT val, tag FROM ledger WHERE id = 7")
-        .expect("select +2 row");
+    rt.exec("UPDATE ledger SET tag = 'neg1', val = -100 WHERE val = -1");
+    rt.exec("UPDATE ledger SET tag = 'neg2', val = -200 WHERE val = -2");
+    let pos2 = rt.exec("SELECT val, tag FROM ledger WHERE id = 7");
     assert_eq!(pos2.result.records[0].get("val"), Some(&Value::BigInt(2)));
     assert_eq!(
         pos2.result.records[0].get("tag"),
         Some(&Value::text("orig")),
         "warm negative WHERE must NOT touch positive +2 row"
     );
-    let neg2 = rt
-        .execute_query("SELECT val, tag FROM ledger WHERE id = 4")
-        .expect("select -2 row");
+    let neg2 = rt.exec("SELECT val, tag FROM ledger WHERE id = 4");
     assert_eq!(
         neg2.result.records[0].get("val"),
         Some(&Value::BigInt(-200))
@@ -120,21 +96,15 @@ fn p1_warm_plan_cache_negative_literals_preserve_sign_in_select_update_and_delet
         neg2.result.records[0].get("tag"),
         Some(&Value::text("neg2"))
     );
-    rt.execute_query("DELETE FROM ledger WHERE val = -10")
-        .expect("cold neg delete");
-    rt.execute_query("DELETE FROM ledger WHERE val = -20")
-        .expect("warm neg delete");
-    let still_pos20 = rt
-        .execute_query("SELECT id FROM ledger WHERE val = 20")
-        .expect("select +20 row");
+    rt.exec("DELETE FROM ledger WHERE val = -10");
+    rt.exec("DELETE FROM ledger WHERE val = -20");
+    let still_pos20 = rt.exec("SELECT id FROM ledger WHERE val = 20");
     assert_eq!(
         still_pos20.result.records.len(),
         1,
         "warm negative DELETE must NOT delete positive +20 row"
     );
-    let gone_neg20 = rt
-        .execute_query("SELECT id FROM ledger WHERE val = -20")
-        .expect("select -20 row");
+    let gone_neg20 = rt.exec("SELECT id FROM ledger WHERE val = -20");
     assert!(gone_neg20.result.records.is_empty());
 }
 
@@ -147,16 +117,13 @@ fn p1_document_create_unique_index_rejects_duplicates_and_populates_lookup() {
         .expect("serverless profile");
     let rt = RedDBRuntime::with_options(opts).expect("serverless rt");
 
-    rt.execute_query("CREATE DOCUMENT docs")
-        .expect("create document collection");
-    rt.execute_query(
+    rt.exec("CREATE DOCUMENT docs");
+    rt.exec(
         r#"INSERT INTO docs DOCUMENT VALUES ({"name":"alice","score":30,"service":{"tier":"gold"}})"#,
-    )
-    .expect("insert doc 1");
-    rt.execute_query(
+    );
+    rt.exec(
         r#"INSERT INTO docs DOCUMENT VALUES ({"name":"bob","score":30,"service":{"tier":"silver"}})"#,
-    )
-    .expect("insert doc 2 with duplicate score");
+    );
     let err = rt
         .execute_query("CREATE UNIQUE INDEX idx_score_mem ON docs (score)")
         .expect_err("CREATE UNIQUE INDEX must reject duplicate document body field in memory");
@@ -174,20 +141,14 @@ fn p1_document_create_unique_index_rejects_duplicates_and_populates_lookup() {
         err_disk.to_string().contains("share the same"),
         "unexpected disk error: {err_disk}"
     );
-    rt.execute_query("DELETE FROM docs WHERE name = 'bob'")
-        .expect("delete duplicate doc");
-    rt.execute_query(
+    rt.exec("DELETE FROM docs WHERE name = 'bob'");
+    rt.exec(
         r#"INSERT INTO docs DOCUMENT VALUES ({"name":"carol","score":50,"service":{"tier":"platinum"}})"#,
-    )
-    .expect("insert unique doc");
-    rt.execute_query("CREATE UNIQUE INDEX idx_score ON docs (score) USING BTREE")
-        .expect("unique index succeeds without duplicates");
-    rt.execute_query("CREATE INDEX idx_tier ON docs (service.tier) USING BTREE")
-        .expect("nested document path index succeeds");
+    );
+    rt.exec("CREATE UNIQUE INDEX idx_score ON docs (score) USING BTREE");
+    rt.exec("CREATE INDEX idx_tier ON docs (service.tier) USING BTREE");
 
-    let lookup = rt
-        .execute_query("SELECT name FROM docs WHERE score = 50")
-        .expect("indexed lookup");
+    let lookup = rt.exec("SELECT name FROM docs WHERE score = 50");
     assert_eq!(lookup.result.records.len(), 1);
     assert_eq!(
         lookup.result.records[0].get("name"),
@@ -216,14 +177,9 @@ fn p1_vacuum_full_deterministic_no_bloat_on_fresh_serverless_and_repeated_reopen
     let first_vac_size;
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("open fresh serverless");
-        rt.execute_query("SET CONFIG cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query(
-            "CREATE TABLE orders (id BIGINT PRIMARY KEY, payload TEXT, amount BIGINT)",
-        )
-        .expect("create orders");
-        rt.execute_query("CREATE TABLE keep (id BIGINT PRIMARY KEY, note TEXT)")
-            .expect("create keep");
+        rt.exec("SET CONFIG cache.enabled = false");
+        rt.exec("CREATE TABLE orders (id BIGINT PRIMARY KEY, payload TEXT, amount BIGINT)");
+        rt.exec("CREATE TABLE keep (id BIGINT PRIMARY KEY, note TEXT)");
         for base in (0..4_000).step_by(200) {
             let tuples = (base..base + 200)
                 .map(|i| {
@@ -234,21 +190,17 @@ fn p1_vacuum_full_deterministic_no_bloat_on_fresh_serverless_and_repeated_reopen
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO orders (id, payload, amount) VALUES {tuples}"
-            ))
-            .expect("seed orders");
+            ));
         }
         let keep_tuples = (0..100)
             .map(|i| format!("({i},'keep-{i:04}')"))
             .collect::<Vec<_>>()
             .join(",");
-        rt.execute_query(&format!("INSERT INTO keep (id, note) VALUES {keep_tuples}"))
-            .expect("seed keep");
-        rt.execute_query("DELETE FROM orders WHERE id >= 800")
-            .expect("delete 80%");
-        rt.execute_query("VACUUM FULL")
-            .expect("first VACUUM FULL on fresh serverless store");
+        rt.exec(&format!("INSERT INTO keep (id, note) VALUES {keep_tuples}"));
+        rt.exec("DELETE FROM orders WHERE id >= 800");
+        rt.exec("VACUUM FULL");
         first_vac_size = std::fs::metadata(&db_path).expect("stat vac1").len();
         assert!(
             first_vac_size <= 2_500_000,
@@ -258,8 +210,7 @@ fn p1_vacuum_full_deterministic_no_bloat_on_fresh_serverless_and_repeated_reopen
     let mut steady_size: Option<u64> = None;
     for round in 1..=5 {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("cold reopen");
-        rt.execute_query("VACUUM FULL")
-            .expect("repeated VACUUM FULL");
+        rt.exec("VACUUM FULL");
         let size = std::fs::metadata(&db_path)
             .expect("stat repeated vac")
             .len();
@@ -290,13 +241,9 @@ fn p1_vacuum_full_deterministic_no_bloat_on_fresh_serverless_and_repeated_reopen
             );
             steady_size = Some(size);
         }
-        let cnt = rt
-            .execute_query("SELECT COUNT(*) AS n FROM orders")
-            .expect("count orders");
+        let cnt = rt.exec("SELECT COUNT(*) AS n FROM orders");
         assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(800)));
-        let keep_cnt = rt
-            .execute_query("SELECT COUNT(*) AS n FROM keep")
-            .expect("count keep");
+        let keep_cnt = rt.exec("SELECT COUNT(*) AS n FROM keep");
         assert_eq!(
             keep_cnt.result.records[0].get("n"),
             Some(&Value::Integer(100))
@@ -306,33 +253,26 @@ fn p1_vacuum_full_deterministic_no_bloat_on_fresh_serverless_and_repeated_reopen
 
 #[test]
 fn wave1_sql_update_preserves_columnar_schema_no_phantom_key_and_join_parity() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
-    rt.execute_query(
-        "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, score BIGINT, active BOOLEAN)",
-    )
-    .expect("create users");
-    rt.execute_query("CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id BIGINT, total BIGINT)")
-        .expect("create orders");
+    let rt = RedDBRuntime::in_memory().expect("in-memory rt");
+    rt.exec("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, score BIGINT, active BOOLEAN)");
+    rt.exec("CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id BIGINT, total BIGINT)");
 
     for i in 1..=50i64 {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO users (id, name, score, active) VALUES ({i}, 'u{i}', {}, true)",
             i * 10
-        ))
-        .expect("insert user");
-        rt.execute_query(&format!(
+        ));
+        rt.exec(&format!(
             "INSERT INTO orders (id, user_id, total) VALUES ({i}, {i}, {})",
             i * 100
-        ))
-        .expect("insert order");
+        ));
     }
 
     for i in 1..=25i64 {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "UPDATE users SET score = {} WHERE id = {i}",
             i * 10 + 1
-        ))
-        .expect("update user");
+        ));
     }
 
     let manager = rt
@@ -361,13 +301,11 @@ fn wave1_sql_update_preserves_columnar_schema_no_phantom_key_and_join_parity() {
     });
     assert_eq!(checked, 50);
 
-    let joined = rt
-        .execute_query(
-            "SELECT u.id, u.score, o.total FROM users u \
+    let joined = rt.exec(
+        "SELECT u.id, u.score, o.total FROM users u \
              INNER JOIN orders o ON u.id = o.user_id \
              WHERE u.id <= 10 ORDER BY u.id ASC",
-        )
-        .expect("inner join after updates");
+    );
     assert_eq!(joined.result.records.len(), 10);
     let score0 = joined.result.records[0]
         .get("u.score")
@@ -386,32 +324,25 @@ fn wave1_sql_update_preserves_columnar_schema_no_phantom_key_and_join_parity() {
 
 #[test]
 fn wave3_not_in_and_paginated_range_tie_breaker_match_unindexed_oracle() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().expect("in-memory rt");
+    rt.exec(
         "CREATE TABLE events (id BIGINT PRIMARY KEY, tenant_id BIGINT, created_at BIGINT, label TEXT)",
-    )
-    .expect("create events");
-    rt.execute_query("CREATE INDEX idx_tc ON events (tenant_id, created_at) USING BTREE")
-        .expect("create composite btree");
+    );
+    rt.exec("CREATE INDEX idx_tc ON events (tenant_id, created_at) USING BTREE");
     for i in 1..=40i64 {
         let ts = 1_000 + (i / 5);
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO events (id, tenant_id, created_at, label) VALUES ({i}, 7, {ts}, 'e{i}')"
-        ))
-        .expect("insert event");
+        ));
     }
-    let not_in = rt
-        .execute_query("SELECT id FROM events WHERE id NOT IN (1, 2, 3) ORDER BY id ASC")
-        .expect("NOT IN query");
+    let not_in = rt.exec("SELECT id FROM events WHERE id NOT IN (1, 2, 3) ORDER BY id ASC");
     assert_eq!(not_in.result.records.len(), 37);
     assert_eq!(not_in.result.records[0].get("id"), Some(&Value::BigInt(4)));
-    let page = rt
-        .execute_query(
-            "SELECT id, created_at FROM events \
+    let page = rt.exec(
+        "SELECT id, created_at FROM events \
              WHERE tenant_id = 7 AND created_at >= 1001 AND created_at <= 1007 \
              ORDER BY created_at DESC, id ASC LIMIT 7 OFFSET 4",
-        )
-        .expect("paginated range query");
+    );
     let got_ids: Vec<i64> = page
         .result
         .records
@@ -435,21 +366,17 @@ fn wave3_not_in_and_paginated_range_tie_breaker_match_unindexed_oracle() {
 
 #[test]
 fn wave3_single_col_groupby_preserves_sum_avg_casing_and_values() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
-    rt.execute_query("CREATE TABLE sales (id BIGINT PRIMARY KEY, Region TEXT, Amount BIGINT)")
-        .expect("create sales");
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().expect("in-memory rt");
+    rt.exec("CREATE TABLE sales (id BIGINT PRIMARY KEY, Region TEXT, Amount BIGINT)");
+    rt.exec(
         "INSERT INTO sales (id, Region, Amount) VALUES \
          (1, 'north', 10), (2, 'north', 30), (3, 'south', 50)",
-    )
-    .expect("seed sales");
+    );
 
-    let res = rt
-        .execute_query(
-            "SELECT Region, COUNT(*) AS Cnt, SUM(Amount) AS TotalAmount, AVG(Amount) AS AvgAmount \
+    let res = rt.exec(
+        "SELECT Region, COUNT(*) AS Cnt, SUM(Amount) AS TotalAmount, AVG(Amount) AS AvgAmount \
              FROM sales GROUP BY Region ORDER BY Region ASC",
-        )
-        .expect("group by");
+    );
     assert_eq!(res.result.records.len(), 2);
     assert_eq!(
         res.result.records[0].get("Region"),
@@ -481,22 +408,17 @@ fn wave4_bigint_pk_point_update_preserves_unique_key_enforcement_and_reopen() {
 
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("open serverless");
-        rt.execute_query(
-            "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT, owner TEXT)",
-        )
-        .expect("create accounts");
-        rt.execute_query(
+        rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT, owner TEXT)");
+        rt.exec(
             "INSERT INTO accounts (id, balance, owner) VALUES \
              (1001, 100, 'alice'), (1002, 200, 'bob')",
-        )
-        .expect("insert accounts");
+        );
 
         for step in 1..=10i64 {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "UPDATE accounts SET balance = {} WHERE id = 1001",
                 100 + step * 50
-            ))
-            .expect("point update bigint pk");
+            ));
         }
         let dup = rt.execute_query(
             "INSERT INTO accounts (id, balance, owner) VALUES (1001, 999, 'mallory')",
@@ -506,18 +428,14 @@ fn wave4_bigint_pk_point_update_preserves_unique_key_enforcement_and_reopen() {
             "SegmentUniqueKey must remain enforced after repeated BIGINT PK updates"
         );
 
-        let cur = rt
-            .execute_query("SELECT balance FROM accounts WHERE id = 1001")
-            .expect("select updated");
+        let cur = rt.exec("SELECT balance FROM accounts WHERE id = 1001");
         assert_eq!(
             cur.result.records[0].get("balance"),
             Some(&Value::BigInt(600))
         );
     }
     let reopened = RedDBRuntime::with_options(opts).expect("cold reopen from V4 WAL");
-    let cur = reopened
-        .execute_query("SELECT balance FROM accounts WHERE id = 1001")
-        .expect("select after reopen");
+    let cur = reopened.exec("SELECT balance FROM accounts WHERE id = 1001");
     assert_eq!(cur.result.records.len(), 1);
     assert_eq!(
         cur.result.records[0].get("balance"),
@@ -540,12 +458,8 @@ fn wave4_create_index_over_columnar_rows_and_cdc_buffer_capacity_config() {
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_cdc_buffer_capacity(64))
             .expect("custom cdc rt");
     assert_eq!(custom_rt.cdc_buffer_capacity(), 64);
-    custom_rt
-        .execute_query("CREATE TABLE items (id BIGINT PRIMARY KEY, sku TEXT, qty BIGINT)")
-        .expect("create items");
-    custom_rt
-        .execute_query("INSERT INTO items (id, sku, qty) VALUES (1, 'SKU-A', 10), (2, 'SKU-B', 20)")
-        .expect("columnar batch insert");
+    custom_rt.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, sku TEXT, qty BIGINT)");
+    custom_rt.exec("INSERT INTO items (id, sku, qty) VALUES (1, 'SKU-A', 10), (2, 'SKU-B', 20)");
     let items_mgr = custom_rt
         .db()
         .store()
@@ -564,12 +478,8 @@ fn wave4_create_index_over_columnar_rows_and_cdc_buffer_capacity_config() {
     });
     assert_eq!(columnar_rows, 2);
 
-    custom_rt
-        .execute_query("CREATE UNIQUE INDEX idx_sku ON items (sku)")
-        .expect("unique index over columnar rows");
-    let found = custom_rt
-        .execute_query("SELECT id FROM items WHERE sku = 'SKU-B'")
-        .expect("lookup by sku");
+    custom_rt.exec("CREATE UNIQUE INDEX idx_sku ON items (sku)");
+    let found = custom_rt.exec("SELECT id FROM items WHERE sku = 'SKU-B'");
     assert_eq!(found.result.records.len(), 1);
     assert_eq!(found.result.records[0].get("id"), Some(&Value::BigInt(2)));
 
@@ -583,11 +493,9 @@ fn protocol_bigint_mixed_graph_collection_and_pg_ddl_parity() {
     assert_eq!(big.as_integer(), Some(9_007_199_254_740_991));
     assert!(big.as_float().is_some());
 
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
-    rt.execute_query("CREATE TABLE team_mix (id BIGINT PRIMARY KEY, label TEXT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO team_mix (id, label) VALUES (1, 'row1')")
-        .expect("insert table row");
+    let rt = RedDBRuntime::in_memory().expect("in-memory rt");
+    rt.exec("CREATE TABLE team_mix (id BIGINT PRIMARY KEY, label TEXT)");
+    rt.exec("INSERT INTO team_mix (id, label) VALUES (1, 'row1')");
     let node_entity = UnifiedEntity::new(
         EntityId::new(0),
         EntityKind::GraphNode(Box::new(GraphNodeKind {
@@ -605,12 +513,10 @@ fn protocol_bigint_mixed_graph_collection_and_pg_ddl_parity() {
         .insert_auto("team_mix", node_entity)
         .expect("insert graph node into mixed collection");
 
-    let by_collection = rt
-        .execute_query("SELECT rid, rkind, rcollection FROM ANY WHERE collection = 'team_mix'")
-        .expect("FROM ANY WHERE collection");
-    let by_rcollection = rt
-        .execute_query("SELECT rid, rkind, rcollection FROM ANY WHERE rcollection = 'team_mix'")
-        .expect("FROM ANY WHERE rcollection");
+    let by_collection =
+        rt.exec("SELECT rid, rkind, rcollection FROM ANY WHERE collection = 'team_mix'");
+    let by_rcollection =
+        rt.exec("SELECT rid, rkind, rcollection FROM ANY WHERE rcollection = 'team_mix'");
     let team_mix_kinds = |records: &[reddb_server::storage::query::unified::UnifiedRecord]| {
         let mut kinds: Vec<String> = records
             .iter()
@@ -633,43 +539,34 @@ fn protocol_bigint_mixed_graph_collection_and_pg_ddl_parity() {
         team_mix_kinds(&by_rcollection.result.records),
         "FROM ANY WHERE collection = ... must match FROM ANY WHERE rcollection = ... for team_mix"
     );
-    rt.execute_query(
+    rt.exec(
         "CREATE TABLE laravel_items (\
             id BIGSERIAL PRIMARY KEY, \
             name CHARACTER VARYING(120) NULL, \
             price DOUBLE PRECISION DEFAULT 0.0, \
             created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()\
          )",
-    )
-    .expect("PG/Laravel CREATE TABLE DDL");
+    );
     assert!(
         rt.execute_query("CREATE TABLE bad_null (id BIGINT NOT NULL NULL)")
             .is_err(),
         "contradictory NOT NULL NULL must be rejected"
     );
-    rt.execute_query(
-        "CREATE INDEX idx_laravel_price ON laravel_items USING btree (price DESC NULLS LAST)",
-    )
-    .expect("PG CREATE INDEX USING btree with DESC NULLS LAST");
-    rt.execute_query("ALTER TABLE laravel_items ALTER COLUMN name SET NOT NULL")
-        .expect("ALTER COLUMN SET NOT NULL");
-    rt.execute_query("ALTER TABLE laravel_items ALTER COLUMN name DROP NOT NULL")
-        .expect("ALTER COLUMN DROP NOT NULL");
+    rt.exec("CREATE INDEX idx_laravel_price ON laravel_items USING btree (price DESC NULLS LAST)");
+    rt.exec("ALTER TABLE laravel_items ALTER COLUMN name SET NOT NULL");
+    rt.exec("ALTER TABLE laravel_items ALTER COLUMN name DROP NOT NULL");
 }
 
 #[test]
 fn parameterized_between_and_in_preserve_sql_3vl_and_indexed_parity() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
-    rt.execute_query("CREATE TABLE metrics (id BIGINT PRIMARY KEY, bucket BIGINT)")
-        .expect("create metrics");
-    rt.execute_query("CREATE INDEX idx_bucket ON metrics (bucket) USING BTREE")
-        .expect("create btree");
+    let rt = RedDBRuntime::in_memory().expect("in-memory rt");
+    rt.exec("CREATE TABLE metrics (id BIGINT PRIMARY KEY, bucket BIGINT)");
+    rt.exec("CREATE INDEX idx_bucket ON metrics (bucket) USING BTREE");
     for i in 1..=20i64 {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO metrics (id, bucket) VALUES ({i}, {})",
             i * 10
-        ))
-        .expect("seed metrics");
+        ));
     }
 
     let param_between = rt
@@ -719,29 +616,22 @@ fn serverless_leader_in_thread_insert_durability_survives_cold_reopen() {
 
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("open serverless");
-        rt.execute_query("CREATE TABLE events (id BIGINT PRIMARY KEY, body TEXT)")
-            .expect("create events");
+        rt.exec("CREATE TABLE events (id BIGINT PRIMARY KEY, body TEXT)");
         for i in 1..=200i64 {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO events (id, body) VALUES ({i}, 'row-{i}')"
-            ))
-            .expect("single-row serverless insert");
+            ));
         }
         for i in 1..=25i64 {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "UPDATE events SET body = 'updated-{i}' WHERE id = {i}"
-            ))
-            .expect("single-row serverless update");
+            ));
         }
     }
     let reopened = RedDBRuntime::with_options(opts).expect("reopen from V4 WAL");
-    let count = reopened
-        .execute_query("SELECT COUNT(*) AS n FROM events")
-        .expect("count recovered rows");
+    let count = reopened.exec("SELECT COUNT(*) AS n FROM events");
     assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(200)));
-    let updated = reopened
-        .execute_query("SELECT body FROM events WHERE id = 25")
-        .expect("select updated row");
+    let updated = reopened.exec("SELECT body FROM events WHERE id = 25");
     assert_eq!(
         updated.result.records[0].get("body"),
         Some(&Value::text("updated-25"))
@@ -832,7 +722,7 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
 
     tokio_rt.block_on(async {
         let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).expect("open serverless"));
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE orders (\
                 id BIGINT PRIMARY KEY, \
                 org_id BIGINT NOT NULL, \
@@ -840,20 +730,16 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
                 active BOOLEAN NOT NULL, \
                 note TEXT\
              )",
-        )
-        .expect("create orders");
-        rt.execute_query("CREATE INDEX idx_orders_org ON orders (org_id) USING HASH")
-            .expect("hash index");
-        rt.execute_query("CREATE INDEX idx_orders_amount ON orders (amount) USING BTREE")
-            .expect("btree index");
-        rt.execute_query(
+        );
+        rt.exec("CREATE INDEX idx_orders_org ON orders (org_id) USING HASH");
+        rt.exec("CREATE INDEX idx_orders_amount ON orders (amount) USING BTREE");
+        rt.exec(
             "CREATE TABLE checked_items (\
                 id BIGINT PRIMARY KEY, \
                 tier TEXT DEFAULT 'free', \
                 qty BIGINT CHECK (qty > 0)\
              )",
-        )
-        .expect("create checked_items");
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1031,12 +917,10 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
             "CHECK constraint violation in COPY must fail"
         );
         let count = rt
-            .execute_query("SELECT COUNT(*) AS n FROM orders")
-            .expect("count orders");
+            .exec("SELECT COUNT(*) AS n FROM orders");
         assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(700)));
         let by_pk = rt
-            .execute_query("SELECT note, active FROM orders WHERE id = 505")
-            .expect("pk lookup");
+            .exec("SELECT note, active FROM orders WHERE id = 505");
         assert_eq!(
             by_pk.result.records[0].get("note"),
             Some(&Value::text("comma, \"quoted\" 505"))
@@ -1046,20 +930,16 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
             Some(&Value::Boolean(true))
         );
         let null_note = rt
-            .execute_query("SELECT note FROM orders WHERE id = 10")
-            .expect("null lookup");
+            .exec("SELECT note FROM orders WHERE id = 10");
         assert_eq!(null_note.result.records[0].get("note"), Some(&Value::Null));
         let by_hash = rt
-            .execute_query("SELECT COUNT(*) AS n FROM orders WHERE org_id = 5")
-            .expect("hash lookup");
+            .exec("SELECT COUNT(*) AS n FROM orders WHERE org_id = 5");
         assert_eq!(by_hash.result.records[0].get("n"), Some(&Value::Integer(28)));
         let by_btree = rt
-            .execute_query("SELECT id FROM orders WHERE amount BETWEEN 15.0 AND 22.5 ORDER BY id ASC")
-            .expect("btree range");
+            .exec("SELECT id FROM orders WHERE amount BETWEEN 15.0 AND 22.5 ORDER BY id ASC");
         assert_eq!(by_btree.result.records.len(), 6);
         let fallback_row = rt
-            .execute_query("SELECT tier, qty FROM checked_items WHERE id = 1")
-            .expect("fallback row");
+            .exec("SELECT tier, qty FROM checked_items WHERE id = 1");
         assert_eq!(
             fallback_row.result.records[0].get("tier"),
             Some(&Value::text("free"))
@@ -1076,20 +956,14 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
     });
     drop(tokio_rt);
     let reopened = RedDBRuntime::with_options(opts).expect("cold reopen after COPY");
-    let count = reopened
-        .execute_query("SELECT COUNT(*) AS n FROM orders")
-        .expect("reopen count");
+    let count = reopened.exec("SELECT COUNT(*) AS n FROM orders");
     assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(700)));
-    let by_pk = reopened
-        .execute_query("SELECT note FROM orders WHERE id = 1")
-        .expect("reopen pk");
+    let by_pk = reopened.exec("SELECT note FROM orders WHERE id = 1");
     assert!(matches!(
         by_pk.result.records[0].get("note"),
         Some(Value::Text(s)) if s.starts_with("line\t1\nwide-payload-")
     ));
-    let checked_count = reopened
-        .execute_query("SELECT COUNT(*) AS n FROM checked_items")
-        .expect("reopen checked");
+    let checked_count = reopened.exec("SELECT COUNT(*) AS n FROM checked_items");
     assert_eq!(
         checked_count.result.records[0].get("n"),
         Some(&Value::Integer(2))
@@ -1112,19 +986,16 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
 
         {
             let rt = RedDBRuntime::with_options(opts.clone()).expect("open db");
-            rt.execute_query(
+            rt.exec(
                 "CREATE TABLE logs (\
                     id BIGINT PRIMARY KEY, \
                     bucket BIGINT NOT NULL, \
                     tag TEXT NOT NULL, \
                     payload TEXT NOT NULL\
                  )",
-            )
-            .expect("create logs");
-            rt.execute_query("CREATE INDEX idx_logs_bucket ON logs (bucket) USING BTREE")
-                .expect("btree idx");
-            rt.execute_query("CREATE INDEX idx_logs_tag ON logs (tag) USING HASH")
-                .expect("hash idx");
+            );
+            rt.exec("CREATE INDEX idx_logs_bucket ON logs (bucket) USING BTREE");
+            rt.exec("CREATE INDEX idx_logs_tag ON logs (tag) USING HASH");
 
             let pad = "P".repeat(256);
             for chunk in 0..5i64 {
@@ -1136,78 +1007,66 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
                     }
                     sql.push_str(&format!("({id}, {id}, 'tag-{id}', '{pad}-{id}')"));
                 }
-                rt.execute_query(&sql).expect("seed chunk");
+                rt.exec(&sql);
             }
-            let before_cnt = rt
-                .execute_query("SELECT COUNT(*) AS n FROM logs")
-                .expect("warm count");
+            let before_cnt = rt.exec("SELECT COUNT(*) AS n FROM logs");
             assert_eq!(
                 before_cnt.result.records[0].get("n"),
                 Some(&Value::Integer(2500))
             );
             rt.flush().expect("checkpoint full file");
             let size_before = std::fs::metadata(&db_path).expect("meta before").len();
-            let del = rt
-                .execute_query("DELETE FROM logs WHERE id <= 2000")
-                .expect("bulk delete 2000 rows");
+            let del = rt.exec("DELETE FROM logs WHERE id <= 2000");
             assert_eq!(del.affected_rows, 2000, "{label}: expected 2000 deleted");
-            let after_cnt = rt
-                .execute_query("SELECT COUNT(*) AS n FROM logs")
-                .expect("count after delete");
+            let after_cnt = rt.exec("SELECT COUNT(*) AS n FROM logs");
             assert_eq!(
                 after_cnt.result.records[0].get("n"),
                 Some(&Value::Integer(500)),
                 "{label}: stale count after bulk delete"
             );
             assert!(
-                rt.execute_query("SELECT id FROM logs WHERE id = 42")
-                    .expect("pk deleted")
+                rt.exec("SELECT id FROM logs WHERE id = 42")
                     .result
                     .records
                     .is_empty(),
                 "{label}: phantom PK hit"
             );
             assert!(
-                rt.execute_query("SELECT id FROM logs WHERE tag = 'tag-42'")
-                    .expect("hash deleted")
+                rt.exec("SELECT id FROM logs WHERE tag = 'tag-42'")
                     .result
                     .records
                     .is_empty(),
                 "{label}: phantom HASH hit"
             );
             assert!(
-                rt.execute_query("SELECT id FROM logs WHERE bucket BETWEEN 1 AND 2000")
-                    .expect("btree deleted")
+                rt.exec("SELECT id FROM logs WHERE bucket BETWEEN 1 AND 2000")
                     .result
                     .records
                     .is_empty(),
                 "{label}: phantom BTREE hit"
             );
             assert_eq!(
-                rt.execute_query("SELECT id FROM logs WHERE id = 2001")
-                    .expect("pk live")
+                rt.exec("SELECT id FROM logs WHERE id = 2001")
                     .result
                     .records
                     .len(),
                 1
             );
             assert_eq!(
-                rt.execute_query("SELECT id FROM logs WHERE tag = 'tag-2500'")
-                    .expect("hash live")
+                rt.exec("SELECT id FROM logs WHERE tag = 'tag-2500'")
                     .result
                     .records
                     .len(),
                 1
             );
             assert_eq!(
-                rt.execute_query("SELECT id FROM logs WHERE bucket BETWEEN 2491 AND 2500")
-                    .expect("btree live")
+                rt.exec("SELECT id FROM logs WHERE bucket BETWEEN 2491 AND 2500")
                     .result
                     .records
                     .len(),
                 10
             );
-            rt.execute_query("VACUUM FULL").expect("vacuum full");
+            rt.exec("VACUUM FULL");
             let size_after = std::fs::metadata(&db_path).expect("meta after").len();
             assert!(
                 size_after < size_before,
@@ -1215,14 +1074,11 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
             );
         }
         let reopened = RedDBRuntime::with_options(opts).expect("reopen after vacuum");
-        let cnt = reopened
-            .execute_query("SELECT COUNT(*) AS n FROM logs")
-            .expect("reopen count");
+        let cnt = reopened.exec("SELECT COUNT(*) AS n FROM logs");
         assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(500)));
         assert_eq!(
             reopened
-                .execute_query("SELECT id FROM logs WHERE bucket = 2499")
-                .expect("reopen btree")
+                .exec("SELECT id FROM logs WHERE bucket = 2499")
                 .result
                 .records
                 .len(),
@@ -1237,25 +1093,17 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
     use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
-    let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt"));
-    rt.execute_query(
+    let rt = Arc::new(RedDBRuntime::in_memory().expect("in-memory rt"));
+    rt.exec(
         "CREATE TABLE kv_items (id BIGINT PRIMARY KEY, delta BIGINT, ratio DOUBLE PRECISION, label TEXT)",
-    )
-    .expect("create kv_items");
-    rt.execute_query(
-        "INSERT INTO kv_items (id, delta, ratio, label) VALUES (1, -42, 1.25, 'cold')",
-    )
-    .expect("cold insert");
-    rt.execute_query(
+    );
+    rt.exec("INSERT INTO kv_items (id, delta, ratio, label) VALUES (1, -42, 1.25, 'cold')");
+    rt.exec(
         "INSERT INTO kv_items (id, delta, ratio, label) VALUES (2, -999, -0.5, 'O''Brien — café 🚀')",
-    )
-    .expect("warm insert #1");
-    rt.execute_query("INSERT INTO kv_items (id, delta, ratio, label) VALUES (3, 7, 3.5, NULL)")
-        .expect("warm insert #2");
+    );
+    rt.exec("INSERT INTO kv_items (id, delta, ratio, label) VALUES (3, 7, 3.5, NULL)");
 
-    let rows = rt
-        .execute_query("SELECT id, delta, ratio, label FROM kv_items ORDER BY id ASC")
-        .expect("select kv_items");
+    let rows = rt.exec("SELECT id, delta, ratio, label FROM kv_items ORDER BY id ASC");
     assert_eq!(rows.result.records.len(), 3);
     assert_eq!(
         rows.result.records[0].get("delta"),
@@ -1334,9 +1182,7 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
         server_task.abort();
     });
 
-    let updated = rt
-        .execute_query("SELECT delta, label FROM kv_items WHERE id = 2")
-        .expect("verify extended update");
+    let updated = rt.exec("SELECT delta, label FROM kv_items WHERE id = 2");
     assert_eq!(
         updated.result.records[0].get("delta"),
         Some(&Value::BigInt(-77))
@@ -1376,10 +1222,9 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
     assert_eq!(lm.stats().granted, 7);
     for round in 0..8 {
         let tbl = format!("drop_race_{round}");
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, v TEXT)"
-        ))
-        .expect("create drop_race");
+        ));
         let rt_w = Arc::clone(&rt);
         let rt_d = Arc::clone(&rt);
         let tbl_w = tbl.clone();
@@ -1556,16 +1401,15 @@ fn wave5b_compact_layouts_logical_id_and_short_text_interning() {
 
 #[test]
 fn wave5b_unique_index_dedup_fixed8_hash_and_scalar_composite_btree() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().expect("in-memory rt");
+    rt.exec(
         "CREATE TABLE items (\
             id BIGINT PRIMARY KEY, \
             org_id BIGINT NOT NULL, \
             score DOUBLE PRECISION NOT NULL, \
             code TEXT UNIQUE\
          )",
-    )
-    .expect("create items");
+    );
     let mut vals = Vec::new();
     for i in 1..=600i64 {
         let org_id = (i % 10) + 1;
@@ -1577,15 +1421,12 @@ fn wave5b_unique_index_dedup_fixed8_hash_and_scalar_composite_btree() {
         };
         vals.push(format!("({i}, {org_id}, {score}, 'C-{i}')"));
     }
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO items (id, org_id, score, code) VALUES {}",
         vals.join(", ")
-    ))
-    .expect("bulk insert 600");
-    rt.execute_query("CREATE INDEX idx_items_org_score ON items (org_id, score) USING BTREE")
-        .expect("streaming composite btree");
-    rt.execute_query("CREATE INDEX idx_items_org_hash ON items (org_id) USING HASH")
-        .expect("streaming hash");
+    ));
+    rt.exec("CREATE INDEX idx_items_org_score ON items (org_id, score) USING BTREE");
+    rt.exec("CREATE INDEX idx_items_org_hash ON items (org_id) USING HASH");
     assert!(
         rt.execute_query("INSERT INTO items (id, org_id, score, code) VALUES (1, 1, 1.0, 'NEW')")
             .is_err(),
@@ -1610,15 +1451,12 @@ fn wave5b_unique_index_dedup_fixed8_hash_and_scalar_composite_btree() {
             .is_err(),
         "UPDATE to duplicate PK must be rejected"
     );
-    rt.execute_query("UPDATE items SET score = 999.5 WHERE id = 1")
-        .expect("update own score");
-    let page = rt
-        .execute_query(
-            "SELECT id, score FROM items \
+    rt.exec("UPDATE items SET score = 999.5 WHERE id = 1");
+    let page = rt.exec(
+        "SELECT id, score FROM items \
              WHERE org_id = 2 AND score BETWEEN -60.0 AND 1000.0 \
              ORDER BY score DESC, id ASC LIMIT 5",
-        )
-        .expect("composite range desc");
+    );
     assert_eq!(page.result.records.len(), 5);
     assert_eq!(page.result.records[0].get("id"), Some(&Value::BigInt(1)));
     assert_eq!(
@@ -1635,27 +1473,19 @@ fn wave5b_unique_index_dedup_fixed8_hash_and_scalar_composite_btree() {
         })
         .collect();
     assert!(scores.windows(2).all(|w| w[0] >= w[1]));
-    let hash_rows = rt
-        .execute_query("SELECT COUNT(*) AS c FROM items WHERE org_id = 2")
-        .expect("hash lookup org_id=2");
+    let hash_rows = rt.exec("SELECT COUNT(*) AS c FROM items WHERE org_id = 2");
     assert_eq!(
         hash_rows.result.records[0].get("c"),
         Some(&Value::Integer(60))
     );
-    rt.execute_query("CREATE TABLE tags (slug TEXT PRIMARY KEY, label TEXT)")
-        .expect("create tags");
-    rt.execute_query(
-        "INSERT INTO tags (slug, label) VALUES ('short', 'a'), ('longer-slug-key', 'b')",
-    )
-    .expect("insert text pks");
+    rt.exec("CREATE TABLE tags (slug TEXT PRIMARY KEY, label TEXT)");
+    rt.exec("INSERT INTO tags (slug, label) VALUES ('short', 'a'), ('longer-slug-key', 'b')");
     assert!(
         rt.execute_query("INSERT INTO tags (slug, label) VALUES ('short', 'dup')")
             .is_err(),
         "duplicate TEXT PK must be rejected"
     );
-    let tag_hit = rt
-        .execute_query("SELECT label FROM tags WHERE slug = 'short'")
-        .expect("text pk lookup");
+    let tag_hit = rt.exec("SELECT label FROM tags WHERE slug = 'short'");
     assert_eq!(
         tag_hit.result.records[0].get("label"),
         Some(&Value::text("a"))
@@ -1676,29 +1506,22 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
             .with_auto_checkpoint(0),
     )
     .expect("open serverless");
-    rt.execute_query(
-        "CREATE TABLE events (id BIGINT PRIMARY KEY, org_id BIGINT, score DOUBLE PRECISION)",
-    )
-    .expect("create events");
-    rt.execute_query("CREATE INDEX idx_events_org_score ON events (org_id, score) USING BTREE")
-        .expect("create composite");
+    rt.exec("CREATE TABLE events (id BIGINT PRIMARY KEY, org_id BIGINT, score DOUBLE PRECISION)");
+    rt.exec("CREATE INDEX idx_events_org_score ON events (org_id, score) USING BTREE");
 
     let vals: Vec<String> = (1..=1000i64)
         .map(|i| format!("({i}, {}, {:.1})", (i % 20) + 1, i as f64 * 0.5))
         .collect();
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO events (id, org_id, score) VALUES {}",
         vals.join(", ")
-    ))
-    .expect("bulk insert 1000");
+    ));
     for i in 1001..=1025i64 {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO events (id, org_id, score) VALUES ({i}, 1, 5000.0)"
-        ))
-        .expect("single insert");
+        ));
     }
-    rt.execute_query("UPDATE events SET score = 9999.0 WHERE id = 10")
-        .expect("single update");
+    rt.exec("UPDATE events SET score = 9999.0 WHERE id = 10");
     let mgr = rt
         .db()
         .store()
@@ -1706,23 +1529,17 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
         .expect("events mgr");
     assert!(mgr.get_by_kind("table").len() >= 1025);
     assert!(mgr.get_by_kind("graph_node").is_empty());
-    rt.execute_query("DELETE FROM events WHERE id > 200")
-        .expect("delete > 200");
-    rt.execute_query("VACUUM FULL events")
-        .expect("vacuum full events");
+    rt.exec("DELETE FROM events WHERE id > 200");
+    rt.exec("VACUUM FULL events");
 
-    let cnt = rt
-        .execute_query("SELECT COUNT(*) AS c FROM events")
-        .expect("count after vacuum");
+    let cnt = rt.exec("SELECT COUNT(*) AS c FROM events");
     assert_eq!(cnt.result.records[0].get("c"), Some(&Value::Integer(200)));
     assert_eq!(
         mgr.stats().total_entities,
         200,
         "live entity count must be 200 after VACUUM FULL"
     );
-    let check_updated = rt
-        .execute_query("SELECT score FROM events WHERE id = 10")
-        .expect("check surviving updated row");
+    let check_updated = rt.exec("SELECT score FROM events WHERE id = 10");
     assert_eq!(
         check_updated.result.records[0].get("score"),
         Some(&Value::Float(9999.0))
@@ -1801,7 +1618,7 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
 
     {
         let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).expect("open embedded"));
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE items (\
                 id BIGINT PRIMARY KEY, \
                 org_id BIGINT NOT NULL, \
@@ -1809,10 +1626,8 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
                 score DOUBLE PRECISION NOT NULL, \
                 note TEXT NOT NULL\
              )",
-        )
-        .expect("create items");
-        rt.execute_query("CREATE INDEX idx_items_org_score ON items (org_id, score)")
-            .expect("create composite btree");
+        );
+        rt.exec("CREATE INDEX idx_items_org_score ON items (org_id, score)");
         let tokio_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1918,25 +1733,19 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
         });
         drop(tokio_rt);
 
-        let escaped = rt
-            .execute_query("SELECT note FROM items WHERE id = 7")
-            .expect("select escaped csv row");
+        let escaped = rt.exec("SELECT note FROM items WHERE id = 7");
         assert_eq!(
             escaped.result.records[0].get("note"),
             Some(&Value::text("escaped \"quote\", comma"))
         );
-        rt.execute_query("DELETE FROM items WHERE id > 1000")
-            .expect("bulk delete 9000 rows");
-        let after_del = rt
-            .execute_query("SELECT COUNT(*) AS n FROM items")
-            .expect("count after bulk delete");
+        rt.exec("DELETE FROM items WHERE id > 1000");
+        let after_del = rt.exec("SELECT COUNT(*) AS n FROM items");
         assert_eq!(
             after_del.result.records[0].get("n"),
             Some(&Value::Integer(1000))
         );
-        let comp_check = rt
-            .execute_query("SELECT COUNT(*) AS n FROM items WHERE org_id = 1 AND score >= 0.0")
-            .expect("composite index after delete");
+        let comp_check =
+            rt.exec("SELECT COUNT(*) AS n FROM items WHERE org_id = 1 AND score >= 0.0");
         assert_eq!(
             comp_check.result.records[0].get("n"),
             Some(&Value::Integer(40))
@@ -1945,19 +1754,14 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
     let size_before_vacuum = std::fs::metadata(&db_path).expect("meta before vac").len();
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("reopen before vacuum");
-        let cnt = rt
-            .execute_query("SELECT COUNT(*) AS n FROM items")
-            .expect("count after reopen");
+        let cnt = rt.exec("SELECT COUNT(*) AS n FROM items");
         assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(1000)));
-        let escaped = rt
-            .execute_query("SELECT note FROM items WHERE id = 7")
-            .expect("escaped row survives reopen");
+        let escaped = rt.exec("SELECT note FROM items WHERE id = 7");
         assert_eq!(
             escaped.result.records[0].get("note"),
             Some(&Value::text("escaped \"quote\", comma"))
         );
-        rt.execute_query("VACUUM FULL")
-            .expect("vacuum full embedded");
+        rt.exec("VACUUM FULL");
     }
     let size_after_vacuum = std::fs::metadata(&db_path).expect("meta after vac").len();
     assert!(
@@ -1965,9 +1769,7 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
         "embedded VACUUM FULL must shrink file: before={size_before_vacuum}, after={size_after_vacuum}"
     );
     let reopened = RedDBRuntime::with_options(opts).expect("reopen after vacuum");
-    let cnt = reopened
-        .execute_query("SELECT COUNT(*) AS n FROM items")
-        .expect("count after vacuum reopen");
+    let cnt = reopened.exec("SELECT COUNT(*) AS n FROM items");
     assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(1000)));
 }
 
@@ -1976,22 +1778,19 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
     use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
-    let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt"));
-    rt.execute_query(
+    let rt = Arc::new(RedDBRuntime::in_memory().expect("in-memory rt"));
+    rt.exec(
         "CREATE TABLE ledger (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)",
-    )
-    .expect("create ledger");
-    rt.execute_query("CREATE INDEX idx_ledger_org_score ON ledger (org_id, score)")
-        .expect("create composite index");
+    );
+    rt.exec("CREATE INDEX idx_ledger_org_score ON ledger (org_id, score)");
 
     let vals: Vec<String> = (1..=500i64)
         .map(|i| format!("({i}, {}, {:.1})", (i % 10) + 1, i as f64))
         .collect();
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO ledger (id, org_id, score) VALUES {}",
         vals.join(", ")
-    ))
-    .expect("seed 500");
+    ));
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -2075,16 +1874,14 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
         server_task.abort();
     });
 
-    let total = rt
-        .execute_query("SELECT COUNT(*) AS n FROM ledger")
-        .expect("count ledger");
+    let total = rt.exec("SELECT COUNT(*) AS n FROM ledger");
     assert_eq!(
         total.result.records[0].get("n"),
         Some(&Value::Integer(1000))
     );
-    let comp = rt
-        .execute_query("SELECT COUNT(*) AS n FROM ledger WHERE org_id = 1 AND score >= 400.0 AND score <= 600.0")
-        .expect("composite range query");
+    let comp = rt.exec(
+        "SELECT COUNT(*) AS n FROM ledger WHERE org_id = 1 AND score >= 400.0 AND score <= 600.0",
+    );
     assert_eq!(comp.result.records[0].get("n"), Some(&Value::Integer(21)));
 }
 
@@ -2103,12 +1900,10 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
         use tokio::io::AsyncWriteExt;
 
         let rt = std::sync::Arc::new(RedDBRuntime::with_options(opts.clone()).expect("open paged"));
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE events (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, payload TEXT NOT NULL)",
-        )
-        .expect("create events");
-        rt.execute_query("CREATE INDEX idx_events_org_score ON events (org_id, score)")
-            .expect("create composite btree");
+        );
+        rt.exec("CREATE INDEX idx_events_org_score ON events (org_id, score)");
 
         let pad = "Z".repeat(120);
         for chunk in 0..18i64 {
@@ -2124,7 +1919,7 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
                     (id % 100) as f64 + 0.5
                 ));
             }
-            rt.execute_query(&sql).expect("seed chunk");
+            rt.exec(&sql);
         }
         rt.flush().expect("checkpoint seeded paged file");
         let tokio_rt = tokio::runtime::Builder::new_multi_thread()
@@ -2176,9 +1971,7 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
             let del_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let del_done_d = std::sync::Arc::clone(&del_done);
             let deleter = std::thread::spawn(move || {
-                rt_deleter
-                    .execute_query("DELETE FROM events WHERE id > 500")
-                    .expect("bulk delete 8500 rows");
+                rt_deleter.exec("DELETE FROM events WHERE id > 500");
                 del_done_d.store(true, std::sync::atomic::Ordering::Release);
             });
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -2200,17 +1993,15 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
     let size_before = std::fs::metadata(&db_path).expect("meta before").len();
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("reopen before vac");
-        let cnt = rt
-            .execute_query("SELECT COUNT(*) AS n FROM events")
-            .expect("count after reopen");
+        let cnt = rt.exec("SELECT COUNT(*) AS n FROM events");
         assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(500)));
-        rt.execute_query("VACUUM FULL").expect("vacuum full #1");
+        rt.exec("VACUUM FULL");
         let size_after_1 = std::fs::metadata(&db_path).expect("meta after #1").len();
         assert!(
             size_after_1 < size_before,
             "paged VACUUM FULL #1 must shrink file: before={size_before}, after={size_after_1}"
         );
-        rt.execute_query("VACUUM FULL").expect("vacuum full #2");
+        rt.exec("VACUUM FULL");
         let size_after_2 = std::fs::metadata(&db_path).expect("meta after #2").len();
         assert_eq!(
             size_after_2, size_after_1,
@@ -2245,14 +2036,13 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
                 }
                 sql.push_str(&format!("({id}, 1, 1.0, '{pad2}-{id}')"));
             }
-            rt.execute_query(&sql).expect("re-bloat chunk");
+            rt.exec(&sql);
         }
         rt.flush().expect("checkpoint re-bloat");
         let size_rebloated = std::fs::metadata(&db_path).expect("meta rebloat").len();
         assert!(size_rebloated > size_after_2);
-        rt.execute_query("DELETE FROM events WHERE id >= 20000")
-            .expect("delete re-bloat");
-        rt.execute_query("VACUUM FULL").expect("vacuum full #3");
+        rt.exec("DELETE FROM events WHERE id >= 20000");
+        rt.exec("VACUUM FULL");
         let size_after_3 = std::fs::metadata(&db_path).expect("meta after #3").len();
         assert!(
             size_after_3 < size_rebloated,
@@ -2260,13 +2050,9 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
         );
     }
     let reopened = RedDBRuntime::with_options(opts).expect("reopen after vac #2");
-    let cnt = reopened
-        .execute_query("SELECT COUNT(*) AS n FROM events")
-        .expect("count after vac #2");
+    let cnt = reopened.exec("SELECT COUNT(*) AS n FROM events");
     assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(500)));
-    let comp = reopened
-        .execute_query("SELECT COUNT(*) AS n FROM events WHERE org_id = 1 AND score >= 0.0")
-        .expect("composite check after reopen");
+    let comp = reopened.exec("SELECT COUNT(*) AS n FROM events WHERE org_id = 1 AND score >= 0.0");
     assert_eq!(comp.result.records[0].get("n"), Some(&Value::Integer(25)));
 }
 
@@ -2349,14 +2135,12 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
 
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("open paged bounded");
-        rt.execute_query("CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT NOT NULL)")
-            .expect("create accounts");
+        rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT NOT NULL)");
         let vals: Vec<String> = (1..=300i64).map(|i| format!("({i}, 'user-{i}')")).collect();
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO accounts (id, name) VALUES {}",
             vals.join(", ")
-        ))
-        .expect("seed accounts");
+        ));
         rt.flush()
             .expect("checkpoint to paged btree + paged hash index");
     }
@@ -2366,8 +2150,7 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
         dup_single.is_err(),
         "single-row INSERT must reject duplicate against paged unique index"
     );
-    rt.execute_query("INSERT INTO accounts (id, name) VALUES (301, 'fresh')")
-        .expect("fresh single-row INSERT must succeed");
+    rt.exec("INSERT INTO accounts (id, name) VALUES (301, 'fresh')");
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -2428,8 +2211,6 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
         server_task.abort();
     });
 
-    let cnt = rt
-        .execute_query("SELECT COUNT(*) AS n FROM accounts")
-        .expect("count accounts");
+    let cnt = rt.exec("SELECT COUNT(*) AS n FROM accounts");
     assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(303)));
 }

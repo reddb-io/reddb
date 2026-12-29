@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -30,9 +31,7 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
 }
 
 fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
-    let result = rt
-        .execute_query(&format!("SELECT rid FROM {table} WHERE id = {id}"))
-        .expect("select rid");
+    let result = rt.exec(&format!("SELECT rid FROM {table} WHERE id = {id}"));
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
@@ -41,9 +40,7 @@ fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
 }
 
 fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> Option<String> {
-    let result = rt
-        .execute_query(&format!("SELECT rid, label FROM {table}"))
-        .expect("select label");
+    let result = rt.exec(&format!("SELECT rid, label FROM {table}"));
     result.result.records.iter().find_map(|record| {
         let row_id = match record.get("rid").or_else(|| record.get("rid")) {
             Some(Value::UnsignedInteger(id)) => *id,
@@ -61,9 +58,7 @@ fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> Option<String> {
 }
 
 fn has_user_id(rt: &RedDBRuntime, table: &str, id: i64) -> bool {
-    let result = rt
-        .execute_query(&format!("SELECT id FROM {table}"))
-        .expect("select ids");
+    let result = rt.exec(&format!("SELECT id FROM {table}"));
     result.result.records.iter().any(|record| {
         matches!(
             record.get("id").or_else(|| record.get("c1")),

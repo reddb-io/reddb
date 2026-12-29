@@ -1,13 +1,14 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, VcsUseCases,
 };
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::query::unified::UnifiedRecord;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
 fn author() -> Author {
@@ -53,17 +54,13 @@ fn text<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
 }
 
 fn head_field(rt: &RedDBRuntime, field: &str) -> String {
-    let status = rt
-        .execute_query(&format!("SELECT {field} FROM red.status"))
-        .expect("red.status");
+    let status = rt.exec(&format!("SELECT {field} FROM red.status"));
     assert_eq!(status.result.records.len(), 1, "expected one status row");
     text(&status.result.records[0], field).to_string()
 }
 
 fn head_commit_message(rt: &RedDBRuntime) -> String {
-    let commits = rt
-        .execute_query("SELECT message FROM red.commits ORDER BY height DESC LIMIT 1")
-        .expect("red.commits");
+    let commits = rt.exec("SELECT message FROM red.commits ORDER BY height DESC LIMIT 1");
     assert_eq!(commits.result.records.len(), 1);
     text(&commits.result.records[0], "message").to_string()
 }
@@ -74,8 +71,7 @@ fn rql_checkpoint_creates_commit_at_head() {
     set_current_connection_id(1);
     commit(&rt, 1, "root");
 
-    rt.execute_query("CHECKPOINT 'rql checkpoint' AUTHOR 'Ada <ada@reddb.io>'")
-        .expect("checkpoint via rql");
+    rt.exec("CHECKPOINT 'rql checkpoint' AUTHOR 'Ada <ada@reddb.io>'");
 
     assert_eq!(head_commit_message(&rt), "rql checkpoint");
     clear_current_connection_id();
@@ -94,8 +90,7 @@ fn rql_checkout_switches_head_ref() {
         })
         .expect("branch");
 
-    rt.execute_query("CHECKOUT feature")
-        .expect("checkout via rql");
+    rt.exec("CHECKOUT feature");
 
     assert_eq!(head_field(&rt, "head_ref"), "refs/heads/feature");
     clear_current_connection_id();
@@ -108,12 +103,10 @@ fn rql_reset_soft_and_hard_move_head() {
     let c1 = commit(&rt, 3, "c1");
     commit(&rt, 3, "c2");
 
-    rt.execute_query(&format!("RESET SOFT TO {c1}"))
-        .expect("reset soft via rql");
+    rt.exec(&format!("RESET SOFT TO {c1}"));
     assert_eq!(head_field(&rt, "head_commit"), c1);
 
-    rt.execute_query(&format!("RESET HARD TO {c1}"))
-        .expect("reset hard via rql");
+    rt.exec(&format!("RESET HARD TO {c1}"));
     assert_eq!(head_field(&rt, "head_commit"), c1);
     clear_current_connection_id();
 }
@@ -133,13 +126,12 @@ fn rql_merge_fast_forward_then_checkpoint_round_trip() {
     checkout_branch(&rt, 4, "feature");
     let feat = commit(&rt, 4, "feat-1");
 
-    rt.execute_query("CHECKOUT main").expect("checkout main");
-    rt.execute_query("MERGE 'feature'").expect("merge via rql");
+    rt.exec("CHECKOUT main");
+    rt.exec("MERGE 'feature'");
     assert_eq!(head_field(&rt, "head_ref"), "refs/heads/main");
     assert_eq!(head_field(&rt, "head_commit"), feat);
 
-    rt.execute_query("CHECKPOINT 'post-merge'")
-        .expect("checkpoint via rql");
+    rt.exec("CHECKPOINT 'post-merge'");
     assert_eq!(head_commit_message(&rt), "post-merge");
     clear_current_connection_id();
 }
@@ -160,8 +152,7 @@ fn rql_cherry_pick_creates_commit_on_head() {
     let feat = commit(&rt, 5, "feat payload");
     checkout_branch(&rt, 5, "main");
 
-    rt.execute_query(&format!("CHERRY PICK {feat}"))
-        .expect("cherry pick via rql");
+    rt.exec(&format!("CHERRY PICK {feat}"));
     assert!(
         head_commit_message(&rt).starts_with("cherry-pick: "),
         "expected cherry-pick commit at head"
@@ -177,8 +168,7 @@ fn rql_revert_creates_commit_on_head() {
     let target = commit(&rt, 6, "feature: thing");
     commit(&rt, 6, "unrelated");
 
-    rt.execute_query(&format!("REVERT {target}"))
-        .expect("revert via rql");
+    rt.exec(&format!("REVERT {target}"));
     assert!(
         head_commit_message(&rt).starts_with("Revert \""),
         "expected revert commit at head"

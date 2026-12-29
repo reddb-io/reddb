@@ -1,9 +1,10 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::auth::Role;
 use reddb::runtime::mvcc::{
     clear_current_auth_identity, clear_current_connection_id, clear_current_tenant,
     set_current_auth_identity, set_current_connection_id, set_current_tenant,
 };
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 const QUEUE_PENDING_COLUMNS: [&str; 8] = [
@@ -18,7 +19,7 @@ const QUEUE_PENDING_COLUMNS: [&str; 8] = [
 ];
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
+    RedDBRuntime::in_memory().expect("runtime")
 }
 
 #[test]
@@ -33,10 +34,7 @@ fn red_queue_pending_exposes_ordering_key() {
         "QUEUE READ keyed GROUP workers CONSUMER worker1 COUNT 1",
     );
 
-    let result = rt
-        .execute_query("SELECT queue, key FROM red.queue_pending")
-        .expect("red.queue_pending select")
-        .result;
+    let result = rt.exec("SELECT queue, key FROM red.queue_pending").result;
 
     assert_eq!(result.records.len(), 1);
     let row = &result.records[0];
@@ -72,10 +70,7 @@ fn red_queue_pending_lists_active_delivery_row() {
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
     );
 
-    let result = rt
-        .execute_query("SELECT * FROM red.queue_pending")
-        .expect("red.queue_pending select")
-        .result;
+    let result = rt.exec("SELECT * FROM red.queue_pending").result;
     let cols: Vec<&str> = result.columns.iter().map(String::as_str).collect();
     assert_eq!(cols, QUEUE_PENDING_COLUMNS);
 
@@ -110,10 +105,7 @@ fn red_queue_pending_is_empty_before_deliver() {
     exec(&rt, "QUEUE GROUP CREATE q g");
     exec(&rt, "QUEUE PUSH q 'msg'");
 
-    let result = rt
-        .execute_query("SELECT * FROM red.queue_pending")
-        .expect("red.queue_pending select")
-        .result;
+    let result = rt.exec("SELECT * FROM red.queue_pending").result;
     assert_eq!(result.records.len(), 0);
 
     cleanup_scope();
@@ -138,18 +130,12 @@ fn red_queue_pending_tenant_filtering() {
         .to_string();
     assert!(err.contains("active tenant"), "error was: {err}");
     set_current_tenant("acme".to_string());
-    let result = rt
-        .execute_query("SELECT * FROM red.queue_pending")
-        .expect("scoped pending select")
-        .result;
+    let result = rt.exec("SELECT * FROM red.queue_pending").result;
     assert_eq!(result.records.len(), 1);
     cleanup_scope();
     set_current_connection_id(53602);
     set_current_auth_identity("root".to_string(), Role::Admin);
-    let result = rt
-        .execute_query("SELECT * FROM red.queue_pending")
-        .expect("admin pending select")
-        .result;
+    let result = rt.exec("SELECT * FROM red.queue_pending").result;
     assert_eq!(result.records.len(), 1);
     cleanup_scope();
 }

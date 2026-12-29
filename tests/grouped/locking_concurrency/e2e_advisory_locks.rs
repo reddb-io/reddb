@@ -1,12 +1,13 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
 }
 
 fn eval_bool(rt: &RedDBRuntime, sql: &str) -> bool {
@@ -90,7 +91,7 @@ fn unlock_all_drops_every_held_lock() {
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(20)"));
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(30)"));
 
-    let result = rt.execute_query("SELECT pg_advisory_unlock_all()").unwrap();
+    let result = rt.exec("SELECT pg_advisory_unlock_all()");
     match result.result.records[0].iter_fields().next().unwrap().1 {
         Value::Integer(n) => assert_eq!(*n, 3, "released 3 locks"),
         other => panic!("expected integer count, got {other:?}"),
@@ -98,7 +99,7 @@ fn unlock_all_drops_every_held_lock() {
     set_current_connection_id(702);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(10)"));
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(20)"));
-    let _ = rt.execute_query("SELECT pg_advisory_unlock_all()").unwrap();
+    let _ = rt.exec("SELECT pg_advisory_unlock_all()");
 
     clear_current_connection_id();
 }
@@ -112,12 +113,8 @@ fn blocking_advisory_lock_waits_for_release() {
     let rt_c = Arc::clone(&rt);
     let handle = thread::spawn(move || {
         set_current_connection_id(802);
-        let _ = rt_c
-            .execute_query("SELECT pg_advisory_lock(99)")
-            .expect("blocking acquire");
-        let owned = rt_c
-            .execute_query("SELECT pg_advisory_unlock(99)")
-            .expect("unlock after acquire");
+        let _ = rt_c.exec("SELECT pg_advisory_lock(99)");
+        let owned = rt_c.exec("SELECT pg_advisory_unlock(99)");
         let worker_owned = match owned.result.records[0].iter_fields().next().unwrap().1 {
             Value::Boolean(b) => *b,
             other => panic!("expected bool, got {other:?}"),

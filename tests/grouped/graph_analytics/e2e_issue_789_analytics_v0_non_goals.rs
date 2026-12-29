@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -99,14 +100,11 @@ fn insert_into_metric_is_rejected_as_v0_non_goal() {
 #[test]
 fn supported_v0_metric_path_is_unaffected_by_non_goal_rules() {
     let rt = runtime();
-    rt.execute_query("CREATE METRIC infra.database.cpu.usage TYPE gauge ROLE operational")
-        .expect("CREATE METRIC must remain supported in v0");
-    let result = rt
-        .execute_query(
-            "SELECT path FROM red.analytics.metrics \
+    rt.exec("CREATE METRIC infra.database.cpu.usage TYPE gauge ROLE operational");
+    let result = rt.exec(
+        "SELECT path FROM red.analytics.metrics \
              WHERE path = 'infra.database.cpu.usage'",
-        )
-        .expect("red.analytics.metrics catalog read must remain supported");
+    );
     assert_eq!(result.result.records.len(), 1);
 }
 

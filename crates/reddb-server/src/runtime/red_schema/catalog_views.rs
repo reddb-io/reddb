@@ -1946,16 +1946,13 @@ mod scoped_stats_memory_tests {
                 .with_memory_budget(128 * 1024 * 1024),
         )
         .expect("persistent runtime");
-        runtime
-            .execute_query("CREATE TABLE stats_payload (payload TEXT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE stats_payload (payload TEXT)");
         runtime.checkpoint().expect("initial checkpoint");
         let observe = || {
             runtime
-                .execute_query(
+                .exec(
                     "SELECT entity, metric, value FROM red.stats WHERE collection = 'red.memory_budget'",
                 )
-                .expect("memory counters")
         };
         observe();
         let (before, baseline) = measure_allocations(observe);
@@ -2042,9 +2039,7 @@ mod scoped_stats_memory_tests {
         let observe = |payload_bytes| {
             let runtime =
                 RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
-            runtime
-                .execute_query("CREATE DOCUMENT target")
-                .expect("document");
+            runtime.exec("CREATE DOCUMENT target");
             let manager = runtime
                 .db()
                 .store()
@@ -2126,12 +2121,8 @@ mod scoped_index_introspection_io_tests {
             .with_bounded_disk_residency(true);
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
-            runtime
-                .execute_query("CREATE TABLE target (id INT, value TEXT)")
-                .expect("target table");
-            runtime
-                .execute_query("CREATE INDEX target_value_idx ON target (value) USING HASH")
-                .expect("target index");
+            runtime.exec("CREATE TABLE target (id INT, value TEXT)");
+            runtime.exec("CREATE INDEX target_value_idx ON target (value) USING HASH");
             let store = runtime.db().store();
             store
                 .create_collection("unrelated_payloads")
@@ -2153,11 +2144,8 @@ mod scoped_index_introspection_io_tests {
         }
 
         let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
-        let (result, read_bytes) = measure_pager_read_bytes(|| {
-            runtime
-                .execute_query("SHOW INDEXES ON target")
-                .expect("target index introspection")
-        });
+        let (result, read_bytes) =
+            measure_pager_read_bytes(|| runtime.exec("SHOW INDEXES ON target"));
         assert!(
             result
                 .result
@@ -2187,12 +2175,8 @@ mod scoped_collection_introspection_io_tests {
             .with_bounded_disk_residency(true);
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
-            runtime
-                .execute_query("CREATE TABLE target (id INT, value TEXT)")
-                .expect("target table");
-            runtime
-                .execute_query("INSERT INTO target (id, value) VALUES (1, 'kept')")
-                .expect("target row");
+            runtime.exec("CREATE TABLE target (id INT, value TEXT)");
+            runtime.exec("INSERT INTO target (id, value) VALUES (1, 'kept')");
             let store = runtime.db().store();
             store
                 .create_collection("unrelated_payloads")
@@ -2221,11 +2205,7 @@ mod scoped_collection_introspection_io_tests {
     fn filtered_red_collections_does_not_read_unrelated_collection_pages() {
         let (_directory, runtime) = persistent_fixture();
         let (result, read_bytes) = measure_pager_read_bytes(|| {
-            runtime
-                .execute_query(
-                    "SELECT name, on_disk_bytes FROM red.collections WHERE name IN ('target')",
-                )
-                .expect("target collection introspection")
+            runtime.exec("SELECT name, on_disk_bytes FROM red.collections WHERE name IN ('target')")
         });
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
@@ -2247,9 +2227,7 @@ mod scoped_collection_introspection_io_tests {
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
             for (name, count) in [("small", 1_u64), ("large", 8_000)] {
-                runtime
-                    .execute_query(&format!("CREATE DOCUMENT {name}"))
-                    .expect("collection");
+                runtime.exec(&format!("CREATE DOCUMENT {name}"));
                 let documents: Vec<String> = (0..count)
                     .map(|id| {
                         let text: String = (1..=16)
@@ -2264,12 +2242,10 @@ mod scoped_collection_introspection_io_tests {
                     })
                     .collect();
                 for documents in documents.chunks(1_000) {
-                    runtime
-                        .execute_query(&format!(
-                            "INSERT INTO {name} DOCUMENT VALUES {}",
-                            documents.join(", ")
-                        ))
-                        .expect("documents");
+                    runtime.exec(&format!(
+                        "INSERT INTO {name} DOCUMENT VALUES {}",
+                        documents.join(", ")
+                    ));
                 }
             }
             runtime.checkpoint().expect("checkpoint");
@@ -2328,11 +2304,8 @@ mod scoped_collection_introspection_io_tests {
     #[test]
     fn unfiltered_red_collections_counts_rows_without_reading_payload_pages() {
         let (_directory, runtime) = persistent_fixture();
-        let (result, read_bytes) = measure_pager_read_bytes(|| {
-            runtime
-                .execute_query("SELECT name, entities FROM red.collections")
-                .expect("collection listing")
-        });
+        let (result, read_bytes) =
+            measure_pager_read_bytes(|| runtime.exec("SELECT name, entities FROM red.collections"));
         let entities = |name: &str| {
             result
                 .result
@@ -2356,9 +2329,7 @@ mod scoped_collection_introspection_io_tests {
     fn projected_red_collections_does_not_measure_unrequested_disk_bytes() {
         let (_directory, runtime) = persistent_fixture();
         let (result, read_bytes) = measure_pager_read_bytes(|| {
-            runtime
-                .execute_query("SELECT name FROM red.collections WHERE name = 'target'")
-                .expect("projected collection introspection")
+            runtime.exec("SELECT name FROM red.collections WHERE name = 'target'")
         });
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
@@ -2375,13 +2346,11 @@ mod scoped_collection_introspection_io_tests {
     fn selected_large_red_collection_bounds_synchronous_disk_accounting() {
         let (_directory, runtime) = persistent_fixture();
         let (result, read_bytes) = measure_pager_read_bytes(|| {
-            runtime
-                .execute_query(
-                    "SELECT name, entities, segments, indices, in_memory_bytes, on_disk_bytes \
+            runtime.exec(
+                "SELECT name, entities, segments, indices, in_memory_bytes, on_disk_bytes \
                      FROM red.collections \
                      WHERE name = 'unrelated_payloads'",
-                )
-                .expect("large collection introspection")
+            )
         });
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
@@ -2403,10 +2372,7 @@ mod scoped_collection_introspection_io_tests {
     fn selected_legacy_collection_still_observes_payload_when_model_is_requested() {
         let (_directory, runtime) = persistent_fixture();
         let result = runtime
-            .execute_query(
-                "SELECT name, model FROM red.collections WHERE name = 'unrelated_payloads'",
-            )
-            .expect("legacy model introspection");
+            .exec("SELECT name, model FROM red.collections WHERE name = 'unrelated_payloads'");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("model"),

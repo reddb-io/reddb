@@ -111,8 +111,7 @@ impl OpenEngine {
             _ => false,
         };
         let runtime = match path {
-            Some("tmp://") => RedDBRuntime::with_options(RedDBOptions::temporary())
-                .map_err(|error| error.to_string())?,
+            Some("tmp://") => RedDBRuntime::in_memory().map_err(|error| error.to_string())?,
             Some(path) => {
                 let options = RedDBOptions::embedded_single_file(path)
                     .map_err(|error| format!("open {path}: {error}"))?;

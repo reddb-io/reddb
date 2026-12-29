@@ -3,7 +3,7 @@ use reddb_server::auth::{
     AuthStore, Role, UserId,
 };
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use std::sync::Arc;
 
 const DENIED: &str = "permission denied: a policy denies you";
@@ -32,7 +32,7 @@ fn clerk(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
 }
 
 fn with_clerk(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in statements {
         ok(&runtime, sql);
     }

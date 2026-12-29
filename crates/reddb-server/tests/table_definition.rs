@@ -14,7 +14,7 @@ fn plain(value: Option<&Value>) -> String {
 }
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
+    RedDBRuntime::in_memory().expect("runtime")
 }
 
 fn run(rt: &RedDBRuntime, sql: &str) {

@@ -4,7 +4,7 @@ use reddb_server::auth::{
 };
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::storage::query::UnifiedRecord;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 use std::sync::Arc;
 
@@ -157,7 +157,7 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn views_of(note: &str, rows: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         format!("CREATE TABLE base (o_id INT, note {note}, n INT, hidden TEXT)").as_str(),
         format!("INSERT INTO base (o_id, note, n, hidden) VALUES {rows}").as_str(),
@@ -818,7 +818,7 @@ fn a_view_of_a_document_collection_keeps_its_paths() {
 
 #[test]
 fn a_join_finds_the_rows_that_a_view_has_and_those_it_has_not() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE users (id INT, mark INT)",
         "INSERT INTO users (id, mark) VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)",

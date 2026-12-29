@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
@@ -28,15 +31,13 @@ fn seed(path: &Path) {
         "DELETE FROM updated_rows WHERE id < 2",
         "INSERT INTO updated_rows (id,n,payload) VALUES (0,1,'zero'),(1,1,'one')",
     ] {
-        runtime.execute_query(query).expect("seed fixture");
+        runtime.exec(query);
     }
     runtime.checkpoint().expect("checkpoint reinserted rows");
 }
 
 fn verify(runtime: &RedDBRuntime, revision: i64) {
-    let rows = runtime
-        .execute_query("SELECT id,n,payload FROM updated_rows")
-        .expect("full row scan");
+    let rows = runtime.exec("SELECT id,n,payload FROM updated_rows");
     assert_eq!(rows.result.records.len(), 3);
     for (id, payload) in [(0, "zero"), (1, "one"), (2, "two")] {
         let row = rows
@@ -53,9 +54,7 @@ fn verify(runtime: &RedDBRuntime, revision: i64) {
             row.get("payload").expect("payload").as_text(),
             Some(payload)
         );
-        let indexed = runtime
-            .execute_query(&format!("SELECT payload FROM updated_rows WHERE id = {id}"))
-            .expect("unique index lookup");
+        let indexed = runtime.exec(&format!("SELECT payload FROM updated_rows WHERE id = {id}"));
         assert_eq!(indexed.result.records.len(), 1);
         assert_eq!(
             indexed.result.records[0]
@@ -74,7 +73,7 @@ fn exercise(update: &str) {
     {
         let runtime = open(&path, false);
         verify(&runtime, 1);
-        runtime.execute_query(update).expect("update reopened rows");
+        runtime.exec(update);
         verify(&runtime, 2);
         runtime.checkpoint().expect("checkpoint updated rows");
     }
@@ -82,9 +81,7 @@ fn exercise(update: &str) {
 }
 
 fn assert_platform_row_is_indexed(runtime: &RedDBRuntime, expected_status: &str) {
-    let full_scan = runtime
-        .execute_query("SELECT id,status FROM databases")
-        .expect("database table scan");
+    let full_scan = runtime.exec("SELECT id,status FROM databases");
     assert_eq!(full_scan.result.records.len(), 1, "table scan lost row");
     assert_eq!(
         full_scan.result.records[0]
@@ -98,9 +95,7 @@ fn assert_platform_row_is_indexed(runtime: &RedDBRuntime, expected_status: &str)
         "SELECT id,status FROM databases WHERE id = '566bf064-849b-4233-8ea5-78f13734e28b'",
         "SELECT id,status FROM databases WHERE org_id = '699e23ba-bf9a-4974-9979-10147e782c48'",
     ] {
-        let indexed = runtime
-            .execute_query(query)
-            .expect("indexed database lookup");
+        let indexed = runtime.exec(query);
         assert_eq!(
             indexed.result.records.len(),
             1,
@@ -121,9 +116,7 @@ const LONG_ENGINE_ROLLOUT_ID: &str =
     "er_68bcf520c3287be18076c5cd39a1572c680005faa6b290cb43c6f3db94e33dcd";
 
 fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &str) {
-    let scan = runtime
-        .execute_query("SELECT id,status FROM database_engine_rollouts ORDER BY id")
-        .expect("engine rollout table scan");
+    let scan = runtime.exec("SELECT id,status FROM database_engine_rollouts ORDER BY id");
     assert_eq!(scan.result.records.len(), 10, "table scan lost a rollout");
     assert!(scan.result.records.iter().any(|row| {
         row.get("id").and_then(|value| value.as_text()) == Some(LONG_ENGINE_ROLLOUT_ID)
@@ -148,11 +141,9 @@ fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &
         Some(expected_status)
     );
 
-    let literal = runtime
-        .execute_query(&format!(
-            "SELECT id,status FROM database_engine_rollouts WHERE id = '{LONG_ENGINE_ROLLOUT_ID}'"
-        ))
-        .expect("literal unique-index lookup");
+    let literal = runtime.exec(&format!(
+        "SELECT id,status FROM database_engine_rollouts WHERE id = '{LONG_ENGINE_ROLLOUT_ID}'"
+    ));
     assert_eq!(
         literal.result.records.len(),
         1,
@@ -165,12 +156,10 @@ fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &
         Some(expected_status)
     );
 
-    let range = runtime
-        .execute_query(
-            "SELECT id,status FROM database_engine_rollouts \
+    let range = runtime.exec(
+        "SELECT id,status FROM database_engine_rollouts \
              WHERE id >= 'er_' AND id < 'es_' ORDER BY id",
-        )
-        .expect("engine rollout range lookup");
+    );
     assert_eq!(
         range.result.records.len(),
         10,
@@ -244,25 +233,19 @@ fn cold_non_indexed_update_preserves_platform_btree_lookups() {
     {
         let runtime = open(&path, false);
         runtime
-            .execute_query(
+            .exec(
                 "CREATE TABLE databases (id TEXT, org_id TEXT, status TEXT, deleted_at TEXT, purged_at TEXT)",
-            )
-            .expect("create databases table");
+            );
         runtime
-            .execute_query(
+            .exec(
                 "INSERT INTO databases (id,org_id,status) VALUES ('566bf064-849b-4233-8ea5-78f13734e28b','699e23ba-bf9a-4974-9979-10147e782c48','ready')",
-            )
-            .expect("seed database row");
+            );
         runtime.checkpoint().expect("checkpoint pre-index row");
     }
     {
         let runtime = open(&path, false);
-        runtime
-            .execute_query("CREATE UNIQUE INDEX idx_databases_id ON databases (id)")
-            .expect("create id index");
-        runtime
-            .execute_query("CREATE INDEX idx_databases_org_id ON databases (org_id)")
-            .expect("create organization index");
+        runtime.exec("CREATE UNIQUE INDEX idx_databases_id ON databases (id)");
+        runtime.exec("CREATE INDEX idx_databases_org_id ON databases (org_id)");
         assert_platform_row_is_indexed(&runtime, "ready");
         runtime.checkpoint().expect("checkpoint indexes");
     }
@@ -270,10 +253,9 @@ fn cold_non_indexed_update_preserves_platform_btree_lookups() {
         let runtime = open(&path, false);
         assert_platform_row_is_indexed(&runtime, "ready");
         runtime
-            .execute_query(
+            .exec(
                 "UPDATE databases SET status = 'thawing' WHERE id = '566bf064-849b-4233-8ea5-78f13734e28b'",
-            )
-            .expect("update non-indexed status");
+            );
         assert_platform_row_is_indexed(&runtime, "thawing");
         runtime.checkpoint().expect("checkpoint updated row");
     }
@@ -296,9 +278,7 @@ fn ordered_update_uses_reopened_positional_keys_and_preserves_other_fields() {
     let path = directory.path().join("ordered.rdb");
     seed(&path);
     let check = |runtime: &RedDBRuntime| {
-        let rows = runtime
-            .execute_query("SELECT id,n,payload FROM updated_rows ORDER BY id")
-            .expect("ordered result");
+        let rows = runtime.exec("SELECT id,n,payload FROM updated_rows ORDER BY id");
         assert_eq!(rows.result.records.len(), 3);
         for (row, (id, n, payload)) in
             rows.result
@@ -331,10 +311,7 @@ fn ordered_update_uses_reopened_positional_keys_and_preserves_other_fields() {
         });
         assert!(positional > 0, "fixture must exercise positional rows");
         let updated = runtime
-            .execute_query(
-                "UPDATE updated_rows SET n = 2 ORDER BY id ASC LIMIT 1 RETURNING id,payload",
-            )
-            .expect("ordered positional update");
+            .exec("UPDATE updated_rows SET n = 2 ORDER BY id ASC LIMIT 1 RETURNING id,payload");
         assert_eq!(updated.affected_rows, 1);
         assert_eq!(
             updated.result.records[0]

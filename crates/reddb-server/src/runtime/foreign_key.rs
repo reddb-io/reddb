@@ -736,17 +736,13 @@ mod tests {
     #[test]
     fn an_earlier_orphan_is_reported_with_one_pass_over_each_table() {
         let runtime = RedDBRuntime::in_memory().unwrap();
-        runtime
-            .execute_query("CREATE TABLE parents (id INT PRIMARY KEY)")
-            .unwrap();
-        runtime.execute_query("CREATE TABLE children (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES parents (id))").unwrap();
+        runtime.exec("CREATE TABLE parents (id INT PRIMARY KEY)");
+        runtime.exec("CREATE TABLE children (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES parents (id))");
         let values = (1..=16).map(|id| format!("({id})")).collect::<Vec<_>>();
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO parents (id) VALUES {}",
-                values.join(", ")
-            ))
-            .unwrap();
+        runtime.exec(&format!(
+            "INSERT INTO parents (id) VALUES {}",
+            values.join(", ")
+        ));
         let reddb_rql::ast::QueryExpr::Insert(row) =
             reddb_rql::parser::parse("INSERT INTO children (id, parent) VALUES (1, 300)")
                 .unwrap()
@@ -769,16 +765,14 @@ mod tests {
                 "{error}"
             );
         }
-        runtime
-            .execute_query("INSERT INTO parents (id) VALUES (300)")
-            .unwrap();
-        runtime.execute_query(insert).unwrap();
+        runtime.exec("INSERT INTO parents (id) VALUES (300)");
+        runtime.exec(insert);
         runtime.check_imported_references().unwrap();
     }
 
     #[test]
     fn tenancy_starts_at_the_referenced_table() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let run = |sql: &str| {
             runtime
                 .execute_query(sql)
@@ -802,7 +796,7 @@ mod tests {
 
     #[test]
     fn a_foreign_key_includes_the_tenant() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let run = |sql: &str| runtime.execute_query(sql).map(|_| ());
         run("CREATE TABLE one (id INT PRIMARY KEY, org TEXT)").unwrap();
         run("CREATE TABLE two (num INT, org TEXT, parent INT, FOREIGN KEY (parent) REFERENCES one (id) ON DELETE CASCADE)").unwrap();
@@ -844,17 +838,11 @@ mod tests {
         let runtime = RedDBRuntime::with_options(options).expect("open again");
         for table in ["one", "two"] {
             assert_eq!(runtime.tenant_column(table).as_deref(), Some("org"));
-            runtime
-                .execute_query(&format!("ALTER TABLE {table} ENABLE TENANCY ON (org)"))
-                .expect("no change");
+            runtime.exec(&format!("ALTER TABLE {table} ENABLE TENANCY ON (org)"));
         }
-        runtime
-            .execute_query("DELETE FROM one WHERE id = 1")
-            .expect("DELETE");
+        runtime.exec("DELETE FROM one WHERE id = 1");
         for table in ["two", "one"] {
-            runtime
-                .execute_query(&format!("ALTER TABLE {table} DISABLE TENANCY"))
-                .expect("DISABLE");
+            runtime.exec(&format!("ALTER TABLE {table} DISABLE TENANCY"));
         }
     }
 }

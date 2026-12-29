@@ -390,7 +390,7 @@ fn a_prepared_insert_asks_for_the_rights_of_each_caller() {
         })
     };
     let rows = || {
-        let count = runtime.execute_query("SELECT id FROM t").expect("rows");
+        let count = runtime.exec("SELECT id FROM t");
         count.result.records.len()
     };
     let token = prepare(ROOT);
@@ -466,13 +466,13 @@ fn a_caller_with_a_tenant_goes_to_the_full_executor() {
     }
     with_snapshot_bundle(&bundle(ROOT), || {
         for runtime in &pair.0 {
-            runtime.execute_query("SET TENANT 'acme'").expect("tenant");
+            runtime.exec("SET TENANT 'acme'");
         }
         for (sql, params) in writes(80) {
             pair.run(None, sql, &params).ok();
         }
         for runtime in &pair.0 {
-            runtime.execute_query("RESET TENANT").expect("tenant");
+            runtime.exec("RESET TENANT");
         }
     });
     assert_eq!(used(), before);
@@ -546,7 +546,7 @@ fn an_open_transaction_keeps_its_rows_beside_the_short_way() {
 fn a_locked_row_makes_the_short_way_wait() {
     let runtime = Pair::in_memory().0[0].clone();
     as_connection(2, || {
-        runtime.execute_query("BEGIN").expect("begin");
+        runtime.exec("BEGIN");
         let row = reddb_rql::modes::parse_multi("SELECT * FROM t WHERE id = 1").expect("query");
         runtime.select_for_update(&row, None, false).expect("lock");
     });
@@ -560,7 +560,7 @@ fn a_locked_row_makes_the_short_way_wait() {
         });
         let early = is_done.recv_timeout(std::time::Duration::from_millis(300));
         assert!(early.is_err(), "it did not wait: {early:?}");
-        as_connection(2, || runtime.execute_query("COMMIT").expect("commit"));
+        as_connection(2, || runtime.exec("COMMIT"));
         let answer = is_done
             .recv_timeout(std::time::Duration::from_secs(20))
             .expect("the lock is free")
@@ -652,7 +652,7 @@ fn a_row_that_was_replaced_since_the_read_is_not_overwritten() {
         runtime.snapshot_manager().rollback(other);
         let answer = update().expect("the short way").expect("update");
         assert_eq!(answer.affected_rows, 1, "{what}");
-        let rows = runtime.execute_query("SELECT n FROM t").expect("rows");
+        let rows = runtime.exec("SELECT n FROM t");
         assert_eq!(rows.result.records.len(), 1, "{what}");
         let n = rows.result.records[0].get("n").cloned();
         assert_eq!(n, Some(Value::Integer(11)), "{what}");

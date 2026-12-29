@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -141,9 +142,7 @@ fn deterministic_sql_aggregate_skips_ai_provider() {
     let rt = open_rt();
     seed_multi_model(&rt);
 
-    let result = rt
-        .execute_query("SELECT COUNT(*) AS n FROM incidents")
-        .expect("count(*) over incidents");
+    let result = rt.exec("SELECT COUNT(*) AS n FROM incidents");
 
     let record = result
         .result
@@ -189,11 +188,8 @@ fn ask_with_mock_provider_cites_grounded_sources() {
     let rt = open_rt();
     exec(&rt, "SET CONFIG ai.ask.planner = false");
     seed_multi_model(&rt);
-    rt.execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
-        .expect("disable transport retries");
-    let result = rt
-        .execute_query("ASK 'show incidents matching INC-001 with status' STRICT OFF LIMIT 5")
-        .expect("ASK should succeed against the mock provider");
+    rt.exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
+    let result = rt.exec("ASK 'show incidents matching INC-001 with status' STRICT OFF LIMIT 5");
 
     let record = result
         .result
@@ -259,8 +255,7 @@ fn ask_without_grounding_yields_clear_limitation() {
 
     let rt = open_rt();
     seed_multi_model(&rt);
-    rt.execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
-        .expect("disable transport retries");
+    rt.exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
     let err = rt
         .execute_query("ASK '??? ...' STRICT OFF LIMIT 5")
         .expect_err(

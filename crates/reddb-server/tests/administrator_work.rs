@@ -1,9 +1,12 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::auth::enforcement_mode::PolicyEnforcementMode;
 use reddb_server::auth::policies::Policy;
 use reddb_server::auth::store::PrincipalRef;
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -194,8 +197,7 @@ fn a_tenant_administrator_stays_within_the_tenant() {
     let server = server(true);
     server
         .runtime
-        .execute_query("CREATE MIGRATION planned AS CREATE TABLE migrated (id INT)")
-        .expect("migration");
+        .exec("CREATE MIGRATION planned AS CREATE TABLE migrated (id INT)");
     let work = server_work(&host_file(&directory));
     let check = |policies: bool| {
         for user in [TENANT_WRITER, TENANT_ADMINISTRATOR] {
@@ -227,8 +229,7 @@ fn only_an_administrator_without_a_tenant_sees_a_migration() {
     let server = server(true);
     server
         .runtime
-        .execute_query("CREATE MIGRATION planned AS INSERT INTO plain (id, v) VALUES (9, 'marked')")
-        .expect("migration");
+        .exec("CREATE MIGRATION planned AS INSERT INTO plain (id, v) VALUES (9, 'marked')");
     let statements = [
         "EXPLAIN MIGRATION planned",
         "EXPLAIN MIGRATION *",
@@ -443,8 +444,7 @@ fn a_migration_without_a_creator_runs_only_by_its_name() {
     let server = server(true);
     server
         .runtime
-        .execute_query("CREATE MIGRATION m_old AS CREATE TABLE made (id INT)")
-        .expect("migration");
+        .exec("CREATE MIGRATION m_old AS CREATE TABLE made (id INT)");
     let administrator = server.login(ADMINISTRATOR);
     let (status, answer) = server.query(&administrator, "APPLY MIGRATION *");
     assert!(
@@ -985,8 +985,7 @@ fn a_ledger_is_checked_with_the_right_to_read_and_cleared_by_the_administrator()
     let server = server(true);
     server
         .runtime
-        .execute_query("CREATE COLLECTION ledger KIND blockchain")
-        .expect("ledger");
+        .exec("CREATE COLLECTION ledger KIND blockchain");
     let store = server.runtime.db().store();
     persist_integrity_flag(&store, "ledger", true);
     let policy = |id: &str, collection: &str| {
@@ -1326,8 +1325,7 @@ fn stored_functions_need_a_login_to_change() {
     let server = server(true);
     server
         .runtime
-        .execute_query("CREATE FUNCTION theirs() RETURNS INTEGER EFFECT PURE AS 'SELECT 1'")
-        .expect("function");
+        .exec("CREATE FUNCTION theirs() RETURNS INTEGER EFFECT PURE AS 'SELECT 1'");
     for sql in [
         "CREATE FUNCTION mine() RETURNS INTEGER EFFECT PURE AS 'SELECT 1'",
         "ALTER FUNCTION theirs() RETURNS INTEGER EFFECT PURE AS 'SELECT 2'",
@@ -1356,8 +1354,7 @@ fn a_row_policy_needs_an_administrator_before_row_security_is_on() {
     let server = server(true);
     server
         .runtime
-        .execute_query("CREATE POLICY own ON plain USING (id = 0)")
-        .expect("policy");
+        .exec("CREATE POLICY own ON plain USING (id = 0)");
     for user in [NOBODY, WRITER, TENANT_WRITER, TENANT_ADMINISTRATOR] {
         let login = server.login(user);
         let reason = match user {
@@ -1440,7 +1437,7 @@ fn a_tenant_sweeps_its_own_hypertables() {
     let chunks = || {
         TABLES.map(|name| {
             let sql = format!("SELECT HYPERTABLE_SHOW_CHUNKS('{name}') AS v");
-            let answer = server.runtime.execute_query(&sql).expect("chunks");
+            let answer = server.runtime.exec(&sql);
             match answer.result.records[0].get("v") {
                 Some(Value::Array(chunks)) => chunks.len(),
                 other => panic!("{name}: {other:?}"),

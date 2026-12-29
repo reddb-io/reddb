@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -119,15 +120,13 @@ fn read_fingerprint(rt: &RedDBRuntime, collection: &str) -> Vec<(String, i64, St
 
 fn build_fixture(store_dir: &Path) {
     let rt = open(store_dir);
-    rt.execute_query("CREATE DOCUMENT users")
-        .expect("create users");
+    rt.exec("CREATE DOCUMENT users");
     insert_legacy_document(&rt, "users", r#"{"name":"alice","score":30,"city":"SP"}"#);
     insert_legacy_document(&rt, "users", r#"{"name":"bob","score":10,"city":"RJ"}"#);
     insert_legacy_document(&rt, "users", r#"{"name":"carol","score":50,"city":"SP"}"#);
     insert_legacy_document(&rt, "users", r#"{"name":"dave","score":20,"city":"BH"}"#);
 
-    rt.execute_query("CREATE DOCUMENT orders")
-        .expect("create orders");
+    rt.exec("CREATE DOCUMENT orders");
     insert_legacy_document(&rt, "orders", r#"{"name":"o1","score":5,"city":"SP"}"#);
     insert_legacy_document(&rt, "orders", r#"{"name":"o2","score":7,"city":"RJ"}"#);
 
@@ -155,8 +154,7 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
         pre_users = read_fingerprint(&rt, "users");
         pre_orders = read_fingerprint(&rt, "orders");
         pre_filtered = rt
-            .execute_query("SELECT name FROM users WHERE score > 25 ORDER BY name")
-            .expect("filtered")
+            .exec("SELECT name FROM users WHERE score > 25 ORDER BY name")
             .result
             .records
             .iter()
@@ -207,8 +205,7 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
     assert_eq!(read_fingerprint(&rt, "users"), pre_users);
     assert_eq!(read_fingerprint(&rt, "orders"), pre_orders);
     let post_filtered = rt
-        .execute_query("SELECT name FROM users WHERE score > 25 ORDER BY name")
-        .expect("filtered post")
+        .exec("SELECT name FROM users WHERE score > 25 ORDER BY name")
         .result
         .records
         .iter()

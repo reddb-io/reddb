@@ -252,12 +252,8 @@ mod tests {
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
             .expect("paged profile");
         let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE close_rows (id INT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO close_rows (id) VALUES (7)")
-            .expect("row");
+        runtime.exec("CREATE TABLE close_rows (id INT)");
+        runtime.exec("INSERT INTO close_rows (id) VALUES (7)");
         runtime.checkpoint().expect("checkpoint");
         let weak = Arc::downgrade(&runtime.inner);
         let (started, ready) = mpsc::channel();
@@ -292,9 +288,7 @@ mod tests {
 
         let reopened =
             RedDBRuntime::with_options(options).expect("lock released before drop returns");
-        let result = reopened
-            .execute_query("SELECT * FROM close_rows")
-            .expect("persisted row");
+        let result = reopened.exec("SELECT * FROM close_rows");
         assert_eq!(result.result.len(), 1);
     }
 
@@ -306,9 +300,7 @@ mod tests {
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
             .expect("paged profile");
         let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE close_rows (id INT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE close_rows (id INT)");
         let exited = Arc::new(AtomicBool::new(false));
         let worker_exited = Arc::clone(&exited);
         runtime
@@ -345,7 +337,7 @@ mod tests {
 
     #[test]
     fn blob_cache_worker_reclaims_unread_expired_entries() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime
             .result_blob_cache()
             .put(

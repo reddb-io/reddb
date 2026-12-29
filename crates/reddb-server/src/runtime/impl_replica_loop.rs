@@ -1650,7 +1650,7 @@ mod tests {
 
     #[tokio::test]
     async fn healthy_replica_progress_coalesces_without_blocking_cursor_publication() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
         let writer = ReplicaHealthWriter::start(runtime.clone());
         {
             let _write = writer.write_lock.lock();
@@ -1916,12 +1916,8 @@ mod tests {
             server.serve_on(listener).await.expect("gRPC server");
         });
 
-        primary
-            .execute_query("CREATE TABLE bidi_t (id INTEGER PRIMARY KEY, v TEXT)")
-            .expect("create table");
-        primary
-            .execute_query("INSERT INTO bidi_t (id, v) VALUES (1, 'a')")
-            .expect("insert 1");
+        primary.exec("CREATE TABLE bidi_t (id INTEGER PRIMARY KEY, v TEXT)");
+        primary.exec("INSERT INTO bidi_t (id, v) VALUES (1, 'a')");
         let head = primary.primary_logical_head_lsn();
         assert!(head >= 2);
 
@@ -2074,15 +2070,11 @@ mod tests {
         .expect("replica connected to primary 1");
         let p1_clone = primary1.clone();
         let head1 = tokio::task::spawn_blocking(move || {
-            p1_clone
-                .execute_query("CREATE TABLE b49_items (id INTEGER PRIMARY KEY, phase TEXT)")
-                .expect("create table");
+            p1_clone.exec("CREATE TABLE b49_items (id INTEGER PRIMARY KEY, phase TEXT)");
             for i in 1..=3i64 {
-                p1_clone
-                    .execute_query(&format!(
-                        "INSERT INTO b49_items (id, phase) VALUES ({i}, 'before')"
-                    ))
-                    .expect("insert before");
+                p1_clone.exec(&format!(
+                    "INSERT INTO b49_items (id, phase) VALUES ({i}, 'before')"
+                ));
                 let lsn = p1_clone.primary_logical_head_lsn();
                 p1_clone
                     .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
@@ -2159,11 +2151,9 @@ mod tests {
         let p2_clone = primary2.clone();
         let head2 = tokio::task::spawn_blocking(move || {
             for i in 4..=6i64 {
-                p2_clone
-                    .execute_query(&format!(
-                        "INSERT INTO b49_items (id, phase) VALUES ({i}, 'after')"
-                    ))
-                    .expect("insert after rotation");
+                p2_clone.exec(&format!(
+                    "INSERT INTO b49_items (id, phase) VALUES ({i}, 'after')"
+                ));
                 let lsn = p2_clone.primary_logical_head_lsn();
                 p2_clone
                     .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
@@ -2185,9 +2175,7 @@ mod tests {
         .await
         .expect("wait2");
 
-        let count_res = replica
-            .execute_query("SELECT COUNT(*) AS cnt FROM b49_items")
-            .expect("replica count");
+        let count_res = replica.exec("SELECT COUNT(*) AS cnt FROM b49_items");
         assert_eq!(
             count_res.result.records[0].get("cnt"),
             Some(&Value::Integer(6)),
@@ -2378,16 +2366,12 @@ mod tests {
         .expect("replica connected to primary");
         let p_clone = primary.clone();
         let head = tokio::task::spawn_blocking(move || {
-            p_clone
-                .execute_query("CREATE TABLE wf_items (id INTEGER PRIMARY KEY, val INTEGER)")
-                .expect("create table");
+            p_clone.exec("CREATE TABLE wf_items (id INTEGER PRIMARY KEY, val INTEGER)");
             for i in 1..=40i64 {
-                p_clone
-                    .execute_query(&format!(
-                        "INSERT INTO wf_items (id, val) VALUES ({i}, {})",
-                        i * 3
-                    ))
-                    .expect("sync insert");
+                p_clone.exec(&format!(
+                    "INSERT INTO wf_items (id, val) VALUES ({i}, {})",
+                    i * 3
+                ));
                 let lsn = p_clone.primary_logical_head_lsn();
                 p_clone
                     .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
@@ -2408,9 +2392,7 @@ mod tests {
         .await
         .expect("wait task");
 
-        let count_res = replica
-            .execute_query("SELECT COUNT(*) AS cnt, SUM(val) AS total FROM wf_items")
-            .expect("replica query");
+        let count_res = replica.exec("SELECT COUNT(*) AS cnt, SUM(val) AS total FROM wf_items");
         assert_eq!(
             count_res.result.records[0].get("cnt"),
             Some(&Value::Integer(40))
@@ -2435,9 +2417,7 @@ mod tests {
             .promote_to_primary_in_process(&replica_id, 2, head)
             .expect("hot promote replica");
         assert_eq!(promoted.term, 2);
-        let post_promote = replica
-            .execute_query("SELECT COUNT(*) AS cnt FROM wf_items")
-            .expect("post-promote query");
+        let post_promote = replica.exec("SELECT COUNT(*) AS cnt FROM wf_items");
         assert_eq!(
             post_promote.result.records[0].get("cnt"),
             Some(&Value::Integer(40))
@@ -2512,47 +2492,31 @@ mod tests {
         .expect("replica connected to primary");
         let p_clone = primary.clone();
         let head = tokio::task::spawn_blocking(move || {
-            p_clone
-                .execute_query("CREATE KV bench")
-                .expect("create kv catalog");
+            p_clone.exec("CREATE KV bench");
             for k in 0..20usize {
-                p_clone
-                    .execute_query(&format!("KV PUT bench.k{k} = 'init-{k}' EXPIRE 600s"))
-                    .expect("kv insert");
+                p_clone.exec(&format!("KV PUT bench.k{k} = 'init-{k}' EXPIRE 600s"));
             }
             for round in 1..=150usize {
                 let k = round % 20;
-                p_clone
-                    .execute_query(&format!("KV PUT bench.k{k} = 'round-{round}'"))
-                    .expect("kv overwrite");
+                p_clone.exec(&format!("KV PUT bench.k{k} = 'round-{round}'"));
                 let lsn = p_clone.primary_logical_head_lsn();
                 p_clone
                     .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
                     .expect("ack_n=1 kv overwrite");
             }
             for _ in 0..40usize {
-                p_clone
-                    .execute_query("KV INCR bench.hits")
-                    .expect("kv incr");
+                p_clone.exec("KV INCR bench.hits");
             }
-            p_clone
-                .execute_query("KV PUT bench.cas_key = 'v0'")
-                .expect("seed cas");
+            p_clone.exec("KV PUT bench.cas_key = 'v0'");
             for step in 0..10usize {
-                p_clone
-                    .execute_query(&format!(
-                        "KV CAS bench.cas_key EXPECT 'v{step}' SET 'v{}'",
-                        step + 1
-                    ))
-                    .expect("kv cas");
+                p_clone.exec(&format!(
+                    "KV CAS bench.cas_key EXPECT 'v{step}' SET 'v{}'",
+                    step + 1
+                ));
             }
-            p_clone
-                .execute_query("SET CONFIG durability.mode = 'strict'")
-                .expect("set strict");
+            p_clone.exec("SET CONFIG durability.mode = 'strict'");
             for step in 1..=20usize {
-                p_clone
-                    .execute_query(&format!("KV PUT bench.strict_key = 's-{step}'"))
-                    .expect("strict kv overwrite");
+                p_clone.exec(&format!("KV PUT bench.strict_key = 's-{step}'"));
                 let lsn = p_clone.primary_logical_head_lsn();
                 p_clone
                     .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
@@ -2590,12 +2554,8 @@ mod tests {
             "B-48 regression: KV overwrites fell off the WAL-first fast path and created {segment_count} relay segments",
         );
         for k in 0..20usize {
-            let p_val = primary
-                .execute_query(&format!("KV GET bench.k{k}"))
-                .expect("primary get");
-            let r_val = replica
-                .execute_query(&format!("KV GET bench.k{k}"))
-                .expect("replica get");
+            let p_val = primary.exec(&format!("KV GET bench.k{k}"));
+            let r_val = replica.exec(&format!("KV GET bench.k{k}"));
             assert_eq!(
                 p_val.result.records[0].get("value"),
                 r_val.result.records[0].get("value"),
@@ -2603,34 +2563,19 @@ mod tests {
             );
         }
         assert_eq!(
-            replica
-                .execute_query("KV GET bench.hits")
-                .expect("replica hits")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET bench.hits").result.records[0].get("value"),
             Some(&Value::Integer(40))
         );
         assert_eq!(
-            replica
-                .execute_query("KV GET bench.cas_key")
-                .expect("replica cas")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET bench.cas_key").result.records[0].get("value"),
             Some(&Value::text("v10"))
         );
         assert_eq!(
-            replica
-                .execute_query("KV GET bench.strict_key")
-                .expect("replica strict")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET bench.strict_key").result.records[0].get("value"),
             Some(&Value::text("s-20"))
         );
-        let p_list = primary.execute_query("KV LIST bench").expect("p list");
-        let r_list = replica.execute_query("KV LIST bench").expect("r list");
+        let p_list = primary.exec("KV LIST bench");
+        let r_list = replica.exec("KV LIST bench");
         assert_eq!(p_list.result.records.len(), 23);
         assert_eq!(r_list.result.records.len(), 23);
         let promoted = replica
@@ -2638,23 +2583,10 @@ mod tests {
             .expect("hot promote replica");
         assert_eq!(promoted.term, 2);
         assert_eq!(
-            replica
-                .execute_query("KV GET bench.hits")
-                .expect("post-promote hits")
-                .result
-                .records[0]
-                .get("value"),
+            replica.exec("KV GET bench.hits").result.records[0].get("value"),
             Some(&Value::Integer(40))
         );
-        assert_eq!(
-            replica
-                .execute_query("KV LIST bench")
-                .expect("post-promote list")
-                .result
-                .records
-                .len(),
-            23
-        );
+        assert_eq!(replica.exec("KV LIST bench").result.records.len(), 23);
 
         task.abort();
     }
@@ -2714,7 +2646,7 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
             };
             let rows = |runtime: &RedDBRuntime| {
-                let read = runtime.execute_query("SELECT id FROM items").expect("read");
+                let read = runtime.exec("SELECT id FROM items");
                 read.result.records.len()
             };
             run("CREATE TABLE items (id INT)");
@@ -2784,13 +2716,8 @@ mod tests {
         .expect("replica");
         replica.start_replica_loop(endpoint);
         primary
-            .execute_query(
-                "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER)",
-            )
-            .expect("create table on primary");
-        primary
-            .execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
-            .expect("create index on primary");
+            .exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER)");
+        primary.exec("CREATE INDEX idx_accounts_tenant ON accounts (tenant)");
 
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -2809,13 +2736,11 @@ mod tests {
         .await
         .expect("empty table, PK index, and secondary index must replicate to replica");
         for i in 1..=25i64 {
-            primary
-                .execute_query(&format!(
-                    "INSERT INTO accounts (id, tenant, balance) VALUES ({i}, 't-{}', {})",
-                    i % 5,
-                    i * 10
-                ))
-                .expect("insert on primary");
+            primary.exec(&format!(
+                "INSERT INTO accounts (id, tenant, balance) VALUES ({i}, 't-{}', {})",
+                i % 5,
+                i * 10
+            ));
         }
 
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -2833,17 +2758,13 @@ mod tests {
         })
         .await
         .expect("all 25 rows must replicate to replica");
-        let pk_res = replica
-            .execute_query("SELECT id, balance FROM accounts WHERE id = 17")
-            .expect("pk lookup on replica");
+        let pk_res = replica.exec("SELECT id, balance FROM accounts WHERE id = 17");
         assert_eq!(pk_res.result.records.len(), 1);
         assert_eq!(
             pk_res.result.records[0].get("balance"),
             Some(&Value::Integer(170))
         );
-        let tenant_res = replica
-            .execute_query("SELECT COUNT(*) AS cnt FROM accounts WHERE tenant = 't-2'")
-            .expect("secondary index lookup on replica");
+        let tenant_res = replica.exec("SELECT COUNT(*) AS cnt FROM accounts WHERE tenant = 't-2'");
         assert_eq!(
             tenant_res.result.records[0].get("cnt"),
             Some(&Value::Integer(5))
@@ -2899,7 +2820,7 @@ mod tests {
 
     #[test]
     fn replication_health_persists_catchup_mode_for_operator_state() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
         runtime.persist_replication_health_with_catchup_mode(
             "reclone_required",
             "no usable basebackup is available",
@@ -2924,7 +2845,7 @@ mod tests {
 
     #[test]
     fn repeated_replication_health_does_not_persist_a_new_timestamp() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
         runtime.persist_replication_health("connecting", "primary unavailable", None, None);
         runtime
             .inner
@@ -2950,7 +2871,7 @@ mod tests {
 
     #[test]
     fn reconnecting_replica_retains_the_last_observed_primary_frontier() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
         runtime.persist_replication_health("healthy", "", Some(42), Some(7));
 
         runtime.persist_replication_health("connecting", "primary unavailable", None, None);
@@ -2995,7 +2916,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_consumes_follow_wal_plan() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -3017,7 +2938,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_blocks_until_rewind_or_reclone_is_executed() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -3040,7 +2961,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_does_not_trust_last_applied_lsn_without_rewind_confirmation() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -3068,7 +2989,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_consumes_rewind_plan_after_confirmed_physical_rewind() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -3093,7 +3014,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_schedules_reclone_without_wal_apply() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -3232,9 +3153,7 @@ mod tests {
             .expect("primary replication")
             .register_replica("stalled-sync-replica".to_string());
 
-        runtime
-            .execute_query("CREATE TABLE fc_items (id INT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE fc_items (id INT)");
         for i in 1..=3 {
             let _ = runtime.execute_query(&format!("INSERT INTO fc_items (id) VALUES ({i})"));
         }
@@ -3542,7 +3461,7 @@ mod tests {
         );
         for id in 1..=5 {
             let update = format!("UPDATE notes SET n = n + 100 WHERE id = {id}");
-            promoted.execute_query(&update).expect("update");
+            promoted.exec(&update);
         }
         let count = numbers(&promoted, "SELECT COUNT(*) AS n FROM notes WHERE n > 100");
         assert!(format!("{count:?}").contains("Integer(5)"), "{count:?}");

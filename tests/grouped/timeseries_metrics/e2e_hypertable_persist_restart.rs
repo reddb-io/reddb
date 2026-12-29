@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -32,8 +33,7 @@ fn hypertable_chunk_metadata_survives_restart() {
         / DAY_NS
         * DAY_NS;
 
-    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '7d'")
-        .expect("create hypertable ok");
+    q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '7d'");
     {
         let db = rt.db();
         let reg = db.hypertables();
@@ -116,8 +116,7 @@ fn non_hypertable_database_persists_no_hypertables() {
     let path = PersistentDbPath::new("no_hypertable_persist");
     let rt = path.open_runtime();
     let q = &rt;
-    q.execute_query("CREATE TABLE plain (id INTEGER, name TEXT)")
-        .expect("create table ok");
+    q.exec("CREATE TABLE plain (id INTEGER, name TEXT)");
 
     let rt = checkpoint_and_reopen(&path, rt);
     assert!(

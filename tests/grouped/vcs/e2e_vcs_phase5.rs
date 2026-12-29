@@ -4,10 +4,10 @@ use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, MergeInput,
     MergeOpts, VcsUseCases,
 };
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
 }
 
 fn author() -> Author {

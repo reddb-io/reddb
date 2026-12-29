@@ -819,18 +819,14 @@ mod tests {
             }
         }
         let rows = |runtime: &crate::RedDBRuntime| {
-            let answer = runtime
-                .execute_query("SELECT id, n FROM kept")
-                .expect("reads go on");
+            let answer = runtime.exec("SELECT id, n FROM kept");
             answer.result.records.len()
         };
         assert_eq!(rows(&runtime), 1);
         drop(runtime);
         let reopened = crate::RedDBRuntime::with_options(options).expect("reopen");
         assert_eq!(rows(&reopened), 1);
-        reopened
-            .execute_query("INSERT INTO kept (id, n) VALUES (2, 1)")
-            .expect("the next start accepts writes");
+        reopened.exec("INSERT INTO kept (id, n) VALUES (2, 1)");
     }
 
     #[test]

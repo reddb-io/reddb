@@ -10,7 +10,6 @@ use std::sync::Arc;
 use common::{jwks_server, jwt_mint};
 use jwt_mint::Claims;
 
-use reddb::api::RedDBOptions;
 use reddb::auth::{OAuthConfig, OAuthIdentityMode, OAuthValidator, Role};
 use reddb::wire::redwire::{
     decode_frame, encode_frame, start_redwire_listener, Frame, MessageKind, RedWireConfig,
@@ -48,7 +47,7 @@ async fn start_server() -> ServerHandles {
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("rt"));
     let cfg = RedWireConfig {
         bind_addr: addr.to_string(),
         auth_store: None,

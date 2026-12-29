@@ -3,7 +3,7 @@ use crate::runtime::impl_core::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
     set_current_tenant,
 };
-use crate::{RedDBOptions, RedDBRuntime};
+use crate::RedDBRuntime;
 use std::cell::Cell;
 
 thread_local! {
@@ -77,7 +77,7 @@ fn insert(runtime: &RedDBRuntime, into: &str, rows: impl Iterator<Item = String>
 }
 
 fn shop() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT, region TEXT, note TEXT, big BIGINT)",
         "CREATE TABLE orders (id INT PRIMARY KEY, customer INT, big BIGINT, code TEXT, total INT, note TEXT)",
@@ -420,7 +420,7 @@ fn row_policies_and_masks_hold() {
 
 #[test]
 fn a_tenant_sees_its_own_rows_only() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE buyers (id INT PRIMARY KEY, org TEXT, name TEXT) TENANT BY (org)",
         "CREATE TABLE bills (id INT PRIMARY KEY, buyer INT, org TEXT) TENANT BY (org)",

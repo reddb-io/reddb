@@ -1,3 +1,5 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::application::EntityUseCases;
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{
@@ -6,8 +8,9 @@ use reddb_server::runtime::mvcc::{
 };
 use reddb_server::runtime::RuntimeQueryResult;
 use reddb_server::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
-use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
+use reddb_server::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 const MAY_WRITE_ANY_KEY: &[&str] = &[
     "CREATE POLICY read_keys ON cache FOR SELECT USING (key = 'open' OR key LIKE 'new%')",
@@ -20,7 +23,7 @@ const ONE_POLICY: &[&str] =
 const STORED: &[(&str, &str)] = &[("hits", "5"), ("open", "b"), ("secret", "a")];
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(&runtime, &["CREATE KV cache"]);
     root(&runtime, setup);
     runtime
@@ -95,8 +98,7 @@ fn stored(runtime: &RedDBRuntime, collection: &str) -> Vec<(String, String)> {
         )],
     );
     let mut rows: Vec<_> = runtime
-        .execute_query(&format!("SELECT key, value FROM {collection}"))
-        .expect("stored rows")
+        .exec(&format!("SELECT key, value FROM {collection}"))
         .result
         .records
         .iter()
@@ -318,26 +320,18 @@ fn one_tenant_cannot_read_or_change_the_keys_of_another() {
             let entities = EntityUseCases::new(&runtime);
             assert!(entities.get_kv("shared", own).expect("own").is_some());
             assert!(entities.get_kv("shared", other).expect("other").is_none());
-            let hidden = runtime
-                .execute_query(&format!("KV GET shared.{other}"))
-                .expect("get");
+            let hidden = runtime.exec(&format!("KV GET shared.{other}"));
             assert_eq!(hidden.result.records[0].get("value"), Some(&Value::Null));
             for value in ["{org: 'acme', v: 9}", "{org: 'globex', v: 9}"] {
                 let sql = format!("KV PUT shared.{other} = {value}");
                 assert!(runtime.execute_query(&sql).is_err(), "{tenant}: {sql}");
             }
-            runtime
-                .execute_query(&format!("KV PUT shared.{own} = {{org: '{tenant}', v: 3}}"))
-                .expect("own key");
-            runtime
-                .execute_query(&format!("KV DELETE shared.{other}"))
-                .expect("delete");
+            runtime.exec(&format!("KV PUT shared.{own} = {{org: '{tenant}', v: 3}}"));
+            runtime.exec(&format!("KV DELETE shared.{other}"));
         });
     }
     root(&runtime, &["ALTER TABLE shared DISABLE TENANCY"]);
-    let rows = runtime
-        .execute_query("SELECT key FROM shared")
-        .expect("stored rows");
+    let rows = runtime.exec("SELECT key FROM shared");
     assert_eq!(keys(Ok(rows)), ["k_acme", "k_globex"]);
 }
 

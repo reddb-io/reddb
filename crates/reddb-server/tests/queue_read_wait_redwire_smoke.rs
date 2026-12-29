@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream as StdTcpStream};
 use std::sync::Arc;
@@ -12,7 +15,7 @@ use reddb_server::runtime::mvcc::{
 };
 use reddb_server::server::RedDBServer;
 use reddb_server::storage::query::unified::UnifiedRecord;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 use reddb_wire::redwire::{
     build_auth_response_anonymous_payload, build_auth_response_bearer_payload,
@@ -38,7 +41,7 @@ struct ServerHandle {
 async fn start_server() -> ServerHandle {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let rt = runtime.clone();
     let join = tokio::spawn(async move {
         let _ = reddb_server::wire::redwire::start_redwire_listener_on(listener, rt).await;
@@ -54,7 +57,7 @@ async fn start_server() -> ServerHandle {
 async fn start_auth_server() -> ServerHandle {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let auth = AuthConfig {
         enabled: true,
         ..Default::default()
@@ -299,23 +302,14 @@ async fn wait_for_waiters_within(
 #[tokio::test(flavor = "current_thread")]
 async fn wait_opened_then_post_open_push_is_delivered() {
     let server = start_server().await;
-    server
-        .runtime
-        .execute_query("CREATE QUEUE jobs")
-        .expect("create queue");
-    server
-        .runtime
-        .execute_query("QUEUE GROUP CREATE jobs workers")
-        .expect("create group");
+    server.runtime.exec("CREATE QUEUE jobs");
+    server.runtime.exec("QUEUE GROUP CREATE jobs workers");
 
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(77, 3, "jobs", "c1", 1, 5000);
     write_frame(&mut client, &open).await;
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
-    server
-        .runtime
-        .execute_query("QUEUE PUSH jobs 'hello-live'")
-        .expect("push");
+    server.runtime.exec("QUEUE PUSH jobs 'hello-live'");
     let push = read_frame(&mut client).await;
     assert_eq!(
         push.kind,
@@ -355,14 +349,8 @@ async fn native_waiters_do_not_consume_execution_workers() {
     let server = start_server().await;
     let execution_limits =
         RedDBServer::new(server.runtime.as_ref().clone()).with_http_execution_workers(2);
-    server
-        .runtime
-        .execute_query("CREATE QUEUE jobs")
-        .expect("create queue");
-    server
-        .runtime
-        .execute_query("QUEUE GROUP CREATE jobs workers")
-        .expect("create group");
+    server.runtime.exec("CREATE QUEUE jobs");
+    server.runtime.exec("QUEUE GROUP CREATE jobs workers");
 
     let mut waiter_one = connect_and_handshake(server.addr).await;
     let mut waiter_two = connect_and_handshake(server.addr).await;
@@ -426,14 +414,8 @@ fn redwire_wait_outcomes_do_not_emit_audit_or_operator_events() {
 #[tokio::test(flavor = "current_thread")]
 async fn multiple_waiters_single_delivery_uses_normal_arbitration() {
     let server = start_server().await;
-    server
-        .runtime
-        .execute_query("CREATE QUEUE jobs")
-        .expect("create queue");
-    server
-        .runtime
-        .execute_query("QUEUE GROUP CREATE jobs workers")
-        .expect("create group");
+    server.runtime.exec("CREATE QUEUE jobs");
+    server.runtime.exec("QUEUE GROUP CREATE jobs workers");
 
     let mut client = connect_and_handshake(server.addr).await;
     let (wait_ms, registration) = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
@@ -453,10 +435,7 @@ async fn multiple_waiters_single_delivery_uses_normal_arbitration() {
     }
     wait_for_waiters_within(&server.runtime, "", "jobs", 5, registration).await;
 
-    server
-        .runtime
-        .execute_query("QUEUE PUSH jobs 'one'")
-        .expect("push");
+    server.runtime.exec("QUEUE PUSH jobs 'one'");
 
     let mut pushed = 0usize;
     let mut timed_out = 0usize;
@@ -496,33 +475,24 @@ async fn redwire_delivery_preserves_ack_nack_and_dlq_lifecycle() {
     let server = start_server().await;
     server
         .runtime
-        .execute_query("CREATE QUEUE jobs WITH DLQ failed_jobs MAX_ATTEMPTS 1")
-        .expect("create queue");
-    server
-        .runtime
-        .execute_query("QUEUE GROUP CREATE jobs workers")
-        .expect("create group");
+        .exec("CREATE QUEUE jobs WITH DLQ failed_jobs MAX_ATTEMPTS 1");
+    server.runtime.exec("QUEUE GROUP CREATE jobs workers");
 
     let mut client = connect_and_handshake(server.addr).await;
 
     write_frame(&mut client, &queue_wait_open(200, 20, "jobs", "ack_worker")).await;
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
-    server
-        .runtime
-        .execute_query("QUEUE PUSH jobs 'ack-me'")
-        .expect("push ack");
+    server.runtime.exec("QUEUE PUSH jobs 'ack-me'");
     let ack_delivery = read_frame(&mut client).await;
     assert_eq!(ack_delivery.kind, MessageKind::QueueEventPush);
     let ack_body: serde_json::Value = serde_json::from_slice(&ack_delivery.payload).unwrap();
     let ack_id = ack_body["message_id"].as_str().expect("message_id");
     server
         .runtime
-        .execute_query(&format!("QUEUE ACK jobs GROUP workers '{ack_id}'"))
-        .expect("ack");
+        .exec(&format!("QUEUE ACK jobs GROUP workers '{ack_id}'"));
     let empty = server
         .runtime
-        .execute_query("QUEUE READ jobs GROUP workers CONSUMER verifier COUNT 1")
-        .expect("read after ack");
+        .exec("QUEUE READ jobs GROUP workers CONSUMER verifier COUNT 1");
     assert!(
         empty.result.records.is_empty(),
         "ACK must retire the RedWire-delivered message"
@@ -534,33 +504,20 @@ async fn redwire_delivery_preserves_ack_nack_and_dlq_lifecycle() {
     )
     .await;
     wait_for_waiters(&server.runtime, "", "jobs", 2).await;
-    server
-        .runtime
-        .execute_query("QUEUE PUSH jobs 'retry-me'")
-        .expect("push retry");
+    server.runtime.exec("QUEUE PUSH jobs 'retry-me'");
     let first = read_frame(&mut client).await;
     assert_eq!(first.kind, MessageKind::QueueEventPush);
     let first_body: serde_json::Value = serde_json::from_slice(&first.payload).unwrap();
     let retry_id = first_body["message_id"].as_str().expect("message_id");
     server
         .runtime
-        .execute_query(&format!("QUEUE NACK jobs GROUP workers '{retry_id}'"))
-        .expect("nack moves to dlq");
+        .exec(&format!("QUEUE NACK jobs GROUP workers '{retry_id}'"));
 
-    let main_len = server
-        .runtime
-        .execute_query("QUEUE LEN jobs")
-        .expect("main len");
+    let main_len = server.runtime.exec("QUEUE LEN jobs");
     assert_eq!(uint(&main_len.result.records[0], "len"), 0);
-    let dlq_len = server
-        .runtime
-        .execute_query("QUEUE LEN failed_jobs")
-        .expect("dlq len");
+    let dlq_len = server.runtime.exec("QUEUE LEN failed_jobs");
     assert_eq!(uint(&dlq_len.result.records[0], "len"), 1);
-    let dlq_peek = server
-        .runtime
-        .execute_query("QUEUE PEEK failed_jobs")
-        .expect("dlq peek");
+    let dlq_peek = server.runtime.exec("QUEUE PEEK failed_jobs");
     assert_eq!(dlq_peek.result.records.len(), 1);
     assert_eq!(text(&dlq_peek.result.records[0], "payload"), "retry-me");
 }
@@ -570,14 +527,8 @@ async fn authz_denial_and_tenant_scope_apply_to_redwire_wait() {
     let server = start_auth_server().await;
     let store = server.auth_store.as_ref().expect("auth store");
     as_user("admin", Role::Admin, || {
-        server
-            .runtime
-            .execute_query("CREATE QUEUE jobs")
-            .expect("create queue");
-        server
-            .runtime
-            .execute_query("QUEUE GROUP CREATE jobs workers")
-            .expect("create group");
+        server.runtime.exec("CREATE QUEUE jobs");
+        server.runtime.exec("QUEUE GROUP CREATE jobs workers");
     });
 
     let session = store.authenticate("alice", "p").expect("login");
@@ -634,14 +585,8 @@ async fn authz_denial_and_tenant_scope_apply_to_redwire_wait() {
 #[tokio::test(flavor = "current_thread")]
 async fn wait_times_out_with_distinct_frame() {
     let server = start_server().await;
-    server
-        .runtime
-        .execute_query("CREATE QUEUE jobs")
-        .expect("create queue");
-    server
-        .runtime
-        .execute_query("QUEUE GROUP CREATE jobs workers")
-        .expect("create group");
+    server.runtime.exec("CREATE QUEUE jobs");
+    server.runtime.exec("QUEUE GROUP CREATE jobs workers");
 
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(42, 9, "jobs", "c1", 1, 300);
@@ -717,14 +662,8 @@ async fn wait_times_out_with_distinct_frame() {
 #[tokio::test(flavor = "current_thread")]
 async fn wait_cancelled_records_prometheus_counter() {
     let server = start_server().await;
-    server
-        .runtime
-        .execute_query("CREATE QUEUE jobs")
-        .expect("create queue");
-    server
-        .runtime
-        .execute_query("QUEUE GROUP CREATE jobs workers")
-        .expect("create group");
+    server.runtime.exec("CREATE QUEUE jobs");
+    server.runtime.exec("QUEUE GROUP CREATE jobs workers");
 
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(66, 13, "jobs", "c1", 1, 5000);
@@ -766,14 +705,8 @@ async fn wait_cancelled_records_prometheus_counter() {
 #[tokio::test(flavor = "current_thread")]
 async fn wake_all_waiters_record_prometheus_counters() {
     let server = start_server().await;
-    server
-        .runtime
-        .execute_query("CREATE QUEUE jobs")
-        .expect("create queue");
-    server
-        .runtime
-        .execute_query("QUEUE GROUP CREATE jobs workers")
-        .expect("create group");
+    server.runtime.exec("CREATE QUEUE jobs");
+    server.runtime.exec("QUEUE GROUP CREATE jobs workers");
 
     let mut c1 = connect_and_handshake(server.addr).await;
     let mut c2 = connect_and_handshake(server.addr).await;
@@ -790,14 +723,8 @@ async fn wake_all_waiters_record_prometheus_counters() {
     .await;
 
     wait_for_waiters(&server.runtime, "", "jobs", 2).await;
-    server
-        .runtime
-        .execute_query("QUEUE PUSH jobs 'first-live'")
-        .expect("push first");
-    server
-        .runtime
-        .execute_query("QUEUE PUSH jobs 'second-live'")
-        .expect("push second");
+    server.runtime.exec("QUEUE PUSH jobs 'first-live'");
+    server.runtime.exec("QUEUE PUSH jobs 'second-live'");
 
     let f1 = read_frame(&mut c1);
     let f2 = read_frame(&mut c2);
@@ -829,14 +756,8 @@ async fn wake_all_waiters_record_prometheus_counters() {
 #[tokio::test(flavor = "current_thread")]
 async fn wait_above_server_cap_is_rejected() {
     let server = start_server().await;
-    server
-        .runtime
-        .execute_query("CREATE QUEUE jobs")
-        .expect("create queue");
-    server
-        .runtime
-        .execute_query("QUEUE GROUP CREATE jobs workers")
-        .expect("create group");
+    server.runtime.exec("CREATE QUEUE jobs");
+    server.runtime.exec("QUEUE GROUP CREATE jobs workers");
 
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(55, 11, "jobs", "c1", 1, 3_600_000);
@@ -875,14 +796,8 @@ async fn wait_above_server_cap_is_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_shutdown_mid_wait_emits_distinct_cancellation_error() {
     let server = start_server().await;
-    server
-        .runtime
-        .execute_query("CREATE QUEUE jobs")
-        .expect("create queue");
-    server
-        .runtime
-        .execute_query("QUEUE GROUP CREATE jobs workers")
-        .expect("create group");
+    server.runtime.exec("CREATE QUEUE jobs");
+    server.runtime.exec("QUEUE GROUP CREATE jobs workers");
 
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(91, 4, "jobs", "c1", 1, 5000);
@@ -916,14 +831,8 @@ async fn server_shutdown_mid_wait_emits_distinct_cancellation_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_close_mid_wait_releases_registry_slot() {
     let server = start_server().await;
-    server
-        .runtime
-        .execute_query("CREATE QUEUE jobs")
-        .expect("create queue");
-    server
-        .runtime
-        .execute_query("QUEUE GROUP CREATE jobs workers")
-        .expect("create group");
+    server.runtime.exec("CREATE QUEUE jobs");
+    server.runtime.exec("QUEUE GROUP CREATE jobs workers");
 
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(55, 6, "jobs", "c1", 1, 30_000);
@@ -986,8 +895,7 @@ async fn assert_ends_with(stream: &mut TcpStream, kind: MessageKind, reason: &st
 
 fn assert_left_for_others(runtime: &RedDBRuntime, expected: &[&str]) {
     let left = runtime
-        .execute_query("QUEUE READ jobs GROUP workers CONSUMER other COUNT 10")
-        .expect("read what is left")
+        .exec("QUEUE READ jobs GROUP workers CONSUMER other COUNT 10")
         .result
         .records;
     let payloads: Vec<String> = left.iter().map(|row| text(row, "payload")).collect();
@@ -1041,7 +949,7 @@ async fn open_waits_end_when_the_right_to_read_is_revoked() {
     let store = server.auth_store.as_ref().expect("auth store");
     let push = |text: &str| {
         let sql = format!("QUEUE PUSH jobs '{text}'");
-        server.runtime.execute_query(&sql).expect("push");
+        server.runtime.exec(&sql);
     };
     let mut without_credit = connect_and_handshake_bearer(server.addr, &token).await;
     subscribe(&mut without_credit, "busy", 1).await;
@@ -1083,10 +991,7 @@ async fn open_waits_end_when_the_user_is_deleted() {
     store
         .attach_policy(PrincipalRef::User(UserId::platform("alice")), "read-jobs")
         .unwrap();
-    server
-        .runtime
-        .execute_query("QUEUE PUSH jobs 'after'")
-        .expect("push");
+    server.runtime.exec("QUEUE PUSH jobs 'after'");
 
     let changed = "the user was removed or changed";
     assert_ends_with(&mut subscribed, MessageKind::Error, changed).await;
@@ -1124,8 +1029,7 @@ async fn a_new_row_policy_hides_messages_from_an_open_subscription() {
 
     let left = server
         .runtime
-        .execute_query("QUEUE READ jobs GROUP workers CONSUMER other COUNT 10")
-        .expect("read what is left");
+        .exec("QUEUE READ jobs GROUP workers CONSUMER other COUNT 10");
     assert_eq!(left.result.records.len(), 1);
     assert_eq!(uint(&left.result.records[0], "delivery_count"), 1);
 }
@@ -1150,10 +1054,7 @@ async fn a_read_only_server_delivers_nothing_to_waits() {
         assert_ends_with(stream, MessageKind::StreamError, "read_only").await;
     }
     gate.set_read_only(false);
-    server
-        .runtime
-        .execute_query("QUEUE PUSH jobs 'kept'")
-        .expect("push");
+    server.runtime.exec("QUEUE PUSH jobs 'kept'");
     gate.set_read_only(true);
     write_frame(&mut waiting, &open).await;
     assert_ends_with(&mut waiting, MessageKind::StreamError, "read_only").await;

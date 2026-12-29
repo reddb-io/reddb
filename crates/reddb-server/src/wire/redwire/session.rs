@@ -3685,24 +3685,16 @@ mod tests {
         crate::runtime::execution_context::clear_current_auth_identity();
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE docs (id INT, tenant_id TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query(
-                "INSERT INTO docs (id, tenant_id) VALUES \
+        runtime.exec("CREATE TABLE docs (id INT, tenant_id TEXT)");
+        runtime.exec(
+            "INSERT INTO docs (id, tenant_id) VALUES \
                  (1, 'acme'), (2, 'acme'), (3, 'globex')",
-            )
-            .expect("seed rows");
-        runtime
-            .execute_query(
-                "CREATE POLICY tenant_read ON docs FOR SELECT \
+        );
+        runtime.exec(
+            "CREATE POLICY tenant_read ON docs FOR SELECT \
                  USING (tenant_id = CURRENT_TENANT())",
-            )
-            .expect("create policy");
-        runtime
-            .execute_query("ALTER TABLE docs ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
+        );
+        runtime.exec("ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
 
         let payload =
             reddb_wire::query_with_params::encode_query_with_params("SELECT id FROM docs", &[])
@@ -3774,10 +3766,9 @@ mod tests {
     fn redwire_typed_insert_preserves_types_and_contract_defaults() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime
-            .execute_query(
+            .exec(
                 "CREATE TABLE redwire_typed_users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN DEFAULT = true)",
-            )
-            .expect("create typed table");
+            );
         let frame = typed_insert_frame(
             40,
             "redwire_typed_users",
@@ -3794,9 +3785,8 @@ mod tests {
         assert_eq!(result.affected, 1);
         assert_eq!(result.rids.len(), 1);
 
-        let selected = runtime
-            .execute_query("SELECT id, name, active FROM redwire_typed_users WHERE id = 7")
-            .expect("select typed row");
+        let selected =
+            runtime.exec("SELECT id, name, active FROM redwire_typed_users WHERE id = 7");
         assert_eq!(selected.result.records.len(), 1);
         assert_eq!(
             selected.result.records[0].get("id"),
@@ -3815,9 +3805,7 @@ mod tests {
     #[test]
     fn redwire_json_v1_reaches_storage_from_queries_and_typed_inserts() {
         let runtime = RedDBRuntime::in_memory().unwrap();
-        runtime
-            .execute_query("CREATE TABLE json_v1 (id INTEGER PRIMARY KEY, body JSON)")
-            .unwrap();
+        runtime.exec("CREATE TABLE json_v1 (id INTEGER PRIMARY KEY, body JSON)");
         let prepared = PreparedRegistry::new();
         let query = |raw: &[u8]| {
             let payload = reddb_wire::query_with_params::encode_query_with_params(
@@ -3853,12 +3841,10 @@ mod tests {
             ],
         );
         assert_eq!(run_typed_insert(&runtime, &typed).kind, MessageKind::BulkOk);
-        runtime
-            .execute_query(
-                r#"INSERT INTO json_v1 (id, body) VALUES (3, {"z":[3,2,1],"a":9007199254740993})"#,
-            )
-            .unwrap();
-        let rows = runtime.execute_query("SELECT body FROM json_v1").unwrap();
+        runtime.exec(
+            r#"INSERT INTO json_v1 (id, body) VALUES (3, {"z":[3,2,1],"a":9007199254740993})"#,
+        );
+        let rows = runtime.exec("SELECT body FROM json_v1");
         assert_eq!(rows.result.records.len(), 3);
         let expected = reddb_types::Value::Json(br#"{"a":9007199254740993,"z":[3,2,1]}"#.to_vec());
         for row in &rows.result.records {
@@ -3869,9 +3855,7 @@ mod tests {
     #[test]
     fn redwire_typed_insert_rejects_invalid_json_before_write() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE redwire_typed_json (id INTEGER PRIMARY KEY, body JSON)")
-            .expect("create typed table");
+        runtime.exec("CREATE TABLE redwire_typed_json (id INTEGER PRIMARY KEY, body JSON)");
         let frame = typed_insert_frame(
             41,
             "redwire_typed_json",
@@ -3884,9 +3868,7 @@ mod tests {
         let reply = run_typed_insert(&runtime, &frame);
         assert_eq!(reply.kind, MessageKind::Error);
         assert!(String::from_utf8_lossy(&reply.payload).contains("invalid JSON"));
-        let selected = runtime
-            .execute_query("SELECT id FROM redwire_typed_json")
-            .expect("select after rejected insert");
+        let selected = runtime.exec("SELECT id FROM redwire_typed_json");
         assert!(selected.result.records.is_empty());
     }
 
@@ -3894,9 +3876,7 @@ mod tests {
     fn redwire_typed_insert_participates_in_connection_transaction() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE redwire_typed_tx (id INTEGER PRIMARY KEY)")
-            .expect("create typed table");
+        runtime.exec("CREATE TABLE redwire_typed_tx (id INTEGER PRIMARY KEY)");
         let ctx = OperationContextFactory::build(OperationContextInput {
             request_id: Some("redwire-typed-tx".into()),
             connection_id: Some(77),
@@ -3930,9 +3910,7 @@ mod tests {
             );
         });
 
-        let selected = runtime
-            .execute_query("SELECT id FROM redwire_typed_tx")
-            .expect("select after rollback");
+        let selected = runtime.exec("SELECT id FROM redwire_typed_tx");
         assert!(selected.result.records.is_empty());
     }
 
@@ -4163,12 +4141,8 @@ mod tests {
     fn redwire_query_with_params_preserves_json_columns() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("KV PUT proj.a.b.c.d = 12")
-            .expect("put nested number");
-        runtime
-            .execute_query("KV PUT proj.a.b.e = 'x'")
-            .expect("put nested string");
+        runtime.exec("KV PUT proj.a.b.c.d = 12");
+        runtime.exec("KV PUT proj.a.b.e = 'x'");
 
         let payload =
             reddb_wire::query_with_params::encode_query_with_params("LIST KV proj AS JSON", &[])
@@ -4294,12 +4268,8 @@ mod tests {
     #[test]
     fn redwire_prepared_requests_use_connection_registry_guards() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE redwire_prepared (id INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO redwire_prepared (id) VALUES (7)")
-            .expect("seed row");
+        runtime.exec("CREATE TABLE redwire_prepared (id INTEGER)");
+        runtime.exec("INSERT INTO redwire_prepared (id) VALUES (7)");
         let mut first_connection = crate::wire::listener::PreparedStatements::default();
         let second_connection = crate::wire::listener::PreparedStatements::default();
 
@@ -4351,9 +4321,7 @@ mod tests {
             String::from_utf8_lossy(&wrong_connection.payload).contains("unknown prepared stmt_id")
         );
 
-        runtime
-            .execute_query("CREATE TABLE redwire_prepared_epoch (id INTEGER)")
-            .expect("advance DDL epoch");
+        runtime.exec("CREATE TABLE redwire_prepared_epoch (id INTEGER)");
         let again = rewrap_length_prefixed_handler_response(
             &crate::wire::listener::handle_execute_prepared(
                 &runtime,
@@ -4432,9 +4400,7 @@ mod tests {
         )
         .expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE redwire_request_floor (id INTEGER, name TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE redwire_request_floor (id INTEGER, name TEXT)");
 
         let payload = reddb_wire::query_with_params::encode_query_with_params_request(
             "INSERT INTO redwire_request_floor (id, name) VALUES (1, 'alpha')",
@@ -4455,9 +4421,7 @@ mod tests {
             body.contains("COMMIT_POLICY_BELOW_FLOOR"),
             "typed floor violation should be surfaced, got {body}"
         );
-        let rows = runtime
-            .execute_query("SELECT id FROM redwire_request_floor")
-            .expect("read back the rejected write");
+        let rows = runtime.exec("SELECT id FROM redwire_request_floor");
         assert!(
             rows.result.records.is_empty(),
             "a policy-rejected write must not be visible"
@@ -4477,12 +4441,8 @@ mod tests {
         )
         .expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE redwire_request_read (id INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO redwire_request_read (id) VALUES (1)")
-            .expect("seed row");
+        runtime.exec("CREATE TABLE redwire_request_read (id INTEGER)");
+        runtime.exec("INSERT INTO redwire_request_read (id) VALUES (1)");
 
         let payload = reddb_wire::query_with_params::encode_query_with_params_request(
             "SELECT id FROM redwire_request_read",
@@ -4509,12 +4469,8 @@ mod tests {
     fn redwire_query_with_params_rqp2_returns_zero_json_binary_result() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
-        runtime
-            .execute_query("CREATE TABLE rqp2_items (id BIGINT PRIMARY KEY, amount BIGINT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO rqp2_items (id, amount) VALUES (7, 999)")
-            .expect("seed row");
+        runtime.exec("CREATE TABLE rqp2_items (id BIGINT PRIMARY KEY, amount BIGINT)");
+        runtime.exec("INSERT INTO rqp2_items (id, amount) VALUES (7, 999)");
 
         let payload = reddb_wire::query_with_params::encode_query_with_params_request(
             "SELECT id, amount FROM rqp2_items WHERE id = $1",
@@ -4538,9 +4494,7 @@ mod tests {
     #[test]
     fn redwire_batch_insert_happy_path_returns_bulkok_with_count() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_ok (id INTEGER, name TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE events_587_ok (id INTEGER, name TEXT)");
         let frame = bulk_insert_frame(
             100,
             br#"{
@@ -4564,9 +4518,7 @@ mod tests {
         let body: JsonValue = serde_json::from_slice(&reply.payload).expect("ok body json");
         assert_eq!(body.get("ok").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(body.get("count").and_then(JsonValue::as_u64), Some(3));
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_ok ORDER BY id ASC")
-            .expect("scan");
+        let qr = runtime.exec("SELECT name FROM events_587_ok ORDER BY id ASC");
         let names: Vec<String> = qr
             .result
             .records
@@ -4582,9 +4534,7 @@ mod tests {
     #[test]
     fn redwire_batch_insert_row_failure_rolls_back_with_row_index() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_rollback (id INTEGER, name TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE events_587_rollback (id INTEGER, name TEXT)");
         let frame = bulk_insert_frame(
             101,
             br#"{
@@ -4607,9 +4557,7 @@ mod tests {
             Some("RowParseFailure")
         );
         assert_eq!(body.get("row_index").and_then(JsonValue::as_u64), Some(1));
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_rollback")
-            .expect("scan");
+        let qr = runtime.exec("SELECT name FROM events_587_rollback");
         assert!(
             qr.result.records.is_empty(),
             "row 0 leaked despite row 1 rejection: {} rows present",
@@ -4620,9 +4568,7 @@ mod tests {
     #[test]
     fn redwire_batch_insert_idempotency_key_replays_committed_result() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_dedup (id INTEGER, name TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE events_587_dedup (id INTEGER, name TEXT)");
         let key = format!(
             "redwire-587-{}",
             std::time::SystemTime::now()
@@ -4663,9 +4609,7 @@ mod tests {
             "replay must return committed body byte-for-byte"
         );
 
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_dedup")
-            .expect("scan");
+        let qr = runtime.exec("SELECT name FROM events_587_dedup");
         assert_eq!(
             qr.result.records.len(),
             1,
@@ -4678,9 +4622,7 @@ mod tests {
         use crate::runtime::analytics_schema_registry as reg;
 
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_schema (event_name TEXT, payload TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE events_587_schema (event_name TEXT, payload TEXT)");
 
         let schema =
             r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
@@ -4706,9 +4648,7 @@ mod tests {
             Some("RowSchemaRejected")
         );
         assert_eq!(body.get("row_index").and_then(JsonValue::as_u64), Some(1));
-        let qr = runtime
-            .execute_query("SELECT event_name FROM events_587_schema")
-            .expect("scan");
+        let qr = runtime.exec("SELECT event_name FROM events_587_schema");
         assert!(
             qr.result.records.is_empty(),
             "row 0 leaked despite row 1 schema rejection"
@@ -4718,9 +4658,7 @@ mod tests {
     #[test]
     fn redwire_batch_insert_oversize_returns_error_before_storage() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE events_587_oversize (id INTEGER, name TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE events_587_oversize (id INTEGER, name TEXT)");
         let max = 10_000usize;
         let mut payloads = String::with_capacity(max * 32);
         payloads.push('[');
@@ -4743,9 +4681,7 @@ mod tests {
             body.get("code").and_then(JsonValue::as_str),
             Some("BatchTooLarge")
         );
-        let qr = runtime
-            .execute_query("SELECT name FROM events_587_oversize")
-            .expect("scan");
+        let qr = runtime.exec("SELECT name FROM events_587_oversize");
         assert!(
             qr.result.records.is_empty(),
             "oversize batch leaked rows into storage"
@@ -4806,12 +4742,8 @@ mod tests {
             ..crate::auth::AuthConfig::default()
         }));
         let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
-            .expect("row");
+        runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
+        runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
             .expect("user");
         auth.put_policy(
@@ -5067,7 +4999,7 @@ mod tests {
         }));
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
         runtime.set_auth_store(Arc::clone(&auth));
-        runtime.execute_query("CREATE TABLE kept (id INT)").unwrap();
+        runtime.exec("CREATE TABLE kept (id INT)");
         fn revoke_keys(store: &AuthStore) {
             for user in store.list_users() {
                 for key in user.api_keys {
@@ -5122,7 +5054,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&refused.payload).contains(ACCOUNT_ENDED));
             assert!(read_frame_async(&mut client).await.is_err(), "closed");
             server.await.unwrap();
-            let kept = runtime.execute_query("SELECT id FROM kept").unwrap();
+            let kept = runtime.exec("SELECT id FROM kept");
             assert!(kept.result.records.is_empty(), "{ending}");
         }
     }
@@ -5540,15 +5472,9 @@ mod tests {
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
         runtime.set_execution_admission_gate_disabled(false);
         runtime.configure_execution_admission(3, 8, 5_000);
-        runtime
-            .execute_query("CREATE TABLE rw_b84 (id INT PRIMARY KEY, region TEXT, amount INT)")
-            .expect("create table");
-        runtime
-            .execute_query("SET CONFIG runtime.execution_admission.analytics_max_concurrency = 2")
-            .expect("set cap");
-        runtime
-            .execute_query("SET CONFIG runtime.execution_admission.oltp_reserved_slots = 1")
-            .expect("set reserve");
+        runtime.exec("CREATE TABLE rw_b84 (id INT PRIMARY KEY, region TEXT, amount INT)");
+        runtime.exec("SET CONFIG runtime.execution_admission.analytics_max_concurrency = 2");
+        runtime.exec("SET CONFIG runtime.execution_admission.oltp_reserved_slots = 1");
 
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let rt_clone = Arc::clone(&runtime);
@@ -5701,15 +5627,9 @@ mod tests {
     async fn b118a_redwire_read_only_session_enforces_fail_closed_and_isolates_rw_sibling() {
         let runtime =
             Arc::new(RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap());
-        runtime
-            .execute_query("CREATE TABLE rw_b118a (id INTEGER PRIMARY KEY, note TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO rw_b118a (id, note) VALUES (1, 'seed')")
-            .expect("seed row");
-        runtime
-            .execute_query("CREATE QUEUE rw_b118a_q")
-            .expect("create queue");
+        runtime.exec("CREATE TABLE rw_b118a (id INTEGER PRIMARY KEY, note TEXT)");
+        runtime.exec("INSERT INTO rw_b118a (id, note) VALUES (1, 'seed')");
+        runtime.exec("CREATE QUEUE rw_b118a_q");
         let (mut ro_client, ro_server) = tokio::io::duplex(64 * 1024);
         let ro_rt = Arc::clone(&runtime);
         let ro_task =
@@ -5945,9 +5865,7 @@ mod tests {
             read_frame_async(&mut ro_client).await.unwrap().kind,
             MessageKind::Result
         );
-        let rows = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM rw_b118a")
-            .expect("verify count");
+        let rows = runtime.exec("SELECT COUNT(*) AS n FROM rw_b118a");
         assert_eq!(
             rows.result.records[0].get("n"),
             Some(&reddb_types::Value::Integer(2))
@@ -5969,15 +5887,9 @@ mod tests {
     async fn b121_assert_read_only_queue_claim_rejected(kind: MessageKind, queue: &str) {
         let runtime =
             Arc::new(RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap());
-        runtime
-            .execute_query(&format!("CREATE QUEUE {queue}"))
-            .expect("create queue");
-        runtime
-            .execute_query(&format!("QUEUE GROUP CREATE {queue} workers"))
-            .expect("create group");
-        runtime
-            .execute_query(&format!("QUEUE PUSH {queue} 'seed'"))
-            .expect("seed queue");
+        runtime.exec(&format!("CREATE QUEUE {queue}"));
+        runtime.exec(&format!("QUEUE GROUP CREATE {queue} workers"));
+        runtime.exec(&format!("QUEUE PUSH {queue} 'seed'"));
 
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let rt = Arc::clone(&runtime);
@@ -6045,8 +5957,7 @@ mod tests {
             reply.kind
         };
         let pending = runtime
-            .execute_query(&format!("QUEUE PENDING {queue} GROUP workers"))
-            .expect("inspect pending")
+            .exec(&format!("QUEUE PENDING {queue} GROUP workers"))
             .result
             .records
             .len();
@@ -6059,11 +5970,9 @@ mod tests {
             .to_ascii_lowercase()
             .contains("read-only"));
         assert_eq!(pending, 0, "read-only opcode must not create a queue lease");
-        let available = runtime
-            .execute_query(&format!(
-                "QUEUE READ {queue} GROUP workers CONSUMER rw COUNT 1"
-            ))
-            .expect("read-write consumer claim");
+        let available = runtime.exec(&format!(
+            "QUEUE READ {queue} GROUP workers CONSUMER rw COUNT 1"
+        ));
         assert_eq!(available.result.records.len(), 1);
 
         client

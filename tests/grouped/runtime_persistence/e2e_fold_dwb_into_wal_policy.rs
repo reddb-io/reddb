@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -51,10 +52,8 @@ fn fold_dwb_off_default_uses_in_file_zone_without_sidecar() {
 
     {
         let rt = open_persistent(path);
-        rt.execute_query("CREATE TABLE dwb_off_a (name TEXT)")
-            .expect("ddl");
-        rt.execute_query("INSERT INTO dwb_off_a (name) VALUES ('a')")
-            .expect("insert");
+        rt.exec("CREATE TABLE dwb_off_a (name TEXT)");
+        rt.exec("INSERT INTO dwb_off_a (name) VALUES ('a')");
         rt.checkpoint().expect("flush");
     }
 
@@ -75,10 +74,8 @@ fn fold_dwb_on_keeps_fresh_store_sidecar_free() {
     set_fold_dwb_into_wal_enabled(true);
     {
         let rt = open_persistent(path);
-        rt.execute_query("CREATE TABLE dwb_on_a (name TEXT)")
-            .expect("ddl");
-        rt.execute_query("INSERT INTO dwb_on_a (name) VALUES ('alpha')")
-            .expect("insert");
+        rt.exec("CREATE TABLE dwb_on_a (name TEXT)");
+        rt.exec("INSERT INTO dwb_on_a (name) VALUES ('alpha')");
         rt.checkpoint().expect("flush");
     }
 
@@ -88,9 +85,7 @@ fn fold_dwb_on_keeps_fresh_store_sidecar_free() {
     );
     {
         let rt = open_persistent(path);
-        let _ = rt
-            .execute_query("SELECT name FROM dwb_on_a")
-            .expect("select");
+        let _ = rt.exec("SELECT name FROM dwb_on_a");
     }
 
     set_fold_dwb_into_wal_enabled(false);

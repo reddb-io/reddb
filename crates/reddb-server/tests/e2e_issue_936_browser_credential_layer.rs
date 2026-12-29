@@ -35,7 +35,7 @@ fn build_authority(access_ttl_secs: i64) -> Arc<BrowserTokenAuthority> {
 }
 
 fn build_runtime(authority: Arc<BrowserTokenAuthority>) -> Arc<RedDBRuntime> {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         ..Default::default()
@@ -47,7 +47,7 @@ fn build_runtime(authority: Arc<BrowserTokenAuthority>) -> Arc<RedDBRuntime> {
 }
 
 fn build_runtime_open(authority: Arc<BrowserTokenAuthority>) -> Arc<RedDBRuntime> {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
     runtime.set_browser_token_authority(Some(authority));
     Arc::new(runtime)
 }

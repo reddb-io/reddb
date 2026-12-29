@@ -1,7 +1,7 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 
 fn database() -> RedDBRuntime {
-    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE v (id INTEGER PRIMARY KEY, n INTEGER, \
          twice INTEGER GENERATED ALWAYS AS (n * 2) VIRTUAL, \
@@ -120,7 +120,7 @@ fn a_delete_removes_the_rows_that_a_nested_select_finds() {
 
 #[test]
 fn a_join_computes_only_the_columns_that_it_names() {
-    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE z (id INTEGER PRIMARY KEY, n INTEGER)",
         "INSERT INTO z (id, n) VALUES (1, 5), (2, 0), (3, 2)",

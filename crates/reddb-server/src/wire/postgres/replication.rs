@@ -485,11 +485,10 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RedDBOptions;
 
     #[test]
     fn ordinary_startup_and_replication_modes_are_distinct() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let startup = |mode: &str| StartupParams {
             version: super::super::protocol::PG_PROTOCOL_V3,
             params: vec![("replication".into(), mode.into())],

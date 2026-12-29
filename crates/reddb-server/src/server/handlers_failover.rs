@@ -411,9 +411,7 @@ mod tests {
         assert!(!runtime.is_replica());
         assert_eq!(runtime.current_replication_term(), 2);
         assert!(runtime.primary_replication().is_some());
-        runtime
-            .execute_query("CREATE TABLE post_promote_live (id INT)")
-            .expect("promoted runtime accepts writes immediately without restart");
+        runtime.exec("CREATE TABLE post_promote_live (id INT)");
 
         cleanup(&data_path, &database_key);
     }
@@ -458,9 +456,7 @@ mod tests {
         let lease =
             reddb_file::decode_serverless_writer_lease_json(&bytes).expect("decode the lease");
         assert_eq!((lease.holder_id.as_str(), lease.term), ("replica-a", 2));
-        runtime
-            .execute_query("CREATE TABLE kept_lease (id INT)")
-            .expect("the promoted server accepts writes");
+        runtime.exec("CREATE TABLE kept_lease (id INT)");
         cleanup(&data_path, &database_key);
     }
 
@@ -526,15 +522,13 @@ mod tests {
             .expect("seed runtime");
             let payload = "x".repeat(128 * 1024);
             for table in 0..8 {
-                seed.execute_query(&format!(
+                seed.exec(&format!(
                     "CREATE TABLE checkpoint_pad_{table} (id INTEGER, payload TEXT)"
-                ))
-                .expect("create checkpoint padding table");
+                ));
                 for id in 0..16 {
-                    seed.execute_query(&format!(
+                    seed.exec(&format!(
                         "INSERT INTO checkpoint_pad_{table} (id, payload) VALUES ({id}, '{payload}')"
-                    ))
-                    .expect("insert checkpoint padding row");
+                    ));
                 }
             }
             seed.checkpoint().expect("seed checkpoint");
@@ -652,11 +646,9 @@ mod tests {
         )
         .expect("cold open after checkpoint and promotion");
         for table in 0..8 {
-            let rows = reopened
-                .execute_query(&format!(
-                    "SELECT id FROM checkpoint_pad_{table} ORDER BY id"
-                ))
-                .expect("cold checkpoint rows");
+            let rows = reopened.exec(&format!(
+                "SELECT id FROM checkpoint_pad_{table} ORDER BY id"
+            ));
             assert_eq!(rows.result.records.len(), 16, "checkpoint_pad_{table}");
         }
         let history = reopened

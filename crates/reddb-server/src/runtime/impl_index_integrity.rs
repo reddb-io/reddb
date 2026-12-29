@@ -67,12 +67,8 @@ mod tests {
             )
             .expect("serverless profile");
         let runtime = RedDBRuntime::with_options(options).expect("serverless runtime");
-        runtime
-            .execute_query("CREATE TABLE records (id INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX records_id ON records (id) USING HASH")
-            .expect("create index");
+        runtime.exec("CREATE TABLE records (id INTEGER)");
+        runtime.exec("CREATE INDEX records_id ON records (id) USING HASH");
 
         let error = runtime
             .verify_persisted_indexes("records")

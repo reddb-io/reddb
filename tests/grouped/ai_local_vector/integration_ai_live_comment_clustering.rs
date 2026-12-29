@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{CreateRowInput, EntityUseCases, ExecuteQueryInput};
 use reddb::json::{from_str, to_string, Map, Value as JsonValue};
 use reddb::server::RedDBServer;
@@ -377,8 +378,7 @@ fn live_comment_clustering_calls_real_models() {
     }
 
     let grouped = query
-        .execute_query("SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC")
-        .expect("grouped category query should succeed");
+        .exec("SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC");
 
     let total_rows: i64 = grouped
         .result

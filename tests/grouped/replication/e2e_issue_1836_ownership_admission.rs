@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -19,12 +20,8 @@ fn deposed_primary_write_is_rejected_below_routing() {
     )
     .expect("primary runtime boots");
 
-    runtime
-        .execute_query("CREATE TABLE ownership_gate_items (id INT, name TEXT)")
-        .expect("current owner may write");
-    runtime
-        .execute_query("INSERT INTO ownership_gate_items (id, name) VALUES (1, 'before')")
-        .expect("current owner may write before promotion");
+    runtime.exec("CREATE TABLE ownership_gate_items (id INT, name TEXT)");
+    runtime.exec("INSERT INTO ownership_gate_items (id, name) VALUES (1, 'before')");
 
     runtime
         .write_gate_arc()
@@ -43,15 +40,10 @@ fn deposed_primary_write_is_rejected_below_routing() {
 
 #[test]
 fn standalone_single_node_write_is_not_range_gated() {
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("standalone runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("standalone runtime boots");
 
-    runtime
-        .execute_query("CREATE TABLE standalone_items (id INT, name TEXT)")
-        .expect("standalone DDL still works");
-    runtime
-        .execute_query("INSERT INTO standalone_items (id, name) VALUES (1, 'ok')")
-        .expect("standalone DML still works");
+    runtime.exec("CREATE TABLE standalone_items (id INT, name TEXT)");
+    runtime.exec("INSERT INTO standalone_items (id, name) VALUES (1, 'ok')");
 }
 
 #[test]
@@ -61,12 +53,8 @@ fn cooperative_handoff_refuses_hot_mirror_below_commit_watermark() {
     )
     .expect("primary runtime boots");
 
-    runtime
-        .execute_query("CREATE TABLE handoff_refusal_items (id INT, name TEXT)")
-        .expect("current owner may write");
-    runtime
-        .execute_query("INSERT INTO handoff_refusal_items (id, name) VALUES (1, 'before')")
-        .expect("current owner may write before handoff");
+    runtime.exec("CREATE TABLE handoff_refusal_items (id INT, name TEXT)");
+    runtime.exec("INSERT INTO handoff_refusal_items (id, name) VALUES (1, 'before')");
     let watermark = runtime.cdc_current_lsn();
     assert!(watermark > 0, "test needs an acknowledged write watermark");
 
@@ -90,15 +78,9 @@ fn cooperative_handoff_promotes_without_lease_expiry_and_fences_old_owner() {
     )
     .expect("primary runtime boots");
 
-    runtime
-        .execute_query("CREATE TABLE handoff_items (id INT, name TEXT)")
-        .expect("current owner may write");
-    runtime
-        .execute_query("INSERT INTO handoff_items (id, name) VALUES (1, 'before')")
-        .expect("write before handoff is acknowledged");
-    runtime
-        .execute_query("INSERT INTO handoff_items (id, name) VALUES (2, 'during-drain')")
-        .expect("write during planned drain is acknowledged");
+    runtime.exec("CREATE TABLE handoff_items (id INT, name TEXT)");
+    runtime.exec("INSERT INTO handoff_items (id, name) VALUES (1, 'before')");
+    runtime.exec("INSERT INTO handoff_items (id, name) VALUES (2, 'during-drain')");
 
     let watermark = runtime.cdc_current_lsn();
     runtime
@@ -131,9 +113,7 @@ fn cooperative_handoff_promotes_without_lease_expiry_and_fences_old_owner() {
     assert!(msg.contains("reason=stale_ownership"), "{msg}");
     assert!(msg.contains("current_epoch=2"), "{msg}");
 
-    let rows = runtime
-        .execute_query("SELECT id FROM handoff_items")
-        .expect("self-fenced owner may still read acknowledged rows");
+    let rows = runtime.exec("SELECT id FROM handoff_items");
     let mut ids = rows
         .result
         .records

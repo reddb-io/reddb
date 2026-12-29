@@ -1,9 +1,9 @@
 use reddb_server::storage::query::unified::UnifiedResult;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in setup {
         run(&runtime, sql);
     }

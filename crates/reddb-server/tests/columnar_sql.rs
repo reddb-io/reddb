@@ -1,24 +1,24 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn seed(rows: u64) -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
+    let rt = RedDBRuntime::in_memory().expect("open");
     insert_and_seal(&rt, rows);
     rt
 }
 
 fn insert_and_seal(rt: &RedDBRuntime, rows: u64) {
-    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .expect("disable cache");
-    rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-        .expect("create");
+    rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+    rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
     for start in (0..rows).step_by(500) {
         let values = (start..rows.min(start + 500))
             .map(|i| format!("({}, {})", timestamp(i), (i * 17) % 1009))
             .collect::<Vec<_>>()
             .join(",");
-        rt.execute_query(&format!("INSERT INTO cpu (ts, value) VALUES {values}"))
-            .expect("insert");
+        rt.exec(&format!("INSERT INTO cpu (ts, value) VALUES {values}"));
     }
     assert_eq!(rt.seal_hypertable_chunks("cpu").expect("seal"), 1);
 }
@@ -78,8 +78,7 @@ fn persistent_sql_range_latency() {
         rt.checkpoint().expect("persist benchmark");
     } else {
         assert_eq!(phase, "restart");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable cache");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
     }
     let bytes = path.metadata().unwrap().len();
     assert!(bytes > 0);
@@ -95,9 +94,7 @@ fn persistent_sql_range_latency() {
         std::process::id()
     );
     measure_ranges(&rt, true);
-    let total = rt
-        .execute_query("SELECT COUNT(*) AS n FROM cpu")
-        .expect("total");
+    let total = rt.exec("SELECT COUNT(*) AS n FROM cpu");
     assert_eq!(
         total.result.records[0].get("n"),
         Some(&Value::Integer(50_000))
@@ -141,10 +138,7 @@ fn measure_ranges(rt: &RedDBRuntime, diagnostics: bool) {
             let mut times = Vec::new();
             for iteration in 0..36 {
                 let start = std::time::Instant::now();
-                let result = rt
-                    .execute_query(std::hint::black_box(&sql))
-                    .expect("execute SQL")
-                    .result;
+                let result = rt.exec(std::hint::black_box(&sql)).result;
                 let elapsed = start.elapsed().as_nanos();
                 assert_eq!(result.records.len(), 1, "{sql}: {result:?}");
                 for (key, value) in &expected {
@@ -162,9 +156,7 @@ fn measure_ranges(rt: &RedDBRuntime, diagnostics: bool) {
             if !diagnostics {
                 continue;
             }
-            let (_, metrics) = reddb_engine::storage::scan_metrics::capture(|| {
-                rt.execute_query(&sql).expect("scan metrics")
-            });
+            let (_, metrics) = reddb_engine::storage::scan_metrics::capture(|| rt.exec(&sql));
             let scan = metrics.count_scan;
             println!(
                 "scan,{window},{name},{:?},{:?},{},{}",
@@ -217,12 +209,10 @@ fn paged_seal_rejects_another_tables_block_with_identical_timestamps() {
     {
         let rt = open();
         insert_and_seal(&rt, 8);
-        rt.execute_query("CREATE HYPERTABLE other TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-            .unwrap();
-        rt.execute_query(
+        rt.exec("CREATE HYPERTABLE other TIME_COLUMN ts CHUNK_INTERVAL '1h'");
+        rt.exec(
             "INSERT INTO other (ts, value) VALUES (0,1),(1,1),(2,1),(3,1),(4,1),(5,1),(6,1),(7,1)",
-        )
-        .unwrap();
+        );
         assert_eq!(rt.seal_hypertable_chunks("other").unwrap(), 1);
         rt.checkpoint().unwrap();
         let db = rt.db();
@@ -285,19 +275,15 @@ fn persistent_aggregates(single_file: bool) {
             RedDBOptions::persistent(&path)
         };
         let rt = RedDBRuntime::with_options(opts).unwrap();
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .unwrap();
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt
     };
     {
         let rt = open();
-        rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-            .unwrap();
-        rt.execute_query("INSERT INTO cpu (ts, value) VALUES (1,10),(2,20),(3,30),(4,40)")
-            .unwrap();
+        rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
+        rt.exec("INSERT INTO cpu (ts, value) VALUES (1,10),(2,20),(3,30),(4,40)");
         rt.checkpoint().unwrap();
-        rt.execute_query("INSERT INTO cpu (ts, value) VALUES (5,50),(6,60),(7,70),(8,80)")
-            .unwrap();
+        rt.exec("INSERT INTO cpu (ts, value) VALUES (5,50),(6,60),(7,70),(8,80)");
         assert_eq!(rt.seal_hypertable_chunks("cpu").unwrap(), 1);
         rt.checkpoint().unwrap();
         check_count(&rt, "ts BETWEEN 2 AND 7", 6, true);
@@ -310,8 +296,7 @@ fn persistent_aggregates(single_file: bool) {
         check_count(&rt, "ts BETWEEN 2 AND 7", 6, true);
         check_pair(&rt, "ts BETWEEN 2 AND 7", 6, Value::Integer(270));
         check_count(&rt, "ts >= 1 AND value < 50", 4, false);
-        rt.execute_query("INSERT INTO cpu (ts, value) VALUES (3,99)")
-            .unwrap();
+        rt.exec("INSERT INTO cpu (ts, value) VALUES (3,99)");
         check_count(&rt, "ts BETWEEN 2 AND 7", 7, false);
         rt.checkpoint().unwrap();
     }
@@ -323,9 +308,8 @@ fn persistent_aggregates(single_file: bool) {
 fn check_count(rt: &RedDBRuntime, predicate: &str, expected: i64, columnar: bool) {
     let sql = format!("SELECT COUNT(*) AS n FROM cpu WHERE {predicate}");
     let count = || {
-        let (result, metrics) = reddb_engine::storage::scan_metrics::capture(|| {
-            rt.execute_query(&sql).expect("count").result
-        });
+        let (result, metrics) =
+            reddb_engine::storage::scan_metrics::capture(|| rt.exec(&sql).result);
         assert_eq!(
             result.records[0].get("n"),
             Some(&Value::Integer(expected)),
@@ -353,7 +337,7 @@ fn check_count(rt: &RedDBRuntime, predicate: &str, expected: i64, columnar: bool
 
 fn check_pair(rt: &RedDBRuntime, predicate: &str, count: i64, sum: Value) {
     let sql = format!("SELECT COUNT(*) AS n, SUM(value) AS total FROM cpu WHERE {predicate}");
-    let result = rt.execute_query(&sql).expect("aggregate").result;
+    let result = rt.exec(&sql).result;
     assert_eq!(result.records.len(), 1);
     assert_eq!(
         result.records[0].get("n"),
@@ -376,42 +360,35 @@ fn sealed_sql_ranges_require_exact_predicates_and_current_rows() {
     check_count(&rt, "ts >= 2 AND value < 68", 2, false);
     check_pair(&rt, "ts >= 2 AND value < 68", 2, Value::Integer(85));
 
-    rt.execute_query("INSERT INTO cpu (ts, value) VALUES (3, 99)")
-        .expect("late row");
+    rt.exec("INSERT INTO cpu (ts, value) VALUES (3, 99)");
     check_count(&rt, "ts BETWEEN 2 AND 6", 6, false);
     check_pair(&rt, "ts BETWEEN 2 AND 6", 6, Value::Integer(439));
-    rt.execute_query("INSERT INTO cpu (ts, value) VALUES (3600000000000, 1)")
-        .expect("tail");
+    rt.exec("INSERT INTO cpu (ts, value) VALUES (3600000000000, 1)");
     check_pair(&rt, "ts >= 0", 12, Value::Integer(865));
 }
 
 #[test]
 fn two_sealed_blocks_preserve_duplicate_endpoints_and_aliases() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
-    rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-        .expect("create");
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().expect("open");
+    rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
+    rt.exec(
         "INSERT INTO cpu (ts, value) VALUES (3,2),(1,3),(3,4),(2,5), \
         (3600000000000,6),(3600000000001,7),(3600000000000,8),(3600000000002,9)",
-    )
-    .expect("insert");
+    );
     assert_eq!(rt.seal_hypertable_chunks("cpu").expect("seal"), 2);
     check_count(&rt, "ts BETWEEN 3 AND 3600000000000", 4, true);
     check_pair(&rt, "ts BETWEEN 3 AND 3600000000000", 4, Value::Integer(20));
     let result = rt
-        .execute_query("SELECT SUM(c.value) AS total FROM cpu c WHERE c.ts > 1")
-        .expect("alias")
+        .exec("SELECT SUM(c.value) AS total FROM cpu c WHERE c.ts > 1")
         .result;
     assert_eq!(result.records[0].get("total"), Some(&Value::Integer(41)));
 }
 
 #[test]
 fn nulls_are_not_columnar_zeroes() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
-    rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-        .expect("create");
-    rt.execute_query("INSERT INTO cpu (ts, value) VALUES (1,NULL),(2,NULL),(4,2),(3,3)")
-        .expect("insert");
+    let rt = RedDBRuntime::in_memory().expect("open");
+    rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
+    rt.exec("INSERT INTO cpu (ts, value) VALUES (1,NULL),(2,NULL),(4,2),(3,3)");
     assert_eq!(rt.seal_hypertable_chunks("cpu").expect("seal"), 1);
     check_pair(&rt, "ts <= 2", 2, Value::Null);
     check_pair(&rt, "ts >= 1", 4, Value::Integer(5));
@@ -419,16 +396,14 @@ fn nulls_are_not_columnar_zeroes() {
 
 #[test]
 fn inexact_sum_preserves_the_original_scan_order() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
-    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .expect("disable cache");
-    rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-        .expect("create");
-    rt.execute_query("INSERT INTO cpu (ts, value) VALUES (1,10000000000000000),(3,-10000000000000000),(2,1),(4,0)").expect("insert");
+    let rt = RedDBRuntime::in_memory().expect("open");
+    rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+    rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
+    rt.exec("INSERT INTO cpu (ts, value) VALUES (1,10000000000000000),(3,-10000000000000000),(2,1),(4,0)");
     let sql = "SELECT SUM(value) AS total FROM cpu WHERE ts BETWEEN 1 AND 4";
-    let before = rt.execute_query(sql).expect("before").result;
+    let before = rt.exec(sql).result;
     assert_eq!(rt.seal_hypertable_chunks("cpu").expect("seal"), 1);
-    let after = rt.execute_query(sql).expect("after").result;
+    let after = rt.exec(sql).result;
     assert_eq!(
         before.records[0].get("total"),
         after.records[0].get("total")
@@ -441,8 +416,7 @@ fn sealed_sums_keep_the_type_of_the_rows() {
     let path = dir.path().join("types.rdb");
     let open = || {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .unwrap();
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt
     };
     let (whole, float) = (Value::Integer, Value::Float);
@@ -478,7 +452,7 @@ fn sealed_sums_keep_the_type_of_the_rows() {
                 (" WHERE ts > 9", &Value::Null),
             ] {
                 let sql = format!("SELECT SUM(value) AS total FROM {table}{filter}");
-                let result = rt.execute_query(&sql).expect("sum").result;
+                let result = rt.exec(&sql).result;
                 assert_eq!(
                     result.records[0].get("total"),
                     Some(expected),
@@ -490,16 +464,14 @@ fn sealed_sums_keep_the_type_of_the_rows() {
     {
         let rt = open();
         for (table, values, _) in &tables {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "CREATE HYPERTABLE {table} TIME_COLUMN ts CHUNK_INTERVAL '1h'"
-            ))
-            .unwrap();
+            ));
             for (index, value) in values.iter().enumerate() {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO {table} (ts, value) VALUES ({}, {value})",
                     index + 1
-                ))
-                .unwrap();
+                ));
             }
         }
         check(&rt, "from the rows");

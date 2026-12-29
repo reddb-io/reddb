@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
@@ -8,7 +8,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn start() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE users (id INT, email TEXT)",
         "ALTER TABLE users SET VERSIONED = true",

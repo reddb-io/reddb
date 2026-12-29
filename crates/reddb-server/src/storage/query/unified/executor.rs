@@ -1425,11 +1425,11 @@ mod first_node_tests {
             .unwrap()
         };
         let check = |rt: &RedDBRuntime| {
-            let one = rt.execute_query(READ).unwrap().result;
+            let one = rt.exec(READ).result;
             assert_eq!(one.stats.edges_scanned, 1);
             assert_eq!(one.len(), 1);
             assert_eq!(one.records[0].get("r"), Some(&Value::Integer(1)));
-            let two = rt.execute_query("MATCH (n)-[:calls]->(m)-[:calls]->(lastnode) WHERE n.score < 1 RETURN lastnode.score AS r LIMIT 1").unwrap().result;
+            let two = rt.exec("MATCH (n)-[:calls]->(m)-[:calls]->(lastnode) WHERE n.score < 1 RETURN lastnode.score AS r LIMIT 1").result;
             assert_eq!(two.len(), 1);
             assert_eq!(two.records[0].get("r"), Some(&Value::Integer(2)));
             assert_eq!(two.stats.edges_scanned, 2);
@@ -1440,25 +1440,22 @@ mod first_node_tests {
         rt.checkpoint().unwrap();
         drop(rt);
         let rt = open();
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .unwrap();
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         check(&rt);
         for sql in [
             "CREATE POLICY nodes ON NODES OF links USING (properties.score < 1)",
             "CREATE POLICY edges ON EDGES OF links USING (properties.visible = true)",
             "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
         ] {
-            rt.execute_query(sql).unwrap();
+            rt.exec(sql);
         }
-        assert!(rt.execute_query(READ).unwrap().result.is_empty());
-        rt.execute_query("DROP POLICY nodes ON links").unwrap();
-        rt.execute_query("CREATE POLICY nodes ON NODES OF links USING (true)")
-            .unwrap();
+        assert!(rt.exec(READ).result.is_empty());
+        rt.exec("DROP POLICY nodes ON links");
+        rt.exec("CREATE POLICY nodes ON NODES OF links USING (true)");
         check(&rt);
-        rt.execute_query("DROP POLICY edges ON links").unwrap();
-        rt.execute_query("CREATE POLICY edges ON EDGES OF links USING (false)")
-            .unwrap();
-        assert!(rt.execute_query(READ).unwrap().result.is_empty());
+        rt.exec("DROP POLICY edges ON links");
+        rt.exec("CREATE POLICY edges ON EDGES OF links USING (false)");
+        assert!(rt.exec(READ).result.is_empty());
     }
 
     #[test]
@@ -1508,9 +1505,7 @@ mod first_node_tests {
         }
 
         let masked = RedDBRuntime::in_memory().unwrap();
-        masked
-            .execute_query("CREATE TABLE contacts (email TEXT MASKED WITH EMAIL)")
-            .unwrap();
+        masked.exec("CREATE TABLE contacts (email TEXT MASKED WITH EMAIL)");
         with_snapshot_bundle(
             &SnapshotBundle {
                 anonymous: true,

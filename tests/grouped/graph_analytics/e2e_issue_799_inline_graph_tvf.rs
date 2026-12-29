@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -7,10 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use support::PersistentDbPath;
 
 fn setup_tables(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE TABLE gnodes (id INTEGER)")
-        .expect("create gnodes");
-    rt.execute_query("CREATE TABLE gedges (src INTEGER, dst INTEGER)")
-        .expect("create gedges");
+    rt.exec("CREATE TABLE gnodes (id INTEGER)");
+    rt.exec("CREATE TABLE gedges (src INTEGER, dst INTEGER)");
 }
 
 fn insert_node(rt: &RedDBRuntime, id: i64) {
@@ -26,7 +25,7 @@ fn insert_edge(rt: &RedDBRuntime, src: i64, dst: i64) {
 }
 
 fn run_inline(rt: &RedDBRuntime, sql: &str, value_col: &str) -> BTreeMap<String, i64> {
-    let result = rt.execute_query(sql).expect("inline tvf query");
+    let result = rt.exec(sql);
     assert_eq!(
         result.engine, "runtime-graph-tvf-inline",
         "inline form must route through the inline TVF executor"

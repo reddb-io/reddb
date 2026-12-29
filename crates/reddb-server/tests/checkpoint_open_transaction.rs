@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -27,25 +30,20 @@ fn seed(path: &Path, paged: bool) {
         "CREATE UNIQUE INDEX tx_rows_id ON tx_rows (id)",
         "INSERT INTO tx_rows (id,n) VALUES (1,7),(4,8)",
     ] {
-        runtime
-            .execute_query(sql)
-            .expect("seed transaction fixture");
+        runtime.exec(sql);
     }
     runtime.checkpoint().expect("committed seed");
 }
 
 fn verify_values(runtime: &RedDBRuntime, first_value: i64) {
-    let rows = runtime
-        .execute_query("SELECT id,n FROM tx_rows ORDER BY id")
-        .expect("original rows");
+    let rows = runtime.exec("SELECT id,n FROM tx_rows ORDER BY id");
     assert_eq!(rows.result.records.len(), 2);
     for (row, (id, value)) in rows.result.records.iter().zip([(1, first_value), (4, 8)]) {
         assert_eq!(row.get("id").expect("id").to_string(), id.to_string());
         assert_eq!(row.get("n").expect("n").to_string(), value.to_string());
         assert_eq!(
             runtime
-                .execute_query(&format!("SELECT n FROM tx_rows WHERE id={id}"))
-                .expect("indexed original")
+                .exec(&format!("SELECT n FROM tx_rows WHERE id={id}"))
                 .result
                 .records
                 .len(),
@@ -68,21 +66,15 @@ fn crash_case(name: &str, mutation: &str, commit: bool, expected_value: i64) {
         let path = Path::new(&path);
         let runtime = open(path);
         set_current_connection_id(42);
-        runtime
-            .execute_query("BEGIN")
-            .expect("begin unfinished transaction");
-        runtime
-            .execute_query(mutation)
-            .expect("uncommitted mutation");
+        runtime.exec("BEGIN");
+        runtime.exec(mutation);
         clear_current_connection_id();
         runtime
             .checkpoint()
             .expect("checkpoint while transaction is open");
         if commit {
             set_current_connection_id(42);
-            runtime
-                .execute_query("COMMIT")
-                .expect("durable commit after checkpoint");
+            runtime.exec("COMMIT");
             clear_current_connection_id();
         }
         std::fs::write(path.with_extension("ready"), b"checkpoint completed")
@@ -173,23 +165,17 @@ fn commit_after_checkpoint(paged: bool) {
     {
         let runtime = open(&path);
         set_current_connection_id(42);
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("UPDATE tx_rows SET n=9 WHERE id=1")
-            .expect("update");
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE tx_rows SET n=9 WHERE id=1");
         clear_current_connection_id();
         runtime.checkpoint().expect("checkpoint unfinished version");
         set_current_connection_id(42);
-        runtime
-            .execute_query("COMMIT")
-            .expect("commit after checkpoint");
+        runtime.exec("COMMIT");
         clear_current_connection_id();
         runtime.checkpoint().expect("checkpoint committed version");
     }
     let restored = open(&path);
-    let rows = restored
-        .execute_query("SELECT n FROM tx_rows WHERE id=1")
-        .expect("committed value");
+    let rows = restored.exec("SELECT n FROM tx_rows WHERE id=1");
     assert_eq!(rows.result.records[0].get("n").expect("n").to_string(), "9");
 }
 

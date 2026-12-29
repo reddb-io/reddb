@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
@@ -39,9 +40,7 @@ fn null(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) {
 fn config_create_update_rotate_history_and_tombstone_delete() {
     let rt = rt();
 
-    let created = rt
-        .execute_query("PUT CONFIG app_settings theme = 'dark'")
-        .expect("put config");
+    let created = rt.exec("PUT CONFIG app_settings theme = 'dark'");
     let row = &created.result.records[0];
     assert_eq!(text(row, "collection"), "app_settings");
     assert_eq!(text(row, "key"), "theme");
@@ -49,19 +48,13 @@ fn config_create_update_rotate_history_and_tombstone_delete() {
     null(row, "value_type");
     null(row, "schema_version");
 
-    let updated = rt
-        .execute_query("PUT CONFIG app_settings theme = 'light'")
-        .expect("update config");
+    let updated = rt.exec("PUT CONFIG app_settings theme = 'light'");
     assert_eq!(integer(&updated.result.records[0], "version"), 2);
 
-    let rotated = rt
-        .execute_query("ROTATE CONFIG app_settings theme = 'blue'")
-        .expect("rotate config");
+    let rotated = rt.exec("ROTATE CONFIG app_settings theme = 'blue'");
     assert_eq!(integer(&rotated.result.records[0], "version"), 3);
 
-    let current = rt
-        .execute_query("GET CONFIG app_settings theme")
-        .expect("get config");
+    let current = rt.exec("GET CONFIG app_settings theme");
     let row = &current.result.records[0];
     assert_eq!(field(row, "value"), &Value::text("blue"));
     assert_eq!(integer(row, "version"), 3);
@@ -70,9 +63,7 @@ fn config_create_update_rotate_history_and_tombstone_delete() {
     assert!(!boolean(row, "tombstone"));
     assert_eq!(field(row, "tags"), &Value::Null);
 
-    let history = rt
-        .execute_query("HISTORY CONFIG app_settings theme")
-        .expect("history config");
+    let history = rt.exec("HISTORY CONFIG app_settings theme");
     assert_eq!(history.result.records.len(), 3);
     assert_eq!(integer(&history.result.records[0], "version"), 1);
     assert_eq!(
@@ -87,14 +78,10 @@ fn config_create_update_rotate_history_and_tombstone_delete() {
         &Value::text("blue")
     );
 
-    let deleted = rt
-        .execute_query("DELETE CONFIG app_settings theme")
-        .expect("delete config");
+    let deleted = rt.exec("DELETE CONFIG app_settings theme");
     assert_eq!(integer(&deleted.result.records[0], "version"), 4);
 
-    let current = rt
-        .execute_query("GET CONFIG app_settings theme")
-        .expect("get tombstone");
+    let current = rt.exec("GET CONFIG app_settings theme");
     let row = &current.result.records[0];
     assert_eq!(field(row, "value"), &Value::Null);
     assert_eq!(integer(row, "version"), 4);
@@ -102,9 +89,7 @@ fn config_create_update_rotate_history_and_tombstone_delete() {
     null(row, "schema_version");
     assert!(boolean(row, "tombstone"));
 
-    let history = rt
-        .execute_query("HISTORY CONFIG app_settings theme")
-        .expect("history after delete");
+    let history = rt.exec("HISTORY CONFIG app_settings theme");
     assert_eq!(history.result.records.len(), 4);
     let tombstone = &history.result.records[3];
     assert_eq!(integer(tombstone, "version"), 4);
@@ -117,9 +102,7 @@ fn config_create_update_rotate_history_and_tombstone_delete() {
 fn config_schema_type_is_validated_and_versioned() {
     let rt = rt();
 
-    let created = rt
-        .execute_query("PUT CONFIG app_settings feature_flag = true TYPE bool")
-        .expect("typed put config");
+    let created = rt.exec("PUT CONFIG app_settings feature_flag = true TYPE bool");
     let row = &created.result.records[0];
     assert_eq!(text(row, "value_type"), "bool");
     assert_eq!(integer(row, "schema_version"), 1);
@@ -130,24 +113,18 @@ fn config_schema_type_is_validated_and_versioned() {
         .to_string();
     assert!(err.contains("type mismatch"), "{err}");
 
-    let changed = rt
-        .execute_query("ROTATE CONFIG app_settings feature_flag = 'enabled' TYPE string")
-        .expect("schema-changing rotate");
+    let changed = rt.exec("ROTATE CONFIG app_settings feature_flag = 'enabled' TYPE string");
     let row = &changed.result.records[0];
     assert_eq!(text(row, "value_type"), "string");
     assert_eq!(integer(row, "schema_version"), 2);
 
-    let current = rt
-        .execute_query("GET CONFIG app_settings feature_flag")
-        .expect("get typed config");
+    let current = rt.exec("GET CONFIG app_settings feature_flag");
     let row = &current.result.records[0];
     assert_eq!(field(row, "value"), &Value::text("enabled"));
     assert_eq!(text(row, "value_type"), "string");
     assert_eq!(integer(row, "schema_version"), 2);
 
-    let history = rt
-        .execute_query("HISTORY CONFIG app_settings feature_flag")
-        .expect("history typed config");
+    let history = rt.exec("HISTORY CONFIG app_settings feature_flag");
     assert_eq!(history.result.records.len(), 2);
     assert_eq!(text(&history.result.records[0], "value_type"), "bool");
     assert_eq!(integer(&history.result.records[0], "schema_version"), 1);
@@ -177,22 +154,16 @@ fn config_accepts_supported_schema_types_but_plain_kv_stays_schemaless() {
         .to_string();
     assert!(err.contains("type mismatch"), "{err}");
 
-    rt.execute_query("PUT CONFIG typed flexible = 1")
-        .expect("schemaless int");
-    rt.execute_query("ROTATE CONFIG typed flexible = 'now text'")
-        .expect("schemaless rotate to text");
-    let current = rt
-        .execute_query("GET CONFIG typed flexible")
-        .expect("get schemaless config");
+    rt.exec("PUT CONFIG typed flexible = 1");
+    rt.exec("ROTATE CONFIG typed flexible = 'now text'");
+    let current = rt.exec("GET CONFIG typed flexible");
     let row = &current.result.records[0];
     assert_eq!(field(row, "value"), &Value::text("now text"));
     null(row, "value_type");
     null(row, "schema_version");
 
-    rt.execute_query("KV PUT normal_key = 'free text'")
-        .expect("normal kv remains schemaless");
-    rt.execute_query("KV PUT normal_key = 99")
-        .expect("normal kv accepts different type");
+    rt.exec("KV PUT normal_key = 'free text'");
+    rt.exec("KV PUT normal_key = 99");
 }
 
 #[test]
@@ -217,13 +188,10 @@ fn config_history_is_bounded() {
     let rt = rt();
 
     for version in 1..=18 {
-        rt.execute_query(&format!("ROTATE CONFIG app_settings bounded = {version}"))
-            .expect("rotate config");
+        rt.exec(&format!("ROTATE CONFIG app_settings bounded = {version}"));
     }
 
-    let history = rt
-        .execute_query("HISTORY CONFIG app_settings bounded")
-        .expect("history config");
+    let history = rt.exec("HISTORY CONFIG app_settings bounded");
     assert_eq!(history.result.records.len(), 16);
     assert_eq!(integer(&history.result.records[0], "version"), 3);
     assert_eq!(integer(&history.result.records[15], "version"), 18);
@@ -232,8 +200,7 @@ fn config_history_is_bounded() {
 #[test]
 fn a_setting_in_single_quotes_is_refused_and_not_ignored() {
     let rt = rt();
-    rt.execute_query("SET CONFIG app.color = 'blue'")
-        .expect("set");
+    rt.exec("SET CONFIG app.color = 'blue'");
     for statement in [
         "PUT CONFIG red.config 'app.color' = 'red'",
         "ROTATE CONFIG red.config 'app.color' = 'red'",
@@ -242,9 +209,8 @@ fn a_setting_in_single_quotes_is_refused_and_not_ignored() {
         let error = error.to_string();
         assert!(error.contains("SET CONFIG app.color"), "{error}");
     }
-    let shown = rt.execute_query("SHOW CONFIG app.color").expect("show");
+    let shown = rt.exec("SHOW CONFIG app.color");
     let shown = format!("{:?}", shown.result.records);
     assert!(shown.contains("blue"), "{shown}");
-    rt.execute_query("PUT CONFIG app_settings 'theme' = 'dark'")
-        .expect("put");
+    rt.exec("PUT CONFIG app_settings 'theme' = 'dark'");
 }

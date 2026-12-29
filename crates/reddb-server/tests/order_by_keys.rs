@@ -1,10 +1,10 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 const ROW_NUMBER: &str = "ROW_NUMBER() OVER (ORDER BY n DESC)";
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, g TEXT, n INT)",
         "INSERT INTO t (id, g, n) VALUES (1, 'a', 5), (2, 'b', 9), (3, 'c', 1), (4, 'a', 7), (5, 'b', 3)",

@@ -1,7 +1,7 @@
 use reddb_server::auth::{store::AuthStore, AuthConfig};
 use reddb_server::grpc::proto::{red_db_client::RedDbClient, QueryRequest};
 use reddb_server::grpc::{GrpcServerOptions, RedDBGrpcServer};
-use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{RedDBRuntime, RedDBServer};
 use reddb_types::Value;
 use reddb_wire::query_with_params::encode_query_with_params;
 use reddb_wire::redwire::{
@@ -24,7 +24,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn start() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(&runtime, "CREATE TABLE t (id INT, a TEXT)");
     run(&runtime, "CREATE DOCUMENT d");
     run(&runtime, "CREATE TABLE o (id INT)");
@@ -99,7 +99,7 @@ fn a_column_of_one_row_is_in_the_answer() {
 }
 
 fn tables_with_a_rare_column(count: usize) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for table in (0..count).map(|number| format!("t{number}")) {
         run(
             &runtime,
@@ -327,7 +327,7 @@ fn joined(runtime: &RedDBRuntime, sql: &str) -> Vec<[Option<i64>; 4]> {
 #[test]
 fn a_join_of_more_tables_has_the_values_of_each() {
     for matching in [1, 2, 20] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
             "CREATE TABLE a (id INT, an INT)",
             "CREATE TABLE b (id INT, a_id INT, bn INT)",

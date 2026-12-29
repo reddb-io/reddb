@@ -1542,14 +1542,8 @@ mod tests {
     #[test]
     fn sql_resident_skip_scan_2col_eq_range_in_and_nulls() {
         let runtime = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
-        runtime
-            .execute_query("CREATE TABLE orders (region TEXT, created_at INTEGER, amount INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query(
-                "CREATE INDEX idx_region_created ON orders (region, created_at) USING BTREE",
-            )
-            .expect("composite index");
+        runtime.exec("CREATE TABLE orders (region TEXT, created_at INTEGER, amount INTEGER)");
+        runtime.exec("CREATE INDEX idx_region_created ON orders (region, created_at) USING BTREE");
         let mut expected_250 = Vec::new();
         let mut expected_between = Vec::new();
         let mut expected_lt_2 = Vec::new();
@@ -1661,12 +1655,8 @@ mod tests {
     #[test]
     fn sql_resident_skip_scan_3col_intermediate_skip_and_explain() {
         let runtime = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
-        runtime
-            .execute_query("CREATE TABLE events (tenant TEXT, kind TEXT, ts INTEGER, val INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX idx_tkt ON events (tenant, kind, ts) USING BTREE")
-            .expect("3-col index");
+        runtime.exec("CREATE TABLE events (tenant TEXT, kind TEXT, ts INTEGER, val INTEGER)");
+        runtime.exec("CREATE INDEX idx_tkt ON events (tenant, kind, ts) USING BTREE");
 
         let mut expected_t1_42 = Vec::new();
         for t in 0..3i64 {
@@ -1734,12 +1724,8 @@ mod tests {
     #[test]
     fn sql_resident_skip_scan_high_cardinality_guardrail_and_mvcc_precedence() {
         let runtime = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
-        runtime
-            .execute_query("CREATE TABLE high_card (uid TEXT, bucket INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX idx_uid_bucket ON high_card (uid, bucket) USING BTREE")
-            .expect("idx");
+        runtime.exec("CREATE TABLE high_card (uid TEXT, bucket INTEGER)");
+        runtime.exec("CREATE INDEX idx_uid_bucket ON high_card (uid, bucket) USING BTREE");
         for i in 0..600i64 {
             runtime
                 .execute_query_with_params(
@@ -1761,8 +1747,7 @@ mod tests {
         );
         let _ = take_last_resident_skip_scan_stats();
         let rows = runtime
-            .execute_query("SELECT bucket FROM high_card WHERE bucket = 5")
-            .expect("fallback query")
+            .exec("SELECT bucket FROM high_card WHERE bucket = 5")
             .result
             .records;
         assert_eq!(rows.len(), 60);
@@ -1770,12 +1755,8 @@ mod tests {
             take_last_resident_skip_scan_stats().is_none(),
             "high-cardinality query must not report completed skip scan"
         );
-        runtime
-            .execute_query("CREATE TABLE mvcc_skip (grp TEXT, code INTEGER, id INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX idx_mvcc_gc ON mvcc_skip (grp, code) USING BTREE")
-            .expect("composite");
+        runtime.exec("CREATE TABLE mvcc_skip (grp TEXT, code INTEGER, id INTEGER)");
+        runtime.exec("CREATE INDEX idx_mvcc_gc ON mvcc_skip (grp, code) USING BTREE");
         for g in 0..4i64 {
             for c in 0..20i64 {
                 runtime
@@ -1790,17 +1771,11 @@ mod tests {
                     .expect("insert");
             }
         }
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("INSERT INTO mvcc_skip (grp, code, id) VALUES ('g0', 7, 9999)")
-            .expect("tx insert");
-        runtime
-            .execute_query("DELETE FROM mvcc_skip WHERE grp = 'g1' AND code = 7")
-            .expect("tx delete");
-        runtime
-            .execute_query("UPDATE mvcc_skip SET code = 88 WHERE grp = 'g2' AND code = 7")
-            .expect("tx update");
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("BEGIN");
+        runtime.exec("INSERT INTO mvcc_skip (grp, code, id) VALUES ('g0', 7, 9999)");
+        runtime.exec("DELETE FROM mvcc_skip WHERE grp = 'g1' AND code = 7");
+        runtime.exec("UPDATE mvcc_skip SET code = 88 WHERE grp = 'g2' AND code = 7");
+        runtime.exec("ROLLBACK");
         assert_eq!(
             query_i64_col(
                 &runtime,
@@ -1809,12 +1784,8 @@ mod tests {
             ),
             vec![7, 107, 207, 307]
         );
-        runtime
-            .execute_query("DELETE FROM mvcc_skip WHERE grp = 'g1' AND code = 7")
-            .expect("commit delete");
-        runtime
-            .execute_query("INSERT INTO mvcc_skip (grp, code, id) VALUES ('g9', 7, 907)")
-            .expect("commit insert");
+        runtime.exec("DELETE FROM mvcc_skip WHERE grp = 'g1' AND code = 7");
+        runtime.exec("INSERT INTO mvcc_skip (grp, code, id) VALUES ('g9', 7, 907)");
         assert_eq!(
             query_i64_col(
                 &runtime,
@@ -1823,9 +1794,7 @@ mod tests {
             ),
             vec![7, 207, 307, 907]
         );
-        runtime
-            .execute_query("CREATE INDEX idx_mvcc_code ON mvcc_skip (code) USING BTREE")
-            .expect("direct idx");
+        runtime.exec("CREATE INDEX idx_mvcc_code ON mvcc_skip (code) USING BTREE");
         let explain_direct = runtime
             .explain_query("SELECT * FROM mvcc_skip WHERE code = 7")
             .expect("explain direct");

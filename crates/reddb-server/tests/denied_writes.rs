@@ -1,3 +1,5 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::application::entity::{
     CreateDocumentInput, CreateRowInput, PatchEntityInput, PatchEntityOperation,
     PatchEntityOperationType,
@@ -10,8 +12,9 @@ use reddb_server::auth::{
 use reddb_server::json::Value as JsonValue;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::storage::EntityId;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::{document_body_codec::decode_container_to_json, Value};
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 const REFUSED: &str = "permission denied: a policy denies you to write ";
@@ -32,7 +35,7 @@ fn json(text: &str) -> JsonValue {
 }
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let fields = r#"{"id":1,"note":"a","salary":10,"home":{"city":"Rio","zip":1}}"#;
     for sql in [
         "CREATE DOCUMENT docs",
@@ -82,9 +85,7 @@ fn run(runtime: &RedDBRuntime, user: &str, sql: &str) -> Result<(), String> {
 }
 
 fn stored(runtime: &RedDBRuntime, collection: &str) -> Vec<String> {
-    let answer = runtime
-        .execute_query(&format!("SELECT * FROM {collection}"))
-        .expect("read");
+    let answer = runtime.exec(&format!("SELECT * FROM {collection}"));
     let text = |value: &Value| match value {
         Value::Json(bytes) => match decode_container_to_json(bytes) {
             Some(json) => json.to_string_compact(),
@@ -350,12 +351,8 @@ fn new_rows_without_sql_hold_no_denied_field() {
 #[test]
 fn only_the_server_sets_the_moderation_mark() {
     let runtime = runtime();
-    runtime
-        .execute_query("CREATE TABLE posts (id INT PRIMARY KEY, words TEXT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO posts (id, words) VALUES (1, 'a')")
-        .expect("row");
+    runtime.exec("CREATE TABLE posts (id INT PRIMARY KEY, words TEXT)");
+    runtime.exec("INSERT INTO posts (id, words) VALUES (1, 'a')");
     let mark = "reserved system field";
     for sql in [
         "UPDATE posts SET __moderation_status = 'rejected' WHERE id = 1",
@@ -384,11 +381,7 @@ fn only_the_server_sets_the_moderation_mark() {
     )
     .expect_err("by id");
     assert!(error.contains(mark), "{error}");
-    let rows = runtime
-        .execute_query("SELECT id FROM posts")
-        .expect("read")
-        .result
-        .records;
+    let rows = runtime.exec("SELECT id FROM posts").result.records;
     assert_eq!(rows.len(), 1, "the row is still there");
     run(
         &runtime,

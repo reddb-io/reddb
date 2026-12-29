@@ -927,9 +927,7 @@ mod tests {
     }
 
     fn balance(runtime: &RedDBRuntime) -> i64 {
-        let answer = runtime
-            .execute_query("SELECT n FROM accounts WHERE id = 1")
-            .expect("balance");
+        let answer = runtime.exec("SELECT n FROM accounts WHERE id = 1");
         let balance = answer.result.records[0].get("n");
         balance.and_then(Value::as_integer).expect("n")
     }
@@ -1037,9 +1035,7 @@ mod tests {
             let mode = std::env::var(MODE).expect("mode");
             let runtime = open_as(std::path::Path::new(&path), &mode);
             prepare(&runtime);
-            runtime
-                .execute_query("CREATE MIGRATION add_thousand AS UPDATE accounts SET n = n + 1000")
-                .expect("add_thousand");
+            runtime.exec("CREATE MIGRATION add_thousand AS UPDATE accounts SET n = n + 1000");
             runtime.checkpoint().expect("checkpoint");
             expect(&runtime, "APPLY MIGRATION add_thousand", "applied");
             println!("answered");
@@ -1074,9 +1070,7 @@ mod tests {
     }
 
     fn rows(runtime: &RedDBRuntime) -> Vec<(i64, i64)> {
-        let answer = runtime
-            .execute_query("SELECT id, n FROM accounts ORDER BY id")
-            .expect("accounts");
+        let answer = runtime.exec("SELECT id, n FROM accounts ORDER BY id");
         let field = |record: &crate::storage::query::unified::UnifiedRecord, name: &str| {
             record.get(name).and_then(Value::as_integer).expect("value")
         };

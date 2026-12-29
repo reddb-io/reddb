@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 const NUMERIC: &[&str] = &[
@@ -32,7 +32,7 @@ const TEXT: &[&str] = &[
 ];
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
+    RedDBRuntime::in_memory().expect("runtime")
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> Vec<(Value, Value)> {

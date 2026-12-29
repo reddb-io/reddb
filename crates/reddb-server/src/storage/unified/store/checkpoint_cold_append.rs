@@ -1737,14 +1737,14 @@ mod lock_order_tests {
         )
         .unwrap();
         runtime.stop_background_tasks_for_test();
-        runtime.execute_query("CREATE DOCUMENT docs").unwrap();
+        runtime.exec("CREATE DOCUMENT docs");
         let insert = |start| {
             let docs = (start..start + 500)
                 .map(|id| format!(r#"({{"id":{id}}})"#))
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!("INSERT INTO docs DOCUMENT VALUES {docs}");
-            assert_eq!(runtime.execute_query(&sql).unwrap().affected_rows, 500);
+            assert_eq!(runtime.exec(&sql).affected_rows, 500);
         };
         for start in (0..3000).step_by(500) {
             insert(start);
@@ -1827,11 +1827,7 @@ mod catalog_count_tests {
 
     fn assert_count(rt: &RedDBRuntime, visible: usize) {
         set_current_connection_id(1);
-        let rows = rt
-            .execute_query("SELECT id FROM c ORDER BY id")
-            .unwrap()
-            .result
-            .records;
+        let rows = rt.exec("SELECT id FROM c ORDER BY id").result.records;
         assert_eq!(rows.len(), visible);
         rt.db()
             .store()
@@ -1936,8 +1932,7 @@ mod catalog_count_tests {
         let reopened = open(&path);
         assert_count(&reopened, expected);
         let ids = reopened
-            .execute_query("SELECT id FROM c WHERE grp = 900000")
-            .unwrap()
+            .exec("SELECT id FROM c WHERE grp = 900000")
             .result
             .records;
         assert_eq!(ids.len(), usize::from(committed));

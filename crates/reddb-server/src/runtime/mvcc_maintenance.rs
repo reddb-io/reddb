@@ -276,25 +276,19 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE paced_rows (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE paced_rows (id INTEGER PRIMARY KEY, payload TEXT)");
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 2 * MAINTENANCE_ROWS_PER_CHECKPOINT + 500;
         for start in (0..rows).step_by(512) {
             let values = (start..(start + 512).min(rows))
                 .map(|id| format!("({id}, 'payload-{id}')"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO paced_rows (id, payload) VALUES {values}"
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "INSERT INTO paced_rows (id, payload) VALUES {values}"
+            ));
         }
         runtime.checkpoint().unwrap();
-        runtime
-            .execute_query("DELETE FROM paced_rows WHERE id >= 0")
-            .unwrap();
+        runtime.exec("DELETE FROM paced_rows WHERE id >= 0");
         runtime.checkpoint().unwrap();
 
         let store = runtime.db().store();
@@ -346,9 +340,7 @@ mod tests {
             }
         }
         assert!(paced_periods >= 2, "{paced_periods} paced periods");
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM paced_rows")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS n FROM paced_rows");
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             "0"
@@ -366,26 +358,20 @@ mod tests {
             .with_bounded_disk_residency(true);
         let mut runtime = RedDBRuntime::with_options(options.clone()).unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE versions (id INTEGER PRIMARY KEY, n INTEGER)")
-            .unwrap();
+        runtime.exec("CREATE TABLE versions (id INTEGER PRIMARY KEY, n INTEGER)");
         for start in (0..ROWS).step_by(1_000) {
             let values = (start..start + 1_000)
                 .map(|id| format!("({id}, 0)"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO versions (id, n) VALUES {values}"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO versions (id, n) VALUES {values}"));
         }
         runtime.checkpoint().unwrap();
         let store = runtime.db().store();
         let manager = store.get_collection("versions").unwrap();
         let update = || {
             for id in 0..UPDATED {
-                runtime
-                    .execute_query(&format!("UPDATE versions SET n = n + 1 WHERE id = {id}"))
-                    .unwrap();
+                runtime.exec(&format!("UPDATE versions SET n = n + 1 WHERE id = {id}"));
             }
         };
         let save = || {
@@ -407,9 +393,7 @@ mod tests {
         drop((manager, store));
         drop(runtime);
         let reopened = RedDBRuntime::with_options(options).unwrap();
-        let answer = reopened
-            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM versions")
-            .unwrap();
+        let answer = reopened.exec("SELECT COUNT(*) AS c, SUM(n) AS s FROM versions");
         let shown = |name: &str| answer.result.records[0].get(name).unwrap().display_string();
         assert_eq!(shown("c"), ROWS.to_string());
         assert_eq!(shown("s").parse::<f64>().unwrap(), 2.0 * UPDATED as f64);
@@ -429,28 +413,22 @@ mod tests {
         )
         .unwrap();
         runtime.hardware_governor().stay_busy_for_test();
-        runtime
-            .execute_query("CREATE TABLE busy (id INTEGER PRIMARY KEY, n INTEGER)")
-            .unwrap();
+        runtime.exec("CREATE TABLE busy (id INTEGER PRIMARY KEY, n INTEGER)");
         for start in (0..ROWS).step_by(500) {
             let values = (start..start + 500)
                 .map(|id| format!("({id}, 0)"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO busy (id, n) VALUES {values}"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO busy (id, n) VALUES {values}"));
         }
         let store = runtime.db().store();
         let manager = store.get_collection("busy").unwrap();
         for statement in 0..STATEMENTS {
             let from = statement * PER_STATEMENT % ROWS;
-            runtime
-                .execute_query(&format!(
-                    "UPDATE busy SET n = n + 1 WHERE id >= {from} AND id < {}",
-                    from + PER_STATEMENT
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "UPDATE busy SET n = n + 1 WHERE id >= {from} AND id < {}",
+                from + PER_STATEMENT
+            ));
             let deadline = Instant::now() + Duration::from_secs(30);
             while manager.count() - ROWS > PER_STATEMENT {
                 assert!(
@@ -463,9 +441,7 @@ mod tests {
             }
         }
         assert!(runtime.hardware_governor().should_shed_background());
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM busy")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS c, SUM(n) AS s FROM busy");
         let record = &result.result.records[0];
         assert_eq!(record.get("c").unwrap().display_string(), ROWS.to_string());
         assert_eq!(
@@ -489,18 +465,14 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE steady (id INTEGER PRIMARY KEY, n INTEGER)")
-            .unwrap();
+        runtime.exec("CREATE TABLE steady (id INTEGER PRIMARY KEY, n INTEGER)");
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 7_232;
         for start in (0..rows).step_by(500) {
             let values = (start..start + 500)
                 .map(|id| format!("({id}, 0)"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO steady (id, n) VALUES {values}"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO steady (id, n) VALUES {values}"));
         }
         runtime.checkpoint().unwrap();
         take_republished_collections();
@@ -510,12 +482,10 @@ mod tests {
         assert_eq!(manager.count(), rows);
         for statement in 0..STATEMENTS {
             let from = statement * PER_STATEMENT % rows;
-            runtime
-                .execute_query(&format!(
-                    "UPDATE steady SET n = n + 1 WHERE id >= {from} AND id < {}",
-                    from + PER_STATEMENT
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "UPDATE steady SET n = n + 1 WHERE id >= {from} AND id < {}",
+                from + PER_STATEMENT
+            ));
             let mut cursor = store.mvcc_reclaim_cursor("steady".into()).unwrap();
             for _ in 0..10_000 {
                 store
@@ -544,9 +514,7 @@ mod tests {
             .filter(|collection| collection.starts_with("steady:"))
             .collect();
         assert!(copied.is_empty(), "a checkpoint copied {copied:?}");
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM steady")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS c, SUM(n) AS s FROM steady");
         let record = &result.result.records[0];
         assert_eq!(record.get("c").unwrap().display_string(), rows.to_string());
         assert_eq!(
@@ -570,27 +538,21 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE burst (id INTEGER PRIMARY KEY, n INTEGER)")
-            .unwrap();
+        runtime.exec("CREATE TABLE burst (id INTEGER PRIMARY KEY, n INTEGER)");
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_232;
         for start in (0..rows).step_by(500) {
             let values = (start..start + 500)
                 .map(|id| format!("({id}, 0)"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO burst (id, n) VALUES {values}"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO burst (id, n) VALUES {values}"));
         }
         runtime.checkpoint().unwrap();
         for from in (0..UPDATED).step_by(1_024) {
-            runtime
-                .execute_query(&format!(
-                    "UPDATE burst SET n = n + 1 WHERE id >= {from} AND id < {}",
-                    from + 1_024
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "UPDATE burst SET n = n + 1 WHERE id >= {from} AND id < {}",
+                from + 1_024
+            ));
         }
         runtime.checkpoint().unwrap();
         take_republished_collections();
@@ -631,9 +593,7 @@ mod tests {
             .filter(|collection| collection.starts_with("burst:"))
             .collect();
         assert!(copied.is_empty(), "a checkpoint copied {copied:?}");
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM burst")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS c, SUM(n) AS s FROM burst");
         let record = &result.result.records[0];
         assert_eq!(record.get("c").unwrap().display_string(), rows.to_string());
         assert_eq!(
@@ -656,18 +616,14 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE loaded (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE loaded (id INTEGER PRIMARY KEY, payload TEXT)");
         let load = |from: usize, to: usize| {
             for start in (from..to).step_by(DELTA_CHECKPOINT_ROWS / 8) {
                 let values = (start..(start + DELTA_CHECKPOINT_ROWS / 8).min(to))
                     .map(|id| format!("({id}, 'payload-{id}')"))
                     .collect::<Vec<_>>()
                     .join(",");
-                runtime
-                    .execute_query(&format!("INSERT INTO loaded (id, payload) VALUES {values}"))
-                    .unwrap();
+                runtime.exec(&format!("INSERT INTO loaded (id, payload) VALUES {values}"));
             }
         };
         let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
@@ -682,9 +638,7 @@ mod tests {
             .filter(|collection| collection.starts_with("loaded:"))
             .collect();
         assert!(copied.is_empty(), "the load copied the table: {copied:?}");
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM loaded")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS n FROM loaded");
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             total.to_string()
@@ -899,8 +853,7 @@ mod tests {
         };
         let count = |runtime: &RedDBRuntime, filter: &str| {
             runtime
-                .execute_query(&format!("SELECT COUNT(*) AS n FROM altered WHERE {filter}"))
-                .unwrap()
+                .exec(&format!("SELECT COUNT(*) AS n FROM altered WHERE {filter}"))
                 .result
                 .records[0]
                 .get("n")
@@ -910,41 +863,26 @@ mod tests {
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
         {
             let runtime = open();
-            runtime
-                .execute_query(
-                    "CREATE TABLE altered (id INTEGER PRIMARY KEY, org TEXT, payload TEXT)",
-                )
-                .unwrap();
-            runtime
-                .execute_query("CREATE INDEX altered_org ON altered (org) USING BTREE")
-                .unwrap();
+            runtime.exec("CREATE TABLE altered (id INTEGER PRIMARY KEY, org TEXT, payload TEXT)");
+            runtime.exec("CREATE INDEX altered_org ON altered (org) USING BTREE");
             for start in (0..rows).step_by(500) {
                 let values = (start..(start + 500).min(rows))
                     .map(|id| format!("({id}, 'org-{}', 'payload-{id}')", id % 50))
                     .collect::<Vec<_>>()
                     .join(",");
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO altered (id, org, payload) VALUES {values}"
-                    ))
-                    .unwrap();
+                runtime.exec(&format!(
+                    "INSERT INTO altered (id, org, payload) VALUES {values}"
+                ));
             }
             runtime.checkpoint().unwrap();
-            runtime
-                .execute_query("ALTER TABLE altered ADD COLUMN extra TEXT")
-                .unwrap();
-            runtime
-                .execute_query("UPDATE altered SET payload = 'before' WHERE id < 10")
-                .unwrap();
+            runtime.exec("ALTER TABLE altered ADD COLUMN extra TEXT");
+            runtime.exec("UPDATE altered SET payload = 'before' WHERE id < 10");
             runtime.checkpoint().unwrap();
         }
         let runtime = open();
         take_republished_collections();
         runtime
-            .execute_query(
-                "UPDATE altered SET payload = 'after', extra = 'x', org = 'moved' WHERE id < 20",
-            )
-            .unwrap();
+            .exec("UPDATE altered SET payload = 'after', extra = 'x', org = 'moved' WHERE id < 20");
         runtime.checkpoint().unwrap();
         let copied: Vec<_> = take_republished_collections()
             .into_iter()
@@ -959,16 +897,12 @@ mod tests {
             count(&runtime, "org = 'org-7'"),
             ((0..rows).filter(|id| id % 50 == 7 && *id >= 20).count()).to_string()
         );
-        runtime
-            .execute_query("UPDATE altered SET org = 'again' WHERE id < 5")
-            .unwrap();
+        runtime.exec("UPDATE altered SET org = 'again' WHERE id < 5");
         runtime.checkpoint().unwrap();
         drop(runtime);
         let runtime = open();
         take_republished_collections();
-        runtime
-            .execute_query("UPDATE altered SET payload = 'later' WHERE id < 3")
-            .unwrap();
+        runtime.exec("UPDATE altered SET payload = 'later' WHERE id < 3");
         runtime.checkpoint().unwrap();
         let copied: Vec<_> = take_republished_collections()
             .into_iter()
@@ -993,19 +927,15 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE trailing (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE trailing (id INTEGER PRIMARY KEY, payload TEXT)");
         let insert = |from: usize, to: usize| {
             let values = (from..to)
                 .map(|id| format!("({id}, 'payload-{id}')"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO trailing (id, payload) VALUES {values}"
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "INSERT INTO trailing (id, payload) VALUES {values}"
+            ));
         };
         let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
         for start in (0..large).step_by(500) {
@@ -1014,11 +944,9 @@ mod tests {
         runtime.checkpoint().unwrap();
         take_republished_collections();
         let statement = CHECKPOINT_MUTATIONS_MAX * 3 / 8;
-        runtime
-            .execute_query(&format!(
-                "UPDATE trailing SET payload = 'changed' WHERE id < {statement}"
-            ))
-            .unwrap();
+        runtime.exec(&format!(
+            "UPDATE trailing SET payload = 'changed' WHERE id < {statement}"
+        ));
         runtime.checkpoint().unwrap();
         let copied: Vec<_> = take_republished_collections()
             .into_iter()
@@ -1028,9 +956,7 @@ mod tests {
             copied.is_empty(),
             "the statement copied the table: {copied:?}"
         );
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM trailing WHERE payload = 'changed'")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS n FROM trailing WHERE payload = 'changed'");
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             statement.to_string()
@@ -1051,28 +977,22 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE held (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE held (id INTEGER PRIMARY KEY, payload TEXT)");
         let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
         for start in (0..large).step_by(500) {
             let values = (start..(start + 500).min(large))
                 .map(|id| format!("({id}, 'payload-{id}')"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO held (id, payload) VALUES {values}"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO held (id, payload) VALUES {values}"));
         }
         runtime.checkpoint().unwrap();
         let rows = CHECKPOINT_MUTATIONS_MAX / 2 + 256;
         let outgrow = |payload: &str| {
             take_republished_collections();
-            runtime
-                .execute_query(&format!(
-                    "UPDATE held SET payload = '{payload}' WHERE id < {rows}"
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "UPDATE held SET payload = '{payload}' WHERE id < {rows}"
+            ));
         };
         let copies = || -> Vec<String> {
             take_republished_collections()
@@ -1095,9 +1015,7 @@ mod tests {
             copies(),
             ["held: the mutation journal no longer reaches the previous checkpoint"]
         );
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM held WHERE payload = 'second'")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS n FROM held WHERE payload = 'second'");
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             rows.to_string()
@@ -1117,18 +1035,14 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE fresh (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE fresh (id INTEGER PRIMARY KEY, payload TEXT)");
         let load = |from: usize, to: usize| {
             for start in (from..to).step_by(500) {
                 let values = (start..(start + 500).min(to))
                     .map(|id| format!("({id}, 'payload-{id}')"))
                     .collect::<Vec<_>>()
                     .join(",");
-                runtime
-                    .execute_query(&format!("INSERT INTO fresh (id, payload) VALUES {values}"))
-                    .unwrap();
+                runtime.exec(&format!("INSERT INTO fresh (id, payload) VALUES {values}"));
             }
         };
         let on_disk = || {
@@ -1157,9 +1071,7 @@ mod tests {
             .filter(|collection| collection.starts_with("fresh:"))
             .collect();
         assert!(copied.is_empty(), "the load copied the table: {copied:?}");
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM fresh")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS n FROM fresh");
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             (2 * large).to_string()
@@ -1177,18 +1089,14 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE swept (id INTEGER PRIMARY KEY, grp INTEGER)")
-            .unwrap();
+        runtime.exec("CREATE TABLE swept (id INTEGER PRIMARY KEY, grp INTEGER)");
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 2_000;
         for start in (0..rows).step_by(500) {
             let values = (start..(start + 500).min(rows))
                 .map(|id| format!("({id}, 0)"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO swept (id, grp) VALUES {values}"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO swept (id, grp) VALUES {values}"));
         }
         runtime.checkpoint().unwrap();
         let checkpoints = || {
@@ -1200,8 +1108,7 @@ mod tests {
         };
         let before = checkpoints();
         let changed = runtime
-            .execute_query("UPDATE swept SET grp = 1 WHERE id < 12000")
-            .unwrap()
+            .exec("UPDATE swept SET grp = 1 WHERE id < 12000")
             .affected_rows;
         assert_eq!(changed, 12_000);
         assert_eq!(
@@ -1209,9 +1116,7 @@ mod tests {
             0,
             "the statement took checkpoints between its own chunks"
         );
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM swept WHERE grp = 1")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS n FROM swept WHERE grp = 1");
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             "12000"
@@ -1231,20 +1136,16 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE scanned (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE scanned (id INTEGER PRIMARY KEY, payload TEXT)");
         let load = |from: usize, to: usize| {
             for start in (from..to).step_by(500) {
                 let values = (start..(start + 500).min(to))
                     .map(|id| format!("({id}, 'payload-{id}')"))
                     .collect::<Vec<_>>()
                     .join(",");
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO scanned (id, payload) VALUES {values}"
-                    ))
-                    .unwrap();
+                runtime.exec(&format!(
+                    "INSERT INTO scanned (id, payload) VALUES {values}"
+                ));
             }
         };
         let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
@@ -1290,9 +1191,7 @@ mod tests {
             "no checkpoint once the scan ended"
         );
         assert_eq!(copies(), Vec::<String>::new());
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM scanned")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS n FROM scanned");
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             (more + 500).to_string()
@@ -1312,18 +1211,14 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)")
-            .unwrap();
+        runtime.exec("CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)");
         let rows = 2 * MAINTENANCE_PACED_FROM_ROWS as usize + 500;
         for start in (0..rows).step_by(500) {
             let values = (start..(start + 500).min(rows))
                 .map(|id| format!("({id}, 0)"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO wide (id, grp) VALUES {values}"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO wide (id, grp) VALUES {values}"));
         }
         runtime.checkpoint().unwrap();
         take_republished_collections();
@@ -1336,8 +1231,7 @@ mod tests {
         };
         let before = checkpoints();
         let changed = runtime
-            .execute_query("UPDATE wide SET grp = 1 WHERE id < 7000")
-            .unwrap()
+            .exec("UPDATE wide SET grp = 1 WHERE id < 7000")
             .affected_rows;
         assert_eq!(changed, 7_000);
         assert!(
@@ -1353,9 +1247,7 @@ mod tests {
             copied.is_empty(),
             "the statement copied the table: {copied:?}"
         );
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM wide WHERE grp = 1")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS n FROM wide WHERE grp = 1");
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             "7000"
@@ -1366,37 +1258,27 @@ mod tests {
     fn a_commit_walks_no_collection_it_wrote() {
         use crate::runtime::mvcc::set_current_connection_id;
         use crate::runtime::mvcc_lifecycle::COMMIT_CONFLICT_WALKS;
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
         for table in ["ledger", "audit"] {
-            runtime
-                .execute_query(&format!(
-                    "CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER)"
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER)"
+            ));
             let values = (0..600)
                 .map(|id| format!("({id}, 0)"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO {table} (id, grp) VALUES {values}"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO {table} (id, grp) VALUES {values}"));
         }
         let walks = || COMMIT_CONFLICT_WALKS.with(|walks| walks.get());
         let count = |query: &str| {
-            let result = runtime.execute_query(query).unwrap();
+            let result = runtime.exec(query);
             result.result.records[0].get("n").unwrap().display_string()
         };
         set_current_connection_id(41);
-        runtime.execute_query("BEGIN").unwrap();
-        runtime
-            .execute_query("UPDATE ledger SET grp = 1 WHERE id < 300")
-            .unwrap();
-        runtime
-            .execute_query("DELETE FROM ledger WHERE id >= 500")
-            .unwrap();
-        runtime
-            .execute_query("UPDATE audit SET grp = 1 WHERE id < 100")
-            .unwrap();
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE ledger SET grp = 1 WHERE id < 300");
+        runtime.exec("DELETE FROM ledger WHERE id >= 500");
+        runtime.exec("UPDATE audit SET grp = 1 WHERE id < 100");
         set_current_connection_id(42);
         for change in [
             "UPDATE ledger SET grp = 0 WHERE id = 400",
@@ -1404,12 +1286,12 @@ mod tests {
             "DELETE FROM ledger WHERE id = 499",
             "INSERT INTO ledger (id, grp) VALUES (600, 0)",
         ] {
-            runtime.execute_query(change).unwrap();
+            runtime.exec(change);
         }
         runtime.snapshot_manager().index_built("audit");
         set_current_connection_id(41);
         let before = walks();
-        runtime.execute_query("COMMIT").unwrap();
+        runtime.exec("COMMIT");
         assert_eq!(walks() - before, 0, "the COMMIT walked a table");
         set_current_connection_id(42);
         assert_eq!(
@@ -1422,15 +1304,13 @@ mod tests {
             "100"
         );
         set_current_connection_id(43);
-        runtime.execute_query("BEGIN").unwrap();
-        runtime
-            .execute_query("UPDATE ledger SET grp = 7 WHERE id = 10")
-            .unwrap();
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE ledger SET grp = 7 WHERE id = 10");
         set_current_connection_id(44);
-        runtime.execute_query("BEGIN").unwrap();
+        runtime.exec("BEGIN");
         let second = runtime.execute_query("UPDATE ledger SET grp = 8 WHERE id = 10");
         set_current_connection_id(43);
-        runtime.execute_query("COMMIT").unwrap();
+        runtime.exec("COMMIT");
         set_current_connection_id(44);
         let lost = match second {
             Err(error) => Some(error.to_string()),
@@ -1677,7 +1557,7 @@ mod tests {
             "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER, tag TEXT)",
             "CREATE INDEX wide_grp ON wide (grp)",
         ] {
-            runtime.execute_query(query).unwrap();
+            runtime.exec(query);
         }
         let rows = 4_000;
         for start in (0..rows).step_by(500) {
@@ -1685,9 +1565,7 @@ mod tests {
                 .map(|id| format!("({id}, {}, 't{}')", id % 5, id % 3))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO wide (id, grp, tag) VALUES {values}"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO wide (id, grp, tag) VALUES {values}"));
         }
         runtime.checkpoint().unwrap();
         take_republished_collections();
@@ -1705,8 +1583,7 @@ mod tests {
                 other => panic!("{phase}: expected an integer, got {other:?}"),
             };
             let walked = runtime
-                .execute_query("SELECT id, grp FROM wide")
-                .unwrap()
+                .exec("SELECT id, grp FROM wide")
                 .result
                 .records
                 .iter()
@@ -1715,8 +1592,7 @@ mod tests {
             assert_eq!(&walked, model, "{phase}: the rows");
             for grp in [0, 1, 2, 3, 4, 7, 9] {
                 let mut indexed = runtime
-                    .execute_query(&format!("SELECT id FROM wide WHERE grp = {grp}"))
-                    .unwrap()
+                    .exec(&format!("SELECT id FROM wide WHERE grp = {grp}"))
                     .result
                     .records
                     .iter()
@@ -1735,8 +1611,7 @@ mod tests {
             }
             for id in [5, 105, 205, 305, 405] {
                 let found = runtime
-                    .execute_query(&format!("SELECT grp FROM wide WHERE id = {id}"))
-                    .unwrap()
+                    .exec(&format!("SELECT grp FROM wide WHERE id = {id}"))
                     .result
                     .records
                     .first()
@@ -1745,17 +1620,11 @@ mod tests {
             }
         };
         set_current_connection_id(51);
-        runtime.execute_query("BEGIN").unwrap();
-        runtime
-            .execute_query("UPDATE wide SET grp = 7 WHERE id < 50")
-            .unwrap();
-        runtime
-            .execute_query("DELETE FROM wide WHERE id >= 100 AND id < 110")
-            .unwrap();
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE wide SET grp = 7 WHERE id < 50");
+        runtime.exec("DELETE FROM wide WHERE id >= 100 AND id < 110");
         set_current_connection_id(52);
-        runtime
-            .execute_query("UPDATE wide SET grp = 3 WHERE id >= 200 AND id < 220")
-            .unwrap();
+        runtime.exec("UPDATE wide SET grp = 3 WHERE id >= 200 AND id < 220");
         for id in 200..220 {
             model.insert(id, 3);
         }
@@ -1766,9 +1635,7 @@ mod tests {
             "first checkpoint beside the transaction"
         );
         check(&runtime, &model, "transaction open");
-        runtime
-            .execute_query("UPDATE wide SET grp = 4 WHERE id = 300")
-            .unwrap();
+        runtime.exec("UPDATE wide SET grp = 4 WHERE id = 300");
         model.insert(300, 4);
         runtime.checkpoint().unwrap();
         assert_eq!(
@@ -1779,7 +1646,7 @@ mod tests {
         check(&runtime, &model, "transaction still open");
 
         set_current_connection_id(51);
-        runtime.execute_query("COMMIT").unwrap();
+        runtime.exec("COMMIT");
         for id in 0..50 {
             model.insert(id, 7);
         }
@@ -1796,13 +1663,9 @@ mod tests {
         );
         check(&runtime, &model, "committed");
         set_current_connection_id(53);
-        runtime.execute_query("BEGIN").unwrap();
-        runtime
-            .execute_query("UPDATE wide SET grp = 9 WHERE id >= 400 AND id < 440")
-            .unwrap();
-        runtime
-            .execute_query("DELETE FROM wide WHERE id >= 500 AND id < 505")
-            .unwrap();
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE wide SET grp = 9 WHERE id >= 400 AND id < 440");
+        runtime.exec("DELETE FROM wide WHERE id >= 500 AND id < 505");
         set_current_connection_id(52);
         runtime.checkpoint().unwrap();
         assert_eq!(
@@ -1811,7 +1674,7 @@ mod tests {
             "checkpoint beside the second transaction"
         );
         set_current_connection_id(53);
-        runtime.execute_query("ROLLBACK").unwrap();
+        runtime.exec("ROLLBACK");
         set_current_connection_id(52);
         runtime.checkpoint().unwrap();
         assert_eq!(
@@ -1838,16 +1701,14 @@ mod tests {
             "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)",
             "CREATE INDEX wide_grp ON wide (grp)",
         ] {
-            runtime.execute_query(query).unwrap();
+            runtime.exec(query);
         }
         for start in (0..6_000).step_by(500) {
             let values = (start..start + 500)
                 .map(|id| format!("({id}, {})", id % 5))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO wide (id, grp) VALUES {values}"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO wide (id, grp) VALUES {values}"));
         }
         runtime
     }
@@ -1858,8 +1719,7 @@ mod tests {
         id: i64,
     ) -> (usize, usize, Option<String>) {
         let walked = runtime
-            .execute_query("SELECT id, grp FROM wide")
-            .unwrap()
+            .exec("SELECT id, grp FROM wide")
             .result
             .records
             .iter()
@@ -1868,14 +1728,12 @@ mod tests {
             })
             .count();
         let indexed = runtime
-            .execute_query(&format!("SELECT id FROM wide WHERE grp = {grp}"))
-            .unwrap()
+            .exec(&format!("SELECT id FROM wide WHERE grp = {grp}"))
             .result
             .records
             .len();
         let by_key = runtime
-            .execute_query(&format!("SELECT grp FROM wide WHERE id = {id}"))
-            .unwrap()
+            .exec(&format!("SELECT grp FROM wide WHERE id = {id}"))
             .result
             .records
             .first()
@@ -1889,18 +1747,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let runtime = deferral_runtime(&directory);
         set_current_connection_id(81);
-        runtime.execute_query("BEGIN").unwrap();
-        runtime
-            .execute_query("UPDATE wide SET grp = 7 WHERE id < 400")
-            .unwrap();
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE wide SET grp = 7 WHERE id < 400");
         set_current_connection_id(82);
         runtime.checkpoint().unwrap();
-        runtime
-            .execute_query("UPDATE wide SET grp = 3 WHERE id = 5000")
-            .unwrap();
+        runtime.exec("UPDATE wide SET grp = 3 WHERE id = 5000");
         runtime.checkpoint().unwrap();
         set_current_connection_id(81);
-        runtime.execute_query("COMMIT").unwrap();
+        runtime.exec("COMMIT");
         set_current_connection_id(82);
         assert_eq!(
             groups_by_walk_index_and_key(&runtime, 7, 10),
@@ -1937,8 +1791,7 @@ mod tests {
         };
         let count = |runtime: &RedDBRuntime| {
             runtime
-                .execute_query("SELECT COUNT(*) AS n FROM torn")
-                .expect("count")
+                .exec("SELECT COUNT(*) AS n FROM torn")
                 .result
                 .records[0]
                 .get("n")
@@ -1953,30 +1806,20 @@ mod tests {
         };
         if let Some(path) = std::env::var_os(CHILD_PATH) {
             let runtime = open(std::path::Path::new(&path));
-            runtime
-                .execute_query("CREATE TABLE torn (id INTEGER PRIMARY KEY, v TEXT)")
-                .unwrap();
-            runtime
-                .execute_query("CREATE INDEX torn_v ON torn (v) USING BTREE")
-                .unwrap();
+            runtime.exec("CREATE TABLE torn (id INTEGER PRIMARY KEY, v TEXT)");
+            runtime.exec("CREATE INDEX torn_v ON torn (v) USING BTREE");
             for chunk in 0..4 {
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO torn (id, v) VALUES {}",
-                        rows(chunk * 500, chunk * 500 + 500)
-                    ))
-                    .unwrap();
+                runtime.exec(&format!(
+                    "INSERT INTO torn (id, v) VALUES {}",
+                    rows(chunk * 500, chunk * 500 + 500)
+                ));
             }
             runtime.checkpoint().unwrap();
-            runtime
-                .execute_query("UPDATE torn SET v = 'changed' WHERE id % 7 = 0")
-                .unwrap();
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO torn (id, v) VALUES {}",
-                    rows(2000, 2050)
-                ))
-                .unwrap();
+            runtime.exec("UPDATE torn SET v = 'changed' WHERE id % 7 = 0");
+            runtime.exec(&format!(
+                "INSERT INTO torn (id, v) VALUES {}",
+                rows(2000, 2050)
+            ));
             let bytes = std::env::var(CHILD_BYTES).unwrap().parse().unwrap();
             runtime.db().store().test_fail_wal_flush_after(bytes);
             let outcome = runtime.checkpoint();
@@ -2035,8 +1878,7 @@ mod tests {
             });
             assert_eq!(count(&recovered), "2050", "torn after {bytes} bytes");
             let changed = recovered
-                .execute_query("SELECT COUNT(*) AS n FROM torn WHERE v = 'changed'")
-                .unwrap()
+                .exec("SELECT COUNT(*) AS n FROM torn WHERE v = 'changed'")
                 .result
                 .records[0]
                 .get("n")
@@ -2067,20 +1909,16 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE awaited (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE awaited (id INTEGER PRIMARY KEY, payload TEXT)");
         let load = |from: usize, to: usize| {
             for start in (from..to).step_by(500) {
                 let values = (start..(start + 500).min(to))
                     .map(|id| format!("({id}, 'payload-{id}')"))
                     .collect::<Vec<_>>()
                     .join(",");
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO awaited (id, payload) VALUES {values}"
-                    ))
-                    .unwrap();
+                runtime.exec(&format!(
+                    "INSERT INTO awaited (id, payload) VALUES {values}"
+                ));
             }
         };
         let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
@@ -2118,9 +1956,7 @@ mod tests {
             copied.is_empty(),
             "the checkpoint copied the table: {copied:?}"
         );
-        let result = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM awaited")
-            .unwrap();
+        let result = runtime.exec("SELECT COUNT(*) AS n FROM awaited");
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             (large + 500).to_string()
@@ -2149,17 +1985,14 @@ mod tests {
                     .map(|id| format!("({id}, 'payload-{id}')"))
                     .collect::<Vec<_>>()
                     .join(",");
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO crashed (id, payload) VALUES {values}"
-                    ))
-                    .unwrap();
+                runtime.exec(&format!(
+                    "INSERT INTO crashed (id, payload) VALUES {values}"
+                ));
             }
         };
         let count = |runtime: &RedDBRuntime| {
             runtime
-                .execute_query("SELECT COUNT(*) AS n FROM crashed")
-                .unwrap()
+                .exec("SELECT COUNT(*) AS n FROM crashed")
                 .result
                 .records[0]
                 .get("n")
@@ -2176,9 +2009,7 @@ mod tests {
             let path = directory.path().join("crashed.rdb");
             {
                 let runtime = open(&path);
-                runtime
-                    .execute_query("CREATE TABLE crashed (id INTEGER PRIMARY KEY, payload TEXT)")
-                    .unwrap();
+                runtime.exec("CREATE TABLE crashed (id INTEGER PRIMARY KEY, payload TEXT)");
                 insert(&runtime, 0, 6_000);
                 runtime.checkpoint().unwrap();
             }
@@ -2233,9 +2064,7 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE churn_rows (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE churn_rows (id INTEGER PRIMARY KEY, payload TEXT)");
         let payload = |generation: usize, id: usize| {
             let mut state = (generation * 32 + id) as u64 + 1;
             let bytes = [180, 4 * 1024, 64 * 1024][id % 3];
@@ -2258,23 +2087,19 @@ mod tests {
         let mut peak_after_warmup = 0;
         for generation in 0..120 {
             for start in (0..32).step_by(8) {
-                runtime
-                    .execute_query(&format!(
-                        "DELETE FROM churn_rows WHERE id >= {start} AND id < {}",
-                        start + 8,
-                    ))
-                    .unwrap();
+                runtime.exec(&format!(
+                    "DELETE FROM churn_rows WHERE id >= {start} AND id < {}",
+                    start + 8,
+                ));
             }
             for start in (0..32).step_by(8) {
                 let values = (start..start + 8)
                     .map(|id| format!("({id}, '{}')", payload(generation, id)))
                     .collect::<Vec<_>>()
                     .join(",");
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO churn_rows (id, payload) VALUES {values}"
-                    ))
-                    .unwrap();
+                runtime.exec(&format!(
+                    "INSERT INTO churn_rows (id, payload) VALUES {values}"
+                ));
             }
             runtime.checkpoint().unwrap();
             let store = runtime.db().store();
@@ -2307,9 +2132,7 @@ mod tests {
             );
             drop(cursor);
             runtime.checkpoint().unwrap();
-            let result = runtime
-                .execute_query("SELECT COUNT(*) AS n FROM churn_rows")
-                .unwrap();
+            let result = runtime.exec("SELECT COUNT(*) AS n FROM churn_rows");
             assert_eq!(
                 result.result.records[0].get("n").unwrap().display_string(),
                 "32"
@@ -2342,9 +2165,7 @@ mod tests {
         )
         .unwrap();
         for id in 0..32 {
-            let result = runtime
-                .execute_query(&format!("SELECT payload FROM churn_rows WHERE id = {id}"))
-                .unwrap();
+            let result = runtime.exec(&format!("SELECT payload FROM churn_rows WHERE id = {id}"));
             assert_eq!(result.result.records.len(), 1);
             assert_eq!(
                 result.result.records[0].get("payload"),
@@ -2369,20 +2190,12 @@ mod tests {
             runtime
         };
         let mut runtime = open();
-        runtime
-            .execute_query(
-                "CREATE MIGRATION heartbeats_v1 AS CREATE TABLE heartbeats \
+        runtime.exec(
+            "CREATE MIGRATION heartbeats_v1 AS CREATE TABLE heartbeats \
                  (id TEXT PRIMARY KEY, observed_at INTEGER, owner TEXT)",
-            )
-            .unwrap();
-        runtime
-            .execute_query("APPLY MIGRATION heartbeats_v1")
-            .unwrap();
-        runtime
-            .execute_query(
-                "INSERT INTO heartbeats (id, observed_at, owner) VALUES ('node-a', 0, 'w0')",
-            )
-            .unwrap();
+        );
+        runtime.exec("APPLY MIGRATION heartbeats_v1");
+        runtime.exec("INSERT INTO heartbeats (id, observed_at, owner) VALUES ('node-a', 0, 'w0')");
         let physical = |runtime: &RedDBRuntime| {
             runtime
                 .db()
@@ -2392,9 +2205,8 @@ mod tests {
                 .count()
         };
         let reported_entities = |runtime: &RedDBRuntime| {
-            let result = runtime
-                .execute_query("SELECT entities FROM red.collections WHERE name = 'heartbeats'")
-                .unwrap();
+            let result =
+                runtime.exec("SELECT entities FROM red.collections WHERE name = 'heartbeats'");
             result.result.records[0]
                 .get("entities")
                 .unwrap()
@@ -2438,9 +2250,7 @@ mod tests {
         }
         runtime.checkpoint().unwrap();
         collect(&runtime);
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM heartbeats")
-            .unwrap();
+        let count = runtime.exec("SELECT COUNT(*) AS n FROM heartbeats");
         assert_eq!(
             count.result.records[0].get("n").unwrap().display_string(),
             "1"
@@ -2465,19 +2275,13 @@ mod tests {
             point.result.records[0].get("observed_at"),
             Some(&Value::Integer(UPDATES as i64))
         );
-        let scan = runtime
-            .execute_query("SELECT id, observed_at FROM heartbeats")
-            .unwrap();
+        let scan = runtime.exec("SELECT id, observed_at FROM heartbeats");
         assert_eq!(scan.result.records.len(), 1, "full scan");
         drop(runtime);
         let runtime = open();
-        let point = runtime
-            .execute_query("SELECT id, observed_at FROM heartbeats WHERE id = 'node-a'")
-            .unwrap();
+        let point = runtime.exec("SELECT id, observed_at FROM heartbeats WHERE id = 'node-a'");
         assert_eq!(point.result.records.len(), 1, "PK lookup after reopen");
-        let scan = runtime
-            .execute_query("SELECT id, observed_at FROM heartbeats")
-            .unwrap();
+        let scan = runtime.exec("SELECT id, observed_at FROM heartbeats");
         assert_eq!(scan.result.records.len(), 1, "full scan after reopen");
     }
 
@@ -2523,22 +2327,18 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query(
-                "CREATE MIGRATION windows_v1 AS CREATE TABLE windows \
+        runtime.exec(
+            "CREATE MIGRATION windows_v1 AS CREATE TABLE windows \
                  (id TEXT PRIMARY KEY, observed_at INTEGER)",
-            )
-            .unwrap();
-        runtime.execute_query("APPLY MIGRATION windows_v1").unwrap();
+        );
+        runtime.exec("APPLY MIGRATION windows_v1");
         let values = (0..LIVE_ROWS)
             .map(|key| format!("('k{key}', 0)"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO windows (id, observed_at) VALUES {values}"
-            ))
-            .unwrap();
+        runtime.exec(&format!(
+            "INSERT INTO windows (id, observed_at) VALUES {values}"
+        ));
         runtime.checkpoint().unwrap();
         let collect = |runtime: &RedDBRuntime| {
             for _ in 0..16 {
@@ -2610,9 +2410,7 @@ mod tests {
             gets.load(Ordering::Relaxed)
         );
         manager.install_backing(source, root, store.format_version(), 1024 * 1024, count);
-        let explain = runtime
-            .execute_query("EXPLAIN SELECT observed_at FROM windows WHERE id = 'k0'")
-            .unwrap();
+        let explain = runtime.exec("EXPLAIN SELECT observed_at FROM windows WHERE id = 'k0'");
         let seek = explain
             .result
             .records
@@ -2644,17 +2442,13 @@ mod tests {
         .unwrap();
         drop(runtime.background_tasks.take());
         for table in ["plain", "tracked"] {
-            runtime
-                .execute_query(&format!(
-                    "CREATE TABLE {table} (id TEXT PRIMARY KEY, v INTEGER)"
-                ))
-                .unwrap();
+            runtime.exec(&format!(
+                "CREATE TABLE {table} (id TEXT PRIMARY KEY, v INTEGER)"
+            ));
         }
         runtime.vcs_set_versioned("tracked", true).unwrap();
         for table in ["plain", "tracked"] {
-            runtime
-                .execute_query(&format!("INSERT INTO {table} (id, v) VALUES ('a', 1)"))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO {table} (id, v) VALUES ('a', 1)"));
         }
         let commit = runtime
             .vcs_commit(CreateCommitInput {
@@ -2671,9 +2465,7 @@ mod tests {
             .unwrap();
         let (_, reader) = runtime.snapshot_manager().fresh_retained_snapshot();
         for table in ["plain", "tracked"] {
-            runtime
-                .execute_query(&format!("UPDATE {table} SET v = 2 WHERE id = 'a'"))
-                .unwrap();
+            runtime.exec(&format!("UPDATE {table} SET v = 2 WHERE id = 'a'"));
         }
         let physical = |table: &str| runtime.db().store().get_collection(table).unwrap().count();
         let collect = || {
@@ -2692,20 +2484,16 @@ mod tests {
             "no AS OF read can address this history"
         );
         assert_eq!(physical("tracked"), 2, "the commit still reads its version");
-        let historical = runtime
-            .execute_query(&format!(
-                "SELECT v FROM tracked AS OF COMMIT '{}' WHERE id = 'a'",
-                commit.hash
-            ))
-            .unwrap();
+        let historical = runtime.exec(&format!(
+            "SELECT v FROM tracked AS OF COMMIT '{}' WHERE id = 'a'",
+            commit.hash
+        ));
         assert_eq!(historical.result.records.len(), 1);
         assert_eq!(
             historical.result.records[0].get("v"),
             Some(&Value::Integer(1))
         );
-        let current = runtime
-            .execute_query("SELECT v FROM plain WHERE id = 'a'")
-            .unwrap();
+        let current = runtime.exec("SELECT v FROM plain WHERE id = 'a'");
         assert_eq!(current.result.records.len(), 1);
         assert_eq!(current.result.records[0].get("v"), Some(&Value::Integer(2)));
     }
@@ -2720,16 +2508,10 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE cold_history (id INTEGER)")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO cold_history (id) VALUES (1)")
-            .unwrap();
+        runtime.exec("CREATE TABLE cold_history (id INTEGER)");
+        runtime.exec("INSERT INTO cold_history (id) VALUES (1)");
         let (_, retention) = runtime.snapshot_manager().fresh_retained_snapshot();
-        runtime
-            .execute_query("DELETE FROM cold_history WHERE id = 1")
-            .unwrap();
+        runtime.exec("DELETE FROM cold_history WHERE id = 1");
         runtime.checkpoint().unwrap();
         let store = runtime.db().store();
         let manager = store.get_collection("cold_history").unwrap();
@@ -2800,12 +2582,8 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE live_rows (id INTEGER, payload TEXT)")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO live_rows (id, payload) VALUES (1, 'retained')")
-            .unwrap();
+        runtime.exec("CREATE TABLE live_rows (id INTEGER, payload TEXT)");
+        runtime.exec("INSERT INTO live_rows (id, payload) VALUES (1, 'retained')");
         runtime.checkpoint().unwrap();
         let store = runtime.db().store();
         assert_eq!(
@@ -2885,14 +2663,8 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE append_rows (id INTEGER, payload TEXT)")
-            .unwrap();
-        runtime
-            .execute_query(
-                "INSERT INTO append_rows (id, payload) VALUES (1, 'old one'), (2, 'old two')",
-            )
-            .unwrap();
+        runtime.exec("CREATE TABLE append_rows (id INTEGER, payload TEXT)");
+        runtime.exec("INSERT INTO append_rows (id, payload) VALUES (1, 'old one'), (2, 'old two')");
         runtime.checkpoint().unwrap();
         let store = runtime.db().store();
         let manager = store.get_collection("append_rows").unwrap();
@@ -2927,9 +2699,7 @@ mod tests {
             !cursor.finished(),
             "maintenance is deliberately paused mid-inventory"
         );
-        runtime
-            .execute_query("INSERT INTO append_rows (id, payload) VALUES (3, 'new')")
-            .unwrap();
+        runtime.exec("INSERT INTO append_rows (id, payload) VALUES (3, 'new')");
         runtime.checkpoint().unwrap();
         assert_eq!(
             scans.load(Ordering::Relaxed),
@@ -2967,15 +2737,11 @@ mod tests {
         )
         .expect("bounded runtime");
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE pressure_history (id INTEGER)")
-            .expect("table");
+        runtime.exec("CREATE TABLE pressure_history (id INTEGER)");
         runtime
             .vcs_set_versioned("pressure_history", false)
             .expect("no VCS history");
-        runtime
-            .execute_query("INSERT INTO pressure_history (id) VALUES (1)")
-            .expect("seed row");
+        runtime.exec("INSERT INTO pressure_history (id) VALUES (1)");
         runtime
     }
 
@@ -2998,9 +2764,7 @@ mod tests {
     fn foreground_history_reclamation_waits_for_a_retained_reader() {
         let runtime = fixture();
         let (_snapshot, retention) = runtime.snapshot_manager().fresh_retained_snapshot();
-        runtime
-            .execute_query("DELETE FROM pressure_history WHERE id = 1")
-            .expect("delete");
+        runtime.exec("DELETE FROM pressure_history WHERE id = 1");
         collect(&runtime);
         assert_eq!(
             physical_count(&runtime),
@@ -3028,9 +2792,7 @@ mod tests {
             }
         }
         let runtime = fixture();
-        runtime
-            .execute_query("DELETE FROM pressure_history WHERE id = 1")
-            .expect("delete");
+        runtime.exec("DELETE FROM pressure_history WHERE id = 1");
         UnifiedStore::begin_deferred_store_wal_capture();
         let guard = CaptureGuard;
         for _ in 0..64 {
@@ -3050,12 +2812,8 @@ mod tests {
     #[test]
     fn foreground_history_reclamation_respects_autovacuum_disable() {
         let runtime = fixture();
-        runtime
-            .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-            .expect("disable automatic GC");
-        runtime
-            .execute_query("DELETE FROM pressure_history WHERE id = 1")
-            .expect("delete");
+        runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+        runtime.exec("DELETE FROM pressure_history WHERE id = 1");
         for _ in 0..64 {
             assert!(!runtime.try_reclaim_history_tick());
         }
@@ -3085,17 +2843,15 @@ mod tests {
                 let mut runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
                 drop(runtime.background_tasks.take());
                 runtime
-                    .execute_query(
+                    .exec(
                         "CREATE TABLE kpi_registers (reg_id INTEGER PRIMARY KEY, val BIGINT, note TEXT)",
-                    )
-                    .expect("create kpi_registers");
+                    );
 
                 for reg in 1..=12i64 {
                     runtime
-                        .execute_query(&format!(
+                        .exec(&format!(
                             "INSERT INTO kpi_registers (reg_id, val, note) VALUES ({reg}, 0, 'init')"
-                        ))
-                        .expect("seed register");
+                        ));
                 }
                 let store = runtime.db().store();
                 {
@@ -3129,12 +2885,11 @@ mod tests {
                 for round in 1..=100i64 {
                     for reg in 1..=12i64 {
                         runtime
-                            .execute_query(&format!(
+                            .exec(&format!(
                                 "INSERT INTO kpi_registers (reg_id, val, note) \
                                  VALUES ({reg}, 1, 'r{round}') \
                                  ON CONFLICT (reg_id) DO UPDATE SET val = val + 1, note = EXCLUDED.note"
-                            ))
-                            .expect("upsert register");
+                            ));
                     }
                     let _pub = store.vault_publication_lock.lock();
                     let capture = StoreWalCaptureGuard::begin(None);
@@ -3166,12 +2921,11 @@ mod tests {
                 let _ = pinned_snap;
                 for reg in 1..=12i64 {
                     runtime
-                        .execute_query(&format!(
+                        .exec(&format!(
                             "INSERT INTO kpi_registers (reg_id, val, note) \
                              VALUES ({reg}, 1, 'pinned') \
                              ON CONFLICT (reg_id) DO UPDATE SET val = val + 1, note = EXCLUDED.note"
-                        ))
-                        .expect("upsert while snapshot pinned");
+                        ));
                 }
                 for _ in 0..8 {
                     runtime.try_reclaim_history_burst();
@@ -3213,8 +2967,7 @@ mod tests {
                 let mut reopened = RedDBRuntime::with_options(options).expect("reopen");
                 drop(reopened.background_tasks.take());
                 let res = reopened
-                    .execute_query("SELECT COUNT(*) AS cnt, SUM(val) AS total FROM kpi_registers")
-                    .expect("select reopened");
+                    .exec("SELECT COUNT(*) AS cnt, SUM(val) AS total FROM kpi_registers");
                 assert_eq!(res.result.records.len(), 1);
                 let row = &res.result.records[0];
                 let cnt = row.get("cnt").expect("cnt");
@@ -3261,16 +3014,14 @@ mod tests {
                 let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
                 drop(runtime.background_tasks.take());
                 runtime
-                    .execute_query(
+                    .exec(
                         "CREATE TABLE kpi_hot (reg_id INTEGER PRIMARY KEY, val BIGINT)",
-                    )
-                    .expect("create kpi_hot");
+                    );
                 for reg in 1..=8i64 {
                     runtime
-                        .execute_query(&format!(
+                        .exec(&format!(
                             "INSERT INTO kpi_hot (reg_id, val) VALUES ({reg}, 0)"
-                        ))
-                        .expect("seed");
+                        ));
                 }
                 runtime.checkpoint().expect("baseline checkpoint");
                 let _ = take_republished_collections();
@@ -3287,11 +3038,10 @@ mod tests {
                             .spawn(move || {
                                 for step in 0..40usize {
                                     let reg = ((worker * 2 + (step % 2)) % 8) + 1;
-                                    rt.execute_query(&format!(
+                                    rt.exec(&format!(
                                         "INSERT INTO kpi_hot (reg_id, val) VALUES ({reg}, 1) \
                                          ON CONFLICT (reg_id) DO UPDATE SET val = val + 1"
-                                    ))
-                                    .expect("concurrent upsert");
+                                    ));
                                 }
                             })
                             .expect("spawn writer"),

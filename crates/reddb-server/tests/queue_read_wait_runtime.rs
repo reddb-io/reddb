@@ -1,10 +1,13 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use reddb_server::RedDBRuntime;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -20,9 +23,7 @@ fn wait_returns_immediately_when_message_already_present() {
     exec(&rt, "QUEUE PUSH qwait_imm 'ready'");
 
     let started = Instant::now();
-    let read = rt
-        .execute_query("QUEUE READ qwait_imm GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qwait_imm GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     let elapsed = started.elapsed();
 
     assert_eq!(
@@ -43,9 +44,7 @@ fn wait_returns_empty_after_budget_when_queue_stays_empty() {
     exec(&rt, "QUEUE GROUP CREATE qwait_empty workers");
 
     let started = Instant::now();
-    let read = rt
-        .execute_query("QUEUE READ qwait_empty GROUP workers CONSUMER c1 COUNT 1 WAIT 200ms")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qwait_empty GROUP workers CONSUMER c1 COUNT 1 WAIT 200ms");
     let elapsed = started.elapsed();
 
     assert!(
@@ -71,16 +70,12 @@ fn commit_during_wait_wakes_reader_but_rollback_does_not() {
     let producer_rt = rt.clone();
     let producer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(60));
-        producer_rt.execute_query("BEGIN").expect("begin");
-        producer_rt
-            .execute_query("QUEUE PUSH qwait_commit 'doomed'")
-            .expect("push");
-        producer_rt.execute_query("ROLLBACK").expect("rollback");
+        producer_rt.exec("BEGIN");
+        producer_rt.exec("QUEUE PUSH qwait_commit 'doomed'");
+        producer_rt.exec("ROLLBACK");
     });
     let started = Instant::now();
-    let read = rt
-        .execute_query("QUEUE READ qwait_commit GROUP workers CONSUMER c1 COUNT 1 WAIT 400ms")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qwait_commit GROUP workers CONSUMER c1 COUNT 1 WAIT 400ms");
     let elapsed = started.elapsed();
     producer.join().unwrap();
     assert!(
@@ -95,16 +90,12 @@ fn commit_during_wait_wakes_reader_but_rollback_does_not() {
     let producer_rt = rt.clone();
     let producer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(80));
-        producer_rt.execute_query("BEGIN").expect("begin");
-        producer_rt
-            .execute_query("QUEUE PUSH qwait_commit 'live'")
-            .expect("push");
-        producer_rt.execute_query("COMMIT").expect("commit");
+        producer_rt.exec("BEGIN");
+        producer_rt.exec("QUEUE PUSH qwait_commit 'live'");
+        producer_rt.exec("COMMIT");
     });
     let started = Instant::now();
-    let read = rt
-        .execute_query("QUEUE READ qwait_commit GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qwait_commit GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     let elapsed = started.elapsed();
     producer.join().unwrap();
     assert_eq!(
@@ -130,7 +121,7 @@ fn concurrent_waiters_single_enqueue_lets_arbitration_pick_one_winner() {
         let rt = rt.clone();
         handles.push(thread::spawn(move || {
             let sql = format!("QUEUE READ qwait_arb GROUP workers CONSUMER c{i} COUNT 1 WAIT 2s");
-            rt.execute_query(&sql).expect("read")
+            rt.exec(&sql)
         }));
     }
     thread::sleep(Duration::from_millis(150));

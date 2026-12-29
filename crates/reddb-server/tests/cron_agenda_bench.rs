@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 use std::time::Instant;
 
@@ -122,7 +122,7 @@ fn measure(
 #[ignore = "local SQL latency and logical index-entry measurement"]
 fn agenda_queries() {
     for dense in [false, true] {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("memory runtime");
+        let rt = RedDBRuntime::in_memory().expect("memory runtime");
         let slot_count = load(&rt, dense);
         println!(
             "dense={dense} rules={} slots={slot_count} rule_index_entries={} slot_index_entries={}",

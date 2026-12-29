@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -6,13 +7,12 @@ use std::collections::BTreeSet;
 use reddb::application::{Author, CreateCommitInput, VcsUseCases};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn binary_runtime() -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    rt.execute_query("SET CONFIG storage.binary_document_body = true")
-        .expect("enable storage.binary_document_body");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    rt.exec("SET CONFIG storage.binary_document_body = true");
     rt
 }
 
@@ -76,8 +76,8 @@ fn body_bytes(rt: &RedDBRuntime, collection: &str) -> Vec<u8> {
 
 #[test]
 fn default_writes_binary_single_source_documents() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    rt.execute_query("CREATE DOCUMENT docs").expect("create");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    rt.exec("CREATE DOCUMENT docs");
     insert(&rt, "docs", r#"{"name":"alice","score":30,"city":"SP"}"#);
 
     let cols = stored_columns(&rt, "docs");
@@ -97,7 +97,7 @@ fn default_writes_binary_single_source_documents() {
 #[test]
 fn writes_do_not_materialise_promoted_columns() {
     let rt = binary_runtime();
-    rt.execute_query("CREATE DOCUMENT docs").expect("create");
+    rt.exec("CREATE DOCUMENT docs");
     insert(&rt, "docs", r#"{"name":"alice","score":30,"city":"SP"}"#);
     insert(&rt, "docs", r#"{"name":"bob","score":10,"city":"RJ"}"#);
 
@@ -114,13 +114,11 @@ fn writes_do_not_materialise_promoted_columns() {
 #[test]
 fn live_predicates_read_binary_body_not_stale_materialised_columns() {
     let rt = binary_runtime();
-    rt.execute_query("CREATE DOCUMENT source")
-        .expect("create source");
+    rt.exec("CREATE DOCUMENT source");
     insert(&rt, "source", r#"{"name":"body","score":7}"#);
     let body = body_bytes(&rt, "source");
 
-    rt.execute_query("CREATE DOCUMENT stale_docs")
-        .expect("create stale_docs");
+    rt.exec("CREATE DOCUMENT stale_docs");
     let row = RowData::with_names(
         vec![Value::Json(body), Value::text("stale"), Value::Integer(7)],
         vec!["body".to_string(), "name".to_string(), "score".to_string()],
@@ -152,7 +150,7 @@ fn live_predicates_read_binary_body_not_stale_materialised_columns() {
 #[test]
 fn bare_filter_and_projection_resolve_through_the_body() {
     let rt = binary_runtime();
-    rt.execute_query("CREATE DOCUMENT docs").expect("create");
+    rt.exec("CREATE DOCUMENT docs");
     insert(&rt, "docs", r#"{"name":"alice","score":30}"#);
     insert(&rt, "docs", r#"{"name":"bob","score":10}"#);
     insert(&rt, "docs", r#"{"name":"carol","score":50}"#);
@@ -164,15 +162,11 @@ fn bare_filter_and_projection_resolve_through_the_body() {
         texts(&rt, "SELECT name FROM docs WHERE score = 999", "name").is_empty(),
         "a non-matching predicate returns nothing"
     );
-    let rows = rt
-        .execute_query("SELECT name, score FROM docs WHERE name = 'carol'")
-        .expect("project");
+    let rows = rt.exec("SELECT name, score FROM docs WHERE name = 'carol'");
     assert_eq!(rows.result.records.len(), 1);
     assert_eq!(as_text(rows.result.records[0].get("name")), "carol");
     assert_eq!(as_int(rows.result.records[0].get("score")), 50);
-    let star = rt
-        .execute_query("SELECT * FROM docs WHERE name = 'alice'")
-        .expect("star");
+    let star = rt.exec("SELECT * FROM docs WHERE name = 'alice'");
     let row = &star.result.records[0];
     assert_eq!(as_text(row.get("name")), "alice");
     assert_eq!(as_int(row.get("score")), 30);
@@ -181,7 +175,7 @@ fn bare_filter_and_projection_resolve_through_the_body() {
 #[test]
 fn range_and_order_by_route_through_the_ordered_index() {
     let rt = binary_runtime();
-    rt.execute_query("CREATE DOCUMENT docs").expect("create");
+    rt.exec("CREATE DOCUMENT docs");
     for (name, score) in [("alice", 30), ("bob", 10), ("carol", 50), ("dave", 20)] {
         insert(
             &rt,
@@ -189,8 +183,7 @@ fn range_and_order_by_route_through_the_ordered_index() {
             &format!(r#"{{"name":"{name}","score":{score}}}"#),
         );
     }
-    rt.execute_query("CREATE INDEX idx_score ON docs (score) USING BTREE")
-        .expect("ordered index on a promoted field");
+    rt.exec("CREATE INDEX idx_score ON docs (score) USING BTREE");
     assert!(
         rt.index_store_ref().sorted.has_index("docs", "score"),
         "the ordered index is registered on the document field"
@@ -224,13 +217,11 @@ fn range_and_order_by_route_through_the_ordered_index() {
 #[test]
 fn update_keeps_single_source_and_refreshes_index() {
     let rt = binary_runtime();
-    rt.execute_query("CREATE DOCUMENT docs").expect("create");
+    rt.exec("CREATE DOCUMENT docs");
     insert(&rt, "docs", r#"{"name":"alice","score":30}"#);
-    rt.execute_query("CREATE INDEX idx_score ON docs (score) USING BTREE")
-        .expect("index");
+    rt.exec("CREATE INDEX idx_score ON docs (score) USING BTREE");
 
-    rt.execute_query("UPDATE docs SET score = 80 WHERE name = 'alice'")
-        .expect("update");
+    rt.exec("UPDATE docs SET score = 80 WHERE name = 'alice'");
     assert!(
         !stored_columns(&rt, "docs").contains("score"),
         "update must not re-materialise the promoted column"
@@ -247,9 +238,7 @@ fn update_keeps_single_source_and_refreshes_index() {
         texts(&rt, "SELECT name FROM docs WHERE score = 30", "name").is_empty(),
         "the stale index key must be removed on update"
     );
-    let rows = rt
-        .execute_query("SELECT score FROM docs WHERE name = 'alice'")
-        .expect("read");
+    let rows = rt.exec("SELECT score FROM docs WHERE name = 'alice'");
     assert_eq!(as_int(rows.result.records[0].get("score")), 80);
 }
 
@@ -276,7 +265,7 @@ fn versioned_document_as_of_projects_the_historical_body() {
     let conn = 14_030_001;
     set_current_connection_id(conn);
 
-    rt.execute_query("CREATE DOCUMENT vdocs").expect("create");
+    rt.exec("CREATE DOCUMENT vdocs");
     VcsUseCases::new(&rt)
         .set_versioned("vdocs", true)
         .expect("versioned");
@@ -284,22 +273,17 @@ fn versioned_document_as_of_projects_the_historical_body() {
     insert(&rt, "vdocs", r#"{"name":"alice","score":1}"#);
     let p1 = commit(&rt, conn, "p1");
 
-    rt.execute_query("UPDATE vdocs SET score = 2 WHERE name = 'alice'")
-        .expect("update");
+    rt.exec("UPDATE vdocs SET score = 2 WHERE name = 'alice'");
     let _p2 = commit(&rt, conn, "p2");
-    let live = rt
-        .execute_query("SELECT score FROM vdocs WHERE name = 'alice'")
-        .expect("live");
+    let live = rt.exec("SELECT score FROM vdocs WHERE name = 'alice'");
     assert_eq!(
         as_int(live.result.records[0].get("score")),
         2,
         "live is newest"
     );
-    let historical = rt
-        .execute_query(&format!(
-            "SELECT score FROM vdocs AS OF COMMIT '{p1}' WHERE name = 'alice'"
-        ))
-        .expect("as of");
+    let historical = rt.exec(&format!(
+        "SELECT score FROM vdocs AS OF COMMIT '{p1}' WHERE name = 'alice'"
+    ));
     assert_eq!(
         historical.result.records.len(),
         1,

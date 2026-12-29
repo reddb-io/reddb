@@ -1,7 +1,8 @@
-use reddb::{RedDBOptions, RedDBRuntime};
+use crate::runtime_ext::RuntimeTestExt;
+use reddb::RedDBRuntime;
 
 fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -17,7 +18,7 @@ fn update_on_unindexed_table_works() {
 
     exec(&rt, "UPDATE t SET v = 99 WHERE id = 1");
 
-    let r = rt.execute_query("SELECT v FROM t").unwrap();
+    let r = rt.exec("SELECT v FROM t");
     let dbg = format!("{:?}", r.result.records);
     assert!(dbg.contains("Integer(99)"), "updated value missing: {dbg}");
     assert!(dbg.contains("Integer(20)"), "untouched row missing: {dbg}");
@@ -34,9 +35,7 @@ fn update_non_indexed_column_preserves_index_on_indexed_column() {
          (1, 'a@x', 100), (2, 'b@x', 200)",
     );
     exec(&rt, "UPDATE users SET score = 999 WHERE id = 1");
-    let r = rt
-        .execute_query("SELECT id, score FROM users WHERE email = 'a@x'")
-        .unwrap();
+    let r = rt.exec("SELECT id, score FROM users WHERE email = 'a@x'");
     let dbg = format!("{:?}", r.result.records);
     assert!(dbg.contains("Integer(999)"), "HOT update lost: {dbg}");
     assert!(dbg.contains("Integer(1)"), "row id mismatch: {dbg}");
@@ -52,18 +51,14 @@ fn update_indexed_column_still_consistent() {
         "INSERT INTO users (id, email) VALUES (1, 'a@x'), (2, 'b@x')",
     );
     exec(&rt, "UPDATE users SET email = 'NEW@x' WHERE id = 1");
-    let r = rt
-        .execute_query("SELECT id FROM users WHERE email = 'a@x'")
-        .unwrap();
+    let r = rt.exec("SELECT id FROM users WHERE email = 'a@x'");
     assert_eq!(
         r.result.records.len(),
         0,
         "old email still indexed: {:?}",
         r.result.records
     );
-    let r = rt
-        .execute_query("SELECT id FROM users WHERE email = 'NEW@x'")
-        .unwrap();
+    let r = rt.exec("SELECT id FROM users WHERE email = 'NEW@x'");
     let dbg = format!("{:?}", r.result.records);
     assert!(dbg.contains("Integer(1)"), "new email not indexed: {dbg}");
 }

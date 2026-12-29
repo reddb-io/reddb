@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
@@ -20,7 +20,7 @@ async fn start_server() -> ServerHandle {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let cfg = PgWireConfig {
         bind_addr: addr.to_string(),
         ..PgWireConfig::default()

@@ -3728,8 +3728,7 @@ mod tests {
 
         {
             let rt = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
-            rt.execute_query("CREATE DOCUMENT orders")
-                .expect("create document collection");
+            rt.exec("CREATE DOCUMENT orders");
             for i in 0..TOTAL_DOCS {
                 let score = match i {
                     236 => -5,
@@ -3745,18 +3744,16 @@ mod tests {
                 } else {
                     format!(r#"{{"score":{score},"xpx":1,"region":"rj"}}"#)
                 };
-                rt.execute_query(&format!("INSERT INTO orders DOCUMENT VALUES ({body})"))
-                    .expect("insert document");
+                rt.exec(&format!("INSERT INTO orders DOCUMENT VALUES ({body})"));
             }
             rt.checkpoint().expect("checkpoint paged document base");
         }
 
         let rt = RedDBRuntime::with_options(opts).expect("reopen runtime");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
 
         let count_query = |sql: &str| -> i64 {
-            let res = rt.execute_query(sql).expect("count sql");
+            let res = rt.exec(sql);
             match res.result.records[0].get("n") {
                 Some(Value::Integer(n)) => *n,
                 other => panic!("unexpected count result for `{sql}`: {other:?}"),
@@ -3795,9 +3792,7 @@ mod tests {
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
             11
         );
-        let sel = rt
-            .execute_query("SELECT score, region FROM orders WHERE score < 5")
-            .expect("select score < 5");
+        let sel = rt.exec("SELECT score, region FROM orders WHERE score < 5");
         assert_eq!(sel.result.records.len(), 11);
         let post_hit = doc_bitmap_cache_stats_snapshot();
         assert!(post_hit.hits_total >= pre_hit.hits_total + 2);
@@ -3820,8 +3815,7 @@ mod tests {
             doc_bitmap_cache_stats_snapshot().dense_fallbacks_total
                 > pre_dense.dense_fallbacks_total
         );
-        rt.execute_query(r#"INSERT INTO orders DOCUMENT VALUES ({"score":2,"region":"ba"})"#)
-            .expect("insert live overlay match");
+        rt.exec(r#"INSERT INTO orders DOCUMENT VALUES ({"score":2,"region":"ba"})"#);
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
             12
@@ -3830,8 +3824,7 @@ mod tests {
             count_query("SELECT COUNT(*) AS n FROM orders WHERE zzz = 'absent'"),
             0
         );
-        rt.execute_query(r#"INSERT INTO orders DOCUMENT VALUES ({"zzz":"absent"})"#)
-            .expect("insert live overlay match for absent base field");
+        rt.exec(r#"INSERT INTO orders DOCUMENT VALUES ({"zzz":"absent"})"#);
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE zzz = 'absent'"),
             1
@@ -3930,8 +3923,7 @@ mod tests {
 
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
-            seed.execute_query("CREATE DOCUMENT places")
-                .expect("create places");
+            seed.exec("CREATE DOCUMENT places");
             for i in 0..360usize {
                 let ((lat, lon), h3_cell) = if i < 170 {
                     (sp_nw, cell_nw)
@@ -3943,15 +3935,13 @@ mod tests {
                 let body = format!(
                     r#"{{"loc":{{"lat":{lat},"lon":{lon}}},"h3_r7":{h3_cell},"pad":"{pad}_{i}"}}"#
                 );
-                seed.execute_query(&format!("INSERT INTO places DOCUMENT VALUES ({body})"))
-                    .expect("insert place");
+                seed.exec(&format!("INSERT INTO places DOCUMENT VALUES ({body})"));
             }
             seed.checkpoint().expect("checkpoint places");
         }
 
         let rt = RedDBRuntime::with_options(opts).expect("reopen places");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
 
         let count_query = |sql: &str| -> i64 {
             let res = rt.execute_query(sql).expect(sql);
@@ -4001,19 +3991,16 @@ mod tests {
             "radius query must also prune non-intersecting leaves"
         );
         let pruned_before_search = geo_envelope_stats_snapshot().pages_pruned_total;
-        let bbox_res = rt
-            .execute_query(
-                "SEARCH SPATIAL BBOX -23.44 -46.49 -23.41 -46.46 COLLECTION places COLUMN loc LIMIT 50",
-            )
-            .expect("spatial bbox");
+        let bbox_res = rt.exec(
+            "SEARCH SPATIAL BBOX -23.44 -46.49 -23.41 -46.46 COLLECTION places COLUMN loc LIMIT 50",
+        );
         assert_eq!(bbox_res.result.records.len(), 20);
         assert!(geo_envelope_stats_snapshot().pages_pruned_total > pruned_before_search);
         let live_body = format!(
             r#"{{"loc":{{"lat":{},"lon":{}}},"h3_r7":{cell_ne},"pad":"live_overlay"}}"#,
             sp_ne.0, sp_ne.1
         );
-        rt.execute_query(&format!("INSERT INTO places DOCUMENT VALUES ({live_body})"))
-            .expect("insert live overlay point");
+        rt.exec(&format!("INSERT INTO places DOCUMENT VALUES ({live_body})"));
         assert_eq!(count_query(poly_ne_sql), 21);
         let before_hollow = geo_envelope_stats_snapshot().hollow_fallbacks_total;
         let all_box_sql = "SELECT COUNT(*) AS n FROM places WHERE GEO_WITHIN(loc, POLYGON((-24.0 -47.0), (-23.0 -47.0), (-23.0 -46.0), (-24.0 -46.0)))";
@@ -4036,8 +4023,7 @@ mod tests {
             after_h3.h3_pages_pruned_total > before_h3.h3_pages_pruned_total,
             "expected non-matching leaves skipped via stored H3 cell Bloom"
         );
-        rt.execute_query("CREATE INDEX idx_places_h3 ON places (loc) USING H3 (7)")
-            .expect("create H3 index");
+        rt.exec("CREATE INDEX idx_places_h3 ON places (loc) USING H3 (7)");
         let before_idx_h3 = geo_envelope_stats_snapshot().h3_reuses_total;
         assert_eq!(count_query(poly_ne_sql), 21);
         assert!(

@@ -1205,7 +1205,6 @@ pub(super) fn result_cache_key(query: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RedDBOptions;
     use crate::runtime::impl_core::{
         clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
         set_current_tenant,
@@ -1213,7 +1212,7 @@ mod tests {
     use crate::runtime::RedDBRuntime;
 
     fn fresh_runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+        RedDBRuntime::in_memory().expect("in-memory runtime")
     }
 
     #[test]
@@ -1352,8 +1351,7 @@ mod tests {
                     }
                 ));
                 let mut rows: Vec<_> = runtime
-                    .execute_query(&format!("SELECT id, org, val FROM {table}"))
-                    .expect("rows")
+                    .exec(&format!("SELECT id, org, val FROM {table}"))
                     .result
                     .records
                     .iter()
@@ -1387,10 +1385,8 @@ mod tests {
                 set_current_tenant(session.into());
             }
             set_current_connection_id(78);
-            runtime.execute_query("BEGIN").expect("BEGIN");
-            runtime
-                .execute_query("SET LOCAL TENANT 'local'")
-                .expect("SET LOCAL TENANT");
+            runtime.exec("BEGIN");
+            runtime.exec("SET LOCAL TENANT 'local'");
             {
                 let frame =
                     StatementExecutionFrame::build(&runtime, StatementIdentity::Text("SELECT 1"))
@@ -1414,7 +1410,7 @@ mod tests {
                 assert_eq!(current_tenant().as_deref(), Some("local"));
             }
             assert_eq!(current_tenant().as_deref(), session);
-            runtime.execute_query("ROLLBACK").expect("ROLLBACK");
+            runtime.exec("ROLLBACK");
             assert_eq!(current_tenant().as_deref(), session);
             clear_current_connection_id();
         }
@@ -1543,24 +1539,21 @@ mod tests {
     fn sql_comments_and_whitespace_preserve_results() {
         reset_thread_locals();
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE users (id INTEGER PRIMARY KEY)")
-            .expect("create users");
-        rt.execute_query("INSERT INTO users (id) VALUES (1)")
-            .expect("seed users");
+        rt.exec("CREATE TABLE users (id INTEGER PRIMARY KEY)");
+        rt.exec("INSERT INTO users (id) VALUES (1)");
         let cte = "/* report */ WITH t AS (SELECT id FROM users) SELECT id FROM t";
         for sql in [
             "/* report */ SELECT id FROM users",
             "-- report\r\nSELECT id FROM users",
             cte,
         ] {
-            let rows = rt.execute_query(sql).expect("read users").result.records;
+            let rows = rt.exec(sql).result.records;
             assert_eq!(rows.len(), 1, "{sql}");
             assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(1)));
         }
         let plan = rt.explain_query(cte).expect("explain CTE");
         assert_eq!(plan.cte_materializations, ["t"]);
-        rt.execute_query("INSERT\tINTO users (id) VALUES (2)")
-            .expect("insert with tab separator");
+        rt.exec("INSERT\tINTO users (id) VALUES (2)");
         let sql = "-- report\nWITH t AS (SELECT id FROM users) SELECT id FROM t WHERE id = $1";
         for id in [2, 1] {
             let value = reddb_types::Value::Integer(id);
@@ -1588,17 +1581,13 @@ mod tests {
     fn autocommit_snapshot_does_not_lose_rows_after_index_publication() {
         reset_thread_locals();
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE frame_index_race (id INT PRIMARY KEY, status TEXT)")
-            .expect("create fixture");
-        rt.execute_query("INSERT INTO frame_index_race (id, status) VALUES (1, 'old'), (2, 'old')")
-            .expect("insert fixture");
-        rt.execute_query("CREATE INDEX frame_status_hash ON frame_index_race (status) USING HASH")
-            .expect("create index");
+        rt.exec("CREATE TABLE frame_index_race (id INT PRIMARY KEY, status TEXT)");
+        rt.exec("INSERT INTO frame_index_race (id, status) VALUES (1, 'old'), (2, 'old')");
+        rt.exec("CREATE INDEX frame_status_hash ON frame_index_race (status) USING HASH");
         let sql = "SELECT id FROM frame_index_race WHERE status = 'old'";
         let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
             .expect("capture autocommit snapshot");
-        rt.execute_query("UPDATE frame_index_race SET status = 'new' WHERE id = 1")
-            .expect("publish changed index entry");
+        rt.exec("UPDATE frame_index_race SET status = 'new' WHERE id = 1");
         let reddb_rql::ast::QueryExpr::Table(query) =
             reddb_rql::modes::parse_multi(sql).expect("parse")
         else {
@@ -1628,17 +1617,13 @@ mod tests {
     fn captured_dml_snapshot_finds_rows_after_index_publication() {
         reset_thread_locals();
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE frame_dml_race (id INT PRIMARY KEY, status TEXT)")
-            .expect("create fixture");
-        rt.execute_query("INSERT INTO frame_dml_race (id, status) VALUES (1, 'old'), (2, 'old')")
-            .expect("insert fixture");
-        rt.execute_query("CREATE INDEX frame_dml_status ON frame_dml_race (status) USING HASH")
-            .expect("create index");
+        rt.exec("CREATE TABLE frame_dml_race (id INT PRIMARY KEY, status TEXT)");
+        rt.exec("INSERT INTO frame_dml_race (id, status) VALUES (1, 'old'), (2, 'old')");
+        rt.exec("CREATE INDEX frame_dml_status ON frame_dml_race (status) USING HASH");
         let sql = "DELETE FROM frame_dml_race WHERE status = 'old'";
         let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
             .expect("capture DML snapshot");
-        rt.execute_query("UPDATE frame_dml_race SET status = 'new' WHERE id = 1")
-            .expect("publish new indexed value");
+        rt.exec("UPDATE frame_dml_race SET status = 'new' WHERE id = 1");
         let reddb_rql::ast::QueryExpr::Table(query) =
             reddb_rql::modes::parse_multi("SELECT id FROM frame_dml_race WHERE status = 'old'")
                 .expect("parse filter")
@@ -1666,19 +1651,14 @@ mod tests {
     fn captured_snapshot_survives_indexed_update_and_delete_for_range_queries() {
         reset_thread_locals();
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE frame_range_race (id INT PRIMARY KEY, score INT)")
-            .expect("create fixture");
-        rt.execute_query("INSERT INTO frame_range_race (id, score) VALUES (1, 10), (2, 20)")
-            .expect("insert fixture");
-        rt.execute_query("CREATE INDEX frame_score_range ON frame_range_race (score)")
-            .expect("create index");
+        rt.exec("CREATE TABLE frame_range_race (id INT PRIMARY KEY, score INT)");
+        rt.exec("INSERT INTO frame_range_race (id, score) VALUES (1, 10), (2, 20)");
+        rt.exec("CREATE INDEX frame_score_range ON frame_range_race (score)");
         let sql = "SELECT id FROM frame_range_race WHERE score >= 10 AND score <= 20 ORDER BY id";
         let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
             .expect("capture read snapshot");
-        rt.execute_query("UPDATE frame_range_race SET score = 99 WHERE id = 1")
-            .expect("update row");
-        rt.execute_query("DELETE FROM frame_range_race WHERE id = 2")
-            .expect("delete row");
+        rt.exec("UPDATE frame_range_race SET score = 99 WHERE id = 1");
+        rt.exec("DELETE FROM frame_range_race WHERE id = 2");
         let reddb_rql::ast::QueryExpr::Table(query) =
             reddb_rql::modes::parse_multi(sql).expect("parse")
         else {
@@ -1705,12 +1685,9 @@ mod tests {
         use std::sync::Arc;
         reset_thread_locals();
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE dml_budget_guard (id INT, status TEXT)")
-            .expect("create fixture");
-        rt.execute_query("INSERT INTO dml_budget_guard (id, status) VALUES (1, 'old')")
-            .expect("insert fixture");
-        rt.execute_query("CREATE INDEX dml_budget_status ON dml_budget_guard (status) USING HASH")
-            .expect("create index");
+        rt.exec("CREATE TABLE dml_budget_guard (id INT, status TEXT)");
+        rt.exec("INSERT INTO dml_budget_guard (id, status) VALUES (1, 'old')");
+        rt.exec("CREATE INDEX dml_budget_status ON dml_budget_guard (status) USING HASH");
         let frame = StatementExecutionFrame::build(
             &rt,
             StatementIdentity::Text("DELETE FROM dml_budget_guard WHERE status = 'old'"),
@@ -1758,12 +1735,9 @@ mod tests {
         use std::time::Duration;
         reset_thread_locals();
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE dml_lookup_race (id INT PRIMARY KEY, status TEXT)")
-            .expect("create fixture");
-        rt.execute_query("INSERT INTO dml_lookup_race (id, status) VALUES (1, 'old'), (2, 'old')")
-            .expect("insert fixture");
-        rt.execute_query("CREATE INDEX dml_lookup_status ON dml_lookup_race (status) USING HASH")
-            .expect("create index");
+        rt.exec("CREATE TABLE dml_lookup_race (id INT PRIMARY KEY, status TEXT)");
+        rt.exec("INSERT INTO dml_lookup_race (id, status) VALUES (1, 'old'), (2, 'old')");
+        rt.exec("CREATE INDEX dml_lookup_status ON dml_lookup_race (status) USING HASH");
         let frame = StatementExecutionFrame::build(
             &rt,
             StatementIdentity::Text("DELETE FROM dml_lookup_race WHERE status = 'old'"),
@@ -1799,9 +1773,7 @@ mod tests {
                 started_rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("lookup started");
-                writer_rt
-                    .execute_query("UPDATE dml_lookup_race SET status = 'new' WHERE id = 1")
-                    .expect("publish update");
+                writer_rt.exec("UPDATE dml_lookup_race SET status = 'new' WHERE id = 1");
                 published_tx.send(()).expect("release lookup");
             });
             let limits = super::super::resource_limits::ResourceLimits {
@@ -1838,14 +1810,10 @@ mod tests {
         let source = fresh_runtime();
         let replica = fresh_runtime();
         for rt in [&source, &replica] {
-            rt.execute_query("CREATE TABLE replica_snapshot (id INT, status TEXT)")
-                .expect("schema");
+            rt.exec("CREATE TABLE replica_snapshot (id INT, status TEXT)");
         }
         replica
-            .execute_query(
-                "CREATE INDEX replica_snapshot_status ON replica_snapshot (status) USING HASH",
-            )
-            .expect("index");
+            .exec("CREATE INDEX replica_snapshot_status ON replica_snapshot (status) USING HASH");
         let sql = "SELECT id FROM replica_snapshot WHERE status = 'old'";
         let capture = || {
             StatementExecutionFrame::build(&replica, StatementIdentity::Text(sql)).expect("capture")
@@ -1866,9 +1834,7 @@ mod tests {
             .len()
         };
         let empty = capture();
-        source
-            .execute_query("INSERT INTO replica_snapshot (id, status) VALUES (1, 'old')")
-            .expect("insert");
+        source.exec("INSERT INTO replica_snapshot (id, status) VALUES (1, 'old')");
         let applier = LogicalChangeApplier::new(0);
         let replay = |lsn, op| {
             let entity = source
@@ -1903,9 +1869,7 @@ mod tests {
             "replay must not backdate an insert into an earlier snapshot"
         );
         let inserted = capture();
-        source
-            .execute_query("UPDATE replica_snapshot SET status = 'new' WHERE id = 1")
-            .expect("update");
+        source.exec("UPDATE replica_snapshot SET status = 'new' WHERE id = 1");
         replay(2, ChangeOperation::Update);
         assert_eq!(read(&inserted), 1, "old version remains visible");
         assert_eq!(read(&capture()), 0, "fresh snapshot uses the updated index");
@@ -1931,10 +1895,7 @@ mod tests {
                 1
             );
         }
-        assert_eq!(
-            replica.execute_query(all_sql).unwrap().result.records.len(),
-            0
-        );
+        assert_eq!(replica.exec(all_sql).result.records.len(), 0);
     }
 
     #[test]
@@ -2036,9 +1997,7 @@ mod tests {
         set_current_auth_identity("alice".to_string(), Role::Read);
 
         let rt = fresh_runtime();
-        let result = rt
-            .execute_query("SELECT 1")
-            .expect("SELECT 1 executes under tenant=acme/identity=alice");
+        let result = rt.exec("SELECT 1");
         assert_eq!(result.statement_type, "select");
         let cache = rt.inner.result_blob_entries.read();
         let any_keyed_with_scope = cache
@@ -2069,9 +2028,7 @@ mod tests {
             !f.should_cache_result(),
             "volatile builtin must disable result-cache safety"
         );
-        let _ = rt
-            .execute_query("SELECT pg_advisory_unlock(1)")
-            .expect("volatile SELECT executes");
+        let _ = rt.exec("SELECT pg_advisory_unlock(1)");
         let cache = rt.inner.result_blob_entries.read();
         let key = result_cache_key("SELECT pg_advisory_unlock(1)");
         assert!(
@@ -2137,7 +2094,7 @@ mod tests {
     fn result_cache_populates_blob_path() {
         reset_thread_locals();
         let rt = fresh_runtime();
-        let result = rt.execute_query("SELECT 1").expect("SELECT 1 executes");
+        let result = rt.exec("SELECT 1");
         assert_eq!(result.statement_type, "select");
 
         let key = result_cache_key("SELECT 1");
@@ -2255,9 +2212,7 @@ mod tests {
     fn blob_cache_backend_keeps_volatile_select_out_of_blob_path() {
         reset_thread_locals();
         let rt = fresh_runtime();
-        let _ = rt
-            .execute_query("SELECT pg_advisory_unlock(1)")
-            .expect("volatile SELECT executes");
+        let _ = rt.exec("SELECT pg_advisory_unlock(1)");
         let key = result_cache_key("SELECT pg_advisory_unlock(1)");
         assert!(
             rt.inner
@@ -2400,8 +2355,7 @@ mod tests {
     fn large_select_through_frame_arena_returns_all_rows_in_order() {
         reset_thread_locals();
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE big (id INT)")
-            .expect("create table");
+        rt.exec("CREATE TABLE big (id INT)");
         const N: usize = 2_500;
         for start in (0..N).step_by(250) {
             let end = (start + 250).min(N);
@@ -2413,9 +2367,7 @@ mod tests {
                 .unwrap_or_else(|err| panic!("insert rows {start}..{end}: {err:?}"));
         }
 
-        let result = rt
-            .execute_query("SELECT id FROM big ORDER BY id")
-            .expect("large SELECT executes through the frame arena path");
+        let result = rt.exec("SELECT id FROM big ORDER BY id");
         assert_eq!(result.statement_type, "select");
         assert_eq!(
             result.result.records.len(),
@@ -2501,8 +2453,7 @@ mod tests {
     fn nested_frame_inherits_outer_statement_snapshot() {
         reset_thread_locals();
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE nested_snap (id INT)")
-            .expect("create table");
+        rt.exec("CREATE TABLE nested_snap (id INT)");
 
         let outer = StatementExecutionFrame::build(
             &rt,
@@ -2510,8 +2461,7 @@ mod tests {
         )
         .expect("outer frame builds");
         let _outer_guards = outer.install(&rt);
-        rt.execute_query("INSERT INTO nested_snap (id) VALUES (1)")
-            .expect("concurrent insert");
+        rt.exec("INSERT INTO nested_snap (id) VALUES (1)");
 
         let expr = QueryExpr::Table(reddb_rql::ast::TableQuery::new("nested_snap"));
         let nested = StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr))
@@ -2528,8 +2478,7 @@ mod tests {
     fn nested_text_statement_sees_commits_made_since_the_outer_frame() {
         reset_thread_locals();
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE nested_text_snap (id INT)")
-            .expect("create table");
+        rt.exec("CREATE TABLE nested_text_snap (id INT)");
 
         let outer = StatementExecutionFrame::build(
             &rt,
@@ -2537,8 +2486,7 @@ mod tests {
         )
         .expect("outer frame builds");
         let _outer_guards = outer.install(&rt);
-        rt.execute_query("INSERT INTO nested_text_snap (id) VALUES (1)")
-            .expect("concurrent insert");
+        rt.exec("INSERT INTO nested_text_snap (id) VALUES (1)");
 
         let nested = StatementExecutionFrame::build(
             &rt,
@@ -2597,10 +2545,8 @@ mod tests {
 
         reset_thread_locals();
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE busy_pub (id TEXT, note TEXT)")
-            .expect("create table");
-        rt.execute_query("CREATE UNIQUE INDEX busy_pub_id ON busy_pub (id)")
-            .expect("create index");
+        rt.exec("CREATE TABLE busy_pub (id TEXT, note TEXT)");
+        rt.exec("CREATE UNIQUE INDEX busy_pub_id ON busy_pub (id)");
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();

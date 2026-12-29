@@ -28,35 +28,29 @@ fn load(runtime: &RedDBRuntime, table: &str, from: u64, to: u64) {
             .map(|id| format!("({id}, {}, 'payload-{id}')", id % 7))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO {table} (id, score, payload) VALUES {values}"
-            ))
-            .expect("load rows");
+        runtime.exec(&format!(
+            "INSERT INTO {table} (id, score, payload) VALUES {values}"
+        ));
     }
 }
 
 fn prepare(runtime: &RedDBRuntime) {
     for table in ["ratings", "side"] {
-        runtime
-            .execute_query(&format!(
-                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
-            ))
-            .expect("create table");
+        runtime.exec(&format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
+        ));
     }
     load(runtime, "ratings", 0, ROWS);
     runtime.checkpoint().expect("baseline checkpoint");
-    runtime
-        .execute_query(&format!(
-            "UPDATE ratings SET score = score + 100 WHERE id < {UPDATED}"
-        ))
-        .expect("change rows");
+    runtime.exec(&format!(
+        "UPDATE ratings SET score = score + 100 WHERE id < {UPDATED}"
+    ));
     take_republished_collections();
     take_deferred_collections();
 }
 
 fn scalar(runtime: &RedDBRuntime, sql: &str) -> u64 {
-    let result = runtime.execute_query(sql).expect("scalar query");
+    let result = runtime.exec(sql);
     let record = &result.result.records[0];
     let value = record.get("n").expect("column n").display_string();
     value
@@ -274,8 +268,7 @@ fn check_invariants_on(
                 duplicate.map(|result| result.affected_rows)
             );
             let still: Vec<i64> = runtime
-                .execute_query(&format!("SELECT {column} FROM {table} WHERE id = {id}"))
-                .expect("lookup after the duplicate")
+                .exec(&format!("SELECT {column} FROM {table} WHERE id = {id}"))
                 .result
                 .records
                 .iter()
@@ -312,11 +305,9 @@ impl Writers {
                 while !stop.load(Ordering::Acquire) {
                     for table in ["ratings", "side"] {
                         let started = Instant::now();
-                        runtime
-                            .execute_query(&format!(
-                                "INSERT INTO {table} (id, score, payload) VALUES ({id}, 1, 'w')"
-                            ))
-                            .expect("concurrent insert");
+                        runtime.exec(&format!(
+                            "INSERT INTO {table} (id, score, payload) VALUES ({id}, 1, 'w')"
+                        ));
                         longest = longest.max(started.elapsed());
                     }
                     inserted.fetch_add(1, Ordering::AcqRel);
@@ -520,12 +511,10 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     assert_eq!(state(&runtime), expected(inserted_during));
     deadline.step("release the scan");
     scan.release();
-    runtime
-        .execute_query(&format!(
-            "INSERT INTO ratings (id, score, payload) VALUES ({}, 1, 'after')",
-            ROWS + inserted_during
-        ))
-        .expect("insert after");
+    runtime.exec(&format!(
+        "INSERT INTO ratings (id, score, payload) VALUES ({}, 1, 'after')",
+        ROWS + inserted_during
+    ));
     let inserted = inserted_during + 1;
     deadline.step("next checkpoint");
     runtime
@@ -616,11 +605,9 @@ fn a_crash_after_a_deferring_checkpoint_recovers_every_change() {
 
 fn load_scored(runtime: &RedDBRuntime, from: u64, to: u64) {
     for id in from..to {
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO ratings (id, score, payload) VALUES ({id}, 1, 'w')"
-            ))
-            .expect("insert");
+        runtime.exec(&format!(
+            "INSERT INTO ratings (id, score, payload) VALUES ({id}, 1, 'w')"
+        ));
     }
 }
 
@@ -769,11 +756,9 @@ fn a_stop_defers_a_table_a_scan_holds_and_the_next_start_has_its_changes() {
     check_invariants(&reopened, &["ratings".to_owned()], "after the stop");
 
     deadline.step("stop without a reader");
-    reopened
-        .execute_query(&format!(
-            "INSERT INTO ratings (id, score, payload) VALUES ({ROWS}, 1, 'after')"
-        ))
-        .expect("insert after");
+    reopened.exec(&format!(
+        "INSERT INTO ratings (id, score, payload) VALUES ({ROWS}, 1, 'after')"
+    ));
     reopened.graceful_shutdown(false).expect("second stop");
     assert!(of_ratings(take_deferred_collections()).is_empty());
     let stats = reopened.db().store().checkpoint_deferral_stats();
@@ -827,14 +812,12 @@ fn a_stop_beside_a_reader_of_500_000_rows_takes_less_than_ten_seconds() {
         "CREATE TABLE ratings (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)",
         "CREATE INDEX ratings_score ON ratings (score)",
     ] {
-        runtime.execute_query(sql).expect("schema");
+        runtime.exec(sql);
     }
     deadline.step("load");
     load(&runtime, "ratings", 0, LARGE);
     runtime.checkpoint().expect("baseline checkpoint");
-    runtime
-        .execute_query("UPDATE ratings SET score = score + 100 WHERE id < 2000")
-        .expect("change rows");
+    runtime.exec("UPDATE ratings SET score = score + 100 WHERE id < 2000");
     let before = state(&runtime);
     assert_eq!(before.0, LARGE);
     take_republished_collections();
@@ -1178,11 +1161,9 @@ impl ConcurrentWriter {
                     .map(|text| text.lines().count() as u64)
                     .unwrap_or(0);
                 while !stop.load(Ordering::Acquire) {
-                    runtime
-                        .execute_query(&format!(
-                            "INSERT INTO concurrent (id, score, payload) VALUES ({next}, 1, 'c')"
-                        ))
-                        .expect("concurrent insert");
+                    runtime.exec(&format!(
+                        "INSERT INTO concurrent (id, score, payload) VALUES ({next}, 1, 'c')"
+                    ));
                     writeln!(log, "{next}").expect("log");
                     log.flush().expect("flush");
                     next += 1;
@@ -1569,11 +1550,9 @@ fn fill_side(runtime: &RedDBRuntime, first: u64, count: u64) {
             .map(|id| format!("({id}, 1, '{payload}')"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO side (id, score, payload) VALUES {values}"
-            ))
-            .expect("fill side");
+        runtime.exec(&format!(
+            "INSERT INTO side (id, score, payload) VALUES {values}"
+        ));
     }
 }
 
@@ -1654,9 +1633,7 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
         fill_side(&runtime, next, 256);
         next += 256;
     }
-    runtime
-        .execute_query("UPDATE ratings SET score = score + 1 WHERE id < 10")
-        .expect("change ratings");
+    runtime.exec("UPDATE ratings SET score = score + 1 WHERE id < 10");
     let scan = HeldScan::start(&runtime, None);
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1_500));
@@ -1682,8 +1659,7 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
 fn assert_side_holds(runtime: &RedDBRuntime, rows: u64, context: &str) {
     let payload = "x".repeat(1_000);
     let records = runtime
-        .execute_query("SELECT id, score, payload FROM side ORDER BY id")
-        .expect("scan side")
+        .exec("SELECT id, score, payload FROM side ORDER BY id")
         .result
         .records;
     assert_eq!(records.len() as u64, rows, "{context}: rows of side");
@@ -1770,11 +1746,9 @@ fn wide_store(directory: &Path) -> RedDBRuntime {
     .expect("runtime");
     runtime.stop_background_tasks_for_test();
     for table in ["wide", "other"] {
-        runtime
-            .execute_query(&format!(
-                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER)"
-            ))
-            .expect("create");
+        runtime.exec(&format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER)"
+        ));
     }
     let rows = 2 * MAINTENANCE_PACED_FROM_ROWS as usize + 500;
     for start in (0..rows).step_by(500) {
@@ -1782,9 +1756,7 @@ fn wide_store(directory: &Path) -> RedDBRuntime {
             .map(|id| format!("({id}, 0)"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!("INSERT INTO wide (id, grp) VALUES {values}"))
-            .expect("load");
+        runtime.exec(&format!("INSERT INTO wide (id, grp) VALUES {values}"));
     }
     runtime.checkpoint().expect("baseline");
     runtime
@@ -1812,17 +1784,14 @@ fn a_cursor_pinning_a_table_does_not_make_every_statement_checkpoint() {
     assert!(cursor.next().is_some());
     assert_eq!(
         runtime
-            .execute_query("UPDATE wide SET grp = 1 WHERE id < 2100")
-            .expect("update")
+            .exec("UPDATE wide SET grp = 1 WHERE id < 2100")
             .affected_rows,
         2_100
     );
     let (checkpoints_before, deferrals_before) = (checkpoints(), deferrals());
     for id in 0..40 {
         std::thread::sleep(Duration::from_millis(10));
-        runtime
-            .execute_query(&format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"))
-            .expect("insert");
+        runtime.exec(&format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"));
     }
     let (taken, deferred) = (
         checkpoints() - checkpoints_before,
@@ -1849,8 +1818,7 @@ fn a_stale_staged_copy_is_not_taken_for_a_reader() {
     let runtime = Arc::new(wide_store(directory.path()));
     assert_eq!(
         runtime
-            .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
-            .expect("update")
+            .exec("UPDATE wide SET grp = 1 WHERE id < 6000")
             .affected_rows,
         6_000
     );
@@ -1864,9 +1832,7 @@ fn a_stale_staged_copy_is_not_taken_for_a_reader() {
                 let mut id = 10_000_000 + round * 1_000_000;
                 let first = id;
                 while !stop.load(Ordering::Relaxed) {
-                    runtime
-                        .execute_query(&format!("INSERT INTO wide (id, grp) VALUES ({id}, 7)"))
-                        .expect("concurrent insert");
+                    runtime.exec(&format!("INSERT INTO wide (id, grp) VALUES ({id}, 7)"));
                     id += 1;
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -1909,8 +1875,7 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
     let runtime = Arc::new(wide_store(directory.path()));
     assert_eq!(
         runtime
-            .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
-            .expect("update")
+            .exec("UPDATE wide SET grp = 1 WHERE id < 6000")
             .affected_rows,
         6_000
     );
@@ -1921,9 +1886,7 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
         std::thread::spawn(move || {
             let mut scans = 0u64;
             while !stop.load(Ordering::Relaxed) {
-                runtime
-                    .execute_query("SELECT COUNT(*) AS n FROM wide WHERE grp = 0")
-                    .expect("scan");
+                runtime.exec("SELECT COUNT(*) AS n FROM wide WHERE grp = 0");
                 scans += 1;
             }
             scans
@@ -1937,9 +1900,7 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
             let mut id = 0;
             while !stop.load(Ordering::Relaxed) {
                 let started = Instant::now();
-                runtime
-                    .execute_query(&format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"))
-                    .expect("insert");
+                runtime.exec(&format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"));
                 longest = longest.max(started.elapsed());
                 id += 1;
                 std::thread::sleep(Duration::from_millis(5));
@@ -1992,22 +1953,16 @@ fn a_first_base_left_uninstalled_then_a_delta_keeps_every_index() {
     let directory = tempfile::tempdir().expect("temporary store");
     let path = directory.path().join("fresh.rdb");
     let runtime = open(&path);
-    runtime
-        .execute_query("CREATE TABLE fresh (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)")
-        .expect("create");
-    runtime
-        .execute_query("CREATE INDEX fresh_score ON fresh (score)")
-        .expect("index");
+    runtime.exec("CREATE TABLE fresh (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    runtime.exec("CREATE INDEX fresh_score ON fresh (score)");
     let insert = |runtime: &RedDBRuntime, ids: std::ops::Range<u64>, score: Option<u64>| {
         let values = ids
             .map(|id| format!("({id}, {}, 'p-{id}')", score.unwrap_or(id % 7)))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO fresh (id, score, payload) VALUES {values}"
-            ))
-            .expect("insert");
+        runtime.exec(&format!(
+            "INSERT INTO fresh (id, score, payload) VALUES {values}"
+        ));
     };
     for start in (0..2_000).step_by(500) {
         insert(&runtime, start..start + 500, None);
@@ -2029,9 +1984,7 @@ fn a_first_base_left_uninstalled_then_a_delta_keeps_every_index() {
         "after the first publication under a scan",
     );
     insert(&runtime, 2_000..2_010, Some(9));
-    runtime
-        .execute_query("UPDATE fresh SET score = 100 WHERE id = 5")
-        .expect("update");
+    runtime.exec("UPDATE fresh SET score = 100 WHERE id = 5");
     runtime.checkpoint().expect("plain checkpoint");
     check_invariants(&runtime, &tables, "after the next checkpoint");
     for (sql, rows) in [
@@ -2062,8 +2015,7 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
     deadline.step("update wide rows");
     assert_eq!(
         runtime
-            .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
-            .expect("update")
+            .exec("UPDATE wide SET grp = 1 WHERE id < 6000")
             .affected_rows,
         6_000
     );
@@ -2100,8 +2052,7 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
     let lookups = spawn(
         Box::new(|runtime| {
             let found = runtime
-                .execute_query("SELECT grp FROM wide WHERE id = 30001")
-                .expect("lookup")
+                .exec("SELECT grp FROM wide WHERE id = 30001")
                 .result
                 .records
                 .len();
@@ -2126,9 +2077,7 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
         Box::new(|runtime| {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            runtime
-                .execute_query(&format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"))
-                .expect("insert");
+            runtime.exec(&format!("INSERT INTO other (id, grp) VALUES ({id}, 0)"));
         }),
         Duration::from_millis(5),
     );
@@ -2181,15 +2130,11 @@ fn a_reader_of_two_tables_does_not_deadlock_a_copy_that_cannot_be_deferred() {
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = wide_store(directory.path());
     let rows = 2 * crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS as usize + 500;
-    let copied = runtime
-        .execute_query("INSERT INTO other (id, grp) SELECT id, grp FROM wide")
-        .expect("load other");
+    let copied = runtime.exec("INSERT INTO other (id, grp) SELECT id, grp FROM wide");
     assert_eq!(copied.affected_rows, rows as u64);
     runtime.checkpoint().expect("other on disk");
     for table in ["wide", "other"] {
-        runtime
-            .execute_query(&format!("UPDATE {table} SET grp = 1 WHERE id < 6000"))
-            .expect("update");
+        runtime.exec(&format!("UPDATE {table} SET grp = 1 WHERE id < 6000"));
     }
     runtime
         .db()
@@ -2290,22 +2235,18 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     let runtime = runtime;
     let tables: Vec<String> = (0..TABLES).map(|table| format!("held{table}")).collect();
     for table in &tables {
-        runtime
-            .execute_query(&format!(
-                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
-            ))
-            .expect("create table");
+        runtime.exec(&format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
+        ));
         load(&runtime, table, 0, CHANGED * 2);
     }
     runtime.checkpoint().expect("baseline checkpoint");
     let change = |round: u64| {
         for table in &tables {
-            runtime
-                .execute_query(&format!(
-                    "UPDATE {table} SET score = score + 1 WHERE id < {}",
-                    if round == 0 { CHANGED } else { 10 + round }
-                ))
-                .expect("change rows");
+            runtime.exec(&format!(
+                "UPDATE {table} SET score = score + 1 WHERE id < {}",
+                if round == 0 { CHANGED } else { 10 + round }
+            ));
         }
     };
     change(0);
@@ -2407,17 +2348,11 @@ fn unbounded_deferral() {
     if let Some(directory) = std::env::var_os(CHILD) {
         let _deadline = Deadline::new("unbounded deferral child", Duration::from_secs(300));
         let runtime = open_profile(&Path::new(&directory).join("store.rdb"), Profile::Unbounded);
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX t_score ON t (score)")
-            .expect("create index");
+        runtime.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+        runtime.exec("CREATE INDEX t_score ON t (score)");
         load(&runtime, "t", 0, 2_000);
         runtime.checkpoint().expect("baseline checkpoint");
-        runtime
-            .execute_query("UPDATE t SET score = score + 100 WHERE id < 50")
-            .expect("change rows");
+        runtime.exec("UPDATE t SET score = score + 100 WHERE id < 50");
         let store = runtime.db().store();
         let pinned = store
             .btree_indices
@@ -2432,9 +2367,7 @@ fn unbounded_deferral() {
         assert_eq!(deferred, vec!["t".to_string()]);
         check_invariants(&runtime, &tables, "unbounded, deferred");
         load(&runtime, "t", 2_000, 2_100);
-        runtime
-            .execute_query("UPDATE t SET score = 50 WHERE id >= 100 AND id < 110")
-            .expect("change after the deferral");
+        runtime.exec("UPDATE t SET score = 50 WHERE id >= 100 AND id < 110");
         drop(pinned);
         unsafe {
             libc::kill(libc::getpid(), libc::SIGKILL);

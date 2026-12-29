@@ -1,9 +1,9 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reddb::api::RedDBOptions;
 use reddb::health::HealthProvider;
 use reddb::wire::redwire::start_redwire_listener_on;
 use reddb::RedDBRuntime;
@@ -22,8 +22,7 @@ async fn start_server() -> (SocketAddr, Arc<RedDBRuntime>, tokio::task::JoinHand
         .expect("loopback listener");
     let addr = listener.local_addr().expect("ephemeral address");
 
-    let runtime =
-        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
     let rt_for_listener = runtime.clone();
     let handle = tokio::spawn(async move {
         start_redwire_listener_on(listener, rt_for_listener)
@@ -414,12 +413,8 @@ async fn assert_binary_enqueue_wakes_waiter(prepared: bool) {
 async fn cancelled_session_retains_lease_until_blocking_query_finishes() {
     tokio::time::timeout(Duration::from_secs(8), async {
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
-        runtime
-            .execute_query("CREATE QUEUE qrw_lease")
-            .expect("queue");
-        runtime
-            .execute_query("QUEUE GROUP CREATE qrw_lease workers")
-            .expect("group");
+        runtime.exec("CREATE QUEUE qrw_lease");
+        runtime.exec("QUEUE GROUP CREATE qrw_lease workers");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let addr = listener.local_addr().expect("address");
         let rt_for_session = Arc::clone(&runtime);

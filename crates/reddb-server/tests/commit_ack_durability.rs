@@ -1,3 +1,5 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_grpc_proto::{self as proto, red_db_client::RedDbClient};
 use reddb_server::replication::{AwaitOutcome, CommitPolicy, QuorumConfig, ReplicationConfig};
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -8,6 +10,7 @@ use reddb_server::{RedDBError, RedDBGrpcServer, RedDBOptions, RedDBRuntime, RedD
 use reddb_wire::legacy::WireValue;
 use reddb_wire::query_with_params::ParamValue;
 use reddb_wire::redwire::{self, Frame, MessageKind};
+use runtime_ext::RuntimeTestExt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,9 +51,7 @@ fn primary() -> RedDBRuntime {
 }
 
 fn create_commits(runtime: &RedDBRuntime) {
-    runtime
-        .execute_query("CREATE TABLE commits (id INT)")
-        .expect("valid primary setup or SQL statement");
+    runtime.exec("CREATE TABLE commits (id INT)");
 }
 
 fn primary_restarted_with(
@@ -93,9 +94,7 @@ fn ack_timeout_is_uncertain_even_without_the_old_opt_in_flag() {
     for flag in [None, Some("false"), Some("true")] {
         let _flag = EnvGuard::set("RED_COMMIT_FAIL_ON_TIMEOUT", flag);
         let runtime = primary();
-        runtime
-            .execute_query("INSERT INTO commits (id) VALUES (1)")
-            .expect("valid primary setup or SQL statement");
+        runtime.exec("INSERT INTO commits (id) VALUES (1)");
         let lsn = runtime.primary_logical_head_lsn();
         let error = runtime
             .enforce_commit_policy_for_request(lsn, Some(CommitPolicy::AckN(1)))
@@ -103,12 +102,7 @@ fn ack_timeout_is_uncertain_even_without_the_old_opt_in_flag() {
         assert!(matches!(error, RedDBError::CommitUncertain { lsn: actual, .. } if actual == lsn));
         assert!(error.to_string().contains("is stored on this server"));
         assert_eq!(
-            runtime
-                .execute_query("SELECT id FROM commits")
-                .expect("valid primary setup or SQL statement")
-                .result
-                .records
-                .len(),
+            runtime.exec("SELECT id FROM commits").result.records.len(),
             1
         );
     }
@@ -120,12 +114,8 @@ fn distinct_replicas_must_ack_the_actual_commit_position() {
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
     let runtime = primary();
-    runtime
-        .execute_query("INSERT INTO commits (id) VALUES (1)")
-        .expect("valid primary setup or SQL statement");
-    runtime
-        .execute_query("INSERT INTO commits (id) VALUES (2)")
-        .expect("valid primary setup or SQL statement");
+    runtime.exec("INSERT INTO commits (id) VALUES (1)");
+    runtime.exec("INSERT INTO commits (id) VALUES (2)");
     let lsn = runtime.primary_logical_head_lsn();
     runtime
         .ack_primary_replica_lsn_and_prune("replica-a", lsn, lsn, 0, 0)
@@ -279,9 +269,7 @@ fn create_jobs(runtime: &RedDBRuntime) {
 }
 
 fn ack_frame(runtime: &RedDBRuntime) -> Frame {
-    let delivered = runtime
-        .execute_query("QUEUE READ jobs GROUP workers CONSUMER w COUNT 1")
-        .expect("read the message");
+    let delivered = runtime.exec("QUEUE READ jobs GROUP workers CONSUMER w COUNT 1");
     let id = delivered.result.records[0]
         .get("message_id")
         .and_then(|value| value.as_text())
@@ -313,9 +301,7 @@ fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
     let stream = |id, kind, json: &str| {
         build_stream_frame(id, 5, kind, json.as_bytes().to_vec()).expect("stream frame")
     };
-    let inserted = runtime
-        .execute_query("INSERT INTO commits (id) VALUES (9) RETURNING rid")
-        .expect("a row to delete");
+    let inserted = runtime.exec("INSERT INTO commits (id) VALUES (9) RETURNING rid");
     let rid = match inserted.result.records[0].get("rid") {
         Some(reddb_types::Value::UnsignedInteger(rid)) => rid.to_string(),
         Some(reddb_types::Value::Integer(rid)) => rid.to_string(),
@@ -415,9 +401,7 @@ fn binary_writes_store_nothing_when_the_policy_cannot_be_met() {
     .expect("frame");
     let reply = redwire_reply(&runtime, &[insert]);
     assert_eq!(reply.kind, MessageKind::Error);
-    let rows = runtime
-        .execute_query("SELECT id FROM commits")
-        .expect("read the table");
+    let rows = runtime.exec("SELECT id FROM commits");
     assert!(rows.result.records.is_empty());
 }
 
@@ -448,12 +432,7 @@ fn explicit_transaction_defers_ack_and_retains_its_strongest_policy_until_commit
     assert!(matches!(error, RedDBError::CommitUncertain { lsn, .. } if lsn == start + 1));
     assert!(!runtime.connection_in_transaction(9101));
     assert_eq!(
-        runtime
-            .execute_query("SELECT id FROM commits")
-            .expect("valid primary setup or SQL statement")
-            .result
-            .records
-            .len(),
+        runtime.exec("SELECT id FROM commits").result.records.len(),
         3
     );
     executor
@@ -515,9 +494,7 @@ fn unsupported_or_invalid_durability_is_rejected_before_mutation() {
             .is_err());
     }
     let is_unchanged = |runtime: &RedDBRuntime, start: u64| {
-        let rows = runtime
-            .execute_query("SELECT id FROM commits")
-            .expect("read the table");
+        let rows = runtime.exec("SELECT id FROM commits");
         assert!(rows.result.records.is_empty());
         assert_eq!(runtime.primary_logical_head_lsn(), start);
     };
@@ -576,12 +553,7 @@ fn sql_prefixes_and_prepared_writes_cannot_skip_ack_policy() {
         "{error}"
     );
     assert_eq!(
-        runtime
-            .execute_query("SELECT id FROM commits")
-            .expect("valid primary setup or SQL statement")
-            .result
-            .records
-            .len(),
+        runtime.exec("SELECT id FROM commits").result.records.len(),
         3
     );
 }
@@ -626,9 +598,7 @@ fn transaction_cannot_replace_ack_count_with_a_smaller_quorum() {
         ReplicationConfig::primary().with_quorum(reddb_server::replication::QuorumConfig::sync(1)),
     ))
     .expect("valid primary setup or SQL statement");
-    runtime
-        .execute_query("CREATE TABLE commits (id INT)")
-        .expect("valid primary setup or SQL statement");
+    runtime.exec("CREATE TABLE commits (id INT)");
     let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -661,12 +631,7 @@ fn transaction_cannot_replace_ack_count_with_a_smaller_quorum() {
         "{error}"
     );
     assert_eq!(
-        runtime
-            .execute_query("SELECT id FROM commits")
-            .expect("valid primary setup or SQL statement")
-            .result
-            .records
-            .len(),
+        runtime.exec("SELECT id FROM commits").result.records.len(),
         1
     );
 }
@@ -698,9 +663,7 @@ fn primary_with_quorum(quorum: QuorumConfig) -> RedDBRuntime {
             .with_replication(ReplicationConfig::primary().with_quorum(quorum)),
     )
     .expect("quorum primary");
-    runtime
-        .execute_query("CREATE TABLE commits (id BIGINT)")
-        .expect("create table");
+    runtime.exec("CREATE TABLE commits (id BIGINT)");
     runtime
 }
 
@@ -712,9 +675,7 @@ fn b208_quorum_needs_enough_replicas_at_the_commit() {
         primary_with_quorum(QuorumConfig::sync(2).with_timeout(Duration::from_millis(50)));
     let replicas = runtime.primary_replication().expect("primary");
     let insert = || {
-        runtime
-            .execute_query("INSERT INTO commits (id) VALUES (1)")
-            .expect("insert");
+        runtime.exec("INSERT INTO commits (id) VALUES (1)");
         runtime.primary_logical_head_lsn()
     };
     let commit = |lsn| runtime.enforce_commit_policy_for_request(lsn, Some(CommitPolicy::Quorum));
@@ -997,9 +958,7 @@ fn check_every_protocol(policy: &str, runtime: &RedDBRuntime, confirmed: bool) {
             ),
         }
     }
-    let rows = runtime
-        .execute_query("SELECT id FROM commits")
-        .expect("read rows");
+    let rows = runtime.exec("SELECT id FROM commits");
     assert_eq!(rows.result.records.len(), results.len(), "{policy}");
 }
 

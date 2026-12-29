@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::VcsUseCases;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::EntityKind;
@@ -42,7 +43,7 @@ fn assert_path(runtime: &RedDBRuntime, edge: &str, score: Option<i64>, rid: u64)
     let query = format!(
         "MATCH (a)-[e:{edge}]->(b) RETURN b.score AS score, b.id AS rid, e.visible AS visible"
     );
-    let result = runtime.execute_query(&query).expect("path");
+    let result = runtime.exec(&query);
     assert_eq!(
         result.result.records.len(),
         usize::from(score.is_some()),
@@ -92,7 +93,7 @@ fn versioned_paths_survive_savepoint_commit_delete_and_rollback() {
         );
         execute(&runtime, "COMMIT");
         assert_path(&runtime, "step", Some(2), rid);
-        let call = runtime.execute_query("CALL path_scores()").expect("CALL");
+        let call = runtime.exec("CALL path_scores()");
         assert_eq!(call.result.records.len(), 1);
         assert_eq!(
             call.result.records[0].get("score"),
@@ -217,9 +218,7 @@ fn versioned_endpoint_aliases_do_not_bypass_node_or_edge_rls() {
 }
 
 fn assert_stored_node(runtime: &RedDBRuntime, rid: u64, score: Option<i64>) {
-    let rows = runtime
-        .execute_query("SELECT node_key FROM bookmarks")
-        .expect("read the referring table");
+    let rows = runtime.exec("SELECT node_key FROM bookmarks");
     assert_eq!(rows.result.records.len(), 1);
     let Some(Value::NodeRef(stored)) = rows.result.records[0].get("node_key") else {
         panic!("expected one typed NODEREF");
@@ -294,9 +293,7 @@ fn stored_noderef_tracks_logical_id_across_rollback_delete_and_reopen() {
         &runtime,
         "INSERT INTO links NODE (label, score) VALUES ('bob', 9)",
     );
-    let replacement = runtime
-        .execute_query("GRAPH PROPERTIES 'bob'")
-        .expect("new node");
+    let replacement = runtime.exec("GRAPH PROPERTIES 'bob'");
     assert_eq!(replacement.result.records.len(), 1);
     let node = &replacement.result.records[0];
     let id = node.get("node_id").and_then(Value::as_text).expect("id");

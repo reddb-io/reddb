@@ -1,4 +1,5 @@
 use super::{configure_planner, env_lock, exec, json, open_rt, text, EnvVarGuard, ScriptedStub};
+use crate::runtime_ext::RuntimeTestExt;
 use reddb_types::Value;
 
 const PLAN: &str = r#"{"intent":"factual","query":"SELECT name FROM travelers WHERE id = 1","rationale":"find the traveler"}"#;
@@ -28,7 +29,7 @@ fn two_reads_combine_independent_sources_and_preserve_the_final_query() {
         &rt,
         "INSERT INTO travelers (id, name, status, city) VALUES (1, 'Alice', 'active', 'Lima')",
     );
-    let result = rt.execute_query(ASK).expect("reviewed answer");
+    let result = rt.exec(ASK);
     let record = &result.result.records[0];
     assert_eq!(
         text(record, "answer").unwrap(),
@@ -85,7 +86,7 @@ fn one_step_cannot_read_again_and_invalid_edits_preserve_the_answer() {
     exec(&rt, "INSERT INTO travelers (id, name) VALUES (1, 'Alice')");
     exec(&rt, "SET CONFIG ai.ask.evidence_review = 'chat'");
     exec(&rt, "SET CONFIG ai.ask.max_plan_steps = 1");
-    let result = rt.execute_query(ASK).expect("base answer");
+    let result = rt.exec(ASK);
     let record = &result.result.records[0];
     assert_eq!(text(record, "answer").unwrap(), DRAFT);
     assert_eq!(
@@ -134,9 +135,7 @@ fn usd_budget_covers_planning_synthesis_review_and_retries_per_turn() {
     };
     rejected(&format!("{ASK} PLAN BUDGET 0"));
     assert_eq!(stub.request_count(), before);
-    let answer = rt
-        .execute_query(&format!("{ASK} EFFORT HIGH BUDGET 0.008010"))
-        .unwrap();
+    let answer = rt.exec(&format!("{ASK} EFFORT HIGH BUDGET 0.008010"));
     let row = &answer.result.records[0];
     assert_eq!(text(row, "answer").as_deref(), Some(DRAFT));
     assert_eq!(row.get("budget_usd"), Some(&Value::Float(0.00801)));
@@ -152,9 +151,7 @@ fn usd_budget_covers_planning_synthesis_review_and_retries_per_turn() {
     assert_eq!(stub.chat_bodies().len(), 3);
     rejected("ASK 'What is the status and city of traveler Alice?' BUDGET 0.008010");
     assert_eq!(stub.chat_bodies().len(), 5);
-    let answer = rt
-        .execute_query(&format!("{ASK} BUDGET 0.020000 EFFORT LOW"))
-        .unwrap();
+    let answer = rt.exec(&format!("{ASK} BUDGET 0.020000 EFFORT LOW"));
     let row = &answer.result.records[0];
     assert_eq!(json(row, "reasoning")["max_plan_steps"].as_u64(), Some(1));
     assert_eq!(row.get("budget_used_usd"), Some(&Value::Float(0.012000012)));
@@ -191,13 +188,13 @@ fn retrieval_shares_planner_spend_and_cache_hits_need_no_model_budget() {
     assert_eq!(stub.chat_bodies().len(), 1);
 
     exec(&rt, "SET CONFIG ai.ask.planner = false");
-    let first = rt.execute_query(&format!("{query} BUDGET 0.01")).unwrap();
+    let first = rt.exec(&format!("{query} BUDGET 0.01"));
     assert_eq!(
         text(&first.result.records[0], "answer").as_deref(),
         Some(DRAFT)
     );
     let before = stub.request_count();
-    let cached = rt.execute_query(&format!("{query} BUDGET 0")).unwrap();
+    let cached = rt.exec(&format!("{query} BUDGET 0"));
     let row = &cached.result.records[0];
     assert_eq!(row.get("cache_hit"), Some(&Value::Boolean(true)));
     assert_eq!(row.get("budget_used_usd"), Some(&Value::Float(0.0)));
@@ -231,13 +228,13 @@ fn effort_controls_planner_rounds_under_the_server_cap() {
         "CREATE TABLE travelers (id INT PRIMARY KEY, name TEXT) WITH CONTEXT INDEX ON (name)",
     );
     exec(&rt, "INSERT INTO travelers (id, name) VALUES (1, 'Alice')");
-    let low = rt.execute_query(&format!("{ASK} EFFORT LOW")).unwrap();
+    let low = rt.exec(&format!("{ASK} EFFORT LOW"));
     let record = &low.result.records[0];
     assert_eq!(record.get("budget_exhausted"), Some(&Value::Boolean(true)));
     assert_eq!(record.get("max_plan_steps"), Some(&Value::Integer(1)));
     assert_eq!(stub.chat_bodies().len(), 1);
     for (clause, limit, used) in [("", 2, 2), ("EFFORT XXHIGH", 5, 1), ("STEPS 4", 4, 1)] {
-        let result = rt.execute_query(&format!("{ASK} {clause}")).unwrap();
+        let result = rt.exec(&format!("{ASK} {clause}"));
         let record = &result.result.records[0];
         assert_eq!(text(record, "answer").as_deref(), Some(DRAFT));
         let trace = json(record, "reasoning");
@@ -263,7 +260,7 @@ fn systemone_never_switches_the_selected_provider() {
     );
     exec(&rt, "INSERT INTO travelers (id, name) VALUES (1, 'Alice')");
     exec(&rt, "SET CONFIG ai.ask.evidence_review = 'systemone'");
-    let result = rt.execute_query(ASK).expect("provider stays unchanged");
+    let result = rt.exec(ASK);
     let record = &result.result.records[0];
     assert_eq!(text(record, "answer").unwrap(), DRAFT);
     assert!(json(record, "reasoning").get("review").is_none());

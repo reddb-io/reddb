@@ -4893,7 +4893,7 @@ mod tests {
             (Some("127.0.0.1:4000"), false, true),
             (Some("[::1]:4000"), false, true),
         ] {
-            let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
             let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
                 enabled: true,
                 require_auth: true,
@@ -5219,8 +5219,8 @@ mod tests {
         let (service, _) = grpc_primary_with_wal(&[]);
         let runtime = service.runtime.clone();
         let primary = runtime.primary_replication().expect("primary");
-        runtime.execute_query("CREATE QUEUE jobs").expect("queue");
-        runtime.execute_query("QUEUE PUSH jobs 'a'").expect("push");
+        runtime.exec("CREATE QUEUE jobs");
+        runtime.exec("QUEUE PUSH jobs 'a'");
         let store = runtime.db().store();
         let stored = store
             .get_collection("jobs")
@@ -5452,16 +5452,12 @@ mod tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("primary runtime");
-        runtime
-            .execute_query("CREATE TABLE items (id INT, body TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE items (id INT, body TEXT)");
         let big = "x".repeat(400);
         for i in 1..=20 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO items (id, body) VALUES ({i}, '{big}')"
-                ))
-                .expect("insert");
+            runtime.exec(&format!(
+                "INSERT INTO items (id, body) VALUES ({i}, '{big}')"
+            ));
         }
         runtime
             .record_failover_timeline_promotion("replica-promoter", 20)
@@ -5499,9 +5495,7 @@ mod tests {
         assert!(total_bytes > 2048, "snapshot must span multiple chunks");
         assert!(!chunk1.snapshot_complete);
         let next_offset = chunk1.next_snapshot_offset.expect("next offset");
-        runtime
-            .execute_query("DELETE FROM items WHERE id > 1")
-            .expect("delete rows");
+        runtime.exec("DELETE FROM items WHERE id > 1");
         runtime.checkpoint().expect("checkpoint after shrink");
 
         let mut req2 = Request::new(Empty {});
@@ -5542,16 +5536,12 @@ mod tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("primary runtime");
-        runtime
-            .execute_query("CREATE TABLE items (id INT, body TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE items (id INT, body TEXT)");
         for i in 1..=20 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO items (id, body) VALUES ({i}, '{}')",
-                    "x".repeat(400)
-                ))
-                .expect("insert");
+            runtime.exec(&format!(
+                "INSERT INTO items (id, body) VALUES ({i}, '{}')",
+                "x".repeat(400)
+            ));
         }
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
         let fetch = |headers: Vec<(&'static str, String)>| {
@@ -5591,9 +5581,7 @@ mod tests {
         let checksum = first.snapshot_checksum.expect("checksum");
         let mut image = first.snapshot_chunk.expect("bytes");
         assert_eq!(image.len(), 4096);
-        runtime
-            .execute_query("DELETE FROM items WHERE id > 1")
-            .expect("delete rows");
+        runtime.exec("DELETE FROM items WHERE id > 1");
         runtime.checkpoint().expect("checkpoint");
         loop {
             let piece = fetch(headers(image.len(), Some(&token)))
@@ -6559,7 +6547,7 @@ mod tests {
     #[tokio::test]
     async fn create_kv_stores_the_same_values_as_http() {
         use reddb_types::Value;
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let http = crate::server::RedDBServer::new(runtime.clone());
         let grpc = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
         let create = |payload: String| {

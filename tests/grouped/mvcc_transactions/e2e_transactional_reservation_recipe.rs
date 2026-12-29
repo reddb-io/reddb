@@ -25,7 +25,7 @@ enum ReservationAttempt {
 }
 
 fn in_memory_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn persistent_runtime(db: &support::TempDbFile) -> RedDBRuntime {

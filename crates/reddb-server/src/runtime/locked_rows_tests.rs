@@ -1,7 +1,7 @@
 use crate::application::entity::{DeleteEntityInput, PatchEntityInput};
 use crate::application::ports::RuntimeEntityPort;
 use crate::runtime::mvcc::set_current_connection_id;
-use crate::{RedDBOptions, RedDBRuntime};
+use crate::RedDBRuntime;
 use reddb_types::Value;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ const ARRIVAL: Duration = Duration::from_millis(300);
 const LAST: i64 = 2_400;
 
 fn tables() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let rows: Vec<String> = (1..=LAST).map(|id| format!("({id}, {id}, 'a')")).collect();
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, n INT, v TEXT)",
@@ -303,7 +303,7 @@ fn forty_eight_clients_change_one_row_in_both_orders() {
 
 #[test]
 fn a_statement_that_runs_again_counts_once() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, n INT) WITH EVENTS TO heard",
         "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)",

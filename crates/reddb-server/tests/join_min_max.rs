@@ -1,6 +1,6 @@
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use std::sync::Arc;
 
 fn rows(runtime: &RedDBRuntime, sql: &str, columns: &[&str]) -> Vec<Vec<String>> {
@@ -60,7 +60,7 @@ fn check(runtime: &RedDBRuntime, who: &str) {
 
 #[test]
 fn min_and_max_over_a_join() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let run = |sql: &str| {
         runtime
             .execute_query(sql)

@@ -2498,8 +2498,7 @@ mod tests {
     #[test]
     fn a_refused_row_late_in_a_list_leaves_no_row_behind() {
         let rt = make_runtime();
-        rt.execute_query("CREATE TABLE people (id INT PRIMARY KEY)")
-            .expect("table");
+        rt.exec("CREATE TABLE people (id INT PRIMARY KEY)");
         let insert = |keys: &[usize]| {
             let rows: Vec<_> = keys
                 .iter()
@@ -2514,7 +2513,7 @@ mod tests {
             )
         };
         let count = || {
-            let rows = rt.execute_query("SELECT * FROM people").expect("people");
+            let rows = rt.exec("SELECT * FROM people");
             rows.result.records.len()
         };
         let mut keys: Vec<usize> = (0..1_200).collect();

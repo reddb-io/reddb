@@ -1,8 +1,9 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 
 fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -27,9 +28,7 @@ fn within_filters_queue_messages() {
 
     set_current_connection_id(801);
 
-    let acme = rt
-        .execute_query("WITHIN TENANT 'acme' QUEUE LEN jobs")
-        .unwrap();
+    let acme = rt.exec("WITHIN TENANT 'acme' QUEUE LEN jobs");
     let n = acme
         .result
         .records
@@ -43,9 +42,7 @@ fn within_filters_queue_messages() {
         "acme should see 2 messages"
     );
 
-    let globex = rt
-        .execute_query("WITHIN TENANT 'globex' QUEUE LEN jobs")
-        .unwrap();
+    let globex = rt.exec("WITHIN TENANT 'globex' QUEUE LEN jobs");
     let n = globex
         .result
         .records
@@ -58,7 +55,7 @@ fn within_filters_queue_messages() {
         reddb_types::Value::UnsignedInteger(1),
         "globex should see 1 message"
     );
-    let unbound = rt.execute_query("QUEUE LEN jobs").unwrap();
+    let unbound = rt.exec("QUEUE LEN jobs");
     let n = unbound
         .result
         .records
@@ -100,9 +97,7 @@ fn within_filters_timeseries_points() {
 
     set_current_connection_id(804);
 
-    let acme = rt
-        .execute_query("WITHIN TENANT 'acme' SELECT metric, value FROM metrics")
-        .unwrap();
+    let acme = rt.exec("WITHIN TENANT 'acme' SELECT metric, value FROM metrics");
     assert_eq!(
         acme.result.records.len(),
         2,
@@ -110,9 +105,7 @@ fn within_filters_timeseries_points() {
         acme.result.records
     );
 
-    let globex = rt
-        .execute_query("WITHIN TENANT 'globex' SELECT metric, value FROM metrics")
-        .unwrap();
+    let globex = rt.exec("WITHIN TENANT 'globex' SELECT metric, value FROM metrics");
     assert_eq!(globex.result.records.len(), 1);
 
     clear_current_connection_id();

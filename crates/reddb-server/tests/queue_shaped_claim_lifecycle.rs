@@ -1,8 +1,11 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -29,12 +32,10 @@ fn queue_claim_acquires_deliveries_and_locks_them() {
     exec(&rt, "QUEUE PUSH qclaim 'job-1'");
     exec(&rt, "QUEUE PUSH qclaim 'job-2'");
     exec(&rt, "QUEUE PUSH qclaim 'job-3'");
-    let first = rt
-        .execute_query(
-            "UPDATE qclaim SET status = 'processing' WHERE status = 'pending' \
+    let first = rt.exec(
+        "UPDATE qclaim SET status = 'processing' WHERE status = 'pending' \
              CLAIM LIMIT 2 ORDER BY enqueued_at ASC",
-        )
-        .expect("queue claim succeeds");
+    );
     assert_eq!(first.affected_rows, 2, "claims up to the requested limit");
     let first_ids = delivery_ids(&first);
     assert_eq!(
@@ -42,11 +43,8 @@ fn queue_claim_acquires_deliveries_and_locks_them() {
         2,
         "each claimed message carries a delivery_id"
     );
-    let second = rt
-        .execute_query(
-            "UPDATE qclaim SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC",
-        )
-        .expect("second queue claim succeeds");
+    let second =
+        rt.exec("UPDATE qclaim SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC");
     assert_eq!(
         second.affected_rows, 1,
         "the two pending deliveries stay locked; only one message is left"
@@ -59,11 +57,8 @@ fn queue_claim_delivery_id_is_a_real_lifecycle_handle() {
     exec(&rt, "CREATE QUEUE qack");
     exec(&rt, "QUEUE PUSH qack 'payload-1'");
 
-    let claimed = rt
-        .execute_query(
-            "UPDATE qack SET status = 'processing' CLAIM LIMIT 1 ORDER BY enqueued_at ASC",
-        )
-        .expect("queue claim succeeds");
+    let claimed =
+        rt.exec("UPDATE qack SET status = 'processing' CLAIM LIMIT 1 ORDER BY enqueued_at ASC");
     assert_eq!(claimed.affected_rows, 1);
     let delivery_id = delivery_ids(&claimed)
         .into_iter()
@@ -73,11 +68,8 @@ fn queue_claim_delivery_id_is_a_real_lifecycle_handle() {
         &rt,
         &format!("QUEUE ACK qack WITH delivery_id = '{delivery_id}'"),
     );
-    let empty = rt
-        .execute_query(
-            "UPDATE qack SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC",
-        )
-        .expect("claim on drained queue succeeds");
+    let empty =
+        rt.exec("UPDATE qack SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC");
     assert_eq!(empty.affected_rows, 0, "acked delivery is not re-claimable");
 }
 

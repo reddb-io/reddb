@@ -1,7 +1,7 @@
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::runtime::RuntimeQueryResult;
-use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
+use reddb_server::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
 const FIRST: &str = "00000000-0000-4000-8000-00000000000a";
@@ -63,7 +63,7 @@ fn fill(runtime: &RedDBRuntime) {
 }
 
 fn deals(index: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(
         &runtime,
         "CREATE TABLE deals (id INT PRIMARY KEY, val INT, made TIMESTAMP, seen TIMESTAMPTZ, \
@@ -274,7 +274,7 @@ fn a_refused_enum_value_tells_nothing_of_a_hidden_row() {
 
 #[test]
 fn a_policy_that_fails_on_a_row_hides_it() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(&runtime, "CREATE TABLE own (id INT)");
     root(&runtime, "INSERT INTO own (id) VALUES (1), (2), (3), (4)");
     let rows = [

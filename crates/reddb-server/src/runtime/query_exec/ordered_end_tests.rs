@@ -574,7 +574,7 @@ fn reverse_pages_stop_at_the_limit_with_and_without_a_cursor() {
     let check = |sql: &str, bound: i64| {
         let previous = READS.get();
         start(Trace::default());
-        let answer = db.execute_query(sql).unwrap();
+        let answer = db.exec(sql);
         let trace = finish();
         let expected: Vec<_> = orders
             .iter()

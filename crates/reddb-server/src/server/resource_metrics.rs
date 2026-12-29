@@ -2752,7 +2752,7 @@ mod tests {
 
     #[test]
     fn render_resource_metrics_emits_hardware_envelope_and_autotune_series() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let mut out = String::new();
         render_resource_metrics(&mut out, &runtime);
         assert!(out.contains("reddb_resource_memory_budget_bytes "));
@@ -2811,8 +2811,7 @@ mod tests {
 
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
-            seed.execute_query("CREATE TABLE items (id INTEGER, payload TEXT)")
-                .expect("create table");
+            seed.exec("CREATE TABLE items (id INTEGER, payload TEXT)");
             let pad = "x".repeat(1024);
             for i in 0..400i64 {
                 seed.execute_query_with_params(
@@ -2855,16 +2854,12 @@ mod tests {
             .effective_combine_pages(),
             "Pager combine_distance must be wired from HardwareEnvelope at runtime boot"
         );
-        let count1 = runtime
-            .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
-            .expect("cold scan");
+        let count1 = runtime.exec("SELECT COUNT(*) FROM items WHERE id >= 0");
         assert_eq!(count1.result.records.len(), 1);
         pager.prefetch_pages(&[1]);
         pager.prefetch_pages(&[2]);
         assert!(pager.read_stream_snapshot().current_distance > 1);
-        let count2 = runtime
-            .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
-            .expect("warm scan");
+        let count2 = runtime.exec("SELECT COUNT(*) FROM items WHERE id >= 0");
         assert_eq!(count2.result.records.len(), 1);
 
         let mut metrics = String::new();
@@ -2913,8 +2908,7 @@ mod tests {
 
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
-            seed.execute_query("CREATE TABLE items (id INTEGER, payload TEXT)")
-                .expect("create table");
+            seed.exec("CREATE TABLE items (id INTEGER, payload TEXT)");
             let pad = "z".repeat(1024);
             for i in 0..320i64 {
                 seed.execute_query_with_params(
@@ -2930,12 +2924,8 @@ mod tests {
         }
 
         let runtime = RedDBRuntime::with_options(opts).expect("reopen runtime");
-        let _ = runtime
-            .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
-            .expect("cold scan");
-        let _ = runtime
-            .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
-            .expect("warm scan");
+        let _ = runtime.exec("SELECT COUNT(*) FROM items WHERE id >= 0");
+        let _ = runtime.exec("SELECT COUNT(*) FROM items WHERE id >= 0");
         let blob_cache = runtime.result_blob_cache();
         let big_payload = vec![0x5Au8; 128 * 1024];
         let _ = blob_cache.put(
@@ -2988,32 +2978,22 @@ mod tests {
             .with_auto_checkpoint(0);
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
-            seed.execute_query("CREATE TABLE kv_items (id INTEGER PRIMARY KEY, val TEXT)")
-                .expect("create kv_items");
+            seed.exec("CREATE TABLE kv_items (id INTEGER PRIMARY KEY, val TEXT)");
             for i in 0..200i64 {
-                seed.execute_query(&format!(
+                seed.exec(&format!(
                     "INSERT INTO kv_items (id, val) VALUES ({i}, 'payload-{i:04}')"
-                ))
-                .expect("insert kv");
+                ));
             }
             seed.checkpoint().expect("checkpoint paged table");
         }
 
         let runtime = RedDBRuntime::with_options(opts).expect("reopen runtime");
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         for i in 0..32i64 {
-            let _ = runtime
-                .execute_query(&format!("SELECT val FROM kv_items WHERE id = {i}"))
-                .expect("cold pk lookup");
-            let _ = runtime
-                .execute_query(&format!("SELECT val FROM kv_items WHERE id = {i}"))
-                .expect("warm pk lookup");
+            let _ = runtime.exec(&format!("SELECT val FROM kv_items WHERE id = {i}"));
+            let _ = runtime.exec(&format!("SELECT val FROM kv_items WHERE id = {i}"));
         }
-        runtime
-            .execute_query("CREATE HYPERTABLE metrics_clock TIME_COLUMN ts CHUNK_INTERVAL '1s'")
-            .expect("create columnar hypertable");
+        runtime.exec("CREATE HYPERTABLE metrics_clock TIME_COLUMN ts CHUNK_INTERVAL '1s'");
         const BASE_NS: u64 = 1_700_000_000_000_000_000;
         const PERIOD_NS: u64 = 1_000_000;
         let tuples = (0..128u64)
@@ -3024,11 +3004,9 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO metrics_clock (ts, value) VALUES {tuples}"
-            ))
-            .expect("insert metrics_clock");
+        runtime.exec(&format!(
+            "INSERT INTO metrics_clock (ts, value) VALUES {tuples}"
+        ));
         assert_eq!(
             runtime
                 .seal_hypertable_chunks("metrics_clock")
@@ -3038,11 +3016,9 @@ mod tests {
 
         let lo = BASE_NS + 10 * PERIOD_NS;
         let hi = BASE_NS + 90 * PERIOD_NS - 1;
-        let res = runtime
-            .execute_query(&format!(
-                "SELECT COUNT(*) AS n FROM metrics_clock WHERE ts >= {lo} AND ts <= {hi}"
-            ))
-            .expect("clock count query");
+        let res = runtime.exec(&format!(
+            "SELECT COUNT(*) AS n FROM metrics_clock WHERE ts >= {lo} AND ts <= {hi}"
+        ));
         assert_eq!(
             res.result.records[0].get("n"),
             Some(&reddb_types::Value::Integer(80))
@@ -3106,26 +3082,20 @@ mod tests {
             .with_auto_checkpoint(0);
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed");
-            seed.execute_query("CREATE DOCUMENT docs_metrics")
-                .expect("create document");
+            seed.exec("CREATE DOCUMENT docs_metrics");
             for i in 0..160i64 {
                 let body = format!(r#"{{"score":{},"region":"sp"}}"#, i % 100);
-                seed.execute_query(&format!(
+                seed.exec(&format!(
                     "INSERT INTO docs_metrics DOCUMENT VALUES ({body})"
-                ))
-                .expect("insert doc");
+                ));
             }
             seed.checkpoint().expect("checkpoint docs_metrics");
         }
 
         let runtime = RedDBRuntime::with_options(opts).expect("reopen");
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         for _ in 0..3 {
-            let res = runtime
-                .execute_query("SELECT COUNT(*) AS n FROM docs_metrics WHERE score < 5")
-                .expect("count docs");
+            let res = runtime.exec("SELECT COUNT(*) AS n FROM docs_metrics WHERE score < 5");
             assert_eq!(
                 res.result.records[0].get("n"),
                 Some(&reddb_types::Value::Integer(10))
@@ -3165,23 +3135,17 @@ mod tests {
             RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
         )
         .expect("runtime");
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        runtime
-            .execute_query("CREATE VECTOR vec_metrics DIM 32 METRIC cosine")
-            .expect("create vector collection");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
+        runtime.exec("CREATE VECTOR vec_metrics DIM 32 METRIC cosine");
 
         for i in 0..80usize {
             let vals: Vec<String> = (0..32)
                 .map(|d| format!("{:.4}", (((i * 17 + d * 13) % 41) as f32) / 20.0 - 1.0))
                 .collect();
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO vec_metrics VECTOR (embedding, content) VALUES ([{}], 'v_{i}')",
-                    vals.join(", ")
-                ))
-                .expect("insert vector");
+            runtime.exec(&format!(
+                "INSERT INTO vec_metrics VECTOR (embedding, content) VALUES ([{}], 'v_{i}')",
+                vals.join(", ")
+            ));
         }
 
         let qvals: Vec<String> = (0..32)
@@ -3192,7 +3156,7 @@ mod tests {
             qvals.join(", ")
         );
         for _ in 0..2 {
-            let res = runtime.execute_query(&search_sql).expect("vector search");
+            let res = runtime.exec(&search_sql);
             assert_eq!(res.result.records.len(), 5);
         }
 
@@ -3246,18 +3210,14 @@ mod tests {
         let before = crate::storage::engine::pager_warmup::warmup_manifest_stats_snapshot();
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
-            seed.execute_query("CREATE TABLE warmup_items (id INT, val TEXT)")
-                .expect("create table");
+            seed.exec("CREATE TABLE warmup_items (id INT, val TEXT)");
             for i in 0..120i64 {
-                seed.execute_query(&format!(
+                seed.exec(&format!(
                     "INSERT INTO warmup_items (id, val) VALUES ({i}, 'payload_{i}')"
-                ))
-                .expect("insert row");
+                ));
             }
             seed.checkpoint().expect("checkpoint warmup_items");
-            let res = seed
-                .execute_query("SELECT COUNT(*) AS n FROM warmup_items")
-                .expect("warm query");
+            let res = seed.exec("SELECT COUNT(*) AS n FROM warmup_items");
             assert_eq!(
                 res.result.records[0].get("n"),
                 Some(&reddb_types::Value::Integer(120))
@@ -3269,9 +3229,7 @@ mod tests {
         );
 
         let runtime = RedDBRuntime::with_options(opts).expect("cold reopen runtime");
-        let res = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM warmup_items")
-            .expect("cold query");
+        let res = runtime.exec("SELECT COUNT(*) AS n FROM warmup_items");
         assert_eq!(
             res.result.records[0].get("n"),
             Some(&reddb_types::Value::Integer(120))
@@ -3324,8 +3282,7 @@ mod tests {
 
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
-            seed.execute_query("CREATE DOCUMENT geo_metrics")
-                .expect("create geo_metrics");
+            seed.exec("CREATE DOCUMENT geo_metrics");
             for i in 0..320usize {
                 let (lat, lon, h3_cell) = if i < 300 {
                     (-23.40, -46.80, cell_nw)
@@ -3335,41 +3292,36 @@ mod tests {
                 let body = format!(
                     r#"{{"loc":{{"lat":{lat},"lon":{lon}}},"h3_r7":{h3_cell},"pad":"{pad}_{i}"}}"#
                 );
-                seed.execute_query(&format!("INSERT INTO geo_metrics DOCUMENT VALUES ({body})"))
-                    .expect("insert geo doc");
+                seed.exec(&format!("INSERT INTO geo_metrics DOCUMENT VALUES ({body})"));
             }
             seed.checkpoint().expect("checkpoint geo_metrics");
         }
 
         let runtime = RedDBRuntime::with_options(opts).expect("reopen geo_metrics");
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
 
         let before = crate::storage::geo_envelope::geo_envelope_stats_snapshot();
         for _ in 0..3 {
             let res = runtime
-                .execute_query(
+                .exec(
                     "SELECT COUNT(*) AS n FROM geo_metrics WHERE GEO_WITHIN(loc, POLYGON((-23.44 -46.49), (-23.41 -46.49), (-23.41 -46.46), (-23.44 -46.46)))",
-                )
-                .expect("geo within count");
+                );
             assert_eq!(
                 res.result.records[0].get("n"),
                 Some(&reddb_types::Value::Integer(20))
             );
         }
         let all = runtime
-            .execute_query(
+            .exec(
                 "SELECT COUNT(*) AS n FROM geo_metrics WHERE GEO_WITHIN(loc, POLYGON((-24.0 -47.0), (-23.0 -47.0), (-23.0 -46.0), (-24.0 -46.0)))",
-            )
-            .expect("geo all count");
+            );
         assert_eq!(
             all.result.records[0].get("n"),
             Some(&reddb_types::Value::Integer(320))
         );
         let h3_sql = format!("SELECT COUNT(*) AS n FROM geo_metrics WHERE h3_r7 = {cell_ne}");
         for _ in 0..3 {
-            let res = runtime.execute_query(&h3_sql).expect("h3 cell count");
+            let res = runtime.exec(&h3_sql);
             assert_eq!(
                 res.result.records[0].get("n"),
                 Some(&reddb_types::Value::Integer(20))
@@ -3420,25 +3372,19 @@ mod tests {
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
         let runtime = RedDBRuntime::with_options(opts).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE orders (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)");
         for start in (0..1_200i64).step_by(200) {
             let values = (start..start + 200)
                 .map(|id| format!("({id}, {}, {})", id % 10, (id * 7) % 100))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO orders (id, grp, amt) VALUES {values}"
-                ))
-                .expect("insert batch");
+            runtime.exec(&format!(
+                "INSERT INTO orders (id, grp, amt) VALUES {values}"
+            ));
         }
         runtime.checkpoint().expect("checkpoint");
         for _ in 0..3 {
-            let res = runtime
-                .execute_query("SELECT grp, COUNT(*), SUM(amt) FROM orders GROUP BY grp")
-                .expect("group by");
+            let res = runtime.exec("SELECT grp, COUNT(*), SUM(amt) FROM orders GROUP BY grp");
             assert_eq!(res.result.records.len(), 10);
         }
 
@@ -3487,32 +3433,22 @@ mod tests {
         const MIN: u64 = 60_000_000_000;
 
         let runtime = RedDBRuntime::in_memory().expect("in_memory");
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable cache");
-        runtime
-            .execute_query("CREATE TABLE m_ts (series INT, ts BIGINT, val BIGINT)")
-            .expect("create");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
+        runtime.exec("CREATE TABLE m_ts (series INT, ts BIGINT, val BIGINT)");
         for m in 0u64..3 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO m_ts (series, ts, val) VALUES (0, {}, {})",
-                    BASE + m * MIN + 1_000_000_000,
-                    m + 10
-                ))
-                .expect("seed");
+            runtime.exec(&format!(
+                "INSERT INTO m_ts (series, ts, val) VALUES (0, {}, {})",
+                BASE + m * MIN + 1_000_000_000,
+                m + 10
+            ));
         }
-        runtime
-            .execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'")
-            .expect("opt_in");
+        runtime.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'");
         for step in 0u64..4 {
             let lo = BASE + step * 15_000_000_000;
             let hi = lo + 2 * MIN;
-            runtime
-                .execute_query(&format!(
-                    "SELECT COUNT(*), SUM(val) FROM m_ts WHERE series = 0 AND ts >= {lo} AND ts < {hi}"
-                ))
-                .expect("query");
+            runtime.exec(&format!(
+                "SELECT COUNT(*), SUM(val) FROM m_ts WHERE series = 0 AND ts >= {lo} AND ts < {hi}"
+            ));
         }
 
         let mut body = String::new();

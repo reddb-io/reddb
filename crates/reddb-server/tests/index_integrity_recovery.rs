@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 #[path = "support/fixture_tree_proof.rs"]
 mod fixture_tree_proof;
 use fixture_tree_proof::publish_fixture_tree_proof;
@@ -88,9 +91,7 @@ fn verify_rows(path: &Path, method: &str) {
         } else {
             "org_id >= 'org-a' AND org_id < 'org-b'"
         };
-        let indexed = runtime
-            .execute_query(&format!("SELECT id,payload FROM records WHERE {predicate}"))
-            .expect("cold index read");
+        let indexed = runtime.exec(&format!("SELECT id,payload FROM records WHERE {predicate}"));
         assert_eq!(indexed.result.records.len(), 1);
         assert_eq!(
             indexed.result.records[0].get("id"),
@@ -105,9 +106,7 @@ fn verify_rows(path: &Path, method: &str) {
             .verify_persisted_indexes("records")
             .expect("restored index must be complete, not just a scan fallback");
         assert!(findings.is_empty(), "{findings:?}");
-        let scan = runtime
-            .execute_query("SELECT id,org_id,payload FROM records ORDER BY id")
-            .expect("all authoritative rows");
+        let scan = runtime.exec("SELECT id,org_id,payload FROM records ORDER BY id");
         assert_eq!(
             scan.result.records.len(),
             2,
@@ -255,14 +254,10 @@ fn missing_posting_with_valid_checksum_is_detected_and_rebuilt() {
             findings[0].reason.contains("missing or invalid posting"),
             "{findings:?}"
         );
-        runtime
-            .execute_query("DROP INDEX by_org ON records")
-            .expect("discard derived index");
-        runtime
-            .execute_query(&format!(
-                "CREATE INDEX by_org ON records (org_id) USING {method}"
-            ))
-            .expect("rebuild from authoritative rows");
+        runtime.exec("DROP INDEX by_org ON records");
+        runtime.exec(&format!(
+            "CREATE INDEX by_org ON records (org_id) USING {method}"
+        ));
         runtime.checkpoint().expect("publish rebuilt index");
         assert!(runtime
             .verify_persisted_indexes("records")

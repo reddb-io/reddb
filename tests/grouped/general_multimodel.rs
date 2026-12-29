@@ -2,6 +2,8 @@
 
 #[path = "schema_query_core/e2e_append_only.rs"]
 mod e2e_append_only;
+#[path = "../support/runtime_ext.rs"]
+pub mod runtime_ext;
 
 #[path = "dml_updates/e2e_compound_assignment.rs"]
 mod e2e_compound_assignment;

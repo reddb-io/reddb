@@ -5280,7 +5280,7 @@ mod tests {
     use reddb_types::Value;
 
     fn rt() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+        RedDBRuntime::in_memory().expect("in-memory runtime")
     }
 
     #[test]
@@ -5373,9 +5373,7 @@ mod tests {
         let runtime = rt();
         exec(&runtime, "CREATE TABLE page_point (item_no INTEGER)");
         exec(&runtime, "INSERT INTO page_point (item_no) VALUES (10)");
-        let row = runtime
-            .execute_query("SELECT entity_id AS eid FROM page_point")
-            .unwrap();
+        let row = runtime.exec("SELECT entity_id AS eid FROM page_point");
         let eid = row.result.records[0].get("eid").unwrap();
         for (window, count) in [
             ("LIMIT 1 OFFSET 0", 1),
@@ -5420,10 +5418,10 @@ mod tests {
                     row.get("id").cloned(), row.get("score").cloned(), row.get("cohort").cloned()
                 )).collect::<Vec<_>>()
             };
-            let expected = values(runtime.execute_query(sql).expect("full sort").result);
+            let expected = values(runtime.exec(sql).result);
             for (limit, offset) in [(0, 0), (1, 0), (5, 3), (5, 200), (100, 3)] {
                 let query = format!("{sql} LIMIT {limit} OFFSET {offset}");
-                let actual = values(runtime.execute_query(&query).expect("top K").result);
+                let actual = values(runtime.exec(&query).result);
                 assert_eq!(actual, expected.iter().skip(offset).take(limit).cloned().collect::<Vec<_>>(), "{query}");
             }
         }
@@ -5498,8 +5496,7 @@ mod tests {
         let observe = |sql: &str| {
             runtime.invalidate_result_cache();
             runtime
-                .execute_query(sql)
-                .expect("SQL read")
+                .exec(sql)
                 .result
                 .records
                 .iter()
@@ -5643,7 +5640,7 @@ mod tests {
             }
             assert_eq!(manager.stats().sealed_count, 0);
             let sql = "SELECT id FROM projected_scan WHERE cohort >= 0";
-            runtime.execute_query(sql).expect("warm planner");
+            runtime.exec(sql);
             runtime.invalidate_result_cache();
             let (result, allocations) = measure_allocations(|| runtime.execute_query(sql));
             let result = result.expect("projected scan");
@@ -5658,9 +5655,9 @@ mod tests {
                 })
                 .collect();
             assert_eq!(ids, (1..=4096).collect());
-            let ordered = runtime.execute_query(
-                "SELECT id FROM projected_scan WHERE cohort >= 0 ORDER BY id DESC LIMIT 2 OFFSET 1"
-            ).expect("ordered projected scan");
+            let ordered = runtime.exec(
+                "SELECT id FROM projected_scan WHERE cohort >= 0 ORDER BY id DESC LIMIT 2 OFFSET 1",
+            );
             assert_eq!(ordered.result.records.len(), 2);
             assert_eq!(
                 ordered.result.records[0].get("id"),
@@ -5671,7 +5668,7 @@ mod tests {
                 Some(&Value::Integer(4094))
             );
             let aliased = "SELECT cohort AS bucket FROM projected_scan WHERE id > 5 ORDER BY id DESC LIMIT 2 OFFSET 1";
-            runtime.execute_query(aliased).expect("warm alias");
+            runtime.exec(aliased);
             runtime.invalidate_result_cache();
             let (answer, alias_cost) = measure_allocations(|| runtime.execute_query(aliased));
             let rows = answer.expect("aliased projection").result.records;
@@ -5680,9 +5677,7 @@ mod tests {
                 assert_eq!(row.get("bucket"), Some(&Value::Integer(0)));
                 assert!(row.get("id").is_none() && row.get("payload").is_none());
             }
-            let selected = runtime
-                .execute_query("SELECT payload FROM projected_scan WHERE id = 4096")
-                .expect("selected payload");
+            let selected = runtime.exec("SELECT payload FROM projected_scan WHERE id = 4096");
             assert_eq!(selected.result.records.len(), 1);
             assert_eq!(
                 selected.result.records[0].get("payload"),
@@ -5779,7 +5774,7 @@ mod tests {
                             .is_some());
                     }
                     let sql = format!("SELECT id FROM indexed_projection {predicate}");
-                    runtime.execute_query(&sql).expect("warm planner");
+                    runtime.exec(&sql);
                     runtime.invalidate_result_cache();
                     let (result, allocations) = measure_allocations(|| runtime.execute_query(&sql));
                     let result = result.expect("indexed projection");
@@ -5963,7 +5958,7 @@ mod tests {
         let read = |sql: &str| {
             runtime.invalidate_result_cache();
             ROW_VERSION_WALKS.with(|walks| walks.set(0));
-            let result = runtime.execute_query(sql).expect("read");
+            let result = runtime.exec(sql);
             let mut ids: Vec<i64> = result
                 .result
                 .records
@@ -6115,7 +6110,7 @@ mod tests {
             } else {
                 format!("SELECT payload FROM {table} WHERE org_id >= 'org-a'")
             };
-            let result = runtime.execute_query(&sql).expect("indexed MVCC lookup");
+            let result = runtime.exec(&sql);
             assert_eq!(
                 result.result.records.len(),
                 1,
@@ -6237,9 +6232,7 @@ mod tests {
             } else {
                 format!("SELECT payload FROM {table} WHERE org_id >= 'org-a'")
             };
-            let result = runtime
-                .execute_query(&sql)
-                .expect("dangling posting lookup");
+            let result = runtime.exec(&sql);
             assert_eq!(
                 result.result.records.len(),
                 1,
@@ -6311,17 +6304,17 @@ mod tests {
             &runtime,
             "INSERT INTO plan_values (id) VALUES (1), (2), (3), (4)",
         );
-        let result = runtime.execute_query(
+        let result = runtime.exec(
             "SELECT id * 2 AS doubled FROM plan_values WHERE id >= 2 ORDER BY id DESC LIMIT 1 OFFSET 1",
-        ).expect("canonical read plan");
+        );
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("doubled"),
             Some(&Value::Integer(6))
         );
-        let result = runtime.execute_query(
+        let result = runtime.exec(
             "SELECT id * 2 AS doubled FROM plan_values LIMIT 9223372036854775807 OFFSET 9223372036854775807",
-        ).expect("wide SQL scan bounds must not wrap or panic");
+        );
         assert!(result.result.records.is_empty());
     }
 
@@ -6341,9 +6334,7 @@ mod tests {
             &runtime,
             r#"INSERT INTO point_docs DOCUMENT VALUES ({"seq":1})"#,
         );
-        let rows = runtime
-            .execute_query("SELECT rid FROM point_docs")
-            .expect("document scan");
+        let rows = runtime.exec("SELECT rid FROM point_docs");
         let rid = match rows.result.records[0].get("rid") {
             Some(Value::UnsignedInteger(rid)) => *rid,
             Some(Value::Integer(rid)) => u64::try_from(*rid).expect("non-negative RID"),
@@ -6351,20 +6342,16 @@ mod tests {
         };
         let assert_point_reads = |runtime: &RedDBRuntime| {
             for key in [rid.to_string(), format!("'{rid}'")] {
-                let result = runtime
-                    .execute_query(&format!("SELECT seq FROM point_docs WHERE rid = {key}"))
-                    .expect("point lookup");
+                let result = runtime.exec(&format!("SELECT seq FROM point_docs WHERE rid = {key}"));
                 assert_eq!(result.result.records.len(), 1, "RID {key}");
                 assert_eq!(
                     result.result.records[0].get("seq"),
                     Some(&Value::Integer(1))
                 );
             }
-            let result = runtime
-                .execute_query(&format!(
-                    "SELECT seq FROM point_docs WHERE rid = {rid} AND seq = 2"
-                ))
-                .expect("point predicate with residual");
+            let result = runtime.exec(&format!(
+                "SELECT seq FROM point_docs WHERE rid = {rid} AND seq = 2"
+            ));
             assert!(result.result.records.is_empty());
         };
         assert_point_reads(&runtime);
@@ -6397,13 +6384,9 @@ mod tests {
             let runtime =
                 RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
             if !reopen {
-                runtime
-                    .execute_query("CREATE TABLE indexed (seq INTEGER, item TEXT, unused TEXT)")
-                    .expect("table");
-                runtime.execute_query("INSERT INTO indexed (seq, item, unused) VALUES (42, 'answer', 'unreturned'), (43, 'other', 'unreturned')").expect("rows");
-                runtime
-                    .execute_query("CREATE INDEX indexed_seq ON indexed (seq) USING HASH")
-                    .expect("index");
+                runtime.exec("CREATE TABLE indexed (seq INTEGER, item TEXT, unused TEXT)");
+                runtime.exec("INSERT INTO indexed (seq, item, unused) VALUES (42, 'answer', 'unreturned'), (43, 'other', 'unreturned')");
+                runtime.exec("CREATE INDEX indexed_seq ON indexed (seq) USING HASH");
             }
             let index = runtime
                 .index_store_ref()
@@ -6428,9 +6411,7 @@ mod tests {
                 0,
                 "point lookup should not scan; reopen={reopen}"
             );
-            let missing = runtime
-                .execute_query("SELECT item FROM indexed WHERE seq = 99")
-                .expect("indexed miss");
+            let missing = runtime.exec("SELECT item FROM indexed WHERE seq = 99");
             assert!(missing.result.records.is_empty());
         }
     }
@@ -6444,15 +6425,13 @@ mod tests {
             "INSERT INTO numeric_hash (n, item) VALUES (42.0, 'answer')",
         );
         let sql = "SELECT item FROM numeric_hash WHERE n = 42";
-        let before = runtime.execute_query(sql).expect("scan");
+        let before = runtime.exec(sql);
         assert_eq!(before.result.records.len(), 1);
         exec(
             &runtime,
             "CREATE INDEX numeric_hash_n ON numeric_hash (n) USING HASH",
         );
-        let after = runtime
-            .execute_query(sql)
-            .expect("indexed numeric equality");
+        let after = runtime.exec(sql);
         assert_eq!(after.result.records.len(), 1);
         assert_eq!(
             after.result.records[0].get("item"),
@@ -6557,11 +6536,9 @@ mod tests {
         exec(&rt, "INSERT INTO nullable_values (id) VALUES (1)");
         exec(&rt, "INSERT INTO nullable_values (id, n) VALUES (2, 1)");
         for predicate in ["n + 1 > 1", "ABS(v.n) > 0"] {
-            let result = rt
-                .execute_query(&format!(
-                    "SELECT id FROM nullable_values AS v WHERE {predicate}"
-                ))
-                .expect("omitted nullable columns do not reject the query");
+            let result = rt.exec(&format!(
+                "SELECT id FROM nullable_values AS v WHERE {predicate}"
+            ));
             assert_eq!(result.result.records.len(), 1);
             assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
         }
@@ -6973,7 +6950,7 @@ mod tests {
             assert!(seen.len() == next - 1 || (!enabled && seen.len() == next));
             assert_eq!(seen, (1..=seen.len() as i64).collect::<Vec<_>>());
         }
-        assert_eq!(runtime.execute_query(sql).unwrap().result.records.len(), 5);
+        assert_eq!(runtime.exec(sql).result.records.len(), 5);
     }
 
     fn check_indexed_read_retries_after_publication() {
@@ -7049,7 +7026,7 @@ mod tests {
             super::try_indexed_table_query(&db, &query, store, context.clone())
                 .map(|rows| rows.unwrap().len())
         };
-        let rows = || runtime.execute_query(sql).unwrap().result.records.len();
+        let rows = || runtime.exec(sql).result.records.len();
 
         transaction("BEGIN");
         assert_eq!(by_index(&snapshot().0), Some(1), "nothing changed yet");
@@ -7148,7 +7125,7 @@ mod tests {
             ] {
                 let found = by_key(sql, context);
                 assert!(found.is_none() || found == old, "{sql}: {found:?}");
-                let rows = runtime.execute_query(sql).unwrap().result.records;
+                let rows = runtime.exec(sql).result.records;
                 assert_eq!(rows.len(), 1, "{sql}");
                 assert_eq!(rows[0].get("marker"), Some(&Value::text("old")), "{sql}");
             }
@@ -7175,15 +7152,7 @@ mod tests {
             "SELECT * FROM items WHERE id = 3",
             "SELECT * FROM items WHERE code = 'b'",
         ] {
-            assert!(
-                runtime
-                    .execute_query(sql)
-                    .unwrap()
-                    .result
-                    .records
-                    .is_empty(),
-                "{sql}"
-            );
+            assert!(runtime.exec(sql).result.records.is_empty(), "{sql}");
         }
         transaction("BEGIN");
         transaction("UPDATE items SET marker = 'open' WHERE id = 2");
@@ -7268,7 +7237,7 @@ mod tests {
         for (id, expected) in [(1, None), (2, None), (3, row(30)), (9, row(20))] {
             let sql = format!("SELECT * FROM items WHERE id = {id}");
             assert_eq!(number_by_key(&runtime, &sql), expected, "{sql}");
-            let rows = runtime.execute_query(&sql).unwrap().result.records;
+            let rows = runtime.exec(&sql).result.records;
             assert_eq!(rows.len(), usize::from(expected.is_some()), "{sql}");
         }
     }
@@ -7309,7 +7278,7 @@ mod tests {
             for table in ["plain", "session"] {
                 for (id, expected) in [(1, 1), (2, 0), (3, 1), (4, 0)] {
                     let sql = format!("SELECT * FROM {table} WHERE id = {id}");
-                    let rows = runtime.execute_query(&sql).unwrap().result.records;
+                    let rows = runtime.exec(&sql).result.records;
                     assert_eq!(rows.len(), expected, "{when}: {sql}");
                 }
             }
@@ -7362,7 +7331,7 @@ mod tests {
             set_current_auth_identity("alice".into(), crate::auth::Role::Read);
             for (id, expected) in [(1, 1), (2, 0), (3, 0)] {
                 let sql = format!("SELECT * FROM notes WHERE id = {id}");
-                let rows = runtime.execute_query(&sql).unwrap().result.records;
+                let rows = runtime.exec(&sql).result.records;
                 assert_eq!(rows.len(), expected, "{when}: {sql}");
             }
             clear_current_auth_identity();
@@ -7632,24 +7601,17 @@ mod tests {
             .hash_lookup("pk_big", idx.hash_lookup_name().as_ref(), key.as_ref())
             .expect("hash lookup");
         assert_eq!(hits.len(), 1, "BIGINT PK hash lookup must find exact row");
-        let hit = rt
-            .execute_query("SELECT id, label FROM pk_big WHERE id = 12")
-            .expect("pk eq");
+        let hit = rt.exec("SELECT id, label FROM pk_big WHERE id = 12");
         assert_eq!(hit.result.records.len(), 1);
         assert_eq!(hit.result.records[0].get("id"), Some(&Value::BigInt(12)));
         assert_eq!(
             hit.result.records[0].get("label"),
             Some(&Value::text("row-12"))
         );
-        let miss = rt
-            .execute_query("SELECT id, label FROM pk_big WHERE id = 999999")
-            .expect("pk eq miss");
+        let miss = rt.exec("SELECT id, label FROM pk_big WHERE id = 999999");
         assert!(miss.result.records.is_empty());
-        let in_hit = rt
-            .execute_query(
-                "SELECT id, label FROM pk_big WHERE id IN (3, 7, 3, 15, 999) ORDER BY id",
-            )
-            .expect("pk in");
+        let in_hit =
+            rt.exec("SELECT id, label FROM pk_big WHERE id IN (3, 7, 3, 15, 999) ORDER BY id");
         let ids: Vec<_> = in_hit
             .result
             .records
@@ -7661,21 +7623,17 @@ mod tests {
             vec![Value::BigInt(3), Value::BigInt(7), Value::BigInt(15)]
         );
 
-        let in_miss = rt
-            .execute_query("SELECT id FROM pk_big WHERE id IN (998, 999)")
-            .expect("pk in miss");
+        let in_miss = rt.exec("SELECT id FROM pk_big WHERE id IN (998, 999)");
         assert!(in_miss.result.records.is_empty());
     }
 
     #[test]
     fn parameterized_between_and_in_use_indexes_and_match_literal_results() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        rt.execute_query(
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        rt.exec(
             "CREATE TABLE page_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, title TEXT NOT NULL)",
-        )
-        .expect("create table");
-        rt.execute_query("CREATE INDEX page_items_org_score_idx ON page_items (org_id, score)")
-            .expect("create composite index");
+        );
+        rt.exec("CREATE INDEX page_items_org_score_idx ON page_items (org_id, score)");
 
         let mut vals = Vec::new();
         for i in 1..=600i64 {
@@ -7683,19 +7641,16 @@ mod tests {
             let score = (i % 100) as f64 * 10.0 + 0.5;
             vals.push(format!("({i}, {org_id}, {score:.1}, 'item-{i}')"));
         }
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO page_items (id, org_id, score, title) VALUES {}",
             vals.join(", ")
-        ))
-        .expect("seed");
+        ));
 
-        let lit_page = rt
-            .execute_query(
-                "SELECT id, title, score FROM page_items \
+        let lit_page = rt.exec(
+            "SELECT id, title, score FROM page_items \
                  WHERE org_id = 3 AND score BETWEEN 100.0 AND 700.0 \
                  ORDER BY score DESC, id ASC LIMIT 10 OFFSET 2",
-            )
-            .expect("literal page");
+        );
         let param_page = rt
             .execute_query_with_params(
                 "SELECT id, title, score FROM page_items \
@@ -7755,7 +7710,7 @@ mod tests {
             "CREATE INDEX idx_skew_common ON skew_and (common) USING HASH",
             "CREATE INDEX idx_skew_score ON skew_and (score) USING BTREE",
         ] {
-            rt.execute_query(sql).expect("ddl");
+            rt.exec(sql);
         }
         for batch in (0..1024i64).step_by(128) {
             let vals: Vec<String> = (batch..batch + 128)
@@ -7770,11 +7725,10 @@ mod tests {
                     format!("({id}, {rare}, {common}, {id}, '{tag}')")
                 })
                 .collect();
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO skew_and (id, rare, common, score, tag) VALUES {}",
                 vals.join(", ")
-            ))
-            .expect("seed");
+            ));
         }
 
         let extract_ids = |res: &crate::RuntimeQueryResult| -> Vec<i64> {
@@ -7787,30 +7741,21 @@ mod tests {
                 })
                 .collect()
         };
-        let r1 = rt
-            .execute_query(
-                "SELECT id FROM skew_and WHERE rare = 1 AND common = 1 AND tag = 'keep' \
+        let r1 = rt.exec(
+            "SELECT id FROM skew_and WHERE rare = 1 AND common = 1 AND tag = 'keep' \
                  ORDER BY id DESC LIMIT 3 OFFSET 1",
-            )
-            .expect("skewed eq");
+        );
         assert_eq!(extract_ids(&r1), vec![700, 600, 500]);
-        let empty = rt
-            .execute_query("SELECT id FROM skew_and WHERE rare = 9999 AND common = 1")
-            .expect("empty eq");
+        let empty = rt.exec("SELECT id FROM skew_and WHERE rare = 9999 AND common = 1");
         assert!(empty.result.records.is_empty());
-        rt.execute_query("DELETE FROM skew_and WHERE id IN (5, 50, 200, 350)")
-            .expect("delete to disorder postings");
-        let r2 = rt
-            .execute_query("SELECT id FROM skew_and WHERE rare = 1 AND common = 1 ORDER BY id ASC")
-            .expect("disordered eq");
+        rt.exec("DELETE FROM skew_and WHERE id IN (5, 50, 200, 350)");
+        let r2 = rt.exec("SELECT id FROM skew_and WHERE rare = 1 AND common = 1 ORDER BY id ASC");
         assert_eq!(extract_ids(&r2), vec![100, 300, 400, 500, 600, 700, 800]);
-        let r3 = rt
-            .execute_query(
-                "SELECT id FROM skew_and \
+        let r3 = rt.exec(
+            "SELECT id FROM skew_and \
                  WHERE rare = 1 AND common = 1 AND score BETWEEN 150 AND 750 \
                  ORDER BY id DESC LIMIT 3 OFFSET 1",
-            )
-            .expect("eq + range");
+        );
         assert_eq!(extract_ids(&r3), vec![600, 500, 400]);
 
         assert_eq!(
@@ -7858,11 +7803,7 @@ mod tests {
             let sql = format!(
                 "SELECT ts, metric_val FROM ht_chrono WHERE device_id = {device} ORDER BY ts {order} LIMIT 10"
             );
-            let records = rt
-                .execute_query(&sql)
-                .expect("filtered top ten")
-                .result
-                .records;
+            let records = rt.exec(&sql).result.records;
             assert_eq!(records.len(), 10);
             let mut rows = (device..2600).step_by(16).collect::<Vec<_>>();
             if order.starts_with("DESC") {
@@ -8075,12 +8016,10 @@ mod tests {
                 vec![Value::Null, Value::Null],
                 "{phase}: big Top-K ASC NULLS FIRST"
             );
-            let grp_last = rt
-                .execute_query(
-                    "SELECT bucket, SUM(amount) AS s FROM b107_orders \
+            let grp_last = rt.exec(
+                "SELECT bucket, SUM(amount) AS s FROM b107_orders \
                      GROUP BY bucket ORDER BY SUM(amount) DESC NULLS LAST, bucket ASC LIMIT 1",
-                )
-                .expect("group sum desc nulls last");
+            );
             assert_eq!(
                 (
                     grp_last.result.records[0].get("bucket"),
@@ -8090,12 +8029,10 @@ mod tests {
                 "{phase}: GROUP BY SUM DESC NULLS LAST"
             );
 
-            let grp_alias_last = rt
-                .execute_query(
-                    "SELECT bucket, SUM(amount) AS s FROM b107_orders \
+            let grp_alias_last = rt.exec(
+                "SELECT bucket, SUM(amount) AS s FROM b107_orders \
                      GROUP BY bucket ORDER BY s DESC NULLS LAST, bucket ASC LIMIT 1",
-                )
-                .expect("group sum alias desc nulls last");
+            );
             assert_eq!(
                 (
                     grp_alias_last.result.records[0].get("bucket"),
@@ -8105,12 +8042,10 @@ mod tests {
                 "{phase}: GROUP BY alias DESC NULLS LAST"
             );
 
-            let grp_first = rt
-                .execute_query(
-                    "SELECT bucket, SUM(amount) AS s FROM b107_orders \
+            let grp_first = rt.exec(
+                "SELECT bucket, SUM(amount) AS s FROM b107_orders \
                      GROUP BY bucket ORDER BY SUM(amount) DESC NULLS FIRST, bucket ASC LIMIT 1",
-                )
-                .expect("group sum desc nulls first");
+            );
             assert_eq!(
                 (
                     grp_first.result.records[0].get("bucket"),
@@ -8137,12 +8072,10 @@ mod tests {
                 vec![Value::Null, Value::Integer(20), Value::Integer(10)],
                 "{phase}: GROUP BY key DESC NULLS FIRST"
             );
-            let win_last = rt
-                .execute_query(
-                    "SELECT doc_id, ROW_NUMBER() OVER (ORDER BY amount DESC NULLS LAST) AS rn \
+            let win_last = rt.exec(
+                "SELECT doc_id, ROW_NUMBER() OVER (ORDER BY amount DESC NULLS LAST) AS rn \
                      FROM b107_orders ORDER BY rn ASC",
-                )
-                .expect("window desc nulls last");
+            );
             let win_ids_last: Vec<Value> = win_last
                 .result
                 .records
@@ -8159,12 +8092,10 @@ mod tests {
                 ],
                 "{phase}: window DESC NULLS LAST"
             );
-            let win_first = rt
-                .execute_query(
-                    "SELECT doc_id, ROW_NUMBER() OVER (ORDER BY amount DESC NULLS FIRST) AS rn \
+            let win_first = rt.exec(
+                "SELECT doc_id, ROW_NUMBER() OVER (ORDER BY amount DESC NULLS FIRST) AS rn \
                      FROM b107_orders ORDER BY rn ASC",
-                )
-                .expect("window desc nulls first");
+            );
             let win_ids_first: Vec<Value> = win_first
                 .result
                 .records
@@ -8184,20 +8115,16 @@ mod tests {
         };
         {
             let rt = crate::runtime::RedDBRuntime::with_options(opts.clone()).expect("open");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
-            rt.execute_query(
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            rt.exec(
                 "CREATE TABLE b107_orders (doc_id INT PRIMARY KEY, score INT, bucket INT, amount BIGINT)",
-            )
-            .expect("create b107_orders");
-            rt.execute_query(
+            );
+            rt.exec(
                 "INSERT INTO b107_orders (doc_id, score, bucket, amount) VALUES \
                  (1, 10, 1, NULL), (2, 40, 2, 23), (3, 20, 2, 10), (4, 30, 3, 18)",
-            )
-            .expect("seed b107_orders");
+            );
 
-            rt.execute_query("CREATE TABLE b107_big (id INT PRIMARY KEY, amount BIGINT)")
-                .expect("create b107_big");
+            rt.exec("CREATE TABLE b107_big (id INT PRIMARY KEY, amount BIGINT)");
             let mut big_vals = Vec::with_capacity(64);
             for i in 1..=56i64 {
                 big_vals.push(format!("({i}, {})", i * 10));
@@ -8205,28 +8132,22 @@ mod tests {
             for i in 57..=64i64 {
                 big_vals.push(format!("({i}, NULL)"));
             }
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO b107_big (id, amount) VALUES {}",
                 big_vals.join(",")
-            ))
-            .expect("seed b107_big");
+            ));
 
-            rt.execute_query("CREATE TABLE b107_null_grp (id INT PRIMARY KEY, grp INT, v INT)")
-                .expect("create b107_null_grp");
-            rt.execute_query(
+            rt.exec("CREATE TABLE b107_null_grp (id INT PRIMARY KEY, grp INT, v INT)");
+            rt.exec(
                 "INSERT INTO b107_null_grp (id, grp, v) VALUES \
                  (1, NULL, 5), (2, 10, 1), (3, 20, 2), (4, NULL, 7)",
-            )
-            .expect("seed b107_null_grp");
+            );
 
             verify_all(&rt, "resident_noindex");
 
-            rt.execute_query("CREATE INDEX idx_b107_amt ON b107_orders (amount) USING BTREE")
-                .expect("create btree on b107_orders");
-            rt.execute_query("CREATE INDEX idx_b107_big_amt ON b107_big (amount) USING BTREE")
-                .expect("create btree on b107_big");
-            rt.execute_query("CREATE INDEX idx_b107_grp_v ON b107_null_grp (grp, v) USING BTREE")
-                .expect("create covering btree on b107_null_grp");
+            rt.exec("CREATE INDEX idx_b107_amt ON b107_orders (amount) USING BTREE");
+            rt.exec("CREATE INDEX idx_b107_big_amt ON b107_big (amount) USING BTREE");
+            rt.exec("CREATE INDEX idx_b107_grp_v ON b107_null_grp (grp, v) USING BTREE");
 
             verify_all(&rt, "resident_btree");
 
@@ -8235,8 +8156,7 @@ mod tests {
         }
         {
             let rt = crate::runtime::RedDBRuntime::with_options(opts).expect("reopen");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             verify_all(&rt, "reopen_btree");
         }
     }
@@ -8276,12 +8196,10 @@ mod tests {
                 vec![2, 4],
                 "{phase}: non-projected ORDER BY score DESC"
             );
-            let src_res = rt
-                .execute_query(
-                    "SELECT doc_id, score AS ord_score FROM b107_docs \
+            let src_res = rt.exec(
+                "SELECT doc_id, score AS ord_score FROM b107_docs \
                      ORDER BY score DESC, doc_id ASC LIMIT 2",
-                )
-                .expect("order by source col on aliased projection");
+            );
             assert_eq!(src_res.result.columns, vec!["doc_id", "ord_score"]);
             assert_eq!(
                 src_res.result.records[0].get("doc_id"),
@@ -8298,12 +8216,10 @@ mod tests {
                 Some(&Value::Integer(4)),
                 "{phase}: source col row 1"
             );
-            let alias_res = rt
-                .execute_query(
-                    "SELECT doc_id, score AS ord_score FROM b107_docs \
+            let alias_res = rt.exec(
+                "SELECT doc_id, score AS ord_score FROM b107_docs \
                      ORDER BY ord_score DESC, doc_id ASC LIMIT 2",
-                )
-                .expect("order by output alias unfiltered");
+            );
             assert_eq!(alias_res.result.columns, vec!["doc_id", "ord_score"]);
             assert_eq!(
                 alias_res.result.records[0].get("doc_id"),
@@ -8325,12 +8241,10 @@ mod tests {
                 Some(&Value::Integer(30)),
                 "{phase}: output alias ord_score 1"
             );
-            let filt_res = rt
-                .execute_query(
-                    "SELECT doc_id, score AS ord_score FROM b107_docs \
+            let filt_res = rt.exec(
+                "SELECT doc_id, score AS ord_score FROM b107_docs \
                      WHERE bucket >= 1 ORDER BY ord_score DESC, doc_id ASC LIMIT 2",
-                )
-                .expect("order by output alias filtered");
+            );
             assert_eq!(filt_res.result.columns, vec!["doc_id", "ord_score"]);
             assert_eq!(
                 filt_res.result.records[0].get("doc_id"),
@@ -8342,12 +8256,10 @@ mod tests {
                 Some(&Value::Integer(4)),
                 "{phase}: filtered output alias row 1"
             );
-            let null_alias_res = rt
-                .execute_query(
-                    "SELECT doc_id, amount AS ord_amt FROM b107_docs \
+            let null_alias_res = rt.exec(
+                "SELECT doc_id, amount AS ord_amt FROM b107_docs \
                      ORDER BY ord_amt DESC NULLS LAST LIMIT 1",
-                )
-                .expect("order by nullable output alias DESC NULLS LAST");
+            );
             assert_eq!(
                 null_alias_res.result.records[0].get("doc_id"),
                 Some(&Value::Integer(2)),
@@ -8358,12 +8270,10 @@ mod tests {
                 Some(&Value::BigInt(23)),
                 "{phase}: nullable output alias value"
             );
-            let expr_res = rt
-                .execute_query(
-                    "SELECT doc_id, score + 1 AS ord_score FROM b107_docs \
+            let expr_res = rt.exec(
+                "SELECT doc_id, score + 1 AS ord_score FROM b107_docs \
                      ORDER BY ord_score DESC, doc_id ASC LIMIT 2",
-                )
-                .expect("order by computed expression alias");
+            );
             assert_eq!(
                 expr_res.result.records[0].get("doc_id"),
                 Some(&Value::Integer(2)),
@@ -8377,22 +8287,18 @@ mod tests {
         };
         {
             let rt = crate::runtime::RedDBRuntime::with_options(opts.clone()).expect("open");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
-            rt.execute_query(
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            rt.exec(
                 "CREATE TABLE b107_docs (doc_id INT PRIMARY KEY, score INT, bucket INT, amount BIGINT)",
-            )
-            .expect("create b107_docs");
-            rt.execute_query(
+            );
+            rt.exec(
                 "INSERT INTO b107_docs (doc_id, score, bucket, amount) VALUES \
                  (1, 10, 1, NULL), (2, 40, 2, 23), (3, 20, 2, 10), (4, 30, 3, 18)",
-            )
-            .expect("seed b107_docs");
+            );
 
             verify_alias_queries(&rt, "resident_noindex");
 
-            rt.execute_query("CREATE INDEX idx_b107_score ON b107_docs (score) USING BTREE")
-                .expect("create score btree");
+            rt.exec("CREATE INDEX idx_b107_score ON b107_docs (score) USING BTREE");
             verify_alias_queries(&rt, "resident_btree");
 
             rt.checkpoint().expect("checkpoint");
@@ -8400,8 +8306,7 @@ mod tests {
         }
         {
             let rt = crate::runtime::RedDBRuntime::with_options(opts).expect("reopen");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             verify_alias_queries(&rt, "reopen_btree");
         }
     }

@@ -1,6 +1,6 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
-use reddb::api::RedDBOptions;
 use reddb::wire::redwire::{
     decode_frame, encode_frame, start_redwire_listener_on, Frame, MessageKind, REDWIRE_MAGIC,
 };
@@ -15,14 +15,10 @@ async fn start_server() -> std::net::SocketAddr {
         .expect("bind redwire");
     let addr = listener.local_addr().expect("local_addr");
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt"));
-    runtime
-        .execute_query("CREATE TABLE t (id INTEGER, name TEXT)")
-        .expect("create");
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("rt"));
+    runtime.exec("CREATE TABLE t (id INTEGER, name TEXT)");
     for i in 1..=5 {
-        runtime
-            .execute_query(&format!("INSERT INTO t (id, name) VALUES ({i}, 'row-{i}')"))
-            .expect("insert");
+        runtime.exec(&format!("INSERT INTO t (id, name) VALUES ({i}, 'row-{i}')"));
     }
 
     tokio::spawn(async move {

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -99,9 +100,7 @@ fn test_row_patch_set() {
         }],
     });
     assert!(patched.is_ok(), "patch should succeed: {:?}", patched.err());
-    let result = query
-        .execute_query("SELECT * FROM patch_set")
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM patch_set");
 
     assert_eq!(result.result.records.len(), 1, "should have exactly 1 row");
 
@@ -150,9 +149,7 @@ fn test_row_patch_unset() {
         "unset patch should succeed: {:?}",
         patched.err()
     );
-    let result = query
-        .execute_query("SELECT * FROM patch_unset")
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM patch_unset");
 
     assert_eq!(result.result.records.len(), 1);
     let record = &result.result.records[0];
@@ -220,9 +217,7 @@ fn test_table_row_logical_identity_compatibility() {
 
     let rt = rt();
     let query = &rt;
-    query
-        .execute_query("CREATE TABLE logical_identity_rows (name TEXT, seen INT)")
-        .expect("CREATE TABLE should succeed");
+    query.exec("CREATE TABLE logical_identity_rows (name TEXT, seen INT)");
 
     let legacy = UnifiedEntity::new(
         EntityId::new(50),
@@ -284,9 +279,7 @@ fn test_table_row_logical_identity_compatibility() {
     assert!(stored_new.has_explicit_logical_id());
     assert_eq!(stored_new.logical_id(), new_id);
 
-    let selected = query
-        .execute_query("SELECT rid, name FROM logical_identity_rows WHERE rid = 100")
-        .expect("SELECT by logical id should succeed");
+    let selected = query.exec("SELECT rid, name FROM logical_identity_rows WHERE rid = 100");
     assert_eq!(selected.result.records.len(), 1);
     assert_eq!(
         selected.result.records[0].get("rid"),
@@ -296,22 +289,14 @@ fn test_table_row_logical_identity_compatibility() {
         selected.result.records[0].get("name"),
         Some(&Value::text("versioned"))
     );
-    query
-        .execute_query("UPDATE logical_identity_rows SET seen = 2 WHERE rid = 100")
-        .expect("UPDATE by logical id should succeed");
-    let updated = query
-        .execute_query("SELECT seen FROM logical_identity_rows WHERE rid = 100")
-        .expect("SELECT after logical-id update should succeed");
+    query.exec("UPDATE logical_identity_rows SET seen = 2 WHERE rid = 100");
+    let updated = query.exec("SELECT seen FROM logical_identity_rows WHERE rid = 100");
     assert_eq!(
         updated.result.records[0].get("seen"),
         Some(&Value::Integer(2))
     );
-    query
-        .execute_query("DELETE FROM logical_identity_rows WHERE rid = 100")
-        .expect("DELETE by logical id should succeed");
-    let deleted = query
-        .execute_query("SELECT name FROM logical_identity_rows WHERE rid = 100")
-        .expect("SELECT after logical-id delete should succeed");
+    query.exec("DELETE FROM logical_identity_rows WHERE rid = 100");
+    let deleted = query.exec("SELECT name FROM logical_identity_rows WHERE rid = 100");
     assert!(deleted.result.records.is_empty());
 }
 
@@ -346,9 +331,7 @@ fn test_row_patch_top_level_ttl_payload_expires_entity() {
     native
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
-    let result = query
-        .execute_query("SELECT * FROM patch_ttl_payload")
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM patch_ttl_payload");
     assert_eq!(
         result.result.records.len(),
         0,
@@ -387,9 +370,7 @@ fn test_row_patch_public_ttl_operation_expires_entity() {
     native
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
-    let result = query
-        .execute_query("SELECT * FROM patch_ttl_operation")
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM patch_ttl_operation");
     assert_eq!(
         result.result.records.len(),
         0,
@@ -410,9 +391,7 @@ fn test_row_delete() {
             ..Default::default()
         })
         .expect("create_row should succeed");
-    let result = query
-        .execute_query("SELECT * FROM delete_test")
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM delete_test");
     assert_eq!(
         result.result.records.len(),
         1,
@@ -431,9 +410,7 @@ fn test_row_delete() {
         deleted.unwrap().deleted,
         "delete should report deleted=true"
     );
-    let result = query
-        .execute_query("SELECT * FROM delete_test")
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM delete_test");
     assert_eq!(
         result.result.records.len(),
         0,
@@ -510,9 +487,7 @@ fn test_document_multiple() {
             .unwrap_or_else(|e| panic!("create_document {} failed: {:?}", i, e));
     }
 
-    let result = query
-        .execute_query("SELECT * FROM doc_multi")
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM doc_multi");
 
     assert_eq!(
         result.result.records.len(),
@@ -949,9 +924,7 @@ fn test_select_with_limit_offset() {
         "LIMIT 5 should return at most 5 rows, got {}",
         result.result.records.len()
     );
-    let result_limit = query
-        .execute_query("SELECT * FROM paginate LIMIT 3")
-        .expect("SELECT with LIMIT should succeed");
+    let result_limit = query.exec("SELECT * FROM paginate LIMIT 3");
     assert_eq!(
         result_limit.result.records.len(),
         3,
@@ -1010,9 +983,7 @@ fn test_scalar_length_without_from_returns_single_row() {
     let rt = rt();
     let query = &rt;
 
-    let result = query
-        .execute_query("SELECT LENGTH('josé') AS chars")
-        .expect("scalar SELECT without FROM should succeed");
+    let result = query.exec("SELECT LENGTH('josé') AS chars");
 
     assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get("chars") {
@@ -1413,9 +1384,7 @@ fn test_sql_insert_row_ttl_ms_expiration() {
     );
     std::thread::sleep(std::time::Duration::from_millis(10));
 
-    let before = query
-        .execute_query("SELECT * FROM ttl_rows")
-        .expect("SELECT before retention should succeed");
+    let before = query.exec("SELECT * FROM ttl_rows");
     assert_eq!(
         before.result.records.len(),
         0,
@@ -1426,9 +1395,7 @@ fn test_sql_insert_row_ttl_ms_expiration() {
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
 
-    let after = query
-        .execute_query("SELECT * FROM ttl_rows")
-        .expect("SELECT after retention should succeed");
+    let after = query.exec("SELECT * FROM ttl_rows");
     assert_eq!(
         after.result.records.len(),
         0,
@@ -1592,9 +1559,7 @@ fn test_sql_update_ttl_after_insert() {
         updated.err()
     );
 
-    let before = query
-        .execute_query("SELECT * FROM ttl_updates")
-        .expect("SELECT before retention should succeed");
+    let before = query.exec("SELECT * FROM ttl_updates");
     assert_eq!(
         before.result.records.len(),
         0,
@@ -1605,9 +1570,7 @@ fn test_sql_update_ttl_after_insert() {
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
 
-    let after = query
-        .execute_query("SELECT * FROM ttl_updates")
-        .expect("SELECT after retention should succeed");
+    let after = query.exec("SELECT * FROM ttl_updates");
     assert_eq!(
         after.result.records.len(),
         0,
@@ -1754,9 +1717,7 @@ fn test_create_table_with_ttl_applies_default_to_api_insert() {
         inserted.err()
     );
 
-    let before = query
-        .execute_query("SELECT * FROM sessions")
-        .expect("SELECT before retention should succeed");
+    let before = query.exec("SELECT * FROM sessions");
     assert_eq!(
         before.result.records.len(),
         0,
@@ -1767,9 +1728,7 @@ fn test_create_table_with_ttl_applies_default_to_api_insert() {
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
 
-    let after = query
-        .execute_query("SELECT * FROM sessions")
-        .expect("SELECT after retention should succeed");
+    let after = query.exec("SELECT * FROM sessions");
     assert_eq!(
         after.result.records.len(),
         0,
@@ -1789,9 +1748,7 @@ fn test_password_hash_and_verify() {
         "INSERT with PASSWORD() literal should succeed: {:?}",
         insert.err()
     );
-    let matching = query
-        .execute_query("SELECT VERIFY_PASSWORD(pw, 'MyP@ss123') AS ok FROM accounts")
-        .expect("VERIFY_PASSWORD SELECT should succeed");
+    let matching = query.exec("SELECT VERIFY_PASSWORD(pw, 'MyP@ss123') AS ok FROM accounts");
     let row = matching
         .result
         .records
@@ -1804,9 +1761,7 @@ fn test_password_hash_and_verify() {
         "correct password must return Boolean(true), got {ok:?}"
     );
 
-    let non_matching = query
-        .execute_query("SELECT VERIFY_PASSWORD(pw, 'wrong') AS ok FROM accounts")
-        .expect("VERIFY_PASSWORD SELECT (wrong candidate) should succeed");
+    let non_matching = query.exec("SELECT VERIFY_PASSWORD(pw, 'wrong') AS ok FROM accounts");
     let row = non_matching
         .result
         .records
@@ -1818,9 +1773,7 @@ fn test_password_hash_and_verify() {
         Value::Boolean(false),
         "wrong password must return Boolean(false), got {ok:?}"
     );
-    let raw = query
-        .execute_query("SELECT pw FROM accounts")
-        .expect("raw SELECT of password should succeed");
+    let raw = query.exec("SELECT pw FROM accounts");
     let row = raw.result.records.first().expect("at least one row");
     if let Some(pw_value) = row.get("pw") {
         match pw_value {
@@ -1846,27 +1799,23 @@ fn test_password_hash_and_verify() {
         })
         .expect("UPDATE with PASSWORD() should succeed");
 
-    let old_after_update = query
-        .execute_query("SELECT VERIFY_PASSWORD(pw, 'MyP@ss123') AS ok FROM accounts")
-        .expect("VERIFY_PASSWORD old candidate after update should succeed");
+    let old_after_update =
+        query.exec("SELECT VERIFY_PASSWORD(pw, 'MyP@ss123') AS ok FROM accounts");
     assert_eq!(
         old_after_update.result.records[0].get("ok"),
         Some(&Value::Boolean(false)),
         "old password must stop matching after UPDATE"
     );
 
-    let new_after_update = query
-        .execute_query("SELECT VERIFY_PASSWORD(pw, 'NewP@ss456') AS ok FROM accounts")
-        .expect("VERIFY_PASSWORD new candidate after update should succeed");
+    let new_after_update =
+        query.exec("SELECT VERIFY_PASSWORD(pw, 'NewP@ss456') AS ok FROM accounts");
     assert_eq!(
         new_after_update.result.records[0].get("ok"),
         Some(&Value::Boolean(true)),
         "new password must match after UPDATE"
     );
 
-    let raw_after_update = query
-        .execute_query("SELECT pw FROM accounts")
-        .expect("raw SELECT of updated password should succeed");
+    let raw_after_update = query.exec("SELECT pw FROM accounts");
     match raw_after_update.result.records[0].get("pw") {
         Some(Value::Password(h)) => {
             assert!(h.starts_with("$argon2id$v=19$"), "{h}");
@@ -1898,22 +1847,16 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
         })
         .expect("INSERT with SECRET() must succeed once the vault is wired");
 
-    let decrypted = query
-        .execute_query("SELECT name, token FROM creds")
-        .expect("SELECT should succeed");
+    let decrypted = query.exec("SELECT name, token FROM creds");
     let row = decrypted.result.records.first().expect("at least one row");
     let tok_val = row.get("token").expect("token column present");
     assert!(
         matches!(tok_val, Value::Secret(_)),
         "SELECT keeps secrets masked: {tok_val:?}"
     );
-    query
-        .execute_query("SET CONFIG secret.auto_decrypt = false")
-        .expect("SET CONFIG should succeed");
+    query.exec("SET CONFIG secret.auto_decrypt = false");
 
-    let masked = query
-        .execute_query("SELECT name, token FROM creds")
-        .expect("SELECT with auto_decrypt=false should succeed");
+    let masked = query.exec("SELECT name, token FROM creds");
     let row = masked.result.records.first().expect("at least one row");
     let tok_val = row.get("token").expect("token column present");
     match tok_val {
@@ -1926,9 +1869,7 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
         other => panic!("expected Value::Secret when auto_decrypt is off, got {other:?}"),
     }
 
-    query
-        .execute_query("SET CONFIG secret.auto_decrypt = true")
-        .expect("SET CONFIG auto_decrypt=true should succeed");
+    query.exec("SET CONFIG secret.auto_decrypt = true");
     query
         .execute(ExecuteQueryInput {
             query: "UPDATE creds SET token = SECRET('sk_live_updated') WHERE name = 'stripe'"
@@ -1936,28 +1877,21 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
         })
         .expect("UPDATE with SECRET() should succeed once the vault is wired");
 
-    let updated_decrypted = query
-        .execute_query("SELECT name, token FROM creds")
-        .expect("SELECT updated secret should succeed");
+    let updated_decrypted = query.exec("SELECT name, token FROM creds");
     assert!(matches!(
         updated_decrypted.result.records[0].get("token"),
         Some(Value::Secret(_))
     ));
     assert_eq!(
         query
-            .execute_query("SELECT name FROM creds WHERE token = 'sk_live_updated'")
-            .expect("queries compute with real secret values")
+            .exec("SELECT name FROM creds WHERE token = 'sk_live_updated'")
             .result
             .records
             .len(),
         1
     );
-    query
-        .execute_query("SET CONFIG secret.auto_decrypt = false")
-        .expect("SET CONFIG auto_decrypt=false should succeed");
-    let updated_masked = query
-        .execute_query("SELECT name, token FROM creds")
-        .expect("SELECT updated secret with auto_decrypt=false should succeed");
+    query.exec("SET CONFIG secret.auto_decrypt = false");
+    let updated_masked = query.exec("SELECT name, token FROM creds");
     match updated_masked.result.records[0].get("token") {
         Some(Value::Secret(bytes)) => {
             assert!(
@@ -1979,12 +1913,9 @@ fn test_fast_entity_id_lookup_persistent() {
         .expect("open persistent runtime");
     let q = &rt;
 
-    q.execute_query("INSERT INTO fastid (name) VALUES ('alice')")
-        .expect("insert should succeed");
+    q.exec("INSERT INTO fastid (name) VALUES ('alice')");
 
-    let all = q
-        .execute_query("SELECT * FROM fastid")
-        .expect("select all should succeed");
+    let all = q.exec("SELECT * FROM fastid");
     let eid = match all
         .result
         .records
@@ -2019,17 +1950,13 @@ fn test_rid_filter_with_bloom_probe_keeps_row_sets() {
         })
         .expect("insert should succeed");
 
-    let all = query
-        .execute_query("SELECT * FROM rid_bloom_probe")
-        .expect("select all should succeed");
+    let all = query.exec("SELECT * FROM rid_bloom_probe");
     let rid = match all.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(n)) => *n,
         other => panic!("rid was not UnsignedInteger: {other:?}"),
     };
 
-    let by_rid = query
-        .execute_query(&format!("SELECT * FROM rid_bloom_probe WHERE rid = {rid}"))
-        .expect("select by present rid should succeed");
+    let by_rid = query.exec(&format!("SELECT * FROM rid_bloom_probe WHERE rid = {rid}"));
     let by_rid_and_dept = query
         .execute(ExecuteQueryInput {
             query: format!(
@@ -2049,11 +1976,9 @@ fn test_rid_filter_with_bloom_probe_keeps_row_sets() {
     );
 
     let absent_rid = rid + 1000;
-    let absent_by_rid = query
-        .execute_query(&format!(
-            "SELECT * FROM rid_bloom_probe WHERE rid = {absent_rid}"
-        ))
-        .expect("select by absent rid should succeed");
+    let absent_by_rid = query.exec(&format!(
+        "SELECT * FROM rid_bloom_probe WHERE rid = {absent_rid}"
+    ));
     let absent_by_rid_and_dept = query
         .execute(ExecuteQueryInput {
             query: format!(
@@ -2072,13 +1997,9 @@ fn test_drop_table_cleans_contract_and_indices() {
     let query = &rt;
     let entity = EntityUseCases::new(&rt);
 
-    query
-        .execute_query("CREATE TABLE drop_cleanup (id TEXT PRIMARY KEY, name TEXT)")
-        .expect("CREATE TABLE must succeed");
+    query.exec("CREATE TABLE drop_cleanup (id TEXT PRIMARY KEY, name TEXT)");
 
-    query
-        .execute_query("CREATE INDEX idx_name ON drop_cleanup (name) USING HASH")
-        .expect("CREATE INDEX must succeed");
+    query.exec("CREATE INDEX idx_name ON drop_cleanup (name) USING HASH");
 
     entity
         .create_row(CreateRowInput {
@@ -2091,13 +2012,9 @@ fn test_drop_table_cleans_contract_and_indices() {
         })
         .expect("insert must succeed");
 
-    query
-        .execute_query("DROP TABLE drop_cleanup")
-        .expect("DROP TABLE must succeed");
+    query.exec("DROP TABLE drop_cleanup");
 
-    query
-        .execute_query("CREATE TABLE drop_cleanup (id TEXT, email TEXT UNIQUE)")
-        .expect("re-creating same-named table after drop must succeed");
+    query.exec("CREATE TABLE drop_cleanup (id TEXT, email TEXT UNIQUE)");
 
     entity
         .create_row(CreateRowInput {
@@ -2131,9 +2048,7 @@ fn test_primary_key_enforcement_rejects_duplicates() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-    query
-        .execute_query("CREATE TABLE pk_users (id TEXT PRIMARY KEY, name TEXT)")
-        .expect("CREATE TABLE with PRIMARY KEY must succeed");
+    query.exec("CREATE TABLE pk_users (id TEXT PRIMARY KEY, name TEXT)");
 
     entity
         .create_row(CreateRowInput {
@@ -2167,9 +2082,7 @@ fn test_unique_constraint_rejects_duplicates_allows_null() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-    query
-        .execute_query("CREATE TABLE uq_users (id TEXT, email TEXT UNIQUE)")
-        .expect("CREATE TABLE with UNIQUE must succeed");
+    query.exec("CREATE TABLE uq_users (id TEXT, email TEXT UNIQUE)");
 
     entity
         .create_row(CreateRowInput {
@@ -2224,9 +2137,7 @@ fn test_patch_respects_unique_but_allows_self_update() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-    query
-        .execute_query("CREATE TABLE patch_uq (id TEXT, email TEXT UNIQUE)")
-        .expect("CREATE TABLE must succeed");
+    query.exec("CREATE TABLE patch_uq (id TEXT, email TEXT UNIQUE)");
 
     let first = entity
         .create_row(CreateRowInput {
@@ -2322,9 +2233,7 @@ fn test_with_timestamps_auto_populates_on_insert_and_update() {
     let query = &rt;
     let entity = EntityUseCases::new(&rt);
 
-    query
-        .execute_query("CREATE TABLE ts_auto (name TEXT) WITH timestamps = true")
-        .expect("CREATE TABLE ... WITH timestamps = true must succeed");
+    query.exec("CREATE TABLE ts_auto (name TEXT) WITH timestamps = true");
 
     let out = entity
         .create_row(CreateRowInput {
@@ -2354,9 +2263,7 @@ fn test_with_timestamps_auto_populates_on_insert_and_update() {
             }],
         })
         .expect("patch must succeed");
-    let select_after = query
-        .execute_query("SELECT * FROM ts_auto")
-        .expect("SELECT after patch must succeed");
+    let select_after = query.exec("SELECT * FROM ts_auto");
     let rec_after = select_after
         .result
         .records
@@ -2388,9 +2295,7 @@ fn test_with_timestamps_rejects_user_set_created_at_on_insert() {
     let query = &rt;
     let entity = EntityUseCases::new(&rt);
 
-    query
-        .execute_query("CREATE TABLE ts_guard (name TEXT) WITH timestamps = true")
-        .expect("CREATE TABLE must succeed");
+    query.exec("CREATE TABLE ts_guard (name TEXT) WITH timestamps = true");
 
     let err = entity
         .create_row(CreateRowInput {
@@ -2415,9 +2320,7 @@ fn finding_1_select_after_bulk_insert_same_process_in_memory() {
     let query = &rt;
     let entity = EntityUseCases::new(&rt);
 
-    query
-        .execute_query("CREATE TABLE f1_mem (id BIGINT PRIMARY KEY, name TEXT, age INT)")
-        .expect("CREATE TABLE must succeed");
+    query.exec("CREATE TABLE f1_mem (id BIGINT PRIMARY KEY, name TEXT, age INT)");
 
     const N: usize = 50;
     for i in 0..N {
@@ -2434,17 +2337,13 @@ fn finding_1_select_after_bulk_insert_same_process_in_memory() {
             .unwrap_or_else(|e| panic!("insert {i} must succeed: {e:?}"));
     }
 
-    let all = query
-        .execute_query("SELECT * FROM f1_mem")
-        .expect("SELECT must succeed");
+    let all = query.exec("SELECT * FROM f1_mem");
     assert_eq!(
         all.result.records.len(),
         N,
         "SELECT * must return all {N} inserted rows in the same process"
     );
-    let ranged = query
-        .execute_query("SELECT * FROM f1_mem WHERE age BETWEEN 20 AND 40")
-        .expect("SELECT WHERE must succeed");
+    let ranged = query.exec("SELECT * FROM f1_mem WHERE age BETWEEN 20 AND 40");
     assert!(
         !ranged.result.records.is_empty(),
         "SELECT … WHERE age BETWEEN … must return at least one of the {N} inserted rows"
@@ -2464,9 +2363,7 @@ fn finding_1_select_after_bulk_insert_persistent_reopen() {
         {
             let query = &rt;
             let entity = EntityUseCases::new(&rt);
-            query
-                .execute_query("CREATE TABLE f1_disk (id BIGINT PRIMARY KEY, name TEXT)")
-                .expect("CREATE TABLE must succeed");
+            query.exec("CREATE TABLE f1_disk (id BIGINT PRIMARY KEY, name TEXT)");
             for i in 0..N {
                 entity
                     .create_row(CreateRowInput {
@@ -2487,9 +2384,7 @@ fn finding_1_select_after_bulk_insert_persistent_reopen() {
     let rt2 = reddb::RedDBRuntime::with_options(reddb::api::RedDBOptions::persistent(&path_str))
         .expect("reopen persistent runtime");
     let query2 = &rt2;
-    let all = query2
-        .execute_query("SELECT * FROM f1_disk")
-        .expect("SELECT after reopen must succeed");
+    let all = query2.exec("SELECT * FROM f1_disk");
     assert_eq!(
         all.result.records.len(),
         N,
@@ -2637,13 +2532,9 @@ fn test_direct_patch_rejects_reserved_tree_metadata() {
 fn test_select_config_function_accepts_bare_path_and_default() {
     let rt = rt();
     let query = &rt;
-    query
-        .execute_query("SET CONFIG ai.default.provider = 'groq'")
-        .expect("SET CONFIG should succeed");
+    query.exec("SET CONFIG ai.default.provider = 'groq'");
 
-    let configured = query
-        .execute_query("SELECT CONFIG(ai.default.provider, openai) AS provider")
-        .expect("scalar CONFIG() select should succeed");
+    let configured = query.exec("SELECT CONFIG(ai.default.provider, openai) AS provider");
 
     assert_eq!(configured.result.records.len(), 1);
     match configured.result.records[0].get("provider") {
@@ -2651,9 +2542,7 @@ fn test_select_config_function_accepts_bare_path_and_default() {
         other => panic!("expected configured provider text, got {:?}", other),
     }
 
-    let fallback = query
-        .execute_query("SELECT CONFIG(ai.default.missing, openai) AS provider")
-        .expect("CONFIG() fallback select should succeed");
+    let fallback = query.exec("SELECT CONFIG(ai.default.missing, openai) AS provider");
 
     assert_eq!(fallback.result.records.len(), 1);
     match fallback.result.records[0].get("provider") {
@@ -2691,8 +2580,7 @@ fn test_kv_function_filters_rows_and_uses_bare_default() {
     }
 
     let admins = query
-        .execute_query("SELECT name FROM kv_fn_users WHERE role = KV(cfg_lookup, default.role, guest) ORDER BY name ASC")
-        .expect("SELECT with KV() should succeed");
+        .exec("SELECT name FROM kv_fn_users WHERE role = KV(cfg_lookup, default.role, guest) ORDER BY name ASC");
 
     let admin_names = admins
         .result
@@ -2706,8 +2594,7 @@ fn test_kv_function_filters_rows_and_uses_bare_default() {
     assert_eq!(admin_names, vec!["Alice".to_string(), "Cara".to_string()]);
 
     let guests = query
-        .execute_query("SELECT name FROM kv_fn_users WHERE role = KV(cfg_lookup, missing.role, guest) ORDER BY name ASC")
-        .expect("SELECT with KV() fallback should succeed");
+        .exec("SELECT name FROM kv_fn_users WHERE role = KV(cfg_lookup, missing.role, guest) ORDER BY name ASC");
 
     let guest_names = guests
         .result
@@ -2735,9 +2622,7 @@ fn test_update_accepts_config_assignment_and_kv_filter() {
         })
         .expect("create_kv should succeed");
 
-    query
-        .execute_query("SET CONFIG app.users.default.tier = 'premium'")
-        .expect("SET CONFIG should succeed");
+    query.exec("SET CONFIG app.users.default.tier = 'premium'");
 
     for (name, role) in [("Alice", "admin"), ("Bob", "guest"), ("Cara", "admin")] {
         entity
@@ -2754,11 +2639,8 @@ fn test_update_accepts_config_assignment_and_kv_filter() {
     }
 
     query
-        .execute_query("UPDATE kv_update_users SET tier = CONFIG(app.users.default.tier, free) WHERE role = KV(cfg_update, default.role, guest)")
-        .expect("UPDATE with CONFIG()/KV() should succeed");
-    let result = query
-        .execute_query("SELECT name, tier FROM kv_update_users ORDER BY name ASC")
-        .expect("SELECT after UPDATE should succeed");
+        .exec("UPDATE kv_update_users SET tier = CONFIG(app.users.default.tier, free) WHERE role = KV(cfg_update, default.role, guest)");
+    let result = query.exec("SELECT name, tier FROM kv_update_users ORDER BY name ASC");
 
     let tiers = result
         .result

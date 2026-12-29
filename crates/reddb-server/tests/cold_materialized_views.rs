@@ -1,4 +1,7 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn cold_materialized_views_survive_replacement_and_drop_without_catalog_growth() {
@@ -11,15 +14,9 @@ fn cold_materialized_views_survive_replacement_and_drop_without_catalog_growth()
                 .with_bounded_disk_residency(true);
             {
                 let runtime = RedDBRuntime::with_options(options.clone()).unwrap();
-                runtime
-                    .execute_query("CREATE TABLE orders (id INT, total INT)")
-                    .unwrap();
-                runtime
-                    .execute_query("INSERT INTO orders (id, total) VALUES (1, 100)")
-                    .unwrap();
-                runtime
-                    .execute_query("CREATE MATERIALIZED VIEW paid_orders AS SELECT * FROM orders")
-                    .unwrap();
+                runtime.exec("CREATE TABLE orders (id INT, total INT)");
+                runtime.exec("INSERT INTO orders (id, total) VALUES (1, 100)");
+                runtime.exec("CREATE MATERIALIZED VIEW paid_orders AS SELECT * FROM orders");
                 runtime.checkpoint().unwrap();
             }
             for cycle in 0..4 {
@@ -31,11 +28,9 @@ fn cold_materialized_views_survive_replacement_and_drop_without_catalog_growth()
                         .any(|v| v.name == "paid_orders"),
                     "view missing after cold open {cycle}"
                 );
-                runtime
-                    .execute_query(
-                        "CREATE OR REPLACE MATERIALIZED VIEW paid_orders AS SELECT * FROM orders",
-                    )
-                    .unwrap();
+                runtime.exec(
+                    "CREATE OR REPLACE MATERIALIZED VIEW paid_orders AS SELECT * FROM orders",
+                );
                 let manager = runtime
                     .db()
                     .store()
@@ -52,13 +47,10 @@ fn cold_materialized_views_survive_replacement_and_drop_without_catalog_growth()
                     count, 1,
                     "replacement accumulated catalog rows on cycle {cycle}"
                 );
-                runtime
-                    .execute_query("REFRESH MATERIALIZED VIEW paid_orders")
-                    .unwrap();
+                runtime.exec("REFRESH MATERIALIZED VIEW paid_orders");
                 assert_eq!(
                     runtime
-                        .execute_query("SELECT * FROM paid_orders")
-                        .unwrap()
+                        .exec("SELECT * FROM paid_orders")
                         .result
                         .records
                         .len(),
@@ -68,9 +60,7 @@ fn cold_materialized_views_survive_replacement_and_drop_without_catalog_growth()
             }
             {
                 let runtime = RedDBRuntime::with_options(options.clone()).unwrap();
-                runtime
-                    .execute_query("DROP MATERIALIZED VIEW paid_orders")
-                    .unwrap();
+                runtime.exec("DROP MATERIALIZED VIEW paid_orders");
                 runtime.checkpoint().unwrap();
             }
             let runtime = RedDBRuntime::with_options(options).unwrap();

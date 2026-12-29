@@ -2,6 +2,8 @@
 
 #[path = "events_retention/e2e_collection_retention_policy.rs"]
 mod e2e_collection_retention_policy;
+#[path = "../support/runtime_ext.rs"]
+pub mod runtime_ext;
 
 #[path = "timeseries_remaining/e2e_continuous_aggregate.rs"]
 mod e2e_continuous_aggregate;

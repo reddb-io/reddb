@@ -1,5 +1,8 @@
 #![cfg(feature = "turbo-crash-inject")]
 
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb_server::runtime::turbo_crash_inject::{install, InjectionPoint, TurboCrashInjector};
@@ -108,11 +111,9 @@ fn search_contents(rt: &RedDBRuntime, collection: &str, query: &[f32], k: usize)
         .map(|v| format!("{v}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let hits = rt
-        .execute_query(&format!(
-            "VECTOR SEARCH {collection} SIMILAR TO [{lit}] LIMIT {k}"
-        ))
-        .expect("search");
+    let hits = rt.exec(&format!(
+        "VECTOR SEARCH {collection} SIMILAR TO [{lit}] LIMIT {k}"
+    ));
     hits.result
         .records
         .iter()
@@ -140,8 +141,7 @@ fn crash_before_index_commit_recovers_via_wal_replay() {
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("boot persistent");
-        rt.execute_query("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine")
-            .expect("create");
+        rt.exec("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine");
         insert_vector(&rt, "cx", "survivor", &synth_vector(0));
 
         let _injector = install_panic_injector(InjectionPoint::BeforeIndexCommit);
@@ -166,8 +166,7 @@ fn crash_mid_checkpoint_does_not_lose_acked_inserts() {
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("boot persistent");
-        rt.execute_query("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine")
-            .expect("create");
+        rt.exec("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine");
         for i in 0..5 {
             insert_vector(&rt, "cx", &format!("v{i}"), &synth_vector(i));
         }
@@ -200,8 +199,7 @@ fn crash_in_partial_tail_recovers_to_clean_boundary() {
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("boot persistent");
-        rt.execute_query("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine")
-            .expect("create");
+        rt.exec("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine");
         for i in 0..n {
             insert_vector(&rt, "cx", &format!("v{i}"), &synth_vector(i));
         }

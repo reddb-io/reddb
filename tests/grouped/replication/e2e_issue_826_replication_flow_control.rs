@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -124,9 +125,7 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
         .expect("replica_a registers");
-    runtime
-        .execute_query("CREATE TABLE issue_826_flow (id INTEGER, name TEXT)")
-        .expect("create table");
+    runtime.exec("CREATE TABLE issue_826_flow (id INTEGER, name TEXT)");
     let (_, metrics) = get(runtime.clone(), "/metrics");
     assert_eq!(
         metric_value(&metrics, "reddb_replication_flow_control_soft_target_lsn "),
@@ -134,11 +133,9 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
     );
     assert!(!runtime.write_gate().is_flow_throttled());
     for id in 1..=8 {
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO issue_826_flow (id, name) VALUES ({id}, 'r{id}')"
-            ))
-            .expect("insert row");
+        runtime.exec(&format!(
+            "INSERT INTO issue_826_flow (id, name) VALUES ({id}, 'r{id}')"
+        ));
     }
     runtime.write_gate().flow_control().configure_soft_target(2);
     let (status, metrics) = get(runtime.clone(), "/metrics");
@@ -190,9 +187,7 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         0,
         "throttle metric should clear after recovery:\n{metrics}"
     );
-    runtime
-        .execute_query("INSERT INTO issue_826_flow (id, name) VALUES (100, 'ok')")
-        .expect("write admitted after recovery");
+    runtime.exec("INSERT INTO issue_826_flow (id, name) VALUES (100, 'ok')");
 
     handle.abort();
 }

@@ -800,11 +800,9 @@ mod tests {
             2,
             "two rows share the key"
         );
-        let updated = runtime
-            .execute_query(
-                "UPDATE snapshots SET id = id, payload = NULL WHERE seq < 8 AND payload IS NOT NULL",
-            )
-            .expect("an unchanged key cannot newly violate its constraint");
+        let updated = runtime.exec(
+            "UPDATE snapshots SET id = id, payload = NULL WHERE seq < 8 AND payload IS NOT NULL",
+        );
         assert_eq!(updated.affected_rows, 2);
         assert!(values(
             &runtime,
@@ -833,12 +831,10 @@ mod tests {
             .execute_query("INSERT INTO accounts (id, v) VALUES ('a', 'duplicate')")
             .expect_err("a primary key on disk must still reject its duplicate");
         assert!(error.to_string().contains("primary key"), "{error}");
-        runtime
-            .execute_query(
-                "INSERT INTO accounts (id, v) VALUES ('b', 'upserted') \
+        runtime.exec(
+            "INSERT INTO accounts (id, v) VALUES ('b', 'upserted') \
                  ON CONFLICT (id) DO UPDATE SET v = 'upserted'",
-            )
-            .expect("upsert over a row on disk");
+        );
         assert_eq!(
             values(&runtime, "SELECT v FROM accounts WHERE id = 'b'", "v"),
             vec![Value::text("upserted")]
@@ -846,15 +842,9 @@ mod tests {
         assert!(runtime
             .execute_query("UPDATE accounts SET id = 'a' WHERE id = 'b'")
             .is_err());
-        runtime
-            .execute_query("UPDATE accounts SET v = 'again' WHERE id = 'a'")
-            .expect("update that keeps its key");
-        runtime
-            .execute_query("DELETE FROM accounts WHERE id = 'a'")
-            .expect("delete");
-        runtime
-            .execute_query("INSERT INTO accounts (id, v) VALUES ('a', 'reborn')")
-            .expect("key freed by delete");
+        runtime.exec("UPDATE accounts SET v = 'again' WHERE id = 'a'");
+        runtime.exec("DELETE FROM accounts WHERE id = 'a'");
+        runtime.exec("INSERT INTO accounts (id, v) VALUES ('a', 'reborn')");
         assert_eq!(
             values(&runtime, "SELECT id FROM accounts ORDER BY id", "id"),
             vec![Value::text("a"), Value::text("b")]
@@ -872,12 +862,10 @@ mod tests {
             .execute_query("INSERT INTO accounts (id, v) VALUES ('a', 'duplicate')")
             .expect_err("duplicate primary key on disk");
         assert!(error.to_string().contains("primary key"), "{error}");
-        runtime
-            .execute_query(
-                "INSERT INTO accounts (id, v) VALUES ('b', 'upserted') \
+        runtime.exec(
+            "INSERT INTO accounts (id, v) VALUES ('b', 'upserted') \
                  ON CONFLICT (id) DO UPDATE SET v = 'upserted'",
-            )
-            .expect("upsert over a row on disk");
+        );
         assert_eq!(
             values(&runtime, "SELECT v FROM accounts WHERE id = 'b'", "v"),
             vec![Value::text("upserted")]
@@ -897,9 +885,7 @@ mod tests {
             values(&runtime, "SELECT v FROM accounts WHERE id = 'a'", "v"),
             vec![Value::text("1")]
         );
-        runtime
-            .execute_query("INSERT INTO accounts (id, v) VALUES ('c', '3')")
-            .expect("new key");
+        runtime.exec("INSERT INTO accounts (id, v) VALUES ('c', '3')");
         assert_eq!(
             values(&runtime, "SELECT id FROM accounts ORDER BY id", "id").len(),
             3
@@ -915,9 +901,7 @@ mod tests {
         assert!(runtime
             .execute_query("INSERT INTO members (id, email, org) VALUES (3, 'a@x', 'o')")
             .is_err());
-        runtime
-            .execute_query("INSERT INTO members (id, email, org) VALUES (3, 'c@x', 'o')")
-            .expect("a new key is admitted");
+        runtime.exec("INSERT INTO members (id, email, org) VALUES (3, 'c@x', 'o')");
         assert_eq!(
             values(&runtime, "SELECT id FROM members ORDER BY id", "id").len(),
             3
@@ -943,9 +927,7 @@ mod tests {
     fn keyed_table(saved: bool) -> (tempfile::TempDir, Arc<RedDBRuntime>) {
         let directory = tempfile::tempdir().expect("tempdir");
         let runtime = open_keyed(&directory);
-        runtime
-            .execute_query("CREATE TABLE keyed (id BIGINT PRIMARY KEY, val TEXT, n BIGINT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE keyed (id BIGINT PRIMARY KEY, val TEXT, n BIGINT)");
         for id in 0..20 {
             let row = [Value::Integer(id), Value::text("first"), Value::Integer(0)];
             let result = runtime
@@ -1155,9 +1137,7 @@ mod tests {
             )
             .expect("open runtime"),
         );
-        runtime
-            .execute_query("CREATE TABLE keyed (id BIGINT PRIMARY KEY, val TEXT, n BIGINT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE keyed (id BIGINT PRIMARY KEY, val TEXT, n BIGINT)");
         let store = runtime.db().store();
         let before = store.wal_fsync_count();
         let start = Arc::new(std::sync::Barrier::new(USERS as usize));
@@ -1324,11 +1304,9 @@ mod tests {
         let when = format!("{kind}, {since:?}");
         let directory = tempfile::tempdir().expect("tempdir");
         let mut runtime = Arc::new(open_keyed(&directory));
-        runtime
-            .execute_query(&format!(
-                "CREATE TABLE named (name {kind} PRIMARY KEY, n BIGINT)"
-            ))
-            .expect("create table");
+        runtime.exec(&format!(
+            "CREATE TABLE named (name {kind} PRIMARY KEY, n BIGINT)"
+        ));
         let insert_into = move |runtime: &RedDBRuntime, n: usize, extra: bool| {
             let row = [key(n), Value::Integer(0)];
             let sql = if extra {
@@ -1354,9 +1332,7 @@ mod tests {
                 runtime = Arc::new(open_keyed(&directory));
             }
             Since::NewColumn { .. } => {
-                runtime
-                    .execute_query("ALTER TABLE named ADD COLUMN extra TEXT")
-                    .expect("add column");
+                runtime.exec("ALTER TABLE named ADD COLUMN extra TEXT");
             }
         }
         let lock = crate::application::collection_contract_enforcer::row_constraint_lock(
@@ -1602,9 +1578,9 @@ mod tests {
                                     ));
                                 }
                                 _ => {
-                                    runtime.execute_query("BEGIN").expect("BEGIN");
+                                    runtime.exec("BEGIN");
                                     affected(&insert);
-                                    runtime.execute_query("ROLLBACK").expect("ROLLBACK");
+                                    runtime.exec("ROLLBACK");
                                 }
                             }
                             if client == 0 && step % 100 == 99 {

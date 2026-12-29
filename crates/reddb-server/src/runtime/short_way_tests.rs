@@ -282,19 +282,15 @@ fn counted(runtime: &RedDBRuntime) -> [u64; 3] {
 }
 
 fn number(runtime: &RedDBRuntime, sql: &str) -> Option<Value> {
-    let answer = runtime.execute_query(sql).unwrap();
+    let answer = runtime.exec(sql);
     let record = answer.result.records.first()?;
     record.get("n").cloned()
 }
 
 async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
-    runtime
-        .execute_query("CREATE TABLE short (id INTEGER PRIMARY KEY, n INTEGER)")
-        .unwrap();
+    runtime.exec("CREATE TABLE short (id INTEGER PRIMARY KEY, n INTEGER)");
     for id in 1..=20 {
-        runtime
-            .execute_query(&format!("INSERT INTO short (id, n) VALUES ({id}, 0)"))
-            .unwrap();
+        runtime.exec(&format!("INSERT INTO short (id, n) VALUES ({id}, 0)"));
     }
     let mut missed = Vec::new();
     let mut new_row = 1_000;
@@ -373,19 +369,19 @@ fn left_out(missed: &str) -> bool {
 
 #[test]
 fn an_update_with_its_values_in_the_text_takes_the_short_way() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let runtime = RedDBRuntime::in_memory().unwrap();
     for table in ["short", "long"] {
         for sql in [
             format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)"),
             format!("INSERT INTO {table} (id, n, note) VALUES (1, 0, 'a'), (2, 0, 'b')"),
         ] {
-            runtime.execute_query(&sql).unwrap();
+            runtime.exec(&sql);
         }
     }
     let plans = || runtime.inner.fast_param_update_cache.read().len();
     let rows = |table: &str| {
         let sql = format!("SELECT id, n, note FROM {table} ORDER BY id");
-        let answer = runtime.execute_query(&sql).unwrap();
+        let answer = runtime.exec(&sql);
         let values =
             answer.result.records.iter().map(|record| {
                 ["id", "n", "note"].map(|column| format!("{:?}", record.get(column)))
@@ -422,7 +418,7 @@ fn an_update_with_its_values_in_the_text_takes_the_short_way() {
         let note = format!("note {n}");
         for table in ["short", "long"] {
             let sql = format!("UPDATE {table} SET n = {n}, note = '{note}' WHERE id = 2");
-            runtime.execute_query(&sql).unwrap();
+            runtime.exec(&sql);
         }
     }
     assert!(plans() <= before + 2, "a plan for every value");
@@ -461,20 +457,20 @@ async fn every_client_reaches_the_short_ways_of_a_primary() {
 
 #[tokio::test]
 async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     for table in ["open", "guarded"] {
         for sql in [
             format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"),
             format!("INSERT INTO {table} (id, n) VALUES (1, 0), (2, 0)"),
         ] {
-            runtime.execute_query(&sql).unwrap();
+            runtime.exec(&sql);
         }
     }
     for sql in [
         "CREATE POLICY one_row ON guarded USING (id <> 2)",
         "ALTER TABLE guarded ENABLE ROW LEVEL SECURITY",
     ] {
-        runtime.execute_query(sql).unwrap();
+        runtime.exec(sql);
     }
     let session = || EmbeddedRpcSession::new(Arc::clone(&runtime));
     let mut new_row = 100;
@@ -517,9 +513,7 @@ async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
             assert_eq!(took, short, "{name}, {table}, login: {login}");
         }
     }
-    runtime
-        .execute_query("ALTER TABLE guarded DISABLE ROW LEVEL SECURITY")
-        .unwrap();
+    runtime.exec("ALTER TABLE guarded DISABLE ROW LEVEL SECURITY");
     let hidden = number(&runtime, "SELECT n FROM guarded WHERE id = 2");
     assert_eq!(hidden, Some(Value::Integer(0)));
 }

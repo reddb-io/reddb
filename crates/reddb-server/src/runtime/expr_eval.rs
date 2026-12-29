@@ -2426,8 +2426,7 @@ mod tests {
         let refresh = "SELECT CA_REFRESH('total', 60000000000, '1m')";
         let stale =
             StatementExecutionFrame::build(&rt, StatementIdentity::Text(refresh)).expect("frame");
-        rt.execute_query("INSERT INTO readings (ts, val) VALUES (2000000000, 2.0)")
-            .expect("committed sample");
+        rt.exec("INSERT INTO readings (ts, val) VALUES (2000000000, 2.0)");
         assert_eq!(single_scalar(&rt, refresh), Value::Integer(2));
         let state = single_scalar(&rt, "SELECT CA_STATE('total')");
         {
@@ -2461,14 +2460,11 @@ mod tests {
         let rt = Arc::new(
             crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime"),
         );
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query(
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec(
             "CREATE TABLE ca_metrics (id INTEGER PRIMARY KEY, ts BIGINT NOT NULL, val DOUBLE PRECISION NOT NULL)",
-        )
-        .expect("create metrics");
-        rt.execute_query("INSERT INTO ca_metrics (id, ts, val) VALUES (1, 5000000000, 10.0)")
-            .expect("insert point");
+        );
+        rt.exec("INSERT INTO ca_metrics (id, ts, val) VALUES (1, 5000000000, 10.0)");
         assert_eq!(
             single_scalar(
                 &rt,
@@ -2507,8 +2503,7 @@ mod tests {
             single_scalar(&rt, "SELECT CA_STATE('ca_sum')"),
             Value::text("{\"last_refreshed_bucket_ns\":120000000000,\"bucket_count\":1}")
         );
-        rt.execute_query("INSERT INTO ca_metrics (id, ts, val) VALUES (2, 15000000000, 7.0)")
-            .expect("insert late point");
+        rt.exec("INSERT INTO ca_metrics (id, ts, val) VALUES (2, 15000000000, 7.0)");
         assert_eq!(
             single_scalar(&rt, "SELECT CA_REFRESH('ca_sum', 0, 60000000000)"),
             Value::Integer(2)
@@ -2593,16 +2588,14 @@ mod tests {
             )
             .expect("profile");
         let seed = crate::RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query(
+        seed.exec(
             "CREATE TABLE ts_2026 (id INTEGER PRIMARY KEY, ts BIGINT NOT NULL, val DOUBLE PRECISION NOT NULL)",
-        )
-        .expect("create ts_2026");
-        seed.execute_query(&format!(
+        );
+        seed.exec(&format!(
             "INSERT INTO ts_2026 (id, ts, val) VALUES (1, {}, 10.0), (2, {}, 25.0)",
             TS_2026_12_19_2359 + 5_000_000_000,
             TS_2026_12_20_0000 + 5_000_000_000
-        ))
-        .expect("insert 2026 rows");
+        ));
         seed.checkpoint().expect("checkpoint");
         drop(seed);
         let reopened = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
@@ -2675,8 +2668,7 @@ mod tests {
         let options = crate::RedDBOptions::persistent(dir.path().join("b77b_native_ts.rdb"))
             .with_bounded_disk_residency(true);
         let rt = crate::RedDBRuntime::with_options(options.clone()).expect("open paged runtime");
-        rt.execute_query("CREATE TIMESERIES ticks")
-            .expect("create native timeseries");
+        rt.exec("CREATE TIMESERIES ticks");
         for (idx, (ts, val, units)) in [
             (B0 + 1_000_000_000, 10.0, 2i64),
             (B0 + 10_000_000_000, 20.0, 4),
@@ -2688,10 +2680,9 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO ticks (metric, value, timestamp, units) VALUES ('cpu_{idx}', {val}, {ts}, {units})"
-            ))
-            .expect("insert native ts point");
+            ));
         }
         for (name, alias, agg, field) in [
             ("ca_val_cnt", "c", "count", "value"),
@@ -2767,11 +2758,10 @@ mod tests {
             }
         };
         assert_b0_and_b1(&rt, "live bootstrap");
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO ticks (metric, value, timestamp, units) VALUES ('cpu_late', 50.0, {}, 10)",
             B0 + 50_000_000_000
-        ))
-        .expect("insert late point");
+        ));
         assert_eq!(
             single_scalar(&rt, &format!("SELECT CA_REFRESH('ca_val_sum', {B0}, {B1})")),
             Value::Integer(5),
@@ -2861,16 +2851,14 @@ mod tests {
         const B1: u64 = B0 + MINUTE_NS;
 
         let rt = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE sensor_events (id INTEGER PRIMARY KEY, timestamp BIGINT NOT NULL, reading DOUBLE PRECISION NOT NULL)",
-        )
-        .expect("create sensor_events");
-        rt.execute_query(&format!(
+        );
+        rt.exec(&format!(
             "INSERT INTO sensor_events (id, timestamp, reading) VALUES (1, {}, 12.5), (2, {}, 27.5)",
             B0 + 5_000_000_000,
             B0 + 20_000_000_000
-        ))
-        .expect("insert sensor_events");
+        ));
 
         assert_eq!(
             single_scalar(
@@ -2938,8 +2926,8 @@ mod kv_function_tests {
         use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
 
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query("CREATE KV items").unwrap();
-        rt.execute_query("KV PUT items.fresh = 'visible'").unwrap();
+        rt.exec("CREATE KV items");
+        rt.exec("KV PUT items.fresh = 'visible'");
         assert_eq!(select(&rt, NEW), Value::text("visible"));
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -2968,13 +2956,12 @@ mod kv_function_tests {
     #[test]
     fn kv_function_own_writes_are_private_and_rollback_restores_the_previous_value() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query("CREATE KV items").unwrap();
-        rt.execute_query("KV PUT items.prior = 'committed'")
-            .unwrap();
+        rt.exec("CREATE KV items");
+        rt.exec("KV PUT items.prior = 'committed'");
         set_current_connection_id(901);
-        rt.execute_query("BEGIN").unwrap();
-        rt.execute_query("KV PUT items.fresh = 'new'").unwrap();
-        rt.execute_query("KV PUT items.prior = 'updated'").unwrap();
+        rt.exec("BEGIN");
+        rt.exec("KV PUT items.fresh = 'new'");
+        rt.exec("KV PUT items.prior = 'updated'");
         assert_eq!(select(&rt, NEW), Value::text("new"));
         assert_eq!(select(&rt, OLD), Value::text("updated"));
         assert_eq!(select(&rt, DEFAULT), Value::text("new"));
@@ -2990,7 +2977,7 @@ mod kv_function_tests {
                 .join()
                 .unwrap();
         });
-        rt.execute_query("ROLLBACK").unwrap();
+        rt.exec("ROLLBACK");
         clear_current_connection_id();
         assert_eq!(select(&rt, NEW), Value::Null);
         assert_eq!(select(&rt, DEFAULT), Value::text("missing"));
@@ -3019,9 +3006,9 @@ mod kv_function_tests {
         };
         {
             let rt = open();
-            rt.execute_query("CREATE KV items").unwrap();
-            rt.execute_query("KV PUT items.prior = 'live'").unwrap();
-            rt.execute_query("KV PUT items.fresh = 'expired'").unwrap();
+            rt.exec("CREATE KV items");
+            rt.exec("KV PUT items.prior = 'live'");
+            rt.exec("KV PUT items.fresh = 'expired'");
             assert_eq!(select(&rt, NEW), Value::text("expired"));
             assert_eq!(select(&rt, DEFAULT), Value::text("expired"));
             let (_, id) = rt.get_kv("items", "fresh").unwrap().unwrap();
@@ -3049,8 +3036,7 @@ mod kv_function_tests {
         );
         rt.invalidate_result_cache();
         check(&rt);
-        rt.execute_query("KV PUT items.fresh = 'replacement'")
-            .unwrap();
+        rt.exec("KV PUT items.fresh = 'replacement'");
         assert_eq!(
             rt.get_kv("items", "fresh").unwrap().unwrap().0,
             Value::text("replacement")

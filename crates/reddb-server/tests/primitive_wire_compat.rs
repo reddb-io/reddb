@@ -1,3 +1,5 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::query_request::ParamValue;
 use reddb_server::wire::postgres::types::{pg_param_to_param_value, value_to_pg_wire_bytes, PgOid};
 use reddb_types::{serde_json, Value};
@@ -5,6 +7,7 @@ use reddb_wire::replication::{ReplicationPayloadError, WalStreamChunk};
 use reddb_wire::topology::{
     decode_topology_from_hello_ack, encode_topology_for_hello_ack, Endpoint, Topology,
 };
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn pg_text_and_json_writers_preserve_the_same_integer_digits() {
@@ -144,9 +147,9 @@ fn released_database_keeps_legacy_and_new_rows_after_checkpoint() {
     copy_released_database(&path);
     let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
     let read = |db: &RedDBRuntime| {
-        let result = db.execute_query(
+        let result = db.exec(
             "SELECT id,uid FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff' ORDER BY id"
-        ).unwrap();
+        );
         result
             .result
             .records
@@ -164,10 +167,7 @@ fn released_database_keeps_legacy_and_new_rows_after_checkpoint() {
     let prior = read(&db);
     assert_eq!(prior.len(), 1);
     assert_eq!(prior[0].0, 7);
-    db.execute_query(
-        "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')",
-    )
-    .unwrap();
+    db.exec("INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')");
     let mixed = read(&db);
     assert_eq!(mixed.len(), 2);
     assert_eq!(mixed[0], prior[0]);
@@ -200,20 +200,16 @@ fn released_database_recovers_commits_but_not_open_transactions() {
         let path = std::env::current_dir().unwrap().join("events.rdb");
         let options = RedDBOptions::persistent(path).with_durability_mode(durability);
         let db = RedDBRuntime::with_options(options).unwrap();
-        assert_eq!(db.execute_query(LOOKUP).unwrap().result.records.len(), 1);
-        db.execute_query("CREATE TABLE boundaries (id INTEGER, label TEXT, opt TEXT)")
-            .unwrap();
+        assert_eq!(db.exec(LOOKUP).result.records.len(), 1);
+        db.exec("CREATE TABLE boundaries (id INTEGER, label TEXT, opt TEXT)");
         db.checkpoint().unwrap();
-        db.execute_query("BEGIN").unwrap();
-        db.execute_query(COMMITTED).unwrap();
-        db.execute_query(
-            "INSERT INTO boundaries (id,label,opt) VALUES (9007199254740993,'北京𠮷👩‍💻',NULL)",
-        )
-        .unwrap();
-        db.execute_query("COMMIT").unwrap();
-        db.execute_query("BEGIN").unwrap();
-        db.execute_query(PENDING).unwrap();
-        assert_eq!(db.execute_query(LOOKUP).unwrap().result.records.len(), 3);
+        db.exec("BEGIN");
+        db.exec(COMMITTED);
+        db.exec("INSERT INTO boundaries (id,label,opt) VALUES (9007199254740993,'北京𠮷👩‍💻',NULL)");
+        db.exec("COMMIT");
+        db.exec("BEGIN");
+        db.exec(PENDING);
+        assert_eq!(db.exec(LOOKUP).result.records.len(), 3);
         std::process::exit(77);
     }
 
@@ -239,7 +235,7 @@ fn released_database_recovers_commits_but_not_open_transactions() {
         );
         for _ in 0..2 {
             let db = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-            let rows = db.execute_query(LOOKUP).unwrap().result.records;
+            let rows = db.exec(LOOKUP).result.records;
             assert_eq!(rows.len(), 2, "{mode}");
             assert_eq!(rows[0].get("id"), Some(&Value::Integer(7)));
             assert_eq!(rows[1].get("id"), Some(&Value::Integer(8)));
@@ -253,13 +249,9 @@ fn released_database_recovers_commits_but_not_open_transactions() {
                     0x00112233445566778899aabbccddeeff_u128.to_be_bytes()
                 ))
             );
-            let all = db
-                .execute_query("SELECT id FROM events ORDER BY id")
-                .unwrap();
+            let all = db.exec("SELECT id FROM events ORDER BY id");
             assert_eq!(all.result.records.len(), 2, "uncommitted row leaked");
-            let written = db
-                .execute_query("SELECT id,label,opt FROM boundaries")
-                .unwrap();
+            let written = db.exec("SELECT id,label,opt FROM boundaries");
             assert_eq!(written.result.records.len(), 1);
             let row = &written.result.records[0];
             assert_eq!(row.get("id"), Some(&Value::Integer(9_007_199_254_740_993)));
@@ -277,16 +269,13 @@ fn wide_integer_and_multilingual_columns_survive_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let options = RedDBOptions::persistent(directory.path().join("values.rdb"));
     let db = RedDBRuntime::with_options(options.clone()).unwrap();
-    db.execute_query("CREATE TABLE boundary_rows (id INTEGER, label TEXT, optional TEXT)")
-        .unwrap();
-    db.execute_query(
+    db.exec("CREATE TABLE boundary_rows (id INTEGER, label TEXT, optional TEXT)");
+    db.exec(
         "INSERT INTO boundary_rows (id,label,optional) VALUES (9007199254740993,'北京𠮷👩‍💻',NULL)",
-    )
-    .unwrap();
+    );
     let check = |db: &RedDBRuntime| {
-        let query = db
-            .execute_query("SELECT id,label,optional FROM boundary_rows WHERE id=9007199254740993")
-            .unwrap();
+        let query =
+            db.exec("SELECT id,label,optional FROM boundary_rows WHERE id=9007199254740993");
         assert_eq!(query.result.records.len(), 1);
         let row = &query.result.records[0];
         assert!(matches!(

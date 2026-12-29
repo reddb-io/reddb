@@ -4,7 +4,7 @@ use reddb_server::runtime::mvcc::{
     set_current_tenant,
 };
 use reddb_server::runtime::RuntimeQueryResult;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 type Row = (Option<i64>, Option<i64>);
@@ -46,7 +46,7 @@ fn pairs(result: RuntimeQueryResult) -> Vec<Row> {
 }
 
 fn database(index: bool, hidden: &[(&str, &str)], delete: bool) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for (table, ids) in [("l", 1..=4), ("r", 2..=5), ("x", 2..=3)] {
         root(
             &runtime,
@@ -207,7 +207,7 @@ fn assert_only_row_3(runtime: &RedDBRuntime, read: impl Fn(&str) -> RuntimeQuery
 }
 
 fn with_left(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(&runtime, "CREATE TABLE l (id INT PRIMARY KEY, n INT)");
     root(
         &runtime,

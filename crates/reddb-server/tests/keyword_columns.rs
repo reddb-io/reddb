@@ -14,7 +14,7 @@ use reddb_types::Value;
 use std::sync::Arc;
 
 fn runtime(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in statements {
         run(&runtime, sql);
     }

@@ -313,9 +313,7 @@ mod tests {
         append(&runtime, 20);
         append(&runtime, 21);
         check(&runtime, 22, "disk and memory");
-        runtime
-            .execute_query("DELETE FROM events WHERE number = 21")
-            .expect("delete");
+        runtime.exec("DELETE FROM events WHERE number = 21");
         check(&runtime, 21, "deleted");
     }
 

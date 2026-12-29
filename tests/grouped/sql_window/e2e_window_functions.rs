@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -5,16 +6,14 @@ use reddb_types::Value;
 fn setup_events() -> RedDBRuntime {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
-    q.execute_query("CREATE TABLE events (id INTEGER, user_id TEXT, ts BIGINT)")
-        .expect("create events table");
+    q.exec("CREATE TABLE events (id INTEGER, user_id TEXT, ts BIGINT)");
     rt
 }
 
 fn insert(rt: &RedDBRuntime, id: i64, user: &str, ts: i64) {
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO events (id, user_id, ts) VALUES ({id}, '{user}', {ts})"
-    ))
-    .expect("insert event");
+    ));
 }
 
 fn id_int(row: &reddb::storage::query::unified::UnifiedRecord) -> i64 {

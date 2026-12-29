@@ -2536,9 +2536,7 @@ mod tests {
                 .expect("profile"),
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE cold_ingest (value INT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE cold_ingest (value INT)");
         let store = runtime.db().store();
         store
             .try_set_config_tree(
@@ -2639,8 +2637,7 @@ mod tests {
             "quarantine must preserve the physical row"
         );
         assert!(runtime
-            .execute_query("SELECT * FROM cold_ingest")
-            .expect("quarantined read")
+            .exec("SELECT * FROM cold_ingest")
             .result
             .records
             .is_empty());
@@ -2663,8 +2660,7 @@ mod tests {
                 if !self.inserted {
                     self.inserted = true;
                     self.runtime
-                        .execute_query("INSERT INTO cold_ingest (value) VALUES (99)")
-                        .expect("other writer commits after integrity admission");
+                        .exec("INSERT INTO cold_ingest (value) VALUES (99)");
                 }
                 self.response.extend_from_slice(bytes);
                 Ok(bytes.len())
@@ -2694,9 +2690,7 @@ mod tests {
         let response = String::from_utf8(writer.response).expect("HTTP text");
         assert!(response.contains("integrity_failed"), "{response}");
         runtime.invalidate_result_cache();
-        let visible = runtime
-            .execute_query("SELECT * FROM cold_ingest")
-            .expect("unrelated row remains readable");
+        let visible = runtime.exec("SELECT * FROM cold_ingest");
         assert_eq!(
             visible.result.records.len(),
             1,
@@ -2779,15 +2773,14 @@ mod tests {
             "quarantine preserves the committed physical row"
         );
         assert!(runtime
-            .execute_query("SELECT * FROM cold_ingest")
-            .expect("filtered read")
+            .exec("SELECT * FROM cold_ingest")
             .result
             .records
             .is_empty());
     }
 
     fn make_server() -> RedDBServer {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("runtime");
         RedDBServer::new(rt)
     }
 
@@ -2820,8 +2813,7 @@ mod tests {
                 assert!(body_str(&response).contains("duplicate key violates unique index"));
                 let rows = server
                     .runtime
-                    .execute_query("SELECT id, payload FROM unique_http")
-                    .expect("read after rejected insert")
+                    .exec("SELECT id, payload FROM unique_http")
                     .result
                     .records;
                 assert_eq!(
@@ -2851,7 +2843,7 @@ mod tests {
             "CREATE UNIQUE INDEX unique_prevalidated_id ON unique_prevalidated (id) USING BTREE",
             "INSERT INTO unique_prevalidated (id) VALUES (1)",
         ] {
-            server.runtime.execute_query(query).expect("fixture");
+            server.runtime.exec(query);
         }
         let error = server
             .runtime
@@ -2884,9 +2876,7 @@ mod tests {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
                 .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE response_buffers (payload TEXT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE response_buffers (payload TEXT)");
         let payload = "x".repeat(64 * 1024);
         runtime
             .execute_query_with_params(
@@ -2972,8 +2962,7 @@ mod tests {
         );
         assert_eq!(
             runtime
-                .execute_query("SELECT COUNT(*) AS n FROM response_buffers")
-                .expect("read after refusal")
+                .exec("SELECT COUNT(*) AS n FROM response_buffers")
                 .result
                 .records[0]
                 .get("n"),
@@ -2986,8 +2975,7 @@ mod tests {
                 .expect("the identical write fits after transport releases its buffers");
             assert_eq!(
                 runtime
-                    .execute_query("SELECT COUNT(*) AS n FROM response_buffers")
-                    .expect("count after retry")
+                    .exec("SELECT COUNT(*) AS n FROM response_buffers")
                     .result
                     .records[0]
                     .get("n"),
@@ -3153,10 +3141,7 @@ mod tests {
     #[test]
     fn http_query_ask_prompt_token_guard_returns_413_with_limit_name() {
         let server = make_server();
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.max_prompt_tokens = 1")
-            .expect("set prompt guard");
+        server.runtime.exec("SET CONFIG ask.max_prompt_tokens = 1");
 
         let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
 
@@ -3177,14 +3162,10 @@ mod tests {
         let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
 
         let server = make_server();
+        server.runtime.exec("SET CONFIG ask.timeout_ms = 1");
         server
             .runtime
-            .execute_query("SET CONFIG ask.timeout_ms = 1")
-            .expect("set timeout guard");
-        server
-            .runtime
-            .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
-            .expect("disable retries");
+            .exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
         std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
 
         let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
@@ -3205,12 +3186,10 @@ mod tests {
         let server = make_server();
         server
             .runtime
-            .execute_query("SET CONFIG ask.max_completion_tokens = 1")
-            .expect("set completion guard");
+            .exec("SET CONFIG ask.max_completion_tokens = 1");
         server
             .runtime
-            .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
-            .expect("disable retries");
+            .exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
         std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
 
         let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
@@ -3226,10 +3205,7 @@ mod tests {
     #[test]
     fn http_query_ask_daily_cost_guard_returns_413_with_limit_name() {
         let server = make_server();
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.daily_cost_cap_usd = 0")
-            .expect("set daily cost guard");
+        server.runtime.exec("SET CONFIG ask.daily_cost_cap_usd = 0");
 
         let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
 
@@ -3399,8 +3375,7 @@ mod tests {
 
         server
             .runtime
-            .execute_query("SET CONFIG ask.audit.include_answer = true")
-            .expect("enable answer audit");
+            .exec("SET CONFIG ask.audit.include_answer = true");
         let response = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
         assert_eq!(response.status, 200, "{}", body_str(&response));
         let rows = ask_audit_rows(&server);
@@ -3461,14 +3436,10 @@ mod tests {
 
         let server = make_server();
         configure_ask_stub_runtime(&server);
+        server.runtime.exec("SET CONFIG ask.cache.enabled = true");
         server
             .runtime
-            .execute_query("SET CONFIG ask.cache.enabled = true")
-            .expect("enable ask cache");
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.cache.default_ttl = '5m'")
-            .expect("set default ttl");
+            .exec("SET CONFIG ask.cache.default_ttl = '5m'");
 
         let first = server.handle_query(br#"{"query": "ASK 'cache by default?'"}"#.to_vec());
         assert_eq!(first.status, 200, "{}", body_str(&first));
@@ -3498,12 +3469,10 @@ mod tests {
         configure_ask_stub_runtime(&server);
         server
             .runtime
-            .execute_query("CREATE TABLE incidents (id INTEGER, notes TEXT)")
-            .expect("create incidents");
+            .exec("CREATE TABLE incidents (id INTEGER, notes TEXT)");
         server
             .runtime
-            .execute_query("INSERT INTO incidents (id, notes) VALUES (1, 'login failed FDD-1')")
-            .expect("insert incident");
+            .exec("INSERT INTO incidents (id, notes) VALUES (1, 'login failed FDD-1')");
 
         let query =
             br#"{"query": "ASK 'login failed FDD-1' STRICT OFF CACHE TTL '5m' LIMIT 1 MIN_SCORE 0"}"#;
@@ -3516,8 +3485,7 @@ mod tests {
 
         server
             .runtime
-            .execute_query("INSERT INTO incidents (id, notes) VALUES (2, 'login failed FDD-2')")
-            .expect("mutate incidents");
+            .exec("INSERT INTO incidents (id, notes) VALUES (2, 'login failed FDD-2')");
         let third = server.handle_query(query.to_vec());
         assert_eq!(third.status, 200, "{}", body_str(&third));
         assert_eq!(stub.request_count(), 2);
@@ -3597,14 +3565,10 @@ mod tests {
             EnvVarGuard::set("REDDB_OLLAMA_API_BASE", &format!("http://{}", stub.addr()));
 
         let server = make_server();
+        server.runtime.exec("SET CONFIG ai.ask.planner = false");
         server
             .runtime
-            .execute_query("SET CONFIG ai.ask.planner = false")
-            .expect("retrieval-only ASK");
-        server
-            .runtime
-            .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
-            .expect("disable transport retries");
+            .exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
 
         let r =
             server.handle_query(br#"{"query": "ASK 'why did login fail?' USING ollama"}"#.to_vec());
@@ -3630,10 +3594,7 @@ mod tests {
         configure_ask_stub_runtime(&server);
         server
             .runtime
-            .execute_query(
-                "SET CONFIG ask.providers.capabilities.openai.supports_citations = false",
-            )
-            .expect("set provider capability override");
+            .exec("SET CONFIG ask.providers.capabilities.openai.supports_citations = false");
 
         let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
 
@@ -3714,8 +3675,7 @@ mod tests {
         std::env::set_var("REDDB_GROQ_API_KEY", "sk-groq");
         server
             .runtime
-            .execute_query("SET CONFIG ask.providers.fallback = 'groq,openai'")
-            .expect("set fallback list");
+            .exec("SET CONFIG ask.providers.fallback = 'groq,openai'");
 
         let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
 
@@ -3777,10 +3737,7 @@ mod tests {
         let _key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
         let server = make_server().with_handler_timeout(Duration::from_millis(150));
         configure_ask_stub_runtime(&server);
-        server
-            .runtime
-            .execute_query("SET CONFIG ai.ask.planner = true")
-            .unwrap();
+        server.runtime.exec("SET CONFIG ai.ask.planner = true");
         let post = |path: &str, body: &str, pause: bool| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -3872,10 +3829,7 @@ mod tests {
         let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
         let server = make_server();
         configure_ask_stub_runtime(&server);
-        server
-            .runtime
-            .execute_query("SET CONFIG ai.ask.planner = true")
-            .expect("exercise the planner");
+        server.runtime.exec("SET CONFIG ai.ask.planner = true");
 
         let r = server.handle_query(br#"{"query": "ASK 'how do I make a queue?'"}"#.to_vec());
         let text = body_str(&r);
@@ -4058,8 +4012,7 @@ mod tests {
         configure_ask_stub_runtime(&server);
         server
             .runtime
-            .execute_query("SET CONFIG ask.max_completion_tokens = 1")
-            .expect("set completion guard");
+            .exec("SET CONFIG ask.max_completion_tokens = 1");
         let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
         let addr = listener.local_addr().expect("server addr");
         let handle = thread::spawn(move || {
@@ -4094,10 +4047,7 @@ mod tests {
     #[test]
     fn http_query_ask_stream_cost_guard_returns_sse_error_frame() {
         let server = make_server();
-        server
-            .runtime
-            .execute_query("SET CONFIG ask.max_prompt_tokens = 1")
-            .expect("set prompt guard");
+        server.runtime.exec("SET CONFIG ask.max_prompt_tokens = 1");
 
         let r = server.handle_query(br#"{"query": "ASK 'why did login fail?' STREAM"}"#.to_vec());
 
@@ -4119,10 +4069,7 @@ mod tests {
         let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
 
         let server = make_server();
-        server
-            .runtime
-            .execute_query("SET CONFIG ai.ask.planner = false")
-            .expect("retrieval-only ASK");
+        server.runtime.exec("SET CONFIG ai.ask.planner = false");
         assert_eq!(
             server
                 .handle_query(br#"{"query": "CREATE TABLE incidents (body TEXT)"}"#.to_vec())
@@ -4160,14 +4107,10 @@ mod tests {
     }
 
     fn configure_ask_stub_runtime(server: &RedDBServer) {
+        server.runtime.exec("SET CONFIG ai.ask.planner = false");
         server
             .runtime
-            .execute_query("SET CONFIG ai.ask.planner = false")
-            .expect("exercise retrieval-only ASK");
-        server
-            .runtime
-            .execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
-            .expect("disable transport retries");
+            .exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
         std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
     }
 
@@ -4701,7 +4644,7 @@ mod tests {
 
     #[test]
     fn http_prepared_plan_cache_is_strictly_bounded() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let cache = HttpPreparedPlanCache::with_capacity(4);
         for i in 0..10 {
             let sql = format!("SELECT * FROM t_{i} WHERE a = $1 AND b = $2");

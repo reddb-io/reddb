@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -11,7 +12,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
+    RedDBRuntime::in_memory().expect("runtime")
 }
 
 fn persistent_runtime(path: &support::TempDbFile) -> RedDBRuntime {
@@ -461,9 +462,7 @@ fn show_config_as_json_reconstructs_config_subtree() {
     );
     exec(&rt, "SET CONFIG runtime.result_cache.enabled = true");
 
-    let result = rt
-        .execute_query("SHOW CONFIG runtime.result_cache AS JSON")
-        .expect("SHOW CONFIG AS JSON");
+    let result = rt.exec("SHOW CONFIG runtime.result_cache AS JSON");
     assert_eq!(result.result.columns, vec!["key", "value"]);
     let record = result.result.records.first().expect("config json row");
     assert!(matches!(
@@ -582,7 +581,7 @@ fn blob_result_cache_recovers_table_result_after_restart() {
         exec(&rt, "INSERT INTO items (id) VALUES (1)");
         let before = rt.result_blob_cache().stats().insertions();
         assert_eq!(selected_ids(&rt, query), vec![1]);
-        let result = rt.execute_query(query).expect("cached result");
+        let result = rt.exec(query);
         let fields = result.result.records[0]
             .iter_fields()
             .map(|(name, value)| (name.to_string(), value.clone()))
@@ -600,7 +599,7 @@ fn blob_result_cache_recovers_table_result_after_restart() {
     {
         let rt = persistent_runtime(&path);
         let before = rt.result_cache_metrics();
-        let result = rt.execute_query(query).expect("rehydrated result");
+        let result = rt.exec(query);
         let fields = result.result.records[0]
             .iter_fields()
             .map(|(name, value)| (name.to_string(), value.clone()))
@@ -754,7 +753,7 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
     runtime.checkpoint().expect("checkpoint setup");
     let low = "SELECT id, amount FROM range_orders WHERE store_id < 15 ORDER BY id";
     let empty = "SELECT id FROM range_orders WHERE store_id > 25";
-    let read = |sql| runtime.execute_query(sql).expect("cached or uncached read");
+    let read = |sql| runtime.exec(sql);
     assert_eq!(read(low).result.records.len(), 1);
     assert!(read(empty).result.records.is_empty());
     let hits_of_both = || {
@@ -784,9 +783,7 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
         Some(&reddb_types::Value::Integer(1))
     );
 
-    runtime
-        .execute_query("INSERT INTO range_orders (id, store_id, amount) VALUES (3, 3, 300)")
-        .expect("insert");
+    runtime.exec("INSERT INTO range_orders (id, store_id, amount) VALUES (3, 3, 300)");
     assert_eq!(
         read(low).result.records[0].get("id"),
         Some(&reddb_types::Value::Integer(3))
@@ -957,11 +954,8 @@ fn collection_contract_enforces_insert_and_mutation_paths_through_application_ap
     let rt = runtime();
     let q = &rt;
 
-    q.execute_query("CREATE TABLE audit_log (id INT, body TEXT) APPEND ONLY")
-        .unwrap();
-    let inserted = q
-        .execute_query("INSERT INTO audit_log (id, body) VALUES (1, 'created')")
-        .unwrap();
+    q.exec("CREATE TABLE audit_log (id INT, body TEXT) APPEND ONLY");
+    let inserted = q.exec("INSERT INTO audit_log (id, body) VALUES (1, 'created')");
     assert_eq!(inserted.affected_rows, 1);
 
     let update = q.execute_query("UPDATE audit_log SET body = 'mutated' WHERE id = 1");
@@ -972,7 +966,7 @@ fn collection_contract_enforces_insert_and_mutation_paths_through_application_ap
     let delete_err = delete.expect_err("APPEND ONLY should reject DELETE");
     assert!(delete_err.to_string().contains("APPEND ONLY"));
 
-    let surviving = q.execute_query("SELECT id FROM audit_log").unwrap();
+    let surviving = q.exec("SELECT id FROM audit_log");
     assert_eq!(surviving.result.records.len(), 1);
 }
 

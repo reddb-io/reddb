@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use reddb::auth::{AuthConfig, AuthStore, Role};
 use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use serde_json::json;
 
 const TABLE: &str = "users";
@@ -27,7 +28,7 @@ enum Projection {
 }
 
 fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>) {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     rt.set_auth_store(Arc::clone(&store));
     (rt, store)
@@ -41,10 +42,8 @@ fn as_user<T>(name: &str, f: impl FnOnce() -> T) -> T {
 }
 
 fn setup_users_table(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE TABLE users (id INT, name TEXT, email TEXT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO users (id, name, email) VALUES (1, 'Ada', 'ada@example.com')")
-        .unwrap();
+    rt.exec("CREATE TABLE users (id INT, name TEXT, email TEXT)");
+    rt.exec("INSERT INTO users (id, name, email) VALUES (1, 'Ada', 'ada@example.com')");
 }
 
 fn attach_policy(store: &AuthStore, user: &str, policy_id: &str, case: &SelectCase) {

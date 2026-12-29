@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime_ext::RuntimeTestExt;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -205,9 +207,7 @@ fn round(store: (&str, &str)) {
     );
     let runtime = reddb::RedDBRuntime::with_options(reddb::RedDBOptions::persistent(&restored))
         .expect("open the restored database");
-    let rows = runtime
-        .execute_query("SELECT id FROM kept ORDER BY id")
-        .expect("read the restored rows");
+    let rows = runtime.exec("SELECT id FROM kept ORDER BY id");
     assert_eq!(rows.result.records.len(), 2);
 }
 

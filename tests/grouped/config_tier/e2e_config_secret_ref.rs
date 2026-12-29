@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -89,18 +90,13 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
     auth.create_user(&alice, "p", Role::Write).unwrap();
     auth.create_user(&bob, "p", Role::Write).unwrap();
 
-    rt.execute_query(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"))
-        .expect("create vault");
-    rt.execute_query(&format!("VAULT PUT {secrets}.api_key = '{secret}'"))
-        .expect("vault put");
-    rt.execute_query(&format!(
+    rt.exec(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"));
+    rt.exec(&format!("VAULT PUT {secrets}.api_key = '{secret}'"));
+    rt.exec(&format!(
         "PUT CONFIG {app} api_key = SECRET_REF(vault, {secrets}.api_key)"
-    ))
-    .expect("put config secret ref");
+    ));
 
-    let get = rt
-        .execute_query(&format!("GET CONFIG {app} api_key"))
-        .expect("get config secret ref");
+    let get = rt.exec(&format!("GET CONFIG {app} api_key"));
     let Value::Json(bytes) = field(&get.result.records[0], "value") else {
         panic!("GET CONFIG must return a structured SecretRef");
     };
@@ -214,12 +210,10 @@ fn secret_ref_guard_rejects_depth_two_chain_at_write() {
     let app = unique_ident("app");
     let secrets = unique_ident("secrets");
 
-    rt.execute_query(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"))
-        .expect("create vault");
-    rt.execute_query(&format!(
+    rt.exec(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"));
+    rt.exec(&format!(
         r#"VAULT PUT {secrets}.chain = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"api_key"}}"#
-    ))
-    .expect("put chained vault entry");
+    ));
 
     let err = rt
         .execute_query(&format!(
@@ -250,12 +244,10 @@ fn secret_ref_guard_rejects_cycle_at_write() {
     let app = unique_ident("app");
     let secrets = unique_ident("secrets");
 
-    rt.execute_query(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"))
-        .expect("create vault");
-    rt.execute_query(&format!(
+    rt.exec(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"));
+    rt.exec(&format!(
         r#"VAULT PUT {secrets}.loop = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"loop"}}"#
-    ))
-    .expect("put cyclic vault entry");
+    ));
 
     let err = rt
         .execute_query(&format!(
@@ -283,18 +275,14 @@ fn secret_ref_guard_read_backstop_when_store_contains_chain() {
     let app = unique_ident("app");
     let secrets = unique_ident("secrets");
 
-    rt.execute_query(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"))
-        .expect("create vault");
-    rt.execute_query(&format!("VAULT PUT {secrets}.api_key = 'sk-original-708'"))
-        .expect("seed plaintext vault");
-    rt.execute_query(&format!(
+    rt.exec(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"));
+    rt.exec(&format!("VAULT PUT {secrets}.api_key = 'sk-original-708'"));
+    rt.exec(&format!(
         "PUT CONFIG {app} api_key = SECRET_REF(vault, {secrets}.api_key)"
-    ))
-    .expect("put depth-1 config secret_ref");
-    rt.execute_query(&format!(
+    ));
+    rt.exec(&format!(
         r#"VAULT ROTATE {secrets}.api_key = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"deeper"}}"#
-    ))
-    .expect("rotate vault to a secret_ref shape");
+    ));
 
     let err = rt
         .execute_query(&format!("RESOLVE CONFIG {app} api_key"))
@@ -320,18 +308,13 @@ fn secret_ref_guard_allows_depth_one_reference() {
     let app = unique_ident("app");
     let secrets = unique_ident("secrets");
 
-    rt.execute_query(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"))
-        .expect("create vault");
-    rt.execute_query(&format!("VAULT PUT {secrets}.api_key = 'sk-flat-708'"))
-        .expect("seed plaintext vault");
-    rt.execute_query(&format!(
+    rt.exec(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"));
+    rt.exec(&format!("VAULT PUT {secrets}.api_key = 'sk-flat-708'"));
+    rt.exec(&format!(
         "PUT CONFIG {app} api_key = SECRET_REF(vault, {secrets}.api_key)"
-    ))
-    .expect("depth-1 config write must succeed");
+    ));
 
-    let resolved = rt
-        .execute_query(&format!("RESOLVE CONFIG {app} api_key"))
-        .expect("depth-1 resolve must succeed");
+    let resolved = rt.exec(&format!("RESOLVE CONFIG {app} api_key"));
     assert_eq!(
         resolved.result.records[0].get("value"),
         Some(&Value::text("sk-flat-708".to_string()))

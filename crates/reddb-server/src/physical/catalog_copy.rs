@@ -293,9 +293,7 @@ mod tests {
         let folder = tempfile::tempdir().expect("folder");
         let runtime = open(&folder.path().join("part.rdb"));
         let db = runtime.db();
-        runtime
-            .execute_query("CREATE TABLE people (id INT, email TEXT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE people (id INT, email TEXT)");
         let mut contract = db.collection_contract("people").expect("contract");
         contract.declared_columns[1].sql_type = None;
         db.save_collection_contract(contract).expect("saved");
@@ -312,11 +310,9 @@ mod tests {
         let mut costs = Vec::new();
         for table in 0..60 {
             let before = work(&db);
-            runtime
-                .execute_query(&format!(
-                    "CREATE TABLE t{table} (id INT PRIMARY KEY, v TEXT)"
-                ))
-                .expect("table");
+            runtime.exec(&format!(
+                "CREATE TABLE t{table} (id INT PRIMARY KEY, v TEXT)"
+            ));
             costs.push(work(&db) - before);
         }
         assert!(costs[10..].iter().all(|cost| *cost <= 6), "{costs:?}");
@@ -328,9 +324,7 @@ mod tests {
         let folder = tempfile::tempdir().expect("folder");
         let runtime = open(&folder.path().join("back.rdb"));
         let db = runtime.db();
-        runtime
-            .execute_query("CREATE TABLE kept (id INT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE kept (id INT)");
         let names = || -> Vec<String> {
             let metadata = db.physical_metadata().expect("metadata");
             let names = metadata.collection_contracts.into_iter();
@@ -345,13 +339,11 @@ mod tests {
         assert_eq!(names(), before);
         agrees(&db);
 
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("CREATE TABLE gone (id INT)")
-            .expect("table");
+        runtime.exec("BEGIN");
+        runtime.exec("CREATE TABLE gone (id INT)");
         agrees(&db);
         assert!(names().iter().any(|name| name == "gone"));
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("ROLLBACK");
         agrees(&db);
     }
 
@@ -361,9 +353,7 @@ mod tests {
         let path = folder.path().join("fails.rdb");
         {
             let runtime = open(&path);
-            runtime
-                .execute_query("CREATE TABLE before_it (id INT)")
-                .expect("table");
+            runtime.exec("CREATE TABLE before_it (id INT)");
             runtime.checkpoint().expect("checkpoint");
             let faults = runtime.db().store().pager().expect("pager").faults.clone();
             faults.fail_next_write(None, 0);
@@ -379,9 +369,7 @@ mod tests {
         }
         let runtime = open(&path);
         agrees(&runtime.db());
-        runtime
-            .execute_query("SELECT id FROM before_it")
-            .expect("the table before the failed write");
+        runtime.exec("SELECT id FROM before_it");
     }
 
     struct Done<'a>(&'a std::sync::atomic::AtomicUsize);

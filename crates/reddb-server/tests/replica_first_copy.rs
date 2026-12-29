@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -33,16 +36,12 @@ async fn a_new_replica_copies_more_than_one_message_can_hold() {
         RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE big (id INTEGER, body TEXT)")
-        .expect("create table");
+    primary.exec("CREATE TABLE big (id INTEGER, body TEXT)");
     for row in 0..ROWS {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO big (id, body) VALUES ({row}, '{}')",
-                body(row)
-            ))
-            .expect("insert");
+        primary.exec(&format!(
+            "INSERT INTO big (id, body) VALUES ({row}, '{}')",
+            body(row)
+        ));
     }
     primary.checkpoint().expect("checkpoint");
     let size = std::fs::metadata(&primary_path).expect("data file").len();
@@ -74,8 +73,7 @@ async fn a_new_replica_copies_more_than_one_message_can_hold() {
             )
             .expect("the new replica starts");
             replica
-                .execute_query("SELECT id, body FROM big")
-                .expect("read the replica")
+                .exec("SELECT id, body FROM big")
                 .result
                 .records
                 .iter()
@@ -131,8 +129,7 @@ fn slow_line(target: SocketAddr) -> SocketAddr {
 
 fn counters(runtime: &RedDBRuntime) -> BTreeMap<String, String> {
     runtime
-        .execute_query("SELECT id, n FROM counters")
-        .expect("read counters")
+        .exec("SELECT id, n FROM counters")
         .result
         .records
         .iter()
@@ -144,9 +141,7 @@ fn counters(runtime: &RedDBRuntime) -> BTreeMap<String, String> {
 }
 
 fn replication_status(runtime: &RedDBRuntime) -> String {
-    let status = runtime
-        .execute_query("SHOW CONFIG replication")
-        .expect("read the status");
+    let status = runtime.exec("SHOW CONFIG replication");
     format!("{:?}", status.result.records)
 }
 
@@ -163,18 +158,14 @@ async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDep
         "CREATE TABLE big (id INTEGER, body TEXT)",
         "CREATE TABLE counters (id INTEGER, n INTEGER)",
     ] {
-        primary.execute_query(sql).expect("create table");
+        primary.exec(sql);
     }
     for row in 0..ROWS {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO big (id, body) VALUES ({row}, '{}')",
-                body(row)
-            ))
-            .expect("insert");
-        primary
-            .execute_query(&format!("INSERT INTO counters (id, n) VALUES ({row}, 0)"))
-            .expect("insert counter");
+        primary.exec(&format!(
+            "INSERT INTO big (id, body) VALUES ({row}, '{}')",
+            body(row)
+        ));
+        primary.exec(&format!("INSERT INTO counters (id, n) VALUES ({row}, 0)"));
     }
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC listener");
     let address = listener.local_addr().expect("listener address");
@@ -205,7 +196,7 @@ async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDep
                     ),
                     format!("DELETE FROM counters WHERE id = {}", 990 + writes),
                 ] {
-                    primary.execute_query(&sql).expect("write during the copy");
+                    primary.exec(&sql);
                 }
                 if writes % 5 == 0 {
                     replication
@@ -237,9 +228,7 @@ async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDep
         "the copy was too fast for this test: {:?}, {writes} writes",
         started.elapsed()
     );
-    primary
-        .execute_query("INSERT INTO counters (id, n) VALUES (999999, 1)")
-        .expect("last write");
+    primary.exec("INSERT INTO counters (id, n) VALUES (999999, 1)");
     let expected = counters(&primary);
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
@@ -256,9 +245,7 @@ async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDep
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let big = replica
-        .execute_query("SELECT id, body FROM big")
-        .expect("read the large rows");
+    let big = replica.exec("SELECT id, body FROM big");
     assert_eq!(big.result.records.len(), ROWS);
     tokio::task::spawn_blocking(move || drop(replica))
         .await
@@ -340,7 +327,7 @@ async fn a_replica_stops_copying_when_it_needs_an_update() {
         "CREATE TABLE counters (id INTEGER, n INTEGER)",
         "INSERT INTO counters (id, n) VALUES (1, 1)",
     ] {
-        primary.execute_query(sql).expect("prepare the primary");
+        primary.exec(sql);
     }
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC listener");
     let address = listener.local_addr().expect("listener address");
@@ -383,15 +370,11 @@ async fn a_replica_stops_copying_when_it_needs_an_update() {
     stop(replica).await.expect("stop the replica");
     let replication = primary.primary_replication().expect("primary");
     for row in 0..60 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO big (id, body) VALUES ({row}, '{}')",
-                body(row)
-            ))
-            .expect("insert");
-        primary
-            .execute_query(&format!("UPDATE counters SET n = {row} WHERE id = 1"))
-            .expect("update");
+        primary.exec(&format!(
+            "INSERT INTO big (id, body) VALUES ({row}, '{}')",
+            body(row)
+        ));
+        primary.exec(&format!("UPDATE counters SET n = {row} WHERE id = 1"));
     }
     replication
         .prune_retained_wal_through(replication.current_logical_lsn())

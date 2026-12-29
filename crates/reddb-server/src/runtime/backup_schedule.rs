@@ -590,9 +590,7 @@ mod tests {
             &crate::json!({ "retention_count": 24, "upload": false }),
         );
         assert_eq!(runtime.stored_backup_settings().keep, None, "an old one");
-        runtime
-            .execute_query("SET CONFIG backup.retention_count = 24")
-            .expect("set the same number");
+        runtime.exec("SET CONFIG backup.retention_count = 24");
         assert_eq!(runtime.stored_backup_settings().keep, Some(24));
     }
 
@@ -621,9 +619,7 @@ mod tests {
             (status.running, status.interval_secs),
             (runtime.db().options().background_work, 7200)
         );
-        runtime
-            .execute_query("SET CONFIG backup.enabled = false")
-            .expect("turn off");
+        runtime.exec("SET CONFIG backup.enabled = false");
         assert!(!runtime.backup_status().running);
     }
 

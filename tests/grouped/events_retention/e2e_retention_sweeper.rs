@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -13,35 +14,27 @@ fn unique_dir(prefix: &str) -> support::TempDataDir {
 #[test]
 fn sweeper_drains_expired_rows_in_batches_and_leaves_fresh_rows() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
-    rt.execute_query("SET CONFIG control_events.retention = 'off'")
-        .expect("disable retention on the control-event ledger");
+    rt.exec("SET CONFIG control_events.retention = 'off'");
     let q = &rt;
 
-    q.execute_query("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true")
-        .expect("create events");
+    q.exec("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true");
     for i in 0..5 {
-        q.execute_query(&format!(
+        q.exec(&format!(
             "INSERT INTO events (id, msg) VALUES ({i}, 'old-{i}')"
-        ))
-        .expect("insert old row");
+        ));
     }
 
-    q.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
-        .expect("set retention");
+    q.exec("ALTER COLLECTION events SET RETENTION 1 s");
 
     std::thread::sleep(std::time::Duration::from_millis(1_200));
 
-    q.execute_query("INSERT INTO events (id, msg) VALUES (99, 'fresh')")
-        .expect("insert fresh row");
+    q.exec("INSERT INTO events (id, msg) VALUES (99, 'fresh')");
     rt.sweep_retention_tick(2);
     rt.sweep_retention_tick(2);
     rt.sweep_retention_tick(2);
-    q.execute_query("ALTER COLLECTION events UNSET RETENTION")
-        .expect("unset retention");
+    q.exec("ALTER COLLECTION events UNSET RETENTION");
 
-    let after = q
-        .execute_query("SELECT id FROM events ORDER BY id")
-        .expect("select after sweep");
+    let after = q.exec("SELECT id FROM events ORDER BY id");
     assert_eq!(
         after.result.records.len(),
         1,
@@ -67,18 +60,15 @@ fn red_retention_exposes_sweeper_state_columns() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
 
-    q.execute_query("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true")
-        .expect("create events");
+    q.exec("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true");
 
     for i in 0..3 {
-        q.execute_query(&format!(
+        q.exec(&format!(
             "INSERT INTO events (id, msg) VALUES ({i}, 'r-{i}')"
-        ))
-        .expect("insert");
+        ));
     }
 
-    q.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
-        .expect("set retention");
+    q.exec("ALTER COLLECTION events SET RETENTION 1 s");
     std::thread::sleep(std::time::Duration::from_millis(1_200));
     rt.sweep_retention_tick(1_000);
 
@@ -131,21 +121,17 @@ fn sweeper_after_restart_continues_to_reclaim_via_wal() {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("open primary");
         let q = &rt;
-        q.execute_query("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true")
-            .expect("create events");
+        q.exec("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true");
         for i in 0..4 {
-            q.execute_query(&format!(
+            q.exec(&format!(
                 "INSERT INTO events (id, msg) VALUES ({i}, 'r-{i}')"
-            ))
-            .expect("insert");
+            ));
         }
-        q.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
-            .expect("set retention");
+        q.exec("ALTER COLLECTION events SET RETENTION 1 s");
         std::thread::sleep(std::time::Duration::from_millis(1_200));
         rt.sweep_retention_tick(1_000);
-        q.execute_query("ALTER COLLECTION events UNSET RETENTION")
-            .expect("unset");
-        let after = q.execute_query("SELECT id FROM events").expect("select");
+        q.exec("ALTER COLLECTION events UNSET RETENTION");
+        let after = q.exec("SELECT id FROM events");
         assert_eq!(
             after.result.records.len(),
             0,
@@ -155,9 +141,7 @@ fn sweeper_after_restart_continues_to_reclaim_via_wal() {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen");
         let q = &rt;
-        let after = q
-            .execute_query("SELECT id FROM events")
-            .expect("select after replay");
+        let after = q.exec("SELECT id FROM events");
         assert_eq!(
             after.result.records.len(),
             0,
@@ -170,8 +154,7 @@ fn sweeper_after_restart_continues_to_reclaim_via_wal() {
 fn create_materialized_view_with_retention_is_accepted() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
-    q.execute_query("CREATE TABLE base (id INTEGER, msg TEXT)")
-        .expect("create base");
+    q.exec("CREATE TABLE base (id INTEGER, msg TEXT)");
     q.execute(ExecuteQueryInput {
         query: "CREATE MATERIALIZED VIEW v_recent \
                 WITH RETENTION 7 DAYS AS SELECT * FROM base"

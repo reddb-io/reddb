@@ -63,7 +63,7 @@ mod tests {
 
     #[test]
     fn health_json_reports_transport_listeners() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let mut options = ServerOptions::default();
         options.transport_readiness = TransportReadiness {
             active: vec![TransportListenerState {
@@ -1008,22 +1008,15 @@ mod b84_server_tests {
                 .with_http_limiter_cap(32)
                 .with_http_execution_workers(8);
 
+            server.runtime.exec(&format!(
+                "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 2"
+            ));
             server
                 .runtime
-                .execute_query(&format!(
-                    "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 2"
-                ))
-                .expect("set analytics_max_concurrency");
-            server
-                .runtime
-                .execute_query(&format!("SET CONFIG {OLTP_RESERVED_SLOTS_CONFIG_KEY} = 1"))
-                .expect("set oltp_reserved_slots");
-            server
-                .runtime
-                .execute_query(&format!(
-                    "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-                ))
-                .expect("set dashboard_dedupe.mode");
+                .exec(&format!("SET CONFIG {OLTP_RESERVED_SLOTS_CONFIG_KEY} = 1"));
+            server.runtime.exec(&format!(
+                "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
+            ));
 
             let body = metrics_text(&server);
             assert_eq!(
@@ -1108,22 +1101,15 @@ mod b84_server_tests {
             parse_prom_u64(&body_after_builders, "reddb_dashboard_dedupe_mode"),
             2
         );
+        server.runtime.exec(&format!(
+            "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 3"
+        ));
         server
             .runtime
-            .execute_query(&format!(
-                "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 3"
-            ))
-            .expect("live update analytics_max_concurrency");
-        server
-            .runtime
-            .execute_query(&format!("SET CONFIG {OLTP_RESERVED_SLOTS_CONFIG_KEY} = 2"))
-            .expect("live update oltp_reserved_slots");
-        server
-            .runtime
-            .execute_query(&format!(
-                "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'shadow'"
-            ))
-            .expect("live update dashboard_dedupe.mode");
+            .exec(&format!("SET CONFIG {OLTP_RESERVED_SLOTS_CONFIG_KEY} = 2"));
+        server.runtime.exec(&format!(
+            "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'shadow'"
+        ));
 
         let body_live = metrics_text(&server);
         assert_eq!(
@@ -1150,22 +1136,15 @@ mod b84_server_tests {
             .with_http_limiter_cap(16)
             .with_http_execution_workers(6);
 
+        server.runtime.exec(&format!(
+            "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 4"
+        ));
         server
             .runtime
-            .execute_query(&format!(
-                "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 4"
-            ))
-            .expect("set analytics_max_concurrency");
-        server
-            .runtime
-            .execute_query(&format!("SET CONFIG {OLTP_RESERVED_SLOTS_CONFIG_KEY} = 3"))
-            .expect("set oltp_reserved_slots");
-        server
-            .runtime
-            .execute_query(&format!(
-                "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-            ))
-            .expect("set dashboard_dedupe.mode");
+            .exec(&format!("SET CONFIG {OLTP_RESERVED_SLOTS_CONFIG_KEY} = 3"));
+        server.runtime.exec(&format!(
+            "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
+        ));
         let server = server.with_http_execution_workers(2);
         let body = metrics_text(&server);
         assert_eq!(

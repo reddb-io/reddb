@@ -12,12 +12,8 @@ fn runtime(budget: u64) -> RedDBRuntime {
     let options = RedDBOptions::in_memory().with_memory_budget(budget);
     let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
     runtime.stop_background_tasks_for_test();
-    runtime
-        .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO t (id, n) VALUES (1, 1)")
-        .expect("row");
+    runtime.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
+    runtime.exec("INSERT INTO t (id, n) VALUES (1, 1)");
     runtime.refresh_memory_accounting();
     runtime
 }
@@ -192,7 +188,7 @@ fn the_rows_in_memory_are_never_taken_for_fewer() {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        runtime.execute_query(&sql).expect("rows");
+        runtime.exec(&sql);
         let known = runtime.segment_bytes_below(GIB, 0);
         let list = doubled_list(51 + step * 50);
         assert!(known + list >= rows(), "step {step}: {known} of {}", rows());
@@ -214,7 +210,7 @@ fn a_list_that_doubles_does_not_hide_the_limit() {
         runtime.refresh_memory_accounting();
         let counting = runtime.hold_the_memory_count_for_test();
         let insert = format!("INSERT INTO t (id, n) VALUES ({id}, 1)");
-        runtime.execute_query(&insert).expect("row");
+        runtime.exec(&insert);
         let real = rows();
         hidden += u64::from(runtime.segment_bytes_below(GIB, 0) < real);
         assert_eq!(runtime.segment_bytes_below(real, 0), real, "row {id}");
@@ -231,7 +227,7 @@ fn a_list_that_doubles_many_times_does_not_hide_the_limit() {
     for first in (2..10_002).step_by(20) {
         let values: Vec<_> = (first..first + 20).map(|id| format!("({id}, 1)")).collect();
         let insert = format!("INSERT INTO t (id, n) VALUES {}", values.join(", "));
-        runtime.execute_query(&insert).expect("rows");
+        runtime.exec(&insert);
         let real = rows();
         let known = runtime.segment_bytes_below(GIB, 0);
         let list = doubled_list(first + 20);

@@ -103,9 +103,7 @@ fn every_list_counts_its_rows() {
 #[test]
 fn a_view_of_a_list_can_be_counted() {
     let runtime = setup();
-    runtime
-        .execute_query("CREATE VIEW list_view AS SELECT name, model FROM red.tables")
-        .expect("view");
+    runtime.exec("CREATE VIEW list_view AS SELECT name, model FROM red.tables");
     let sql = "SELECT COUNT(*) AS n FROM list_view WHERE name IN ('list_a', 'list_b')";
     assert_eq!(rows(&runtime, sql), ["2"]);
 }

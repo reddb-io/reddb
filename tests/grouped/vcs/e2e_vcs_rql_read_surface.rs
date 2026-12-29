@@ -1,14 +1,15 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, CreateTagInput,
     VcsUseCases,
 };
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::query::unified::UnifiedRecord;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
 fn author() -> Author {
@@ -52,9 +53,7 @@ fn integer(record: &UnifiedRecord, field: &str) -> i64 {
 }
 
 fn ref_target(rt: &RedDBRuntime, table: &str, name: &str) -> Option<String> {
-    let refs = rt
-        .execute_query(&format!("SELECT name, target FROM {table}"))
-        .expect("query refs");
+    let refs = rt.exec(&format!("SELECT name, target FROM {table}"));
     refs.result
         .records
         .iter()
@@ -82,8 +81,7 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
             annotation: None,
         })
         .expect("tag");
-    rt.execute_query("CREATE TABLE versioned_docs (id INT)")
-        .expect("table");
+    rt.exec("CREATE TABLE versioned_docs (id INT)");
     vcs(&rt)
         .set_versioned("versioned_docs", true)
         .expect("versioned");
@@ -104,24 +102,19 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
     );
 
     set_current_connection_id(42);
-    let commits = rt
-        .execute_query("SELECT hash, message, height FROM red.commits ORDER BY height DESC LIMIT 1")
-        .expect("red.commits");
+    let commits =
+        rt.exec("SELECT hash, message, height FROM red.commits ORDER BY height DESC LIMIT 1");
     assert_eq!(commits.result.records.len(), 1);
     assert_eq!(text(&commits.result.records[0], "hash"), c1);
     assert_eq!(text(&commits.result.records[0], "message"), "root");
 
-    let commit_show = rt
-        .execute_query(&format!(
-            "SELECT hash, message FROM red.commits WHERE hash = '{c2}'"
-        ))
-        .expect("red.commits hash filter");
+    let commit_show = rt.exec(&format!(
+        "SELECT hash, message FROM red.commits WHERE hash = '{c2}'"
+    ));
     assert_eq!(commit_show.result.records.len(), 1);
     assert_eq!(text(&commit_show.result.records[0], "message"), "second");
 
-    let branches = rt
-        .execute_query("SELECT name, target FROM red.branches")
-        .expect("red.branches");
+    let branches = rt.exec("SELECT name, target FROM red.branches");
     assert!(
         branches
             .result
@@ -133,9 +126,7 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
         branches.result.records
     );
 
-    let tags = rt
-        .execute_query("SELECT name, target FROM red.tags")
-        .expect("red.tags");
+    let tags = rt.exec("SELECT name, target FROM red.tags");
     assert!(
         tags.result
             .records
@@ -145,9 +136,7 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
         tags.result.records
     );
 
-    let status = rt
-        .execute_query("SELECT connection_id, head_ref, head_commit FROM red.status")
-        .expect("red.status");
+    let status = rt.exec("SELECT connection_id, head_ref, head_commit FROM red.status");
     assert_eq!(status.result.records.len(), 1);
     assert_eq!(integer(&status.result.records[0], "connection_id"), 42);
     assert_eq!(
@@ -156,18 +145,14 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
     );
     assert_eq!(text(&status.result.records[0], "head_commit"), c1);
 
-    let versioned = rt
-        .execute_query("SELECT collection FROM red.versioned")
-        .expect("red.versioned");
+    let versioned = rt.exec("SELECT collection FROM red.versioned");
     assert_eq!(versioned.result.records.len(), 1);
     assert_eq!(
         text(&versioned.result.records[0], "collection"),
         "versioned_docs"
     );
 
-    let diff = rt
-        .execute_query(&format!("SELECT * FROM red.diff('{c1}', '{c2}')"))
-        .expect("red.diff");
+    let diff = rt.exec(&format!("SELECT * FROM red.diff('{c1}', '{c2}')"));
     assert_eq!(
         diff.result.columns,
         vec![
@@ -182,11 +167,9 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
     );
     assert!(diff.result.records.is_empty());
 
-    let lca = rt
-        .execute_query(&format!(
-            "SELECT red.lca('{c1}', '{c2}') AS lca FROM red.status"
-        ))
-        .expect("red.lca");
+    let lca = rt.exec(&format!(
+        "SELECT red.lca('{c1}', '{c2}') AS lca FROM red.status"
+    ));
     assert_eq!(lca.result.records.len(), 1);
     assert_eq!(text(&lca.result.records[0], "lca"), c1);
     clear_current_connection_id();
@@ -199,10 +182,8 @@ fn rql_create_and_drop_branch_ddl_updates_red_branches() {
     let c2 = commit(&rt, 77, "second");
 
     set_current_connection_id(77);
-    rt.execute_query("CREATE BRANCH 'rql-default'")
-        .expect("create branch from current head");
-    rt.execute_query(&format!("CREATE BRANCH 'rql-from-root' FROM '{c1}'"))
-        .expect("create branch from explicit commit");
+    rt.exec("CREATE BRANCH 'rql-default'");
+    rt.exec(&format!("CREATE BRANCH 'rql-from-root' FROM '{c1}'"));
 
     assert_eq!(
         ref_target(&rt, "red.branches", "refs/heads/rql-default"),
@@ -213,10 +194,8 @@ fn rql_create_and_drop_branch_ddl_updates_red_branches() {
         Some(c1)
     );
 
-    rt.execute_query("DROP BRANCH 'rql-default'")
-        .expect("drop branch from current head");
-    rt.execute_query("DROP BRANCH 'rql-from-root'")
-        .expect("drop branch from explicit commit");
+    rt.exec("DROP BRANCH 'rql-default'");
+    rt.exec("DROP BRANCH 'rql-from-root'");
     assert_eq!(
         ref_target(&rt, "red.branches", "refs/heads/rql-default"),
         None
@@ -235,10 +214,8 @@ fn rql_create_and_drop_tag_ddl_updates_red_tags() {
     let c2 = commit(&rt, 88, "second");
 
     set_current_connection_id(88);
-    rt.execute_query("CREATE TAG 'rql-default'")
-        .expect("create tag at current head");
-    rt.execute_query(&format!("CREATE TAG 'rql-at-root' AT '{c1}'"))
-        .expect("create tag at explicit commit");
+    rt.exec("CREATE TAG 'rql-default'");
+    rt.exec(&format!("CREATE TAG 'rql-at-root' AT '{c1}'"));
 
     assert_eq!(
         ref_target(&rt, "red.tags", "refs/tags/rql-default"),
@@ -249,10 +226,8 @@ fn rql_create_and_drop_tag_ddl_updates_red_tags() {
         Some(c1)
     );
 
-    rt.execute_query("DROP TAG 'rql-default'")
-        .expect("drop tag at current head");
-    rt.execute_query("DROP TAG 'rql-at-root'")
-        .expect("drop tag at explicit commit");
+    rt.exec("DROP TAG 'rql-default'");
+    rt.exec("DROP TAG 'rql-at-root'");
     assert_eq!(ref_target(&rt, "red.tags", "refs/tags/rql-default"), None);
     assert_eq!(ref_target(&rt, "red.tags", "refs/tags/rql-at-root"), None);
     clear_current_connection_id();

@@ -1,13 +1,16 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::blockchain_kind::{
     is_integrity_broken_persisted, persist_integrity_flag, VerifyChainOutcome,
 };
 use reddb_server::storage::blockchain::{compute_block_hash, GENESIS_PREV_HASH};
 use reddb_server::storage::{EntityData, RowData, UnifiedEntity};
-use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime};
+use reddb_server::{RedDBError, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn hex32(bytes: &[u8]) -> String {
@@ -27,7 +30,7 @@ fn insert_block(rt: &RedDBRuntime, name: &str, actor: &str) {
         "INSERT INTO {name} (actor, prev_hash, block_height, timestamp) \
          VALUES ('{actor}', '{prev}', {height}, {ts})"
     );
-    rt.execute_query(&stmt).expect("insert");
+    rt.exec(&stmt);
 }
 
 fn tamper_block_actor(rt: &RedDBRuntime, collection: &str, height: u64, new_actor: &str) {
@@ -67,8 +70,7 @@ fn tamper_block_actor(rt: &RedDBRuntime, collection: &str, height: u64, new_acto
 #[test]
 fn genesis_only_chain_verifies_ok() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     let outcome = rt.verify_chain_for_collection("audit_log").expect("verify");
     assert_eq!(
         outcome,
@@ -83,8 +85,7 @@ fn genesis_only_chain_verifies_ok() {
 #[test]
 fn intact_multi_block_chain_verifies_ok() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     for actor in ["alice", "bob", "carol"] {
         insert_block(&rt, "audit_log", actor);
     }
@@ -97,8 +98,7 @@ fn intact_multi_block_chain_verifies_ok() {
 #[test]
 fn corrupting_middle_block_reports_its_height() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     for actor in ["alice", "bob", "carol", "dave"] {
         insert_block(&rt, "audit_log", actor);
     }
@@ -111,8 +111,7 @@ fn corrupting_middle_block_reports_its_height() {
 #[test]
 fn corrupting_tip_reports_tip_height() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     for actor in ["alice", "bob"] {
         insert_block(&rt, "audit_log", actor);
     }
@@ -125,8 +124,7 @@ fn corrupting_tip_reports_tip_height() {
 #[test]
 fn failed_verify_blocks_new_inserts_until_admin_clears_flag() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     insert_block(&rt, "audit_log", "alice");
     insert_block(&rt, "audit_log", "bob");
     tamper_block_actor(&rt, "audit_log", 1, "ZZZ");
@@ -144,15 +142,13 @@ fn failed_verify_blocks_new_inserts_until_admin_clears_flag() {
         other => panic!("expected InvalidOperation, got {other:?}"),
     }
     assert!(rt.clear_chain_integrity_flag("audit_log"));
-    rt.execute_query("INSERT INTO audit_log (actor) VALUES ('charlie')")
-        .expect("insert after clear");
+    rt.exec("INSERT INTO audit_log (actor) VALUES ('charlie')");
 }
 
 #[test]
 fn integrity_flag_persisted_round_trips() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     let store = rt.db().store();
     persist_integrity_flag(&store, "audit_log", true);
     assert_eq!(
@@ -169,16 +165,14 @@ fn integrity_flag_persisted_round_trips() {
 #[test]
 fn verify_returns_none_for_non_chain_collection() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE plain (id INTEGER)")
-        .expect("create plain");
+    rt.exec("CREATE TABLE plain (id INTEGER)");
     assert!(rt.verify_chain_for_collection("plain").is_none());
 }
 
 #[test]
 fn canonical_encoder_matches_engine_genesis_hash() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     let blocks =
         reddb_server::runtime::blockchain_kind::collect_blocks_for_db(&rt.db(), "audit_log")
             .expect("blocks");

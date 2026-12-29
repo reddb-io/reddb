@@ -1,5 +1,5 @@
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
-use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{RedDBRuntime, RedDBServer};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -101,7 +101,7 @@ fn parse_reply(raw: &[u8]) -> HttpReply {
 #[test]
 fn serves_bundle_root_and_assets_on_http_surface() {
     let bundle = write_bundle();
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let server = RedDBServer::new(runtime).with_ui_dir(bundle.path().to_path_buf());
     let handle = start_server(server);
     let index = http_get(handle.addr, "/", None);
@@ -135,7 +135,7 @@ fn serves_bundle_root_and_assets_on_http_surface() {
 #[test]
 fn reach_follows_the_bind_address() {
     let bundle = write_bundle();
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let server = RedDBServer::new(runtime).with_ui_dir(bundle.path().to_path_buf());
     let handle = start_server(server);
     assert!(
@@ -155,7 +155,7 @@ fn write_bundle_index() -> Vec<u8> {
 #[test]
 fn assets_are_public_but_data_endpoint_requires_auth() {
     let bundle = write_bundle();
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -187,7 +187,7 @@ fn assets_are_public_but_data_endpoint_requires_auth() {
 
 #[test]
 fn without_ui_flag_root_is_api_discovery() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let server = RedDBServer::new(runtime);
     let handle = start_server(server);
 

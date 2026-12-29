@@ -213,23 +213,20 @@ mod tests {
     use super::*;
     use crate::auth::store::AuthStore;
     use crate::auth::AuthConfig;
-    use crate::RedDBOptions;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
     #[test]
     fn rollback_discards_schema_enrichment_event() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime
             .inner
             .db
             .snapshot()
             .store()
             .set_config_tree(CONFIG_KEY, &crate::serde_json::Value::Bool(true));
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("CREATE TABLE pending_description (id INT)")
-            .expect("create");
+        runtime.exec("BEGIN");
+        runtime.exec("CREATE TABLE pending_description (id INT)");
         let connection = super::super::execution_context::current_connection_id();
         assert!(runtime
             .inner
@@ -238,7 +235,7 @@ mod tests {
             .pending
             .get(&connection)
             .is_some_and(|pending| pending.contains("pending_description")));
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("ROLLBACK");
         assert!(runtime
             .inner
             .description_enrichment
@@ -250,16 +247,16 @@ mod tests {
 
     #[test]
     fn commit_releases_schema_enrichment_event() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime
             .inner
             .db
             .snapshot()
             .store()
             .set_config_tree(CONFIG_KEY, &crate::serde_json::Value::Bool(true));
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime.execute_query("CREATE TABLE committed_description (id INT DESCRIPTION 'Identifier') WITH (DESCRIPTION = 'Records')").expect("create");
-        runtime.execute_query("COMMIT").expect("commit");
+        runtime.exec("BEGIN");
+        runtime.exec("CREATE TABLE committed_description (id INT DESCRIPTION 'Identifier') WITH (DESCRIPTION = 'Records')");
+        runtime.exec("COMMIT");
         let connection = super::super::execution_context::current_connection_id();
         let state = runtime.inner.description_enrichment.lock();
         assert!(state.pending.get(&connection).is_none());
@@ -329,8 +326,10 @@ mod tests {
             panic!("no enrichment request reached the provider");
         });
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime.execute_query("CREATE TABLE contacts_for_ai (email EMAIL, amount MONEY DESCRIPTION 'Manual amount')").expect("table");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime.exec(
+            "CREATE TABLE contacts_for_ai (email EMAIL, amount MONEY DESCRIPTION 'Manual amount')",
+        );
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
         auth.vault_kv_set(
             "red.secret.ai.providers.openai.tokens.default".to_string(),

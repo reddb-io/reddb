@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb::api::RedDBOptions;
@@ -10,10 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 async fn start_server() -> (std::net::SocketAddr, Arc<RedDBRuntime>) {
-    start_server_with_runtime(Arc::new(
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt"),
-    ))
-    .await
+    start_server_with_runtime(Arc::new(RedDBRuntime::in_memory().expect("rt"))).await
 }
 
 async fn start_server_with_runtime(
@@ -24,9 +22,7 @@ async fn start_server_with_runtime(
         .expect("bind redwire");
     let addr = listener.local_addr().expect("local_addr");
 
-    runtime
-        .execute_query("CREATE TABLE sink (id INTEGER, name TEXT)")
-        .expect("create");
+    runtime.exec("CREATE TABLE sink (id INTEGER, name TEXT)");
 
     let rt = Arc::clone(&runtime);
     tokio::spawn(async move {
@@ -150,15 +146,7 @@ async fn streams_check_their_own_connections_transaction() {
             .await
             .expect("observer input chunk");
         assert_eq!(read_frame(&mut observer).await.kind, MessageKind::StreamEnd);
-        assert_eq!(
-            runtime
-                .execute_query("SELECT * FROM sink")
-                .expect("committed stream row")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(runtime.exec("SELECT * FROM sink").result.records.len(), 1);
         observer
             .write_all(&encode_frame(&open_output_frame(
                 7,
@@ -199,15 +187,7 @@ async fn streams_check_their_own_connections_transaction() {
         assert_eq!(error.kind, MessageKind::StreamError);
         let body: serde_json::Value = serde_json::from_slice(&error.payload).expect("chunk error");
         assert_eq!(body["code"], "stream_in_transaction_unsupported");
-        assert_eq!(
-            runtime
-                .execute_query("SELECT * FROM sink")
-                .expect("no staged stream row")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(runtime.exec("SELECT * FROM sink").result.records.len(), 1);
         let rollback =
             reddb_wire::redwire::build_query_frame(8, "ROLLBACK").expect("ROLLBACK frame");
         transaction
@@ -251,9 +231,7 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
     auth.ensure_vault_secret_key();
     runtime.set_auth_store(auth);
     let (addr, runtime) = start_server_with_runtime(runtime).await;
-    runtime
-        .execute_query("SET SECRET token = 'original'")
-        .expect("seed secret");
+    runtime.exec("SET SECRET token = 'original'");
     let store = runtime.db().store();
     let payload = "x".repeat(32_768);
     let rows = (0..1024_i64)
@@ -314,17 +292,14 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let revealed = runtime
-            .execute_query("VAULT REVEAL red.vault.token")
-            .expect("rollback on disconnect");
+        let revealed = runtime.exec("VAULT REVEAL red.vault.token");
         assert_eq!(
             revealed.result.records[0].get("value"),
             Some(&Value::text("original"))
         );
         assert_eq!(
             runtime
-                .execute_query("VAULT HISTORY red.vault.token")
-                .expect("no abandoned version")
+                .exec("VAULT HISTORY red.vault.token")
                 .result
                 .records
                 .len(),
@@ -405,9 +380,7 @@ async fn ac1_open_input_write_chunks_then_stream_end() {
     let snap = v["stats"]["snapshot_lsn"].as_u64().unwrap();
     let committed = v["stats"]["committed_rid"].as_u64().unwrap();
     assert!(committed >= snap, "committed_rid must not precede snapshot");
-    let qr = runtime
-        .execute_query("SELECT name FROM sink ORDER BY id ASC")
-        .expect("scan");
+    let qr = runtime.exec("SELECT name FROM sink ORDER BY id ASC");
     assert_eq!(qr.result.records.len(), 4);
 }
 
@@ -415,11 +388,9 @@ async fn ac1_open_input_write_chunks_then_stream_end() {
 async fn ac2_input_and_output_stream_coexist() {
     let (addr, runtime) = start_server().await;
     for i in 1..=3 {
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO sink (id, name) VALUES ({i}, 'seed-{i}')"
-            ))
-            .unwrap();
+        runtime.exec(&format!(
+            "INSERT INTO sink (id, name) VALUES ({i}, 'seed-{i}')"
+        ));
     }
     let mut sock = TcpStream::connect(addr).await.unwrap();
     handshake_anonymous(&mut sock).await;
@@ -462,9 +433,7 @@ async fn ac2_input_and_output_stream_coexist() {
         }
     }
     assert!(saw_output_chunk, "output stream must emit chunks");
-    let qr = runtime
-        .execute_query("SELECT id FROM sink WHERE id = 100")
-        .expect("scan");
+    let qr = runtime.exec("SELECT id FROM sink WHERE id = 100");
     assert_eq!(qr.result.records.len(), 1);
 }
 
@@ -504,9 +473,7 @@ async fn ac3_error_on_chunk_emits_one_stream_error_prior_durable() {
     let v: serde_json::Value = serde_json::from_slice(&err.payload).unwrap();
     assert_eq!(v["code"].as_str(), Some("invalid_row"));
     assert!(v["recoverable_rid"].as_u64().is_some());
-    let qr = runtime
-        .execute_query("SELECT name FROM sink WHERE id = 1")
-        .expect("scan");
+    let qr = runtime.exec("SELECT name FROM sink WHERE id = 1");
     assert_eq!(qr.result.records.len(), 1);
     let ping = Frame::new(MessageKind::Ping, 99, vec![]);
     sock.write_all(&encode_frame(&ping)).await.unwrap();
@@ -548,8 +515,6 @@ async fn ac4_stream_cancel_keeps_prior_chunks_durable() {
     let v: serde_json::Value = serde_json::from_slice(&end.payload).unwrap();
     assert_eq!(v["stats"]["cancelled"].as_bool(), Some(true));
     assert_eq!(v["stats"]["row_count"].as_u64(), Some(1));
-    let qr = runtime
-        .execute_query("SELECT name FROM sink WHERE id = 7")
-        .expect("scan");
+    let qr = runtime.exec("SELECT name FROM sink WHERE id = 7");
     assert_eq!(qr.result.records.len(), 1);
 }

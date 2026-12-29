@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::Ordering;
@@ -30,9 +33,7 @@ fn publish_and_restore(root: &Path) {
     let remote_key = remote_key.to_string_lossy().to_string();
     let (writer, plan) = boot(&root.join("a"), &remote_key);
     start_prepared_lease_loop(&writer, plan).expect("claim the lease");
-    writer
-        .execute_query("CREATE TABLE generation_rows (id INT, note TEXT)")
-        .expect("create");
+    writer.exec("CREATE TABLE generation_rows (id INT, note TEXT)");
 
     let archive = writer
         .serverless_wal_archive()
@@ -50,11 +51,9 @@ fn publish_and_restore(root: &Path) {
     let mut written = 0;
     while published() < target {
         assert!(Instant::now() < deadline, "no generation was published");
-        writer
-            .execute_query(&format!(
-                "INSERT INTO generation_rows (id, note) VALUES ({written}, '{note}')"
-            ))
-            .expect("insert");
+        writer.exec(&format!(
+            "INSERT INTO generation_rows (id, note) VALUES ({written}, '{note}')"
+        ));
         written += 1;
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -64,11 +63,7 @@ fn publish_and_restore(root: &Path) {
 
     let (restored, plan) = boot(&root.join("b"), &remote_key);
     start_prepared_lease_loop(&restored, plan).expect("claim after the restore");
-    let rows = restored
-        .execute_query("SELECT id FROM generation_rows")
-        .expect("read rows")
-        .result
-        .len();
+    let rows = restored.exec("SELECT id FROM generation_rows").result.len();
     assert_eq!(rows, written, "every confirmed row is restored");
     restored.graceful_shutdown(false).expect("shut down");
 }

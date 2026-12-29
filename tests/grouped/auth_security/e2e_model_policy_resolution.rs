@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::auth::Role;
 use reddb::json::{Map, Value as Json};
 use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
@@ -371,66 +372,42 @@ fn graph_policy_changes_invalidate_cached_paths() {
             "CREATE GRAPH links",
             "INSERT INTO links NODE (label,node_type) VALUES ('alice','Paper')",
         ] {
-            rt.execute_query(sql).expect("fixture");
+            rt.exec(sql);
         }
         let id = node_rid(&rt, "alice").expect("node rid");
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO links EDGE (label,from,to,visible) VALUES ('provided_by',{id},{id},true)"
-        ))
-        .expect("edge");
+        ));
         for sql in [
             "CREATE POLICY nodes ON NODES OF links USING (true)",
             "CREATE POLICY edges ON EDGES OF links USING (true)",
             "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
         ] {
-            rt.execute_query(sql).expect("policies");
+            rt.exec(sql);
         }
         let query = "MATCH (p:Paper)-[:provided_by]->(n:Paper) RETURN n.label";
         for _ in 0..2 {
-            assert_eq!(
-                rt.execute_query(query)
-                    .expect("allowed and cached")
-                    .result
-                    .records
-                    .len(),
-                1
-            );
+            assert_eq!(rt.exec(query).result.records.len(), 1);
         }
-        rt.execute_query("DROP POLICY edges ON links")
-            .expect("revoke");
-        let revoked = rt.execute_query(query).expect("no edge policy");
+        rt.exec("DROP POLICY edges ON links");
+        let revoked = rt.exec(query);
         assert!(
             revoked.result.records.is_empty(),
             "revoked paths: {:?}, cache: {:?}",
             revoked.result.records,
             rt.result_cache_metrics()
         );
-        rt.execute_query("CREATE POLICY edges ON EDGES OF links USING (false)")
-            .expect("explicit deny");
-        assert!(rt
-            .execute_query(query)
-            .expect("denied")
-            .result
-            .records
-            .is_empty());
-        rt.execute_query("DROP POLICY edges ON links")
-            .expect("drop deny");
-        rt.execute_query("CREATE POLICY edges ON EDGES OF links USING (true)")
-            .expect("restore");
-        assert_eq!(
-            rt.execute_query(query)
-                .expect("restored")
-                .result
-                .records
-                .len(),
-            1
-        );
+        rt.exec("CREATE POLICY edges ON EDGES OF links USING (false)");
+        assert!(rt.exec(query).result.records.is_empty());
+        rt.exec("DROP POLICY edges ON links");
+        rt.exec("CREATE POLICY edges ON EDGES OF links USING (true)");
+        assert_eq!(rt.exec(query).result.records.len(), 1);
     }
 }
 
 #[test]
 fn typed_policy_targets_preserve_kind_and_role_boundaries() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     for target in [
         "NODES",
         "EDGES",
@@ -439,12 +416,10 @@ fn typed_policy_targets_preserve_kind_and_role_boundaries() {
         "POINTS",
         "DOCUMENTS",
     ] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "CREATE POLICY typed ON {target} OF fixture FOR SELECT TO read USING (true)"
-        ))
-        .expect("documented typed policy syntax");
-        rt.execute_query("DROP POLICY typed ON fixture")
-            .expect("drop policy");
+        ));
+        rt.exec("DROP POLICY typed ON fixture");
     }
     for sql in [
         "CREATE TABLE private_rows (name TEXT)",
@@ -456,7 +431,7 @@ fn typed_policy_targets_preserve_kind_and_role_boundaries() {
         "CREATE POLICY docs_admin ON DOCUMENTS OF docs FOR SELECT TO admin USING (true)",
         "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
     ] {
-        rt.execute_query(sql).expect("fixture");
+        rt.exec(sql);
     }
     set_current_auth_identity("alice".into(), Role::Read);
     let table = rt.execute_query("SELECT name FROM private_rows");
@@ -468,25 +443,23 @@ fn typed_policy_targets_preserve_kind_and_role_boundaries() {
 
 #[test]
 fn graph_property_namespace_matches_static_and_dynamic_predicates() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE GRAPH links",
         "INSERT INTO links NODE (label,node_type,owner,visible) VALUES ('alice','Paper','alice',true)",
         "INSERT INTO links NODE (label,node_type,owner,visible) VALUES ('bob','Paper','bob',false)",
         "CREATE POLICY nodes ON NODES OF links USING (properties.visible=true)",
     ] {
-        rt.execute_query(sql).expect("fixture");
+        rt.exec(sql);
     }
     let id = node_rid(&rt, "alice").expect("visible endpoint");
-    rt.execute_query("ALTER TABLE links ENABLE ROW LEVEL SECURITY")
-        .expect("enable RLS");
+    rt.exec("ALTER TABLE links ENABLE ROW LEVEL SECURITY");
     for visible in [true, false] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO links EDGE (label,from,to,visible) VALUES ('provided_by',{id},{id},{visible})"
-        )).expect("edge fixture");
+        ));
     }
-    rt.execute_query("CREATE POLICY edges ON EDGES OF links USING (properties.visible=true)")
-        .expect("edge policy");
+    rt.exec("CREATE POLICY edges ON EDGES OF links USING (properties.visible=true)");
     let result = capture(
         &rt,
         "hidden edge",
@@ -503,12 +476,8 @@ fn graph_property_namespace_matches_static_and_dynamic_predicates() {
         &["alice"],
     );
     assert_eq!(result.get("valid"), Some(&Json::Bool(true)), "{result:?}");
-    rt.execute_query("DROP POLICY nodes ON links")
-        .expect("drop");
-    rt.execute_query(
-        "CREATE POLICY nodes ON NODES OF links USING (properties.owner=CURRENT_USER())",
-    )
-    .expect("dynamic policy");
+    rt.exec("DROP POLICY nodes ON links");
+    rt.exec("CREATE POLICY nodes ON NODES OF links USING (properties.owner=CURRENT_USER())");
     set_current_auth_identity("bob".into(), Role::Read);
     let result = capture(
         &rt,

@@ -1,10 +1,11 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{Author, CreateCommitInput, VcsUseCases};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -326,9 +327,7 @@ fn snapshot_select_update_and_delete_visibility_agree() {
     exec(&rt, "UPDATE mvcc_resolver_update SET v = 99 WHERE id = 1");
 
     set_current_connection_id(51412);
-    let updated = rt
-        .execute_query("UPDATE mvcc_resolver_update SET touched = 1 WHERE id = 1")
-        .expect("snapshot update");
+    let updated = rt.exec("UPDATE mvcc_resolver_update SET touched = 1 WHERE id = 1");
     assert_eq!(updated.affected_rows, 1);
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_resolver_update WHERE id = 1", "v"),
@@ -358,9 +357,7 @@ fn snapshot_select_update_and_delete_visibility_agree() {
     exec(&rt, "UPDATE mvcc_resolver_delete SET v = 99 WHERE id = 1");
 
     set_current_connection_id(51422);
-    let deleted = rt
-        .execute_query("DELETE FROM mvcc_resolver_delete WHERE id = 1")
-        .expect("snapshot delete");
+    let deleted = rt.exec("DELETE FROM mvcc_resolver_delete WHERE id = 1");
     assert_eq!(deleted.affected_rows, 1);
     assert_eq!(
         row_count(&rt, "SELECT v FROM mvcc_resolver_delete WHERE id = 1"),

@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -7,7 +10,7 @@ use reddb_server::runtime::ai::cdc_enrichment::{
 use reddb_server::runtime::ai::moderation::{
     install_local_moderation_backend, LocalModerationBackend, ModerationOutcome, ModerationRequest,
 };
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 
 const TOXIC_MARKER: &str = "TOXIC";
 
@@ -69,10 +72,9 @@ fn create_moderated_table(rt: &RedDBRuntime, name: &str, extra: &str) {
 #[test]
 fn reject_blocks_write() {
     let _guard = install_mock();
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
     create_moderated_table(&rt, "posts", "");
-    rt.execute_query("INSERT INTO posts (id, body) VALUES (1, 'a friendly hello')")
-        .expect("clean insert commits");
+    rt.exec("INSERT INTO posts (id, body) VALUES (1, 'a friendly hello')");
     assert_eq!(row_count(&rt, "SELECT * FROM posts"), 1);
     let err = rt
         .execute_query(&format!(
@@ -93,11 +95,10 @@ fn reject_blocks_write() {
 #[test]
 fn provider_down_quarantine_then_clear_on_remoderation() {
     let _guard = install_mock();
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
     create_moderated_table(&rt, "msgs", "");
     PROVIDER_DOWN.store(true, Ordering::SeqCst);
-    rt.execute_query("INSERT INTO msgs (id, body) VALUES (1, 'benign while provider down')")
-        .expect("quarantined insert still commits");
+    rt.exec("INSERT INTO msgs (id, body) VALUES (1, 'benign while provider down')");
     assert_eq!(
         row_count(&rt, "SELECT * FROM msgs"),
         0,
@@ -159,13 +160,12 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
 #[test]
 fn quarantine_then_remoderation_reject_tombstones() {
     let _guard = install_mock();
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
     create_moderated_table(&rt, "notes", "");
     PROVIDER_DOWN.store(true, Ordering::SeqCst);
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO notes (id, body) VALUES (1, 'sneaky {TOXIC_MARKER} note')"
-    ))
-    .expect("quarantined insert commits");
+    ));
     assert_eq!(
         row_count(&rt, "SELECT * FROM notes"),
         0,
@@ -206,13 +206,12 @@ fn quarantine_then_remoderation_reject_tombstones() {
 #[test]
 fn quarantine_reject_hard_delete_removes_row() {
     let _guard = install_mock();
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
     create_moderated_table(&rt, "ephemeral", ", hard_delete = true");
     PROVIDER_DOWN.store(true, Ordering::SeqCst);
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO ephemeral (id, body) VALUES (1, 'bad {TOXIC_MARKER} stuff')"
-    ))
-    .expect("quarantined insert commits");
+    ));
 
     PROVIDER_DOWN.store(false, Ordering::SeqCst);
     let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
@@ -235,7 +234,7 @@ fn quarantine_reject_hard_delete_removes_row() {
 #[test]
 fn fail_closed_blocks_write_when_provider_down() {
     let _guard = install_mock();
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
     create_moderated_table(&rt, "strict", ", degraded = closed");
     PROVIDER_DOWN.store(true, Ordering::SeqCst);
     let err = rt
@@ -255,8 +254,7 @@ fn fail_closed_blocks_write_when_provider_down() {
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
     let stats = consumer.tick(&rt, 1_000).expect("tick");
     assert_eq!(stats.ingested, 0, "no quarantined row exists to ingest");
-    rt.execute_query("INSERT INTO strict (id, body) VALUES (2, 'now it is fine')")
-        .expect("provider-up write commits");
+    rt.exec("INSERT INTO strict (id, body) VALUES (2, 'now it is fine')");
     assert_eq!(row_count(&rt, "SELECT * FROM strict"), 1);
 }
 

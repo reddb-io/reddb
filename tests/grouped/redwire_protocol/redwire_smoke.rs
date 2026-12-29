@@ -1,7 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use reddb::api::RedDBOptions;
 use reddb::wire::redwire::{start_redwire_listener, start_redwire_listener_on, RedWireConfig};
 use reddb::RedDBRuntime;
 use reddb_client::redwire::{
@@ -18,7 +17,7 @@ async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let handle = tokio::spawn(async move {
         start_redwire_listener_on(listener, runtime)
             .await
@@ -169,7 +168,7 @@ async fn frame_round_trip_with_zstd_compression() {
 async fn scram_sha_256_end_to_end() {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
     let store = Arc::new(reddb::auth::store::AuthStore::new(auth));
@@ -205,7 +204,7 @@ async fn scram_sha_256_end_to_end() {
 async fn bearer_required_when_anonymous_unsupported() {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
     let store = Arc::new(reddb::auth::store::AuthStore::new(auth));
@@ -233,7 +232,7 @@ async fn bearer_required_when_anonymous_unsupported() {
 async fn configured_listener_cannot_bypass_runtime_authentication() {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
     let store = Arc::new(reddb::auth::store::AuthStore::new(auth));

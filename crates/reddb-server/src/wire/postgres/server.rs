@@ -4320,9 +4320,7 @@ mod tests {
     #[tokio::test]
     async fn dex_statement_description_precedes_empty_execute() {
         let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
-        runtime
-            .execute_query("CREATE TABLE connector (id TEXT PRIMARY KEY, config BYTEA)")
-            .unwrap();
+        runtime.exec("CREATE TABLE connector (id TEXT PRIMARY KEY, config BYTEA)");
         let (server, mut pg) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(handle_connection(
             server,
@@ -4402,9 +4400,7 @@ mod tests {
             )
             .expect("runtime"),
         );
-        runtime
-            .execute_query("CREATE TABLE waits (id INTEGER)")
-            .expect("table");
+        runtime.exec("CREATE TABLE waits (id INTEGER)");
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let connection = tokio::spawn(handle_connection(
             server_io,
@@ -4467,7 +4463,7 @@ mod tests {
         let error = error_response_field(body, b'M').expect("message");
         assert!(error.contains("is stored on this server"), "{error}");
 
-        let rows = runtime.execute_query("SELECT id FROM waits").expect("rows");
+        let rows = runtime.exec("SELECT id FROM waits");
         assert_eq!(
             rows.result.records.len(),
             4,
@@ -4520,15 +4516,9 @@ mod tests {
         }
 
         let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
-        runtime
-            .execute_query("CREATE TABLE shared_name (n INT)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE TABLE persistent_only (n INT)")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO shared_name (n) VALUES (7)")
-            .unwrap();
+        runtime.exec("CREATE TABLE shared_name (n INT)");
+        runtime.exec("CREATE TABLE persistent_only (n INT)");
+        runtime.exec("INSERT INTO shared_name (n) VALUES (7)");
         let (mut first, first_handle) = connect(&runtime).await;
         let (mut second, second_handle) = connect(&runtime).await;
 
@@ -4620,8 +4610,7 @@ mod tests {
     #[tokio::test]
     async fn pg_transactions_are_session_scoped_and_report_failed_state() {
         let rt = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
-        rt.execute_query("CREATE TABLE session_tx (id INT)")
-            .expect("create table");
+        rt.exec("CREATE TABLE session_tx (id INT)");
         let sessions = Arc::new(Mutex::new(Sessions::default()));
         let connect = || {
             let (io, peer) = tokio::io::duplex(8192);
@@ -4682,12 +4671,8 @@ mod tests {
         use std::time::Duration;
 
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
-        runtime
-            .execute_query("CREATE TABLE cancel_test (id INT)")
-            .expect("create");
-        runtime
-            .execute_query("INSERT INTO cancel_test (id) VALUES (1)")
-            .expect("insert");
+        runtime.exec("CREATE TABLE cancel_test (id INT)");
+        runtime.exec("INSERT INTO cancel_test (id) VALUES (1)");
         let config = Arc::new(PgWireConfig::default());
         let sessions = Arc::new(Mutex::new(Sessions::default()));
         let (io, mut client) = tokio::io::duplex(4096);
@@ -4782,7 +4767,7 @@ mod tests {
     }
 
     async fn assert_pg_password_rejected(auth: Arc<AuthStore>, username: &str, password: &str) {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         runtime.set_auth_store(auth);
         assert_pg_password_rejected_on(runtime, username, password).await;
     }
@@ -4815,7 +4800,7 @@ mod tests {
 
     #[tokio::test]
     async fn response_writer_releases_execution_slot_before_socket_write() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
         runtime.configure_execution_admission(1, 0, 100);
         let admission = runtime.execution_admission();
         let permit = admission.acquire().await.expect("execution permit");
@@ -4833,7 +4818,7 @@ mod tests {
 
     #[tokio::test]
     async fn enabled_auth_store_rejects_bad_pgwire_password_with_28p01() {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -4925,7 +4910,7 @@ mod tests {
             ..AuthConfig::default()
         }));
         auth.create_user("alice", "secret", Role::Write).unwrap();
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         runtime.set_auth_store(auth.clone());
         auth.set_login_guard(LoginGuard::new(LoginGuardConfig {
             source: SourceBanConfig {
@@ -4981,7 +4966,7 @@ mod tests {
             ..AuthConfig::default()
         }));
         auth.create_user("alice", "secret", Role::Write).unwrap();
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         runtime.set_auth_store(auth.clone());
         auth.set_login_guard(LoginGuard::new(LoginGuardConfig {
             account: AccountGuardConfig {
@@ -5066,12 +5051,8 @@ mod tests {
             ..crate::auth::AuthConfig::default()
         }));
         let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
-            .expect("row");
+        runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
+        runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
             .expect("user");
         auth.put_policy(
@@ -5132,7 +5113,7 @@ mod tests {
         }));
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
         runtime.set_auth_store(Arc::clone(&auth));
-        runtime.execute_query("CREATE TABLE kept (id INT)").unwrap();
+        runtime.exec("CREATE TABLE kept (id INT)");
         let cases = crate::auth::store::LOGIN_ENDINGS
             .into_iter()
             .flat_map(|ending| [(ending, false), (ending, true)]);
@@ -5164,14 +5145,14 @@ mod tests {
             assert_eq!(tag, b'E', "{ending}");
             assert!(String::from_utf8_lossy(&body).contains("57P01"));
             server.await.unwrap();
-            let kept = runtime.execute_query("SELECT id FROM kept").unwrap();
+            let kept = runtime.exec("SELECT id FROM kept");
             assert!(kept.result.records.is_empty(), "{ending}");
         }
     }
 
     #[tokio::test]
     async fn pgwire_password_auth_installs_statement_identity() {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -5342,7 +5323,7 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_stream_flushes_replies_before_waiting_for_input() {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         let (io, mut client) = tokio::io::duplex(8192);
         let server = tokio::spawn(handle_connection(
             tokio::io::BufStream::new(io),
@@ -5368,7 +5349,7 @@ mod tests {
 
     #[tokio::test]
     async fn extended_query_errors_discard_the_batch_until_sync() {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(handle_connection(
             server_io,
@@ -5412,7 +5393,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_query_cycles_keep_the_session_usable() {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(handle_connection(
             server_io,
@@ -5688,7 +5669,7 @@ mod tests {
 
     #[tokio::test]
     async fn extended_parse_bind_execute_returns_rows() {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         let config = Arc::new(PgWireConfig::default());
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
@@ -5751,9 +5732,7 @@ mod tests {
     #[tokio::test]
     async fn failed_bind_does_not_execute_the_previous_unnamed_portal() {
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
-        runtime
-            .execute_query("CREATE TABLE bind_rows (n INT)")
-            .expect("create test table");
+        runtime.exec("CREATE TABLE bind_rows (n INT)");
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let server_runtime = Arc::clone(&runtime);
         let server = tokio::spawn(async move {
@@ -5817,9 +5796,7 @@ mod tests {
         );
         assert_eq!(error_response_field(&frames[0].1, b'C'), Some("34000"));
 
-        let result = runtime
-            .execute_query("SELECT n FROM bind_rows")
-            .expect("read committed rows");
+        let result = runtime.exec("SELECT n FROM bind_rows");
         let [row] = result.result.records.as_slice() else {
             panic!("the valid bind must insert exactly one row");
         };
@@ -5939,9 +5916,7 @@ mod tests {
                 "{statement}: {answer:?}"
             );
         }
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM people")
-            .expect("count");
+        let count = runtime.exec("SELECT COUNT(*) AS n FROM people");
         assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(5)));
     }
 
@@ -6087,7 +6062,7 @@ mod tests {
         )
         .await;
         assert_eq!(tags, "2CZ", "{answer:?}");
-        let rows = runtime.execute_query("SELECT a, b FROM pairs").unwrap();
+        let rows = runtime.exec("SELECT a, b FROM pairs");
         assert_eq!(rows.result.records[0].get("b"), Some(&Value::text("first")));
         assert_eq!(
             rows.result.records[0].get("a"),
@@ -6199,13 +6174,9 @@ mod tests {
 
     #[tokio::test]
     async fn extended_table_projection_honors_binary_bind_even_for_empty_results() {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
-        runtime
-            .execute_query("CREATE TABLE pg_binary (id INTEGER PRIMARY KEY)")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO pg_binary (id) VALUES (42)")
-            .unwrap();
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        runtime.exec("CREATE TABLE pg_binary (id INTEGER PRIMARY KEY)");
+        runtime.exec("INSERT INTO pg_binary (id) VALUES (42)");
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
             handle_connection(
@@ -6254,13 +6225,9 @@ mod tests {
 
     #[tokio::test]
     async fn extended_repeated_execute_parses_prepared_shape_once() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        runtime
-            .execute_query("CREATE TABLE pg_parse_once (id INT)")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO pg_parse_once (id) VALUES (42)")
-            .unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        runtime.exec("CREATE TABLE pg_parse_once (id INT)");
+        runtime.exec("INSERT INTO pg_parse_once (id) VALUES (42)");
         let prepared_registry = PreparedRegistry::new();
         let mut prepared = HashMap::new();
         let mut portals = HashMap::new();
@@ -6322,7 +6289,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_loopback_plaintext_refuses_cleartext_password_without_tls() {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -6412,7 +6379,7 @@ mod tests {
             write_frontend_frame(&mut pg, b'Q', cstring_body(&sql)).await;
             let frames = read_until_ready(&mut pg).await;
             assert_eq!(frames[0], (b'C', b"SET ".to_vec()), "{sql}");
-            let stored = runtime.execute_query("SHOW CONFIG probe").unwrap();
+            let stored = runtime.exec("SHOW CONFIG probe");
             let stored = format!("{:?}", stored.result.records);
             assert!(
                 stored.contains(&format!("value{number}")),
@@ -6499,7 +6466,7 @@ mod tests {
 
     #[tokio::test]
     async fn nullable_timestamp_row_description_preserves_type_in_both_row_orders() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
         let timestamp = Value::TimestampMs(1_796_650_225_123);
         for (cells, null_index) in [
             ([Value::Null, timestamp.clone()], 1),
@@ -6594,7 +6561,7 @@ mod tests {
         };
 
         let mut out = Vec::new();
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
         emit_success_result(&mut out, (&runtime, None), &qr)
             .await
             .unwrap();
@@ -6842,17 +6809,13 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_pgwire_emits_500_rows_intact() {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
-        runtime
-            .execute_query("CREATE TABLE pg_buf_rows (id BIGINT PRIMARY KEY, v INTEGER)")
-            .unwrap();
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        runtime.exec("CREATE TABLE pg_buf_rows (id BIGINT PRIMARY KEY, v INTEGER)");
         let vals = (1..=500)
             .map(|i| format!("({i}, {})", i * 10))
             .collect::<Vec<_>>()
             .join(", ");
-        runtime
-            .execute_query(&format!("INSERT INTO pg_buf_rows (id, v) VALUES {vals}"))
-            .unwrap();
+        runtime.exec(&format!("INSERT INTO pg_buf_rows (id, v) VALUES {vals}"));
 
         let (server_io, mut client) = tokio::io::duplex(256 * 1024);
         let server = tokio::spawn(handle_connection(
@@ -6887,7 +6850,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pgwire_wires_pre_auth_and_transaction_admission_gate_without_deadlock_or_idle_hold() {
-        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         runtime.set_execution_admission_gate_disabled(false);
         runtime.configure_transaction_admission(1, 0, 2);
 
@@ -6985,12 +6948,8 @@ mod tests {
     #[tokio::test]
     async fn b118a_pgwire_default_transaction_read_only_enforces_25006_and_isolates_rw_sibling() {
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
-        runtime
-            .execute_query("CREATE TABLE pg_b118a (id INTEGER PRIMARY KEY, name TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO pg_b118a (id, name) VALUES (1, 'seed')")
-            .expect("seed row");
+        runtime.exec("CREATE TABLE pg_b118a (id INTEGER PRIMARY KEY, name TEXT)");
+        runtime.exec("INSERT INTO pg_b118a (id, name) VALUES (1, 'seed')");
         let (ro_server_io, mut ro_client) = tokio::io::duplex(64 * 1024);
         let ro_rt = Arc::clone(&runtime);
         let ro_server = tokio::spawn(handle_connection(
@@ -7201,9 +7160,7 @@ mod tests {
         .await;
         let restored = read_until_ready(&mut rw_client).await;
         assert!(!restored.iter().any(|(tag, _)| *tag == b'E'));
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM pg_b118a")
-            .expect("count");
+        let count = runtime.exec("SELECT COUNT(*) AS n FROM pg_b118a");
         assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(3)));
 
         write_frontend_frame(&mut ro_client, b'X', Vec::new()).await;

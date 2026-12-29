@@ -232,11 +232,10 @@ pub(super) fn query_columns_bytes(
 mod tests {
     use super::*;
     use crate::storage::memory_pools::MemoryPool;
-    use crate::RedDBOptions;
 
     #[test]
     fn unrepresentable_column_headers_return_errors_without_partial_results() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
         let name = "x".repeat(u16::MAX as usize + 1);
         let mut body = DirectResultBuffer::new(&runtime);
         body.header([name.as_str()].into_iter());
@@ -254,7 +253,7 @@ mod tests {
 
     #[test]
     fn sparse_wildcard_metadata_counts_names_instead_of_available_values() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
         let query = reddb_rql::modes::parse_multi("SELECT * FROM sparse LIMIT 1").unwrap();
         let QueryExpr::Table(query) = query else {
             panic!("table query")

@@ -1,7 +1,8 @@
-use reddb::{RedDBOptions, RedDBRuntime};
+use crate::runtime_ext::RuntimeTestExt;
+use reddb::RedDBRuntime;
 
 fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -10,7 +11,7 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
 }
 
 fn rows(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql).unwrap().result.records.len()
+    rt.exec(sql).result.records.len()
 }
 
 fn run_with_large_stack(name: &str, f: fn()) {
@@ -95,9 +96,7 @@ fn within_overrides_set_tenant_for_one_call() {
     exec(&rt, "SET TENANT 'acme'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM t"), 1);
-    let r = rt
-        .execute_query("WITHIN TENANT 'globex' SELECT id FROM t")
-        .unwrap();
+    let r = rt.exec("WITHIN TENANT 'globex' SELECT id FROM t");
     let only = &r.result.records[0];
     assert!(format!("{only:?}").contains("2"));
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
@@ -137,9 +136,7 @@ fn within_filters_update_and_delete() {
         &rt,
         "WITHIN TENANT 'acme' UPDATE t SET val = 99 WHERE id = 1",
     );
-    let r = rt
-        .execute_query("WITHIN TENANT 'acme' SELECT * FROM t")
-        .unwrap();
+    let r = rt.exec("WITHIN TENANT 'acme' SELECT * FROM t");
     let dbg = format!("{:?}", r.result.records);
     assert!(dbg.contains("99"), "expected updated val=99 in {dbg}");
     exec(&rt, "WITHIN TENANT 'acme' DELETE FROM t WHERE id = 2");
@@ -171,12 +168,10 @@ fn within_filters_join_between_two_tenant_tables() {
          (10, 1, 'acme'), (20, 2, 'globex')",
     );
 
-    let r = rt
-        .execute_query(
-            "WITHIN TENANT 'acme' \
+    let r = rt.exec(
+        "WITHIN TENANT 'acme' \
              FROM customers JOIN orders ON customers.id = orders.customer_id",
-        )
-        .unwrap();
+    );
     assert_eq!(r.result.records.len(), 1, "got {:?}", r.result.records);
 }
 
@@ -271,11 +266,11 @@ fn set_local_tenant_scopes_to_transaction() {
     exec(&rt, "BEGIN");
     exec(&rt, "SET LOCAL TENANT 'globex'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
-    let r = rt.execute_query("SELECT id FROM t").unwrap();
+    let r = rt.exec("SELECT id FROM t");
     assert!(format!("{:?}", r.result.records).contains("Integer(2)"));
     exec(&rt, "COMMIT");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
-    let r = rt.execute_query("SELECT id FROM t").unwrap();
+    let r = rt.exec("SELECT id FROM t");
     assert!(format!("{:?}", r.result.records).contains("Integer(1)"));
 
     clear_current_connection_id();
@@ -312,7 +307,7 @@ fn set_local_tenant_rollback_clears_override() {
     exec(&rt, "SET LOCAL TENANT 'globex'");
     exec(&rt, "ROLLBACK");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
-    let r = rt.execute_query("SELECT id FROM t").unwrap();
+    let r = rt.exec("SELECT id FROM t");
     assert!(format!("{:?}", r.result.records).contains("Integer(1)"));
     clear_current_connection_id();
 }
@@ -333,11 +328,9 @@ fn within_overrides_set_local_tenant() {
     set_current_connection_id(912);
     exec(&rt, "BEGIN");
     exec(&rt, "SET LOCAL TENANT 'globex'");
-    let r = rt
-        .execute_query("WITHIN TENANT 'wonka' SELECT id FROM t")
-        .unwrap();
+    let r = rt.exec("WITHIN TENANT 'wonka' SELECT id FROM t");
     assert!(format!("{:?}", r.result.records).contains("Integer(3)"));
-    let r = rt.execute_query("SELECT id FROM t").unwrap();
+    let r = rt.exec("SELECT id FROM t");
     assert!(format!("{:?}", r.result.records).contains("Integer(2)"));
     exec(&rt, "ROLLBACK");
     clear_current_connection_id();
@@ -348,16 +341,14 @@ fn scalar_select_returns_session_context() {
     let rt = open_runtime();
 
     exec(&rt, "SET TENANT 'acme'");
-    let r = rt.execute_query("SELECT CURRENT_TENANT()").unwrap();
+    let r = rt.exec("SELECT CURRENT_TENANT()");
     let dbg = format!("{:?}", r.result.records);
     assert!(dbg.contains("acme"), "session tenant: {dbg}");
 
-    let r = rt
-        .execute_query(
-            "WITHIN TENANT 'globex' USER 'filipe' AS ROLE 'admin' \
+    let r = rt.exec(
+        "WITHIN TENANT 'globex' USER 'filipe' AS ROLE 'admin' \
              SELECT CURRENT_TENANT(), CURRENT_USER(), CURRENT_ROLE()",
-        )
-        .unwrap();
+    );
     let dbg = format!("{:?}", r.result.records[0]);
     assert!(dbg.contains("globex"), "WITHIN tenant: {dbg}");
     assert!(dbg.contains("filipe"), "WITHIN user: {dbg}");
@@ -408,12 +399,12 @@ fn user_id_column_filter_works() {
     exec(&rt, "CREATE TABLE t (id INT, val INT)");
     exec(&rt, "INSERT INTO t (id, val) VALUES (1, 10), (2, 20)");
 
-    let r = rt.execute_query("SELECT val FROM t WHERE id = 1").unwrap();
+    let r = rt.exec("SELECT val FROM t WHERE id = 1");
     assert_eq!(r.result.records.len(), 1);
     assert!(format!("{:?}", r.result.records).contains("Integer(10)"));
 
     exec(&rt, "UPDATE t SET val = 99 WHERE id = 1");
-    let r = rt.execute_query("SELECT val FROM t WHERE id = 1").unwrap();
+    let r = rt.exec("SELECT val FROM t WHERE id = 1");
     assert!(format!("{:?}", r.result.records).contains("Integer(99)"));
 }
 

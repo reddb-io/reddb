@@ -10,7 +10,7 @@ use reddb_server::server::ui_bridge::{
 };
 use reddb_server::wire::tls::generate_self_signed_cert;
 use reddb_server::wire::WireTlsConfig;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_wire::redwire::{
     build_auth_response_anonymous_payload, build_auth_response_frame, build_client_hello_frame,
     build_query_frame, drain_next_frame, frame_to_bytes, Frame, MessageKind,
@@ -27,7 +27,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn remote_runtime() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect("runtime"))
 }
 
 async fn spawn_remote_tcp() -> SocketAddr {

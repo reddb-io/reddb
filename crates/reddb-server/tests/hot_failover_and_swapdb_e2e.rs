@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -176,14 +179,12 @@ async fn a_former_replica_goes_on_with_the_numbers() {
         "CREATE TABLE indexed (id SERIAL PRIMARY KEY, x TEXT)",
         "CREATE INDEX indexed_id ON indexed (id) USING BTREE",
     ] {
-        primary.execute_query(sql).expect("definition");
+        primary.exec(sql);
     }
     let tables = ["numbers", "indexed"];
     for table in tables {
         for _ in 0..5 {
-            primary
-                .execute_query(&format!("INSERT INTO {table} (x) VALUES ('before')"))
-                .expect("insert");
+            primary.exec(&format!("INSERT INTO {table} (x) VALUES ('before')"));
         }
         let sql = format!("SELECT id FROM {table}");
         wait_until_count(&replica, &sql, 5, Duration::from_secs(10)).await;
@@ -201,13 +202,9 @@ async fn a_former_replica_goes_on_with_the_numbers() {
     let expected: Vec<_> = (1..=7).map(Value::Integer).collect();
     for table in tables {
         for _ in 0..2 {
-            replica
-                .execute_query(&format!("INSERT INTO {table} (x) VALUES ('after')"))
-                .expect("the number is new");
+            replica.exec(&format!("INSERT INTO {table} (x) VALUES ('after')"));
         }
-        let rows = replica
-            .execute_query(&format!("SELECT id FROM {table} ORDER BY id"))
-            .expect("rows");
+        let rows = replica.exec(&format!("SELECT id FROM {table} ORDER BY id"));
         let ids = rows.result.records.iter().map(|row| row.get("id"));
         let ids: Vec<_> = ids.collect();
         assert_eq!(ids, expected.iter().map(Some).collect::<Vec<_>>());
@@ -247,15 +244,11 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     let (port_b, task_b) = spawn_grpc(node_b.clone());
     wait_for_port(port_b).await;
 
-    node_a
-        .execute_query("CREATE TABLE failover_items (id INT PRIMARY KEY, phase TEXT)")
-        .expect("create table on A");
+    node_a.exec("CREATE TABLE failover_items (id INT PRIMARY KEY, phase TEXT)");
     for i in 1..=10 {
-        node_a
-            .execute_query(&format!(
-                "INSERT INTO failover_items (id, phase) VALUES ({i}, 'before')"
-            ))
-            .expect("insert before failover");
+        node_a.exec(&format!(
+            "INSERT INTO failover_items (id, phase) VALUES ({i}, 'before')"
+        ));
     }
     assert_logged_in_current_timeline(&node_a, 1).await;
     wait_until_count(
@@ -298,9 +291,7 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
         "demoted ex-primary must reject writes immediately"
     );
 
-    node_b
-        .execute_query("CHECKPOINT 'after the takeover'")
-        .expect("checkpoint on promoted primary B");
+    node_b.exec("CHECKPOINT 'after the takeover'");
     assert!(
         node_a
             .execute_query("CHECKPOINT 'on the old primary'")
@@ -308,11 +299,9 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
         "a demoted ex-primary must not write its own checkpoints"
     );
     for i in 11..=20 {
-        node_b
-            .execute_query(&format!(
-                "INSERT INTO failover_items (id, phase) VALUES ({i}, 'after')"
-            ))
-            .expect("insert on promoted primary B");
+        node_b.exec(&format!(
+            "INSERT INTO failover_items (id, phase) VALUES ({i}, 'after')"
+        ));
     }
     assert_logged_in_current_timeline(&node_b, 2).await;
     wait_until_count(
@@ -322,18 +311,14 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
         Duration::from_secs(10),
     )
     .await;
-    let after_rows = node_a
-        .execute_query("SELECT id FROM failover_items WHERE phase = 'after'")
-        .expect("query phase=after on demoted A");
+    let after_rows = node_a.exec("SELECT id FROM failover_items WHERE phase = 'after'");
     assert_eq!(after_rows.result.records.len(), 10);
     assert_eq!(node_a.current_replication_term(), 2);
     let applied = node_a.current_durable_logical_lsn();
     let again = node_a
         .promote_to_primary_in_process("node-a", 3, applied)
         .expect("promote A again");
-    node_a
-        .execute_query("INSERT INTO failover_items (id, phase) VALUES (21, 'again')")
-        .expect("insert on A after its second promotion");
+    node_a.exec("INSERT INTO failover_items (id, phase) VALUES (21, 'again')");
     assert_logged_in_current_timeline(&node_a, again.timeline.0).await;
     task_a.abort();
     task_b.abort();
@@ -360,9 +345,7 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     })
     .await
     .expect("join restart of A");
-    node_a
-        .execute_query("INSERT INTO failover_items (id, phase) VALUES (22, 'restart')")
-        .expect("insert after the restart");
+    node_a.exec("INSERT INTO failover_items (id, phase) VALUES (22, 'restart')");
     assert_logged_in_current_timeline(&node_a, again.timeline.0).await;
 }
 
@@ -637,12 +620,8 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     .await
     .expect("join replica boot");
 
-    primary
-        .execute_query("CREATE TABLE swap_items (id INT PRIMARY KEY, batch TEXT)")
-        .expect("create table");
-    primary
-        .execute_query("INSERT INTO swap_items (id, batch) VALUES (1, 'initial')")
-        .expect("insert 1");
+    primary.exec("CREATE TABLE swap_items (id INT PRIMARY KEY, batch TEXT)");
+    primary.exec("INSERT INTO swap_items (id, batch) VALUES (1, 'initial')");
     wait_until_count(
         &replica,
         "SELECT id FROM swap_items",
@@ -655,11 +634,9 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
         .expect("park replica briefly");
 
     for i in 2..=20 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO swap_items (id, batch) VALUES ({i}, 'missed-gap')"
-            ))
-            .expect("insert gap row");
+        primary.exec(&format!(
+            "INSERT INTO swap_items (id, batch) VALUES ({i}, 'missed-gap')"
+        ));
     }
     let repl = primary.primary_replication().expect("primary repl");
     let head = repl.current_logical_lsn();
@@ -676,11 +653,9 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     )
     .await;
     for i in 21..=25 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO swap_items (id, batch) VALUES ({i}, 'post-swap')"
-            ))
-            .expect("insert post-swap row");
+        primary.exec(&format!(
+            "INSERT INTO swap_items (id, batch) VALUES ({i}, 'post-swap')"
+        ));
     }
     wait_until_count(
         &replica,
@@ -690,9 +665,7 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     )
     .await;
     assert!(!replica.is_rebootstrapping());
-    let post = replica
-        .execute_query("SELECT id FROM swap_items WHERE batch = 'post-swap'")
-        .expect("post-swap rows visible");
+    let post = replica.exec("SELECT id FROM swap_items WHERE batch = 'post-swap'");
     assert_eq!(post.result.records.len(), 5);
 
     primary_task.abort();
@@ -742,12 +715,8 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
             .execute_query(q)
             .unwrap_or_else(|err| panic!("primary query `{q}` failed: {err}"));
     }
-    primary
-        .execute_query("QUEUE POP expedicao")
-        .expect("primary queue pop");
-    primary
-        .execute_query("FILTER DELETE processados 'pedido-99'")
-        .expect("primary filter delete");
+    primary.exec("QUEUE POP expedicao");
+    primary.exec("FILTER DELETE processados 'pedido-99'");
 
     let target_lsn = primary.primary_logical_head_lsn();
     assert!(
@@ -769,9 +738,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let cfg = replica
-        .execute_query("GET CONFIG preferencias moeda")
-        .expect("replica config get");
+    let cfg = replica.exec("GET CONFIG preferencias moeda");
     assert_eq!(
         cfg.result.records[0]
             .get("value")
@@ -780,9 +747,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
             .trim_matches('\''),
         "USD"
     );
-    let cfg_lang = replica
-        .execute_query("GET CONFIG preferencias idioma")
-        .expect("replica config idioma");
+    let cfg_lang = replica.exec("GET CONFIG preferencias idioma");
     assert_eq!(
         cfg_lang.result.records[0]
             .get("value")
@@ -792,9 +757,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         "pt-BR"
     );
 
-    let qlen = replica
-        .execute_query("QUEUE LEN expedicao")
-        .expect("replica queue len");
+    let qlen = replica.exec("QUEUE LEN expedicao");
     assert_eq!(
         qlen.result.records[0]
             .get("len")
@@ -803,9 +766,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         "2"
     );
 
-    let hll = replica
-        .execute_query("HLL COUNT clientes_unicos")
-        .expect("replica hll count");
+    let hll = replica.exec("HLL COUNT clientes_unicos");
     assert_eq!(
         hll.result.records[0]
             .get("count")
@@ -814,9 +775,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         "5"
     );
 
-    let sketch = replica
-        .execute_query("SKETCH COUNT popularidade 'racao'")
-        .expect("replica sketch count");
+    let sketch = replica.exec("SKETCH COUNT popularidade 'racao'");
     assert_eq!(
         sketch.result.records[0]
             .get("estimate")
@@ -825,9 +784,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         "7"
     );
 
-    let filter_present = replica
-        .execute_query("FILTER CHECK processados 'pedido-42'")
-        .expect("replica filter check present");
+    let filter_present = replica.exec("FILTER CHECK processados 'pedido-42'");
     assert_eq!(
         filter_present.result.records[0]
             .get("exists")
@@ -835,9 +792,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
             .display_string(),
         "true"
     );
-    let filter_deleted = replica
-        .execute_query("FILTER CHECK processados 'pedido-99'")
-        .expect("replica filter check deleted");
+    let filter_deleted = replica.exec("FILTER CHECK processados 'pedido-99'");
     assert_eq!(
         filter_deleted.result.records[0]
             .get("exists")

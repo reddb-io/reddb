@@ -1,12 +1,13 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 
 fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -142,9 +143,7 @@ fn queue_wait_notifications_fire_only_after_commit() {
 
     set_current_connection_id(179022);
     let started = Instant::now();
-    let rolled_back = rt
-        .execute_query("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 350ms")
-        .expect("rollback wait");
+    let rolled_back = rt.exec("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 350ms");
     let elapsed = started.elapsed();
     producer.join().expect("rollback producer joined");
 
@@ -168,9 +167,7 @@ fn queue_wait_notifications_fire_only_after_commit() {
     });
 
     let started = Instant::now();
-    let committed = rt
-        .execute_query("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect("commit wait");
+    let committed = rt.exec("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     let elapsed = started.elapsed();
     producer.join().expect("commit producer joined");
 

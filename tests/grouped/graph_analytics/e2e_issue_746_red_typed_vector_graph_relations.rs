@@ -2,7 +2,6 @@ use std::collections::HashSet;
 
 use reddb::runtime::RedDBRuntime;
 use reddb::storage::query::unified::UnifiedRecord;
-use reddb::RedDBOptions;
 use reddb_types::Value;
 
 const VECTOR_COLUMNS: [&str; 10] = [
@@ -32,7 +31,7 @@ const GRAPH_COLUMNS: [&str; 10] = [
 ];
 
 fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {

@@ -4876,16 +4876,14 @@ mod tests {
     use reddb_types::Value;
 
     fn rt() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+        RedDBRuntime::in_memory().expect("in-memory runtime")
     }
 
     #[test]
     fn limited_kv_lists_match_full_version_selection_across_segments() {
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
         let runtime = rt();
-        runtime
-            .execute_query("CREATE KV bounded_keys")
-            .expect("collection");
+        runtime.exec("CREATE KV bounded_keys");
         let manager = runtime
             .db()
             .store()
@@ -4938,12 +4936,8 @@ mod tests {
                 }
             }
         }
-        let full = runtime
-            .execute_query("KV LIST bounded_keys")
-            .expect("SQL full");
-        let page = runtime
-            .execute_query("KV LIST bounded_keys LIMIT 2 OFFSET 1")
-            .expect("SQL page");
+        let full = runtime.exec("KV LIST bounded_keys");
+        let page = runtime.exec("KV LIST bounded_keys LIMIT 2 OFFSET 1");
         let keys = |rows: &[crate::storage::query::unified::UnifiedRecord]| {
             rows.iter()
                 .map(|row| row.get("key").cloned())
@@ -4957,9 +4951,7 @@ mod tests {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
         let runtime = rt();
-        runtime
-            .execute_query("CREATE KV payload_keys")
-            .expect("collection");
+        runtime.exec("CREATE KV payload_keys");
         let manager = runtime
             .db()
             .store()
@@ -5177,7 +5169,7 @@ mod tests {
         let manager = store.get_collection("projected").expect("collection");
         let entity = manager.get(id).expect("stored row");
         manager.force_seal().expect("seal row");
-        let result = runtime.execute_query("KV GET projected.item").expect("GET");
+        let result = runtime.exec("KV GET projected.item");
         let record = &result.result.records[0];
         assert_eq!(record.iter_fields().count(), 9);
         for (field, expected) in [
@@ -5199,9 +5191,7 @@ mod tests {
         ] {
             assert_eq!(record.get(field), Some(&expected), "{field}");
         }
-        let missing = runtime
-            .execute_query("KV GET projected.absent")
-            .expect("missing GET");
+        let missing = runtime.exec("KV GET projected.absent");
         let record = &missing.result.records[0];
         for field in ["rid", "created_at", "updated_at", "value", "tenant"] {
             assert_eq!(
@@ -5227,7 +5217,7 @@ mod tests {
                 "KV DELETE indexed.beta",
                 "KV PUT indexed.gamma = 'third'",
             ] {
-                runtime.execute_query(statement).expect("KV mutation");
+                runtime.exec(statement);
             }
         }
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
@@ -5574,32 +5564,22 @@ mod tests {
     fn kv_invalidate_tags_removes_matching_entries_only() {
         let r = rt();
 
-        r.execute_query("KV PUT sessions.blob = 'payload' TAGS [user:42, org:7]")
-            .unwrap();
+        r.exec("KV PUT sessions.blob = 'payload' TAGS [user:42, org:7]");
 
-        let miss = r
-            .execute_query("INVALIDATE TAGS [org:99] FROM sessions")
-            .unwrap();
+        let miss = r.exec("INVALIDATE TAGS [org:99] FROM sessions");
         assert_eq!(miss.affected_rows, 0);
         assert!(matches!(
-            r.execute_query("KV GET sessions.blob")
-                .unwrap()
+            r.exec("KV GET sessions.blob")
                 .result
                 .records[0]
                 .get("value"),
             Some(reddb_types::Value::Text(value)) if &**value == "payload"
         ));
 
-        let hit = r
-            .execute_query("INVALIDATE TAGS [user:42] FROM sessions")
-            .unwrap();
+        let hit = r.exec("INVALIDATE TAGS [user:42] FROM sessions");
         assert_eq!(hit.affected_rows, 1);
         assert!(matches!(
-            r.execute_query("KV GET sessions.blob")
-                .unwrap()
-                .result
-                .records[0]
-                .get("value"),
+            r.exec("KV GET sessions.blob").result.records[0].get("value"),
             Some(reddb_types::Value::Null)
         ));
     }
@@ -5728,9 +5708,7 @@ mod tests {
     fn counter_reads_tags_and_expiry_from_the_selected_version() {
         let runtime = rt();
         let ops = super::KvAtomicOps::new(&runtime);
-        runtime
-            .execute_query("CREATE KV inventory")
-            .expect("collection");
+        runtime.exec("CREATE KV inventory");
         runtime
             .vcs_set_versioned("inventory", true)
             .expect("version history");
@@ -6145,15 +6123,11 @@ mod tests {
     #[test]
     fn cas_via_sql_roundtrip() {
         let r = rt();
-        r.execute_query("KV PUT lock = 'free'").unwrap();
-        let res = r
-            .execute_query("KV CAS lock EXPECT 'free' SET 'held'")
-            .unwrap();
+        r.exec("KV PUT lock = 'free'");
+        let res = r.exec("KV CAS lock EXPECT 'free' SET 'held'");
         let row = &res.result.records[0];
         assert_eq!(row.get("ok"), Some(&reddb_types::Value::Boolean(true)));
-        let res2 = r
-            .execute_query("KV CAS lock EXPECT 'free' SET 'held'")
-            .unwrap();
+        let res2 = r.exec("KV CAS lock EXPECT 'free' SET 'held'");
         let row2 = &res2.result.records[0];
         assert_eq!(row2.get("ok"), Some(&reddb_types::Value::Boolean(false)));
     }
@@ -6161,14 +6135,10 @@ mod tests {
     #[test]
     fn cas_expect_null_via_sql() {
         let r = rt();
-        let res = r
-            .execute_query("KV CAS singleton EXPECT NULL SET 'first'")
-            .unwrap();
+        let res = r.exec("KV CAS singleton EXPECT NULL SET 'first'");
         let row = &res.result.records[0];
         assert_eq!(row.get("ok"), Some(&reddb_types::Value::Boolean(true)));
-        let res2 = r
-            .execute_query("KV CAS singleton EXPECT NULL SET 'second'")
-            .unwrap();
+        let res2 = r.exec("KV CAS singleton EXPECT NULL SET 'second'");
         let row2 = &res2.result.records[0];
         assert_eq!(row2.get("ok"), Some(&reddb_types::Value::Boolean(false)));
     }
@@ -6176,10 +6146,10 @@ mod tests {
     #[test]
     fn incr_via_sql_roundtrip() {
         let r = rt();
-        let res = r.execute_query("KV INCR hits").unwrap();
+        let res = r.exec("KV INCR hits");
         let row = &res.result.records[0];
         assert_eq!(row.get("value"), Some(&reddb_types::Value::Integer(1)));
-        let res2 = r.execute_query("KV INCR hits BY 4").unwrap();
+        let res2 = r.exec("KV INCR hits BY 4");
         let row2 = &res2.result.records[0];
         assert_eq!(row2.get("value"), Some(&reddb_types::Value::Integer(5)));
     }
@@ -6190,12 +6160,8 @@ mod tests {
         const ITERS: usize = 100;
 
         let runtime = std::sync::Arc::new(rt());
-        runtime
-            .execute_query("CREATE TABLE counters (id INT, n INT)")
-            .unwrap();
-        runtime
-            .execute_query("INSERT INTO counters (id, n) VALUES (1, 0)")
-            .unwrap();
+        runtime.exec("CREATE TABLE counters (id INT, n INT)");
+        runtime.exec("INSERT INTO counters (id, n) VALUES (1, 0)");
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
         let mut handles = Vec::new();
@@ -6205,9 +6171,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 for _ in 0..ITERS {
-                    runtime
-                        .execute_query("UPDATE counters SET n = n + 1 WHERE id = 1")
-                        .unwrap();
+                    runtime.exec("UPDATE counters SET n = n + 1 WHERE id = 1");
                 }
             }));
         }
@@ -6216,9 +6180,7 @@ mod tests {
             handle.join().expect("worker should finish");
         }
 
-        let selected = runtime
-            .execute_query("SELECT n FROM counters WHERE id = 1")
-            .unwrap();
+        let selected = runtime.exec("SELECT n FROM counters WHERE id = 1");
         assert_eq!(
             selected.result.records[0].get("n"),
             Some(&reddb_types::Value::Integer((THREADS * ITERS) as i64))
@@ -6407,8 +6369,7 @@ mod tests {
     #[test]
     fn watch_stream_idle_timeout_closes_subscription() {
         let r = rt();
-        r.execute_query("SET CONFIG kv.watch.idle_timeout_ms = 1")
-            .unwrap();
+        r.exec("SET CONFIG kv.watch.idle_timeout_ms = 1");
 
         let mut stream = r.kv_watch_subscribe("kv_default", "idle", None);
         assert_eq!(r.stats().kv.watch_streams_active, 1);
@@ -6423,9 +6384,9 @@ mod tests {
         let r = rt();
         let mut stream = r.kv_watch_subscribe("kv_default", "rollback_key", None);
 
-        r.execute_query("BEGIN").unwrap();
-        r.execute_query("KV PUT rollback_key = 'dirty'").unwrap();
-        r.execute_query("ROLLBACK").unwrap();
+        r.exec("BEGIN");
+        r.exec("KV PUT rollback_key = 'dirty'");
+        r.exec("ROLLBACK");
 
         assert!(stream.poll_next().is_none());
     }
@@ -6461,26 +6422,20 @@ mod tests {
             let _ = crate::storage::unified::store::take_republished_collections();
             for i in 0..total_keys {
                 let sql = format!("KV PUT bench_kv.k{i:06} = '{payload_v1}'");
-                runtime.execute_query(&sql).expect("kv put");
+                runtime.exec(&sql);
             }
             let _ = crate::storage::unified::store::take_republished_collections();
             for i in 0..3_000usize {
                 let sql = format!("KV PUT bench_kv.k{i:06} = '{payload_v2}'");
-                runtime.execute_query(&sql).expect("kv overwrite");
+                runtime.exec(&sql);
             }
             for i in 3_000..3_500usize {
                 let sql = format!("KV DELETE bench_kv.k{i:06}");
-                runtime.execute_query(&sql).expect("kv delete");
+                runtime.exec(&sql);
             }
-            runtime
-                .execute_query("KV PUT bench_kv.counter = 10")
-                .expect("seed counter");
-            runtime
-                .execute_query("KV INCR bench_kv.counter BY 5")
-                .expect("incr counter");
-            let cas = runtime
-                .execute_query("KV CAS bench_kv.counter EXPECT 15 SET 42")
-                .expect("cas counter");
+            runtime.exec("KV PUT bench_kv.counter = 10");
+            runtime.exec("KV INCR bench_kv.counter BY 5");
+            let cas = runtime.exec("KV CAS bench_kv.counter EXPECT 15 SET 42");
             assert_eq!(cas.result.records[0].get("ok"), Some(&Value::Boolean(true)));
 
             let repub_ovr = crate::storage::unified::store::take_republished_collections();
@@ -6582,7 +6537,7 @@ mod tests {
                 let sql = format!(
                     "KV PUT tagged_kv.k{i:06} = '{{\"p\":\"{payload}\"}}' EXPIRE 10m TAGS [env:prod, shard:s{shard}]"
                 );
-                runtime.execute_query(&sql).expect("kv json+tag put");
+                runtime.exec(&sql);
             }
             let store = runtime.db().store();
             assert!(
@@ -6683,12 +6638,8 @@ mod tests {
             .config()
             .resident_memory_bytes_max
             .expect("automatic disk residency active");
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        runtime
-            .execute_query("CREATE KV IF NOT EXISTS bench_kv")
-            .expect("create kv");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
+        runtime.exec("CREATE KV IF NOT EXISTS bench_kv");
 
         let batches = 128usize;
         let batch_size = 64usize;
@@ -6698,7 +6649,7 @@ mod tests {
         let mut plan_cache_after_batch0 = 0usize;
         let mut sql = String::with_capacity(batch_size * 8300 + 128);
         for batch in 0..batches {
-            runtime.execute_query("BEGIN").expect("begin");
+            runtime.exec("BEGIN");
             sql.clear();
             sql.push_str("INSERT INTO bench_kv KV (key, value) VALUES ");
             for j in 0..batch_size {
@@ -6713,7 +6664,7 @@ mod tests {
             runtime
                 .execute_query(&sql)
                 .unwrap_or_else(|err| panic!("batch {batch} insert failed: {err}"));
-            runtime.execute_query("COMMIT").expect("commit");
+            runtime.exec("COMMIT");
             if batch == 0 {
                 plan_cache_after_batch0 = runtime.inner.query_cache.read().stats().size;
             }
@@ -6813,14 +6764,10 @@ mod tests {
 
         let mut runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("CREATE KV exact_ttl")
-            .expect("create kv");
+        runtime.exec("CREATE KV exact_ttl");
 
         let before_ms = current_unix_ms_u64();
-        runtime
-            .execute_query("KV PUT exact_ttl.k1 = 'live_val' EXPIRE 1s")
-            .expect("put 1s ttl");
+        runtime.exec("KV PUT exact_ttl.k1 = 'live_val' EXPIRE 1s");
         let after_ms = current_unix_ms_u64();
 
         let store = runtime.db().store();
@@ -6864,18 +6811,9 @@ mod tests {
                 .map(|(v, _)| v),
             Some(Value::text("live_val"))
         );
-        assert_eq!(
-            runtime
-                .execute_query("KV LIST exact_ttl")
-                .expect("kv list")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(runtime.exec("KV LIST exact_ttl").result.records.len(), 1);
         let sql_rows = runtime
-            .execute_query("SELECT key, value FROM exact_ttl")
-            .expect("sql select")
+            .exec("SELECT key, value FROM exact_ttl")
             .result
             .records;
         assert_eq!(sql_rows.len(), 1);
@@ -6896,18 +6834,14 @@ mod tests {
         )
         .expect("persistent runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("CREATE KV bench_kv")
-            .expect("create kv");
+        runtime.exec("CREATE KV bench_kv");
 
         let now_ms = current_unix_ms_u64();
         let expired_ms = now_ms.saturating_sub(2_000);
         let store = runtime.db().store();
         for i in 0..80usize {
             let key = format!("ttl_{i:03}");
-            runtime
-                .execute_query(&format!("KV PUT bench_kv.{key} = 'gone_{i}'"))
-                .expect("put expired");
+            runtime.exec(&format!("KV PUT bench_kv.{key} = 'gone_{i}'"));
             let (_, id) = runtime
                 .get_kv("bench_kv", &key)
                 .expect("get seeded")
@@ -6919,9 +6853,7 @@ mod tests {
                 .set_metadata("bench_kv", id, meta)
                 .expect("stamp expired");
         }
-        runtime
-            .execute_query("KV PUT bench_kv.ttl_z = 'keep'")
-            .expect("put permanent");
+        runtime.exec("KV PUT bench_kv.ttl_z = 'keep'");
 
         let assert_all_surfaces_only_ttl_z = |rt: &RedDBRuntime, label: &str| {
             assert_eq!(
@@ -6937,11 +6869,7 @@ mod tests {
                 "{label}: KV GET must return permanent ttl_z"
             );
 
-            let list_all = rt
-                .execute_query("KV LIST bench_kv PREFIX ttl_")
-                .expect("kv list all")
-                .result
-                .records;
+            let list_all = rt.exec("KV LIST bench_kv PREFIX ttl_").result.records;
             assert_eq!(
                 list_all.len(),
                 1,
@@ -6951,8 +6879,7 @@ mod tests {
             assert_eq!(list_all[0].get("key"), Some(&Value::text("ttl_z")));
 
             let list_limit1 = rt
-                .execute_query("KV LIST bench_kv PREFIX ttl_ LIMIT 1")
-                .expect("kv list limit 1")
+                .exec("KV LIST bench_kv PREFIX ttl_ LIMIT 1")
                 .result
                 .records;
             assert_eq!(
@@ -6963,8 +6890,7 @@ mod tests {
             assert_eq!(list_limit1[0].get("key"), Some(&Value::text("ttl_z")));
 
             let list_json = rt
-                .execute_query("KV LIST bench_kv PREFIX ttl_ AS JSON")
-                .expect("kv list as json")
+                .exec("KV LIST bench_kv PREFIX ttl_ AS JSON")
                 .result
                 .records;
             assert_eq!(list_json.len(), 1);
@@ -6982,8 +6908,7 @@ mod tests {
             assert_eq!(obj.get("z").and_then(|v| v.as_str()), Some("keep"));
 
             let sql_rows = rt
-                .execute_query("SELECT key, value FROM bench_kv ORDER BY key")
-                .expect("sql select")
+                .exec("SELECT key, value FROM bench_kv ORDER BY key")
                 .result
                 .records;
             assert_eq!(
@@ -7010,9 +6935,7 @@ mod tests {
             manager.count() as u64,
         );
         assert_all_surfaces_only_ttl_z(&runtime, "backed");
-        runtime
-            .execute_query("KV PUT bench_kv.ttl_000 = 'reborn'")
-            .expect("rewrite expired");
+        runtime.exec("KV PUT bench_kv.ttl_000 = 'reborn'");
         assert_eq!(
             runtime
                 .get_kv("bench_kv", "ttl_000")
@@ -7021,8 +6944,7 @@ mod tests {
             Some(Value::text("reborn"))
         );
         let list_after_reborn = runtime
-            .execute_query("KV LIST bench_kv PREFIX ttl_ LIMIT 1")
-            .expect("list reborn limit 1")
+            .exec("KV LIST bench_kv PREFIX ttl_ LIMIT 1")
             .result
             .records;
         assert_eq!(list_after_reborn.len(), 1);
@@ -7042,12 +6964,8 @@ mod tests {
 
         let mut runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("CREATE KV renew_kv")
-            .expect("create kv");
-        runtime
-            .execute_query("KV PUT renew_kv.ctr = 1 EXPIRE 2s")
-            .expect("put counter with 2s ttl");
+        runtime.exec("CREATE KV renew_kv");
+        runtime.exec("KV PUT renew_kv.ctr = 1 EXPIRE 2s");
         let (_, id1) = runtime
             .get_kv("renew_kv", "ctr")
             .expect("get ctr")
@@ -7064,9 +6982,7 @@ mod tests {
         assert_eq!(kv_stored_ttl_ms(&meta1), Some(2_000));
 
         std::thread::sleep(std::time::Duration::from_millis(25));
-        runtime
-            .execute_query("KV INCR renew_kv.ctr BY 1")
-            .expect("incr counter");
+        runtime.exec("KV INCR renew_kv.ctr BY 1");
         let (val2, id2) = runtime
             .get_kv("renew_kv", "ctr")
             .expect("get ctr 2")
@@ -7085,9 +7001,7 @@ mod tests {
             exp2 >= exp1.saturating_add(15),
             "renewal must advance authoritative _expires_at ({exp1} -> {exp2})"
         );
-        runtime
-            .execute_query("KV PUT renew_kv.legacy = 'old'")
-            .expect("put legacy");
+        runtime.exec("KV PUT renew_kv.legacy = 'old'");
         let (_, legacy_id) = runtime
             .get_kv("renew_kv", "legacy")
             .expect("get legacy")
@@ -7105,8 +7019,7 @@ mod tests {
             "legacy _ttl_ms-only row without _expires_at must still expire on KV GET"
         );
         let listed = runtime
-            .execute_query("KV LIST renew_kv PREFIX legacy")
-            .expect("list legacy")
+            .exec("KV LIST renew_kv PREFIX legacy")
             .result
             .records;
         assert!(
@@ -7116,9 +7029,7 @@ mod tests {
     }
 
     fn b83_kv_get_value(runtime: &RedDBRuntime, collection: &str, key: &str) -> Value {
-        let res = runtime
-            .execute_query(&format!("KV GET {collection}.{key}"))
-            .expect("kv get");
+        let res = runtime.exec(&format!("KV GET {collection}.{key}"));
         res.result.records[0]
             .get("value")
             .cloned()
@@ -7126,9 +7037,7 @@ mod tests {
     }
 
     fn b83_kv_list_pairs(runtime: &RedDBRuntime, collection: &str) -> Vec<(String, Value)> {
-        let res = runtime
-            .execute_query(&format!("KV LIST {collection}"))
-            .expect("kv list");
+        let res = runtime.exec(&format!("KV LIST {collection}"));
         let mut pairs: Vec<(String, Value)> = res
             .result
             .records
@@ -7147,9 +7056,7 @@ mod tests {
     }
 
     fn b83_sql_select_pairs(runtime: &RedDBRuntime, collection: &str) -> Vec<(String, Value)> {
-        let res = runtime
-            .execute_query(&format!("SELECT key, value FROM {collection} ORDER BY key"))
-            .expect("sql select kv");
+        let res = runtime.exec(&format!("SELECT key, value FROM {collection} ORDER BY key"));
         res.result
             .records
             .iter()
@@ -7185,11 +7092,9 @@ mod tests {
 
         let orig_expires_at = {
             let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-            rt.execute_query("CREATE TABLE tx_control (id INT PRIMARY KEY)")
-                .expect("create table");
-            rt.execute_query("CREATE KV scratch").expect("create kv");
-            rt.execute_query("KV PUT scratch.old_key = 'before' EXPIRE 600 s TAGS ['orig']")
-                .expect("seed old_key");
+            rt.exec("CREATE TABLE tx_control (id INT PRIMARY KEY)");
+            rt.exec("CREATE KV scratch");
+            rt.exec("KV PUT scratch.old_key = 'before' EXPIRE 600 s TAGS ['orig']");
             let orig_exp =
                 b83_kv_expires_at_ms(&rt, "scratch", "old_key").expect("old_key has _expires_at");
             assert_eq!(
@@ -7197,16 +7102,12 @@ mod tests {
                 Value::text("before")
             );
 
-            rt.execute_query("BEGIN").expect("begin");
-            rt.execute_query("INSERT INTO tx_control (id) VALUES (101)")
-                .expect("insert sql");
-            rt.execute_query("KV PUT scratch.new_key = 'temp' TAGS ['temp_tag']")
-                .expect("put new_key");
-            rt.execute_query("KV PUT scratch.old_key = 'changed' EXPIRE 3600 s TAGS ['mut_tag']")
-                .expect("overwrite old_key");
+            rt.exec("BEGIN");
+            rt.exec("INSERT INTO tx_control (id) VALUES (101)");
+            rt.exec("KV PUT scratch.new_key = 'temp' TAGS ['temp_tag']");
+            rt.exec("KV PUT scratch.old_key = 'changed' EXPIRE 3600 s TAGS ['mut_tag']");
             assert_eq!(
-                rt.execute_query("SELECT id FROM tx_control WHERE id = 101")
-                    .expect("sql in tx")
+                rt.exec("SELECT id FROM tx_control WHERE id = 101")
                     .result
                     .records
                     .len(),
@@ -7227,10 +7128,9 @@ mod tests {
             assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected_in_tx);
             assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_in_tx);
 
-            rt.execute_query("ROLLBACK").expect("rollback");
+            rt.exec("ROLLBACK");
             assert_eq!(
-                rt.execute_query("SELECT id FROM tx_control WHERE id = 101")
-                    .expect("sql after rollback")
+                rt.exec("SELECT id FROM tx_control WHERE id = 101")
                     .result
                     .records
                     .len(),
@@ -7259,8 +7159,7 @@ mod tests {
         let reopened = RedDBRuntime::with_options(options).expect("reopen");
         assert_eq!(
             reopened
-                .execute_query("SELECT id FROM tx_control WHERE id = 101")
-                .expect("sql reopened")
+                .exec("SELECT id FROM tx_control WHERE id = 101")
                 .result
                 .records
                 .len(),
@@ -7301,13 +7200,12 @@ mod tests {
                     .with_memory_budget(128 * 1024 * 1024);
             let orig_exp = {
                 let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-                rt.execute_query("CREATE KV scratch").expect("create kv");
-                rt.execute_query("KV PUT scratch.old_key = 10 EXPIRE 600 s")
-                    .expect("seed 10");
+                rt.exec("CREATE KV scratch");
+                rt.exec("KV PUT scratch.old_key = 10 EXPIRE 600 s");
                 let exp = b83_kv_expires_at_ms(&rt, "scratch", "old_key").expect("orig exp");
-                rt.execute_query("BEGIN").expect("begin");
+                rt.exec("BEGIN");
                 rt.execute_query(tx_stmt).expect(label);
-                rt.execute_query("ROLLBACK").expect("rollback");
+                rt.exec("ROLLBACK");
                 assert_eq!(
                     b83_kv_get_value(&rt, "scratch", "old_key"),
                     Value::Integer(10),
@@ -7356,24 +7254,17 @@ mod tests {
             .with_memory_budget(128 * 1024 * 1024);
         {
             let rt = RedDBRuntime::with_options(sp_opts.clone()).expect("open sp");
-            rt.execute_query("CREATE KV scratch").expect("create kv");
-            rt.execute_query("KV PUT scratch.old_key = 10")
-                .expect("seed old");
-            rt.execute_query("KV PUT scratch.del_key = 55")
-                .expect("seed del");
-            rt.execute_query("BEGIN").expect("begin");
-            rt.execute_query("KV PUT scratch.new_key = 33")
-                .expect("pre-savepoint put");
-            rt.execute_query("SAVEPOINT here").expect("savepoint");
-            rt.execute_query("KV PUT scratch.old_key = 17")
-                .expect("post-savepoint overwrite");
-            rt.execute_query("KV DELETE scratch.del_key")
-                .expect("post-savepoint del");
-            rt.execute_query("KV PUT scratch.aborted_sp_key = 99")
-                .expect("post-savepoint new");
-            rt.execute_query("ROLLBACK TO SAVEPOINT here")
-                .expect("rollback to savepoint");
-            rt.execute_query("COMMIT").expect("commit");
+            rt.exec("CREATE KV scratch");
+            rt.exec("KV PUT scratch.old_key = 10");
+            rt.exec("KV PUT scratch.del_key = 55");
+            rt.exec("BEGIN");
+            rt.exec("KV PUT scratch.new_key = 33");
+            rt.exec("SAVEPOINT here");
+            rt.exec("KV PUT scratch.old_key = 17");
+            rt.exec("KV DELETE scratch.del_key");
+            rt.exec("KV PUT scratch.aborted_sp_key = 99");
+            rt.exec("ROLLBACK TO SAVEPOINT here");
+            rt.exec("COMMIT");
             let expected = vec![
                 ("del_key".to_string(), Value::Integer(55)),
                 ("new_key".to_string(), Value::Integer(33)),
@@ -7422,14 +7313,12 @@ mod tests {
             .with_memory_budget(128 * 1024 * 1024);
         {
             let rt = RedDBRuntime::with_options(batch_opts.clone()).expect("open batch");
-            rt.execute_query("CREATE KV scratch").expect("create kv");
-            rt.execute_query("KV PUT scratch.old_key = 10")
-                .expect("seed old");
-            rt.execute_query("BEGIN").expect("begin batch overwrite");
-            rt.execute_query(
+            rt.exec("CREATE KV scratch");
+            rt.exec("KV PUT scratch.old_key = 10");
+            rt.exec("BEGIN");
+            rt.exec(
                 "INSERT INTO scratch KV (key, value) VALUES ('old_key', 17), ('batch_new', 23)",
-            )
-            .expect("batch insert overwrite");
+            );
             let expected_in_tx = vec![
                 ("batch_new".to_string(), Value::Integer(23)),
                 ("old_key".to_string(), Value::Integer(17)),
@@ -7448,8 +7337,7 @@ mod tests {
                 expected_in_tx,
                 "SELECT inside open txn must not return duplicate old_key rows"
             );
-            rt.execute_query("ROLLBACK")
-                .expect("rollback batch overwrite");
+            rt.exec("ROLLBACK");
             let expected_after = vec![("old_key".to_string(), Value::Integer(10))];
             assert_eq!(
                 b83_kv_get_value(&rt, "scratch", "old_key"),
@@ -7458,14 +7346,13 @@ mod tests {
             assert_eq!(b83_kv_get_value(&rt, "scratch", "batch_new"), Value::Null);
             assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected_after);
             assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_after);
-            rt.execute_query("BEGIN").expect("begin batch new-only");
-            rt.execute_query("INSERT INTO scratch KV (key, value) VALUES ('only_new', 99)")
-                .expect("batch new-only");
+            rt.exec("BEGIN");
+            rt.exec("INSERT INTO scratch KV (key, value) VALUES ('only_new', 99)");
             assert_eq!(
                 b83_kv_get_value(&rt, "scratch", "only_new"),
                 Value::Integer(99)
             );
-            rt.execute_query("ROLLBACK").expect("rollback new-only");
+            rt.exec("ROLLBACK");
             assert_eq!(b83_kv_get_value(&rt, "scratch", "only_new"), Value::Null);
             assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected_after);
             assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_after);
@@ -7502,29 +7389,19 @@ mod tests {
 
         {
             let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-            rt.execute_query("CREATE TABLE tx_control (id INT PRIMARY KEY)")
-                .expect("create table");
-            rt.execute_query("CREATE KV scratch").expect("create kv");
-            rt.execute_query("KV PUT scratch.old_key = 'before'")
-                .expect("seed old");
-            rt.execute_query("KV PUT scratch.ctr = 10")
-                .expect("seed ctr");
-            rt.execute_query("KV PUT scratch.gone = 'bye'")
-                .expect("seed gone");
-            rt.execute_query("BEGIN").expect("begin");
-            rt.execute_query("INSERT INTO tx_control (id) VALUES (101)")
-                .expect("insert sql");
-            rt.execute_query("KV PUT scratch.new_key = 'temp'")
-                .expect("put new");
-            rt.execute_query("KV PUT scratch.old_key = 'changed'")
-                .expect("put old");
-            rt.execute_query("KV INCR scratch.ctr BY 5")
-                .expect("incr ctr");
-            rt.execute_query("KV DELETE scratch.gone")
-                .expect("del gone");
-            rt.execute_query("COMMIT").expect("commit");
-            rt.execute_query("KV PUT scratch.auto_key = 'auto_val'")
-                .expect("autocommit put");
+            rt.exec("CREATE TABLE tx_control (id INT PRIMARY KEY)");
+            rt.exec("CREATE KV scratch");
+            rt.exec("KV PUT scratch.old_key = 'before'");
+            rt.exec("KV PUT scratch.ctr = 10");
+            rt.exec("KV PUT scratch.gone = 'bye'");
+            rt.exec("BEGIN");
+            rt.exec("INSERT INTO tx_control (id) VALUES (101)");
+            rt.exec("KV PUT scratch.new_key = 'temp'");
+            rt.exec("KV PUT scratch.old_key = 'changed'");
+            rt.exec("KV INCR scratch.ctr BY 5");
+            rt.exec("KV DELETE scratch.gone");
+            rt.exec("COMMIT");
+            rt.exec("KV PUT scratch.auto_key = 'auto_val'");
 
             let expected = vec![
                 ("auto_key".to_string(), Value::text("auto_val")),
@@ -7544,8 +7421,7 @@ mod tests {
         let reopened = RedDBRuntime::with_options(options).expect("reopen");
         assert_eq!(
             reopened
-                .execute_query("SELECT id FROM tx_control WHERE id = 101")
-                .expect("sql reopened")
+                .exec("SELECT id FROM tx_control WHERE id = 101")
                 .result
                 .records
                 .len(),
@@ -7571,11 +7447,9 @@ mod tests {
         use std::sync::{Arc, Barrier};
 
         let rt = Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query("CREATE KV scratch").expect("create kv");
-        rt.execute_query("KV PUT scratch.old_key = 'before'")
-            .expect("seed old");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec("CREATE KV scratch");
+        rt.exec("KV PUT scratch.old_key = 'before'");
 
         let writer_ready = Arc::new(Barrier::new(2));
         let reader_done = Arc::new(Barrier::new(2));
@@ -7586,11 +7460,9 @@ mod tests {
             let rd_w = Arc::clone(&reader_done);
             let writer = s.spawn(move || {
                 crate::runtime::execution_context::set_current_connection_id(901);
-                rt_w.execute_query("BEGIN").expect("begin");
-                rt_w.execute_query("KV PUT scratch.new_key = 'temp'")
-                    .expect("put new");
-                rt_w.execute_query("KV PUT scratch.old_key = 'changed'")
-                    .expect("put old");
+                rt_w.exec("BEGIN");
+                rt_w.exec("KV PUT scratch.new_key = 'temp'");
+                rt_w.exec("KV PUT scratch.old_key = 'changed'");
                 assert_eq!(
                     b83_kv_get_value(&rt_w, "scratch", "old_key"),
                     Value::text("changed")
@@ -7601,7 +7473,7 @@ mod tests {
                 );
                 wr_w.wait();
                 rd_w.wait();
-                rt_w.execute_query("ROLLBACK").expect("rollback");
+                rt_w.exec("ROLLBACK");
                 crate::runtime::execution_context::clear_current_connection_id();
             });
 
@@ -7642,26 +7514,20 @@ mod tests {
 
         {
             let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-            rt.execute_query("CREATE KV vscratch").expect("create kv");
-            rt.execute_query("ALTER TABLE vscratch SET VERSIONED = true")
-                .expect("set versioned");
-            rt.execute_query("KV PUT vscratch.old_key = 10")
-                .expect("seed old");
-            rt.execute_query("KV PUT vscratch.del_key = 50")
-                .expect("seed del");
-            rt.execute_query("BEGIN").expect("begin");
-            rt.execute_query("KV PUT vscratch.new_key = 99")
-                .expect("put new");
-            rt.execute_query("KV INCR vscratch.old_key BY 7")
-                .expect("incr old");
-            rt.execute_query("KV DELETE vscratch.del_key")
-                .expect("del key");
+            rt.exec("CREATE KV vscratch");
+            rt.exec("ALTER TABLE vscratch SET VERSIONED = true");
+            rt.exec("KV PUT vscratch.old_key = 10");
+            rt.exec("KV PUT vscratch.del_key = 50");
+            rt.exec("BEGIN");
+            rt.exec("KV PUT vscratch.new_key = 99");
+            rt.exec("KV INCR vscratch.old_key BY 7");
+            rt.exec("KV DELETE vscratch.del_key");
             assert_eq!(
                 b83_kv_get_value(&rt, "vscratch", "old_key"),
                 Value::Integer(17)
             );
             assert_eq!(b83_kv_get_value(&rt, "vscratch", "del_key"), Value::Null);
-            rt.execute_query("ROLLBACK").expect("rollback");
+            rt.exec("ROLLBACK");
 
             let expected = vec![
                 ("del_key".to_string(), Value::Integer(50)),

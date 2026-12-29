@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -635,10 +636,8 @@ async fn postgres_extended_ask_binds_question_and_returns_canonical_row() {
 }
 
 async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
-    runtime
-        .execute_query("SET CONFIG ai.ask.planner = false")
-        .expect("configure the ASK synthesis fixture");
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+    runtime.exec("SET CONFIG ai.ask.planner = false");
     start_server_with_runtime(runtime).await
 }
 
@@ -977,7 +976,7 @@ async fn postgres_retention_preserves_legacy_schema_and_uses_explicit_column() {
 
 #[tokio::test]
 async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let (addr, server) = start_server_with_runtime(Arc::clone(&runtime)).await;
     let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
     write_startup(&mut stream).await;
@@ -1211,7 +1210,7 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
     use reddb::application::{CreateNodeInput, CreateRowInput, EntityUseCases};
     use reddb_types::Value;
 
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let runtime = RedDBRuntime::in_memory().unwrap();
     let uc = EntityUseCases::new(&runtime);
     let mixed = "mixed_compat_col";
     uc.create_row(CreateRowInput {
@@ -1249,17 +1248,13 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
     })
     .unwrap();
 
-    let by_rcollection = runtime
-        .execute_query(&format!(
-            "SELECT rcollection, collection, rkind, title FROM ANY WHERE rcollection = '{mixed}'"
-        ))
-        .expect("query by rcollection");
+    let by_rcollection = runtime.exec(&format!(
+        "SELECT rcollection, collection, rkind, title FROM ANY WHERE rcollection = '{mixed}'"
+    ));
     assert_eq!(by_rcollection.result.records.len(), 4);
-    let by_collection = runtime
-        .execute_query(&format!(
-            "SELECT rcollection, collection, rkind, title FROM ANY WHERE collection = '{mixed}'"
-        ))
-        .expect("query by collection");
+    let by_collection = runtime.exec(&format!(
+        "SELECT rcollection, collection, rkind, title FROM ANY WHERE collection = '{mixed}'"
+    ));
     assert_eq!(
         by_collection.result.records.len(),
         3,
@@ -1271,11 +1266,9 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
         .records
         .iter()
         .any(|r| r.get("rkind") == Some(&Value::text("node"))));
-    let by_custom_prop = runtime
-        .execute_query(
-            "SELECT rcollection, collection, title FROM ANY WHERE collection = 'user_custom_tag'",
-        )
-        .expect("query by user collection property");
+    let by_custom_prop = runtime.exec(
+        "SELECT rcollection, collection, title FROM ANY WHERE collection = 'user_custom_tag'",
+    );
     assert_eq!(by_custom_prop.result.records.len(), 1);
     assert_eq!(
         by_custom_prop.result.records[0].get("rcollection"),

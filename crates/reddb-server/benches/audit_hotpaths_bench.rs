@@ -270,7 +270,7 @@ fn send_http_post_keepalive(
 }
 
 fn bench_http_post_query(metrics: &mut BenchMetrics) {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
+    let rt = RedDBRuntime::in_memory().expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
     rt.execute_query("CREATE TABLE users (id BIGINT, name TEXT, score BIGINT)")
@@ -340,7 +340,7 @@ fn bench_http_post_query(metrics: &mut BenchMetrics) {
 }
 
 fn bench_where_rid_in(metrics: &mut BenchMetrics) {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
+    let rt = RedDBRuntime::in_memory().expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
     rt.execute_query("CREATE TABLE items (code BIGINT, label TEXT)")
@@ -395,7 +395,7 @@ fn bench_where_rid_in(metrics: &mut BenchMetrics) {
 }
 
 fn bench_insert_on_conflict(metrics: &mut BenchMetrics) {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
+    let rt = RedDBRuntime::in_memory().expect("mem rt");
     rt.execute_query("CREATE TABLE accounts (id BIGINT, email TEXT, name TEXT)")
         .expect("create accounts");
     rt.execute_query("CREATE UNIQUE INDEX idx_accounts_email ON accounts (email)")
@@ -437,7 +437,7 @@ fn bench_insert_on_conflict(metrics: &mut BenchMetrics) {
 }
 
 fn bench_graph_adjacency_index(metrics: &mut BenchMetrics) {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
+    let rt = RedDBRuntime::in_memory().expect("mem rt");
     rt.execute_query("CREATE GRAPH social")
         .expect("create graph");
     for i in 1..=400u64 {
@@ -703,7 +703,7 @@ fn bench_growing_segment_bulk_insert(metrics: &mut BenchMetrics) {
 }
 
 fn bench_http_post_query_authed(metrics: &mut BenchMetrics) {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("mem rt");
+    let rt = RedDBRuntime::in_memory().expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
     rt.execute_query("CREATE TABLE users (id BIGINT, name TEXT, score BIGINT)")
@@ -937,7 +937,7 @@ fn bench_redwire_frame_decode(metrics: &mut BenchMetrics) {
 }
 
 fn bench_http_select_1000_rows(metrics: &mut BenchMetrics) {
-    let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
+    let rt = RedDBRuntime::memory_only().expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
     rt.execute_query(
@@ -1232,7 +1232,7 @@ fn bench_groupby_high_cardinality(metrics: &mut BenchMetrics) {
     const ROWS: usize = 150_000;
     const GROUPS: usize = 50_000;
     const BATCH: usize = 500;
-    let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
+    let rt = RedDBRuntime::memory_only().expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
     rt.execute_query("CREATE TABLE events (user_id BIGINT, amount BIGINT)")
@@ -1301,7 +1301,7 @@ fn bench_hash_join_25k(metrics: &mut BenchMetrics) {
     const USERS: usize = 25_000;
     const ORDERS: usize = 25_000;
     const BATCH: usize = 500;
-    let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("mem rt");
+    let rt = RedDBRuntime::memory_only().expect("mem rt");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
     rt.execute_query("CREATE TABLE j_users (id BIGINT, tier TEXT)")

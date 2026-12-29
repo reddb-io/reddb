@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -52,12 +53,10 @@ fn err_string<T: std::fmt::Debug>(result: Result<T, reddb::RedDBError>) -> Strin
 
 fn setup_vector_collection(rt: &RedDBRuntime, name: &str) {
     as_user("admin", Role::Admin, || {
-        rt.execute_query(&format!("CREATE VECTOR {name} DIM 2 METRIC cosine"))
-            .unwrap();
-        rt.execute_query(&format!(
+        rt.exec(&format!("CREATE VECTOR {name} DIM 2 METRIC cosine"));
+        rt.exec(&format!(
             "INSERT INTO {name} VECTOR (dense, content) VALUES ([1.0, 0.0], 'hello')"
-        ))
-        .unwrap();
+        ));
     });
 }
 
@@ -173,8 +172,7 @@ fn vector_wildcard_grants_search() {
     );
 
     as_user("alice", Role::Write, || {
-        rt.execute_query("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 1")
-            .unwrap();
+        rt.exec("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 1");
     });
 }
 

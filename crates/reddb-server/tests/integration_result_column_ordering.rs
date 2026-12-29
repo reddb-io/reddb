@@ -1,18 +1,19 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 
 const RUNS: usize = 20;
 
 fn seed_groupby(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE TABLE sales (region TEXT, tier INT, amount INT, units INT)")
-        .expect("create sales");
-    rt.execute_query(
+    rt.exec("CREATE TABLE sales (region TEXT, tier INT, amount INT, units INT)");
+    rt.exec(
         "INSERT INTO sales (region, tier, amount, units) VALUES \
          ('us', 1, 10, 1), ('eu', 1, 20, 2), ('us', 2, 30, 3), \
          ('eu', 2, 40, 4), ('asia', 1, 50, 5), ('us', 1, 60, 6), \
          ('asia', 2, 70, 7), ('eu', 1, 80, 8), ('us', 2, 90, 9), \
          ('asia', 1, 100, 10)",
-    )
-    .expect("insert sales");
+    );
 }
 
 fn columns_for(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
@@ -40,7 +41,7 @@ fn rows_for(rt: &RedDBRuntime, sql: &str) -> Vec<Vec<String>> {
 
 #[test]
 fn groupby_column_and_row_ordering_is_stable_across_runs() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
     seed_groupby(&rt);
     let sql = "SELECT region, SUM(amount), SUM(units) FROM sales GROUP BY region";
 
@@ -71,7 +72,7 @@ fn groupby_column_and_row_ordering_is_stable_across_runs() {
 
 #[test]
 fn multi_aggregate_column_ordering_is_stable_across_runs() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
     seed_groupby(&rt);
     let sql = "SELECT COUNT(*), SUM(amount), SUM(units), MIN(amount), MAX(amount) FROM sales";
     let first_cols = columns_for(&rt, sql);
@@ -99,13 +100,11 @@ fn select_star_after_reopen_keeps_declared_column_order() {
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("runtime boots");
-        rt.execute_query("CREATE TABLE chapter_words (chapter TEXT, word TEXT, freq INTEGER)")
-            .expect("create table");
-        rt.execute_query(
+        rt.exec("CREATE TABLE chapter_words (chapter TEXT, word TEXT, freq INTEGER)");
+        rt.exec(
             "INSERT INTO chapter_words (chapter, word, freq) VALUES \
              ('one', 'alpha', 1), ('two', 'beta', 2), ('three', 'gamma', 3)",
-        )
-        .expect("insert rows");
+        );
         drop(rt);
     }
 

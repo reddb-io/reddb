@@ -148,7 +148,6 @@ fn report(
 mod tests {
     use super::*;
     use crate::storage::EntityKind;
-    use crate::RedDBOptions;
     use reddb_types::Value;
 
     #[test]
@@ -162,7 +161,7 @@ mod tests {
             ("no = 1 TO q REDACT ( note )", false),
             ("no IN ( SELECT no FROM t )", false),
         ] {
-            let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
             let run = |sql: &str| runtime.execute_query(sql).expect(sql);
             run("CREATE TABLE t (no INT, note TEXT) WITH EVENTS TO q WHERE no = 1");
             let db = runtime.db();

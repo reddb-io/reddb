@@ -4,7 +4,7 @@ use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb_server::grpc::proto::{red_db_client::RedDbClient, QueryRequest};
 use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
 use reddb_server::wire::redwire::start_redwire_listener_on;
-use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime, RedDBServer};
 use reddb_wire::query_with_params::encode_query_with_params;
 use reddb_wire::redwire::{
     build_auth_response_bearer_payload, build_auth_response_frame, build_client_hello_frame,
@@ -60,7 +60,7 @@ struct Caller {
 }
 
 async fn start() -> (RedDBRuntime, Caller, Caller) {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in SETUP {
         runtime.execute_query(sql).expect(sql);
     }

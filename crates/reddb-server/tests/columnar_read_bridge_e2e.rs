@@ -1,6 +1,9 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::catalog::AnalyticalStorageConfig;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 const HOUR_NS: u64 = 3_600 * 1_000_000_000;
 const GRANULE_ROWS_PLUS_ONE: u64 = 8_193;
@@ -81,11 +84,9 @@ fn want(rows: &[(u64, i64)]) -> Vec<(u64, f64)> {
 }
 
 fn assert_recent_sql_rows(rt: &RedDBRuntime, collection: &str, start_ns: u64, want_rows: usize) {
-    let result = rt
-        .execute_query(&format!(
-            "SELECT ts, value FROM {collection} WHERE ts >= {start_ns} ORDER BY ts ASC"
-        ))
-        .expect("recent row query");
+    let result = rt.exec(&format!(
+        "SELECT ts, value FROM {collection} WHERE ts >= {start_ns} ORDER BY ts ASC"
+    ));
     assert_eq!(result.result.records.len(), want_rows);
     if let Some(row) = result.result.records.first() {
         let ts = match row.get("ts") {
@@ -98,9 +99,8 @@ fn assert_recent_sql_rows(rt: &RedDBRuntime, collection: &str, start_ns: u64, wa
 
 #[test]
 fn read_bridge_serves_row_and_columnar_chunks_after_enabling_columnar() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR")
-        .expect("create hypertable");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR");
     insert(&rt, "cpu", OLD_ROW);
     assert_eq!(
         rt.seal_hypertable_chunks("cpu").expect("seal row"),
@@ -144,9 +144,8 @@ fn read_bridge_serves_row_and_columnar_chunks_after_enabling_columnar() {
 
 #[test]
 fn read_bridge_prunes_chunks_outside_the_query_range() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR")
-        .expect("create hypertable");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR");
 
     insert(&rt, "cpu", OLD_ROW);
     rt.seal_hypertable_chunks("cpu").expect("seal row");
@@ -172,8 +171,7 @@ fn durable_columnar_blocks_survive_restart_and_keep_pruning() {
     let before_eq;
     {
         let rt = open_paged_runtime(&path);
-        rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-            .expect("create hypertable");
+        rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
         insert_many(&rt, "cpu", GRANULE_ROWS_PLUS_ONE);
         insert(&rt, "cpu", &[(HOUR_NS + 1, 99)]);
 
@@ -247,8 +245,7 @@ fn durable_columnar_blocks_survive_restart_and_keep_pruning() {
 fn checkpoint_columnar_budget_defers_closed_chunks_and_keeps_row_tail_fresh() {
     let options = RedDBOptions::in_memory().with_checkpoint_columnar_emission_budget_chunks(1);
     let rt = RedDBRuntime::with_options(options).expect("runtime boots");
-    rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-        .expect("create hypertable");
+    rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
 
     let mut expected = Vec::new();
     for chunk_index in 0..4 {

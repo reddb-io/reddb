@@ -3476,9 +3476,7 @@ mod tenant_scope_tests {
         enforcement_mode: crate::auth::enforcement_mode::PolicyEnforcementMode,
     ) -> (RedDBServer, Arc<AuthStore>, String) {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE METRICS m RETENTION 7 d")
-            .expect("create metrics m");
+        runtime.exec("CREATE METRICS m RETENTION 7 d");
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -3778,10 +3776,7 @@ mod tenant_scope_tests {
         let (server, store, admin_key) = server_with_metrics_and_auth(
             crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly,
         );
-        server
-            .runtime
-            .execute_query("CREATE METRICS m_secret RETENTION 7 d")
-            .expect("create m_secret");
+        server.runtime.exec("CREATE METRICS m_secret RETENTION 7 d");
 
         assert_eq!(
             server

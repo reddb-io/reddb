@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb_server::auth::{AuthConfig, AuthStore};
@@ -38,29 +41,23 @@ fn dotted_table_names_survive_crud_indexes_and_reopen() {
                 .execute_query(&sql)
                 .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
-        let joined = runtime
-            .execute_query(&format!(
-                "SELECT e.payload AS payload FROM {name} e JOIN app p ON e.id=p.id"
-            ))
-            .expect("join with dotted source");
+        let joined = runtime.exec(&format!(
+            "SELECT e.payload AS payload FROM {name} e JOIN app p ON e.id=p.id"
+        ));
         assert_eq!(joined.result.records.len(), 1);
         assert_eq!(
             joined.result.records[0].get("payload"),
             Some(&Value::text("updated"))
         );
-        let reverse_join = runtime
-            .execute_query(&format!(
-                "SELECT e.payload AS payload FROM app p JOIN {name} e ON p.id=e.id"
-            ))
-            .expect("join with dotted right source");
+        let reverse_join = runtime.exec(&format!(
+            "SELECT e.payload AS payload FROM app p JOIN {name} e ON p.id=e.id"
+        ));
         assert_eq!(reverse_join.result.records.len(), 1);
         assert_eq!(
             reverse_join.result.records[0].get("payload"),
             Some(&Value::text("updated"))
         );
-        let indexes = runtime
-            .execute_query(&format!("SHOW INDEXES ON {name}"))
-            .expect("show indexes");
+        let indexes = runtime.exec(&format!("SHOW INDEXES ON {name}"));
         assert!(indexes
             .result
             .records
@@ -72,9 +69,7 @@ fn dotted_table_names_survive_crud_indexes_and_reopen() {
         runtime.checkpoint().expect("checkpoint");
         drop(runtime);
         let runtime = open();
-        let rows = runtime
-            .execute_query(&format!("SELECT id,payload,note FROM {name} WHERE id=7"))
-            .expect("reopened rows");
+        let rows = runtime.exec(&format!("SELECT id,payload,note FROM {name} WHERE id=7"));
         assert_eq!(rows.result.records.len(), 1);
         assert_eq!(
             rows.result.records[0].get("note"),

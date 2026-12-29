@@ -159,7 +159,7 @@ fn a_row_shows_every_added_column_before_and_after_a_restart() {
 
 #[test]
 fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(
         &runtime,
         &[
@@ -197,7 +197,7 @@ fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
 #[test]
 fn an_index_on_an_added_column_finds_the_rows_and_their_values() {
     for kind in ["BTREE", "HASH"] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         run(
             &runtime,
             &[
@@ -244,7 +244,7 @@ fn an_index_on_an_added_column_finds_the_rows_and_their_values() {
 
 #[test]
 fn another_connection_reads_the_added_column() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let columns = ["id", "a", "b"];
     set_current_connection_id(1);
     run(
@@ -273,7 +273,7 @@ fn another_connection_reads_the_added_column() {
 
 #[test]
 fn a_large_table_shows_the_added_column() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let insert = |columns: &str, values: Vec<String>| {
         let sql = format!("INSERT INTO t ({columns}) VALUES {}", values.join(", "));
         runtime.execute_query(&sql).expect("insert rows");

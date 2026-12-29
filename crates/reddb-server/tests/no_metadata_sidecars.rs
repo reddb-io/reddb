@@ -1,6 +1,9 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::api::DurabilityMode;
 use reddb_server::storage::engine::pager_warmup::warmup_manifest_path;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 
 fn options(path: &Path, bounded: bool) -> RedDBOptions {
@@ -63,12 +66,10 @@ fn concurrent_kv_batches_recover_values_and_metadata_after_process_exit() {
                 scope.spawn(move || {
                     for generation in 1..=3 {
                         for key in 0..8 {
-                            runtime
-                                .execute_query(&format!(
+                            runtime.exec(&format!(
                                 "KV PUT batch_keys.k{} = {generation} EXPIRE 10m TAGS ['daily']",
                                 worker * 8 + key
-                            ))
-                                .expect("durably acknowledged replacement");
+                            ));
                         }
                     }
                 });
@@ -84,9 +85,7 @@ fn concurrent_kv_batches_recover_values_and_metadata_after_process_exit() {
                 let runtime =
                     RedDBRuntime::with_options(kv_options(&path, bounded, grouped)).expect("seed");
                 for key in 0..32 {
-                    runtime
-                        .execute_query(&format!("KV PUT batch_keys.k{key} = 0"))
-                        .expect("seed key");
+                    runtime.exec(&format!("KV PUT batch_keys.k{key} = 0"));
                 }
                 runtime.checkpoint().expect("publish base");
             }
@@ -105,9 +104,7 @@ fn concurrent_kv_batches_recover_values_and_metadata_after_process_exit() {
                 let runtime = RedDBRuntime::with_options(kv_options(&path, bounded, grouped))
                     .expect("recover");
                 for key in 0..32 {
-                    let read = runtime
-                        .execute_query(&format!("KV GET batch_keys.k{key}"))
-                        .expect("recovered key");
+                    let read = runtime.exec(&format!("KV GET batch_keys.k{key}"));
                     assert_eq!(read.result.records.len(), 1);
                     assert_eq!(
                         read.result.records[0].get("value"),
@@ -123,15 +120,9 @@ fn concurrent_kv_batches_recover_values_and_metadata_after_process_exit() {
             }
             let runtime = RedDBRuntime::with_options(kv_options(&path, bounded, grouped))
                 .expect("cold tag mutation");
-            runtime
-                .execute_query("KV INCR batch_keys.k0 BY 1")
-                .expect("increment");
-            runtime
-                .execute_query("KV CAS batch_keys.k0 EXPECT 4 SET 5")
-                .expect("CAS");
-            let read = runtime
-                .execute_query("KV GET batch_keys.k0")
-                .expect("changed key");
+            runtime.exec("KV INCR batch_keys.k0 BY 1");
+            runtime.exec("KV CAS batch_keys.k0 EXPECT 4 SET 5");
+            let read = runtime.exec("KV GET batch_keys.k0");
             assert_eq!(
                 read.result.records[0].get("value"),
                 Some(&reddb_types::Value::Integer(5))
@@ -140,20 +131,13 @@ fn concurrent_kv_batches_recover_values_and_metadata_after_process_exit() {
                 read.result.records[0].get("tags"),
                 Some(&reddb_types::Value::Json(br#"["daily"]"#.to_vec()))
             );
-            let invalidated = runtime
-                .execute_query("INVALIDATE TAGS [daily] FROM batch_keys")
-                .expect("invalidate cold and resident tagged keys");
+            let invalidated = runtime.exec("INVALIDATE TAGS [daily] FROM batch_keys");
             assert_eq!(invalidated.affected_rows, 32);
             runtime.checkpoint().expect("publish invalidation");
             drop(runtime);
             let runtime = RedDBRuntime::with_options(kv_options(&path, bounded, grouped))
                 .expect("reopen invalidation");
-            assert!(runtime
-                .execute_query("KV LIST batch_keys")
-                .expect("empty keys")
-                .result
-                .records
-                .is_empty());
+            assert!(runtime.exec("KV LIST batch_keys").result.records.is_empty());
         }
     }
 }
@@ -188,8 +172,7 @@ fn queue_delivery_batches_and_ack_recover_after_process_exit() {
                                 82_000 + worker as u64,
                             );
                             start.wait();
-                            rt.execute_query(&query)
-                                .expect("durable concurrent operation")
+                            rt.exec(&query)
                         })
                     })
                     .collect();
@@ -222,9 +205,7 @@ fn queue_delivery_batches_and_ack_recover_after_process_exit() {
             }
             assert_eq!(delivered.len(), 16);
         } else {
-            let result = rt
-                .execute_query("QUEUE PENDING batches GROUP workers")
-                .expect("pending");
+            let result = rt.exec("QUEUE PENDING batches GROUP workers");
             assert_eq!(result.result.records.len(), 16);
             let ids = result
                 .result
@@ -254,12 +235,10 @@ fn queue_delivery_batches_and_ack_recover_after_process_exit() {
             {
                 let rt =
                     RedDBRuntime::with_options(settings(&path, bounded, grouped)).expect("seed");
-                rt.execute_query("CREATE QUEUE batches").expect("queue");
-                rt.execute_query("QUEUE GROUP CREATE batches workers")
-                    .expect("group");
+                rt.exec("CREATE QUEUE batches");
+                rt.exec("QUEUE GROUP CREATE batches workers");
                 for index in 0..16 {
-                    rt.execute_query(&format!("QUEUE PUSH batches 'value{index}'"))
-                        .expect("push");
+                    rt.exec(&format!("QUEUE PUSH batches 'value{index}'"));
                 }
                 rt.checkpoint().expect("base");
             }
@@ -280,9 +259,7 @@ fn queue_delivery_batches_and_ack_recover_after_process_exit() {
                 for _ in 0..3 {
                     let rt = RedDBRuntime::with_options(settings(&path, bounded, grouped))
                         .expect("cold boot");
-                    let pending = rt
-                        .execute_query("QUEUE PENDING batches GROUP workers")
-                        .expect("pending");
+                    let pending = rt.exec("QUEUE PENDING batches GROUP workers");
                     assert_eq!(
                         pending.result.records.len(),
                         if stage == "deliver" { 16 } else { 0 }
@@ -293,9 +270,7 @@ fn queue_delivery_batches_and_ack_recover_after_process_exit() {
                             Some(&reddb_types::Value::UnsignedInteger(1))
                         );
                     }
-                    let peek = rt
-                        .execute_query("SELECT payload FROM QUEUE batches LIMIT 32")
-                        .expect("stored messages");
+                    let peek = rt.exec("SELECT payload FROM QUEUE batches LIMIT 32");
                     assert_eq!(
                         peek.result.records.len(),
                         if stage == "deliver" { 16 } else { 0 }
@@ -325,19 +300,13 @@ fn queue_dedup_and_capacity_recover_after_acknowledged_process_exit() {
             std::env::var("REDDB_QUEUE_INDEX_GROUPED").expect("grouped") == "true",
         ))
         .expect("child runtime");
-        let delivery = runtime
-            .execute_query("QUEUE READ jobs GROUP workers CONSUMER worker COUNT 1")
-            .expect("deliver");
+        let delivery = runtime.exec("QUEUE READ jobs GROUP workers CONSUMER worker COUNT 1");
         let message_id = match delivery.result.records[0].get("message_id") {
             Some(reddb_types::Value::Text(value)) => value.to_string(),
             other => panic!("delivery id: {other:?}"),
         };
-        runtime
-            .execute_query(&format!("QUEUE ACK jobs GROUP workers '{message_id}'"))
-            .expect("acknowledged ACK");
-        runtime
-            .execute_query("QUEUE PUSH jobs 'kept' DEDUP 'surviving-key'")
-            .expect("ACK releases capacity");
+        runtime.exec(&format!("QUEUE ACK jobs GROUP workers '{message_id}'"));
+        runtime.exec("QUEUE PUSH jobs 'kept' DEDUP 'surviving-key'");
         std::process::exit(0);
     }
     for bounded in [false, true] {
@@ -347,15 +316,9 @@ fn queue_dedup_and_capacity_recover_after_acknowledged_process_exit() {
             {
                 let runtime = RedDBRuntime::with_options(queue_options(&path, bounded, grouped))
                     .expect("seed");
-                runtime
-                    .execute_query("CREATE QUEUE jobs MAX_SIZE 1 DEDUP_WINDOW 3600 s")
-                    .expect("queue");
-                runtime
-                    .execute_query("QUEUE GROUP CREATE jobs workers")
-                    .expect("group");
-                runtime
-                    .execute_query("QUEUE PUSH jobs 'old' DEDUP 'old-key'")
-                    .expect("seed message");
+                runtime.exec("CREATE QUEUE jobs MAX_SIZE 1 DEDUP_WINDOW 3600 s");
+                runtime.exec("QUEUE GROUP CREATE jobs workers");
+                runtime.exec("QUEUE PUSH jobs 'old' DEDUP 'old-key'");
                 runtime.checkpoint().expect("publish base indices");
             }
             let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
@@ -372,15 +335,13 @@ fn queue_dedup_and_capacity_recover_after_acknowledged_process_exit() {
             for _ in 0..3 {
                 let runtime = RedDBRuntime::with_options(queue_options(&path, bounded, grouped))
                     .expect("recover");
-                let peek = runtime.execute_query("QUEUE PEEK jobs 10").expect("peek");
+                let peek = runtime.exec("QUEUE PEEK jobs 10");
                 assert_eq!(peek.result.records.len(), 1, "ACK must survive recovery");
                 assert_eq!(
                     peek.result.records[0].get("payload"),
                     Some(&reddb_types::Value::Text("kept".into()))
                 );
-                let retry = runtime
-                    .execute_query("QUEUE PUSH jobs 'duplicate' DEDUP 'surviving-key'")
-                    .expect("duplicate succeeds even at capacity");
+                let retry = runtime.exec("QUEUE PUSH jobs 'duplicate' DEDUP 'surviving-key'");
                 assert_eq!(
                     retry.result.records[0].get("message_id"),
                     peek.result.records[0].get("message_id")
@@ -390,8 +351,7 @@ fn queue_dedup_and_capacity_recover_after_acknowledged_process_exit() {
                     "capacity remains enforced"
                 );
                 assert!(runtime
-                    .execute_query("QUEUE PENDING jobs GROUP workers")
-                    .expect("pending")
+                    .exec("QUEUE PENDING jobs GROUP workers")
                     .result
                     .records
                     .is_empty());
@@ -409,15 +369,9 @@ fn metadata_stays_inside_database_across_checkpoints_and_cold_boot() {
         let path = directory.path().join("data.rdb");
         {
             let runtime = RedDBRuntime::with_options(options(&path, bounded)).expect("create");
-            runtime
-                .execute_query("CREATE DOCUMENT documents")
-                .expect("contract");
-            runtime
-                .execute_query("INSERT INTO documents DOCUMENT VALUES ({\"name\":\"kept\"})")
-                .expect("data");
-            runtime
-                .execute_query("CREATE INDEX names ON documents (name) USING HASH")
-                .expect("index");
+            runtime.exec("CREATE DOCUMENT documents");
+            runtime.exec("INSERT INTO documents DOCUMENT VALUES ({\"name\":\"kept\"})");
+            runtime.exec("CREATE INDEX names ON documents (name) USING HASH");
             runtime.checkpoint().expect("checkpoint");
             assert!(
                 runtime
@@ -444,8 +398,7 @@ fn metadata_stays_inside_database_across_checkpoints_and_cold_boot() {
             );
             assert_eq!(
                 runtime
-                    .execute_query("SELECT name FROM documents WHERE name = 'kept'")
-                    .expect("indexed data")
+                    .exec("SELECT name FROM documents WHERE name = 'kept'")
                     .result
                     .records
                     .len(),
@@ -462,12 +415,8 @@ fn acknowledged_metadata_survives_process_exit_without_checkpoint() {
     const CHILD: &str = "REDDB_NO_SIDECAR_CRASH_CHILD";
     if let Some(path) = std::env::var_os(CHILD) {
         let runtime = RedDBRuntime::with_options(options(Path::new(&path), true)).expect("child");
-        runtime
-            .execute_query("CREATE DOCUMENT durable_docs")
-            .expect("acknowledged DDL");
-        runtime
-            .execute_query("INSERT INTO durable_docs DOCUMENT VALUES ({\"id\":7})")
-            .expect("acknowledged DML");
+        runtime.exec("CREATE DOCUMENT durable_docs");
+        runtime.exec("INSERT INTO durable_docs DOCUMENT VALUES ({\"id\":7})");
         std::process::exit(0);
     }
     let directory = tempfile::tempdir().expect("fixture");
@@ -495,8 +444,7 @@ fn acknowledged_metadata_survives_process_exit_without_checkpoint() {
         );
         assert_eq!(
             runtime
-                .execute_query("SELECT id FROM durable_docs")
-                .expect("recovered data")
+                .exec("SELECT id FROM durable_docs")
                 .result
                 .records
                 .len(),
@@ -515,12 +463,8 @@ fn legacy_metadata_is_imported_before_its_sidecars_are_removed() {
     let path = directory.path().join("data.rdb");
     let legacy = {
         let runtime = RedDBRuntime::with_options(options(&path, true)).expect("create");
-        runtime
-            .execute_query("CREATE DOCUMENT legacy_docs")
-            .expect("contract");
-        runtime
-            .execute_query("INSERT INTO legacy_docs DOCUMENT VALUES ({\"id\":8})")
-            .expect("data");
+        runtime.exec("CREATE DOCUMENT legacy_docs");
+        runtime.exec("INSERT INTO legacy_docs DOCUMENT VALUES ({\"id\":8})");
         runtime.checkpoint().expect("checkpoint");
         runtime.db().physical_metadata().expect("metadata")
     };
@@ -577,8 +521,7 @@ fn legacy_metadata_is_imported_before_its_sidecars_are_removed() {
         .expect("cold boot without sidecars");
     assert_eq!(
         reader
-            .execute_query("SELECT id FROM legacy_docs")
-            .expect("preserved data")
+            .exec("SELECT id FROM legacy_docs")
             .result
             .records
             .len(),
@@ -639,12 +582,8 @@ fn embedded_options_reopening_native_store_do_not_create_an_auxiliary_lock() {
     let path = directory.path().join("data.rdb");
     {
         let runtime = RedDBRuntime::with_options(options(&path, false)).expect("native store");
-        runtime
-            .execute_query("CREATE TABLE native_rows (id INT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO native_rows (id) VALUES (7)")
-            .expect("row");
+        runtime.exec("CREATE TABLE native_rows (id INT)");
+        runtime.exec("INSERT INTO native_rows (id) VALUES (7)");
         runtime.checkpoint().expect("checkpoint");
     }
     for read_only in [false, true, false] {
@@ -657,8 +596,7 @@ fn embedded_options_reopening_native_store_do_not_create_an_auxiliary_lock() {
         .expect("reopen native store under embedded options");
         assert_eq!(
             runtime
-                .execute_query("SELECT id FROM native_rows")
-                .expect("row")
+                .exec("SELECT id FROM native_rows")
                 .result
                 .records
                 .len(),
@@ -682,13 +620,13 @@ fn queue_table_relevance_join_survives_cold_boot() {
                 "INSERT INTO recipients (email, opened) VALUES ('a@example.com', false), ('b@example.com', true)",
                 "QUEUE PUSH email_jobs 'a@example.com'",
                 "QUEUE PUSH email_jobs 'b@example.com'",
-            ] { rt.execute_query(sql).expect("seed statement"); }
+            ] { rt.exec(sql); }
             rt.checkpoint().expect("checkpoint");
         }
         for reopen in 0..3 {
             let rt = RedDBRuntime::with_options(options(&path, bounded)).expect("cold boot");
             let sql = "SELECT q.payload FROM email_jobs q JOIN recipients r ON q.payload = r.email WHERE r.opened = false";
-            let relevant = rt.execute_query(sql).expect("join cold queue with table");
+            let relevant = rt.exec(sql);
             assert_eq!(
                 relevant.result.records.len(),
                 if reopen == 0 { 1 } else { 0 }
@@ -698,20 +636,11 @@ fn queue_table_relevance_join_survives_cold_boot() {
                     relevant.result.records[0].get("q.payload"),
                     Some(&reddb_types::Value::text("a@example.com"))
                 );
-                rt.execute_query(
-                    "UPDATE recipients SET opened = true WHERE email = 'a@example.com'",
-                )
-                .expect("opened");
-                assert!(rt
-                    .execute_query(sql)
-                    .expect("updated relevance")
-                    .result
-                    .records
-                    .is_empty());
+                rt.exec("UPDATE recipients SET opened = true WHERE email = 'a@example.com'");
+                assert!(rt.exec(sql).result.records.is_empty());
             }
             assert_eq!(
-                rt.execute_query("SELECT payload FROM QUEUE email_jobs")
-                    .expect("queue still contains both")
+                rt.exec("SELECT payload FROM QUEUE email_jobs")
                     .result
                     .records
                     .len(),
@@ -731,9 +660,7 @@ fn a_missing_stale_or_foreign_warmup_file_does_not_change_what_a_database_return
         RedDBRuntime::with_options(options(&path(name), false)).expect("open the database")
     };
     let sum = |rt: &RedDBRuntime| {
-        let read = rt
-            .execute_query("SELECT id, note FROM warm ORDER BY id")
-            .expect("read");
+        let read = rt.exec("SELECT id, note FROM warm ORDER BY id");
         read.result
             .records
             .iter()
@@ -743,14 +670,12 @@ fn a_missing_stale_or_foreign_warmup_file_does_not_change_what_a_database_return
     let fill = |name: &str, rows: usize| {
         std::fs::create_dir(directory.path().join(name)).expect("database directory");
         let rt = open(name);
-        rt.execute_query("CREATE TABLE warm (id INT, note TEXT)")
-            .expect("table");
+        rt.exec("CREATE TABLE warm (id INT, note TEXT)");
         for id in 0..rows {
             let note = format!("{name}-{id}-").repeat(100);
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO warm (id, note) VALUES ({id}, '{note}')"
-            ))
-            .expect("row");
+            ));
         }
         rt.checkpoint().expect("checkpoint");
     };
@@ -770,8 +695,7 @@ fn a_missing_stale_or_foreign_warmup_file_does_not_change_what_a_database_return
         }
         let rt = open("small");
         assert_eq!(sum(&rt), expected);
-        rt.execute_query("UPDATE warm SET note = 'changed' WHERE id < 10")
-            .expect("update");
+        rt.exec("UPDATE warm SET note = 'changed' WHERE id < 10");
         rt.checkpoint().expect("checkpoint");
         expected = sum(&rt);
     }

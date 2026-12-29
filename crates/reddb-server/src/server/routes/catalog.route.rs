@@ -612,11 +612,7 @@ mod b164_tests {
 
     fn tenant_view_scenario() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query(
-                "CREATE TABLE b196_src (id INTEGER, org TEXT, note TEXT) TENANT BY (org)",
-            )
-            .expect("source");
+        runtime.exec("CREATE TABLE b196_src (id INTEGER, org TEXT, note TEXT) TENANT BY (org)");
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,

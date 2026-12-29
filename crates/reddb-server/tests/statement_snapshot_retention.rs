@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use reddb_server::runtime::lock_manager::LockMode;
 use reddb_server::runtime::locking::{LockerGuard, Resource};
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult};
+use reddb_server::{RedDBRuntime, RuntimeQueryResult};
 
 fn execute(runtime: &RedDBRuntime, connection: u64, query: &str) -> RuntimeQueryResult {
     set_current_connection_id(connection);
@@ -14,9 +14,7 @@ fn execute(runtime: &RedDBRuntime, connection: u64, query: &str) -> RuntimeQuery
 }
 
 fn verify_waiting_statement_retains_history(delete: bool) {
-    let runtime = Arc::new(
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime opens"),
-    );
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime opens"));
     execute(&runtime, 1, "CREATE TABLE frame_rows (id TEXT, n INTEGER)");
     execute(&runtime, 1, "CREATE TABLE frame_gate (id TEXT)");
     execute(

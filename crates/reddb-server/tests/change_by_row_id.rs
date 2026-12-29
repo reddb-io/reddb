@@ -1,3 +1,5 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::application::entity::{
     DeleteEntityInput, PatchEntityInput, PatchEntityOperation, PatchEntityOperationType,
 };
@@ -10,12 +12,13 @@ use reddb_server::json::Value as JsonValue;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::storage::{EntityId, StorageDeployPreset};
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 const CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
 fn runtime(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in statements {
         runtime
             .execute_query(sql)
@@ -25,9 +28,7 @@ fn runtime(statements: &[&str]) -> RedDBRuntime {
 }
 
 fn only(runtime: &RedDBRuntime, table: &str, field: &str) -> String {
-    let answer = runtime
-        .execute_query(&format!("SELECT * FROM {table}"))
-        .expect("read");
+    let answer = runtime.exec(&format!("SELECT * FROM {table}"));
     assert_eq!(answer.result.records.len(), 1, "{table}");
     answer.result.records[0]
         .get(field)
@@ -280,9 +281,7 @@ fn a_user_with_write_rights_changes_and_deletes_rows_by_id() {
         let answer = remove(&rt, table, row);
         clear_current_auth_identity();
         assert_eq!(answer, Ok(true), "{table}");
-        let left = rt
-            .execute_query(&format!("SELECT * FROM {table}"))
-            .expect("read");
+        let left = rt.exec(&format!("SELECT * FROM {table}"));
         assert!(left.result.records.is_empty(), "{table}");
     }
 }

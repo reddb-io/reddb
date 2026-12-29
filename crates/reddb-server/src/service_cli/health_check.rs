@@ -263,12 +263,12 @@ mod tests {
 
     #[test]
     fn grpc_can_take_over_while_the_liveness_check_is_in_flight() {
-        use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
+        use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime};
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().unwrap().to_string();
         listener.set_nonblocking(true).unwrap();
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(Default::default()));
         let grpc = RedDBGrpcServer::with_options(runtime, GrpcServerOptions::default(), auth);
         let tasks = tokio::runtime::Runtime::new().unwrap();
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn a_server_is_healthy_while_it_starts_and_when_it_runs() {
-        use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
+        use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime};
 
         let listeners: Vec<TcpListener> = (0..2)
             .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind"))
@@ -317,7 +317,7 @@ mod tests {
             .expect("write");
         assert_eq!(check_health(&addresses[0], HealthCheck::Http), Ok(()));
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let http = crate::server::RedDBServer::new(runtime.clone());
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(Default::default()));
         let grpc = RedDBGrpcServer::with_options(runtime, GrpcServerOptions::default(), auth);

@@ -75,10 +75,8 @@ mod tests {
     use crate::api::RedDBOptions;
 
     fn runtime() -> RedDBRuntime {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE orders (id INTEGER PRIMARY KEY)")
-            .expect("table");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY)");
         runtime
     }
 
@@ -93,17 +91,13 @@ mod tests {
         let before = current_connection_id();
         {
             let _request = RequestConnection::enter(&runtime);
-            runtime.execute_query("BEGIN").expect("begin");
-            runtime
-                .execute_query("INSERT INTO orders (id) VALUES (1)")
-                .expect("own row");
+            runtime.exec("BEGIN");
+            runtime.exec("INSERT INTO orders (id) VALUES (1)");
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     let _other = RequestConnection::enter(&runtime);
                     assert_eq!(ids(&runtime), 0, "the row is not committed");
-                    runtime
-                        .execute_query("INSERT INTO orders (id) VALUES (2)")
-                        .expect("row of another request");
+                    runtime.exec("INSERT INTO orders (id) VALUES (2)");
                     runtime.refuse_open_transaction().expect("autocommit");
                 });
             });
@@ -139,9 +133,7 @@ mod tests {
         let locks = crate::auth::locks::global();
         {
             let _request = RequestConnection::enter(&runtime);
-            runtime
-                .execute_query(&format!("SELECT pg_advisory_lock({key})"))
-                .expect("lock");
+            runtime.exec(&format!("SELECT pg_advisory_lock({key})"));
             assert!(!locks.try_acquire(key, 1), "another client must wait");
         }
         assert!(locks.try_acquire(key, 1));
@@ -155,7 +147,7 @@ mod tests {
         let try_lock = |id: u64, key: i64| {
             set_current_connection_id(id);
             let sql = format!("SELECT pg_try_advisory_lock({key}) AS got");
-            let answer = runtime.execute_query(&sql).expect("lock").result;
+            let answer = runtime.exec(&sql).result;
             set_current_connection_id(previous);
             answer.records[0].get("got").cloned() == Some(reddb_types::Value::Boolean(true))
         };
@@ -218,9 +210,7 @@ mod tests {
     #[test]
     fn requests_share_one_checkout() {
         let runtime = runtime();
-        runtime
-            .execute_query("ALTER TABLE orders SET VERSIONED = true")
-            .expect("versioned");
+        runtime.exec("ALTER TABLE orders SET VERSIONED = true");
         let in_request = |sql: &str| {
             let _request = RequestConnection::enter(&runtime);
             runtime

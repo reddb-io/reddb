@@ -1426,7 +1426,7 @@ mod tests {
     use crate::{RedDBOptions, RedDBRuntime};
 
     fn make_server() -> RedDBServer {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("runtime");
         RedDBServer::new(rt)
     }
 
@@ -1486,13 +1486,9 @@ mod tests {
     fn kv_watch_encoding_failure_discards_the_page_and_cursor() {
         let server = make_server();
         let runtime = &server.runtime;
-        runtime
-            .execute_query("CREATE KV prices")
-            .expect("create KV");
+        runtime.exec("CREATE KV prices");
         let since = runtime.cdc_current_lsn();
-        runtime
-            .execute_query("KV PUT prices.fare42 = 95")
-            .expect("put");
+        runtime.exec("KV PUT prices.fare42 = 95");
         runtime.cdc_emit_kv(
             crate::replication::cdc::ChangeOperation::Update,
             "prices",
@@ -1738,17 +1734,11 @@ mod tests {
     #[test]
     fn rest_kv_index_retains_read_contract_validation() {
         let server = make_server();
-        server
-            .runtime
-            .execute_query("CREATE TABLE typed (item TEXT)")
-            .expect("table");
+        server.runtime.exec("CREATE TABLE typed (item TEXT)");
         let response = server.handle_get_kv("typed", "missing");
         assert_eq!(response.status, 400);
         assert!(String::from_utf8_lossy(&response.body).contains("does not allow 'kv' reads"));
-        server
-            .runtime
-            .execute_query("KV PUT legacy.'key' = 'value'")
-            .expect("seed");
+        server.runtime.exec("KV PUT legacy.'key' = 'value'");
         let db = server.runtime.db();
         let mut contract = db.collection_contract("legacy").expect("implicit contract");
         contract.declared_model = crate::catalog::CollectionModel::Document;
@@ -1765,27 +1755,18 @@ mod tests {
     #[test]
     fn rest_kv_index_resolves_latest_version_and_tombstone() {
         let server = make_server();
-        server
-            .runtime
-            .execute_query("KV PUT versioned.'key' = 'initial'")
-            .expect("seed");
+        server.runtime.exec("KV PUT versioned.'key' = 'initial'");
         crate::application::VcsUseCases::new(&server.runtime)
             .set_versioned("versioned", true)
             .expect("versioning");
-        server
-            .runtime
-            .execute_query("KV PUT versioned.'key' = 'latest'")
-            .expect("update");
+        server.runtime.exec("KV PUT versioned.'key' = 'latest'");
         assert_eq!(
             kv_response(&server, "versioned", "key")
                 .get("value")
                 .and_then(JsonValue::as_str),
             Some("latest")
         );
-        server
-            .runtime
-            .execute_query("KV DELETE versioned.'key'")
-            .expect("tombstone");
+        server.runtime.exec("KV DELETE versioned.'key'");
         assert_eq!(server.handle_get_kv("versioned", "key").status, 404);
     }
 
@@ -1796,10 +1777,7 @@ mod tests {
         use std::collections::HashSet;
 
         let server = make_server();
-        server
-            .runtime
-            .execute_query("KV PUT snapshots.seed = 0")
-            .expect("seed");
+        server.runtime.exec("KV PUT snapshots.seed = 0");
         crate::application::VcsUseCases::new(&server.runtime)
             .set_versioned("snapshots", true)
             .expect("versioning");
@@ -1909,10 +1887,7 @@ mod tests {
             ),
         ] {
             let server = RedDBServer::new(RedDBRuntime::with_options(options).expect("runtime"));
-            server
-                .runtime
-                .execute_query("CREATE KV keys")
-                .expect("keys");
+            server.runtime.exec("CREATE KV keys");
             if versioned {
                 crate::application::VcsUseCases::new(&server.runtime)
                     .set_versioned("keys", true)
@@ -1927,10 +1902,7 @@ mod tests {
         servers_with_keys(|server, name| {
             server
                 .runtime
-                .execute_query(
-                    r#"KV PUT keys.a = {"f0": 0, "x": 1} EXPIRE 60000 ms TAGS [red, blue]"#,
-                )
-                .expect("key");
+                .exec(r#"KV PUT keys.a = {"f0": 0, "x": 1} EXPIRE 60000 ms TAGS [red, blue]"#);
             let kept = || {
                 let ops = crate::runtime::impl_kv::KvAtomicOps::new(&server.runtime);
                 let mut tags = ops.tags_for_key("keys", "a");
@@ -1982,10 +1954,7 @@ mod tests {
     fn many_patches_of_one_key_at_once_are_all_there() {
         const CLIENTS: usize = 8;
         servers_with_keys(|server, name| {
-            server
-                .runtime
-                .execute_query(r#"KV PUT keys.a = {"start": 0}"#)
-                .expect("key");
+            server.runtime.exec(r#"KV PUT keys.a = {"start": 0}"#);
             let mut wrong = Vec::new();
             for value in 1..=25 {
                 let start = std::sync::Barrier::new(CLIENTS);

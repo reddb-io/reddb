@@ -1126,7 +1126,6 @@ mod tests {
                 .is_none()
         );
     }
-    use crate::api::RedDBOptions;
     use crate::auth::Role;
     use crate::runtime::statement_frame::EffectiveScope;
     use crate::runtime::RedDBRuntime;
@@ -1148,7 +1147,7 @@ mod tests {
     }
 
     fn fresh_runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+        RedDBRuntime::in_memory().expect("runtime boots")
     }
 
     #[test]
@@ -1318,14 +1317,11 @@ mod tests {
     #[test]
     fn text_search_bm25_scoped_ranks_specific_document_first() {
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE docs (body TEXT) WITH CONTEXT INDEX ON (body)")
-            .expect("create docs");
-        rt.execute_query("INSERT INTO docs (body) VALUES ('passport renewal')")
-            .expect("insert specific doc");
-        rt.execute_query(
+        rt.exec("CREATE TABLE docs (body TEXT) WITH CONTEXT INDEX ON (body)");
+        rt.exec("INSERT INTO docs (body) VALUES ('passport renewal')");
+        rt.exec(
             "INSERT INTO docs (body) VALUES ('passport renewal travel hotel airline visa luggage itinerary')",
-        )
-        .expect("insert broad doc");
+        );
 
         let scope = make_scope(&rt, ["docs".to_string()].into_iter().collect());
         let candidates = CandidateCollections {
@@ -1344,22 +1340,18 @@ mod tests {
     #[test]
     fn text_search_bm25_scoped_filters_rls_denied_hits() {
         let rt = fresh_runtime();
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) WITH CONTEXT INDEX ON (body)",
-        )
-        .expect("create docs");
-        rt.execute_query(
+        );
+        rt.exec(
             "INSERT INTO docs (id, tenant_id, body) VALUES \
              (1, 'acme', 'shared launch plan'), \
              (2, 'globex', 'shared launch plan')",
-        )
-        .expect("seed docs");
-        rt.execute_query(
+        );
+        rt.exec(
             "CREATE POLICY tenant_only ON docs FOR SELECT USING (tenant_id = CURRENT_TENANT())",
-        )
-        .expect("create policy");
-        rt.execute_query("ALTER TABLE docs ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
+        );
+        rt.exec("ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
 
         let _tenant = TenantGuard::set("acme");
         let scope = make_scope(&rt, ["docs".to_string()].into_iter().collect());
@@ -1387,14 +1379,11 @@ mod tests {
     #[test]
     fn execute_pipeline_retrieves_known_good_bm25_source_order() {
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE docs (body TEXT) WITH CONTEXT INDEX ON (body)")
-            .expect("create docs");
-        rt.execute_query("INSERT INTO docs (body) VALUES ('passport renewal')")
-            .expect("insert specific doc");
-        rt.execute_query(
+        rt.exec("CREATE TABLE docs (body TEXT) WITH CONTEXT INDEX ON (body)");
+        rt.exec("INSERT INTO docs (body) VALUES ('passport renewal')");
+        rt.exec(
             "INSERT INTO docs (body) VALUES ('passport renewal travel hotel airline visa luggage itinerary')",
-        )
-        .expect("insert broad doc");
+        );
         rt.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
                 collection: "docs".to_string(),
@@ -1430,20 +1419,11 @@ mod tests {
     #[test]
     fn graph_search_scoped_honors_depth() {
         let rt = fresh_runtime();
-        rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-            .expect("insert alice");
-        rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
-            .expect("insert bob");
-        rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('carol', 'Carol')")
-            .expect("insert carol");
-        rt.execute_query(
-            "INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'alice', 'bob')",
-        )
-        .expect("insert alice-bob edge");
-        rt.execute_query(
-            "INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'bob', 'carol')",
-        )
-        .expect("insert bob-carol edge");
+        rt.exec("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')");
+        rt.exec("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')");
+        rt.exec("INSERT INTO tales NODE (label, name) VALUES ('carol', 'Carol')");
+        rt.exec("INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'alice', 'bob')");
+        rt.exec("INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'bob', 'carol')");
 
         let scope = make_scope(&rt, ["tales".to_string()].into_iter().collect());
         let candidates = CandidateCollections {
@@ -1466,20 +1446,16 @@ mod tests {
     #[test]
     fn filter_values_filters_rls_denied_rows() {
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT)")
-            .expect("create docs");
-        rt.execute_query(
+        rt.exec("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT)");
+        rt.exec(
             "INSERT INTO docs (id, tenant_id, body) VALUES \
              (1, 'acme', 'incident FDD-12313'), \
              (2, 'globex', 'incident FDD-12313')",
-        )
-        .expect("seed docs");
-        rt.execute_query(
+        );
+        rt.exec(
             "CREATE POLICY tenant_only ON docs FOR SELECT USING (tenant_id = CURRENT_TENANT())",
-        )
-        .expect("create policy");
-        rt.execute_query("ALTER TABLE docs ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
+        );
+        rt.exec("ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
 
         let _tenant = TenantGuard::set("acme");
         let scope = make_scope(&rt, ["docs".to_string()].into_iter().collect());
@@ -1596,19 +1572,15 @@ mod tests {
     #[test]
     fn integration_passport_fdd_12313_funnels_through_four_stages() {
         let rt = fresh_runtime();
-        rt.execute_query("CREATE TABLE travel (id INT, passport TEXT, notes TEXT)")
-            .expect("CREATE TABLE travel");
-        rt.execute_query(
+        rt.exec("CREATE TABLE travel (id INT, passport TEXT, notes TEXT)");
+        rt.exec(
             "INSERT INTO travel (id, passport, notes) VALUES \
              (1, 'BR-001', 'unrelated note'), \
              (2, 'PT-002', 'incident FDD-12313 escalated'), \
              (3, 'US-003', 'standard renewal')",
-        )
-        .expect("seed rows");
-        rt.execute_query("CREATE TABLE secrets (id INT, passport TEXT)")
-            .expect("CREATE TABLE secrets");
-        rt.execute_query("INSERT INTO secrets (id, passport) VALUES (99, 'FDD-12313')")
-            .expect("seed secrets");
+        );
+        rt.exec("CREATE TABLE secrets (id INT, passport TEXT)");
+        rt.exec("INSERT INTO secrets (id, passport) VALUES (99, 'FDD-12313')");
 
         let visible: HashSet<String> = ["travel".to_string()].into_iter().collect();
         let scope = make_scope(&rt, visible);
@@ -1711,13 +1683,11 @@ mod tests {
     async fn execute_with_llm_backend_falls_back_and_completes_pipeline() {
         let rt = fresh_runtime();
         write_config(&rt, "ai.ner.backend", "llm");
-        rt.execute_query("CREATE TABLE travel (id INT, passport TEXT, notes TEXT)")
-            .expect("CREATE TABLE travel");
-        rt.execute_query(
+        rt.exec("CREATE TABLE travel (id INT, passport TEXT, notes TEXT)");
+        rt.exec(
             "INSERT INTO travel (id, passport, notes) VALUES \
              (2, 'PT-002', 'incident FDD-12313 escalated')",
-        )
-        .expect("seed rows");
+        );
         let visible: HashSet<String> = ["travel".to_string()].into_iter().collect();
         let scope = make_scope(&rt, visible);
         let ctx = tokio::task::spawn_blocking(move || {

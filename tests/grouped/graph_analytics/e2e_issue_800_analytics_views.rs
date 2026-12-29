@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -24,8 +25,7 @@ fn build_two_clusters(rt: &RedDBRuntime) -> (Vec<String>, Vec<String>) {
 fn acceptance_matrix_create_graph_with_analytics_and_select_each_view() {
     let db = PersistentDbPath::new("issue_800_acceptance_matrix");
     let rt = db.open_runtime();
-    rt.execute_query(CREATE_FULL)
-        .expect("create graph with analytics");
+    rt.exec(CREATE_FULL);
     build_two_clusters(&rt);
     let communities = run_view(&rt, "SELECT * FROM g.communities");
     assert_eq!(communities.columns, vec!["node_id", "community_id"]);
@@ -63,8 +63,7 @@ fn acceptance_matrix_create_graph_with_analytics_and_select_each_view() {
 fn views_recompute_on_demand_when_graph_changes() {
     let db = PersistentDbPath::new("issue_800_recompute");
     let rt = db.open_runtime();
-    rt.execute_query(CREATE_FULL)
-        .expect("create graph with analytics");
+    rt.exec(CREATE_FULL);
     let a: Vec<String> = (1..=3)
         .map(|n| make_node(&rt, "g", &format!("a{n}")))
         .collect();
@@ -110,10 +109,9 @@ fn analytics_config_survives_restart() {
     let db = PersistentDbPath::new("issue_800_durability");
     {
         let rt = db.open_runtime();
-        rt.execute_query(
+        rt.exec(
             "CREATE GRAPH g WITH ANALYTICS (communities (using = louvain, resolution = 1.5), components, centrality (using = pagerank, max_iterations = 100))",
-        )
-        .expect("create graph with analytics");
+        );
     }
 
     let rt = db.open_runtime();
@@ -154,8 +152,7 @@ fn analytics_config_survives_restart() {
 fn centrality_using_betweenness_selects_that_algorithm() {
     let db = PersistentDbPath::new("issue_800_using_betweenness");
     let rt = db.open_runtime();
-    rt.execute_query("CREATE GRAPH g WITH ANALYTICS (centrality (using = betweenness))")
-        .expect("create graph with betweenness centrality");
+    rt.exec("CREATE GRAPH g WITH ANALYTICS (centrality (using = betweenness))");
     let hub = make_node(&rt, "g", "hub");
     let leaves: Vec<String> = (1..=3)
         .map(|n| make_node(&rt, "g", &format!("l{n}")))
@@ -184,8 +181,7 @@ fn centrality_using_betweenness_selects_that_algorithm() {
 fn analytics_views_never_appear_in_show_collections() {
     let db = PersistentDbPath::new("issue_800_show_collections");
     let rt = db.open_runtime();
-    rt.execute_query(CREATE_FULL)
-        .expect("create graph with analytics");
+    rt.exec(CREATE_FULL);
 
     let view_names = ["g.communities", "g.components", "g.centrality"];
 
@@ -219,8 +215,7 @@ fn analytics_views_never_appear_in_show_collections() {
 fn undeclared_output_is_a_clear_error() {
     let db = PersistentDbPath::new("issue_800_undeclared_output");
     let rt = db.open_runtime();
-    rt.execute_query("CREATE GRAPH g WITH ANALYTICS (components)")
-        .expect("create graph with one output");
+    rt.exec("CREATE GRAPH g WITH ANALYTICS (components)");
     make_node(&rt, "g", "x");
 
     let err = rt

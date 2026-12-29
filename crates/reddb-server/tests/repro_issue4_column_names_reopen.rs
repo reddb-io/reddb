@@ -1,4 +1,7 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 
 const ROWS: usize = 2500;
 const CHUNK: usize = 300;
@@ -30,13 +33,10 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("runtime boots");
-        rt.execute_query("CREATE TABLE chapter_words (chapter TEXT, word TEXT, freq INTEGER)")
-            .expect("create table");
+        rt.exec("CREATE TABLE chapter_words (chapter TEXT, word TEXT, freq INTEGER)");
 
         insert_chunks(&rt);
-        let same = rt
-            .execute_query("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'")
-            .expect("same-connection select");
+        let same = rt.exec("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'");
         assert_eq!(
             same.result.columns,
             vec!["chapter".to_string(), "freq".to_string()],
@@ -52,13 +52,9 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
     let rt2 =
         RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("runtime reopens");
 
-    let reopened = rt2
-        .execute_query("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'")
-        .expect("reopened select executes");
+    let reopened = rt2.exec("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'");
 
-    let star = rt2
-        .execute_query("SELECT * FROM chapter_words")
-        .expect("reopened select-star executes");
+    let star = rt2.exec("SELECT * FROM chapter_words");
 
     eprintln!("REOPEN projection columns = {:?}", reopened.result.columns);
     eprintln!(

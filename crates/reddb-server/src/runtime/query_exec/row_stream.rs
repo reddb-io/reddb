@@ -431,14 +431,12 @@ mod tests {
 
         let rt = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
             .expect("runtime boots");
-        rt.execute_query("CREATE TABLE t (id INT, name TEXT)")
-            .expect("create table");
+        rt.exec("CREATE TABLE t (id INT, name TEXT)");
         let values = (0..N)
             .map(|i| format!("({i}, 'row{i}')"))
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("INSERT INTO t (id, name) VALUES {values}"))
-            .expect("insert rows");
+        rt.exec(&format!("INSERT INTO t (id, name) VALUES {values}"));
 
         let db = rt.db();
         let mut stream =

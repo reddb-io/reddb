@@ -1,8 +1,9 @@
-use reddb::{RedDBOptions, RedDBRuntime};
+use crate::runtime_ext::RuntimeTestExt;
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -58,9 +59,7 @@ fn select_without_from_searches_matching_attributes_across_models() {
         "QUEUE PUSH jobs {passport: 'ABC123123', name: 'Queue'}",
     );
 
-    let result = rt
-        .execute_query("SELECT * WHERE passport = 'ABC123123'")
-        .expect("global select should execute");
+    let result = rt.exec("SELECT * WHERE passport = 'ABC123123'");
 
     let mut names: Vec<String> = result
         .result
@@ -81,27 +80,21 @@ fn select_without_from_searches_matching_attributes_across_models() {
         result.result.records
     );
 
-    let vector = rt
-        .execute_query("SELECT content WHERE content = 'passport note'")
-        .expect("global select should find vector content");
+    let vector = rt.exec("SELECT content WHERE content = 'passport note'");
     assert_eq!(vector.result.records.len(), 1);
     assert_eq!(
         vector.result.records[0].get("content"),
         Some(&Value::text("passport note"))
     );
 
-    let timeseries = rt
-        .execute_query("SELECT metric WHERE tags.passport = 'ABC123123'")
-        .expect("global select should find timeseries tags");
+    let timeseries = rt.exec("SELECT metric WHERE tags.passport = 'ABC123123'");
     assert_eq!(timeseries.result.records.len(), 1);
     assert_eq!(
         timeseries.result.records[0].get("metric"),
         Some(&Value::text("passport.lookup"))
     );
 
-    let queue = rt
-        .execute_query("SELECT payload WHERE payload.passport = 'ABC123123'")
-        .expect("global select should find queue payload");
+    let queue = rt.exec("SELECT payload WHERE payload.passport = 'ABC123123'");
     assert_eq!(queue.result.records.len(), 1);
     assert!(queue.result.records[0].get("payload").is_some());
 }

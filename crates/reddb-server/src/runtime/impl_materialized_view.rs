@@ -1148,8 +1148,7 @@ mod universal_ttl_tests {
     #[test]
     fn ledger_rejects_per_row_ttl_and_retention_policies() {
         let rt = RedDBRuntime::in_memory().expect("runtime");
-        rt.execute_query("CREATE COLLECTION audit KIND blockchain")
-            .expect("create ledger");
+        rt.exec("CREATE COLLECTION audit KIND blockchain");
 
         let ttl_err = rt
             .execute_query("INSERT INTO audit (action) VALUES ('login') WITH TTL 60s")
@@ -1176,31 +1175,20 @@ mod universal_ttl_tests {
             format!("{ret_err:?}").contains("hash chain"),
             "unexpected error: {ret_err:?}"
         );
-        rt.execute_query("INSERT INTO audit (action) VALUES ('login')")
-            .expect("ledger insert without TTL");
+        rt.exec("INSERT INTO audit (action) VALUES ('login')");
     }
 
     #[test]
     fn graph_node_ttl_expiry_cascades_incident_edges() {
         let rt = RedDBRuntime::in_memory().expect("runtime");
-        rt.execute_query("CREATE GRAPH social")
-            .expect("create graph");
-        rt.execute_query(
+        rt.exec("CREATE GRAPH social");
+        rt.exec(
             "INSERT INTO social NODE (label, node_type) VALUES ('alice', 'Person') WITH EXPIRES AT 1000000",
-        )
-        .expect("insert expiring alice");
-        rt.execute_query("INSERT INTO social NODE (label, node_type) VALUES ('bob', 'Person')")
-            .expect("insert bob");
-        rt.execute_query("INSERT INTO social NODE (label, node_type) VALUES ('carol', 'Person')")
-            .expect("insert carol");
-        rt.execute_query(
-            "INSERT INTO social EDGE (from, to, label) VALUES ('alice', 'bob', 'KNOWS')",
-        )
-        .expect("insert edge alice->bob");
-        rt.execute_query(
-            "INSERT INTO social EDGE (from, to, label) VALUES ('bob', 'carol', 'KNOWS')",
-        )
-        .expect("insert edge bob->carol");
+        );
+        rt.exec("INSERT INTO social NODE (label, node_type) VALUES ('bob', 'Person')");
+        rt.exec("INSERT INTO social NODE (label, node_type) VALUES ('carol', 'Person')");
+        rt.exec("INSERT INTO social EDGE (from, to, label) VALUES ('alice', 'bob', 'KNOWS')");
+        rt.exec("INSERT INTO social EDGE (from, to, label) VALUES ('bob', 'carol', 'KNOWS')");
         let swept = rt.sweep_individual_ttl_tick_at(64, 2_000_000);
         assert_eq!(
             swept, 2,
@@ -1234,8 +1222,7 @@ mod universal_ttl_tests {
     #[test]
     fn hypertable_retention_sweep_drops_expired_chunks_in_o1() {
         let rt = RedDBRuntime::in_memory().expect("runtime");
-        rt.execute_query("CREATE HYPERTABLE telemetry TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'")
-            .expect("create hypertable");
+        rt.exec("CREATE HYPERTABLE telemetry TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'");
         let db = rt.db();
         let ht = db.hypertables();
         ht.route("telemetry", 1_000 * 1_000_000).expect("old chunk");
@@ -1260,18 +1247,14 @@ mod universal_ttl_tests {
             .unwrap()
             .as_millis() as u64;
         let old_ms = now_ms - 60_000;
-        rt.execute_query("CREATE COLLECTION events KIND stream")
-            .expect("create stream");
-        rt.execute_query(&format!(
+        rt.exec("CREATE COLLECTION events KIND stream");
+        rt.exec(&format!(
             "INSERT INTO events (created_at, payload) VALUES ({old_ms}, 'old')"
-        ))
-        .expect("insert old event");
-        rt.execute_query(&format!(
+        ));
+        rt.exec(&format!(
             "INSERT INTO events (created_at, payload) VALUES ({now_ms}, 'fresh')"
-        ))
-        .expect("insert fresh event");
-        rt.execute_query("ALTER COLLECTION events SET RETENTION 5 s")
-            .expect("set retention on stream");
+        ));
+        rt.exec("ALTER COLLECTION events SET RETENTION 5 s");
 
         rt.sweep_retention_tick_at(64, now_ms);
         let state = rt.inner.retention_sweeper.read().get("events");
@@ -1279,11 +1262,7 @@ mod universal_ttl_tests {
             state.rows_swept_total, 1,
             "expected 1 expired stream row swept"
         );
-        let rows = rt
-            .execute_query("SELECT payload FROM events")
-            .expect("select remaining events")
-            .result
-            .records;
+        let rows = rt.exec("SELECT payload FROM events").result.records;
         assert_eq!(rows.len(), 1, "only fresh event should remain: {rows:?}");
         assert_eq!(
             rows[0].get("payload"),
@@ -1294,14 +1273,12 @@ mod universal_ttl_tests {
     #[test]
     fn b67_sql_with_ttl_anchors_exact_ms_deadline_across_second_boundary() {
         let rt = RedDBRuntime::in_memory().expect("runtime");
-        rt.execute_query("CREATE TABLE ttl_exact (id INT, note TEXT)")
-            .expect("create table");
+        rt.exec("CREATE TABLE ttl_exact (id INT, note TEXT)");
         let before_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        rt.execute_query("INSERT INTO ttl_exact (id, note) VALUES (1, 'ephemeral') WITH TTL 1 s")
-            .expect("insert with 1s ttl");
+        rt.exec("INSERT INTO ttl_exact (id, note) VALUES (1, 'ephemeral') WITH TTL 1 s");
         let after_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1394,7 +1371,7 @@ mod universal_ttl_tests {
             .attach_runtime(rt.clone(), tokio_rt.handle().clone())
             .expect("attach coordinator");
 
-        rt.execute_query("CREATE KV starve_kv").expect("create kv");
+        rt.exec("CREATE KV starve_kv");
         let split = PRODUCTION_HASH_SLOT_COUNT / 2;
         let cp_log = FileControlPlaneLog::new(&cp_path);
         let payload = serde_json::to_vec(&ClusterCatalogEvent::EstablishCollection {
@@ -1454,8 +1431,7 @@ mod universal_ttl_tests {
 
         let store = rt.db().store();
         for (i, key) in mirror_keys.iter().enumerate() {
-            rt.execute_query(&format!("KV PUT starve_kv.{key} = 'm'"))
-                .expect("seed mirror key");
+            rt.exec(&format!("KV PUT starve_kv.{key} = 'm'"));
             let (_, id) = rt
                 .get_kv("starve_kv", key)
                 .expect("get mirror key")
@@ -1468,8 +1444,7 @@ mod universal_ttl_tests {
             store.set_metadata("starve_kv", id, meta).expect("set meta");
         }
         for (i, key) in owned_keys.iter().enumerate() {
-            rt.execute_query(&format!("KV PUT starve_kv.{key} = 'o'"))
-                .expect("seed owned key");
+            rt.exec(&format!("KV PUT starve_kv.{key} = 'o'"));
             let (_, id) = rt
                 .get_kv("starve_kv", key)
                 .expect("get owned key")
@@ -1611,7 +1586,7 @@ mod universal_ttl_tests {
                     .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
                     .expect("attach coordinator");
                 coord.sync_from_control_log(&cp_log);
-                rt.execute_query("CREATE KV bench_kv").expect("create kv");
+                rt.exec("CREATE KV bench_kv");
 
                 let server = RedDBGrpcServer::with_options(
                     rt.clone(),
@@ -1754,11 +1729,7 @@ mod universal_ttl_tests {
                 "node {} must have 0 scheduled TTL expiries after restart",
                 node_ids[i]
             );
-            let list = reopened
-                .execute_query("KV LIST bench_kv PREFIX ttl_")
-                .expect("post-restart kv list")
-                .result
-                .records;
+            let list = reopened.exec("KV LIST bench_kv PREFIX ttl_").result.records;
             assert_eq!(
                 list.len(),
                 1,
@@ -1767,8 +1738,7 @@ mod universal_ttl_tests {
             );
             assert_eq!(list[0].get("key"), Some(&reddb_types::Value::text("ttl_z")));
             let sql_rows = reopened
-                .execute_query("SELECT key, value FROM bench_kv ORDER BY key")
-                .expect("post-restart sql select")
+                .exec("SELECT key, value FROM bench_kv ORDER BY key")
                 .result
                 .records;
             assert_eq!(

@@ -377,11 +377,9 @@ pub(super) mod tests {
                 "{memory_collection}"
             );
             let (a, b) = (node_id(&runtime, "a"), node_id(&runtime, "b"));
-            let reply = runtime
-                .execute_query(&format!(
-                    "GRAPH SHORTEST_PATH '{a}' TO '{b}' ALGORITHM bidirectional_bfs DIRECTION outgoing"
-                ))
-                .expect("SQL path");
+            let reply = runtime.exec(&format!(
+                "GRAPH SHORTEST_PATH '{a}' TO '{b}' ALGORITHM bidirectional_bfs DIRECTION outgoing"
+            ));
             assert_eq!(
                 reply.result.records[0].get("path_found"),
                 Some(&Value::Boolean(true))
@@ -702,7 +700,7 @@ pub(super) mod tests {
             "CREATE POLICY edges ON EDGES OF links USING (true)",
             "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
         ] {
-            runtime.execute_query(query).expect("rls policy");
+            runtime.exec(query);
         }
         let indexed_rls = runtime
             .graph_bidirectional_shortest_path(

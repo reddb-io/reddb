@@ -3,7 +3,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::thread;
 use std::time::Duration;
 
-use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{RedDBRuntime, RedDBServer};
 
 struct HttpReply {
     status: u16,
@@ -56,7 +56,7 @@ fn scrape_reconnects(addr: SocketAddr) -> u64 {
 
 #[test]
 fn reconnect_counter_increments_once_per_link_drop_and_restore() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
     let handle = runtime.clone();
     let server = RedDBServer::new(runtime);
 

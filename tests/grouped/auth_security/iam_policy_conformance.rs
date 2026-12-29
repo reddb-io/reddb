@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -6,7 +7,7 @@ use reddb::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
     set_current_auth_principal, set_current_tenant,
 };
-use reddb::{RedDBError, RedDBOptions, RedDBRuntime};
+use reddb::{RedDBError, RedDBRuntime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Model {
@@ -56,7 +57,7 @@ struct Case {
 }
 
 fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>) {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("admin", "p", Role::Admin).unwrap();
     store.create_user("alice", "p", Role::Write).unwrap();
@@ -107,65 +108,44 @@ fn attach_case_policy(store: &AuthStore, idx: usize, case: &Case) {
 fn setup_fixture(rt: &RedDBRuntime, fixture: Fixture) {
     match fixture {
         Fixture::Users => {
-            rt.execute_query("CREATE TABLE users (id INT, name TEXT, email TEXT)")
-                .unwrap();
-            rt.execute_query(
-                "INSERT INTO users (id, name, email) VALUES (1, 'Ada', 'a@example.com')",
-            )
-            .unwrap();
+            rt.exec("CREATE TABLE users (id INT, name TEXT, email TEXT)");
+            rt.exec("INSERT INTO users (id, name, email) VALUES (1, 'Ada', 'a@example.com')");
         }
         Fixture::UsersJoinOrders => {
-            rt.execute_query("CREATE TABLE users (id INT, name TEXT, email TEXT)")
-                .unwrap();
-            rt.execute_query("CREATE TABLE orders (id INT, user_id INT, total INT)")
-                .unwrap();
-            rt.execute_query(
-                "INSERT INTO users (id, name, email) VALUES (1, 'Ada', 'a@example.com')",
-            )
-            .unwrap();
-            rt.execute_query("INSERT INTO orders (id, user_id, total) VALUES (10, 1, 42)")
-                .unwrap();
+            rt.exec("CREATE TABLE users (id INT, name TEXT, email TEXT)");
+            rt.exec("CREATE TABLE orders (id INT, user_id INT, total INT)");
+            rt.exec("INSERT INTO users (id, name, email) VALUES (1, 'Ada', 'a@example.com')");
+            rt.exec("INSERT INTO orders (id, user_id, total) VALUES (10, 1, 42)");
         }
         Fixture::Accounts => {
-            rt.execute_query("CREATE TABLE accounts (id INT, status TEXT, secret TEXT)")
-                .unwrap();
-            rt.execute_query("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')")
-                .unwrap();
+            rt.exec("CREATE TABLE accounts (id INT, status TEXT, secret TEXT)");
+            rt.exec("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')");
         }
         Fixture::Orders => {
-            rt.execute_query("CREATE TABLE orders (id INT, public TEXT, note TEXT, secret TEXT)")
-                .unwrap();
+            rt.exec("CREATE TABLE orders (id INT, public TEXT, note TEXT, secret TEXT)");
         }
         Fixture::TenantEvents => {
-            rt.execute_query("CREATE TABLE events (id INT, tenant_id TEXT) TENANT BY (tenant_id)")
-                .unwrap();
+            rt.exec("CREATE TABLE events (id INT, tenant_id TEXT) TENANT BY (tenant_id)");
         }
         Fixture::Docs => {
-            rt.execute_query(
+            rt.exec(
                 r#"INSERT INTO docs DOCUMENT VALUES ({"public":"ok","secret":"no","nested":{"public":"yes","secret":"hidden"}})"#,
-            )
-            .unwrap();
+            );
         }
         Fixture::Embeddings => {
-            rt.execute_query(
-                "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'secret')",
-            )
-            .unwrap();
+            rt.exec("INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'secret')");
         }
         Fixture::SocialGraph => {
-            rt.execute_query(
+            rt.exec(
                 "INSERT INTO social NODE (label, name, secret) VALUES ('User', 'alice', 'pii')",
-            )
-            .unwrap();
+            );
         }
         Fixture::Metrics => {
-            rt.execute_query("CREATE TIMESERIES metrics RETENTION 7 d")
-                .unwrap();
-            rt.execute_query(
+            rt.exec("CREATE TIMESERIES metrics RETENTION 7 d");
+            rt.exec(
                 "INSERT INTO metrics (metric, value, tags, timestamp) VALUES \
                  ('cpu', 50.0, {tenant: 'acme', host: 'a1'}, 1704067200000000000)",
-            )
-            .unwrap();
+            );
         }
     }
 }

@@ -1,8 +1,11 @@
-use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult};
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use reddb_server::{RedDBRuntime, RuntimeQueryResult};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn uint_at(result: &RuntimeQueryResult, row: usize, column: &str) -> u64 {
@@ -15,14 +18,12 @@ fn uint_at(result: &RuntimeQueryResult, row: usize, column: &str) -> u64 {
 
 fn seed(n: usize) -> RedDBRuntime {
     let rt = rt();
-    rt.execute_query("CREATE TABLE t (id INT, name TEXT)")
-        .expect("create table");
+    rt.exec("CREATE TABLE t (id INT, name TEXT)");
     let values = (0..n)
         .map(|i| format!("({i}, 'row{i}')"))
         .collect::<Vec<_>>()
         .join(", ");
-    rt.execute_query(&format!("INSERT INTO t (id, name) VALUES {values}"))
-        .expect("insert rows");
+    rt.exec(&format!("INSERT INTO t (id, name) VALUES {values}"));
     rt
 }
 
@@ -31,7 +32,7 @@ fn unfiltered_scan_streams_every_row_through_the_channel() {
     const N: usize = 300;
     let rt = seed(N);
 
-    let result = rt.execute_query("SELECT * FROM t").expect("scan ok");
+    let result = rt.exec("SELECT * FROM t");
     assert_eq!(result.result.records.len(), N);
 
     let mut ids: Vec<u64> = (0..N).map(|i| uint_at(&result, i, "id")).collect();
@@ -46,9 +47,7 @@ fn unfiltered_scan_streams_every_row_through_the_channel() {
 #[test]
 fn order_by_is_preserved_after_streaming_reroute() {
     let rt = seed(50);
-    let result = rt
-        .execute_query("SELECT * FROM t ORDER BY id DESC LIMIT 5")
-        .expect("ordered scan ok");
+    let result = rt.exec("SELECT * FROM t ORDER BY id DESC LIMIT 5");
     let ids: Vec<u64> = (0..result.result.records.len())
         .map(|i| uint_at(&result, i, "id"))
         .collect();
@@ -58,9 +57,7 @@ fn order_by_is_preserved_after_streaming_reroute() {
 #[test]
 fn filtered_and_indexed_scan_still_resolve_a_single_row() {
     let rt = seed(100);
-    let result = rt
-        .execute_query("SELECT * FROM t WHERE id = 42")
-        .expect("filtered scan ok");
+    let result = rt.exec("SELECT * FROM t WHERE id = 42");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(uint_at(&result, 0, "id"), 42);
 }
@@ -68,9 +65,7 @@ fn filtered_and_indexed_scan_still_resolve_a_single_row() {
 #[test]
 fn aggregate_count_is_preserved_after_streaming_reroute() {
     let rt = seed(123);
-    let result = rt
-        .execute_query("SELECT count(*) AS c FROM t")
-        .expect("aggregate ok");
+    let result = rt.exec("SELECT count(*) AS c FROM t");
     assert_eq!(result.result.records.len(), 1);
     let count = result.result.records[0]
         .get("c")
@@ -86,24 +81,18 @@ fn aggregate_count_is_preserved_after_streaming_reroute() {
 #[test]
 fn join_ordering_is_preserved_after_streaming_reroute() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE users (id INT, name TEXT)")
-        .expect("create users");
-    rt.execute_query("CREATE TABLE orders (id INT, user_id INT, total INT)")
-        .expect("create orders");
-    rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Linus')")
-        .expect("insert users");
-    rt.execute_query(
+    rt.exec("CREATE TABLE users (id INT, name TEXT)");
+    rt.exec("CREATE TABLE orders (id INT, user_id INT, total INT)");
+    rt.exec("INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Linus')");
+    rt.exec(
         "INSERT INTO orders (id, user_id, total) VALUES (10, 1, 100), (11, 2, 200), (12, 1, 50)",
-    )
-    .expect("insert orders");
+    );
 
-    let result = rt
-        .execute_query(
-            "SELECT orders.id AS oid FROM orders \
+    let result = rt.exec(
+        "SELECT orders.id AS oid FROM orders \
              JOIN users ON orders.user_id = users.id \
              ORDER BY orders.id ASC",
-        )
-        .expect("join ok");
+    );
     let ids: Vec<u64> = (0..result.result.records.len())
         .map(|i| uint_at(&result, i, "oid"))
         .collect();
@@ -113,12 +102,11 @@ fn join_ordering_is_preserved_after_streaming_reroute() {
 #[test]
 fn snapshot_is_stable_across_a_streamed_scan() {
     let rt = seed(200);
-    let before = rt.execute_query("SELECT * FROM t").expect("scan ok");
+    let before = rt.exec("SELECT * FROM t");
     assert_eq!(before.result.records.len(), 200);
 
-    rt.execute_query("INSERT INTO t (id, name) VALUES (200, 'row200')")
-        .expect("insert one more");
-    let after = rt.execute_query("SELECT * FROM t").expect("scan ok");
+    rt.exec("INSERT INTO t (id, name) VALUES (200, 'row200')");
+    let after = rt.exec("SELECT * FROM t");
     assert_eq!(
         after.result.records.len(),
         201,

@@ -561,7 +561,6 @@ pub(crate) async fn run_queue_subscribe_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RedDBOptions;
     use crate::wire::redwire::start_redwire_listener_on;
     use reddb_wire::redwire::{
         build_auth_response_anonymous_payload, build_client_hello_frame, build_query_frame,
@@ -596,7 +595,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn redwire_binary_queue_push_credit_subscribe_ack_refill_and_cancel() {
-        let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt"));
+        let rt = Arc::new(RedDBRuntime::in_memory().expect("rt"));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let rt_srv = Arc::clone(&rt);
@@ -751,7 +750,7 @@ mod tests {
         assert_eq!(end.kind, MessageKind::StreamEnd);
         assert_eq!(end.stream_id, 7);
 
-        let len_res = rt.execute_query("QUEUE LEN qstream").expect("len");
+        let len_res = rt.exec("QUEUE LEN qstream");
         assert_eq!(
             len_res.result.records[0].get("len"),
             Some(&Value::UnsignedInteger(0))
@@ -777,16 +776,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queue_read_count_zero_validates_group_without_claiming_messages() {
-        let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt"));
-        rt.execute_query("CREATE QUEUE qzero LEASE_DURABILITY VOLATILE")
-            .expect("create queue");
-        rt.execute_query("QUEUE GROUP CREATE qzero workers")
-            .expect("create group");
-        rt.execute_query("QUEUE PUSH qzero 'stay-ready'")
-            .expect("push");
-        let probe = rt
-            .execute_query("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 0")
-            .expect("count 0 probe");
+        let rt = Arc::new(RedDBRuntime::in_memory().expect("rt"));
+        rt.exec("CREATE QUEUE qzero LEASE_DURABILITY VOLATILE");
+        rt.exec("QUEUE GROUP CREATE qzero workers");
+        rt.exec("QUEUE PUSH qzero 'stay-ready'");
+        let probe = rt.exec("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 0");
         assert!(probe.result.records.is_empty());
         let err = rt
             .execute_query("QUEUE READ qzero GROUP missing_grp CONSUMER c0 COUNT 0")
@@ -795,9 +789,7 @@ mod tests {
             err.to_string().contains("missing_grp"),
             "unexpected error: {err}"
         );
-        let real = rt
-            .execute_query("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 1")
-            .expect("real read");
+        let real = rt.exec("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 1");
         assert_eq!(real.result.records.len(), 1);
     }
 }

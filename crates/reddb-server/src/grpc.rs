@@ -873,12 +873,8 @@ mod grpc_query_value_tests {
             ..crate::auth::AuthConfig::default()
         }));
         let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
-            .expect("row");
+        runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
+        runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
             .expect("user");
         auth.put_policy(
@@ -948,10 +944,9 @@ mod grpc_query_value_tests {
         let runtime =
             RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
         runtime
-            .execute_query(
+            .exec(
                 "CREATE TABLE typed_users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN DEFAULT = true)",
-            )
-            .expect("create typed table");
+            );
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
 
         let reply = RedDb::create_row_typed(
@@ -969,9 +964,7 @@ mod grpc_query_value_tests {
         .into_inner();
 
         assert!(reply.ok);
-        let selected = runtime
-            .execute_query("SELECT id, name, active FROM typed_users WHERE id = 7")
-            .expect("select typed row");
+        let selected = runtime.exec("SELECT id, name, active FROM typed_users WHERE id = 7");
         assert_eq!(selected.result.records.len(), 1);
         assert_eq!(
             selected.result.records[0].get("id"),
@@ -991,11 +984,7 @@ mod grpc_query_value_tests {
     async fn grpc_typed_create_row_rejects_ambiguous_or_invalid_fields_before_write() {
         let runtime =
             RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query(
-                "CREATE TABLE typed_rejects (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-            )
-            .expect("create typed table");
+        runtime.exec("CREATE TABLE typed_rejects (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
 
         let duplicate = RedDb::create_row_typed(
@@ -1028,9 +1017,7 @@ mod grpc_query_value_tests {
         .expect_err("missing value kind must fail");
         assert_eq!(missing_kind.code(), tonic::Code::InvalidArgument);
 
-        let selected = runtime
-            .execute_query("SELECT id FROM typed_rejects")
-            .expect("select after rejected inserts");
+        let selected = runtime.exec("SELECT id FROM typed_rejects");
         assert!(selected.result.records.is_empty());
     }
 
@@ -1092,9 +1079,7 @@ mod grpc_query_value_tests {
         .expect("prepare query")
         .into_inner();
 
-        runtime
-            .execute_query("CREATE TABLE grpc_prepared_epoch (id INTEGER)")
-            .expect("execute DDL");
+        runtime.exec("CREATE TABLE grpc_prepared_epoch (id INTEGER)");
 
         RedDb::execute_prepared(
             &service,
@@ -1152,9 +1137,7 @@ mod grpc_query_value_tests {
     async fn a_grpc_transaction_must_end_in_its_call() {
         let runtime =
             RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE orders (id INTEGER)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE orders (id INTEGER)");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
         let query = |sql: &str| {
             Request::new(QueryRequest {
@@ -1236,9 +1219,7 @@ mod grpc_query_value_tests {
         .await
         .expect_err("no replica confirms");
         assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error:?}");
-        let rows = runtime
-            .execute_query("SELECT id FROM patched WHERE name = 'new'")
-            .expect("rows");
+        let rows = runtime.exec("SELECT id FROM patched WHERE name = 'new'");
         assert_eq!(rows.result.records.len(), 1, "the change is stored");
     }
 
@@ -1328,9 +1309,7 @@ mod grpc_query_value_tests {
         .await
         .expect_err("the name belongs into `fields`");
         assert!(error.message().contains("'name'"), "{error:?}");
-        let rows = runtime
-            .execute_query("SELECT id FROM patched WHERE name = 'old'")
-            .expect("rows");
+        let rows = runtime.exec("SELECT id FROM patched WHERE name = 'old'");
         assert_eq!(rows.result.records.len(), 1, "nothing has changed");
     }
 
@@ -1344,9 +1323,7 @@ mod grpc_query_value_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE grpc_request_policy (id INTEGER)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE grpc_request_policy (id INTEGER)");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
         let mut request = Request::new(QueryRequest {
             query: "INSERT INTO grpc_request_policy (id) VALUES (1)".to_string(),
@@ -1364,9 +1341,7 @@ mod grpc_query_value_tests {
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert!(error.message().contains("weaker than resolved floor"));
 
-        let rows = runtime
-            .execute_query("SELECT id FROM grpc_request_policy")
-            .expect("read rows");
+        let rows = runtime.exec("SELECT id FROM grpc_request_policy");
         assert!(rows.result.records.is_empty());
     }
 
@@ -1444,15 +1419,9 @@ mod grpc_query_value_tests {
     }
 
     fn seed_grpc_param_table(runtime: &RedDBRuntime) {
-        runtime
-            .execute_query("CREATE TABLE p (id INTEGER, name TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO p (id, name) VALUES (1, 'Alice')")
-            .expect("insert alice");
-        runtime
-            .execute_query("INSERT INTO p (id, name) VALUES (2, 'Bob')")
-            .expect("insert bob");
+        runtime.exec("CREATE TABLE p (id INTEGER, name TEXT)");
+        runtime.exec("INSERT INTO p (id, name) VALUES (1, 'Alice')");
+        runtime.exec("INSERT INTO p (id, name) VALUES (2, 'Bob')");
     }
 
     fn grpc_param_values() -> Vec<QueryValue> {

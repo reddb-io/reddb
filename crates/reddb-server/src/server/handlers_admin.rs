@@ -1120,8 +1120,8 @@ mod tests {
             .store()
             .set_config_tree("runtime.result_cache.backend", &crate::json!("blob_cache"));
 
-        runtime.execute_query("SELECT 1").expect("populate miss");
-        runtime.execute_query("SELECT 1").expect("blob hit");
+        runtime.exec("SELECT 1");
+        runtime.exec("SELECT 1");
         runtime.invalidate_result_cache();
 
         let server = RedDBServer::new(runtime);

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 mod support;
 
@@ -191,11 +192,10 @@ fn a_deny_also_counts_within_another_tenant() {
         });
         let local = as_user("alice", Role::Admin, || {
             set_current_connection_id(542);
-            rt.execute_query("BEGIN").expect("begin");
-            rt.execute_query("SET LOCAL TENANT 'acme'")
-                .expect("set local tenant");
+            rt.exec("BEGIN");
+            rt.exec("SET LOCAL TENANT 'acme'");
             let result = rt.execute_query(statement);
-            rt.execute_query("ROLLBACK").expect("rollback");
+            rt.exec("ROLLBACK");
             clear_current_connection_id();
             result
         });
@@ -282,8 +282,7 @@ fn an_allow_for_one_provider_refuses_no_other() {
 #[test]
 fn insert_auto_embed_using_denied_provider_fails_at_planner() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE notes (id INT, body TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE notes (id INT, body TEXT)");
     attach_user_policy(
         &store,
         "alice",
@@ -311,8 +310,7 @@ fn insert_auto_embed_using_denied_provider_fails_at_planner() {
 #[test]
 fn insert_auto_embed_using_allowed_provider_passes_the_gate() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE notes (id INT, body TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE notes (id INT, body TEXT)");
     attach_user_policy(
         &store,
         "alice",
@@ -340,8 +338,7 @@ fn insert_auto_embed_using_allowed_provider_passes_the_gate() {
 #[test]
 fn search_similar_using_denied_provider_fails_at_planner() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE notes (id INT, body TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE notes (id INT, body TEXT)");
     attach_user_policy(
         &store,
         "alice",

@@ -73,7 +73,7 @@ fn single_acks(rt: &RedDBRuntime, queue: &str) -> usize {
 }
 
 fn fanout(lease: &str) -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     for queue in ["q", "other"] {
         run(
             &rt,

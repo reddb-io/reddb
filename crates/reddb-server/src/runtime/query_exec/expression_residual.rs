@@ -639,8 +639,7 @@ mod tests {
 
     #[test]
     fn expression_residual_matches_the_scan_over_resident_indexes() {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
         differential(
             &runtime,
             &[
@@ -676,8 +675,7 @@ mod tests {
     #[test]
     fn only_trailing_pure_expression_conjuncts_are_admitted() {
         use reddb_rql::ast::QueryExpr;
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
         exec(&runtime, "CREATE TABLE t (a TEXT, b TEXT, c INTEGER)");
         exec(&runtime, "CREATE INDEX t_a ON t (a) USING HASH");
         let store = runtime.index_store_ref();

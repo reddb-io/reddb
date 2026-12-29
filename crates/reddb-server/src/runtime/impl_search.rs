@@ -6001,29 +6001,21 @@ mod planner_scope_tests {
     #[test]
     fn exploratory_and_final_queries_reinstall_the_ask_callers_scope() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query(
-                "CREATE TABLE travelers (id TEXT PRIMARY KEY, name TEXT, owner TEXT, \
+        runtime.exec(
+            "CREATE TABLE travelers (id TEXT PRIMARY KEY, name TEXT, owner TEXT, \
                  tenant_id TEXT)",
-            )
-            .expect("create tenant table");
-        runtime
-            .execute_query(
-                "INSERT INTO travelers (id, name, owner, tenant_id) VALUES \
+        );
+        runtime.exec(
+            "INSERT INTO travelers (id, name, owner, tenant_id) VALUES \
                  ('a1', 'Alice', 'alice', 'acme'), \
                  ('a2', 'Eve', 'bob', 'acme'), \
                  ('g1', 'Mallory', 'alice', 'globex')",
-            )
-            .expect("seed tenants");
-        runtime
-            .execute_query(
-                "CREATE POLICY own_travelers ON travelers FOR SELECT \
+        );
+        runtime.exec(
+            "CREATE POLICY own_travelers ON travelers FOR SELECT \
                  USING (tenant_id = CURRENT_TENANT() AND owner = CURRENT_USER())",
-            )
-            .expect("create user policy");
-        runtime
-            .execute_query("ALTER TABLE travelers ENABLE ROW LEVEL SECURITY")
-            .expect("enable RLS");
+        );
+        runtime.exec("ALTER TABLE travelers ENABLE ROW LEVEL SECURITY");
 
         set_current_tenant("acme".to_string());
         set_current_auth_identity("alice".to_string(), Role::Read);
@@ -6069,15 +6061,11 @@ mod planner_scope_tests {
     #[test]
     fn planner_metadata_tool_keeps_model_input_in_a_bind_parameter() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query(
-                "CREATE TABLE people (id INTEGER PRIMARY KEY, passport_number TEXT, \
+        runtime.exec(
+            "CREATE TABLE people (id INTEGER PRIMARY KEY, passport_number TEXT, \
                  tenant_id TEXT) TENANT BY (tenant_id)",
-            )
-            .expect("create people table");
-        runtime
-            .execute_query("CREATE TABLE visits (id INTEGER PRIMARY KEY, arrived_at TIMESTAMP)")
-            .expect("create visits table");
+        );
+        runtime.exec("CREATE TABLE visits (id INTEGER PRIMARY KEY, arrived_at TIMESTAMP)");
 
         set_current_tenant("acme".to_string());
         let scope = runtime.ai_scope();
@@ -6102,9 +6090,7 @@ mod planner_scope_tests {
     #[test]
     fn ask_executor_rejects_a_mutation_even_after_argument_parsing() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE protected (id INTEGER PRIMARY KEY)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE protected (id INTEGER PRIMARY KEY)");
         let scope = runtime.ai_scope();
 
         let error = runtime
@@ -6121,9 +6107,7 @@ mod planner_scope_tests {
             .expect_err("the ASK executor must enforce read-only queries itself");
 
         assert!(error.to_string().contains("read-only"), "{error}");
-        runtime
-            .execute_query("SELECT * FROM protected")
-            .expect("rejected mutation did not drop the table");
+        runtime.exec("SELECT * FROM protected");
     }
 
     #[test]
@@ -6714,8 +6698,7 @@ mod citation_wedge_tests {
     #[test]
     fn primary_ask_side_effects_payload_records_cost_and_audit() {
         let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
-        rt.execute_query("SET CONFIG ask.daily_cost_cap_usd = 0.000020")
-            .expect("set daily cap");
+        rt.exec("SET CONFIG ask.daily_cost_cap_usd = 0.000020");
 
         let urns: Vec<String> = Vec::new();
         let citations: Vec<u32> = Vec::new();
@@ -6855,8 +6838,7 @@ mod citation_wedge_tests {
     #[test]
     fn an_answer_from_before_a_change_of_rights_is_not_kept() {
         let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
-        rt.execute_query("CREATE TABLE incidents (id INT, note TEXT)")
-            .expect("table");
+        rt.exec("CREATE TABLE incidents (id INT, note TEXT)");
         let put = |definitions: u64| {
             rt.put_ask_answer_cache_payload(
                 "key",
@@ -6884,8 +6866,7 @@ mod citation_wedge_tests {
             assert!(!put(before) && !kept(), "{change}: a late answer too");
         }
         let before = rt.ddl_epoch();
-        rt.execute_query("INSERT INTO incidents (id) VALUES (1)")
-            .expect("row");
+        rt.exec("INSERT INTO incidents (id) VALUES (1)");
         assert!(put(before), "an answer beside a write is kept");
         drop(rt.forget_answers_after());
         assert!(!put(before) && !kept(), "GRANT, REVOKE and the like");
@@ -6963,8 +6944,7 @@ mod citation_wedge_tests {
         let directory = tempfile::tempdir().expect("temporary database");
         let options = crate::RedDBOptions::persistent(directory.path().join("data.rdb"));
         let rt = crate::runtime::RedDBRuntime::with_options(options.clone()).expect("runtime");
-        rt.execute_query("SET CONFIG ask.audit.retention_days = 1")
-            .expect("set retention");
+        rt.exec("SET CONFIG ask.audit.retention_days = 1");
         rt.ensure_ask_audit_collection().expect("audit collection");
 
         let urns: Vec<String> = Vec::new();

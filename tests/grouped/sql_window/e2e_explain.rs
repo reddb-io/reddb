@@ -1,4 +1,5 @@
-use reddb::{RedDBOptions, RedDBRuntime};
+use crate::runtime_ext::RuntimeTestExt;
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 const EXPLAIN_PLAN_COLUMNS: &[&str] =
@@ -14,7 +15,7 @@ const EXPLAIN_ANALYZE_COLUMNS: &[&str] = &[
 ];
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -71,9 +72,7 @@ fn explain_select_returns_plan_tree_rows() {
         "INSERT INTO hosts (id, os) VALUES (1, 'Linux'), (2, 'Darwin'), (3, 'Linux')",
     );
 
-    let result = rt
-        .execute_query("EXPLAIN SELECT * FROM hosts WHERE os = 'Linux'")
-        .expect("EXPLAIN should succeed");
+    let result = rt.exec("EXPLAIN SELECT * FROM hosts WHERE os = 'Linux'");
 
     assert_eq!(result.statement, "explain");
     assert_eq!(result.statement_type, "select");
@@ -102,9 +101,9 @@ fn explain_is_case_insensitive() {
     let rt = rt();
     exec(&rt, "CREATE TABLE t (id INT)");
     exec(&rt, "INSERT INTO t (id) VALUES (1)");
-    let upper = rt.execute_query("EXPLAIN SELECT * FROM t").unwrap();
-    let lower = rt.execute_query("explain select * from t").unwrap();
-    let mixed = rt.execute_query("Explain Select * From t").unwrap();
+    let upper = rt.exec("EXPLAIN SELECT * FROM t");
+    let lower = rt.exec("explain select * from t");
+    let mixed = rt.exec("Explain Select * From t");
     assert_eq!(upper.statement, "explain");
     assert_eq!(lower.statement, "explain");
     assert_eq!(mixed.statement, "explain");
@@ -153,9 +152,7 @@ fn explain_dml_returns_plan_rows_without_executing_inner_statement() {
         );
     }
 
-    let after = rt
-        .execute_query("SELECT id, note FROM audit")
-        .expect("SELECT after EXPLAIN");
+    let after = rt.exec("SELECT id, note FROM audit");
     assert_eq!(
         after.result.records.len(),
         2,
@@ -201,9 +198,7 @@ fn explain_analyze_dml_reports_real_counts_and_always_aborts() {
         1,
     );
 
-    let after = rt
-        .execute_query("SELECT id, note FROM audit_analyze")
-        .expect("SELECT after EXPLAIN ANALYZE");
+    let after = rt.exec("SELECT id, note FROM audit_analyze");
     assert_eq!(
         after.result.records.len(),
         3,
@@ -222,9 +217,7 @@ fn explain_analyze_dml_reports_real_counts_and_always_aborts() {
             && matches!(row.get("note"), Some(Value::Text(note)) if note.as_ref() == "delete")
     }));
 
-    let events = rt
-        .execute_query("QUEUE READ audit_analyze_events GROUP readers CONSUMER c1 COUNT 10")
-        .expect("read event queue after EXPLAIN ANALYZE");
+    let events = rt.exec("QUEUE READ audit_analyze_events GROUP readers CONSUMER c1 COUNT 10");
     assert_eq!(
         events.result.records.len(),
         0,
@@ -256,9 +249,7 @@ fn explain_analyze_dml_error_path_aborts_staged_writes() {
         "error should name the uniqueness failure: {err:?}"
     );
 
-    let after = rt
-        .execute_query("SELECT id, note FROM analyze_error_path")
-        .expect("SELECT after failed EXPLAIN ANALYZE");
+    let after = rt.exec("SELECT id, note FROM analyze_error_path");
     assert_eq!(
         after.result.records.len(),
         1,
@@ -299,9 +290,7 @@ fn explain_indexed_select_uses_named_index() {
     );
     exec(&rt, "CREATE INDEX idx_users_email ON users (email)");
 
-    let result = rt
-        .execute_query("EXPLAIN SELECT id FROM users WHERE email = 'a@x'")
-        .expect("EXPLAIN SELECT with index");
+    let result = rt.exec("EXPLAIN SELECT id FROM users WHERE email = 'a@x'");
 
     let plan_ops = explain_plan_ops(&result);
     assert!(
@@ -336,16 +325,12 @@ fn explain_unindexed_predicate_keeps_table_scan_when_other_index_exists() {
     );
     exec(&rt, "CREATE INDEX idx_users_email ON users (email)");
 
-    let result = rt
-        .execute_query("EXPLAIN SELECT id FROM users WHERE age > 35")
-        .expect("EXPLAIN SELECT without a matching index");
+    let result = rt.exec("EXPLAIN SELECT id FROM users WHERE age > 35");
     let plan_ops = explain_plan_ops(&result);
     assert!(plan_ops.contains(&"table_scan"), "got {plan_ops:?}");
     assert!(!plan_ops.contains(&"index_seek"), "got {plan_ops:?}");
 
-    let result = rt
-        .execute_query("EXPLAIN SELECT id FROM users WHERE email != 'a@x'")
-        .expect("EXPLAIN SELECT with a non-indexable predicate");
+    let result = rt.exec("EXPLAIN SELECT id FROM users WHERE email != 'a@x'");
     let plan_ops = explain_plan_ops(&result);
     assert!(plan_ops.contains(&"table_scan"), "got {plan_ops:?}");
     assert!(!plan_ops.contains(&"index_seek"), "got {plan_ops:?}");

@@ -296,15 +296,9 @@ mod tests {
     fn set_config_applies_login_settings_without_restart() {
         let (runtime, auth) = runtime_with_auth();
         assert_eq!(auth.login_rate_limiter().config().principal.burst, 10);
-        runtime
-            .execute_query("SET CONFIG auth.login.principal.burst = 2")
-            .expect("set burst");
-        runtime
-            .execute_query("SET CONFIG auth.login.ban.source = 'on'")
-            .expect("set source bans");
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.mode = 'off'")
-            .expect("set delay mode");
+        runtime.exec("SET CONFIG auth.login.principal.burst = 2");
+        runtime.exec("SET CONFIG auth.login.ban.source = 'on'");
+        runtime.exec("SET CONFIG auth.login.account_delay.mode = 'off'");
         assert_eq!(auth.login_rate_limiter().config().principal.burst, 2);
         assert!(auth.login_guard().config().source.is_enabled());
         assert_eq!(
@@ -316,9 +310,7 @@ mod tests {
             ("5".to_string(), SettingSource::Default)
         );
 
-        let shown = runtime
-            .execute_query("SHOW CONFIG auth.login.principal")
-            .expect("show");
+        let shown = runtime.exec("SHOW CONFIG auth.login.principal");
         let row = shown
             .result
             .records
@@ -391,9 +383,7 @@ mod tests {
     fn session_ttl_is_read_from_config() {
         let (runtime, auth) = runtime_with_auth();
         auth.create_user("alice", "pw", Role::Read).unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.session_ttl_secs = 120")
-            .expect("set ttl");
+        runtime.exec("SET CONFIG auth.session_ttl_secs = 120");
         let session = auth.authenticate("alice", "pw").unwrap();
         assert_eq!(session.expires_at - session.created_at, 120_000);
         assert_eq!(
@@ -405,35 +395,19 @@ mod tests {
     #[test]
     fn changing_limits_mid_flight_keeps_buckets_and_bans() {
         let (runtime, auth) = runtime_with_auth();
-        runtime
-            .execute_query("SET CONFIG auth.login.principal.burst = 2")
-            .unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.mode = 'on'")
-            .unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.threshold = 1")
-            .unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.login.principal.refill_per_sec = 0.001")
-            .unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.min_ms = 60000")
-            .unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.max_ms = 60000")
-            .unwrap();
+        runtime.exec("SET CONFIG auth.login.principal.burst = 2");
+        runtime.exec("SET CONFIG auth.login.account_delay.mode = 'on'");
+        runtime.exec("SET CONFIG auth.login.account_delay.threshold = 1");
+        runtime.exec("SET CONFIG auth.login.principal.refill_per_sec = 0.001");
+        runtime.exec("SET CONFIG auth.login.account_delay.min_ms = 60000");
+        runtime.exec("SET CONFIG auth.login.account_delay.max_ms = 60000");
         let attempt = auth.admit_login(None, "alice", None).unwrap();
         auth.record_login_outcome::<()>(attempt, &Err(AuthError::InvalidCredentials));
         drop(auth.admit_login(None, "bob", None).unwrap());
         drop(auth.admit_login(None, "bob", None).unwrap());
         assert!(auth.admit_login(None, "bob", None).is_err());
-        runtime
-            .execute_query("SET CONFIG auth.login.principal.burst = 100")
-            .unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.threshold = 50")
-            .unwrap();
+        runtime.exec("SET CONFIG auth.login.principal.burst = 100");
+        runtime.exec("SET CONFIG auth.login.account_delay.threshold = 50");
         assert!(matches!(
             auth.admit_login(None, "bob", None),
             Err(AuthError::RateLimited(_))

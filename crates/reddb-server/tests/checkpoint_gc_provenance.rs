@@ -1,4 +1,7 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn physical_gc_pressure_preserves_unprojected_wal_updates() {
@@ -14,18 +17,16 @@ fn physical_gc_pressure_preserves_unprojected_wal_updates() {
         "SET CONFIG runtime.mvcc.autovacuum.enabled = false",
         "CREATE TABLE gc_payload (id INT,n INT,payload TEXT)",
     ] {
-        runtime.execute_query(query).expect("schema");
+        runtime.exec(query);
     }
     for batch in 0..10 {
         let values = (batch * 1000..(batch + 1) * 1000)
             .map(|id| format!("({id},0,'bounded checkpoint provenance')"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO gc_payload (id,n,payload) VALUES {values}"
-            ))
-            .expect("seed rows");
+        runtime.exec(&format!(
+            "INSERT INTO gc_payload (id,n,payload) VALUES {values}"
+        ));
     }
     runtime.checkpoint().expect("baseline checkpoint");
     let manager = runtime
@@ -47,9 +48,7 @@ fn physical_gc_pressure_preserves_unprojected_wal_updates() {
     });
     assert_eq!(deleted.len(), 9000);
     deleted.sort_unstable();
-    let changed = runtime
-        .execute_query("UPDATE gc_payload SET n=77 WHERE id=9999")
-        .expect("durable update pending projection");
+    let changed = runtime.exec("UPDATE gc_payload SET n=77 WHERE id=9999");
     assert_eq!(changed.affected_rows, 1);
     for batch in deleted.chunks(256) {
         assert_eq!(
@@ -89,9 +88,7 @@ fn physical_gc_pressure_preserves_unprojected_wal_updates() {
     drop(manager);
     drop(runtime);
     let recovered = RedDBRuntime::with_options(options()).expect("cold reopen");
-    let result = recovered
-        .execute_query("SELECT n FROM gc_payload WHERE id=9999")
-        .expect("committed row survives");
+    let result = recovered.exec("SELECT n FROM gc_payload WHERE id=9999");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("n").expect("n").to_string(),
@@ -119,22 +116,16 @@ fn aborted_update_removals_preserve_earlier_wal_projection() {
         "SET CONFIG runtime.result_cache.enabled = false",
         "SET CONFIG runtime.mvcc.autovacuum.enabled = false",
     ] {
-        runtime.execute_query(query).expect("isolate checkpoint GC");
+        runtime.exec(query);
     }
-    runtime
-        .execute_query("CREATE TABLE gc_absent (id INT,n INT)")
-        .expect("table");
+    runtime.exec("CREATE TABLE gc_absent (id INT,n INT)");
     let values = (0..512)
         .map(|id| format!("({id},0)"))
         .collect::<Vec<_>>()
         .join(",");
-    runtime
-        .execute_query(&format!("INSERT INTO gc_absent (id,n) VALUES {values}"))
-        .expect("seed");
+    runtime.exec(&format!("INSERT INTO gc_absent (id,n) VALUES {values}"));
     runtime.checkpoint().expect("baseline");
-    runtime
-        .execute_query("UPDATE gc_absent SET n=77 WHERE id=511")
-        .expect("pending WAL projection");
+    runtime.exec("UPDATE gc_absent SET n=77 WHERE id=511");
     let manager = runtime
         .db()
         .store()
@@ -142,12 +133,8 @@ fn aborted_update_removals_preserve_earlier_wal_projection() {
         .expect("collection");
     let mut reclaimed = Vec::new();
     for _ in 0..36 {
-        runtime
-            .execute_query("BEGIN")
-            .expect("begin aborted updates");
-        runtime
-            .execute_query("UPDATE gc_absent SET n=9999 WHERE id<256")
-            .expect("unpublished row versions");
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE gc_absent SET n=9999 WHERE id<256");
         let mut ids = Vec::new();
         manager.for_each_entity(|entity| {
             let row = entity.data.as_row().expect("table row");
@@ -162,9 +149,7 @@ fn aborted_update_removals_preserve_earlier_wal_projection() {
             "pending update versions must exist before rollback"
         );
         ids.sort_unstable();
-        runtime
-            .execute_query("ROLLBACK")
-            .expect("abort unpublished row versions");
+        runtime.exec("ROLLBACK");
         for id in &ids {
             assert!(
                 manager.get(*id).is_none(),
@@ -207,9 +192,7 @@ fn aborted_update_removals_preserve_earlier_wal_projection() {
     drop(manager);
     drop(runtime);
     let recovered = RedDBRuntime::with_options(options()).expect("cold reopen");
-    let result = recovered
-        .execute_query("SELECT n FROM gc_absent WHERE id=511")
-        .expect("committed value");
+    let result = recovered.exec("SELECT n FROM gc_absent WHERE id=511");
     assert_eq!(
         result.result.records[0].get("n").expect("n").to_string(),
         "77"

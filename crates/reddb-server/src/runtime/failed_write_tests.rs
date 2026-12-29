@@ -309,7 +309,7 @@ fn a_wrong_row_stops_the_whole_insert() {
             let (_directory, runtime) = open(role);
             runtime.execute_query(setup).expect(setup);
             assert!(runtime.execute_query(insert).is_err(), "{role}: {insert}");
-            let rows = runtime.execute_query("SELECT * FROM t").expect("rows");
+            let rows = runtime.exec("SELECT * FROM t");
             assert_eq!(rows.result.records.len(), 0, "{role}: {insert}");
             if role == "primary" {
                 assert_eq!(sent_rows(&runtime), 0, "{insert}");

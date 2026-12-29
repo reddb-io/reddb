@@ -1,9 +1,10 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
 fn try_exec(rt: &RedDBRuntime, sql: &str) -> Result<(), String> {
@@ -61,7 +62,7 @@ fn start_transaction_isolation_level_is_accepted() {
 }
 
 fn select_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql).expect("select").result.records.len()
+    rt.exec(sql).result.records.len()
 }
 
 fn text_cell(row: &reddb::storage::query::unified::UnifiedRecord, column: &str) -> String {
@@ -116,9 +117,7 @@ fn begin_isolation_level_round_trips_to_transaction_status() {
         set_current_connection_id(9960 + offset as u64);
         try_exec(&rt, sql).expect("BEGIN with isolation level should be accepted");
 
-        let status = rt
-            .execute_query("SELECT isolation_level, effective_isolation_level FROM red.status")
-            .expect("red.status should expose transaction isolation");
+        let status = rt.exec("SELECT isolation_level, effective_isolation_level FROM red.status");
         assert_eq!(status.result.records.len(), 1, "one red.status row");
         let row = &status.result.records[0];
         assert_eq!(text_cell(row, "isolation_level"), requested, "{sql}");
@@ -227,9 +226,7 @@ fn read_committed_keeps_own_writes_visible_across_statement_snapshots() {
         "INSERT INTO rc_own_writes (id, label) VALUES (1, 'parent')",
     )
     .unwrap();
-    let first = rt
-        .execute_query("SELECT id FROM rc_own_writes")
-        .expect("select own write");
+    let first = rt.exec("SELECT id FROM rc_own_writes");
     assert_eq!(first.result.records.len(), 1);
     assert_eq!(int_cell(&first.result.records[0], "id"), 1);
 
@@ -243,9 +240,7 @@ fn read_committed_keeps_own_writes_visible_across_statement_snapshots() {
     try_exec(&rt, "COMMIT").unwrap();
 
     set_current_connection_id(9980);
-    let second = rt
-        .execute_query("SELECT id FROM rc_own_writes")
-        .expect("select own and concurrent writes");
+    let second = rt.exec("SELECT id FROM rc_own_writes");
     let mut ids: Vec<i64> = second
         .result
         .records
@@ -291,10 +286,8 @@ fn other_connection_does_not_see_uncommitted_row() {
 #[test]
 fn autocommit_insert_stamps_xmin_greater_than_zero() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE xmin_check (id INT, name TEXT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO xmin_check (id, name) VALUES (1, 'fresh')")
-        .unwrap();
+    rt.exec("CREATE TABLE xmin_check (id INT, name TEXT)");
+    rt.exec("INSERT INTO xmin_check (id, name) VALUES (1, 'fresh')");
 
     let store = rt.db().store();
     let mgr = store.get_collection("xmin_check").expect("collection");
@@ -313,26 +306,20 @@ fn snapshot_isolation_blocks_read_skew() {
     set_current_connection_id(9940);
     try_exec(&rt, "CREATE TABLE skew_check (id INT, v INT)").unwrap();
     try_exec(&rt, "INSERT INTO skew_check (id, v) VALUES (1, 10)").unwrap();
-    let inserted = rt
-        .execute_query("SELECT rid FROM skew_check WHERE id = 1")
-        .unwrap();
+    let inserted = rt.exec("SELECT rid FROM skew_check WHERE id = 1");
     let rid = match inserted.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
         other => panic!("expected rid, got {other:?}"),
     };
     try_exec(&rt, "BEGIN").unwrap();
-    let res1 = rt
-        .execute_query("SELECT v FROM skew_check WHERE id = 1")
-        .unwrap();
+    let res1 = rt.exec("SELECT v FROM skew_check WHERE id = 1");
     assert_eq!(res1.result.records.len(), 1, "first read sees row");
     assert_eq!(res1.result.records[0].get("v"), Some(&Value::Integer(10)));
     set_current_connection_id(9941);
     try_exec(&rt, "UPDATE skew_check SET v = 99 WHERE id = 1").unwrap();
     set_current_connection_id(9940);
-    let res2 = rt
-        .execute_query("SELECT v FROM skew_check WHERE id = 1")
-        .unwrap();
+    let res2 = rt.exec("SELECT v FROM skew_check WHERE id = 1");
     assert_eq!(
         res2.result.records.len(),
         res1.result.records.len(),
@@ -345,9 +332,7 @@ fn snapshot_isolation_blocks_read_skew() {
     );
     try_exec(&rt, "COMMIT").unwrap();
 
-    let res3 = rt
-        .execute_query(&format!("SELECT v FROM skew_check WHERE rid = {rid}"))
-        .unwrap();
+    let res3 = rt.exec(&format!("SELECT v FROM skew_check WHERE rid = {rid}"));
     assert_eq!(res3.result.records.len(), 1, "new snapshot sees row");
     assert_eq!(
         res3.result.records[0].get("v"),
@@ -364,9 +349,7 @@ fn transaction_update_write_set_rolls_back_cleanly() {
     set_current_connection_id(9950);
     try_exec(&rt, "CREATE TABLE tx_update_ws (id INT, v INT)").unwrap();
     try_exec(&rt, "INSERT INTO tx_update_ws (id, v) VALUES (1, 10)").unwrap();
-    let inserted = rt
-        .execute_query("SELECT rid FROM tx_update_ws WHERE id = 1")
-        .unwrap();
+    let inserted = rt.exec("SELECT rid FROM tx_update_ws WHERE id = 1");
     let rid = match inserted.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
@@ -378,15 +361,11 @@ fn transaction_update_write_set_rolls_back_cleanly() {
         &format!("UPDATE tx_update_ws SET v = 20 WHERE rid = {rid}"),
     )
     .unwrap();
-    let writer = rt
-        .execute_query(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"))
-        .unwrap();
+    let writer = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(writer.result.records[0].get("v"), Some(&Value::Integer(20)));
 
     set_current_connection_id(9951);
-    let outsider = rt
-        .execute_query(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"))
-        .unwrap();
+    let outsider = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(
         outsider.result.records[0].get("v"),
         Some(&Value::Integer(10)),
@@ -395,9 +374,7 @@ fn transaction_update_write_set_rolls_back_cleanly() {
 
     set_current_connection_id(9950);
     try_exec(&rt, "ROLLBACK").unwrap();
-    let after_rollback = rt
-        .execute_query(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"))
-        .unwrap();
+    let after_rollback = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(
         after_rollback.result.records[0].get("v"),
         Some(&Value::Integer(10)),
@@ -411,9 +388,7 @@ fn transaction_update_write_set_rolls_back_cleanly() {
     )
     .unwrap();
     try_exec(&rt, "COMMIT").unwrap();
-    let after_commit = rt
-        .execute_query(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"))
-        .unwrap();
+    let after_commit = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(
         after_commit.result.records[0].get("v"),
         Some(&Value::Integer(30)),

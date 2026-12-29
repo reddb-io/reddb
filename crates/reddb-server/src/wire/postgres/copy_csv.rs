@@ -1549,10 +1549,7 @@ mod tests {
     #[tokio::test]
     async fn pgwire_copy_from_stdin_text_csv_copyfail_and_error_drain() {
         let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
-        rt.execute_query(
-            "CREATE TABLE ledger (id BIGINT PRIMARY KEY, label TEXT NOT NULL, active BOOLEAN)",
-        )
-        .expect("create table");
+        rt.exec("CREATE TABLE ledger (id BIGINT PRIMARY KEY, label TEXT NOT NULL, active BOOLEAN)");
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let handle_task = tokio::spawn(async move {
@@ -1619,9 +1616,7 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&body).contains("22P04"));
         assert!(handle_task.await.unwrap().unwrap());
-        let res = rt
-            .execute_query("SELECT id, label, active FROM ledger ORDER BY id ASC")
-            .expect("select after copy");
+        let res = rt.exec("SELECT id, label, active FROM ledger ORDER BY id ASC");
         assert_eq!(res.result.records.len(), 3);
         assert_eq!(res.result.records[0].get("id"), Some(&Value::BigInt(1)));
         assert_eq!(
@@ -1701,19 +1696,14 @@ mod tests {
     #[tokio::test]
     async fn pgwire_copy_round_trip_custom_text_delimiter_and_csv_escape() {
         let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
-        rt.execute_query("CREATE TABLE items (id BIGINT PRIMARY KEY, status TEXT, note TEXT)")
-            .expect("create table");
-        rt.execute_query(
+        rt.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, status TEXT, note TEXT)");
+        rt.exec(
             "INSERT INTO items (id, status, note) VALUES \
              (1, 'azul|verde', 'literal!x'), \
              (2, 'back\\slash', 'quote\"and!bang'), \
              (3, 'plain', NULL)",
-        )
-        .expect("seed rows");
-        rt.execute_query(
-            "CREATE TABLE items_text_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)",
-        )
-        .expect("create text copy table");
+        );
+        rt.exec("CREATE TABLE items_text_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)");
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let export_task = tokio::spawn(async move {
@@ -1764,9 +1754,7 @@ mod tests {
         assert_eq!(&body, b"COPY 3\0");
         assert!(import_task.await.unwrap().unwrap());
 
-        let got = rt
-            .execute_query("SELECT id, status, note FROM items_text_rt ORDER BY id ASC")
-            .expect("select round-trip text");
+        let got = rt.exec("SELECT id, status, note FROM items_text_rt ORDER BY id ASC");
         assert_eq!(got.result.records.len(), 3);
         assert_eq!(
             got.result.records[0].get("status"),
@@ -1785,10 +1773,7 @@ mod tests {
             Some(&Value::text("quote\"and!bang"))
         );
         assert_eq!(got.result.records[2].get("note"), Some(&Value::Null));
-        rt.execute_query(
-            "CREATE TABLE items_csv_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)",
-        )
-        .expect("create csv copy table");
+        rt.exec("CREATE TABLE items_csv_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)");
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let csv_task = tokio::spawn(async move {
@@ -1813,9 +1798,7 @@ mod tests {
         assert_eq!(&body, b"COPY 2\0");
         assert!(csv_task.await.unwrap().unwrap());
 
-        let got_csv = rt
-            .execute_query("SELECT id, note FROM items_csv_rt ORDER BY id ASC")
-            .expect("select round-trip csv");
+        let got_csv = rt.exec("SELECT id, note FROM items_csv_rt ORDER BY id ASC");
         assert_eq!(got_csv.result.records.len(), 2);
         assert_eq!(
             got_csv.result.records[0].get("note"),

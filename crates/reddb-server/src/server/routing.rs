@@ -1440,22 +1440,13 @@ mod tests {
 
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime
-            .execute_query("CREATE TABLE b108_vault (id BIGINT PRIMARY KEY, tenant_id TEXT, balance FLOAT) PARTITION BY HASH (id) TENANT BY (tenant_id)")
-            .expect("tenant table");
-        runtime
-            .execute_query("CREATE TABLE b108_masked (id INTEGER PRIMARY KEY, amount INTEGER MASKED WITH DEFAULT)")
-            .expect("masked table");
-        runtime
-            .execute_query("CREATE TABLE b108_rls (id INTEGER PRIMARY KEY, amount FLOAT)")
-            .expect("RLS table");
-        runtime
-            .execute_query(
-                "CREATE POLICY b108_low_amount ON b108_rls FOR SELECT USING (amount < 10)",
-            )
-            .expect("RLS policy");
-        runtime
-            .execute_query("ALTER TABLE b108_rls ENABLE ROW LEVEL SECURITY")
-            .expect("enable RLS");
+            .exec("CREATE TABLE b108_vault (id BIGINT PRIMARY KEY, tenant_id TEXT, balance FLOAT) PARTITION BY HASH (id) TENANT BY (tenant_id)");
+        runtime.exec(
+            "CREATE TABLE b108_masked (id INTEGER PRIMARY KEY, amount INTEGER MASKED WITH DEFAULT)",
+        );
+        runtime.exec("CREATE TABLE b108_rls (id INTEGER PRIMARY KEY, amount FLOAT)");
+        runtime.exec("CREATE POLICY b108_low_amount ON b108_rls FOR SELECT USING (amount < 10)");
+        runtime.exec("ALTER TABLE b108_rls ENABLE ROW LEVEL SECURITY");
         let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -1770,10 +1761,9 @@ mod tests {
 
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime
-            .execute_query(
+            .exec(
                 "CREATE TABLE b112_vault (id BIGINT PRIMARY KEY, tenant_id TEXT, secret TEXT) TENANT BY (tenant_id)",
-            )
-            .expect("tenant table");
+            );
         let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -1869,7 +1859,7 @@ mod tests {
             directory.path().join("graph-work.rdb"),
         ))
         .expect("runtime");
-        runtime.execute_query("CREATE GRAPH g").expect("graph");
+        runtime.exec("CREATE GRAPH g");
         let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -2040,23 +2030,13 @@ mod tests {
                 "b112_open_canary",
             ),
         ] {
-            runtime
-                .execute_query(&format!("CREATE TABLE {name} ({schema})"))
-                .expect("table");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO {name} (id, secret) VALUES (1, '{secret}')"
-                ))
-                .expect("row");
+            runtime.exec(&format!("CREATE TABLE {name} ({schema})"));
+            runtime.exec(&format!(
+                "INSERT INTO {name} (id, secret) VALUES (1, '{secret}')"
+            ));
         }
-        runtime
-            .execute_query(
-                "CREATE POLICY b112_hide ON b112_rls FOR SELECT USING (secret = 'visible')",
-            )
-            .expect("RLS policy");
-        runtime
-            .execute_query("ALTER TABLE b112_rls ENABLE ROW LEVEL SECURITY")
-            .expect("enable RLS");
+        runtime.exec("CREATE POLICY b112_hide ON b112_rls FOR SELECT USING (secret = 'visible')");
+        runtime.exec("ALTER TABLE b112_rls ENABLE ROW LEVEL SECURITY");
         let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -2116,12 +2096,8 @@ mod tests {
         assert_eq!(b112_match_count(&open), 1);
 
         let open_runtime = RedDBRuntime::in_memory().expect("auth-disabled runtime");
-        open_runtime
-            .execute_query("CREATE TABLE b112_noauth (id INTEGER PRIMARY KEY, secret TEXT)")
-            .expect("open table");
-        open_runtime
-            .execute_query("INSERT INTO b112_noauth (id, secret) VALUES (1, 'b112_noauth_canary')")
-            .expect("open row");
+        open_runtime.exec("CREATE TABLE b112_noauth (id INTEGER PRIMARY KEY, secret TEXT)");
+        open_runtime.exec("INSERT INTO b112_noauth (id, secret) VALUES (1, 'b112_noauth_canary')");
         let open_server = RedDBServer::new(open_runtime);
         for (path, body) in [
             (
@@ -3993,7 +3969,7 @@ mod tests {
 
     #[test]
     fn http_request_counter_collapses_raw_paths_to_route_template() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
         let _ = server.route(request("/catalog/collections/users"));
         let _ = server.route(request("/catalog/collections/orders"));
@@ -4023,7 +3999,7 @@ mod tests {
     fn http_request_counter_records_unmatched_paths_in_reserved_bucket() {
         use crate::server::http_request_metrics::{HttpRequestLabels, UNMATCHED_ROUTE};
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
         let _ = server.route(request("/no/such/path/aaaa"));
         let _ = server.route(request("/no/such/path/bbbb"));
@@ -4082,7 +4058,7 @@ mod tests {
 
     #[test]
     fn fresh_server_health_is_ready_when_query_endpoint_works() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let query = server.route(request_with(
@@ -4154,7 +4130,7 @@ mod tests {
 
     #[test]
     fn discovered_lifecycle_health_routes_dispatch() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         for path in ["/health/live", "/health/ready", "/health/startup"] {
@@ -4170,7 +4146,7 @@ mod tests {
 
     #[test]
     fn canonical_v1_alias_rewrites_to_legacy_dispatch_path() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let response = server.route(request("/v1/capabilities"));
@@ -4193,7 +4169,7 @@ mod tests {
 
     #[test]
     fn auth_routes_dispatch_from_catalog() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let matched = RedDBServer::discovered_route("POST", "/auth/login")
@@ -4318,7 +4294,7 @@ mod tests {
 
     #[test]
     fn query_routes_dispatch_from_catalog_aliases() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let response = server.route(request("/v1/query"));
@@ -4340,7 +4316,7 @@ mod tests {
 
     #[test]
     fn streaming_served_commands_are_recognized_by_the_streaming_entry() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let mut input = request_with("POST", "/streams/input", b"{}\n".to_vec());
@@ -4370,7 +4346,7 @@ mod tests {
 
     #[test]
     fn streaming_detection_recognizes_canonical_query_alias() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
         let mut request = request_with(
             "POST",
@@ -4401,7 +4377,7 @@ mod tests {
             server.route(request).status
         };
         if let Ok(case) = std::env::var(CASE) {
-            let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
             let server = RedDBServer::new(runtime);
             let open = |token: Option<&str>| {
                 let answers = [
@@ -4504,7 +4480,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
         let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let response = server.route(request("/metrics"));
@@ -4527,7 +4503,7 @@ mod tests {
 
     #[test]
     fn get_grpc_explains_grpc_contract() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let response = server.route(request("/grpc"));
@@ -4554,7 +4530,7 @@ mod tests {
 
     #[test]
     fn get_query_explains_post_contract() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let response = server.route(request("/query"));
@@ -4589,7 +4565,7 @@ mod tests {
 
     #[test]
     fn root_endpoint_is_self_describing_for_first_run() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let response = server.route(request("/"));
@@ -4625,7 +4601,7 @@ mod tests {
 
     #[test]
     fn deprecated_catalog_endpoint_returns_deprecation_headers() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let response = server.route(request("/catalog/indexes/status"));
@@ -4641,7 +4617,7 @@ mod tests {
 
     #[test]
     fn canonical_catalog_endpoint_is_not_deprecated() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let response = server.route(request("/catalog"));
@@ -4661,7 +4637,7 @@ mod tests {
         let previous = std::env::var_os("RED_ADMIN_TOKEN");
         std::env::set_var("RED_ADMIN_TOKEN", "admin-secret");
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let auth = std::sync::Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
             enabled: true,
             require_auth: true,
@@ -4716,7 +4692,7 @@ mod tests {
 
     #[test]
     fn v1_keyed_routes_split_kv_config_and_vault_domains() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime);
 
         let kv_put = server.route(request_with(
@@ -4852,7 +4828,7 @@ mod tests {
     }
 
     fn fresh_server() -> RedDBServer {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         RedDBServer::new(runtime)
     }
 
@@ -5350,7 +5326,7 @@ mod tests {
     fn server_with_auth(
         config: crate::auth::AuthConfig,
     ) -> (RedDBServer, std::sync::Arc<crate::auth::AuthStore>) {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let auth = std::sync::Arc::new(crate::auth::AuthStore::new(config));
         let server = RedDBServer::new(runtime).with_auth(std::sync::Arc::clone(&auth));
         (server, auth)
@@ -6245,12 +6221,7 @@ mod tests {
 
         assert_eq!(query("INSERT INTO orders (id) VALUES (1)").status, 200);
         query("ROLLBACK");
-        let rows = server
-            .runtime
-            .execute_query("SELECT id FROM orders")
-            .expect("orders")
-            .result
-            .records;
+        let rows = server.runtime.exec("SELECT id FROM orders").result.records;
         assert_eq!(rows.len(), 1, "{rows:?}");
     }
 
@@ -6283,14 +6254,10 @@ mod tests {
     #[test]
     fn ndjson_global_capacity_exhausted_returns_429_with_structured_body() {
         let server = fresh_server();
+        server.runtime.exec("SET CONFIG stream.max_global = 1");
         server
             .runtime
-            .execute_query("SET CONFIG stream.max_global = 1")
-            .expect("set global cap");
-        server
-            .runtime
-            .execute_query("SET CONFIG stream.max_per_principal = 1")
-            .expect("set per-principal cap");
+            .exec("SET CONFIG stream.max_per_principal = 1");
         let cap_registry = Arc::clone(server.stream_capacity());
         let _hold = cap_registry.try_acquire("anon", 1, 1).expect("first slot");
 
@@ -6335,14 +6302,10 @@ mod tests {
     #[test]
     fn ndjson_per_principal_capacity_isolated_across_principals() {
         let server = fresh_server();
+        server.runtime.exec("SET CONFIG stream.max_global = 100");
         server
             .runtime
-            .execute_query("SET CONFIG stream.max_global = 100")
-            .expect("set global cap");
-        server
-            .runtime
-            .execute_query("SET CONFIG stream.max_per_principal = 1")
-            .expect("set per-principal cap");
+            .exec("SET CONFIG stream.max_per_principal = 1");
         let cap_registry = Arc::clone(server.stream_capacity());
         let alice_principal = super::super::routing::principal_for(&{
             let mut h = BTreeMap::new();
@@ -6379,14 +6342,10 @@ mod tests {
     #[test]
     fn ndjson_capacity_slot_released_on_stream_end() {
         let server = fresh_server();
+        server.runtime.exec("SET CONFIG stream.max_global = 1");
         server
             .runtime
-            .execute_query("SET CONFIG stream.max_global = 1")
-            .expect("set global cap");
-        server
-            .runtime
-            .execute_query("SET CONFIG stream.max_per_principal = 1")
-            .expect("set per-principal cap");
+            .exec("SET CONFIG stream.max_per_principal = 1");
 
         for _ in 0..3 {
             let request = ndjson_request_with_bearer("SELECT 1 as n", Some("solo-token"));
@@ -6480,10 +6439,7 @@ mod tests {
             &server,
             "CREATE TABLE rows763_err (id INTEGER PRIMARY KEY, name TEXT)",
         );
-        server
-            .runtime
-            .execute_query("SET CONFIG stream.chunk.max_rows = 1")
-            .expect("set chunk size");
+        server.runtime.exec("SET CONFIG stream.chunk.max_rows = 1");
 
         let body = concat!(
             "{\"open\":{\"target\":\"rows763_err\",\"columns\":[\"id\",\"name\"]}}\n",
@@ -6878,14 +6834,10 @@ mod tests {
     #[test]
     fn ndjson_capacity_refusal_emits_capacity_refused_audit_event() {
         let server = fresh_server();
+        server.runtime.exec("SET CONFIG stream.max_global = 1");
         server
             .runtime
-            .execute_query("SET CONFIG stream.max_global = 1")
-            .expect("set cap");
-        server
-            .runtime
-            .execute_query("SET CONFIG stream.max_per_principal = 1")
-            .expect("set cap");
+            .exec("SET CONFIG stream.max_per_principal = 1");
         let cap_registry = Arc::clone(server.stream_capacity());
         let _hold = cap_registry.try_acquire("anon", 1, 1).unwrap();
 
@@ -7131,7 +7083,7 @@ mod tests {
             .create_api_key("bob", "writer-key", Role::Write)
             .expect("writer key")
             .key;
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime).with_auth(std::sync::Arc::clone(&store));
         (server, store, admin_key, writer_key)
     }
@@ -7318,9 +7270,7 @@ mod tests {
             .expect("tenant admin key")
             .key;
 
-        let no_auth = RedDBServer::new(
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"),
-        );
+        let no_auth = RedDBServer::new(RedDBRuntime::in_memory().expect("runtime"));
         assert_eq!(
             b108_http(&no_auth, None, "POST", "/admin/readonly", "{}").0,
             200
@@ -7369,7 +7319,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
         let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let main = RedDBServer::new(runtime.clone());
         let metrics = RedDBServer::with_options(
             runtime,
@@ -7857,12 +7807,8 @@ mod tests {
     #[test]
     fn b118a_http_x_reddb_read_only_header_enforces_403_and_isolates_rw_sibling() {
         let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
-        runtime
-            .execute_query("CREATE TABLE http_b118a (id INTEGER PRIMARY KEY, val TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO http_b118a (id, val) VALUES (1, 'seed')")
-            .expect("seed row");
+        runtime.exec("CREATE TABLE http_b118a (id INTEGER PRIMARY KEY, val TEXT)");
+        runtime.exec("INSERT INTO http_b118a (id, val) VALUES (1, 'seed')");
         let server = RedDBServer::new(runtime);
 
         let make_req = |method: &str, path: &str, body: &str, read_only: bool| -> HttpRequest {
@@ -7966,10 +7912,7 @@ mod tests {
             "sibling RW POST /query must succeed: {}",
             String::from_utf8_lossy(&rw_resp.body)
         );
-        let count = server
-            .runtime
-            .execute_query("SELECT COUNT(*) AS n FROM http_b118a")
-            .expect("count");
+        let count = server.runtime.exec("SELECT COUNT(*) AS n FROM http_b118a");
         assert_eq!(
             count.result.records[0].get("n"),
             Some(&reddb_types::Value::Integer(2))

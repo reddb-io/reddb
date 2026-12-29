@@ -1740,12 +1740,8 @@ mod tests {
             ..crate::auth::AuthConfig::default()
         }));
         let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
-            .expect("row");
+        runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
+        runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
             .expect("user");
         auth.put_policy(

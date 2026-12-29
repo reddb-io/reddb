@@ -1594,9 +1594,7 @@ mod artifact_memory_tests {
         let mut first_changes = Vec::new();
         for n in [1, 2] {
             let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("reopen");
-            runtime
-                .execute_query(&format!("UPDATE changed SET n = {n} WHERE id = 2"))
-                .expect("update");
+            runtime.exec(&format!("UPDATE changed SET n = {n} WHERE id = 2"));
             first_changes.push(runtime.db().physical_collection_roots()["changed"]);
             runtime.graceful_shutdown(false).expect("close");
         }
@@ -1630,11 +1628,8 @@ mod artifact_memory_tests {
 
     #[test]
     fn disabled_fulltext_does_not_copy_rows_or_publish_search_artifacts() {
-        let runtime =
-            crate::RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE source (payload BLOB)")
-            .expect("table");
+        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        runtime.exec("CREATE TABLE source (payload BLOB)");
         let db = runtime.db();
         let manager = db.store().get_collection("source").expect("manager");
         let (_, baseline) = crate::storage::no_malloc_hot_paths::measure_allocations(|| {

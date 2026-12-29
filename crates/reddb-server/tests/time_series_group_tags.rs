@@ -1,16 +1,18 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn seed(db: &RedDBRuntime) {
-    db.execute_query("CREATE TIMESERIES ts").unwrap();
-    db.execute_query(
+    db.exec("CREATE TIMESERIES ts");
+    db.exec(
         r#"INSERT INTO ts (metric, value, tags, timestamp) VALUES
             ('cpu', 1, {"host":"a","value":2,"kind":1},   1796601600000000000),
             ('cpu', 2, {"host":"b","value":5,"kind":"1"}, 1796601601000000000),
             ('cpu', 3, {"host":"a","kind":true},          1796601660000000000),
             ('cpu', 4, {},                                1796601661000000000)"#,
-    )
-    .unwrap();
+    );
 }
 
 fn check_groups(db: &RedDBRuntime) {
@@ -31,11 +33,10 @@ fn check_groups(db: &RedDBRuntime) {
         }
     }
     let rows = db
-        .execute_query(
+        .exec(
             "SELECT tags.host AS host, time_bucket(1m) AS bucket, COUNT(*) AS n FROM ts
              GROUP BY tags.host, time_bucket(1m)",
         )
-        .unwrap()
         .result
         .records;
     assert_eq!(rows.len(), 4);
@@ -68,11 +69,10 @@ fn tag_groups_and_time_buckets_survive_reopen() {
 
 #[test]
 fn tag_aggregates_keep_scalar_types_and_do_not_read_sample_fields() {
-    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let db = RedDBRuntime::in_memory().unwrap();
     seed(&db);
     let rows = db
-        .execute_query("SELECT tags.kind AS kind, COUNT(*) AS n FROM ts GROUP BY tags.kind")
-        .unwrap()
+        .exec("SELECT tags.kind AS kind, COUNT(*) AS n FROM ts GROUP BY tags.kind")
         .result
         .records;
     assert_eq!(rows.len(), 4);
@@ -88,11 +88,10 @@ fn tag_aggregates_keep_scalar_types_and_do_not_read_sample_fields() {
         );
     }
     let rows = db
-        .execute_query(
+        .exec(
             "SELECT COUNT(tags.value) AS present, SUM(tags.value) AS total,
                     SUM(value) AS samples, COUNT(t.tags.host) AS hosts FROM ts AS t",
         )
-        .unwrap()
         .result
         .records;
     assert_eq!(rows.len(), 1);
@@ -107,11 +106,10 @@ fn tag_aggregates_keep_scalar_types_and_do_not_read_sample_fields() {
         Some(Value::Float(10.0) | Value::Integer(10))
     ));
     let rows = db
-        .execute_query(
+        .exec(
             "SELECT tags.value AS tag_value, COUNT(*) AS n FROM ts
              WHERE tags.host = 'a' GROUP BY tags.value",
         )
-        .unwrap()
         .result
         .records;
     assert_eq!(rows.len(), 2);
@@ -124,14 +122,12 @@ fn tag_aggregates_keep_scalar_types_and_do_not_read_sample_fields() {
 
 #[test]
 fn missing_series_is_an_error_but_empty_tags_form_a_null_group() {
-    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    db.execute_query("CREATE TIMESERIES ts").unwrap();
-    db.execute_query("INSERT INTO ts (metric,value,tags) VALUES ('cpu',1,{})")
-        .unwrap();
+    let db = RedDBRuntime::in_memory().unwrap();
+    db.exec("CREATE TIMESERIES ts");
+    db.exec("INSERT INTO ts (metric,value,tags) VALUES ('cpu',1,{})");
     let group = "SELECT tags.host AS host, COUNT(*) AS n FROM ts GROUP BY tags.host";
-    db.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .unwrap();
-    let rows = db.execute_query(group).unwrap().result.records;
+    db.exec("SET CONFIG runtime.result_cache.enabled = false");
+    let rows = db.exec(group).result.records;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("host"), Some(&Value::Null));
     assert_eq!(rows[0].get("n"), Some(&Value::Integer(1)));
@@ -161,8 +157,7 @@ fn missing_series_is_an_error_but_empty_tags_form_a_null_group() {
         );
     }
     let rows = db
-        .execute_query("SELECT SUM(value) AS total FROM ts WHERE metric = 'cpu'")
-        .unwrap()
+        .exec("SELECT SUM(value) AS total FROM ts WHERE metric = 'cpu'")
         .result
         .records;
     assert!(matches!(
@@ -182,7 +177,7 @@ fn tag_grouping_bounds_dictionary_reads_by_scan_size() {
         .with_auto_checkpoint(0);
     {
         let db = RedDBRuntime::with_options(options.clone()).unwrap();
-        db.execute_query("CREATE TIMESERIES ts").unwrap();
+        db.exec("CREATE TIMESERIES ts");
         let points = (0..128)
             .map(|i| {
                 format!(
@@ -192,15 +187,13 @@ fn tag_grouping_bounds_dictionary_reads_by_scan_size() {
             })
             .collect::<Vec<_>>()
             .join(",");
-        db.execute_query(&format!(
+        db.exec(&format!(
             "INSERT INTO ts (metric,value,tags,timestamp) VALUES {points}"
-        ))
-        .unwrap();
+        ));
         db.flush().unwrap();
     }
     let db = RedDBRuntime::with_options(options).unwrap();
-    db.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .unwrap();
+    db.exec("SET CONFIG runtime.result_cache.enabled = false");
     let store = db.db().store();
     let (_, baseline) = capture(|| {
         for name in ["ts", "red.timeseries.series"] {

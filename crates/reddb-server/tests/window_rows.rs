@@ -1,8 +1,11 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE t (id INT, n INT, kind TEXT, shop TEXT)",
         "INSERT INTO t (id, n, kind, shop) VALUES (1, 40, 'a', 'x'), (2, 30, 'b', 'x'), \
@@ -100,9 +103,7 @@ fn a_join_refuses_a_window_function_in_its_select_list() {
     let runtime = runtime_with_orders();
     let numbered = "SELECT t.id AS id, ROW_NUMBER() OVER (ORDER BY o.w) AS r \
                     FROM t JOIN o ON o.oid = t.id";
-    runtime
-        .execute_query(&format!("CREATE VIEW numbered AS {numbered}"))
-        .expect("view");
+    runtime.exec(&format!("CREATE VIEW numbered AS {numbered}"));
     for sql in [
         numbered.to_string(),
         "SELECT t.id, SUM(o.w) OVER (PARTITION BY t.shop) AS r FROM t LEFT JOIN o ON o.oid = t.id"
@@ -130,9 +131,7 @@ fn a_join_refuses_a_window_function_in_its_select_list() {
             "{sql}: {error}"
         );
     }
-    let stored = runtime
-        .execute_query("SELECT id, r FROM stored")
-        .expect("stored");
+    let stored = runtime.exec("SELECT id, r FROM stored");
     assert!(stored.result.records.is_empty());
 }
 

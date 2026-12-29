@@ -143,9 +143,7 @@ mod tests {
     }
 
     fn rows(runtime: &RedDBRuntime) -> Vec<i64> {
-        let answer = runtime
-            .execute_query("SELECT id FROM t ORDER BY id")
-            .expect("rows");
+        let answer = runtime.exec("SELECT id FROM t ORDER BY id");
         let records = answer.result.records.iter();
         records
             .map(|row| match row.get("id") {
@@ -298,12 +296,8 @@ mod tests {
         let path = folder.path().join("save.rdb");
         let runtime = open(&path);
         let store = runtime.db().store();
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO t (id) VALUES (1), (2)")
-            .expect("rows");
+        runtime.exec("CREATE TABLE t (id INTEGER)");
+        runtime.exec("INSERT INTO t (id) VALUES (1), (2)");
         store.set_free_disk_for_test(Some(1));
         for _ in 0..3 {
             let error = runtime.checkpoint().expect_err("no room").to_string();
@@ -313,9 +307,7 @@ mod tests {
         assert_eq!(rows(&runtime), [1, 2]);
         store.set_free_disk_for_test(None);
         runtime.checkpoint().expect("checkpoint");
-        runtime
-            .execute_query("INSERT INTO t (id) VALUES (3)")
-            .expect("row");
+        runtime.exec("INSERT INTO t (id) VALUES (3)");
         drop((store, runtime));
         assert_eq!(rows(&open(&path)), [1, 2, 3]);
     }
@@ -454,14 +446,10 @@ mod tests {
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
         let store = runtime.db().store();
         let primary = runtime.primary_replication().expect("a primary");
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER)")
-            .expect("table");
+        runtime.exec("CREATE TABLE t (id INTEGER)");
         primary.register_replica("late".into());
         for id in 0..20 {
-            runtime
-                .execute_query(&format!("INSERT INTO t (id) VALUES ({id})"))
-                .expect("row");
+            runtime.exec(&format!("INSERT INTO t (id) VALUES ({id})"));
         }
         primary.complete_logical_spool().expect("written");
         store.set_free_disk_for_test(Some((DISK_RESERVE_BYTES + 32 * MB) / 2 - 1));

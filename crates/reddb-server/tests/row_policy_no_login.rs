@@ -1,5 +1,5 @@
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
-use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{RedDBRuntime, RedDBServer};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -47,7 +47,7 @@ struct Server {
 }
 
 fn server(login_on: bool, role: Option<Role>, setup: &[&str]) -> Server {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in setup {
         runtime.execute_query(sql).expect(sql);
     }

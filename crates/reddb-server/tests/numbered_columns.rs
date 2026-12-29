@@ -3,11 +3,11 @@ use reddb_server::auth::{
     AuthStore, Role, UserId,
 };
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use std::sync::Arc;
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(&runtime, setup);
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("clerk", "p", Role::Write).expect("user");

@@ -2,6 +2,8 @@
 
 #[path = "graph_analytics/e2e_graph_materialization_allocations.rs"]
 mod e2e_graph_materialization_allocations;
+#[path = "../support/runtime_ext.rs"]
+pub mod runtime_ext;
 
 #[path = "graph_analytics/e2e_native_graph_identity.rs"]
 mod e2e_native_graph_identity;

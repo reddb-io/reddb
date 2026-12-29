@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -31,11 +32,9 @@ fn sidecar_options(path: &Path) -> RedDBOptions {
 
 fn run_a_few_saves(path: &Path, table: &str, n: usize) -> PhysicalMetadataFile {
     let rt = RedDBRuntime::with_options(sidecar_options(path)).expect("persistent runtime opens");
-    rt.execute_query(&format!("CREATE TABLE {table} (name TEXT)"))
-        .expect("ddl");
+    rt.exec(&format!("CREATE TABLE {table} (name TEXT)"));
     for i in 0..n {
-        rt.execute_query(&format!("INSERT INTO {table} (name) VALUES ('row-{i}')"))
-            .expect("insert");
+        rt.exec(&format!("INSERT INTO {table} (name) VALUES ('row-{i}')"));
         rt.checkpoint().expect("flush");
     }
     rt.db().physical_metadata().expect("internal metadata")

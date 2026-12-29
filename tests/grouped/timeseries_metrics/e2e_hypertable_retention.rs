@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -12,8 +13,7 @@ const HOUR_NS: u64 = 3_600_000_000_000;
 fn show_chunks_lists_every_allocated_chunk() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-        .expect("create ok");
+    q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'");
     for h in 0..3 {
         q.execute(ExecuteQueryInput {
             query: format!(
@@ -24,9 +24,7 @@ fn show_chunks_lists_every_allocated_chunk() {
         })
         .expect("insert");
     }
-    let r = q
-        .execute_query("SELECT HYPERTABLE_SHOW_CHUNKS('metrics') AS chunks")
-        .expect("show ok");
+    let r = q.exec("SELECT HYPERTABLE_SHOW_CHUNKS('metrics') AS chunks");
     let chunks = r.result.records[0].get("chunks").expect("chunks");
     match chunks {
         Value::Array(v) => assert_eq!(v.len(), 3),
@@ -38,8 +36,7 @@ fn show_chunks_lists_every_allocated_chunk() {
 fn drop_chunks_before_cutoff_removes_stale() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-        .expect("create ok");
+    q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'");
     for h in 0..3 {
         q.execute(ExecuteQueryInput {
             query: format!(
@@ -49,11 +46,9 @@ fn drop_chunks_before_cutoff_removes_stale() {
         })
         .expect("ins");
     }
-    let r = q
-        .execute_query(&format!(
-            "SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', {HOUR_NS}) AS n"
-        ))
-        .expect("drop ok");
+    let r = q.exec(&format!(
+        "SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', {HOUR_NS}) AS n"
+    ));
     let n = r.result.records[0].get("n").expect("n");
     assert!(
         matches!(n, Value::Integer(n) if *n >= 1),
@@ -69,17 +64,13 @@ fn drop_chunks_before_cutoff_removes_stale() {
 fn sweep_expired_respects_ttl() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'")
-        .expect("create ok");
-    q.execute_query("INSERT INTO metrics (ts, load) VALUES (0, 1.0)")
-        .expect("ins");
+    q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'");
+    q.exec("INSERT INTO metrics (ts, load) VALUES (0, 1.0)");
 
     let now_ns = 3 * HOUR_NS;
-    let r = q
-        .execute_query(&format!(
-            "SELECT HYPERTABLE_SWEEP_EXPIRED('metrics', {now_ns}) AS n"
-        ))
-        .expect("sweep ok");
+    let r = q.exec(&format!(
+        "SELECT HYPERTABLE_SWEEP_EXPIRED('metrics', {now_ns}) AS n"
+    ));
     let n = r.result.records[0].get("n").expect("n");
     assert!(
         matches!(n, Value::Integer(1)),
@@ -91,20 +82,14 @@ fn sweep_expired_respects_ttl() {
 fn sweep_all_expired_crosses_every_hypertable() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE ht_a TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'")
-        .expect("ht_a");
-    q.execute_query("CREATE HYPERTABLE ht_b TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'")
-        .expect("ht_b");
-    q.execute_query("INSERT INTO ht_a (ts, v) VALUES (0, 1)")
-        .expect("ins a");
-    q.execute_query("INSERT INTO ht_b (ts, v) VALUES (0, 1)")
-        .expect("ins b");
+    q.exec("CREATE HYPERTABLE ht_a TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'");
+    q.exec("CREATE HYPERTABLE ht_b TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'");
+    q.exec("INSERT INTO ht_a (ts, v) VALUES (0, 1)");
+    q.exec("INSERT INTO ht_b (ts, v) VALUES (0, 1)");
     let now_ns = 3 * HOUR_NS;
-    let r = q
-        .execute_query(&format!(
-            "SELECT HYPERTABLE_SWEEP_ALL_EXPIRED({now_ns}) AS n"
-        ))
-        .expect("sweep_all ok");
+    let r = q.exec(&format!(
+        "SELECT HYPERTABLE_SWEEP_ALL_EXPIRED({now_ns}) AS n"
+    ));
     let n = r.result.records[0].get("n").expect("n");
     assert!(
         matches!(n, Value::Integer(n) if *n == 2),
@@ -116,16 +101,13 @@ fn sweep_all_expired_crosses_every_hypertable() {
 fn set_and_get_ttl_roundtrip() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-        .expect("create ok");
-    q.execute_query("SELECT HYPERTABLE_SET_TTL('metrics', '7d') AS ok")
-        .expect("set ok");
+    q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'");
+    q.exec("SELECT HYPERTABLE_SET_TTL('metrics', '7d') AS ok");
 
     let db = rt.db();
     let spec = db.hypertables().get("metrics").expect("spec");
     assert_eq!(spec.default_ttl_ns, Some(7 * 86_400_000_000_000));
-    q.execute_query("SELECT HYPERTABLE_SET_TTL('metrics', null) AS ok")
-        .expect("clear ok");
+    q.exec("SELECT HYPERTABLE_SET_TTL('metrics', null) AS ok");
     let db = rt.db();
     let spec = db.hypertables().get("metrics").expect("spec");
     assert_eq!(spec.default_ttl_ns, None);
@@ -135,10 +117,8 @@ fn set_and_get_ttl_roundtrip() {
 fn chunks_expiring_within_horizon_previews_without_drop() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'")
-        .expect("create ok");
-    q.execute_query("INSERT INTO metrics (ts, v) VALUES (0, 1.0)")
-        .expect("ins");
+    q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'");
+    q.exec("INSERT INTO metrics (ts, v) VALUES (0, 1.0)");
     let now_ns: i64 = 30 * 60 * 1_000_000_000;
     let horizon: i64 = 3_600_000_000_000;
     let r = q
@@ -161,10 +141,8 @@ fn chunks_expiring_within_horizon_previews_without_drop() {
 fn sweep_without_ttl_is_noop() {
     let rt = rt();
     let q = &rt;
-    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-        .expect("create ok");
-    q.execute_query("INSERT INTO metrics (ts, load) VALUES (0, 1.0)")
-        .expect("ins");
+    q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'");
+    q.exec("INSERT INTO metrics (ts, load) VALUES (0, 1.0)");
     let r = q
         .execute(ExecuteQueryInput {
             query: format!(

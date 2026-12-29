@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -200,9 +201,7 @@ fn local_provider_conformance_all_surfaces_offline() {
             .to_string(),
     })
     .expect("seed vector insert");
-    let search = q
-        .execute_query("VECTOR SEARCH embeddings SIMILAR TO 'anything' LIMIT 5")
-        .expect("VECTOR SEARCH via local provider");
+    let search = q.exec("VECTOR SEARCH embeddings SIMILAR TO 'anything' LIMIT 5");
     assert!(
         !search.result.records.is_empty(),
         "VECTOR SEARCH SIMILAR TO '<text>' with provider=local must resolve seeded vector"
@@ -216,9 +215,7 @@ fn local_provider_conformance_all_surfaces_offline() {
             .to_string(),
     })
     .expect("auto-embed insert");
-    let auto = ae_q
-        .execute_query("VECTOR SEARCH autodocs SIMILAR TO [1.0, 0.0] LIMIT 5")
-        .expect("auto-embed vector search");
+    let auto = ae_q.exec("VECTOR SEARCH autodocs SIMILAR TO [1.0, 0.0] LIMIT 5");
     assert_eq!(
         auto.result.records.len(),
         1,

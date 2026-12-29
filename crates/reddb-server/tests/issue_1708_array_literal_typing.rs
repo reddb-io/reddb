@@ -1,22 +1,20 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 #[test]
 fn json_position_array_round_trips_with_exact_integers() {
     let rt = runtime();
 
-    rt.execute_query(
-        "INSERT INTO settings KV (key, value) VALUES ('nums', [1, 2, 9007199254740993])",
-    )
-    .expect("insert array-valued kv pair");
+    rt.exec("INSERT INTO settings KV (key, value) VALUES ('nums', [1, 2, 9007199254740993])");
 
-    let read = rt
-        .execute_query("SELECT key, value FROM settings WHERE key = 'nums'")
-        .expect("read array-valued kv pair");
+    let read = rt.exec("SELECT key, value FROM settings WHERE key = 'nums'");
 
     let value = read.result.records[0]
         .get("value")
@@ -37,12 +35,9 @@ fn json_position_array_round_trips_with_exact_integers() {
 fn json_position_mixed_type_array_round_trips() {
     let rt = runtime();
 
-    rt.execute_query("INSERT INTO settings KV (key, value) VALUES ('mixed', ['a', 2, true, null])")
-        .expect("insert mixed-type array");
+    rt.exec("INSERT INTO settings KV (key, value) VALUES ('mixed', ['a', 2, true, null])");
 
-    let read = rt
-        .execute_query("SELECT key, value FROM settings WHERE key = 'mixed'")
-        .expect("read mixed-type array");
+    let read = rt.exec("SELECT key, value FROM settings WHERE key = 'mixed'");
 
     let value = read.result.records[0]
         .get("value")
@@ -63,16 +58,11 @@ fn json_position_mixed_type_array_round_trips() {
 fn vector_position_array_still_resolves_to_a_vector() {
     let rt = runtime();
 
-    rt.execute_query("CREATE VECTOR v DIM 2 METRIC cosine")
-        .expect("create vector collection");
-    rt.execute_query("INSERT INTO v VECTOR (embedding, content) VALUES ([1, 0], 'near')")
-        .expect("insert integer-array vector");
-    rt.execute_query("INSERT INTO v VECTOR (embedding, content) VALUES ([0, 1], 'far')")
-        .expect("insert integer-array vector");
+    rt.exec("CREATE VECTOR v DIM 2 METRIC cosine");
+    rt.exec("INSERT INTO v VECTOR (embedding, content) VALUES ([1, 0], 'near')");
+    rt.exec("INSERT INTO v VECTOR (embedding, content) VALUES ([0, 1], 'far')");
 
-    let result = rt
-        .execute_query("VECTOR SEARCH v SIMILAR TO [1, 0] LIMIT 1")
-        .expect("vector search");
+    let result = rt.exec("VECTOR SEARCH v SIMILAR TO [1, 0] LIMIT 1");
 
     let content = result.result.records[0]
         .get("content")

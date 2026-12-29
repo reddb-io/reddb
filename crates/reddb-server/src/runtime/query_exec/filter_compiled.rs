@@ -1641,29 +1641,17 @@ mod tests {
 
             let (r1, r5): (u64, u64) = {
                 let runtime = RedDBRuntime::with_options(opts.clone()).expect("open");
-                runtime
-                    .execute_query("CREATE TIMESERIES ticks")
-                    .expect("create timeseries");
+                runtime.exec("CREATE TIMESERIES ticks");
                 if indexed {
-                    runtime
-                        .execute_query("CREATE INDEX idx_ticks_id ON ticks (id)")
-                        .expect("create idx id");
-                    runtime
-                        .execute_query("CREATE INDEX idx_ticks_region ON ticks (region)")
-                        .expect("create idx region");
-                    runtime
-                        .execute_query("CREATE INDEX idx_ticks_units ON ticks (units)")
-                        .expect("create idx units");
+                    runtime.exec("CREATE INDEX idx_ticks_id ON ticks (id)");
+                    runtime.exec("CREATE INDEX idx_ticks_region ON ticks (region)");
+                    runtime.exec("CREATE INDEX idx_ticks_units ON ticks (units)");
                 }
-                runtime
-                    .execute_query(
-                        "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                runtime.exec(
+                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                          VALUES ('cpu', 1.0, 1700000000000000000, 900001, 'a', 40)",
-                    )
-                    .expect("insert row 1");
-                let r1_res = runtime
-                    .execute_query("SELECT rid FROM ticks")
-                    .expect("select r1");
+                );
+                let r1_res = runtime.exec("SELECT rid FROM ticks");
                 let Some(Value::UnsignedInteger(r1)) = r1_res.result.records[0].get("rid").cloned()
                 else {
                     panic!(
@@ -1671,39 +1659,27 @@ mod tests {
                         r1_res.result.records[0].get("rid")
                     );
                 };
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                runtime.exec(&format!(
+                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                          VALUES ('cpu', 2.0, 1700000000000000001, {r1}, 'b', 41)"
-                    ))
-                    .expect("insert row 2");
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                ));
+                runtime.exec(&format!(
+                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                          VALUES ('cpu', 3.0, 1700000000000000002, {r1}, 'c', 42)"
-                    ))
-                    .expect("insert row 3");
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                ));
+                runtime.exec(&format!(
+                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                          VALUES ('cpu', 4.0, 1700000000000000003, '{r1}', 'd', 43)"
-                    ))
-                    .expect("insert row 4");
-                runtime
-                    .execute_query(
-                        "INSERT INTO ticks (metric, value, timestamp, region, units) \
+                ));
+                runtime.exec(
+                    "INSERT INTO ticks (metric, value, timestamp, region, units) \
                          VALUES ('cpu', 5.0, 1700000000000000004, 'e', 44)",
-                    )
-                    .expect("insert row 5");
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                );
+                runtime.exec(&format!(
+                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                          VALUES ('cpu', 6.0, 1700000000000000005, 'tick-{r1}', 'f', 45)"
-                    ))
-                    .expect("insert row 6");
-                let r5_res = runtime
-                    .execute_query("SELECT rid FROM ticks WHERE region = 'e'")
-                    .expect("select r5");
+                ));
+                let r5_res = runtime.exec("SELECT rid FROM ticks WHERE region = 'e'");
                 assert_eq!(
                     r5_res.result.records.len(),
                     1,
@@ -1716,10 +1692,9 @@ mod tests {
 
                 let assert_selects = |rt: &RedDBRuntime, phase: &str| {
                     let by_r1 = rt
-                        .execute_query(&format!(
+                        .exec(&format!(
                             "SELECT rid, id, region, units FROM ticks WHERE id = {r1} ORDER BY region ASC"
-                        ))
-                        .expect("where id = R1");
+                        ));
                     let recs = &by_r1.result.records;
                     assert!(
                         recs.len() == 2 || recs.len() == 3,
@@ -1737,9 +1712,8 @@ mod tests {
                         assert_ne!(rec.get("region"), Some(&Value::text("e")));
                         assert_ne!(rec.get("region"), Some(&Value::text("f")));
                     }
-                    let by_900001 = rt
-                        .execute_query("SELECT rid, id, region, units FROM ticks WHERE id = 900001")
-                        .expect("where id = 900001");
+                    let by_900001 =
+                        rt.exec("SELECT rid, id, region, units FROM ticks WHERE id = 900001");
                     assert_eq!(
                         by_900001.result.records.len(),
                         1,
@@ -1753,21 +1727,17 @@ mod tests {
                         by_900001.result.records[0].get("region"),
                         Some(&Value::text("a"))
                     );
-                    let by_str = rt
-                        .execute_query(&format!(
-                            "SELECT rid, id, region, units FROM ticks WHERE id = 'tick-{r1}'"
-                        ))
-                        .expect("where id = str");
+                    let by_str = rt.exec(&format!(
+                        "SELECT rid, id, region, units FROM ticks WHERE id = 'tick-{r1}'"
+                    ));
                     assert_eq!(by_str.result.records.len(), 1, "indexed={indexed} {phase}");
                     assert_eq!(
                         by_str.result.records[0].get("region"),
                         Some(&Value::text("f"))
                     );
-                    let by_num_str = rt
-                        .execute_query(&format!(
-                            "SELECT rid, id, region FROM ticks WHERE id = '{r1}'"
-                        ))
-                        .expect("where id = numeric str");
+                    let by_num_str = rt.exec(&format!(
+                        "SELECT rid, id, region FROM ticks WHERE id = '{r1}'"
+                    ));
                     assert!(
                         by_num_str
                             .result
@@ -1784,19 +1754,15 @@ mod tests {
                             .all(|rec| rec.get("rid") != Some(&Value::UnsignedInteger(r1))),
                         "indexed={indexed} {phase}: WHERE id='{r1}' must never match physical rid={r1}"
                     );
-                    let by_r5 = rt
-                        .execute_query(&format!(
-                            "SELECT rid, id, region FROM ticks WHERE id = {r5}"
-                        ))
-                        .expect("where id = R5");
+                    let by_r5 = rt.exec(&format!(
+                        "SELECT rid, id, region FROM ticks WHERE id = {r5}"
+                    ));
                     assert!(
                         by_r5.result.records.is_empty(),
                         "indexed={indexed} {phase}: absent id must not alias rid={r5}: {:?}",
                         by_r5.result.records
                     );
-                    let by_region = rt
-                        .execute_query("SELECT id, units FROM ticks WHERE region = 'b'")
-                        .expect("where region = b");
+                    let by_region = rt.exec("SELECT id, units FROM ticks WHERE region = 'b'");
                     assert_eq!(
                         by_region.result.records.len(),
                         1,
@@ -1810,9 +1776,7 @@ mod tests {
                         by_region.result.records[0].get("units"),
                         Some(&Value::Integer(41))
                     );
-                    let by_units = rt
-                        .execute_query("SELECT id, region FROM ticks WHERE units = 41")
-                        .expect("where units = 41");
+                    let by_units = rt.exec("SELECT id, region FROM ticks WHERE units = 41");
                     assert_eq!(
                         by_units.result.records.len(),
                         1,
@@ -1826,11 +1790,9 @@ mod tests {
                         by_units.result.records[0].get("region"),
                         Some(&Value::text("b"))
                     );
-                    let by_rid = rt
-                        .execute_query(&format!(
-                            "SELECT rid, id, region, units FROM ticks WHERE rid = {r1}"
-                        ))
-                        .expect("where rid = R1");
+                    let by_rid = rt.exec(&format!(
+                        "SELECT rid, id, region, units FROM ticks WHERE rid = {r1}"
+                    ));
                     assert_eq!(
                         by_rid.result.records.len(),
                         1,
@@ -1861,11 +1823,9 @@ mod tests {
             };
             {
                 let reopened = RedDBRuntime::with_options(opts.clone()).expect("reopen 1");
-                let post_reopen_id = reopened
-                    .execute_query(&format!(
-                        "SELECT rid, id, region FROM ticks WHERE id = {r1} ORDER BY region ASC"
-                    ))
-                    .expect("where id after reopen");
+                let post_reopen_id = reopened.exec(&format!(
+                    "SELECT rid, id, region FROM ticks WHERE id = {r1} ORDER BY region ASC"
+                ));
                 assert!(
                     post_reopen_id.result.records.len() == 2
                         || post_reopen_id.result.records.len() == 3,
@@ -1877,19 +1837,15 @@ mod tests {
                     .records
                     .iter()
                     .all(|rec| rec.get("rid") != Some(&Value::UnsignedInteger(r1))));
-                let post_reopen_region = reopened
-                    .execute_query("SELECT id, units FROM ticks WHERE region = 'b'")
-                    .expect("where region after reopen");
+                let post_reopen_region =
+                    reopened.exec("SELECT id, units FROM ticks WHERE region = 'b'");
                 assert_eq!(post_reopen_region.result.records.len(), 1);
-                let post_reopen_units = reopened
-                    .execute_query("SELECT id, region FROM ticks WHERE units = 41")
-                    .expect("where units after reopen");
+                let post_reopen_units =
+                    reopened.exec("SELECT id, region FROM ticks WHERE units = 41");
                 assert_eq!(post_reopen_units.result.records.len(), 1);
-                let by_rid = reopened
-                    .execute_query(&format!(
-                        "SELECT rid, id, region, units FROM ticks WHERE rid = {r1}"
-                    ))
-                    .expect("where rid after reopen");
+                let by_rid = reopened.exec(&format!(
+                    "SELECT rid, id, region, units FROM ticks WHERE rid = {r1}"
+                ));
                 assert_eq!(by_rid.result.records.len(), 1);
                 assert_eq!(
                     by_rid.result.records[0].get("id"),
@@ -1900,14 +1856,10 @@ mod tests {
                     Some(&Value::text("a"))
                 );
 
-                reopened
-                    .execute_query("ALTER TABLE ticks SET APPEND_ONLY = false")
-                    .expect("disable append_only");
-                let deleted = reopened
-                    .execute_query(&format!(
-                        "DELETE FROM ticks WHERE id = {r1} RETURNING rid, id, region"
-                    ))
-                    .expect("delete where id = R1");
+                reopened.exec("ALTER TABLE ticks SET APPEND_ONLY = false");
+                let deleted = reopened.exec(&format!(
+                    "DELETE FROM ticks WHERE id = {r1} RETURNING rid, id, region"
+                ));
                 assert!(
                     deleted.result.records.len() == 2 || deleted.result.records.len() == 3,
                     "indexed={indexed}: DELETE WHERE id={r1} deleted {:?}",
@@ -1932,9 +1884,8 @@ mod tests {
                     .iter()
                     .any(|rec| rec.get("region") == Some(&Value::text("c"))));
 
-                let remaining = reopened
-                    .execute_query("SELECT rid, id, region FROM ticks ORDER BY region ASC")
-                    .expect("remaining after delete");
+                let remaining =
+                    reopened.exec("SELECT rid, id, region FROM ticks ORDER BY region ASC");
                 assert!(
                     remaining
                         .result
@@ -1970,9 +1921,8 @@ mod tests {
                 reopened.checkpoint().expect("checkpoint after delete");
             }
             let reopened2 = RedDBRuntime::with_options(opts).expect("reopen 2");
-            let remaining2 = reopened2
-                .execute_query("SELECT rid, id, region FROM ticks ORDER BY region ASC")
-                .expect("remaining after reopen 2");
+            let remaining2 =
+                reopened2.exec("SELECT rid, id, region FROM ticks ORDER BY region ASC");
             assert_eq!(
                 remaining2.result.records[0].get("rid"),
                 Some(&Value::UnsignedInteger(r1))

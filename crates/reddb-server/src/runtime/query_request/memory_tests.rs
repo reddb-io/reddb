@@ -6,9 +6,7 @@ fn fixture() -> (RedDBRuntime, PreparedRegistry, Vec<u8>) {
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(1024 * 1024))
             .expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE owned_results (payload BLOB)")
-        .expect("table");
+    runtime.exec("CREATE TABLE owned_results (payload BLOB)");
     let payload = vec![0x71; 64 * 1024];
     runtime
         .execute_query_with_params(

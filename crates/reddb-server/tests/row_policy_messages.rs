@@ -4,7 +4,7 @@ use reddb_server::runtime::mvcc::{
     set_current_auth_principal, set_current_connection_id, set_current_tenant,
 };
 use reddb_server::runtime::RuntimeQueryResult;
-use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
+use reddb_server::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
 const TENANCY: &[&str] = &["ALTER TABLE jobs ENABLE TENANCY ON (payload.org)"];
@@ -19,7 +19,7 @@ const REMOVE_OWN: &[&str] = &[
 ];
 
 fn jobs(options: &str, protection: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(
         &runtime,
         &[
@@ -592,7 +592,7 @@ fn edges_seen(runtime: &RedDBRuntime) -> usize {
 #[test]
 fn an_edge_of_a_new_node_must_satisfy_the_policy() {
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         root(&runtime, &["CREATE GRAPH net"]);
         if versioned {
             root(&runtime, &["ALTER TABLE net SET VERSIONED = true"]);
@@ -622,7 +622,7 @@ fn an_edge_of_a_new_node_must_satisfy_the_policy() {
 #[test]
 fn an_edge_of_a_new_node_belongs_to_its_tenant() {
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         root(
             &runtime,
             &[
@@ -654,7 +654,7 @@ fn an_edge_of_a_new_node_belongs_to_its_tenant() {
 fn an_edge_of_a_new_node_gets_only_the_tenant_of_a_nested_property() {
     use reddb_server::storage::EntityData;
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         root(
             &runtime,
             &[
@@ -696,7 +696,7 @@ fn an_edge_of_a_new_node_gets_only_the_tenant_of_a_nested_property() {
 #[test]
 fn a_new_node_with_edges_cannot_name_another_tenant() {
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         root(
             &runtime,
             &[
@@ -720,7 +720,7 @@ fn a_new_node_with_edges_cannot_name_another_tenant() {
 
 #[test]
 fn a_node_without_policies_keeps_its_edges() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(&runtime, &["CREATE GRAPH net"]);
     let first = node_with_edges(&runtime, "a", None, &[]).expect("node");
     let second = node_with_edges(&runtime, "b", None, &[first]).expect("node");
@@ -738,7 +738,7 @@ fn a_graph_insert_must_satisfy_the_policy() {
             "ALTER TABLE net ENABLE ROW LEVEL SECURITY",
         ],
     ] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         root(&runtime, &["CREATE GRAPH net"]);
         root(&runtime, protection);
         let nodes = "INSERT INTO net NODE (label, node_type, org) VALUES";

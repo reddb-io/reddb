@@ -1,22 +1,15 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
 use std::sync::{Arc, Barrier};
 
 fn seed(runtime: &RedDBRuntime) {
-    runtime
-        .execute_query("INSERT INTO unique_probe (id,body) VALUES (1,'existing')")
-        .expect("seed implicit collection");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX unique_probe_key ON unique_probe (id) USING HASH")
-        .expect("create standalone index");
+    runtime.exec("INSERT INTO unique_probe (id,body) VALUES (1,'existing')");
+    runtime.exec("CREATE UNIQUE INDEX unique_probe_key ON unique_probe (id) USING HASH");
 }
 
 fn assert_original_row(runtime: &RedDBRuntime) {
-    let rows = runtime
-        .execute_query("SELECT * FROM unique_probe")
-        .expect("read complete collection")
-        .result
-        .records;
+    let rows = runtime.exec("SELECT * FROM unique_probe").result.records;
     assert_eq!(rows.len(), 1, "failed/skipped writes must leave no rows");
     assert_eq!(
         rows[0].get("body"),
@@ -31,7 +24,7 @@ fn standalone_unique_rejects_before_installing_any_batch_row() {
         "INSERT INTO unique_probe (id,body) VALUES (2,'new'),(1,'rejected')",
         "INSERT INTO unique_probe (id,body) VALUES (2,'new'),(2,'duplicate')",
     ] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         seed(&runtime);
         assert!(runtime.execute_query(insert).is_err(), "reject {insert}");
         assert_original_row(&runtime);
@@ -41,22 +34,20 @@ fn standalone_unique_rejects_before_installing_any_batch_row() {
 #[test]
 fn standalone_unique_do_nothing_checks_existing_and_proposed_rows() {
     for target in ["", "(id)"] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         seed(&runtime);
         let skipped = runtime
-            .execute_query(&format!(
+            .exec(&format!(
                 "INSERT INTO unique_probe (id,body) VALUES (1,'skipped') ON CONFLICT {target} DO NOTHING"
-            ))
-            .expect("standalone conflict is skipped successfully");
+            ));
         assert_eq!(skipped.affected_rows, 0);
         assert_original_row(&runtime);
-        let inserted = runtime.execute_query(&format!(
+        let inserted = runtime.exec(&format!(
             "INSERT INTO unique_probe (id,body) VALUES (1,'skipped'),(2,'first'),(2,'second') ON CONFLICT {target} DO NOTHING"
-        )).expect("deduplicate before batch installation");
+        ));
         assert_eq!(inserted.affected_rows, 1);
         let rows = runtime
-            .execute_query("SELECT * FROM unique_probe WHERE id=2")
-            .expect("read new indexed key")
+            .exec("SELECT * FROM unique_probe WHERE id=2")
             .result
             .records;
         assert_eq!(rows.len(), 1);
@@ -84,10 +75,7 @@ fn standalone_unique_failed_insert_survives_reopen() {
     assert_original_row(&runtime);
     assert_eq!(
         runtime
-            .execute_query(
-                "INSERT INTO unique_probe (id,body) VALUES (1,'skipped') ON CONFLICT DO NOTHING"
-            )
-            .expect("index still enforces conflict after reopen")
+            .exec("INSERT INTO unique_probe (id,body) VALUES (1,'skipped') ON CONFLICT DO NOTHING")
             .affected_rows,
         0
     );
@@ -96,7 +84,7 @@ fn standalone_unique_failed_insert_survives_reopen() {
 
 #[test]
 fn standalone_unique_serializes_plain_and_conflict_inserts() {
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
     seed(&runtime);
     for key in 2..18 {
         let barrier = Arc::new(Barrier::new(2));
@@ -130,15 +118,13 @@ fn standalone_unique_serializes_plain_and_conflict_inserts() {
             1
         );
         let rows = runtime
-            .execute_query(&format!("SELECT * FROM unique_probe WHERE id={key}"))
-            .expect("indexed readback")
+            .exec(&format!("SELECT * FROM unique_probe WHERE id={key}"))
             .result
             .records;
         assert_eq!(rows.len(), 1);
         assert_eq!(
             runtime
-                .execute_query("SELECT * FROM unique_probe")
-                .expect("full readback")
+                .exec("SELECT * FROM unique_probe")
                 .result
                 .records
                 .len(),
@@ -149,22 +135,13 @@ fn standalone_unique_serializes_plain_and_conflict_inserts() {
 
 #[test]
 fn standalone_unique_target_coexists_with_table_constraints() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, email TEXT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO accounts (id,email) VALUES (1,'one')")
-        .expect("seed");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX account_email ON accounts (email) USING HASH")
-        .expect("index");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    runtime.exec("CREATE TABLE accounts (id INT PRIMARY KEY, email TEXT)");
+    runtime.exec("INSERT INTO accounts (id,email) VALUES (1,'one')");
+    runtime.exec("CREATE UNIQUE INDEX account_email ON accounts (email) USING HASH");
     assert_eq!(
         runtime
-            .execute_query(
-                "INSERT INTO accounts (id,email) VALUES (2,'one') ON CONFLICT (email) DO NOTHING"
-            )
-            .expect("standalone target")
+            .exec("INSERT INTO accounts (id,email) VALUES (2,'one') ON CONFLICT (email) DO NOTHING")
             .affected_rows,
         0
     );
@@ -173,15 +150,9 @@ fn standalone_unique_target_coexists_with_table_constraints() {
             "INSERT INTO accounts (id,email) VALUES (1,'two') ON CONFLICT (email) DO NOTHING"
         )
         .is_err());
-    assert_eq!(runtime.execute_query("INSERT INTO accounts (id,email) VALUES (2,'two'),(3,'two') ON CONFLICT (email) DO NOTHING")
-        .expect("standalone batch target").affected_rows, 1);
+    assert_eq!(runtime.exec("INSERT INTO accounts (id,email) VALUES (2,'two'),(3,'two') ON CONFLICT (email) DO NOTHING").affected_rows, 1);
     assert_eq!(
-        runtime
-            .execute_query("SELECT * FROM accounts")
-            .expect("readback")
-            .result
-            .records
-            .len(),
+        runtime.exec("SELECT * FROM accounts").result.records.len(),
         2
     );
 }
@@ -189,7 +160,7 @@ fn standalone_unique_target_coexists_with_table_constraints() {
 #[test]
 fn standalone_unique_columnar_admission_rejects_before_bulk_install() {
     use reddb::application::RuntimeEntityPort;
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     seed(&runtime);
     let columns = Arc::new(vec!["id".to_string(), "body".to_string()]);
     let rows = vec![
@@ -210,7 +181,7 @@ fn standalone_unique_columnar_admission_rejects_before_bulk_install() {
 
 #[test]
 fn standalone_unique_admission_uses_physical_key_encoding() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     seed(&runtime);
     assert_eq!(
         runtime
@@ -223,22 +194,18 @@ fn standalone_unique_admission_uses_physical_key_encoding() {
         0
     );
     assert_original_row(&runtime);
-    runtime
-        .execute_query("INSERT INTO unique_probe (id,body) VALUES (NULL,'null')")
-        .expect("first null key");
+    runtime.exec("INSERT INTO unique_probe (id,body) VALUES (NULL,'null')");
     assert_eq!(
         runtime
-            .execute_query(
+            .exec(
                 "INSERT INTO unique_probe (id,body) VALUES (NULL,'second') ON CONFLICT DO NOTHING"
             )
-            .expect("a NULL key is not a duplicate")
             .affected_rows,
         1
     );
     assert_eq!(
         runtime
-            .execute_query("SELECT * FROM unique_probe")
-            .expect("readback")
+            .exec("SELECT * FROM unique_probe")
             .result
             .records
             .len(),
@@ -249,19 +216,14 @@ fn standalone_unique_admission_uses_physical_key_encoding() {
 #[test]
 fn standalone_unique_reclaims_aborted_index_entries() {
     set_current_connection_id(2_292_010);
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     seed(&runtime);
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query("INSERT INTO unique_probe (id,body) VALUES (2,'aborted')")
-        .expect("transaction write");
-    runtime.execute_query("ROLLBACK").expect("rollback");
-    runtime
-        .execute_query("INSERT INTO unique_probe (id,body) VALUES (2,'replacement')")
-        .expect("aborted key released");
+    runtime.exec("BEGIN");
+    runtime.exec("INSERT INTO unique_probe (id,body) VALUES (2,'aborted')");
+    runtime.exec("ROLLBACK");
+    runtime.exec("INSERT INTO unique_probe (id,body) VALUES (2,'replacement')");
     let rows = runtime
-        .execute_query("SELECT * FROM unique_probe WHERE id=2")
-        .expect("replacement lookup")
+        .exec("SELECT * FROM unique_probe WHERE id=2")
         .result
         .records;
     assert_eq!(rows.len(), 1);
@@ -274,13 +236,11 @@ fn standalone_unique_reclaims_aborted_index_entries() {
 
 #[test]
 fn standalone_unique_rejects_another_active_writer_without_partial_install() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     seed(&runtime);
     set_current_connection_id(2_292_020);
-    runtime.execute_query("BEGIN").expect("begin writer");
-    runtime
-        .execute_query("INSERT INTO unique_probe (id,body) VALUES (2,'pending')")
-        .expect("pending row");
+    runtime.exec("BEGIN");
+    runtime.exec("INSERT INTO unique_probe (id,body) VALUES (2,'pending')");
     set_current_connection_id(2_292_021);
     let error = runtime
         .execute_query(
@@ -289,28 +249,19 @@ fn standalone_unique_rejects_another_active_writer_without_partial_install() {
         .expect_err("active writer reserves its key");
     assert!(error.to_string().contains("serialization conflict"));
     set_current_connection_id(2_292_020);
-    runtime
-        .execute_query("ROLLBACK")
-        .expect("release pending row");
+    runtime.exec("ROLLBACK");
     set_current_connection_id(2_292_021);
     assert_original_row(&runtime);
-    runtime
-        .execute_query("INSERT INTO unique_probe (id,body) VALUES (2,'replacement')")
-        .expect("key is reusable");
+    runtime.exec("INSERT INTO unique_probe (id,body) VALUES (2,'replacement')");
     clear_current_connection_id();
 }
 
 #[test]
 fn standalone_unique_do_update_targets_existing_row() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     seed(&runtime);
-    assert_eq!(runtime.execute_query("INSERT INTO unique_probe (id,body) VALUES (1,'updated') ON CONFLICT (id) DO UPDATE SET body=EXCLUDED.body")
-        .expect("resolve standalone conflict to existing row").affected_rows, 1);
-    let rows = runtime
-        .execute_query("SELECT * FROM unique_probe")
-        .expect("readback")
-        .result
-        .records;
+    assert_eq!(runtime.exec("INSERT INTO unique_probe (id,body) VALUES (1,'updated') ON CONFLICT (id) DO UPDATE SET body=EXCLUDED.body").affected_rows, 1);
+    let rows = runtime.exec("SELECT * FROM unique_probe").result.records;
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].get("body"),
@@ -319,37 +270,24 @@ fn standalone_unique_do_update_targets_existing_row() {
 }
 
 fn composite_runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    runtime
-        .execute_query("INSERT INTO pairs (a,b) VALUES ('x','1')")
-        .expect("seed implicit collection");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX pairs_ab ON pairs (a, b) USING HASH")
-        .expect("composite unique hash index");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    runtime.exec("INSERT INTO pairs (a,b) VALUES ('x','1')");
+    runtime.exec("CREATE UNIQUE INDEX pairs_ab ON pairs (a, b) USING HASH");
     runtime
 }
 
 #[test]
 fn composite_unique_hash_keys_on_every_column() {
     let runtime = composite_runtime();
-    runtime
-        .execute_query("INSERT INTO pairs (a,b) VALUES ('x','2')")
-        .expect("(x,2) differs from (x,1)");
-    runtime
-        .execute_query("INSERT INTO pairs (a,b) VALUES ('y','1')")
-        .expect("(y,1) differs from (x,1)");
+    runtime.exec("INSERT INTO pairs (a,b) VALUES ('x','2')");
+    runtime.exec("INSERT INTO pairs (a,b) VALUES ('y','1')");
     assert!(runtime
         .execute_query("INSERT INTO pairs (a,b) VALUES ('x','1')")
         .is_err());
     assert!(runtime
         .execute_query("INSERT INTO pairs (a,b) VALUES ('z','9'),('z','9')")
         .is_err());
-    let rows = runtime
-        .execute_query("SELECT * FROM pairs")
-        .expect("read")
-        .result
-        .records
-        .len();
+    let rows = runtime.exec("SELECT * FROM pairs").result.records.len();
     assert_eq!(rows, 3, "rejected writes must leave no rows");
 }
 
@@ -357,42 +295,28 @@ fn composite_unique_hash_keys_on_every_column() {
 fn composite_unique_hash_never_conflicts_on_null() {
     let runtime = composite_runtime();
     for _ in 0..2 {
-        runtime
-            .execute_query("INSERT INTO pairs (a,b) VALUES ('n', NULL)")
-            .expect("a NULL column never equals another NULL");
+        runtime.exec("INSERT INTO pairs (a,b) VALUES ('n', NULL)");
     }
 }
 
 #[test]
 fn composite_unique_hash_follows_updates_and_deletes() {
     let runtime = composite_runtime();
-    runtime
-        .execute_query("INSERT INTO pairs (a,b) VALUES ('x','2')")
-        .expect("(x,2)");
-    runtime
-        .execute_query("UPDATE pairs SET b = '3' WHERE a = 'x' AND b = '2'")
-        .expect("move (x,2) to (x,3)");
-    runtime
-        .execute_query("INSERT INTO pairs (a,b) VALUES ('x','2')")
-        .expect("the update released the old tuple");
+    runtime.exec("INSERT INTO pairs (a,b) VALUES ('x','2')");
+    runtime.exec("UPDATE pairs SET b = '3' WHERE a = 'x' AND b = '2'");
+    runtime.exec("INSERT INTO pairs (a,b) VALUES ('x','2')");
     assert!(runtime
         .execute_query("INSERT INTO pairs (a,b) VALUES ('x','3')")
         .is_err());
-    runtime
-        .execute_query("DELETE FROM pairs WHERE a = 'x' AND b = '3'")
-        .expect("delete (x,3)");
-    runtime
-        .execute_query("INSERT INTO pairs (a,b) VALUES ('x','3')")
-        .expect("the delete released the tuple");
+    runtime.exec("DELETE FROM pairs WHERE a = 'x' AND b = '3'");
+    runtime.exec("INSERT INTO pairs (a,b) VALUES ('x','3')");
 }
 
 #[test]
 fn creating_a_composite_unique_hash_index_checks_existing_tuples() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for row in ["('x','1')", "('x','2')", "('x','1')"] {
-        runtime
-            .execute_query(&format!("INSERT INTO pairs (a,b) VALUES {row}"))
-            .expect("seed");
+        runtime.exec(&format!("INSERT INTO pairs (a,b) VALUES {row}"));
     }
     assert!(
         runtime
@@ -400,13 +324,11 @@ fn creating_a_composite_unique_hash_index_checks_existing_tuples() {
             .is_err(),
         "(x,1) exists twice"
     );
-    let ok = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let ok = RedDBRuntime::in_memory().expect("runtime");
     for row in ["('x','1')", "('x','2')"] {
-        ok.execute_query(&format!("INSERT INTO pairs (a,b) VALUES {row}"))
-            .expect("seed");
+        ok.exec(&format!("INSERT INTO pairs (a,b) VALUES {row}"));
     }
-    ok.execute_query("CREATE UNIQUE INDEX pairs_ab ON pairs (a, b) USING HASH")
-        .expect("(x,1) and (x,2) are distinct tuples");
+    ok.exec("CREATE UNIQUE INDEX pairs_ab ON pairs (a, b) USING HASH");
 }
 
 const METHODS: [&str; 3] = ["", " USING BTREE", " USING HASH"];
@@ -421,13 +343,9 @@ fn count(runtime: &RedDBRuntime, sql: &str) -> usize {
 }
 
 fn unique_runtime(using: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    runtime
-        .execute_query("INSERT INTO uq (id,body) VALUES (1,'existing')")
-        .expect("seed implicit collection");
-    runtime
-        .execute_query(&format!("CREATE UNIQUE INDEX uq_id ON uq (id){using}"))
-        .expect("unique index");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    runtime.exec("INSERT INTO uq (id,body) VALUES (1,'existing')");
+    runtime.exec(&format!("CREATE UNIQUE INDEX uq_id ON uq (id){using}"));
     runtime
 }
 
@@ -446,13 +364,10 @@ fn unique_index_rejects_duplicate_inserts_for_every_method() {
             );
         }
         assert_eq!(count(&runtime, "SELECT * FROM uq"), 1, "[{using}]");
-        runtime
-            .execute_query("INSERT INTO uq (id,body) VALUES (2,'ok')")
-            .expect("a free key is still accepted");
+        runtime.exec("INSERT INTO uq (id,body) VALUES (2,'ok')");
         assert_eq!(
             runtime
-                .execute_query("INSERT INTO uq (id,body) VALUES (2,'skip') ON CONFLICT DO NOTHING")
-                .expect("do nothing")
+                .exec("INSERT INTO uq (id,body) VALUES (2,'skip') ON CONFLICT DO NOTHING")
                 .affected_rows,
             0,
             "[{using}]"
@@ -483,9 +398,7 @@ fn unique_index_treats_nulls_as_distinct_for_every_method() {
 fn unique_index_rejects_an_update_onto_an_existing_key() {
     for using in METHODS {
         let runtime = unique_runtime(using);
-        runtime
-            .execute_query("INSERT INTO uq (id,body) VALUES (2,'second')")
-            .expect("second row");
+        runtime.exec("INSERT INTO uq (id,body) VALUES (2,'second')");
         assert!(
             runtime
                 .execute_query("UPDATE uq SET id = 1 WHERE id = 2")
@@ -503,18 +416,10 @@ fn unique_index_rejects_an_update_onto_an_existing_key() {
             "[{using}]"
         );
         assert_eq!(count(&runtime, "SELECT * FROM uq"), 2, "[{using}]");
-        runtime
-            .execute_query("UPDATE uq SET body = 'changed' WHERE id = 2")
-            .expect("update a non-key column");
-        runtime
-            .execute_query("UPDATE uq SET id = 2 WHERE id = 2")
-            .expect("rewriting the own key is not a conflict");
-        runtime
-            .execute_query("UPDATE uq SET id = 5 WHERE id = 2")
-            .expect("move to a free key");
-        runtime
-            .execute_query("INSERT INTO uq (id,body) VALUES (2,'reuse')")
-            .expect("the update released key 2");
+        runtime.exec("UPDATE uq SET body = 'changed' WHERE id = 2");
+        runtime.exec("UPDATE uq SET id = 2 WHERE id = 2");
+        runtime.exec("UPDATE uq SET id = 5 WHERE id = 2");
+        runtime.exec("INSERT INTO uq (id,body) VALUES (2,'reuse')");
         assert!(
             runtime
                 .execute_query("INSERT INTO uq (id,body) VALUES (5,'dup')")
@@ -528,9 +433,7 @@ fn unique_index_rejects_an_update_onto_an_existing_key() {
 fn unique_index_rejects_a_statement_that_collides_with_itself() {
     for using in METHODS {
         let runtime = unique_runtime(using);
-        runtime
-            .execute_query("INSERT INTO uq (id,body) VALUES (2,'second')")
-            .expect("second row");
+        runtime.exec("INSERT INTO uq (id,body) VALUES (2,'second')");
         assert!(
             runtime.execute_query("UPDATE uq SET id = 9").is_err(),
             "[{using}] two rows cannot both become 9"
@@ -548,9 +451,7 @@ fn unique_index_rejects_a_statement_that_collides_with_itself() {
 fn unique_index_follows_deletes_for_every_method() {
     for using in METHODS {
         let runtime = unique_runtime(using);
-        runtime
-            .execute_query("DELETE FROM uq WHERE id = 1")
-            .expect("delete");
+        runtime.exec("DELETE FROM uq WHERE id = 1");
         runtime
             .execute_query("INSERT INTO uq (id,body) VALUES (1,'again')")
             .unwrap_or_else(|error| panic!("[{using}] the delete released the key: {error}"));
@@ -558,15 +459,11 @@ fn unique_index_follows_deletes_for_every_method() {
 }
 
 fn composite_unique_runtime(using: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    runtime
-        .execute_query("INSERT INTO pairs (a,b) VALUES ('x','1')")
-        .expect("seed implicit collection");
-    runtime
-        .execute_query(&format!(
-            "CREATE UNIQUE INDEX pairs_ab ON pairs (a, b){using}"
-        ))
-        .expect("composite unique index");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    runtime.exec("INSERT INTO pairs (a,b) VALUES ('x','1')");
+    runtime.exec(&format!(
+        "CREATE UNIQUE INDEX pairs_ab ON pairs (a, b){using}"
+    ));
     runtime
 }
 
@@ -605,18 +502,14 @@ fn composite_unique_index_keys_on_every_column_for_every_method() {
 fn composite_unique_index_follows_updates_and_deletes_for_every_method() {
     for using in ["", " USING BTREE", " USING HASH"] {
         let runtime = composite_unique_runtime(using);
-        runtime
-            .execute_query("INSERT INTO pairs (a,b) VALUES ('x','2')")
-            .expect("(x,2)");
+        runtime.exec("INSERT INTO pairs (a,b) VALUES ('x','2')");
         assert!(
             runtime
                 .execute_query("UPDATE pairs SET b = '1' WHERE a = 'x' AND b = '2'")
                 .is_err(),
             "[{using}] (x,1) is taken"
         );
-        runtime
-            .execute_query("UPDATE pairs SET b = '3' WHERE a = 'x' AND b = '2'")
-            .expect("move (x,2) to (x,3)");
+        runtime.exec("UPDATE pairs SET b = '3' WHERE a = 'x' AND b = '2'");
         runtime
             .execute_query("INSERT INTO pairs (a,b) VALUES ('x','2')")
             .unwrap_or_else(|error| panic!("[{using}] the update released (x,2): {error}"));
@@ -626,9 +519,7 @@ fn composite_unique_index_follows_updates_and_deletes_for_every_method() {
                 .is_err(),
             "[{using}] the update claimed (x,3)"
         );
-        runtime
-            .execute_query("DELETE FROM pairs WHERE a = 'x' AND b = '3'")
-            .expect("delete (x,3)");
+        runtime.exec("DELETE FROM pairs WHERE a = 'x' AND b = '3'");
         runtime
             .execute_query("INSERT INTO pairs (a,b) VALUES ('x','3')")
             .unwrap_or_else(|error| panic!("[{using}] the delete released (x,3): {error}"));
@@ -645,11 +536,9 @@ fn creating_a_unique_index_checks_existing_rows_for_every_method() {
         (" USING BTREE", "id, grp"),
         (" USING HASH", "id, grp"),
     ] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for row in ["(1,'g','a')", "(2,'g','b')", "(1,'g','c')"] {
-            runtime
-                .execute_query(&format!("INSERT INTO dups (id,grp,body) VALUES {row}"))
-                .expect("seed");
+            runtime.exec(&format!("INSERT INTO dups (id,grp,body) VALUES {row}"));
         }
         assert!(
             runtime
@@ -668,21 +557,13 @@ fn creating_a_unique_index_checks_existing_rows_for_every_method() {
 #[test]
 fn creating_a_unique_index_ignores_dead_row_versions_for_every_method() {
     for using in METHODS {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("INSERT INTO versions (id,body) VALUES (1,'v1')")
-            .expect("seed");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime.exec("INSERT INTO versions (id,body) VALUES (1,'v1')");
         for body in ["v2", "v3"] {
-            runtime
-                .execute_query(&format!("UPDATE versions SET body = '{body}' WHERE id = 1"))
-                .expect("update leaves a dead version behind");
+            runtime.exec(&format!("UPDATE versions SET body = '{body}' WHERE id = 1"));
         }
-        runtime
-            .execute_query("DELETE FROM versions WHERE id = 1")
-            .expect("delete");
-        runtime
-            .execute_query("INSERT INTO versions (id,body) VALUES (1,'live')")
-            .expect("a live row on the same key");
+        runtime.exec("DELETE FROM versions WHERE id = 1");
+        runtime.exec("INSERT INTO versions (id,body) VALUES (1,'live')");
         runtime
             .execute_query(&format!(
                 "CREATE UNIQUE INDEX versions_id ON versions (id){using}"
@@ -698,15 +579,11 @@ fn creating_a_unique_index_ignores_dead_row_versions_for_every_method() {
 fn unique_index_is_dropped_and_recreated_cleanly() {
     for using in METHODS {
         let runtime = unique_runtime(using);
-        runtime
-            .execute_query("DROP INDEX uq_id ON uq")
-            .expect("drop");
+        runtime.exec("DROP INDEX uq_id ON uq");
         runtime
             .execute_query("INSERT INTO uq (id,body) VALUES (1,'dup')")
             .unwrap_or_else(|error| panic!("[{using}] a dropped index enforces nothing: {error}"));
-        runtime
-            .execute_query("DELETE FROM uq WHERE body = 'dup'")
-            .expect("remove the duplicate again");
+        runtime.exec("DELETE FROM uq WHERE body = 'dup'");
         runtime
             .execute_query(&format!("CREATE UNIQUE INDEX uq_id ON uq (id){using}"))
             .unwrap_or_else(|error| panic!("[{using}] recreate under the same name: {error}"));
@@ -732,14 +609,10 @@ fn unique_index_survives_reopen_for_every_method() {
         {
             let runtime =
                 RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
-            runtime
-                .execute_query("INSERT INTO keep (id,grp,body) VALUES (1,'g','existing')")
-                .expect("seed");
-            runtime
-                .execute_query(&format!(
-                    "CREATE UNIQUE INDEX keep_key ON keep ({columns}){using}"
-                ))
-                .expect("index");
+            runtime.exec("INSERT INTO keep (id,grp,body) VALUES (1,'g','existing')");
+            runtime.exec(&format!(
+                "CREATE UNIQUE INDEX keep_key ON keep ({columns}){using}"
+            ));
         }
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
         assert!(
@@ -748,9 +621,7 @@ fn unique_index_survives_reopen_for_every_method() {
                 .is_err(),
             "[{using}] ({columns}) the rebuilt index still enforces"
         );
-        runtime
-            .execute_query("INSERT INTO keep (id,grp,body) VALUES (2,'g','new')")
-            .expect("a free key is accepted after reopen");
+        runtime.exec("INSERT INTO keep (id,grp,body) VALUES (2,'g','new')");
         assert_eq!(count(&runtime, "SELECT * FROM keep"), 2);
     }
 }
@@ -792,9 +663,7 @@ fn unique_btree_serializes_concurrent_inserts() {
 fn unique_index_rejects_self_referencing_updates_onto_an_existing_key() {
     for using in METHODS {
         let runtime = unique_runtime(using);
-        runtime
-            .execute_query("INSERT INTO uq (id,body) VALUES (2,'second')")
-            .expect("second row");
+        runtime.exec("INSERT INTO uq (id,body) VALUES (2,'second')");
         assert!(
             runtime
                 .execute_query("UPDATE uq SET id = id + 1 WHERE id = 1")
@@ -834,7 +703,7 @@ fn unique_index_rejects_a_patch_by_id_onto_an_existing_key() {
         CreateRowInput, PatchEntityInput, PatchEntityOperation, PatchEntityOperationType,
     };
     for using in METHODS {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let entity = reddb::EntityUseCases::new(&runtime);
         let mut ids = Vec::new();
         for key in [1, 2] {
@@ -852,11 +721,9 @@ fn unique_index_rejects_a_patch_by_id_onto_an_existing_key() {
                     .id,
             );
         }
-        runtime
-            .execute_query(&format!(
-                "CREATE UNIQUE INDEX patched_id ON patched (id){using}"
-            ))
-            .expect("unique index");
+        runtime.exec(&format!(
+            "CREATE UNIQUE INDEX patched_id ON patched (id){using}"
+        ));
         let set_id = |id, value| {
             entity.patch(PatchEntityInput {
                 collection: "patched".into(),

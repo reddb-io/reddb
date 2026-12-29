@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -105,11 +106,8 @@ fn sigkill_mid_batched_migration_resumes_without_double_apply() {
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path))
         .expect("reopen persistent");
 
-    rt.execute_query("APPLY MIGRATION mark_done")
-        .expect("re-apply");
-    let done = rt
-        .execute_query("SELECT * FROM work_items WHERE status = 'done'")
-        .expect("select done");
+    rt.exec("APPLY MIGRATION mark_done");
+    let done = rt.exec("SELECT * FROM work_items WHERE status = 'done'");
     assert_eq!(
         done.result.records.len(),
         200,
@@ -117,9 +115,7 @@ fn sigkill_mid_batched_migration_resumes_without_double_apply() {
         done.result.records.len()
     );
 
-    let pending = rt
-        .execute_query("SELECT * FROM work_items WHERE status = 'pending'")
-        .expect("select pending");
+    let pending = rt.exec("SELECT * FROM work_items WHERE status = 'pending'");
     assert_eq!(
         pending.result.records.len(),
         0,

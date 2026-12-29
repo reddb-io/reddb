@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::SearchContextInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -189,9 +190,7 @@ fn issue_557_retrieval_surfaces_vectors_bucket() {
 fn issue_557_deterministic_count_routes_to_sql_engine() {
     let rt = open_rt();
     seed_multi_model(&rt);
-    let result = rt
-        .execute_query("SELECT COUNT(*) AS count FROM incidents")
-        .expect("COUNT(*) must execute on the SQL engine");
+    let result = rt.exec("SELECT COUNT(*) AS count FROM incidents");
     assert_eq!(
         result.engine, "runtime-table",
         "deterministic aggregate must land on the runtime-table engine, got {:?}",
@@ -222,9 +221,7 @@ fn issue_557_deterministic_sum_routes_to_sql_engine() {
         "INSERT INTO orders (id, amount) VALUES ('A', 10), ('B', 25), ('C', 7)",
     );
 
-    let result = rt
-        .execute_query("SELECT SUM(amount) AS total FROM orders")
-        .expect("SUM must execute on the SQL engine");
+    let result = rt.exec("SELECT SUM(amount) AS total FROM orders");
     assert_eq!(
         result.engine, "runtime-table",
         "SUM must route to runtime-table, got {:?}",
@@ -248,9 +245,7 @@ fn issue_557_deterministic_sum_routes_to_sql_engine() {
 fn issue_557_engine_marker_distinguishes_sql_from_ai_paths() {
     let rt = open_rt();
     seed_multi_model(&rt);
-    let sql_result = rt
-        .execute_query("SELECT COUNT(*) AS count FROM incidents")
-        .expect("SQL count");
+    let sql_result = rt.exec("SELECT COUNT(*) AS count FROM incidents");
     assert_eq!(sql_result.engine, "runtime-table");
     let sql_record = sql_result
         .result

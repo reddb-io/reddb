@@ -1,3 +1,5 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::runtime::mvcc::{
     clear_current_auth_identity, clear_current_connection_id, set_current_auth_identity,
@@ -5,6 +7,7 @@ use reddb_server::runtime::mvcc::{
 };
 use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 const ROWS: usize = 12_000;
@@ -20,9 +23,7 @@ fn count(runtime: &RedDBRuntime, sql: &str) -> i64 {
 
 fn table() -> RedDBRuntime {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
-        .expect("table");
+    runtime.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
     runtime
 }
 
@@ -59,11 +60,9 @@ fn many_rows_of_expressions_and_long_lists() {
         .map(|row| format!("(CAST({row} AS INTEGER), 'n{row}')"))
         .collect::<Vec<_>>()
         .join(",");
-    let result = runtime
-        .execute_query(&format!(
-            "INSERT INTO t (id, name) VALUES {rows} RETURNING id"
-        ))
-        .expect("insert");
+    let result = runtime.exec(&format!(
+        "INSERT INTO t (id, name) VALUES {rows} RETURNING id"
+    ));
     assert_eq!(result.result.records.len(), ROWS);
 
     let every = |step: usize, item: &dyn Fn(usize) -> String| {
@@ -96,9 +95,7 @@ fn many_rows_of_expressions_and_long_lists() {
         ),
         (ROWS / 3) as i64
     );
-    runtime
-        .execute_query(&format!("UPDATE t SET name = 'x' WHERE id IN ({plain})"))
-        .expect("update");
+    runtime.exec(&format!("UPDATE t SET name = 'x' WHERE id IN ({plain})"));
     assert_eq!(
         count(&runtime, "SELECT COUNT(*) AS n FROM t WHERE name = 'x'"),
         ROWS as i64
@@ -128,7 +125,7 @@ fn many_plain_rows_in_a_transaction_and_from_a_signed_in_user() {
     };
     set_current_connection_id(71);
     for sql in ["BEGIN", &insert(0), "COMMIT"] {
-        runtime.execute_query(sql).expect("transaction");
+        runtime.exec(sql);
     }
     clear_current_connection_id();
     assert_eq!(count(&runtime, "SELECT COUNT(*) AS n FROM t"), ROWS as i64);
@@ -149,9 +146,7 @@ fn many_plain_rows_in_a_transaction_and_from_a_signed_in_user() {
 #[test]
 fn many_vectors_as_text() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
-    runtime
-        .execute_query("CREATE VECTOR v DIM 128 METRIC cosine")
-        .expect("collection");
+    runtime.exec("CREATE VECTOR v DIM 128 METRIC cosine");
     let rows = (0..300)
         .map(|row| {
             let numbers = (0..128)
@@ -162,11 +157,9 @@ fn many_vectors_as_text() {
         })
         .collect::<Vec<_>>()
         .join(",");
-    runtime
-        .execute_query(&format!(
-            "INSERT INTO v VECTOR (dense, content) VALUES {rows}"
-        ))
-        .expect("insert");
+    runtime.exec(&format!(
+        "INSERT INTO v VECTOR (dense, content) VALUES {rows}"
+    ));
     assert_eq!(count(&runtime, "SELECT COUNT(*) AS n FROM v"), 300);
 }
 

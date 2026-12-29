@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb::auth::policies::Policy;
@@ -7,7 +8,7 @@ use reddb::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_principal,
     set_current_tenant,
 };
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn cleanup_scope() {
@@ -37,7 +38,7 @@ fn evidence_export_policy(id: &str) -> Policy {
 #[test]
 fn evidence_export_filters_metadata_hashes_and_records_control_events() {
     cleanup_scope();
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open");
+    let rt = RedDBRuntime::in_memory().expect("runtime should open");
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user_in_tenant(Some("acme"), "ops", "ops-password", Role::Admin)
         .unwrap();
@@ -52,10 +53,8 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
 
     set_current_tenant("acme".to_string());
     set_current_auth_principal(UserId::scoped("acme", "ops"), Role::Admin);
-    rt.execute_query("CREATE TABLE export_docs (id INT)")
-        .expect("seed matching control event");
-    rt.execute_query("CREATE TABLE other_docs (id INT)")
-        .expect("seed non-matching control event");
+    rt.exec("CREATE TABLE export_docs (id INT)");
+    rt.exec("CREATE TABLE other_docs (id INT)");
 
     let export = rt
         .export_evidence(EvidenceExportRequest {
@@ -112,12 +111,10 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
         .expect_err("tenant-scoped export must not cross scopes");
     assert!(cross_scope.to_string().contains("outside active tenant"));
 
-    let exported = rt
-        .execute_query(
-            "SELECT kind, action, resource, outcome FROM red.control_events \
+    let exported = rt.exec(
+        "SELECT kind, action, resource, outcome FROM red.control_events \
              WHERE kind = 'evidence.export'",
-        )
-        .expect("export control event should be queryable");
+    );
     assert!(
         exported.result.records.iter().any(|row| {
             row.get("action") == Some(&Value::text("evidence_export"))
@@ -134,7 +131,7 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
 #[test]
 fn evidence_export_denial_is_policy_checked_and_recorded() {
     cleanup_scope();
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open");
+    let rt = RedDBRuntime::in_memory().expect("runtime should open");
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user_in_tenant(Some("acme"), "reader", "reader-password", Role::Read)
         .unwrap();
@@ -151,12 +148,10 @@ fn evidence_export_denial_is_policy_checked_and_recorded() {
         "{err}"
     );
 
-    let denied = rt
-        .execute_query(
-            "SELECT kind, action, resource, outcome FROM red.control_events \
+    let denied = rt.exec(
+        "SELECT kind, action, resource, outcome FROM red.control_events \
              WHERE kind = 'evidence.export'",
-        )
-        .expect("denied export control event should be queryable");
+    );
     assert!(
         denied.result.records.iter().any(|row| {
             row.get("action") == Some(&Value::text("evidence_export"))

@@ -1,11 +1,12 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::runtime::mvcc::{
     clear_current_connection_id, clear_current_tenant, set_current_connection_id,
     set_current_tenant,
 };
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 
 fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -28,7 +29,7 @@ fn policy_on_messages_of_queue_gates_consumers() {
 
     set_current_connection_id(701);
     set_current_tenant("acme".to_string());
-    let len = rt.execute_query("QUEUE LEN jobs").expect("QUEUE LEN acme");
+    let len = rt.exec("QUEUE LEN jobs");
     let len_value = len
         .result
         .records
@@ -41,9 +42,7 @@ fn policy_on_messages_of_queue_gates_consumers() {
         "acme should see 1 message (its own)"
     );
     set_current_tenant("globex".to_string());
-    let len = rt
-        .execute_query("QUEUE LEN jobs")
-        .expect("QUEUE LEN globex");
+    let len = rt.exec("QUEUE LEN jobs");
     let len_value = len
         .result
         .records
@@ -56,9 +55,7 @@ fn policy_on_messages_of_queue_gates_consumers() {
         "globex should see 1 message (its own)"
     );
     clear_current_tenant();
-    let len = rt
-        .execute_query("QUEUE LEN jobs")
-        .expect("QUEUE LEN unbound");
+    let len = rt.exec("QUEUE LEN jobs");
     let len_value = len
         .result
         .records

@@ -1323,7 +1323,7 @@ mod tests {
     }
 
     fn document_counters() -> RedDBRuntime {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
         exec(&rt, "CREATE DOCUMENT counters");
         exec(&rt, "CREATE INDEX counters_id ON counters USING HASH (id)");
         exec(
@@ -1602,7 +1602,7 @@ mod tests {
 
     #[test]
     fn b87_document_update_duplicate_user_id_updates_all_matches() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory");
+        let rt = RedDBRuntime::in_memory().expect("in-memory");
 
         for (coll, indexed) in [("dup_plain", false), ("dup_indexed", true)] {
             exec(&rt, &format!("CREATE DOCUMENT {coll}"));
@@ -1659,7 +1659,7 @@ mod tests {
 
     #[test]
     fn b87_document_update_rid_collision_never_confuses_user_id_with_physical_rid() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory");
+        let rt = RedDBRuntime::in_memory().expect("in-memory");
 
         for (coll, indexed) in [("col_plain", false), ("col_indexed", true)] {
             exec(&rt, &format!("CREATE DOCUMENT {coll}"));
@@ -1762,7 +1762,7 @@ mod tests {
 
     #[test]
     fn b87_system_identity_controls_for_idless_documents_delete_and_vectors() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory");
+        let rt = RedDBRuntime::in_memory().expect("in-memory");
         exec(&rt, "CREATE DOCUMENT idless_docs");
         exec(
             &rt,

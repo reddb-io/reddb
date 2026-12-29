@@ -150,9 +150,8 @@ mod tests {
     }
 
     fn visible_ids(runtime: &RedDBRuntime) -> Vec<String> {
-        let result = runtime
-            .execute_query("SELECT id FROM red.control_events WHERE kind = 'test.retention'")
-            .expect("read control events");
+        let result =
+            runtime.exec("SELECT id FROM red.control_events WHERE kind = 'test.retention'");
         let mut ids: Vec<String> = result
             .result
             .records
@@ -190,10 +189,7 @@ mod tests {
 
     fn retention_row(runtime: &RedDBRuntime) -> Option<Value> {
         let result = runtime
-            .execute_query(
-                "SELECT retention_duration FROM red.retention WHERE name = 'red.control_events'",
-            )
-            .expect("red.retention");
+            .exec("SELECT retention_duration FROM red.retention WHERE name = 'red.control_events'");
         result
             .result
             .records
@@ -232,10 +228,7 @@ mod tests {
         assert_eq!(physical_ids(&runtime), 1, "sweeper deletes the stale event");
         assert_eq!(visible_ids(&runtime), vec!["fresh".to_string()]);
         let swept = runtime
-            .execute_query(
-                "SELECT rows_swept_total FROM red.retention WHERE name = 'red.control_events'",
-            )
-            .expect("sweeper counters");
+            .exec("SELECT rows_swept_total FROM red.retention WHERE name = 'red.control_events'");
         assert_eq!(
             swept.result.records[0].get("rows_swept_total"),
             Some(&Value::UnsignedInteger(1))
@@ -244,10 +237,7 @@ mod tests {
 
     fn swept_total(runtime: &RedDBRuntime) -> Option<Value> {
         let swept = runtime
-            .execute_query(
-                "SELECT rows_swept_total FROM red.retention WHERE name = 'red.control_events'",
-            )
-            .expect("sweeper counters");
+            .exec("SELECT rows_swept_total FROM red.retention WHERE name = 'red.control_events'");
         swept.result.records[0].get("rows_swept_total").cloned()
     }
 
@@ -288,9 +278,7 @@ mod tests {
         runtime.sweep_retention_tick(1_000);
         assert!(!pass_in_progress(runtime), "the first pass has ended");
         assert_eq!(swept_total(runtime), Some(Value::UnsignedInteger(0)));
-        runtime
-            .execute_query("SET CONFIG control_events.retention = '48h'")
-            .expect("narrow the window");
+        runtime.exec("SET CONFIG control_events.retention = '48h'");
     }
 
     #[test]
@@ -385,9 +373,7 @@ mod tests {
             }
             insert_event(runtime, "fresh", 3_600);
         });
-        runtime
-            .execute_query("CHECKPOINT 'pin history'")
-            .expect("vcs commit");
+        runtime.exec("CHECKPOINT 'pin history'");
         runtime.sweep_retention_tick(1_000);
         assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
         let removed_logically = ledger_entities(&runtime);
@@ -446,9 +432,7 @@ mod tests {
         insert_event(&runtime, "three_days", 3 * 86_400);
         assert_eq!(visible_ids(&runtime).len(), 2);
 
-        runtime
-            .execute_query("SET CONFIG control_events.retention = '48h'")
-            .expect("set retention");
+        runtime.exec("SET CONFIG control_events.retention = '48h'");
         assert_eq!(
             retention_row(&runtime),
             Some(Value::UnsignedInteger(2 * DAY_MS))
@@ -468,9 +452,7 @@ mod tests {
     #[test]
     fn off_keeps_every_event() {
         let runtime = runtime();
-        runtime
-            .execute_query("SET CONFIG control_events.retention = 'off'")
-            .expect("disable retention");
+        runtime.exec("SET CONFIG control_events.retention = 'off'");
         assert_eq!(
             runtime.apply_control_events_retention().expect("policy"),
             None

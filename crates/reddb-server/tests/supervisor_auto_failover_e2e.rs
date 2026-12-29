@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
@@ -230,17 +233,13 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     primary.wait_for_quorum().await;
     primary
         .runtime
-        .execute_query("CREATE TABLE ha_orders (id INT, payload TEXT)")
-        .expect("create table");
+        .exec("CREATE TABLE ha_orders (id INT, payload TEXT)");
 
     let pre_failover_rows = 50i64;
     for i in 1..=pre_failover_rows {
-        primary
-            .runtime
-            .execute_query(&format!(
-                "INSERT INTO ha_orders (id, payload) VALUES ({i}, 'committed-{i}')"
-            ))
-            .expect("sync committed insert");
+        primary.runtime.exec(&format!(
+            "INSERT INTO ha_orders (id, payload) VALUES ({i}, 'committed-{i}')"
+        ));
     }
     wait_for_row_count(
         &replica.runtime,
@@ -273,8 +272,7 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     let election_ms = t_kill.elapsed().as_millis();
     replica
         .runtime
-        .execute_query("INSERT INTO ha_orders (id, payload) VALUES (51, 'post-failover-1')")
-        .expect("promoted primary must immediately accept writes");
+        .exec("INSERT INTO ha_orders (id, payload) VALUES (51, 'post-failover-1')");
     let first_write_ms = t_kill.elapsed().as_millis();
 
     println!(
@@ -287,8 +285,7 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     );
     let count_res = replica
         .runtime
-        .execute_query("SELECT COUNT(*) AS cnt FROM ha_orders")
-        .expect("count after failover");
+        .exec("SELECT COUNT(*) AS cnt FROM ha_orders");
     assert_eq!(
         count_res.result.records[0].get("cnt"),
         Some(&Value::Integer(pre_failover_rows + 1)),
@@ -395,14 +392,11 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
 
     n1.wait_for_quorum().await;
     n1.runtime
-        .execute_query("CREATE TABLE cluster_items (id INT, note TEXT)")
-        .expect("create table");
+        .exec("CREATE TABLE cluster_items (id INT, note TEXT)");
     for i in 1..=10 {
-        n1.runtime
-            .execute_query(&format!(
-                "INSERT INTO cluster_items (id, note) VALUES ({i}, 'before-{i}')"
-            ))
-            .expect("insert initial row");
+        n1.runtime.exec(&format!(
+            "INSERT INTO cluster_items (id, note) VALUES ({i}, 'before-{i}')"
+        ));
     }
     wait_for_row_count(&n2.runtime, "cluster_items", 10, Duration::from_secs(5)).await;
     wait_for_row_count(&n3.runtime, "cluster_items", 10, Duration::from_secs(5)).await;
@@ -431,12 +425,9 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
         new_primary.supervisor.node_id()
     );
     for i in 11..=20 {
-        new_primary
-            .runtime
-            .execute_query(&format!(
-                "INSERT INTO cluster_items (id, note) VALUES ({i}, 'after-{i}')"
-            ))
-            .expect("post-failover write on winner");
+        new_primary.runtime.exec(&format!(
+            "INSERT INTO cluster_items (id, note) VALUES ({i}, 'after-{i}')"
+        ));
     }
     assert_logged_in_current_timeline(&new_primary.runtime, 2).await;
     wait_for_row_count(
@@ -511,10 +502,7 @@ async fn partitioned_primary_self_fences_writes_after_lease_safety_margin() {
     )
     .await;
 
-    primary
-        .runtime
-        .execute_query("CREATE TABLE fence_test (id INT)")
-        .expect("initial write succeeds within initial lease window");
+    primary.runtime.exec("CREATE TABLE fence_test (id INT)");
     let fence_deadline = Instant::now() + FAILOVER_DEADLINE;
     while primary.supervisor.handle_status().lease_valid {
         assert!(
@@ -648,15 +636,11 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
     assert!(sig_reply.accepted);
     assert_eq!(sig_reply.received_count, 1);
     assert_eq!(node_b.supervisor.drain_received_signals().len(), 1);
-    node_a
-        .runtime
-        .execute_query("CREATE TABLE sw_items (id INT)")
-        .expect("create sw_items");
+    node_a.runtime.exec("CREATE TABLE sw_items (id INT)");
     for i in 1..=5 {
         node_a
             .runtime
-            .execute_query(&format!("INSERT INTO sw_items (id) VALUES ({i})"))
-            .expect("insert before switchover");
+            .exec(&format!("INSERT INTO sw_items (id) VALUES ({i})"));
     }
     wait_for_row_count(&node_b.runtime, "sw_items", 5, Duration::from_secs(5)).await;
 
@@ -683,10 +667,7 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
         matches!(node_b.runtime.replication_role(), ReplicationRole::Primary),
         "target replica must promote in-process"
     );
-    node_b
-        .runtime
-        .execute_query("INSERT INTO sw_items (id) VALUES (6)")
-        .expect("write on switched-over primary");
+    node_b.runtime.exec("INSERT INTO sw_items (id) VALUES (6)");
     wait_for_row_count(&node_a.runtime, "sw_items", 6, Duration::from_secs(5)).await;
 
     node_a.kill();

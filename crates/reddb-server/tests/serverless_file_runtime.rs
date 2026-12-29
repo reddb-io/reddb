@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -18,12 +21,8 @@ fn runtime_publishes_serverless_generation_with_complete_packs() {
 
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    runtime
-        .execute_query("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')")
-        .expect("insert row");
-    runtime
-        .execute_query("INSERT INTO serverless_other (id, name) VALUES (2, 'beta')")
-        .expect("insert other row");
+    runtime.exec("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')");
+    runtime.exec("INSERT INTO serverless_other (id, name) VALUES (2, 'beta')");
 
     let pointer = runtime
         .publish_serverless_generation()
@@ -105,8 +104,7 @@ fn runtime_publishes_serverless_generation_with_complete_packs() {
         .expect("hydrated runtime opens");
     assert_eq!(
         hydrated_runtime
-            .execute_query("SELECT id, name FROM serverless_items WHERE id = 1")
-            .expect("query hydrated collection")
+            .exec("SELECT id, name FROM serverless_items WHERE id = 1")
             .result
             .len(),
         1
@@ -145,9 +143,7 @@ fn runtime_serverless_publish_survives_pack_and_current_crash_points() {
         let (first_pointer, current_plan) = {
             let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path))
                 .expect("runtime boots");
-            runtime
-                .execute_query("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')")
-                .expect("insert row");
+            runtime.exec("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')");
             let first_pointer = runtime
                 .publish_serverless_generation()
                 .expect("publish first serverless generation")
@@ -224,16 +220,14 @@ fn runtime_serverless_publish_survives_pack_and_current_crash_points() {
             .expect("open hydrated collection");
         assert_eq!(
             recovered
-                .execute_query("SELECT id FROM serverless_items WHERE id = 1 AND name = 'alpha'")
-                .expect("query original row")
+                .exec("SELECT id FROM serverless_items WHERE id = 1 AND name = 'alpha'")
                 .result
                 .len(),
             1,
             "published row missing after crash at {point}"
         );
         let new_rows = recovered
-            .execute_query("SELECT id FROM serverless_items WHERE id = 99 AND name = 'crash'")
-            .expect("query next generation row")
+            .exec("SELECT id FROM serverless_items WHERE id = 99 AND name = 'crash'")
             .result
             .len();
         assert_eq!(
@@ -255,9 +249,7 @@ fn serverless_runtime_publish_crash_child() -> ExitCode {
         PathBuf::from(std::env::var(SERVERLESS_CRASH_DATA_PATH_ENV).expect("data path env"));
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    runtime
-        .execute_query("INSERT INTO serverless_items (id, name) VALUES (99, 'crash')")
-        .expect("insert crash row");
+    runtime.exec("INSERT INTO serverless_items (id, name) VALUES (99, 'crash')");
     let _ = runtime.publish_serverless_generation();
     ExitCode::from(1)
 }
@@ -269,12 +261,8 @@ fn runtime_hydrates_current_serverless_collection_from_verified_pointer() {
 
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    runtime
-        .execute_query("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')")
-        .expect("insert row");
-    runtime
-        .execute_query("INSERT INTO serverless_other (id, name) VALUES (2, 'beta')")
-        .expect("insert other row");
+    runtime.exec("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')");
+    runtime.exec("INSERT INTO serverless_other (id, name) VALUES (2, 'beta')");
     runtime
         .publish_serverless_generation()
         .expect("publish serverless generation")
@@ -377,8 +365,7 @@ fn runtime_hydrates_current_serverless_collection_from_verified_pointer() {
         .expect("hydrated runtime opens");
     assert_eq!(
         hydrated_runtime
-            .execute_query("SELECT id, name FROM serverless_items WHERE id = 1")
-            .expect("query hydrated collection")
+            .exec("SELECT id, name FROM serverless_items WHERE id = 1")
             .result
             .len(),
         1
@@ -419,9 +406,7 @@ fn runtime_rejects_corrupt_serverless_current_generation() {
 
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    runtime
-        .execute_query("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')")
-        .expect("insert row");
+    runtime.exec("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')");
     runtime
         .publish_serverless_generation()
         .expect("publish serverless generation")
@@ -465,9 +450,7 @@ fn native_use_cases_reject_corrupt_serverless_current_generation() {
 
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    runtime
-        .execute_query("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')")
-        .expect("insert row");
+    runtime.exec("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')");
     runtime
         .publish_serverless_generation()
         .expect("publish serverless generation")

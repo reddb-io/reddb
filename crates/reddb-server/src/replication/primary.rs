@@ -3322,14 +3322,10 @@ mod b55_deadlock_tests {
         });
 
         let started = Instant::now();
-        rt.execute_query("SET CONFIG durability.mode = 'strict'")
-            .expect("set strict");
-        rt.execute_query("CREATE KV IF NOT EXISTS bench_kv_strict")
-            .expect("create kv under strict + concurrent slot acks");
-        rt.execute_query("SET CONFIG durability.mode = 'async_window(1000)'")
-            .expect("set async_window");
-        rt.execute_query("CREATE KV IF NOT EXISTS bench_kv_async")
-            .expect("create kv under async_window + concurrent slot acks");
+        rt.exec("SET CONFIG durability.mode = 'strict'");
+        rt.exec("CREATE KV IF NOT EXISTS bench_kv_strict");
+        rt.exec("SET CONFIG durability.mode = 'async_window(1000)'");
+        rt.exec("CREATE KV IF NOT EXISTS bench_kv_async");
 
         stop.store(true, Ordering::Release);
         ack_worker.join().expect("join ack worker");

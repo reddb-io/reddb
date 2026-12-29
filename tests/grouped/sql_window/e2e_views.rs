@@ -1,7 +1,8 @@
-use reddb::{RedDBOptions, RedDBRuntime};
+use crate::runtime_ext::RuntimeTestExt;
+use reddb::RedDBRuntime;
 
 fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
@@ -57,8 +58,7 @@ fn view_body_filters_rows_via_select_from_view_impl() {
     assert!(
         rt.execute_query("SELECT * FROM active_users").is_err()
             || rt
-                .execute_query("SELECT * FROM active_users")
-                .unwrap()
+                .exec("SELECT * FROM active_users")
                 .result
                 .records
                 .is_empty()

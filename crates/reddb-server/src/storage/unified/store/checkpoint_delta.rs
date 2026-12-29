@@ -3638,16 +3638,14 @@ mod tests {
         let columns: Vec<_> = (0..indexes).map(|n| format!("c{n}")).collect();
         let marks: Vec<_> = (0..sparse).map(|n| format!("m{n}")).collect();
         let all_columns = [columns.as_slice(), marks.as_slice()].concat();
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "CREATE TABLE indexed (id INTEGER PRIMARY KEY, n INTEGER, {} TEXT)",
             all_columns.join(" TEXT, ")
-        ))
-        .unwrap();
+        ));
         for mark in &marks {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "CREATE INDEX with_{mark} ON indexed (c0, {mark}) USING HASH"
-            ))
-            .unwrap();
+            ));
         }
         let marked = |id: usize| id % 100 == 0;
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
@@ -3659,18 +3657,16 @@ mod tests {
                     format!("({id}, 0{texts}{})", mark.repeat(sparse))
                 })
                 .collect();
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO indexed (id, n, {}) VALUES {}",
                 all_columns.join(", "),
                 values.join(", ")
-            ))
-            .unwrap();
+            ));
         }
         for column in &columns {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "CREATE INDEX by_{column} ON indexed ({column}) USING BTREE"
-            ))
-            .unwrap();
+            ));
         }
         rt.checkpoint().unwrap();
         take_republished_collections();
@@ -3686,11 +3682,10 @@ mod tests {
         let mut pending = store.checkpoint_mutations("indexed", &manager);
         for start in (0..updates).step_by(100) {
             store.reset_delta_sample_clock_for_test();
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "UPDATE indexed SET n = n + 1 WHERE id >= {start} AND id < {}",
                 start + 100
-            ))
-            .unwrap();
+            ));
             let now = store.checkpoint_mutations("indexed", &manager);
             checkpoints += usize::from(now < pending);
             pending = now;
@@ -3702,7 +3697,7 @@ mod tests {
 
         let answers = |rt: &crate::RedDBRuntime| {
             let one = |sql: &str| {
-                let answer = rt.execute_query(sql).unwrap();
+                let answer = rt.exec(sql);
                 assert_eq!(answer.result.records.len(), 1, "{sql}");
                 answer.result.records[0].get("n").unwrap().display_string()
             };
@@ -4192,7 +4187,7 @@ mod tests {
                 let body = b114b2_incompressible_body(id);
                 sql.push_str(&format!("({id}, '{body}')"));
             }
-            rt.execute_query(&sql).expect("insert blobs");
+            rt.exec(&sql);
         }
     }
 
@@ -4216,8 +4211,7 @@ mod tests {
 
         {
             let rt = b114b2_open_runtime(&path);
-            rt.execute_query("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)")
-                .expect("create table");
+            rt.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)");
             b114b2_insert_blobs(&rt, 1..41);
             rt.checkpoint().expect("seed checkpoint");
             b114b2_insert_blobs(&rt, 41..641);
@@ -4251,18 +4245,13 @@ mod tests {
         }
         {
             let rt = b114b2_open_runtime(&path);
-            let cnt = rt
-                .execute_query("SELECT COUNT(*) AS c FROM blobs")
-                .expect("count")
-                .result
-                .records[0]
+            let cnt = rt.exec("SELECT COUNT(*) AS c FROM blobs").result.records[0]
                 .get("c")
                 .cloned();
             assert_eq!(cnt, Some(Value::Integer(640)));
             for id in [1u64, 40, 41, 320, 640] {
                 let body = rt
-                    .execute_query(&format!("SELECT body FROM blobs WHERE id = {id}"))
-                    .expect("point select")
+                    .exec(&format!("SELECT body FROM blobs WHERE id = {id}"))
                     .result
                     .records[0]
                     .get("body")
@@ -4281,8 +4270,7 @@ mod tests {
 
         {
             let rt = b114b2_open_runtime(&path);
-            rt.execute_query("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)")
-                .expect("create table");
+            rt.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)");
             b114b2_insert_blobs(&rt, 1..41);
             rt.checkpoint().expect("seed checkpoint");
             b114b2_insert_blobs(&rt, 41..641);
@@ -4299,10 +4287,9 @@ mod tests {
 
             for id in 50u64..60 {
                 let updated = b114b2_incompressible_body(10_000 + id);
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "UPDATE blobs SET body = '{updated}' WHERE id = {id}"
-                ))
-                .expect("supersede row");
+                ));
             }
             b114b2_insert_blobs(&rt, 641..646);
 
@@ -4360,18 +4347,13 @@ mod tests {
         }
         {
             let rt = b114b2_open_runtime(&path);
-            let cnt = rt
-                .execute_query("SELECT COUNT(*) AS c FROM blobs")
-                .expect("count")
-                .result
-                .records[0]
+            let cnt = rt.exec("SELECT COUNT(*) AS c FROM blobs").result.records[0]
                 .get("c")
                 .cloned();
             assert_eq!(cnt, Some(Value::Integer(1245)));
             for id in 50u64..60 {
                 let body = rt
-                    .execute_query(&format!("SELECT body FROM blobs WHERE id = {id}"))
-                    .expect("verify superseded row")
+                    .exec(&format!("SELECT body FROM blobs WHERE id = {id}"))
                     .result
                     .records[0]
                     .get("body")
@@ -4383,8 +4365,7 @@ mod tests {
             }
             for id in [41u64, 645, 646, 1245] {
                 let body = rt
-                    .execute_query(&format!("SELECT body FROM blobs WHERE id = {id}"))
-                    .expect("verify tail/fallback row")
+                    .exec(&format!("SELECT body FROM blobs WHERE id = {id}"))
                     .result
                     .records[0]
                     .get("body")
@@ -4401,8 +4382,7 @@ mod tests {
         use std::sync::mpsc;
         let dir = tempfile::tempdir().expect("tempdir");
         let rt = b114b2_open_runtime(&dir.path().join("prepare.rdb"));
-        rt.execute_query("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)")
-            .expect("create table");
+        rt.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)");
         b114b2_insert_blobs(&rt, 1..41);
         rt.checkpoint().expect("first checkpoint");
         b114b2_insert_blobs(&rt, 41..641);
@@ -4457,10 +4437,8 @@ mod tests {
         path: &std::path::Path,
     ) -> (crate::RedDBRuntime, Option<super::super::PreparedPrimary>) {
         let rt = b114b2_open_runtime(path);
-        rt.execute_query("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)")
-            .expect("create table");
-        rt.execute_query("CREATE TABLE fresh (id INTEGER PRIMARY KEY, n INTEGER)")
-            .expect("create table");
+        rt.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)");
+        rt.exec("CREATE TABLE fresh (id INTEGER PRIMARY KEY, n INTEGER)");
         b114b2_insert_blobs(&rt, 1..41);
         rt.checkpoint().expect("first checkpoint");
         b114b2_insert_blobs(&rt, 41..641);
@@ -4475,9 +4453,7 @@ mod tests {
     fn assert_saves_and_keeps(rt: crate::RedDBRuntime, path: &std::path::Path, fresh: usize) {
         rt.checkpoint().expect("last checkpoint");
         for (table, rows) in [("blobs", 640), ("fresh", fresh)] {
-            let found = rt
-                .execute_query(&format!("SELECT id FROM {table}"))
-                .expect("read back");
+            let found = rt.exec(&format!("SELECT id FROM {table}"));
             assert_eq!(found.result.records.len(), rows, "{table}");
         }
         assert_eq!(
@@ -4498,11 +4474,10 @@ mod tests {
         let path = dir.path().join("copy.rdb");
         let (rt, prepared) = with_prepared_large_rows(&path);
         let rows: Vec<String> = (0..2_000).map(|id| format!("({id}, {id})")).collect();
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO fresh (id, n) VALUES {}",
             rows.join(", ")
-        ))
-        .expect("fill the other table");
+        ));
         let store = rt.db().store();
         let copied = store.paced_primary_telemetry.lock().staged_collections;
         rt.checkpoint().expect("a checkpoint that copies a table");
@@ -4540,8 +4515,7 @@ mod tests {
 
         {
             let rt = b114b2_open_runtime(&path);
-            rt.execute_query("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)")
-                .expect("create table");
+            rt.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)");
             b114b2_insert_blobs(&rt, 1..41);
             rt.checkpoint().expect("seed checkpoint");
             b114b2_insert_blobs(&rt, 41..641);
@@ -4565,18 +4539,13 @@ mod tests {
         }
         {
             let rt = b114b2_open_runtime(&path);
-            let cnt = rt
-                .execute_query("SELECT COUNT(*) AS c FROM blobs")
-                .expect("count after recovery")
-                .result
-                .records[0]
+            let cnt = rt.exec("SELECT COUNT(*) AS c FROM blobs").result.records[0]
                 .get("c")
                 .cloned();
             assert_eq!(cnt, Some(Value::Integer(640)));
             for id in [1u64, 40, 41, 320, 640] {
                 let body = rt
-                    .execute_query(&format!("SELECT body FROM blobs WHERE id = {id}"))
-                    .expect("verify recovered row")
+                    .exec(&format!("SELECT body FROM blobs WHERE id = {id}"))
                     .result
                     .records[0]
                     .get("body")

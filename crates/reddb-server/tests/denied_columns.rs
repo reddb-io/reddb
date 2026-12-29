@@ -8,7 +8,7 @@ use reddb_types::{document_body_codec::decode_container_to_json, Value};
 use std::sync::Arc;
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE stock (id INT PRIMARY KEY, amount INT)",
         "INSERT INTO stock (id, amount) VALUES (1, 10), (2, 10)",

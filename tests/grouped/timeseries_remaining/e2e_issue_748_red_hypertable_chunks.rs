@@ -2,7 +2,6 @@ use std::collections::HashSet;
 
 use reddb::runtime::RedDBRuntime;
 use reddb::storage::query::unified::UnifiedRecord;
-use reddb::RedDBOptions;
 use reddb_types::Value;
 
 const HYPERTABLE_CHUNK_COLUMNS: [&str; 12] = [
@@ -29,7 +28,7 @@ const TIMESERIES_WRITES_COLUMNS: [&str; 5] = [
 ];
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime in-memory")
+    RedDBRuntime::in_memory().expect("runtime in-memory")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {

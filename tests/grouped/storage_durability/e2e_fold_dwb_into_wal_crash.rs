@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -29,13 +30,11 @@ fn populate(prefix: &str) -> support::TempDbFile {
 
     let rt =
         RedDBRuntime::with_options(operational_options(path)).expect("persistent runtime opens");
-    rt.execute_query("CREATE TABLE crash_rows (n INTEGER, label TEXT)")
-        .expect("ddl");
+    rt.exec("CREATE TABLE crash_rows (n INTEGER, label TEXT)");
     for i in 0..ROWS {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO crash_rows (n, label) VALUES ({i}, 'row-{i}')"
-        ))
-        .expect("insert");
+        ));
     }
     rt.checkpoint().expect("flush");
     drop(rt);
@@ -109,9 +108,7 @@ fn reopen_and_verify(path: &Path) {
     for _ in 0..2 {
         let rt = RedDBRuntime::with_options(operational_options(path))
             .expect("runtime reopens after torn write");
-        let result = rt
-            .execute_query("SELECT n, label FROM crash_rows ORDER BY n")
-            .expect("select after recovery");
+        let result = rt.exec("SELECT n, label FROM crash_rows ORDER BY n");
         assert_eq!(result.result.records.len(), ROWS);
         for (index, record) in result.result.records.iter().enumerate() {
             assert_eq!(

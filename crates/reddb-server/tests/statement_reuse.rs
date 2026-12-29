@@ -2,7 +2,7 @@ use reddb_server::runtime::query_request::{
     ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
 use reddb_server::storage::query::UnifiedRecord;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 const SETUP: &[&str] = &[
@@ -28,7 +28,7 @@ struct Server {
 impl Server {
     fn new() -> Self {
         let server = Self {
-            runtime: RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"),
+            runtime: RedDBRuntime::in_memory().expect("runtime"),
             comments: 0,
         };
         for sql in SETUP {

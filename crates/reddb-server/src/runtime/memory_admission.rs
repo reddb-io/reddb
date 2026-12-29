@@ -1665,10 +1665,8 @@ mod tests {
             .unwrap()
             .with_durability_mode(DurabilityMode::WalDurableGrouped);
         let rt = RedDBRuntime::with_options(options.clone()).unwrap();
-        rt.execute_query("CREATE TABLE attachments (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
-        rt.execute_query("INSERT INTO attachments (id, payload) VALUES (1, 'initial')")
-            .unwrap();
+        rt.exec("CREATE TABLE attachments (id INTEGER PRIMARY KEY, payload TEXT)");
+        rt.exec("INSERT INTO attachments (id, payload) VALUES (1, 'initial')");
         rt.checkpoint().unwrap();
         let mut state = 0x1234_5678_u32;
         let text: String = (0..512 * 1024)
@@ -1691,9 +1689,7 @@ mod tests {
         drop(rt);
 
         let reopened = RedDBRuntime::with_options(options).unwrap();
-        let result = reopened
-            .execute_query("SELECT payload FROM attachments WHERE id = 2")
-            .unwrap();
+        let result = reopened.exec("SELECT payload FROM attachments WHERE id = 2");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(result.result.records[0].get("payload"), Some(&payload));
     }
@@ -1709,16 +1705,13 @@ mod tests {
             .unwrap()
             .with_durability_mode(DurabilityMode::WalDurableGrouped);
         let rt = RedDBRuntime::with_options(options).unwrap();
-        rt.execute_query("CREATE TABLE attachments (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
-        rt.execute_query("INSERT INTO attachments (id, payload) VALUES (1, 'initial')")
-            .unwrap();
+        rt.exec("CREATE TABLE attachments (id INTEGER PRIMARY KEY, payload TEXT)");
+        rt.exec("INSERT INTO attachments (id, payload) VALUES (1, 'initial')");
         rt.checkpoint().unwrap();
         for n in 1..=4 {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "UPDATE attachments SET payload = 'v{n}' WHERE id = 1"
-            ))
-            .unwrap();
+            ));
         }
         let store = rt.db().store();
         let (rows, wal) = store.checkpoint_delta_progress(0, None).unwrap();
@@ -2145,17 +2138,14 @@ mod tests {
             .with_durability_mode(DurabilityMode::WalDurableGrouped);
         let mut rt = RedDBRuntime::with_options(options).unwrap();
         rt.stop_background_tasks_for_test();
-        rt.execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
-            .unwrap();
-        rt.execute_query("INSERT INTO items (id, body) VALUES (0, 'seed')")
-            .unwrap();
+        rt.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)");
+        rt.exec("INSERT INTO items (id, body) VALUES (0, 'seed')");
         rt.checkpoint().unwrap();
 
         for id in 1..=5 {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO items (id, body) VALUES ({id}, 'small')"
-            ))
-            .unwrap();
+            ));
         }
         assert!(!rt
             .checkpoint_pending_delta_proactive(512, 8 * 1024 * 1024)
@@ -2327,15 +2317,9 @@ mod tests {
     #[test]
     fn timeseries_index_admission_keeps_the_segment_reservation() {
         let (runtime, _) = runtime_with_headroom();
-        runtime
-            .execute_query("CREATE TIMESERIES samples")
-            .expect("timeseries");
-        runtime
-            .execute_query("CREATE INDEX body_idx ON samples (body) USING HASH")
-            .expect("index");
-        runtime
-            .execute_query("SELECT * FROM samples")
-            .expect("initialize read metadata");
+        runtime.exec("CREATE TIMESERIES samples");
+        runtime.exec("CREATE INDEX body_idx ON samples (body) USING HASH");
+        runtime.exec("SELECT * FROM samples");
         runtime.refresh_memory_accounting();
         let headroom = runtime.memory_accounting().budget().resolved_bytes
             - runtime.memory_accounting().total_used_bytes();
@@ -2357,8 +2341,7 @@ mod tests {
             .expect_err("combined segment and index must fit");
         assert!(error.to_string().contains("bytes reserved"), "{error}");
         assert!(runtime
-            .execute_query("SELECT * FROM samples")
-            .expect("read after denial")
+            .exec("SELECT * FROM samples")
             .result
             .records
             .is_empty());
@@ -2370,16 +2353,9 @@ mod tests {
             )
             .expect("failed insert releases its unused reservation");
         drop((_remaining, held));
-        runtime
-            .execute_query(sql)
-            .expect("same insert fits after competing writer finishes");
+        runtime.exec(sql);
         assert_eq!(
-            runtime
-                .execute_query("SELECT * FROM samples")
-                .expect("read after insert")
-                .result
-                .records
-                .len(),
+            runtime.exec("SELECT * FROM samples").result.records.len(),
             1
         );
     }
@@ -2389,16 +2365,10 @@ mod tests {
         for batch_size in [1, 3] {
             for explicit_indexes in [false, true] {
                 let (runtime, _) = runtime_with_headroom();
-                runtime
-                    .execute_query("CREATE TABLE indexed_rows (id INT, body TEXT)")
-                    .expect("table");
+                runtime.exec("CREATE TABLE indexed_rows (id INT, body TEXT)");
                 if explicit_indexes {
-                    runtime
-                        .execute_query("CREATE INDEX id_hash ON indexed_rows (id) USING HASH")
-                        .expect("id index");
-                    runtime
-                        .execute_query("CREATE INDEX body_hash ON indexed_rows (body) USING HASH")
-                        .expect("body index");
+                    runtime.exec("CREATE INDEX id_hash ON indexed_rows (id) USING HASH");
+                    runtime.exec("CREATE INDEX body_hash ON indexed_rows (body) USING HASH");
                 }
                 runtime.refresh_memory_accounting();
                 let headroom = runtime.memory_budget().resolved_bytes
@@ -2423,8 +2393,7 @@ mod tests {
                 assert!(runtime.execute_query(&sql).is_err(),
                     "index growth must be reserved: batch={batch_size}, explicit={explicit_indexes}");
                 assert!(runtime
-                    .execute_query("SELECT * FROM indexed_rows")
-                    .expect("read after rejection")
+                    .exec("SELECT * FROM indexed_rows")
                     .result
                     .records
                     .is_empty());
@@ -2438,13 +2407,10 @@ mod tests {
                     );
                 }
                 drop(held);
-                runtime
-                    .execute_query(&sql)
-                    .expect("retry after competing reservation finishes");
+                runtime.exec(&sql);
                 assert_eq!(
                     runtime
-                        .execute_query("SELECT * FROM indexed_rows")
-                        .expect("read after retry")
+                        .exec("SELECT * FROM indexed_rows")
                         .result
                         .records
                         .len(),
@@ -2462,9 +2428,7 @@ mod tests {
                 .with_auto_index_id(false),
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE unindexed_rows (id INT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE unindexed_rows (id INT)");
         runtime.refresh_memory_accounting();
         let headroom =
             runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
@@ -2476,9 +2440,7 @@ mod tests {
                 headroom - row_bytes,
             )
             .expect("leave exactly the row estimate");
-        runtime
-            .execute_query("INSERT INTO unindexed_rows (id) VALUES (1)")
-            .expect("no index growth when auto-indexing is disabled");
+        runtime.exec("INSERT INTO unindexed_rows (id) VALUES (1)");
         assert!(runtime
             .index_store_ref()
             .list_indices("unindexed_rows")
@@ -2556,9 +2518,7 @@ mod tests {
         )
         .expect("bounded runtime");
         drop(runtime.background_tasks.take());
-        runtime
-            .execute_query("CREATE TABLE growing_churn (id INTEGER, payload TEXT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE growing_churn (id INTEGER, payload TEXT)");
         runtime
             .vcs_set_versioned("growing_churn", false)
             .expect("no retained history");
@@ -2587,9 +2547,7 @@ mod tests {
                 "cycle {cycle}: {result:?}; manager={:?}",
                 manager.stats()
             );
-            let count = runtime
-                .execute_query("SELECT COUNT(*) AS n FROM growing_churn")
-                .expect("visible rows");
+            let count = runtime.exec("SELECT COUNT(*) AS n FROM growing_churn");
             assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(32)));
             drop(count);
             runtime.invalidate_result_cache();
@@ -2604,9 +2562,7 @@ mod tests {
                 .expect("settle consolidation");
         }
         assert_eq!(manager.count(), 32);
-        let selected = runtime
-            .execute_query("SELECT payload FROM growing_churn WHERE id = 1")
-            .expect("latest live payload");
+        let selected = runtime.exec("SELECT payload FROM growing_churn WHERE id = 1");
         assert_eq!(selected.result.records.len(), 1);
         assert_eq!(
             selected.result.records[0].get("payload"),
@@ -2737,9 +2693,7 @@ mod tests {
         options.group_commit.window_us_override = Some(0);
         let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("CREATE TABLE big_unbacked (id INTEGER PRIMARY KEY, v INTEGER)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE big_unbacked (id INTEGER PRIMARY KEY, v INTEGER)");
         let store = runtime.db().store();
         let manager = store.get_collection("big_unbacked").expect("collection");
         let rows = 33_000u64;
@@ -2825,9 +2779,7 @@ mod tests {
         )
         .expect("runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
         let store = runtime.db().store();
         let manager = store.get_collection("notes").expect("notes");
         let schema = manager.column_schema();
@@ -2914,24 +2866,19 @@ mod tests {
                 runtime.stop_background_tasks_for_test();
             }
             runtime
-                .execute_query(
+                .exec(
                     "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant INTEGER, balance INTEGER, payload TEXT)",
-                )
-                .expect("create accounts");
-            runtime
-                .execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
-                .expect("create tenant index");
+                );
+            runtime.exec("CREATE INDEX idx_accounts_tenant ON accounts (tenant)");
             let initial_rows = 16_000i64;
             for chunk_start in (0..initial_rows).step_by(500) {
                 let values = (chunk_start..chunk_start + 500)
                     .map(|id| format!("({id}, {}, {}, 'seed-{id}')", id % 32, id * 10))
                     .collect::<Vec<_>>()
                     .join(",");
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO accounts (id, tenant, balance, payload) VALUES {values}"
-                    ))
-                    .expect("seed batch");
+                runtime.exec(&format!(
+                    "INSERT INTO accounts (id, tenant, balance, payload) VALUES {values}"
+                ));
             }
 
             let threads = 8usize;
@@ -2958,7 +2905,7 @@ mod tests {
                                     "INSERT INTO accounts (id, tenant, balance, payload) VALUES {values}"
                                 );
                                 let t0 = std::time::Instant::now();
-                                rt.execute_query(&sql).expect("concurrent batch insert");
+                                rt.exec(&sql);
                                 lats_us.push(t0.elapsed().as_micros() as u64);
                             }
                             lats_us
@@ -3029,16 +2976,12 @@ mod tests {
             assert_eq!(scrub.unclassified_pages, 0);
 
             let reopened = RedDBRuntime::with_options(options).expect("reopen");
-            let count = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts")
-                .expect("count after reopen");
+            let count = reopened.exec("SELECT COUNT(*) AS c FROM accounts");
             assert_eq!(
                 count.result.records[0].get("c"),
                 Some(&Value::Integer(56_000))
             );
-            let t0_count = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts WHERE tenant = 7")
-                .expect("tenant index count");
+            let t0_count = reopened.exec("SELECT COUNT(*) AS c FROM accounts WHERE tenant = 7");
             assert_eq!(
                 t0_count.result.records[0].get("c"),
                 Some(&Value::Integer(56_000 / 32))
@@ -3113,13 +3056,10 @@ mod tests {
             options.group_commit.window_us_override = Some(0);
             let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
             runtime
-                .execute_query(
+                .exec(
                     "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant INTEGER, balance INTEGER, payload TEXT)",
-                )
-                .expect("create accounts");
-            runtime
-                .execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
-                .expect("create tenant index");
+                );
+            runtime.exec("CREATE INDEX idx_accounts_tenant ON accounts (tenant)");
 
             let pad = "x".repeat(payload_len);
             let initial_rows = 56_000i64;
@@ -3128,11 +3068,9 @@ mod tests {
                     .map(|id| format!("({id}, {}, {}, '{pad}-{id}')", id % 32, id * 10))
                     .collect::<Vec<_>>()
                     .join(",");
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO accounts (id, tenant, balance, payload) VALUES {values}"
-                    ))
-                    .expect("seed batch");
+                runtime.exec(&format!(
+                    "INSERT INTO accounts (id, tenant, balance, payload) VALUES {values}"
+                ));
             }
             runtime.checkpoint().expect("initial publish checkpoint");
             let store = runtime.db().store();
@@ -3169,7 +3107,7 @@ mod tests {
                                     "INSERT INTO accounts (id, tenant, balance, payload) VALUES {values}"
                                 );
                                 let t0 = std::time::Instant::now();
-                                rt.execute_query(&sql).expect("c3 batch insert");
+                                rt.exec(&sql);
                                 lats_us.push(t0.elapsed().as_micros() as u64);
                             }
                             lats_us
@@ -3249,16 +3187,12 @@ mod tests {
 
             let reopened = RedDBRuntime::with_options(options).expect("reopen c3");
             let expected_total = initial_rows + total_rows as i64;
-            let count = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts")
-                .expect("count after reopen");
+            let count = reopened.exec("SELECT COUNT(*) AS c FROM accounts");
             assert_eq!(
                 count.result.records[0].get("c"),
                 Some(&Value::Integer(expected_total))
             );
-            let tenant_count = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts WHERE tenant = 7")
-                .expect("tenant count after reopen");
+            let tenant_count = reopened.exec("SELECT COUNT(*) AS c FROM accounts WHERE tenant = 7");
             assert_eq!(
                 tenant_count.result.records[0].get("c"),
                 Some(&Value::Integer(expected_total / 32))
@@ -3282,25 +3216,19 @@ mod tests {
             .with_auto_checkpoint(0);
         options.group_commit.window_us_override = Some(0);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
-        runtime
-            .execute_query(
-                "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, note TEXT)",
-            )
-            .expect("create items");
-        runtime
-            .execute_query("CREATE INDEX idx_items_grp ON items (grp)")
-            .expect("create grp index");
+        runtime.exec(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, note TEXT)",
+        );
+        runtime.exec("CREATE INDEX idx_items_grp ON items (grp)");
         let base_rows = 34_000i64;
         for chunk in (0..base_rows).step_by(1000) {
             let values = (chunk..chunk + 1000)
                 .map(|id| format!("({id}, {}, {}, 'base-{id}')", id % 16, id))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO items (id, grp, val, note) VALUES {values}"
-                ))
-                .expect("seed base");
+            runtime.exec(&format!(
+                "INSERT INTO items (id, grp, val, note) VALUES {values}"
+            ));
         }
         runtime.checkpoint().expect("publish base");
         let mut handles = Vec::new();
@@ -3319,10 +3247,9 @@ mod tests {
                                 })
                                 .collect::<Vec<_>>()
                                 .join(",");
-                            rt.execute_query(&format!(
+                            rt.exec(&format!(
                                 "INSERT INTO items (id, grp, val, note) VALUES {values}"
-                            ))
-                            .expect("concurrent insert");
+                            ));
                         }
                     })
                     .expect("spawn inserter"),
@@ -3334,16 +3261,12 @@ mod tests {
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     for id in 0..200i64 {
-                        rt_mut
-                            .execute_query(&format!(
-                                "UPDATE items SET grp = 99, val = val + 1000000 WHERE id = {id}"
-                            ))
-                            .expect("concurrent update base");
+                        rt_mut.exec(&format!(
+                            "UPDATE items SET grp = 99, val = val + 1000000 WHERE id = {id}"
+                        ));
                     }
                     for id in 200..300i64 {
-                        rt_mut
-                            .execute_query(&format!("DELETE FROM items WHERE id = {id}"))
-                            .expect("concurrent delete base");
+                        rt_mut.exec(&format!("DELETE FROM items WHERE id = {id}"));
                     }
                 })
                 .expect("spawn mutator"),
@@ -3362,11 +3285,9 @@ mod tests {
                 .map(|id| format!("({id}, {}, {id}, 'more-{id}')", id % 16))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO items (id, grp, val, note) VALUES {values}"
-                ))
-                .expect("insert without other writers");
+            runtime.exec(&format!(
+                "INSERT INTO items (id, grp, val, note) VALUES {values}"
+            ));
             rows += 1000;
             store.wait_for_in_flight_volume_delta("items", std::time::Duration::from_secs(30));
             vd = store.volume_delta_telemetry();
@@ -3390,23 +3311,17 @@ mod tests {
         assert_eq!(scrub.unclassified_pages, 0);
 
         let reopened = RedDBRuntime::with_options(options).expect("reopen edge");
-        let total = reopened
-            .execute_query("SELECT COUNT(*) AS c FROM items")
-            .expect("count items");
+        let total = reopened.exec("SELECT COUNT(*) AS c FROM items");
         assert_eq!(
             total.result.records[0].get("c"),
             Some(&Value::Integer(rows - 100))
         );
-        let updated = reopened
-            .execute_query("SELECT COUNT(*) AS c FROM items WHERE grp = 99")
-            .expect("count updated grp");
+        let updated = reopened.exec("SELECT COUNT(*) AS c FROM items WHERE grp = 99");
         assert_eq!(
             updated.result.records[0].get("c"),
             Some(&Value::Integer(200))
         );
-        let deleted = reopened
-            .execute_query("SELECT id FROM items WHERE id = 250")
-            .expect("check deleted id");
+        let deleted = reopened.exec("SELECT id FROM items WHERE id = 250");
         assert!(deleted.result.records.is_empty());
         reopened.graceful_shutdown(true).expect("shutdown reopened");
     }
@@ -3424,24 +3339,19 @@ mod tests {
         let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
 
         runtime
-            .execute_query(
+            .exec(
                 "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant INTEGER, balance INTEGER, payload TEXT)",
-            )
-            .expect("create orders");
-        runtime
-            .execute_query("CREATE INDEX idx_orders_tenant ON orders (tenant)")
-            .expect("create tenant index");
+            );
+        runtime.exec("CREATE INDEX idx_orders_tenant ON orders (tenant)");
         let initial_rows = 16_000i64;
         for chunk_start in (0..initial_rows).step_by(500) {
             let values = (chunk_start..chunk_start + 500)
                 .map(|id| format!("({id}, {}, {}, 'seed-{id}')", id % 32, id * 10))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO orders (id, tenant, balance, payload) VALUES {values}"
-                ))
-                .expect("seed batch");
+            runtime.exec(&format!(
+                "INSERT INTO orders (id, tenant, balance, payload) VALUES {values}"
+            ));
         }
 
         let threads = 16usize;
@@ -3468,7 +3378,7 @@ mod tests {
                                 "INSERT INTO orders (id, tenant, balance, payload) VALUES {values}"
                             );
                             let t0 = std::time::Instant::now();
-                            rt.execute_query(&sql).expect("concurrent 16w batch insert");
+                            rt.exec(&sql);
                             lats_us.push(t0.elapsed().as_micros() as u64);
                         }
                         lats_us
@@ -3539,16 +3449,12 @@ mod tests {
         assert_eq!(scrub.unclassified_pages, 0);
 
         let reopened = RedDBRuntime::with_options(options).expect("reopen");
-        let cnt = reopened
-            .execute_query("SELECT COUNT(*) AS c FROM orders")
-            .expect("count orders");
+        let cnt = reopened.exec("SELECT COUNT(*) AS c FROM orders");
         assert_eq!(
             cnt.result.records[0].get("c"),
             Some(&Value::Integer(56_000))
         );
-        let tenant0 = reopened
-            .execute_query("SELECT COUNT(*) AS c FROM orders WHERE tenant = 0")
-            .expect("tenant index count");
+        let tenant0 = reopened.exec("SELECT COUNT(*) AS c FROM orders WHERE tenant = 0");
         assert_eq!(
             tenant0.result.records[0].get("c"),
             Some(&Value::Integer(56_000 / 32))
@@ -3584,9 +3490,7 @@ mod tests {
             .with_auto_checkpoint(0);
         options.group_commit.window_us_override = Some(0);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE big_rows (id INTEGER PRIMARY KEY, grp INTEGER, body TEXT)")
-            .expect("create big_rows");
+        runtime.exec("CREATE TABLE big_rows (id INTEGER PRIMARY KEY, grp INTEGER, body TEXT)");
 
         let store = runtime.db().store();
         let resident_max = store
@@ -3622,7 +3526,7 @@ mod tests {
                                 use std::fmt::Write as _;
                                 let _ = write!(&mut sql, "({id},{},'{body}')", id % 32);
                             }
-                            rt.execute_query(&sql).expect("insert big_rows batch");
+                            rt.exec(&sql);
                             peak.fetch_max(
                                 st.segment_memory_bytes(),
                                 std::sync::atomic::Ordering::Relaxed,
@@ -3669,9 +3573,7 @@ mod tests {
         assert_eq!(scrub.unclassified_pages, 0);
 
         let reopened = RedDBRuntime::with_options(options).expect("reopen");
-        let cnt = reopened
-            .execute_query("SELECT COUNT(*) AS c FROM big_rows")
-            .expect("count big_rows");
+        let cnt = reopened.exec("SELECT COUNT(*) AS c FROM big_rows");
         assert_eq!(
             cnt.result.records[0].get("c"),
             Some(&Value::Integer(
@@ -3694,10 +3596,9 @@ mod tests {
         let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
 
         runtime
-            .execute_query(
+            .exec(
                 "CREATE TABLE m14_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER, payload TEXT)",
-            )
-            .expect("create m14_orders");
+            );
 
         let pad = "x".repeat(256);
         let mut expected_sum: i64 = 0;
@@ -3717,11 +3618,9 @@ mod tests {
                     let _ = write!(&mut rows, "({id},{tenant},{amt},'{pad}')");
                 }
                 let t0 = std::time::Instant::now();
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO m14_orders (id, tenant_id, amount, payload) VALUES {rows}"
-                    ))
-                    .expect("insert crossover batch");
+                runtime.exec(&format!(
+                    "INSERT INTO m14_orders (id, tenant_id, amount, payload) VALUES {rows}"
+                ));
                 lats.push((t0.elapsed().as_micros() as u64, batch));
             }
             lats
@@ -3798,9 +3697,7 @@ mod tests {
         assert_eq!(scrub.unclassified_pages, 0);
 
         let reopened = RedDBRuntime::with_options(options).expect("reopen crossover");
-        let summary = reopened
-            .execute_query("SELECT COUNT(*) AS c, SUM(amount) AS s FROM m14_orders")
-            .expect("verify count and sum after reopen");
+        let summary = reopened.exec("SELECT COUNT(*) AS c, SUM(amount) AS s FROM m14_orders");
         assert_eq!(
             summary.result.records[0].get("c"),
             Some(&Value::Integer(84_000))
@@ -3822,16 +3719,10 @@ mod tests {
         let runtime = std::sync::Arc::new(
             RedDBRuntime::with_options(options).expect("open b78d handoff runtime"),
         );
-        runtime
-            .execute_query("CREATE TABLE b78d_t (id INT PRIMARY KEY, v INT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO b78d_t (id, v) VALUES (1, 10), (2, 20)")
-            .expect("seed rows");
+        runtime.exec("CREATE TABLE b78d_t (id INT PRIMARY KEY, v INT)");
+        runtime.exec("INSERT INTO b78d_t (id, v) VALUES (1, 10), (2, 20)");
         runtime.checkpoint().expect("initial publish");
-        runtime
-            .execute_query("INSERT INTO b78d_t (id, v) VALUES (3, 30), (4, 40)")
-            .expect("delta rows");
+        runtime.exec("INSERT INTO b78d_t (id, v) VALUES (3, 30), (4, 40)");
 
         let store = runtime.db().store();
         let handoff = store
@@ -3872,9 +3763,7 @@ mod tests {
         cut_resume_tx.send(()).expect("resume worker");
         worker.join().expect("join volume delta worker");
 
-        let check = runtime
-            .execute_query("SELECT COUNT(*) AS c, SUM(v) AS s FROM b78d_t")
-            .expect("verify rows after volume delta");
+        let check = runtime.exec("SELECT COUNT(*) AS c, SUM(v) AS s FROM b78d_t");
         assert_eq!(check.result.records[0].get("c"), Some(&Value::Integer(4)));
         assert_eq!(check.result.records[0].get("s"), Some(&Value::Integer(100)));
         runtime.graceful_shutdown(true).expect("shutdown");
@@ -3889,9 +3778,7 @@ mod tests {
             .with_bounded_disk_residency(true);
         let runtime = RedDBRuntime::with_options(options).expect("open b78d hypertable runtime");
 
-        runtime
-            .execute_query("CREATE HYPERTABLE b78d_metrics TIME_COLUMN ts CHUNK_INTERVAL '1m'")
-            .expect("create columnar hypertable");
+        runtime.exec("CREATE HYPERTABLE b78d_metrics TIME_COLUMN ts CHUNK_INTERVAL '1m'");
 
         let minute_ns: i64 = 60_000_000_000;
         let t0: i64 = 1_797_721_200_000_000_000;
@@ -3906,12 +3793,10 @@ mod tests {
                 expected_count += 1;
                 vals.push(format!("({ts}, {v})"));
             }
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO b78d_metrics (ts, value) VALUES {}",
-                    vals.join(",")
-                ))
-                .expect("seed hypertable chunk");
+            runtime.exec(&format!(
+                "INSERT INTO b78d_metrics (ts, value) VALUES {}",
+                vals.join(",")
+            ));
         }
         let reval_before_explicit =
             crate::runtime::impl_timeseries::revalidate_sealed_projections_calls_for_test();
@@ -3938,12 +3823,10 @@ mod tests {
                 expected_count += 1;
                 vals.push(format!("({ts}, {v})"));
             }
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO b78d_metrics (ts, value) VALUES {}",
-                    vals.join(",")
-                ))
-                .expect("append streaming hypertable chunk");
+            runtime.exec(&format!(
+                "INSERT INTO b78d_metrics (ts, value) VALUES {}",
+                vals.join(",")
+            ));
         }
 
         let store = runtime.db().store();
@@ -3974,9 +3857,7 @@ mod tests {
             sealed_before,
             "volume delta must skip seal_hypertable_chunks_for_checkpoint"
         );
-        let agg = runtime
-            .execute_query("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics")
-            .expect("exact SQL agg after volume delta");
+        let agg = runtime.exec("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics");
         assert_eq!(
             agg.result.records[0].get("c"),
             Some(&Value::Integer(expected_count))
@@ -3986,17 +3867,13 @@ mod tests {
             Some(&Value::Integer(expected_sum))
         );
         let late_ts = t0 + 500_000_000;
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO b78d_metrics (ts, value) VALUES ({late_ts}, 777)"
-            ))
-            .expect("insert late row into previously sealed window");
+        runtime.exec(&format!(
+            "INSERT INTO b78d_metrics (ts, value) VALUES ({late_ts}, 777)"
+        ));
         expected_count += 1;
         expected_sum += 777;
 
-        let agg_late = runtime
-            .execute_query("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics")
-            .expect("exact SQL agg with late row");
+        let agg_late = runtime.exec("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics");
         assert_eq!(
             agg_late.result.records[0].get("c"),
             Some(&Value::Integer(expected_count))
@@ -4012,9 +3889,7 @@ mod tests {
             runtime.columnar_chunk_count("b78d_metrics") > sealed_before,
             "explicit checkpoint must resume sealing newly closed chunks"
         );
-        let agg_final = runtime
-            .execute_query("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics")
-            .expect("exact SQL agg after explicit re-seal");
+        let agg_final = runtime.exec("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics");
         assert_eq!(
             agg_final.result.records[0].get("c"),
             Some(&Value::Integer(expected_count))
@@ -4038,9 +3913,7 @@ mod tests {
         )
         .expect("open server runtime");
 
-        rt_srv
-            .execute_query("CREATE TABLE b78d_pace (id INT PRIMARY KEY, v INT)")
-            .expect("create table");
+        rt_srv.exec("CREATE TABLE b78d_pace (id INT PRIMARY KEY, v INT)");
         let mut next_id = 1i64;
         for _ in 0..175 {
             let values = (0..200)
@@ -4051,9 +3924,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            rt_srv
-                .execute_query(&format!("INSERT INTO b78d_pace (id, v) VALUES {values}"))
-                .expect("seed batch");
+            rt_srv.exec(&format!("INSERT INTO b78d_pace (id, v) VALUES {values}"));
         }
         rt_srv.checkpoint().expect("publish base");
         let store_srv = rt_srv.db().store();
@@ -4073,9 +3944,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            rt_srv
-                .execute_query(&format!("INSERT INTO b78d_pace (id, v) VALUES {values}"))
-                .expect("delta batch");
+            rt_srv.exec(&format!("INSERT INTO b78d_pace (id, v) VALUES {values}"));
         }
         store_srv.reset_delta_sample_clock_for_test();
         assert!(
@@ -4096,9 +3965,7 @@ mod tests {
                 .with_bounded_disk_residency(true),
         )
         .expect("open tight runtime");
-        rt_tight
-            .execute_query("CREATE TABLE b78d_tight_t (id INT PRIMARY KEY, v INT)")
-            .expect("create tight table");
+        rt_tight.exec("CREATE TABLE b78d_tight_t (id INT PRIMARY KEY, v INT)");
         let mut tid = 1i64;
         for _ in 0..175 {
             let values = (0..200)
@@ -4109,9 +3976,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            rt_tight
-                .execute_query(&format!("INSERT INTO b78d_tight_t (id, v) VALUES {values}"))
-                .expect("seed tight batch");
+            rt_tight.exec(&format!("INSERT INTO b78d_tight_t (id, v) VALUES {values}"));
         }
         rt_tight.checkpoint().expect("publish tight base");
         let store_tight = rt_tight.db().store();
@@ -4127,9 +3992,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            rt_tight
-                .execute_query(&format!("INSERT INTO b78d_tight_t (id, v) VALUES {values}"))
-                .expect("delta tight batch");
+            rt_tight.exec(&format!("INSERT INTO b78d_tight_t (id, v) VALUES {values}"));
         }
         store_tight.reset_delta_sample_clock_for_test();
         let tight_due_or_flushed = store_tight.collection_outgrowing_its_delta().is_some()
@@ -4149,8 +4012,7 @@ mod tests {
                 .map(|id| format!("({id}, {})", id % 100))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!("INSERT INTO {table} (id, v) VALUES {values}"))
-                .expect("insert pacing rows");
+            rt.exec(&format!("INSERT INTO {table} (id, v) VALUES {values}"));
         }
     }
 
@@ -4174,9 +4036,7 @@ mod tests {
         drop(rt);
         let reopened = pacing_runtime(path);
         for (table, expected) in tables {
-            let count = reopened
-                .execute_query(&format!("SELECT COUNT(*) AS c FROM {table}"))
-                .expect("count after reopen");
+            let count = reopened.exec(&format!("SELECT COUNT(*) AS c FROM {table}"));
             assert_eq!(
                 count.result.records[0].get("c"),
                 Some(&Value::Integer(*expected)),
@@ -4184,9 +4044,7 @@ mod tests {
             );
         }
         if check_kv {
-            let kv = reopened
-                .execute_query("KV GET side_kv.k1")
-                .expect("read side_kv");
+            let kv = reopened.exec("KV GET side_kv.k1");
             assert!(!kv.result.records.is_empty());
         }
         reopened
@@ -4209,8 +4067,7 @@ mod tests {
         let path = dir.path().join("b114c_pacing.rdb");
         let rt = pacing_runtime(&path);
         for name in ["hot_tbl", "side_tbl"] {
-            rt.execute_query(&format!("CREATE TABLE {name} (id INT PRIMARY KEY, v INT)"))
-                .expect("create table");
+            rt.exec(&format!("CREATE TABLE {name} (id INT PRIMARY KEY, v INT)"));
         }
         insert_pacing_rows(&rt, "hot_tbl", 1, 33_000);
         rt.checkpoint().expect("publish hot_tbl");
@@ -4250,14 +4107,11 @@ mod tests {
         insert_pacing_rows(&rt, "hot_tbl", 47_001, 400);
         let before = store.volume_delta_telemetry();
         assert_eq!(before.handoff_headroom_waits, 0);
-        rt.execute_query("INSERT INTO side_tbl (id, v) VALUES (1, 10)")
-            .expect("side insert");
-        rt.execute_query("BEGIN").expect("side begin");
-        rt.execute_query("INSERT INTO side_tbl (id, v) VALUES (2, 20)")
-            .expect("side transaction");
-        rt.execute_query("COMMIT").expect("side commit");
-        rt.execute_query("KV PUT side_kv.k1 = 'v1'")
-            .expect("side put");
+        rt.exec("INSERT INTO side_tbl (id, v) VALUES (1, 10)");
+        rt.exec("BEGIN");
+        rt.exec("INSERT INTO side_tbl (id, v) VALUES (2, 20)");
+        rt.exec("COMMIT");
+        rt.exec("KV PUT side_kv.k1 = 'v1'");
         let after = store.volume_delta_telemetry();
         assert!(store.is_volume_delta_in_flight("hot_tbl"));
         assert_eq!(after.handoff_headroom_waits, before.handoff_headroom_waits);
@@ -4273,8 +4127,7 @@ mod tests {
         assert_eq!(store.volume_delta_telemetry().handoff_headroom_waits, 0);
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
-                rt.execute_query("INSERT INTO hot_tbl (id, v) VALUES (47401, 1)")
-                    .expect("same-table writer");
+                rt.exec("INSERT INTO hot_tbl (id, v) VALUES (47401, 1)");
             });
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
             while store.volume_delta_telemetry().handoff_headroom_waits == 0
@@ -4300,8 +4153,7 @@ mod tests {
         rt: &RedDBRuntime,
         changed: usize,
     ) -> crate::storage::unified::store::VolumeDeltaHandoff {
-        rt.execute_query("CREATE TABLE loaded (id INT PRIMARY KEY, v INT)")
-            .expect("create table");
+        rt.exec("CREATE TABLE loaded (id INT PRIMARY KEY, v INT)");
         insert_pacing_rows(rt, "loaded", 1, 40_000);
         rt.checkpoint().expect("first save");
         let claim = rt
@@ -4588,11 +4440,11 @@ mod tests {
         let store = rt.db().store();
         let claim = table_with_changes(&rt, 14_200);
         let waits = store.volume_delta_telemetry().handoff_headroom_waits;
-        rt.execute_query("BEGIN").expect("begin");
+        rt.exec("BEGIN");
         insert_at_once(&rt, 54_201, 2_000).expect("insert in a transaction");
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
         assert_eq!(store.volume_delta_telemetry().handoff_headroom_waits, waits);
-        rt.execute_query("ROLLBACK").expect("rollback");
+        rt.exec("ROLLBACK");
         drop(claim);
         rt.checkpoint().expect("checkpoint");
         let write = rt.begin_active_write("loaded", 1);
@@ -4608,8 +4460,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b114c_triggers.rdb");
         let rt = pacing_runtime(&path);
-        rt.execute_query("CREATE TABLE light_pk (id INT PRIMARY KEY, v INT)")
-            .expect("create light_pk");
+        rt.exec("CREATE TABLE light_pk (id INT PRIMARY KEY, v INT)");
         insert_pacing_rows(&rt, "light_pk", 1, 66_000);
         rt.checkpoint().expect("publish light_pk");
         let store = rt.db().store();
@@ -4635,15 +4486,13 @@ mod tests {
         drop(trigger);
         rt.checkpoint().expect("checkpoint after light_pk");
 
-        rt.execute_query("CREATE TABLE wide_tbl (id INT PRIMARY KEY, body TEXT)")
-            .expect("create wide_tbl");
+        rt.exec("CREATE TABLE wide_tbl (id INT PRIMARY KEY, body TEXT)");
         for start in (1..=33_000).step_by(200) {
             let values = (start..start + 200)
                 .map(|id| format!("({id}, 's')"))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!("INSERT INTO wide_tbl (id, body) VALUES {values}"))
-                .expect("seed wide_tbl");
+            rt.exec(&format!("INSERT INTO wide_tbl (id, body) VALUES {values}"));
         }
         rt.checkpoint().expect("publish wide_tbl");
         let hold = store
@@ -4659,16 +4508,15 @@ mod tests {
                 alphabet[(state & 63) as usize] as char
             })
             .collect();
-        rt.execute_query("BEGIN").expect("begin wide");
+        rt.exec("BEGIN");
         for start in (33_001..=35_200).step_by(25) {
             let values = (start..start + 25)
                 .map(|id| format!("({id}, '{payload}')"))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!("INSERT INTO wide_tbl (id, body) VALUES {values}"))
-                .expect("insert wide");
+            rt.exec(&format!("INSERT INTO wide_tbl (id, body) VALUES {values}"));
         }
-        rt.execute_query("COMMIT").expect("commit wide");
+        rt.exec("COMMIT");
         drop(hold);
         store.record_recent_first_publication_for_test("wide_tbl");
         let before = store.volume_delta_telemetry();

@@ -1,5 +1,5 @@
 use reddb_server::storage::{EntityId, UnifiedEntity};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 #[test]
@@ -36,7 +36,7 @@ fn check_reference_join(
 ) {
     let max = u64::MAX;
     for mixed_side in [None, Some("lhs"), Some("rhs")] {
-        let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let db = RedDBRuntime::in_memory().unwrap();
         for table in ["lhs", "rhs"] {
             db.execute_query(&format!(
                 "CREATE TABLE {table} (v {kind}, {table}_marker INTEGER)"

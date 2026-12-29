@@ -1,7 +1,7 @@
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::runtime::RuntimeQueryResult;
-use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
+use reddb_server::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
 fn root(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
@@ -35,7 +35,7 @@ fn ids(result: &RuntimeQueryResult) -> Vec<i64> {
 }
 
 fn protected(using: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE v (id INTEGER PRIMARY KEY, n INTEGER, name TEXT, note TEXT, \
          twice INTEGER GENERATED ALWAYS AS (n * 2) VIRTUAL, \

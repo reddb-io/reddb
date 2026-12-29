@@ -34,7 +34,7 @@ fn refresh_writes_through_backing_collection_and_scrapes_live_count() {
 }
 
 fn refresh_writes_through_backing_collection_and_scrapes_live_count_impl() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt");
+    let rt = RedDBRuntime::in_memory().expect("rt");
     exec(&rt, "CREATE TABLE orders (id INT, total INT, status TEXT)");
     exec(
         &rt,
@@ -95,7 +95,7 @@ fn concurrent_reader_sees_old_or_new_never_partial() {
 }
 
 fn concurrent_reader_sees_old_or_new_never_partial_impl() {
-    let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt"));
+    let rt = Arc::new(RedDBRuntime::in_memory().expect("rt"));
     exec(&rt, "CREATE TABLE src (id INT, flag INT)");
     let mut values = String::new();
     let initial: i32 = 250;
@@ -222,7 +222,7 @@ fn refresh_failure_leaves_prior_backing_intact() {
 }
 
 fn refresh_failure_leaves_prior_backing_intact_impl() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt");
+    let rt = RedDBRuntime::in_memory().expect("rt");
     exec(&rt, "CREATE TABLE src (id INT)");
     exec(&rt, "INSERT INTO src (id) VALUES (1), (2), (3)");
     exec(&rt, "CREATE MATERIALIZED VIEW mv AS SELECT id FROM src");
@@ -256,7 +256,7 @@ fn refresh_completes_within_reasonable_time_smoke() {
 }
 
 fn refresh_completes_within_reasonable_time_smoke_impl() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt");
+    let rt = RedDBRuntime::in_memory().expect("rt");
     exec(&rt, "CREATE TABLE src (id INT)");
     let mut values = String::new();
     for i in 0..500 {

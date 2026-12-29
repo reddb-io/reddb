@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -28,10 +29,8 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
 }
 
 fn configure_planner(rt: &RedDBRuntime) {
-    rt.execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
-        .expect("disable transport retries");
-    rt.execute_query("SET CONFIG ai.ask.planner = true")
-        .expect("enable planner-first path");
+    rt.exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
+    rt.exec("SET CONFIG ai.ask.planner = true");
 }
 
 fn text(record: &UnifiedRecord, col: &str) -> Option<String> {
@@ -78,12 +77,9 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
     exec(&rt, "INSERT INTO orders (id, sku) VALUES ('o1', 'WIDGET')");
 
     configure_planner(&rt);
-    rt.execute_query("SET CONFIG ai.ask.planner_model = 'planner-mini'")
-        .expect("set planner model");
+    rt.exec("SET CONFIG ai.ask.planner_model = 'planner-mini'");
 
-    let result = rt
-        .execute_query("ASK 'who owns passport FDD-1?' STRICT OFF LIMIT 5")
-        .expect("planner-first factual ASK should succeed");
+    let result = rt.exec("ASK 'who owns passport FDD-1?' STRICT OFF LIMIT 5");
     let record = result
         .result
         .records
@@ -134,9 +130,7 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         synth_body.contains("synth-main"),
         "synthesis call must use the synthesis model, not the planner model"
     );
-    let audit = rt
-        .execute_query("SELECT * FROM red.ask.audit")
-        .expect("read audit rows");
+    let audit = rt.exec("SELECT * FROM red.ask.audit");
     let audit_row = audit
         .result
         .records
@@ -282,9 +276,7 @@ fn ordinary_ask_ranks_collections_by_rows_visible_to_the_tenant() {
     exec(&rt, "SET TENANT 'other'");
     exec(&rt, "CREATE TABLE private_archive (hidden_field INT)");
     exec(&rt, "SET TENANT 'acme'");
-    let columns = rt
-        .execute_query("SELECT name FROM red.columns WHERE collection = 'private_archive'")
-        .expect("query scoped field catalog");
+    let columns = rt.exec("SELECT name FROM red.columns WHERE collection = 'private_archive'");
     assert!(columns.result.records.is_empty());
     let result = rt.execute_query("ASK 'Qual collection tem a maior quantidade de linhas?'");
     reddb::runtime::mvcc::clear_current_tenant();
@@ -332,15 +324,11 @@ fn thread_followup_uses_prior_question_and_fresh_ranking() {
     exec(&rt, "INSERT INTO lotes (id) VALUES (1)");
     exec(&rt, "CREATE TABLE arquivos (id INT)");
     exec(&rt, "INSERT INTO arquivos (id) VALUES (1)");
-    let first = rt
-        .execute_query("ASK 'Qual collection tem mais linhas?' THREAD 'new'")
-        .unwrap();
+    let first = rt.exec("ASK 'Qual collection tem mais linhas?' THREAD 'new'");
     let token = text(&first.result.records[0], "continuation").unwrap();
     exec(&rt, "INSERT INTO caixas (id) VALUES (3)");
     exec(&rt, "INSERT INTO lotes (id) VALUES (2)");
-    let second = rt
-        .execute_query(&format!("ASK 'E a segunda maior?' THREAD '{token}'"))
-        .unwrap();
+    let second = rt.exec(&format!("ASK 'E a segunda maior?' THREAD '{token}'"));
     let row = &second.result.records[0];
     assert_ne!(text(row, "continuation").unwrap(), token);
     assert_eq!(
@@ -393,9 +381,7 @@ fn a_large_exploratory_result_leaves_room_for_the_final_query() {
         );
     }
     configure_planner(&rt);
-    let result = rt
-        .execute_query("ASK 'how many notes are there?' STRICT OFF")
-        .expect("40 KB of explored rows must not fail the question");
+    let result = rt.exec("ASK 'how many notes are there?' STRICT OFF");
     let record = result.result.records.first().expect("one ASK result");
     assert_eq!(
         text(record, "answer").as_deref(),
@@ -429,9 +415,7 @@ fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
         "INSERT INTO travelers (id, passport_number) VALUES ('t1', 'PT-9')",
     );
     configure_planner(&rt);
-    let result = rt
-        .execute_query("ASK 'find passport_number PT-9' STEPS 1 STRICT OFF")
-        .expect("budget exhaustion is a structured result");
+    let result = rt.exec("ASK 'find passport_number PT-9' STEPS 1 STRICT OFF");
     let record = result.result.records.first().expect("one ASK result");
 
     assert_eq!(record.get("budget_exhausted"), Some(&Value::Boolean(true)));
@@ -480,9 +464,7 @@ fn multi_collection_question_executes_global_any_candidate() {
     );
 
     configure_planner(&rt);
-    let result = rt
-        .execute_query("ASK 'what records mention passport FDD-9?' STRICT OFF LIMIT 10")
-        .expect("multi-collection ASK should succeed");
+    let result = rt.exec("ASK 'what records mention passport FDD-9?' STRICT OFF LIMIT 10");
     let record = result.result.records.first().expect("one canonical row");
 
     let executed_query = text(record, "executed_query").expect("executed_query column");
@@ -529,9 +511,7 @@ fn mutating_candidate_is_refused_and_never_executed() {
     );
 
     configure_planner(&rt);
-    let result = rt
-        .execute_query("ASK 'delete traveler passport FDD-1' STRICT OFF")
-        .expect("refusal is a structured result, not an error");
+    let result = rt.exec("ASK 'delete traveler passport FDD-1' STRICT OFF");
     let record = result.result.records.first().expect("one row");
     assert_eq!(record.get("refused"), Some(&Value::Boolean(true)));
     assert_eq!(text(record, "candidate_type").as_deref(), Some("delete"));
@@ -540,9 +520,7 @@ fn mutating_candidate_is_refused_and_never_executed() {
         1,
         "mutating plan must not synthesize"
     );
-    let survivors = rt
-        .execute_query("SELECT * FROM travelers WHERE passport = 'FDD-1'")
-        .expect("select survivors");
+    let survivors = rt.exec("SELECT * FROM travelers WHERE passport = 'FDD-1'");
     assert_eq!(
         survivors.result.records.len(),
         1,
@@ -573,9 +551,7 @@ fn ungrounded_synthesis_stops_after_planning() {
     );
 
     configure_planner(&rt);
-    let result = rt
-        .execute_query("ASK 'quantum dragons volcano wibble' STRICT OFF")
-        .expect("ungrounded ASK is a structured outcome, not an error");
+    let result = rt.exec("ASK 'quantum dragons volcano wibble' STRICT OFF");
     let record = result.result.records.first().expect("one canonical row");
 
     assert_eq!(
@@ -618,9 +594,7 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
     );
 
     configure_planner(&rt);
-    let result = rt
-        .execute_query("ASK 'summarise the incidents from yesterday' STRICT OFF LIMIT 5")
-        .expect("synthesis ASK should route to RAG and succeed");
+    let result = rt.exec("ASK 'summarise the incidents from yesterday' STRICT OFF LIMIT 5");
     let record = result
         .result
         .records
@@ -648,9 +622,7 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
         "planner classification + RAG synthesis calls expected, got {}",
         stub.request_count()
     );
-    let audit = rt
-        .execute_query("SELECT * FROM red.ask.audit")
-        .expect("read audit rows");
+    let audit = rt.exec("SELECT * FROM red.ask.audit");
     let audit_row = audit
         .result
         .records
@@ -691,9 +663,7 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
     );
 
     configure_planner(&rt);
-    let result = rt
-        .execute_query("ASK 'how would I capture events from orders into a queue?' STRICT OFF")
-        .expect("how-to ASK returns a structured suggestion envelope, not an error");
+    let result = rt.exec("ASK 'how would I capture events from orders into a queue?' STRICT OFF");
     let record = result.result.records.first().expect("one canonical row");
     let answer = text(record, "answer").expect("answer column");
     assert!(
@@ -736,9 +706,7 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
         1,
         "a how-to question makes only the planner call, never a synthesis call"
     );
-    let orders = rt
-        .execute_query("SELECT * FROM orders")
-        .expect("select orders");
+    let orders = rt.exec("SELECT * FROM orders");
     assert_eq!(
         orders.result.records.len(),
         2,
@@ -748,9 +716,7 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
         rt.execute_query("QUEUE LEN events_q").is_err(),
         "the suggested CREATE QUEUE must never execute — the queue does not exist"
     );
-    let audit = rt
-        .execute_query("SELECT * FROM red.ask.audit")
-        .expect("read audit rows");
+    let audit = rt.exec("SELECT * FROM red.ask.audit");
     let audit_row = audit
         .result
         .records
@@ -793,9 +759,7 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
     );
 
     configure_planner(&rt);
-    let result = rt
-        .execute_query("ASK 'who owns passport FDD-1?' PLAN STRICT OFF")
-        .expect("ASK ... PLAN should return the typed plan");
+    let result = rt.exec("ASK 'who owns passport FDD-1?' PLAN STRICT OFF");
     let record = result
         .result
         .records
@@ -819,9 +783,7 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
         1,
         "plan-only must call the planner once and never synthesize"
     );
-    let audit = rt
-        .execute_query("SELECT * FROM red.ask.audit")
-        .expect("read audit rows");
+    let audit = rt.exec("SELECT * FROM red.ask.audit");
     let audit_row = audit
         .result
         .records
@@ -857,9 +819,7 @@ fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
     );
 
     configure_planner(&rt);
-    let result = rt
-        .execute_query("EXPLAIN ASK 'who owns passport FDD-1?' STRICT OFF")
-        .expect("EXPLAIN ASK should return the plan");
+    let result = rt.exec("EXPLAIN ASK 'who owns passport FDD-1?' STRICT OFF");
     let record = result
         .result
         .records

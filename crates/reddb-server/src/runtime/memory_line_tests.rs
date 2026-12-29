@@ -22,7 +22,7 @@ fn refused(runtime: &RedDBRuntime, sql: &str) {
 
 fn count(runtime: &RedDBRuntime, table: &str) -> usize {
     let sql = format!("SELECT id FROM {table}");
-    let result = runtime.execute_query(&sql).expect("read at the limit");
+    let result = runtime.exec(&sql);
     result.result.records.len()
 }
 
@@ -95,15 +95,13 @@ fn a_primary_at_its_limit_refuses_growth_and_still_reads_and_deletes() {
 
 #[test]
 fn a_server_without_a_data_file_refuses_a_short_update_too() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     assert!(runtime.primary_replication().is_none() && runtime.keeps_rows_in_memory());
     for sql in SETUP {
         run(&runtime, sql);
     }
     let one = |runtime: &RedDBRuntime| {
-        let result = runtime
-            .execute_query("SELECT n FROM t WHERE id = 1")
-            .expect("read at the limit");
+        let result = runtime.exec("SELECT n FROM t WHERE id = 1");
         result.result.records[0].get("n").cloned()
     };
     let sql = "UPDATE t SET n = n + 1 WHERE id = 1";
@@ -148,7 +146,7 @@ fn a_replica_does_not_refuse_what_its_primary_sends() {
 
 #[test]
 fn a_statement_must_fit_into_the_rest() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     use_memory(&runtime, LINE_PERCENT - 10);
     let check = |growth| runtime.check_memory_line("t", growth);
     let error = check(60 * MIB).expect_err("120 MiB don't fit into 100");
@@ -229,9 +227,7 @@ fn truncate_and_vacuum_free_memory_as_they_go() {
     );
     let check = |runtime: &RedDBRuntime| {
         assert_eq!((count(runtime, "a"), count(runtime, "b")), (0, 100));
-        let found = runtime
-            .execute_query("SELECT n FROM b WHERE id = 99")
-            .expect("read");
+        let found = runtime.exec("SELECT n FROM b WHERE id = 99");
         assert_eq!(found.result.records.len(), 1);
         runtime
             .execute_query("SELECT id FROM c")

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, DiffInput,
 };
@@ -11,7 +12,7 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
     use reddb::runtime::impl_kv::KvAtomicOps;
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     set_current_connection_id(9002);
-    runtime.execute_query("CREATE KV items").expect("kv");
+    runtime.exec("CREATE KV items");
     runtime.vcs_set_versioned("items", true).expect("versioned");
     let operations = KvAtomicOps::new(&runtime);
     operations
@@ -110,12 +111,10 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
             .expect("unaffected main"),
         Some(Value::Integer(1))
     );
-    let history = runtime
-        .execute_query(&format!(
-            "SELECT value FROM items AS OF COMMIT '{}' WHERE key = 'count'",
-            base.hash
-        ))
-        .expect("history");
+    let history = runtime.exec(&format!(
+        "SELECT value FROM items AS OF COMMIT '{}' WHERE key = 'count'",
+        base.hash
+    ));
     assert_eq!(history.result.records.len(), 1);
     assert_eq!(
         history.result.records[0].get("value"),
@@ -173,12 +172,11 @@ fn timeseries_branch_merges_preserve_history_after_recovery() {
         let (base, source, target, merged);
         {
             let rt = RedDBRuntime::with_options(options()).expect("runtime");
-            rt.execute_query("CREATE TIMESERIES items").expect("create");
+            rt.exec("CREATE TIMESERIES items");
             rt.vcs_set_versioned("items", true).expect("versioned");
-            rt.execute_query(
+            rt.exec(
                 "INSERT INTO items (metric,value,timestamp) VALUES ('requests',1.0,1704067200000000000)",
-            )
-            .expect("base insert");
+            );
             let base_id = rt.scan_collection("items", None, 20).unwrap().items[0].id;
             base = commit(&rt);
             rt.vcs_branch_create(CreateBranchInput {
@@ -188,10 +186,9 @@ fn timeseries_branch_merges_preserve_history_after_recovery() {
             })
             .expect("fork");
             checkout(&rt, "source");
-            rt.execute_query(
+            rt.exec(
                 "INSERT INTO items (metric,value,timestamp) VALUES ('requests',2.0,1704067200000000001)",
-            )
-            .expect("source insert");
+            );
             let deletion =
                 rt.execute_query(&format!("DELETE FROM items WHERE rid = {}", base_id.raw()));
             assert!(deletion.unwrap_err().to_string().contains("APPEND ONLY"));
@@ -199,10 +196,9 @@ fn timeseries_branch_merges_preserve_history_after_recovery() {
             assert_eq!(count(&rt), 2);
             checkout(&rt, "main");
             assert_eq!(count(&rt), 1);
-            rt.execute_query(
+            rt.exec(
                 "INSERT INTO items (metric,value,timestamp) VALUES ('requests',3.0,1704067200000000002)",
-            )
-            .expect("target insert");
+            );
             target = commit(&rt);
             assert_eq!(count(&rt), 2);
             merged = rt
@@ -229,9 +225,7 @@ fn timeseries_branch_merges_preserve_history_after_recovery() {
         checkout(&rt, "main");
         assert_eq!(count(&rt), 3);
         for (hash, expected) in [(base, 1), (source, 2), (target, 2), (merged, 3)] {
-            let result = rt
-                .execute_query(&format!("SELECT rid FROM items AS OF COMMIT '{hash}'"))
-                .expect("history");
+            let result = rt.exec(&format!("SELECT rid FROM items AS OF COMMIT '{hash}'"));
             assert_eq!(result.result.records.len(), expected);
         }
         clear_current_connection_id();
@@ -297,9 +291,7 @@ fn check_branch_history_profile(
             .hash
     };
     let read = |runtime: &RedDBRuntime, expected: &str| {
-        let result = runtime
-            .execute_query(&format!("SELECT {field} FROM items"))
-            .expect("read");
+        let result = runtime.exec(&format!("SELECT {field} FROM items"));
         assert_eq!(
             result.result.records.len(),
             1,
@@ -332,9 +324,8 @@ fn check_branch_history_profile(
             );
         }
         if field == "content" {
-            let search = runtime
-                .execute_query("VECTOR SEARCH items SIMILAR TO [1.0,0.0] MODE APPROXIMATE LIMIT 1")
-                .expect("search branch");
+            let search =
+                runtime.exec("VECTOR SEARCH items SIMILAR TO [1.0,0.0] MODE APPROXIMATE LIMIT 1");
             assert_eq!(search.result.records.len(), 1);
             assert_eq!(
                 search.result.records[0].get("content"),
@@ -346,9 +337,9 @@ fn check_branch_history_profile(
     {
         let runtime = RedDBRuntime::with_options(options()).expect("runtime");
         set_current_connection_id(8301);
-        runtime.execute_query(create).expect("create");
+        runtime.exec(create);
         runtime.vcs_set_versioned("items", true).expect("versioned");
-        runtime.execute_query(insert).expect("insert");
+        runtime.exec(insert);
         base = commit(&runtime, 8301, "base");
         runtime
             .vcs_branch_create(CreateBranchInput {
@@ -388,9 +379,7 @@ fn check_branch_history_profile(
     checkout(&runtime, 8302, "agent");
     read(&runtime, "agent");
     for (hash, value) in [(base, "base"), (main, "main"), (agent, "agent")] {
-        let result = runtime
-            .execute_query(&format!("SELECT {field} FROM items AS OF COMMIT '{hash}'"))
-            .expect("history");
+        let result = runtime.exec(&format!("SELECT {field} FROM items AS OF COMMIT '{hash}'"));
         assert_eq!(result.result.records.len(), 1, "{create}");
         assert_eq!(
             result.result.records[0].get(field),
@@ -424,7 +413,7 @@ fn mutate(runtime: &RedDBRuntime, sql: &str, value: &str) {
             })
             .expect("vector patch");
     } else {
-        runtime.execute_query(sql).expect("update");
+        runtime.exec(sql);
     }
 }
 
@@ -523,19 +512,15 @@ fn vcs_typed_divergent_merge_delete_and_recovery() {
             })
             .expect("checkout")
         };
-        let read =
-            |rt: &RedDBRuntime, sql: &str| rt.execute_query(sql).expect("query").result.records;
+        let read = |rt: &RedDBRuntime, sql: &str| rt.exec(sql).result.records;
         set_current_connection_id(9001);
         let (base, source, target, merged);
         {
             let rt = RedDBRuntime::with_options(options()).expect("runtime");
-            rt.execute_query("CREATE TABLE items (id INT, a BIGINT, b BIGINT)")
-                .expect("table");
-            rt.execute_query("CREATE INDEX merge_a ON items (a) USING HASH")
-                .expect("index");
+            rt.exec("CREATE TABLE items (id INT, a BIGINT, b BIGINT)");
+            rt.exec("CREATE INDEX merge_a ON items (a) USING HASH");
             rt.vcs_set_versioned("items", true).expect("versioned");
-            rt.execute_query("INSERT INTO items (id,a,b) VALUES (1,1,1),(3,3,3)")
-                .expect("base rows");
+            rt.exec("INSERT INTO items (id,a,b) VALUES (1,1,1),(3,3,3)");
             base = commit(&rt);
             rt.vcs_branch_create(CreateBranchInput {
                 connection_id: 9001,
@@ -544,16 +529,12 @@ fn vcs_typed_divergent_merge_delete_and_recovery() {
             })
             .expect("fork");
             checkout(&rt, "source");
-            rt.execute_query("UPDATE items SET a = 9007199254740993 WHERE id = 1")
-                .expect("source edit");
-            rt.execute_query("INSERT INTO items (id,a,b) VALUES (2,2,2)")
-                .expect("source insert");
+            rt.exec("UPDATE items SET a = 9007199254740993 WHERE id = 1");
+            rt.exec("INSERT INTO items (id,a,b) VALUES (2,2,2)");
             source = commit(&rt);
             checkout(&rt, "main");
-            rt.execute_query("UPDATE items SET b = 42 WHERE id = 1")
-                .expect("target edit");
-            rt.execute_query("DELETE FROM items WHERE id = 3")
-                .expect("target delete");
+            rt.exec("UPDATE items SET b = 42 WHERE id = 1");
+            rt.exec("DELETE FROM items WHERE id = 3");
             target = commit(&rt);
             merged = rt
                 .vcs_merge(MergeInput {
@@ -648,14 +629,8 @@ fn timeseries_read_bridge_ignores_shared_chunks_after_branching() {
         {
             let runtime = RedDBRuntime::with_options(options()).expect("runtime");
             set_current_connection_id(connection);
-            runtime
-                .execute_query("CREATE TIMESERIES cpu")
-                .expect("create");
-            runtime
-                .execute_query(
-                    "INSERT INTO cpu (metric, value, timestamp) VALUES ('load', 10.0, 1)",
-                )
-                .expect("seed");
+            runtime.exec("CREATE TIMESERIES cpu");
+            runtime.exec("INSERT INTO cpu (metric, value, timestamp) VALUES ('load', 10.0, 1)");
             assert_eq!(
                 runtime
                     .seal_hypertable_chunks("cpu")
@@ -678,11 +653,7 @@ fn timeseries_read_bridge_ignores_shared_chunks_after_branching() {
                 })
                 .expect("branch");
             checkout(&runtime, "agent");
-            runtime
-                .execute_query(
-                    "INSERT INTO cpu (metric, value, timestamp) VALUES ('load', 30.0, 2)",
-                )
-                .expect("agent point");
+            runtime.exec("INSERT INTO cpu (metric, value, timestamp) VALUES ('load', 30.0, 2)");
             commit(&runtime);
             assert_eq!(points(&runtime), [(1, 10.0), (2, 30.0)]);
             assert_eq!(
@@ -702,11 +673,7 @@ fn timeseries_read_bridge_ignores_shared_chunks_after_branching() {
                 .is_none());
             checkout(&runtime, "main");
             assert_eq!(points(&runtime), [(1, 10.0)]);
-            runtime
-                .execute_query(
-                    "INSERT INTO cpu (metric, value, timestamp) VALUES ('load', 20.0, 3)",
-                )
-                .expect("main point");
+            runtime.exec("INSERT INTO cpu (metric, value, timestamp) VALUES ('load', 20.0, 3)");
             commit(&runtime);
             assert_eq!(points(&runtime), [(1, 10.0), (3, 20.0)]);
             runtime
@@ -718,14 +685,10 @@ fn timeseries_read_bridge_ignores_shared_chunks_after_branching() {
                 })
                 .expect("merge points");
             assert_eq!(points(&runtime), [(1, 10.0), (2, 30.0), (3, 20.0)]);
-            runtime.execute_query("BEGIN").expect("begin");
-            runtime
-                .execute_query(
-                    "INSERT INTO cpu (metric, value, timestamp) VALUES ('load', 40.0, 4)",
-                )
-                .expect("pending point");
+            runtime.exec("BEGIN");
+            runtime.exec("INSERT INTO cpu (metric, value, timestamp) VALUES ('load', 40.0, 4)");
             assert_eq!(points(&runtime).len(), 4);
-            runtime.execute_query("ROLLBACK").expect("rollback");
+            runtime.exec("ROLLBACK");
             assert_eq!(points(&runtime).len(), 3);
             runtime.checkpoint().expect("checkpoint");
         }

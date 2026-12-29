@@ -96,13 +96,13 @@ fn role(user: &str) -> Role {
 fn one_server(auth: &Arc<AuthStore>) -> RedDBRuntime {
     let runtime = RedDBRuntime::in_memory().unwrap();
     for (_, create) in TABLES {
-        runtime.execute_query(create).unwrap();
+        runtime.exec(create);
     }
     for sql in [
         "CREATE POLICY own ON ruled FOR INSERT USING (note = 'mine')",
         "ALTER TABLE ruled ENABLE ROW LEVEL SECURITY",
     ] {
-        runtime.execute_query(sql).unwrap();
+        runtime.exec(sql);
     }
     runtime.set_auth_store(Arc::clone(auth));
     runtime
@@ -434,7 +434,7 @@ fn a_refused_part_of_an_insert_stores_none_of_its_rows() {
         }
         for runtime in &nodes.runtimes {
             let _local = LocalExecGuard::enter();
-            let stored = runtime.execute_query("SELECT n, note FROM ruled").unwrap();
+            let stored = runtime.exec("SELECT n, note FROM ruled");
             let stored = format!("{:?}", stored.result.records);
             assert!(!stored.contains("other"), "{stored}");
         }

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -9,8 +10,7 @@ use support::PersistentDbPath;
 fn add_then_drop_analytics_round_trips_the_view() {
     let db = PersistentDbPath::new("issue_801_add_drop_matrix");
     let rt = db.open_runtime();
-    rt.execute_query("CREATE GRAPH g")
-        .expect("create graph without analytics");
+    rt.exec("CREATE GRAPH g");
     build_two_clusters(&rt);
     let err = rt
         .execute_query("SELECT * FROM g.communities")
@@ -19,15 +19,13 @@ fn add_then_drop_analytics_round_trips_the_view() {
         format!("{err:?}").contains("not enabled"),
         "expected not-enabled error before ADD, got: {err:?}"
     );
-    rt.execute_query("ALTER GRAPH g ADD ANALYTICS (communities)")
-        .expect("add communities analytics");
+    rt.exec("ALTER GRAPH g ADD ANALYTICS (communities)");
     assert_eq!(enabled_outputs(&rt), vec![AnalyticsOutput::Communities]);
 
     let view = run_view(&rt, "SELECT * FROM g.communities");
     assert_eq!(view.columns, vec!["node_id", "community_id"]);
     assert_eq!(view.records.len(), 6, "all six nodes assigned a community");
-    rt.execute_query("ALTER GRAPH g DROP ANALYTICS communities")
-        .expect("drop communities analytics");
+    rt.exec("ALTER GRAPH g DROP ANALYTICS communities");
     assert!(enabled_outputs(&rt).is_empty(), "config emptied after drop");
 
     let err = rt
@@ -43,13 +41,9 @@ fn add_then_drop_analytics_round_trips_the_view() {
 fn add_analytics_is_idempotent() {
     let db = PersistentDbPath::new("issue_801_add_idempotent");
     let rt = db.open_runtime();
-    rt.execute_query("CREATE GRAPH g").expect("create graph");
-    rt.execute_query(
-        "ALTER GRAPH g ADD ANALYTICS (communities (using = louvain, resolution = 1.5))",
-    )
-    .expect("add communities");
-    rt.execute_query("ALTER GRAPH g ADD ANALYTICS (communities (using = label_propagation))")
-        .expect("re-add communities is a no-op");
+    rt.exec("CREATE GRAPH g");
+    rt.exec("ALTER GRAPH g ADD ANALYTICS (communities (using = louvain, resolution = 1.5))");
+    rt.exec("ALTER GRAPH g ADD ANALYTICS (communities (using = label_propagation))");
 
     let config = analytics_config(&rt);
     assert_eq!(config.len(), 1, "no duplicate output entry");
@@ -66,8 +60,7 @@ fn add_analytics_is_idempotent() {
 fn drop_absent_analytics_is_a_clear_error() {
     let db = PersistentDbPath::new("issue_801_drop_absent");
     let rt = db.open_runtime();
-    rt.execute_query("CREATE GRAPH g WITH ANALYTICS (components)")
-        .expect("create graph with components only");
+    rt.exec("CREATE GRAPH g WITH ANALYTICS (components)");
 
     let err = rt
         .execute_query("ALTER GRAPH g DROP ANALYTICS communities")
@@ -85,14 +78,11 @@ fn analytics_mutations_survive_restart() {
     let db = PersistentDbPath::new("issue_801_durability");
     {
         let rt = db.open_runtime();
-        rt.execute_query("CREATE GRAPH g WITH ANALYTICS (components)")
-            .expect("create graph");
-        rt.execute_query(
+        rt.exec("CREATE GRAPH g WITH ANALYTICS (components)");
+        rt.exec(
             "ALTER GRAPH g ADD ANALYTICS (communities (using = louvain), centrality (using = pagerank, max_iterations = 50))",
-        )
-        .expect("add two outputs");
-        rt.execute_query("ALTER GRAPH g DROP ANALYTICS components")
-            .expect("drop the original output");
+        );
+        rt.exec("ALTER GRAPH g DROP ANALYTICS components");
     }
 
     let rt = db.open_runtime();
@@ -114,8 +104,7 @@ fn analytics_mutations_survive_restart() {
 fn alter_graph_analytics_rejects_non_graph_collection() {
     let db = PersistentDbPath::new("issue_801_non_graph");
     let rt = db.open_runtime();
-    rt.execute_query("CREATE TABLE t (id INT)")
-        .expect("create table");
+    rt.exec("CREATE TABLE t (id INT)");
     let err = rt
         .execute_query("ALTER GRAPH t ADD ANALYTICS (communities)")
         .expect_err("t is not a graph");

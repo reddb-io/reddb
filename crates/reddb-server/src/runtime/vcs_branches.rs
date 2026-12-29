@@ -48,12 +48,8 @@ mod tests {
     #[test]
     fn failed_opt_in_restores_rows_and_setting() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE items (value INT)")
-            .expect("collection");
-        runtime
-            .execute_query("INSERT INTO items (value) VALUES (1)")
-            .expect("legacy row");
+        runtime.exec("CREATE TABLE items (value INT)");
+        runtime.exec("INSERT INTO items (value) VALUES (1)");
         let store = runtime.db().store();
         store
             .test_fail_deferred_wal_append
@@ -103,10 +99,10 @@ mod tests {
             let before;
             {
                 let runtime = RedDBRuntime::with_options(options()).expect("runtime");
-                runtime.execute_query(create).expect("create");
+                runtime.exec(create);
                 runtime.vcs_set_versioned("items", true).expect("versioned");
-                runtime.execute_query(seed).expect("seed");
-                before = runtime.execute_query(query).unwrap().result.records[0]
+                runtime.exec(seed);
+                before = runtime.exec(query).result.records[0]
                     .get(field)
                     .unwrap()
                     .clone();
@@ -117,14 +113,14 @@ mod tests {
                     .store(true, std::sync::atomic::Ordering::Release);
                 assert!(runtime.execute_query(mutation).is_err(), "{mutation}");
                 assert_eq!(
-                    runtime.execute_query(query).unwrap().result.records[0].get(field),
+                    runtime.exec(query).result.records[0].get(field),
                     Some(&before)
                 );
                 runtime.checkpoint().expect("checkpoint");
             }
             let runtime = RedDBRuntime::with_options(options()).expect("reopen");
             assert_eq!(
-                runtime.execute_query(query).unwrap().result.records[0].get(field),
+                runtime.exec(query).result.records[0].get(field),
                 Some(&before)
             );
         }
@@ -138,16 +134,10 @@ mod tests {
         let message_id;
         {
             let runtime = RedDBRuntime::with_options(options()).expect("runtime");
-            runtime
-                .execute_query("CREATE QUEUE items LOCK_DEADLINE_MS 600000")
-                .expect("queue");
-            runtime
-                .execute_query("QUEUE GROUP CREATE items workers")
-                .expect("group");
+            runtime.exec("CREATE QUEUE items LOCK_DEADLINE_MS 600000");
+            runtime.exec("QUEUE GROUP CREATE items workers");
             runtime.vcs_set_versioned("items", true).expect("versioned");
-            runtime
-                .execute_query("QUEUE PUSH items 'base'")
-                .expect("message");
+            runtime.exec("QUEUE PUSH items 'base'");
             let fail_next = || {
                 runtime
                     .db()
@@ -160,14 +150,11 @@ mod tests {
                 .execute_query("QUEUE READ items GROUP workers CONSUMER c COUNT 1")
                 .is_err());
             assert!(runtime
-                .execute_query("QUEUE PENDING items GROUP workers")
-                .expect("failed reservation")
+                .exec("QUEUE PENDING items GROUP workers")
                 .result
                 .records
                 .is_empty());
-            let delivery = runtime
-                .execute_query("QUEUE READ items GROUP workers CONSUMER c COUNT 1")
-                .expect("retry reservation");
+            let delivery = runtime.exec("QUEUE READ items GROUP workers CONSUMER c COUNT 1");
             let Some(Value::Text(id)) = delivery.result.records[0].get("message_id") else {
                 panic!("message handle")
             };
@@ -185,8 +172,7 @@ mod tests {
             );
             assert_eq!(
                 runtime
-                    .execute_query("QUEUE PENDING items GROUP workers")
-                    .expect("retained reservation")
+                    .exec("QUEUE PENDING items GROUP workers")
                     .result
                     .records
                     .len(),
@@ -197,16 +183,13 @@ mod tests {
         let runtime = RedDBRuntime::with_options(options()).expect("reopen");
         assert_eq!(
             runtime
-                .execute_query("QUEUE PENDING items GROUP workers")
-                .expect("recovered reservation")
+                .exec("QUEUE PENDING items GROUP workers")
                 .result
                 .records
                 .len(),
             1
         );
-        runtime
-            .execute_query(&format!("QUEUE ACK items GROUP workers '{message_id}'"))
-            .expect("retry ACK");
+        runtime.exec(&format!("QUEUE ACK items GROUP workers '{message_id}'"));
         assert_eq!(
             runtime
                 .scan_collection("items", None, 10)
@@ -221,9 +204,7 @@ mod tests {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let connection = 8401;
         crate::runtime::execution_context::set_current_connection_id(connection);
-        runtime
-            .execute_query("CREATE TABLE items (value INT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE items (value INT)");
         runtime.vcs_set_versioned("items", true).expect("versioned");
         let base = commit(&runtime, connection);
         runtime
@@ -243,9 +224,7 @@ mod tests {
                 .expect("checkout")
         };
         checkout("agent");
-        runtime
-            .execute_query("INSERT INTO items (value) VALUES (7)")
-            .expect("source write");
+        runtime.exec("INSERT INTO items (value) VALUES (7)");
         let source = commit(&runtime, connection);
         checkout("main");
         runtime
@@ -303,13 +282,9 @@ mod tests {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let connection = 8402;
         crate::runtime::execution_context::set_current_connection_id(connection);
-        runtime
-            .execute_query("CREATE TABLE items (id INT, a INT, b INT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE items (id INT, a INT, b INT)");
         runtime.vcs_set_versioned("items", true).expect("versioned");
-        runtime
-            .execute_query("INSERT INTO items (id,a,b) VALUES (1,1,1)")
-            .expect("base");
+        runtime.exec("INSERT INTO items (id,a,b) VALUES (1,1,1)");
         commit(&runtime, connection);
         runtime
             .vcs_branch_create(CreateBranchInput {
@@ -328,17 +303,11 @@ mod tests {
                 .expect("checkout")
         };
         checkout("source");
-        runtime
-            .execute_query("UPDATE items SET a = 2 WHERE id = 1")
-            .expect("source update");
-        runtime
-            .execute_query("INSERT INTO items (id,a,b) VALUES (2,2,2)")
-            .expect("source insert");
+        runtime.exec("UPDATE items SET a = 2 WHERE id = 1");
+        runtime.exec("INSERT INTO items (id,a,b) VALUES (2,2,2)");
         commit(&runtime, connection);
         checkout("main");
-        runtime
-            .execute_query("UPDATE items SET b = 3 WHERE id = 1")
-            .expect("target update");
+        runtime.exec("UPDATE items SET b = 3 WHERE id = 1");
         let target = commit(&runtime, connection);
         let store = runtime.db().store();
         let commits_before = store.get_collection(vc::COMMITS).expect("commits").count();
@@ -369,18 +338,13 @@ mod tests {
                 .head_commit,
             Some(target.hash)
         );
-        let before = runtime
-            .execute_query("SELECT a,b FROM items")
-            .unwrap()
-            .result
-            .records;
+        let before = runtime.exec("SELECT a,b FROM items").result.records;
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].get("a"), Some(&Value::Integer(1)));
         assert_eq!(before[0].get("b"), Some(&Value::Integer(3)));
         assert!(merge().expect("retry").conflicts.is_empty());
         let after = runtime
-            .execute_query("SELECT a,b FROM items WHERE id = 1")
-            .unwrap()
+            .exec("SELECT a,b FROM items WHERE id = 1")
             .result
             .records;
         assert_eq!(after[0].get("a"), Some(&Value::Integer(2)));
@@ -397,7 +361,7 @@ mod tests {
         {
             let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path))
                 .expect("runtime");
-            runtime.execute_query("CREATE GRAPH items").expect("graph");
+            runtime.exec("CREATE GRAPH items");
             runtime.vcs_set_versioned("items", true).expect("versioned");
             let result: RedDBResult<()> = runtime.with_versioned_graph_insert(|| {
                 runtime.execute_query(

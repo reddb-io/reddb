@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 
@@ -176,12 +179,8 @@ fn rejected_migration_keeps_existing_rows_and_subsequent_ddl_healthy() {
     let path = directory.path().join("data.rdb");
     {
         let runtime = open_paged(&path);
-        runtime
-            .execute_query("CREATE TABLE accounts (id TEXT, balance INT)")
-            .expect("create");
-        runtime
-            .execute_query("INSERT INTO accounts (id, balance) VALUES ('kept', 42)")
-            .expect("insert");
+        runtime.exec("CREATE TABLE accounts (id TEXT, balance INT)");
+        runtime.exec("INSERT INTO accounts (id, balance) VALUES ('kept', 42)");
         for statement in [
             "ALTER TABLE missing_accounts ADD COLUMN balance TEXT",
             "CREATE TABLE accounts (id TEXT)",
@@ -190,27 +189,17 @@ fn rejected_migration_keeps_existing_rows_and_subsequent_ddl_healthy() {
                 runtime.execute_query(statement).is_err(),
                 "must reject {statement}"
             );
-            let result = runtime
-                .execute_query("SELECT balance FROM accounts WHERE id = 'kept'")
-                .expect("read after failed DDL");
+            let result = runtime.exec("SELECT balance FROM accounts WHERE id = 'kept'");
             assert_eq!(result.result.records.len(), 1);
         }
-        runtime
-            .execute_query("ALTER TABLE accounts ADD COLUMN label TEXT")
-            .expect("successful DDL after failures");
-        runtime
-            .execute_query("INSERT INTO accounts (id, balance) VALUES ('after', 7)")
-            .expect("write after failures");
+        runtime.exec("ALTER TABLE accounts ADD COLUMN label TEXT");
+        runtime.exec("INSERT INTO accounts (id, balance) VALUES ('after', 7)");
         runtime.checkpoint().expect("checkpoint");
     }
     let runtime = open_paged(&path);
-    let result = runtime
-        .execute_query("SELECT * FROM accounts")
-        .expect("read after reopen");
+    let result = runtime.exec("SELECT * FROM accounts");
     assert_eq!(result.result.records.len(), 2);
-    runtime
-        .execute_query("CREATE INDEX accounts_id ON accounts (id)")
-        .expect("DDL after reopen");
+    runtime.exec("CREATE INDEX accounts_id ON accounts (id)");
 }
 
 #[test]
@@ -228,16 +217,10 @@ fn migration_lock_timeout_rejects_the_statement_without_creating_its_table() {
         .execute_query("CREATE TABLE blocked (id TEXT)")
         .expect_err("DDL must not run without its lock");
     assert!(error.to_string().contains("retry the statement"), "{error}");
-    runtime
-        .execute_query("CREATE TABLE unrelated (id TEXT)")
-        .expect("unrelated DDL remains usable");
+    runtime.exec("CREATE TABLE unrelated (id TEXT)");
     drop(blocker);
-    runtime
-        .execute_query("CREATE TABLE blocked (id TEXT)")
-        .expect("timed out DDL made no partial table");
-    runtime
-        .execute_query("INSERT INTO blocked (id) VALUES ('after')")
-        .expect("write after timeout");
+    runtime.exec("CREATE TABLE blocked (id TEXT)");
+    runtime.exec("INSERT INTO blocked (id) VALUES ('after')");
     runtime.checkpoint().expect("checkpoint after timeout");
 }
 
@@ -250,15 +233,9 @@ fn create_if_not_exists_does_not_block_on_active_dml() {
 
     let directory = tempfile::tempdir().expect("tempdir");
     let runtime = open_paged(&directory.path().join("data.rdb"));
-    runtime
-        .execute_query("CREATE TABLE busy_table (id TEXT, payload TEXT)")
-        .expect("create busy_table");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX busy_table_id ON busy_table (id)")
-        .expect("create unique index");
-    runtime
-        .execute_query("CREATE INDEX busy_table_payload ON busy_table (payload)")
-        .expect("create btree index");
+    runtime.exec("CREATE TABLE busy_table (id TEXT, payload TEXT)");
+    runtime.exec("CREATE UNIQUE INDEX busy_table_id ON busy_table (id)");
+    runtime.exec("CREATE INDEX busy_table_payload ON busy_table (payload)");
 
     let (ready_tx, ready_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -340,9 +317,7 @@ fn create_if_not_exists_waits_for_concurrent_catalog_ddl() {
 
     let directory = tempfile::tempdir().expect("tempdir");
     let runtime = open_paged(&directory.path().join("data.rdb"));
-    runtime
-        .execute_query("CREATE TABLE catalog_wait (id TEXT)")
-        .expect("create catalog_wait");
+    runtime.exec("CREATE TABLE catalog_wait (id TEXT)");
 
     let mut catalog_guard = LockerGuard::new(runtime.lock_manager());
     catalog_guard

@@ -202,13 +202,12 @@ fn constrain_collections(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RedDBOptions;
     use crate::auth::Role;
     use crate::runtime::statement_frame::test_support::FakeReadFrame;
     use crate::runtime::RedDBRuntime;
 
     fn rt() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt")
+        RedDBRuntime::in_memory().expect("rt")
     }
 
     fn set(items: &[&str]) -> HashSet<String> {
@@ -464,7 +463,6 @@ mod tests {
 #[cfg(test)]
 mod frame_regression_tests {
     use super::*;
-    use crate::api::RedDBOptions;
     use crate::auth::Role;
     use crate::runtime::execution_context::{
         snapshot_bundle, with_snapshot_bundle, SnapshotBundle,
@@ -577,7 +575,7 @@ mod frame_regression_tests {
 
     #[test]
     fn search_text_uses_frame_allowlist_and_identity_before_limit() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
             "CREATE TABLE docs (owner TEXT, body TEXT)",
             "CREATE TABLE secrets (owner TEXT, body TEXT)",
@@ -623,15 +621,12 @@ mod frame_regression_tests {
 
     #[test]
     fn search_text_reads_frame_snapshot_even_after_committed_update() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        rt.execute_query("CREATE TABLE docs (id INT PRIMARY KEY, body TEXT)")
-            .expect("table");
-        rt.execute_query("INSERT INTO docs (id,body) VALUES (1,'needle old')")
-            .expect("row");
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        rt.exec("CREATE TABLE docs (id INT PRIMARY KEY, body TEXT)");
+        rt.exec("INSERT INTO docs (id,body) VALUES (1,'needle old')");
         let mut frame = FakeReadFrame::with_visible(["docs".into()].into_iter().collect());
         frame.snapshot = rt.current_snapshot();
-        rt.execute_query("UPDATE docs SET body='needle new' WHERE id=1")
-            .expect("update");
+        rt.exec("UPDATE docs SET body='needle new' WHERE id=1");
         assert_eq!(text(&rt, &frame, 10), ["needle old"]);
         frame.snapshot = rt.current_snapshot();
         assert_eq!(text(&rt, &frame, 10), ["needle new"]);
@@ -639,7 +634,7 @@ mod frame_regression_tests {
 
     #[test]
     fn search_similar_filters_policy_before_topk_and_uses_frame_identity() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
             "CREATE VECTOR embeddings DIM 2 METRIC cosine",
             "INSERT INTO embeddings VECTOR (dense,content) VALUES ([1.0,0.0],'denied') WITH METADATA (owner='bob')",
@@ -675,7 +670,7 @@ mod frame_regression_tests {
     #[test]
     fn search_scope_preserves_own_savepoint_writes_and_aborts() {
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
             "CREATE TABLE docs (id INT, body TEXT)",
             "BEGIN",
@@ -699,10 +694,9 @@ mod frame_regression_tests {
         let mut rows = text(&rt, &scope, 10);
         rows.sort();
         assert_eq!(rows, ["needle child", "needle parent"]);
-        rt.execute_query("ROLLBACK TO SAVEPOINT child")
-            .expect("rollback child");
+        rt.exec("ROLLBACK TO SAVEPOINT child");
         assert_eq!(text(&rt, &scope, 10), ["needle parent"]);
-        rt.execute_query("ROLLBACK").expect("rollback parent");
+        rt.exec("ROLLBACK");
         assert!(text(&rt, &scope, 10).is_empty());
     }
 }

@@ -1,6 +1,6 @@
 use reddb::replication::cdc::{ChangeOperation, ChangeRecord};
 use reddb::replication::logical::{ApplyMode, LogicalApplyError, LogicalChangeApplier};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 
 fn record(term: u64, operation: ChangeOperation) -> ChangeRecord {
     ChangeRecord {
@@ -17,8 +17,7 @@ fn record(term: u64, operation: ChangeOperation) -> ChangeRecord {
 
 #[test]
 fn failed_new_term_record_still_fences_stale_term_in_live_apply_loop() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory())
-        .expect("in-memory replica runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("in-memory replica runtime boots");
     let applier = LogicalChangeApplier::new(0);
 
     let invalid_new_term_record = record(6, ChangeOperation::Insert);

@@ -938,9 +938,7 @@ mod hidden_rows_tests {
         assert_eq!(as_tenant("acme", || deleted(&runtime)), 1);
         assert_eq!(as_tenant("globex", || deleted(&runtime)), 2);
         assert_eq!(as_tenant("other", || deleted(&runtime)), 0);
-        runtime
-            .execute_query("CREATE POLICY small ON notes FOR SELECT USING (n < 2)")
-            .expect("policy");
+        runtime.exec("CREATE POLICY small ON notes FOR SELECT USING (n < 2)");
         assert_eq!(as_tenant("acme", || deleted(&runtime)), 0);
         assert_eq!(deleted(&runtime), 3);
     }

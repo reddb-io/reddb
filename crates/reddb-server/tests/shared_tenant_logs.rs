@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
@@ -38,18 +41,16 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
     if let Some(path) = std::env::var_os(WRITER_PATH) {
         let primary =
             RedDBRuntime::with_options(primary_options(Path::new(&path))).expect("open writer");
-        primary
-            .execute_query(SCHEMA.trim_end().trim_end_matches(';'))
-            .expect("shared log schema");
+        primary.exec(SCHEMA.trim_end().trim_end_matches(';'));
         let server = RedDBServer::new(primary.clone()).with_auth(auth);
         write_log_events(&server, &acme, "acme", &[1, 2, 3]);
         write_log_events(&server, &globex, "globex", &[1, 2, 3]);
         assert_packed_log_queries(&server, &acme, "acme", &[1, 2, 3]);
         assert_packed_log_queries(&server, &globex, "globex", &[1, 2, 3]);
 
-        primary.execute_query(
+        primary.exec(
             "CREATE HYPERTABLE machine_events TIME_COLUMN happened_at CHUNK_INTERVAL '1h' NO COLUMNAR"
-        ).expect("generic hypertable");
+        );
         let events: Vec<_> = [0_u64, 3_600_000_000_000]
             .into_iter()
             .flat_map(|hour| (1..=3).map(move |n| (hour + n, log_text("machine", n))))
@@ -59,11 +60,9 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
             .map(|(ts, text)| format!("({ts}, '{}')", text.replace('\'', "''")))
             .collect::<Vec<_>>()
             .join(", ");
-        primary
-            .execute_query(&format!(
-                "INSERT INTO machine_events (happened_at, details) VALUES {values}"
-            ))
-            .expect("insert unstructured hypertable rows");
+        primary.exec(&format!(
+            "INSERT INTO machine_events (happened_at, details) VALUES {values}"
+        ));
         primary
             .compact_append_only_history("machine_events")
             .expect("compact hypertable");
@@ -89,9 +88,9 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
         RedDBRuntime::with_options(primary_options(&primary_path)).expect("reopen primary");
     assert_packed_blocks(&primary, "shared_logs", 6, 2);
     assert_packed_blocks(&primary, "machine_events", 6, 2);
-    let result = primary.execute_query(
+    let result = primary.exec(
         "SELECT details FROM machine_events WHERE happened_at >= 3600000000000 ORDER BY happened_at"
-    ).expect("query reopened hypertable");
+    );
     let details: Vec<_> = result
         .result
         .records
@@ -260,9 +259,7 @@ fn verify_shared_logs(schema_in_backup: bool) {
     )
     .unwrap();
     let install_schema = || {
-        primary
-            .execute_query(SCHEMA.trim_end().trim_end_matches(';'))
-            .expect("install shared log schema");
+        primary.exec(SCHEMA.trim_end().trim_end_matches(';'));
     };
     if schema_in_backup {
         install_schema();

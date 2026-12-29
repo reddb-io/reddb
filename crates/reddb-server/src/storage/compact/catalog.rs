@@ -277,25 +277,20 @@ mod b99_tests {
             let rt = RedDBRuntime::with_options(options.clone()).expect("open fresh V14 db");
             assert_eq!(rt.db().store().format_version(), f::STORE_VERSION_CURRENT);
 
-            rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, label TEXT, amount INT)")
-                .expect("create table");
-            rt.execute_query(
+            rt.exec("CREATE TABLE items (id INT PRIMARY KEY, label TEXT, amount INT)");
+            rt.exec(
                 "INSERT INTO items (id, label, amount) VALUES (1, 'alpha', 42), (2, 'beta', 84)",
-            )
-            .expect("insert items");
+            );
 
-            rt.execute_query("CREATE TIMESERIES ticks")
-                .expect("create timeseries");
-            rt.execute_query(
+            rt.exec("CREATE TIMESERIES ticks");
+            rt.exec(
                 "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                  VALUES ('cpu', 1.5, 1700000000000000000, 900001, 'us-east', 40)",
-            )
-            .expect("insert ts 1");
-            rt.execute_query(
+            );
+            rt.exec(
                 "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                  VALUES ('cpu', 2.5, 1700000000000000001, 900002, 'eu-west', 41)",
-            )
-            .expect("insert ts 2");
+            );
 
             rt.checkpoint().expect("checkpoint v14 db");
             rt.graceful_shutdown(true).expect("shutdown v14 db");
@@ -331,9 +326,7 @@ mod b99_tests {
             f::STORE_VERSION_CURRENT
         );
 
-        let item_sum = reopened
-            .execute_query("SELECT COUNT(*) AS c, SUM(amount) AS s FROM items")
-            .expect("query compacted items");
+        let item_sum = reopened.exec("SELECT COUNT(*) AS c, SUM(amount) AS s FROM items");
         assert_eq!(
             item_sum.result.records[0].get("c"),
             Some(&Value::Integer(2))
@@ -343,9 +336,7 @@ mod b99_tests {
             Some(&Value::Integer(126))
         );
 
-        let ts_rows = reopened
-            .execute_query("SELECT id, region, units, value FROM ticks ORDER BY id")
-            .expect("query compacted timeseries custom fields");
+        let ts_rows = reopened.exec("SELECT id, region, units, value FROM ticks ORDER BY id");
         assert_eq!(ts_rows.result.records.len(), 2);
         assert_eq!(
             ts_rows.result.records[0].get("id"),
@@ -384,10 +375,8 @@ mod b99_tests {
                 .with_bounded_disk_residency(true);
             {
                 let rt = RedDBRuntime::with_options(options).expect("open db");
-                rt.execute_query("CREATE TABLE t (id INT PRIMARY KEY)")
-                    .expect("create table");
-                rt.execute_query("INSERT INTO t (id) VALUES (1)")
-                    .expect("insert row");
+                rt.exec("CREATE TABLE t (id INT PRIMARY KEY)");
+                rt.exec("INSERT INTO t (id) VALUES (1)");
                 rt.checkpoint().expect("checkpoint");
                 rt.graceful_shutdown(true).expect("shutdown");
             }

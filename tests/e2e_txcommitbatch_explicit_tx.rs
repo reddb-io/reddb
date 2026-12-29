@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 mod support;
 
@@ -29,9 +30,7 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
 }
 
 fn label_for_id(rt: &RedDBRuntime, table: &str, id: i64) -> Option<String> {
-    let result = rt
-        .execute_query(&format!("SELECT id, label FROM {table}"))
-        .expect("select rows");
+    let result = rt.exec(&format!("SELECT id, label FROM {table}"));
     result.result.records.iter().find_map(|record| {
         let row_id = match record
             .get("id")

@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -112,9 +115,7 @@ fn scalar_subquery_secret_computations_stay_typed_and_masked() {
         assert_eq!(result.result.records.len(), 1, "{sql}");
         assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(1)));
     }
-    let result = runtime
-        .execute_query("VAULT REVEAL red.vault.token")
-        .expect("explicit reveal");
+    let result = runtime.exec("VAULT REVEAL red.vault.token");
     assert_eq!(
         result.result.records[0].get("value"),
         Some(&Value::text("eight123"))
@@ -125,9 +126,7 @@ fn scalar_subquery_secret_computations_stay_typed_and_masked() {
 fn ordinary_scalar_subquery_literals_keep_public_values_and_errors_do_not_reveal_secrets() {
     let directory = tempfile::tempdir().expect("directory");
     let (runtime, _) = runtime(&directory.path().join("ordinary.rdb"));
-    let result = runtime
-        .execute_query("SELECT LENGTH((SELECT 'eight123')) AS value")
-        .expect("ordinary scalar");
+    let result = runtime.exec("SELECT LENGTH((SELECT 'eight123')) AS value");
     assert_eq!(
         result.result.records[0].get("value"),
         Some(&Value::Integer(8))

@@ -251,7 +251,7 @@ mod tests {
     #[tokio::test]
     async fn wss_upgrade_keeps_the_redwire_session_and_https_connection_alive() {
         use crate::server::{HttpTransport, RedDBServer};
-        use crate::{RedDBOptions, RedDBRuntime};
+        use crate::RedDBRuntime;
         use futures_util::{SinkExt, StreamExt};
         use reddb_wire::redwire::{
             build_client_hello_frame, drain_next_frame, frame_to_bytes, MessageKind,
@@ -269,7 +269,7 @@ mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let telemetry = Arc::clone(runtime.node_load_telemetry());
         let server = RedDBServer::new(runtime).with_websocket_allowed_origins(vec![ORIGIN.into()]);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

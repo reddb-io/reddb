@@ -3652,16 +3652,14 @@ mod tests {
             .with_auto_checkpoint(0);
         let mut runtime = RedDBRuntime::with_options(opts).expect("create paged runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         (dir, runtime)
     }
 
     #[test]
     fn b159_plain_document_projection_respects_contract_and_body_precedence() {
         let (_dir, rt) = make_resident_runtime();
-        rt.execute_query("CREATE DOCUMENT declared_docs").unwrap();
+        rt.exec("CREATE DOCUMENT declared_docs");
         let db = rt.db();
         db.store().create_collection("untyped_rows").unwrap();
         for table in ["declared_docs", "untyped_rows"] {
@@ -3809,8 +3807,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let _enabled = ScopedBorrowedDocScanOverride::force(true);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         let padding = Value::text("d".repeat(320));
         for i in 1..=1024 {
             insert_scan_fixture(
@@ -3878,8 +3875,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let _enabled = ScopedBorrowedDocScanOverride::force(true);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         let padding = Value::text("z".repeat(320));
         for i in 1..=1024 {
             let mut body = Vec::new();
@@ -3942,11 +3938,10 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT orders").unwrap();
-        rt.execute_query(
+        rt.exec("CREATE DOCUMENT orders");
+        rt.exec(
             r#"INSERT INTO orders DOCUMENT VALUES ({"n":1,"kind":"purchase","tags":["premium"]})"#,
-        )
-        .unwrap();
+        );
         for paged in [false, true] {
             if paged {
                 rt.checkpoint().unwrap();
@@ -3966,11 +3961,8 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT orders").unwrap();
-        rt.execute_query(
-            r#"INSERT INTO orders DOCUMENT VALUES ({"n":1,"Customer":{"name":"Ana"}})"#,
-        )
-        .unwrap();
+        rt.exec("CREATE DOCUMENT orders");
+        rt.exec(r#"INSERT INTO orders DOCUMENT VALUES ({"n":1,"Customer":{"name":"Ana"}})"#);
         for paged in [false, true] {
             if paged {
                 rt.checkpoint().unwrap();
@@ -3992,7 +3984,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT orders").unwrap();
+        rt.exec("CREATE DOCUMENT orders");
         for json in [
             r#"{"n":1,"rank_key":5,"items":[{"sku":"B"},{"sku":"x"}]}"#,
             r#"{"n":2,"rank_key":1,"items":[{"sku":"A"}]}"#,
@@ -4001,8 +3993,7 @@ mod tests {
             r#"{"n":5,"rank_key":2,"items":[{"sku":null}]}"#,
             r#"{"n":6,"rank_key":4,"items":[{"sku":"A"}]}"#,
         ] {
-            rt.execute_query(&format!("INSERT INTO orders DOCUMENT VALUES ({json})"))
-                .unwrap();
+            rt.exec(&format!("INSERT INTO orders DOCUMENT VALUES ({json})"));
         }
         for paged in [false, true] {
             if paged {
@@ -4046,11 +4037,11 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT orders").unwrap();
+        rt.exec("CREATE DOCUMENT orders");
         for (n, sort_code, owner) in [(3, 10, "M"), (2, 20, "M"), (4, 40, "R"), (1, 30, "M")] {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 r#"INSERT INTO orders DOCUMENT VALUES ({{"n":{n},"sort_code":{sort_code},"owner":{{"name":"{owner}"}},"items":[{{"sku":"A{n}"}}]}})"#
-            )).unwrap();
+            ));
         }
         for paged in [false, true] {
             if paged {
@@ -4107,8 +4098,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for (i, org) in ["acme", "other", "other"].iter().enumerate() {
             let profile = format!(r#"{{"org":"{org}"}}"#);
             insert_scan_fixture(
@@ -4159,8 +4149,7 @@ mod tests {
             );
             assert_eq!(rows[0].get("documents_fully_decoded"), Some(&Value::Null));
         }
-        rt.execute_query("CREATE TABLE ordinary_rows (n INT)")
-            .unwrap();
+        rt.exec("CREATE TABLE ordinary_rows (n INT)");
         let rows = query_records(&rt, "EXPLAIN ANALYZE SELECT n FROM ordinary_rows");
         assert!(rows[0].get("documents_scanned").is_none());
     }
@@ -4172,8 +4161,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_resident_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for (id, tag) in [(1, "premium"), (2, "basic")] {
             insert_scan_fixture(&rt, id, &[("tags", &Value::Array(vec![Value::text(tag)]))]);
             let rows = query_records(
@@ -4197,8 +4185,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_resident_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         let mut body = Vec::new();
         document_body_codec::encode(&[("score", &Value::Integer(2))], &mut body).unwrap();
         insert_raw_document_entity(
@@ -4233,9 +4220,8 @@ mod tests {
     #[test]
     fn explain_analyze_document_metrics_respect_row_level_security() {
         let (_dir, rt) = make_resident_runtime();
-        rt.execute_query("CREATE DOCUMENT private_docs").unwrap();
-        rt.execute_query("ALTER COLLECTION private_docs ENABLE ROW LEVEL SECURITY")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT private_docs");
+        rt.exec("ALTER COLLECTION private_docs ENABLE ROW LEVEL SECURITY");
         for sql in [
             "EXPLAIN ANALYZE SELECT * FROM private_docs",
             "EXPLAIN ANALYZE SELECT COUNT(*) AS n FROM private_docs",
@@ -4259,8 +4245,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .expect("collection");
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for (i, raw) in [
             r#"{"org":"org_7","active":true}"#,
             r#"{"org":"other"}"#,
@@ -4318,8 +4303,7 @@ mod tests {
         let _btc = ScopedDocBitmapCacheOverride::force(true);
         let _on = ScopedBorrowedDocScanOverride::force(true);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .expect("collection");
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for i in 0..1000i64 {
             insert_scan_fixture(
                 &rt,
@@ -4429,8 +4413,7 @@ mod tests {
         let _btc = ScopedDocBitmapCacheOverride::force(true);
         let _on = ScopedBorrowedDocScanOverride::force(true);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .expect("collection");
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for i in 0..1000i64 {
             let other = if i < 600 {
                 Value::Float(7.5)
@@ -4505,9 +4488,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT dup_docs")
-            .expect("create doc collection");
+        runtime.exec("CREATE DOCUMENT dup_docs");
         let fixtures: [(u64, &[(&str, Value)]); 3] = [
             (
                 1,
@@ -4620,9 +4601,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT collide_docs")
-            .expect("create doc collection");
+        runtime.exec("CREATE DOCUMENT collide_docs");
         let mut body1 = Vec::new();
         document_body_codec::encode(
             &[
@@ -4740,9 +4719,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT dict_docs")
-            .expect("create");
+        runtime.exec("CREATE DOCUMENT dict_docs");
         let mut map = StdHashMap::new();
         map.insert("body".to_string(), Value::Json(dict_body));
         insert_raw_document_entity(&runtime, "dict_docs", 1, map);
@@ -4775,9 +4752,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT nested_docs")
-            .expect("create");
+        runtime.exec("CREATE DOCUMENT nested_docs");
 
         for i in 1u64..=300 {
             let org = format!("org_{}", i % 6);
@@ -4896,26 +4871,18 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT rls_docs")
-            .expect("create");
+        runtime.exec("CREATE DOCUMENT rls_docs");
         for i in 1u64..=40 {
             let owner = if i % 2 == 0 { "alice" } else { "bob" };
             let sql = format!(
                 r#"INSERT INTO rls_docs DOCUMENT VALUES ({{"owner":"{owner}","score":{i}}})"#
             );
-            runtime.execute_query(&sql).expect("insert");
+            runtime.exec(&sql);
         }
         runtime.checkpoint().expect("checkpoint");
 
-        runtime
-            .execute_query("ALTER COLLECTION rls_docs ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
-        runtime
-            .execute_query(
-                "CREATE POLICY alice_only ON rls_docs FOR SELECT USING (owner = 'alice')",
-            )
-            .expect("create policy");
+        runtime.exec("ALTER COLLECTION rls_docs ENABLE ROW LEVEL SECURITY");
+        runtime.exec("CREATE POLICY alice_only ON rls_docs FOR SELECT USING (owner = 'alice')");
 
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
         auth.bootstrap("admin", "admin-pw").expect("bootstrap");
@@ -4950,9 +4917,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT masked_docs")
-            .expect("create");
+        runtime.exec("CREATE DOCUMENT masked_docs");
         for i in 1u64..=20 {
             let email = format!("user{i}@secret.io");
             let mut body = Vec::new();
@@ -5020,9 +4985,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_paged_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT wide_docs")
-            .expect("create");
+        runtime.exec("CREATE DOCUMENT wide_docs");
 
         const ROWS: u64 = 2_400;
         let pad_a = "a".repeat(28);
@@ -5215,9 +5178,7 @@ mod tests {
             .with_auto_checkpoint(0);
         let mut runtime = RedDBRuntime::with_options(opts).expect("create resident runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         (dir, runtime)
     }
 
@@ -5228,9 +5189,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_resident_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT res_docs")
-            .expect("create res_docs");
+        runtime.exec("CREATE DOCUMENT res_docs");
 
         for i in 1u64..=320 {
             let region = format!("reg_{}", i % 6);
@@ -5341,15 +5300,14 @@ mod tests {
             let _on = ScopedBorrowedDocScanOverride::force(true);
             let _w = ScopedResidentDocWorkersOverride::force(2);
             let before = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
-            runtime.execute_query("BEGIN").expect("begin");
+            runtime.exec("BEGIN");
             runtime
-                .execute_query(
+                .exec(
                     r#"INSERT INTO res_docs DOCUMENT VALUES ({"doc_id":999,"region":"reg_0","score":99,"amount":100})"#,
-                )
-                .expect("tx insert");
+                );
             let during = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
             assert_ne!(during[0].get("cnt"), before[0].get("cnt"));
-            runtime.execute_query("ROLLBACK").expect("rollback");
+            runtime.exec("ROLLBACK");
             let after = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
             assert_eq!(after[0].get("cnt"), before[0].get("cnt"));
         }
@@ -5420,9 +5378,7 @@ mod tests {
             assert!(metrics.borrowed_rows >= 450);
             assert_eq!(metrics.owned_hot_page_clones, 0);
         }
-        runtime
-            .execute_query("CREATE DOCUMENT dup_res_docs")
-            .expect("create dup_res_docs");
+        runtime.exec("CREATE DOCUMENT dup_res_docs");
         let mut dup_body = Vec::new();
         document_body_codec::encode(
             &[
@@ -5453,9 +5409,7 @@ mod tests {
             assert_eq!(gt50.len(), 1);
             assert_eq!(gt50[0].get("score"), Some(&Value::Integer(88)));
         }
-        runtime
-            .execute_query("CREATE DOCUMENT secret_res_docs")
-            .expect("create secret_res_docs");
+        runtime.exec("CREATE DOCUMENT secret_res_docs");
         let mut sec_body = Vec::new();
         document_body_codec::encode(
             &[
@@ -5586,9 +5540,7 @@ mod tests {
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
 
         let (_dir, runtime) = make_resident_runtime();
-        runtime
-            .execute_query("CREATE DOCUMENT scale_docs")
-            .expect("create scale_docs");
+        runtime.exec("CREATE DOCUMENT scale_docs");
 
         const ROWS: u64 = 24_500;
         let pad_a = "a".repeat(32);
@@ -5785,54 +5737,34 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .unwrap();
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt
         };
 
         let (alpha_rid, first_rid, null_id_rid) = {
             let rt = open();
-            rt.execute_query("CREATE DOCUMENT docs_no_id").unwrap();
-            rt.execute_query(
-                r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"alpha","score":10})"#,
-            )
-            .unwrap();
-            rt.execute_query(
-                r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"beta","score":20})"#,
-            )
-            .unwrap();
-            let alpha_row = rt
-                .execute_query("SELECT rid FROM docs_no_id WHERE name = 'alpha'")
-                .unwrap();
+            rt.exec("CREATE DOCUMENT docs_no_id");
+            rt.exec(r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"alpha","score":10})"#);
+            rt.exec(r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"beta","score":20})"#);
+            let alpha_row = rt.exec("SELECT rid FROM docs_no_id WHERE name = 'alpha'");
             let alpha_rid = match alpha_row.result.records[0].get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
                 other => panic!("expected alpha rid, got {other:?}"),
             };
-            rt.execute_query("CREATE DOCUMENT docs_with_id").unwrap();
-            rt.execute_query(
-                r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":50,"name":"first"})"#,
-            )
-            .unwrap();
-            let first_row = rt
-                .execute_query("SELECT rid FROM docs_with_id WHERE name = 'first'")
-                .unwrap();
+            rt.exec("CREATE DOCUMENT docs_with_id");
+            rt.exec(r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":50,"name":"first"})"#);
+            let first_row = rt.exec("SELECT rid FROM docs_with_id WHERE name = 'first'");
             let first_rid = match first_row.result.records[0].get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
                 other => panic!("expected first rid, got {other:?}"),
             };
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 r#"INSERT INTO docs_with_id DOCUMENT VALUES ({{"id":{first_rid},"name":"second"}})"#
-            ))
-            .unwrap();
-            rt.execute_query(
-                r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":null,"name":"null_id"})"#,
-            )
-            .unwrap();
-            let null_row = rt
-                .execute_query("SELECT rid FROM docs_with_id WHERE name = 'null_id'")
-                .unwrap();
+            ));
+            rt.exec(r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":null,"name":"null_id"})"#);
+            let null_row = rt.exec("SELECT rid FROM docs_with_id WHERE name = 'null_id'");
             let null_id_rid = match null_row.result.records[0].get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
@@ -5840,11 +5772,9 @@ mod tests {
             };
 
             let verify = |rt: &RedDBRuntime, phase: &str| {
-                let hit_plain = rt
-                    .execute_query(&format!(
-                        "SELECT name FROM docs_no_id WHERE id = {alpha_rid}"
-                    ))
-                    .unwrap();
+                let hit_plain = rt.exec(&format!(
+                    "SELECT name FROM docs_no_id WHERE id = {alpha_rid}"
+                ));
                 assert_eq!(hit_plain.result.records.len(), 1, "{phase}: plain id hit");
                 assert_eq!(
                     hit_plain.result.records[0].get("name"),
@@ -5852,11 +5782,9 @@ mod tests {
                     "{phase}: plain id name"
                 );
                 let _ = take_last_borrowed_doc_scan_metrics();
-                let hit_borrowed = rt
-                    .execute_query(&format!(
-                        "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
-                    ))
-                    .unwrap();
+                let hit_borrowed = rt.exec(&format!(
+                    "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
+                ));
                 assert_eq!(
                     hit_borrowed.result.records.len(),
                     1,
@@ -5872,19 +5800,15 @@ mod tests {
                     m.borrowed_rows >= 2,
                     "{phase}: expected borrowed scan, got {m:?}"
                 );
-                let body_miss = rt
-                    .execute_query(&format!(
-                        "SELECT name FROM docs_no_id WHERE body.id BETWEEN {alpha_rid} AND {alpha_rid}"
-                    ))
-                    .unwrap();
+                let body_miss = rt.exec(&format!(
+                    "SELECT name FROM docs_no_id WHERE body.id BETWEEN {alpha_rid} AND {alpha_rid}"
+                ));
                 assert_eq!(
                     body_miss.result.records.len(),
                     0,
                     "{phase}: body.id must not fall back to logical_id"
                 );
-                let by_50 = rt
-                    .execute_query("SELECT name FROM docs_with_id WHERE id BETWEEN 50 AND 50")
-                    .unwrap();
+                let by_50 = rt.exec("SELECT name FROM docs_with_id WHERE id BETWEEN 50 AND 50");
                 assert_eq!(by_50.result.records.len(), 1, "{phase}: explicit id=50");
                 assert_eq!(
                     by_50.result.records[0].get("name"),
@@ -5896,7 +5820,7 @@ mod tests {
                         "SELECT name FROM docs_with_id WHERE id BETWEEN {first_rid} AND {first_rid}"
                     ),
                 ] {
-                    let by_collision = rt.execute_query(&sql).unwrap();
+                    let by_collision = rt.exec(&sql);
                     assert_eq!(
                         by_collision.result.records.len(),
                         1,
@@ -5913,7 +5837,7 @@ mod tests {
                         "SELECT name FROM docs_with_id WHERE id BETWEEN {null_id_rid} AND {null_id_rid}"
                     ),
                 ] {
-                    let by_null_rid = rt.execute_query(&sql).unwrap();
+                    let by_null_rid = rt.exec(&sql);
                     assert_eq!(
                         by_null_rid.result.records.len(),
                         0,
@@ -5929,11 +5853,9 @@ mod tests {
         };
         let reopened = open();
         let _ = take_last_borrowed_doc_scan_metrics();
-        let hit = reopened
-            .execute_query(&format!(
-                "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
-            ))
-            .unwrap();
+        let hit = reopened.exec(&format!(
+            "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
+        ));
         assert_eq!(hit.result.records.len(), 1, "cold_reopen: id fallback hit");
         assert_eq!(
             hit.result.records[0].get("name"),
@@ -5945,22 +5867,18 @@ mod tests {
             "cold_reopen: expected borrowed scan, got {m:?}"
         );
 
-        let by_collision = reopened
-            .execute_query(&format!(
-                "SELECT name FROM docs_with_id WHERE id BETWEEN {first_rid} AND {first_rid}"
-            ))
-            .unwrap();
+        let by_collision = reopened.exec(&format!(
+            "SELECT name FROM docs_with_id WHERE id BETWEEN {first_rid} AND {first_rid}"
+        ));
         assert_eq!(by_collision.result.records.len(), 1);
         assert_eq!(
             by_collision.result.records[0].get("name"),
             Some(&Value::text("second"))
         );
 
-        let by_null_rid = reopened
-            .execute_query(&format!(
-                "SELECT name FROM docs_with_id WHERE id BETWEEN {null_id_rid} AND {null_id_rid}"
-            ))
-            .unwrap();
+        let by_null_rid = reopened.exec(&format!(
+            "SELECT name FROM docs_with_id WHERE id BETWEEN {null_id_rid} AND {null_id_rid}"
+        ));
         assert_eq!(by_null_rid.result.records.len(), 0);
     }
 
@@ -5970,8 +5888,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .expect("collection");
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         let item = |price| Value::Json(format!(r#"{{"price":{price}}}"#).into_bytes());
         for (index, (tags, items)) in [
             (
@@ -6112,8 +6029,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .expect("collection");
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         for (index, tags) in [
             r#"["cor10"]"#,
             r#"["cor1","cor1"]"#,
@@ -6159,8 +6075,7 @@ mod tests {
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
         let (_dir, rt) = make_paged_runtime();
-        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
-            .unwrap();
+        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
         let hit = Value::Array(vec![Value::text("premium")]);
         let miss = Value::Array(vec![Value::text("regular")]);
         for (index, mut fields) in [

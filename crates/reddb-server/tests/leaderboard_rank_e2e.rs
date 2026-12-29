@@ -1,13 +1,16 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -111,9 +114,7 @@ fn approx_rank_of(rt: &RedDBRuntime, sql: &str) -> Option<ApproxRow> {
 }
 
 fn rid_of(rt: &RedDBRuntime, table: &str, name: &str) -> u64 {
-    let result = rt
-        .execute_query(&format!("SELECT * FROM {table}"))
-        .expect("scan");
+    let result = rt.exec(&format!("SELECT * FROM {table}"));
     for rec in &result.result.records {
         let matches = matches!(rec.get("name"), Some(Value::Text(t)) if t.as_ref() == name);
         if matches {
@@ -145,7 +146,7 @@ fn ranking_is_declared_as_a_catalog_capability() {
         "CREATE RANKING top_players ON players (score DESC) TOP 100",
     );
 
-    let shown = rt.execute_query("SHOW RANKINGS").expect("show rankings");
+    let shown = rt.exec("SHOW RANKINGS");
     assert_eq!(shown.result.records.len(), 1, "one ranking declared");
     let rec = &shown.result.records[0];
     assert!(matches!(rec.get("name"), Some(Value::Text(t)) if t.as_ref() == "top_players"));
@@ -202,9 +203,7 @@ fn rank_of_row_agrees_with_order_by_and_window_rank() {
         rank_of(&rt, &format!("RANK OF {} IN r", id("dave"))),
         Some(5)
     );
-    let windowed = rt
-        .execute_query("SELECT name, RANK() OVER (ORDER BY score DESC) AS rnk FROM players")
-        .expect("window rank");
+    let windowed = rt.exec("SELECT name, RANK() OVER (ORDER BY score DESC) AS rnk FROM players");
     let mut by_name: Vec<(String, i64)> = windowed
         .result
         .records
@@ -261,13 +260,11 @@ fn uncommitted_row_in_another_transaction_does_not_shift_rank() {
     let writer = rt.clone();
     let writer_thread = thread::spawn(move || {
         set_current_connection_id(2);
-        writer.execute_query("BEGIN").expect("begin");
-        writer
-            .execute_query("INSERT INTO players (name, score) VALUES ('dave', 90)")
-            .expect("insert dave");
+        writer.exec("BEGIN");
+        writer.exec("INSERT INTO players (name, score) VALUES ('dave', 90)");
         inserted_tx.send(()).expect("signal inserted");
         commit_rx.recv().expect("await commit signal");
-        writer.execute_query("COMMIT").expect("commit");
+        writer.exec("COMMIT");
         clear_current_connection_id();
     });
     inserted_rx.recv().expect("await insert");
@@ -564,9 +561,7 @@ fn top_n_order_by_limit_is_unchanged() {
     );
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
 
-    let top2 = rt
-        .execute_query("SELECT name FROM players ORDER BY score DESC LIMIT 2")
-        .expect("top-2");
+    let top2 = rt.exec("SELECT name FROM players ORDER BY score DESC LIMIT 2");
     let names: Vec<String> = top2
         .result
         .records

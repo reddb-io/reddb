@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -136,15 +137,12 @@ fn attach_policy_to_user(
 fn set_secret_persists_to_vault_and_show_masks_value() {
     let (_path, rt, auth) = open_runtime_with_vault("secret_sql_set_show");
 
-    let set = rt
-        .execute_query("SET SECRET mycompany.stripe.key = 'sk_live'")
-        .expect("SET SECRET should succeed");
+    let set = rt.exec("SET SECRET mycompany.stripe.key = 'sk_live'");
     assert_eq!(set.statement, "set_secret");
 
     assert!(auth.vault_kv_get("mycompany.stripe.key").is_none());
     assert_eq!(
-        rt.execute_query("VAULT REVEAL red.vault.mycompany.stripe.key")
-            .expect("canonical vault entry")
+        rt.exec("VAULT REVEAL red.vault.mycompany.stripe.key")
             .result
             .records[0]
             .get("value"),
@@ -161,9 +159,7 @@ fn set_secret_persists_to_vault_and_show_masks_value() {
     )
     .expect("seed internal red.config key");
 
-    let result = rt
-        .execute_query("SHOW SECRETS")
-        .expect("SHOW SECRET should succeed");
+    let result = rt.exec("SHOW SECRETS");
     assert_eq!(result.result.records.len(), 1);
     let record = &result.result.records[0];
     assert_eq!(
@@ -172,8 +168,7 @@ fn set_secret_persists_to_vault_and_show_masks_value() {
     );
     assert_eq!(record.get("value"), Some(&Value::Text("***".into())));
 
-    rt.execute_query("DELETE SECRET mycompany.stripe.key")
-        .expect("DELETE SECRET should succeed");
+    rt.exec("DELETE SECRET mycompany.stripe.key");
     assert!(auth.vault_kv_get("mycompany.stripe.key").is_none());
 }
 
@@ -249,10 +244,8 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
             "source runtime should open",
         );
         let _auth = attach_vault(&rt, CLI_CERTIFICATE);
-        rt.execute_query("SET CONFIG demo.enabled = true")
-            .expect("SET CONFIG should succeed");
-        rt.execute_query("SET SECRET mycompany.payments.key = 'sk_cli_secret'")
-            .expect("SET SECRET should succeed");
+        rt.exec("SET CONFIG demo.enabled = true");
+        rt.exec("SET SECRET mycompany.payments.key = 'sk_cli_secret'");
         rt.checkpoint().expect("source checkpoint should succeed");
     }
     {
@@ -263,8 +256,7 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
         let auth = attach_vault(&rt, CLI_CERTIFICATE);
         assert!(auth.vault_kv_get("mycompany.payments.key").is_none());
         assert_eq!(
-            rt.execute_query("VAULT REVEAL red.vault.mycompany.payments.key")
-                .expect("reopened vault entry")
+            rt.exec("VAULT REVEAL red.vault.mycompany.payments.key")
                 .result
                 .records[0]
                 .get("value"),
@@ -323,16 +315,13 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
     let auth = attach_vault(&rt, CLI_CERTIFICATE);
     assert!(auth.vault_kv_get("mycompany.payments.key").is_none());
     assert_eq!(
-        rt.execute_query("VAULT REVEAL red.vault.mycompany.payments.key")
-            .expect("restored vault entry")
+        rt.exec("VAULT REVEAL red.vault.mycompany.payments.key")
             .result
             .records[0]
             .get("value"),
         Some(&Value::text("sk_cli_secret"))
     );
-    let config = rt
-        .execute_query("SELECT $red.config.demo.enabled")
-        .expect("config should restore");
+    let config = rt.exec("SELECT $red.config.demo.enabled");
     assert_eq!(config.result.records.len(), 1);
 
     drop(source_guard);
@@ -344,24 +333,18 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
 fn dollar_secret_reference_masks_projection_and_resolves_in_filter() {
     let (_path, rt, _auth) = open_runtime_with_vault("secret_sql_dollar_ref");
 
-    rt.execute_query("CREATE TABLE tokens (id INT, token TEXT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO tokens (id, token) VALUES (1, 'match-me'), (2, 'other')")
-        .expect("insert rows");
-    rt.execute_query("SET SECRET mycompany.tokens.active = 'match-me'")
-        .expect("set secret");
+    rt.exec("CREATE TABLE tokens (id INT, token TEXT)");
+    rt.exec("INSERT INTO tokens (id, token) VALUES (1, 'match-me'), (2, 'other')");
+    rt.exec("SET SECRET mycompany.tokens.active = 'match-me'");
 
-    let projected = rt
-        .execute_query("SELECT $secret.mycompany.tokens.active AS secret_value FROM tokens LIMIT 1")
-        .expect("project secret");
+    let projected =
+        rt.exec("SELECT $secret.mycompany.tokens.active AS secret_value FROM tokens LIMIT 1");
     assert!(matches!(
         projected.result.records[0].get("secret_value"),
         Some(Value::Secret(_))
     ));
 
-    let filtered = rt
-        .execute_query("SELECT id FROM tokens WHERE token = $secret.mycompany.tokens.active")
-        .expect("filter by secret");
+    let filtered = rt.exec("SELECT id FROM tokens WHERE token = $secret.mycompany.tokens.active");
     assert_eq!(filtered.result.records.len(), 1);
     assert_eq!(
         filtered.result.records[0].get("id"),
@@ -376,10 +359,8 @@ fn dollar_secret_reference_requires_secret_read_policy_in_policy_only_mode() {
 
     auth.vault_kv_try_set("acme.key".to_string(), "match-me".to_string())
         .expect("seed secret directly");
-    rt.execute_query("CREATE TABLE tokens (id INT, token TEXT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO tokens (id, token) VALUES (1, 'match-me')")
-        .expect("insert row");
+    rt.exec("CREATE TABLE tokens (id INT, token TEXT)");
+    rt.exec("INSERT INTO tokens (id, token) VALUES (1, 'match-me')");
     attach_policy_to_user(
         &auth,
         "alice",
@@ -459,10 +440,8 @@ fn legacy_rbac_admin_can_read_and_write_user_managed_secrets_without_policy() {
     })
     .expect("legacy admin should write user-managed secrets");
 
-    rt.execute_query("CREATE TABLE tokens (id INT, token TEXT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO tokens (id, token) VALUES (1, 'legacy')")
-        .expect("insert row");
+    rt.exec("CREATE TABLE tokens (id INT, token TEXT)");
+    rt.exec("INSERT INTO tokens (id, token) VALUES (1, 'legacy')");
     auth.create_user("admin", "p", Role::Admin).unwrap();
     attach_policy_to_user(&auth, "admin", "select-any", &["select"], &["table:any"]);
     let read = as_user("admin", Role::Admin, || {
@@ -486,12 +465,9 @@ fn legacy_rbac_admin_can_read_and_write_user_managed_secrets_without_policy() {
 fn dollar_secret_reference_does_not_resolve_reserved_red_secret_namespace() {
     let (_path, rt, auth) = open_runtime_with_vault("secret_sql_dollar_reserved_red_ref");
 
-    rt.execute_query("CREATE TABLE tokens (id INT, token TEXT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO tokens (id, token) VALUES (1, 'user-match'), (2, 'other')")
-        .expect("insert rows");
-    rt.execute_query("SET SECRET acme.key = 'user-match'")
-        .expect("set user secret");
+    rt.exec("CREATE TABLE tokens (id INT, token TEXT)");
+    rt.exec("INSERT INTO tokens (id, token) VALUES (1, 'user-match'), (2, 'other')");
+    rt.exec("SET SECRET acme.key = 'user-match'");
     auth.vault_kv_try_set(
         "red.secret.synthetic".to_string(),
         "vault-internal-value".to_string(),
@@ -503,33 +479,25 @@ fn dollar_secret_reference_does_not_resolve_reserved_red_secret_namespace() {
     )
     .expect("seed internal provider key");
 
-    let aes_alias = rt
-        .execute_query("SELECT $secret.aes_key AS secret_value FROM tokens LIMIT 1")
-        .expect("project AES alias");
+    let aes_alias = rt.exec("SELECT $secret.aes_key AS secret_value FROM tokens LIMIT 1");
     assert_eq!(
         aes_alias.result.records[0].get("secret_value"),
         Some(&Value::Null)
     );
-    let explicit_reserved = rt
-        .execute_query("SELECT $secret.red.secret.aes_key AS secret_value FROM tokens LIMIT 1")
-        .expect("project explicit reserved secret");
+    let explicit_reserved =
+        rt.exec("SELECT $secret.red.secret.aes_key AS secret_value FROM tokens LIMIT 1");
     assert_eq!(
         explicit_reserved.result.records[0].get("secret_value"),
         Some(&Value::Null)
     );
-    let provider_key = rt
-        .execute_query(
-            "SELECT $secret.ai.anthropic.default.api_key AS secret_value FROM tokens LIMIT 1",
-        )
-        .expect("project provider secret");
+    let provider_key =
+        rt.exec("SELECT $secret.ai.anthropic.default.api_key AS secret_value FROM tokens LIMIT 1");
     assert_eq!(
         provider_key.result.records[0].get("secret_value"),
         Some(&Value::Null)
     );
 
-    let filtered = rt
-        .execute_query("SELECT id FROM tokens WHERE token = $secret.acme.key")
-        .expect("filter by user secret");
+    let filtered = rt.exec("SELECT id FROM tokens WHERE token = $secret.acme.key");
     assert_eq!(filtered.result.records.len(), 1);
     assert_eq!(
         filtered.result.records[0].get("id"),
@@ -541,24 +509,17 @@ fn dollar_secret_reference_does_not_resolve_reserved_red_secret_namespace() {
 fn dollar_config_reference_resolves_plaintext_config() {
     let (_path, rt, _auth) = open_runtime_with_vault("secret_sql_dollar_config_ref");
 
-    rt.execute_query("CREATE TABLE tokens (id INT, token TEXT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO tokens (id, token) VALUES (1, 'cfg-match'), (2, 'other')")
-        .expect("insert rows");
-    rt.execute_query("SET CONFIG tokens.active = 'cfg-match'")
-        .expect("set config");
+    rt.exec("CREATE TABLE tokens (id INT, token TEXT)");
+    rt.exec("INSERT INTO tokens (id, token) VALUES (1, 'cfg-match'), (2, 'other')");
+    rt.exec("SET CONFIG tokens.active = 'cfg-match'");
 
-    let projected = rt
-        .execute_query("SELECT $red.config.tokens.active AS active FROM tokens LIMIT 1")
-        .expect("project config");
+    let projected = rt.exec("SELECT $red.config.tokens.active AS active FROM tokens LIMIT 1");
     assert_eq!(
         projected.result.records[0].get("active"),
         Some(&Value::Text("cfg-match".into()))
     );
 
-    let filtered = rt
-        .execute_query("SELECT id FROM tokens WHERE token = $red.config.tokens.active")
-        .expect("filter by config");
+    let filtered = rt.exec("SELECT id FROM tokens WHERE token = $red.config.tokens.active");
     assert_eq!(filtered.result.records.len(), 1);
     assert_eq!(
         filtered.result.records[0].get("id"),

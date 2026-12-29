@@ -1,11 +1,14 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use reddb_server::RedDBRuntime;
+use runtime_ext::RuntimeTestExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -26,9 +29,7 @@ fn timeout_path_increments_started_and_timed_out_with_histogram_sample() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qwt_timeout");
     exec(&rt, "QUEUE GROUP CREATE qwt_timeout workers");
-    let read = rt
-        .execute_query("QUEUE READ qwt_timeout GROUP workers CONSUMER c1 COUNT 1 WAIT 120ms")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qwt_timeout GROUP workers CONSUMER c1 COUNT 1 WAIT 120ms");
     assert!(
         read.result.records.is_empty(),
         "timeout should return empty projection"
@@ -96,9 +97,7 @@ fn wake_path_increments_woken_counter_and_histogram() {
         exec(&producer_rt, "QUEUE PUSH qwt_wake 'hi'");
     });
 
-    let read = rt
-        .execute_query("QUEUE READ qwt_wake GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qwt_wake GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     producer.join().unwrap();
     assert_eq!(
         read.result.records.len(),
@@ -162,9 +161,7 @@ fn immediate_read_does_not_increment_wait_counters() {
     exec(&rt, "CREATE QUEUE qwt_imm");
     exec(&rt, "QUEUE GROUP CREATE qwt_imm workers");
     exec(&rt, "QUEUE PUSH qwt_imm 'ready'");
-    let read = rt
-        .execute_query("QUEUE READ qwt_imm GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect("read");
+    let read = rt.exec("QUEUE READ qwt_imm GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     assert_eq!(read.result.records.len(), 1);
 
     let snap = rt.queue_telemetry_snapshot();
@@ -197,18 +194,14 @@ fn normal_wait_outcomes_do_not_emit_operator_events() {
     exec(&rt, "CREATE QUEUE qwt_audit");
     exec(&rt, "QUEUE GROUP CREATE qwt_audit workers");
 
-    let _ = rt
-        .execute_query("QUEUE READ qwt_audit GROUP workers CONSUMER c1 COUNT 1 WAIT 80ms")
-        .expect("timeout read");
+    let _ = rt.exec("QUEUE READ qwt_audit GROUP workers CONSUMER c1 COUNT 1 WAIT 80ms");
 
     let producer_rt = rt.clone();
     let producer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(40));
         exec(&producer_rt, "QUEUE PUSH qwt_audit 'go'");
     });
-    let _ = rt
-        .execute_query("QUEUE READ qwt_audit GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect("wake read");
+    let _ = rt.exec("QUEUE READ qwt_audit GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     producer.join().unwrap();
     exec(&rt, "CREATE QUEUE qwt_audit_cancel");
     exec(&rt, "QUEUE GROUP CREATE qwt_audit_cancel workers");

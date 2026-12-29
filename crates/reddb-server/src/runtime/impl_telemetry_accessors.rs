@@ -520,9 +520,7 @@ mod tests {
             },
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER)")
-            .expect("table");
+        runtime.exec("CREATE TABLE t (id INTEGER)");
         runtime.checkpoint().expect("checkpoint");
         let answer = crate::server::RedDBServer::new(runtime)
             .handle_query(br#"{"query":"INSERT INTO t (id) VALUES (1)"}"#.to_vec());
@@ -542,9 +540,7 @@ mod tests {
             },
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER)")
-            .expect("table");
+        runtime.exec("CREATE TABLE t (id INTEGER)");
         let server = crate::server::RedDBServer::new(runtime);
         let insert = |rows: &str| {
             let query = format!(r#"{{"query":"INSERT INTO t (id) VALUES {rows}"}}"#);

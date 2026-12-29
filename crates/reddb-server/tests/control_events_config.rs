@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -156,10 +159,8 @@ fn put_and_delete_config_emit_allowed_events_with_hashed_payload() {
     let ledger = Arc::new(CapturingLedger::default());
     let rt = runtime_with_ledger(ledger.clone());
 
-    rt.execute_query("PUT CONFIG app_settings api_key = 'hunter2'")
-        .expect("put config");
-    rt.execute_query("DELETE CONFIG app_settings api_key")
-        .expect("delete config");
+    rt.exec("PUT CONFIG app_settings api_key = 'hunter2'");
+    rt.exec("DELETE CONFIG app_settings api_key");
 
     let events: Vec<_> = captured_config_events(&ledger)
         .into_iter()
@@ -272,9 +273,7 @@ fn compliance_mode_rolls_back_config_write_when_allowed_event_fails() {
         .expect_err("failing ledger aborts write");
     assert!(err.to_string().contains("control-event persistence failed"));
 
-    let missing = rt
-        .execute_query("GET CONFIG app_settings api_key")
-        .expect("empty config read should succeed");
+    let missing = rt.exec("GET CONFIG app_settings api_key");
     assert_eq!(
         missing.result.records[0].get("version"),
         Some(&Value::Null),

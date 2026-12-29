@@ -2,7 +2,7 @@ use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::grpc::proto::{red_db_client::RedDbClient, Empty, QueryRequest};
 use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
 use reddb_server::wire::redwire::start_redwire_listener_on;
-use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime, RedDBServer};
 use reddb_wire::redwire::{
     build_auth_response_bearer_payload, build_auth_response_frame, build_client_hello_frame,
     build_ping_frame, build_query_frame, read_frame_async, write_frame_async, Frame, MessageKind,
@@ -155,7 +155,7 @@ async fn a_caller_has_one_limit_for_all_connections() {
 }
 
 async fn limits() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE letters (id INT)",
         "INSERT INTO letters (id) VALUES (1)",

@@ -2733,19 +2733,17 @@ mod receipt_tests {
         {
             let rt = open();
             for table in ["items", "private_items"] {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "CREATE TABLE {table} (tenant_id TEXT, id INT, PRIMARY KEY (tenant_id,id))"
-                ))
-                .unwrap();
+                ));
             }
             rt.db()
                 .change_pg_publication("p", Some(&["items".into()]))
                 .unwrap();
             for table in ["items", "private_items"] {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO {table} (tenant_id,id) VALUES ('a',1),('b',1)"
-                ))
-                .unwrap();
+                ));
             }
             for sql in [
                 "BEGIN",
@@ -2759,7 +2757,7 @@ mod receipt_tests {
                 "DELETE FROM private_items WHERE id=2",
                 "COMMIT",
             ] {
-                rt.execute_query(sql).unwrap();
+                rt.exec(sql);
             }
         }
         let rt = open();
@@ -2823,10 +2821,8 @@ mod receipt_tests {
         )
         .unwrap();
         for table in 0..3 {
-            rt.execute_query(&format!("CREATE TABLE items{table} (n INTEGER)"))
-                .unwrap();
-            rt.execute_query(&format!("INSERT INTO items{table} (n) VALUES (0)"))
-                .unwrap();
+            rt.exec(&format!("CREATE TABLE items{table} (n INTEGER)"));
+            rt.exec(&format!("INSERT INTO items{table} (n) VALUES (0)"));
         }
         let primary = rt.primary_replication().unwrap();
         let store = rt.db().store();
@@ -2838,8 +2834,7 @@ mod receipt_tests {
                 .map(|table| {
                     let rt = &rt;
                     scope.spawn(move || {
-                        rt.execute_query(&format!("UPDATE items{table} SET n = 1"))
-                            .unwrap();
+                        rt.exec(&format!("UPDATE items{table} SET n = 1"));
                     })
                 })
                 .collect();
@@ -2886,8 +2881,7 @@ mod receipt_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .unwrap();
-        rt.execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
-            .unwrap();
+        rt.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");
         let base_lsn = rt.primary_replication().unwrap().current_logical_lsn();
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
@@ -2899,10 +2893,9 @@ mod receipt_tests {
                 b.wait();
                 for j in 0..10usize {
                     let id = (w * 10 + j + 1) as i64;
-                    rt_w.execute_query(&format!(
+                    rt_w.exec(&format!(
                         "INSERT INTO items (id, val) VALUES ({id}, 'v-{id}')"
-                    ))
-                    .unwrap();
+                    ));
                 }
             }));
         }
@@ -2964,7 +2957,7 @@ mod receipt_tests {
             let files = directory.path().join("primary");
             std::fs::create_dir(&files).unwrap();
             let rt = b406_open_primary(&files.join("fence.rdb"));
-            rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+            rt.exec("CREATE TABLE items (id INTEGER)");
             let primary = rt.primary_replication().unwrap();
             let store = rt.db().store();
             let base = primary.current_logical_lsn();
@@ -3023,12 +3016,9 @@ mod receipt_tests {
     }
 
     fn one_row_update_table(rt: &RedDBRuntime) {
-        rt.execute_query("CREATE TABLE counted (id INTEGER PRIMARY KEY, grp INTEGER, n INTEGER)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX counted_grp ON counted (grp) USING BTREE")
-            .unwrap();
-        rt.execute_query("INSERT INTO counted (id, grp, n) VALUES (1, 10, 0), (2, 20, 0)")
-            .unwrap();
+        rt.exec("CREATE TABLE counted (id INTEGER PRIMARY KEY, grp INTEGER, n INTEGER)");
+        rt.exec("CREATE INDEX counted_grp ON counted (grp) USING BTREE");
+        rt.exec("INSERT INTO counted (id, grp, n) VALUES (1, 10, 0), (2, 20, 0)");
     }
 
     fn counted(rt: &RedDBRuntime, condition: &str) -> Vec<reddb_types::Value> {
@@ -3073,14 +3063,10 @@ mod receipt_tests {
             .expect("the short way")
             .unwrap();
         assert_eq!(by_parameter.affected_rows, 1);
-        let by_literal = rt
-            .execute_query("UPDATE counted SET n = n + 1 WHERE id = 1")
-            .unwrap();
+        let by_literal = rt.exec("UPDATE counted SET n = n + 1 WHERE id = 1");
         assert_eq!(by_literal.engine, "runtime-dml-fast");
         assert!(store.wal_fsync_count() - fsyncs <= 2, "one write each");
-        let long_way = rt
-            .execute_query("UPDATE counted SET n = 6 WHERE grp = 20")
-            .unwrap();
+        let long_way = rt.exec("UPDATE counted SET n = 6 WHERE grp = 20");
         assert_eq!(long_way.engine, "runtime-dml");
 
         let records = records_since(&rt, base);
@@ -3137,8 +3123,7 @@ mod receipt_tests {
         let crashed = directory.path().join("crashed");
         let (from, to) = (files.clone(), crashed.clone());
         crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(move || b406_copy(&from, &to))));
-        rt.execute_query("UPDATE counted SET n = n + 1 WHERE id = 1")
-            .unwrap();
+        rt.exec("UPDATE counted SET n = n + 1 WHERE id = 1");
         assert!(crashed.exists(), "the short way");
 
         let restarted = b406_open_primary(&crashed.join("killed.rdb"));
@@ -3186,10 +3171,8 @@ mod receipt_tests {
         let rt = b406_open_primary(&directory.path().join("waits.rdb"));
         one_row_update_table(&rt);
         let base = rt.primary_logical_head_lsn();
-        let (answer, lsn) = rt.with_commit_lsn(|| {
-            rt.execute_query("UPDATE counted SET n = n + 1 WHERE id = 1")
-                .unwrap()
-        });
+        let (answer, lsn) =
+            rt.with_commit_lsn(|| rt.exec("UPDATE counted SET n = n + 1 WHERE id = 1"));
         assert_eq!(answer.engine, "runtime-dml-fast");
         assert_eq!(lsn, base + 1);
         let waiter = &rt.primary_replication().unwrap().commit_waiter;
@@ -3269,11 +3252,10 @@ mod receipt_tests {
     fn a_write_that_a_scan_published_is_not_published_again() {
         let directory = tempfile::tempdir().unwrap();
         let rt = b406_open_primary(&directory.path().join("twice.rdb"));
-        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        rt.exec("CREATE TABLE items (id INTEGER)");
         let primary = rt.primary_replication().unwrap();
         let _stream = primary.register_active_wal_stream();
-        rt.execute_query("INSERT INTO items (id) VALUES (1)")
-            .unwrap();
+        rt.exec("INSERT INTO items (id) VALUES (1)");
         primary.sync_durable_projections().unwrap();
         assert!(rt.inner.outbox_tracker.lock().seeded);
         let base = primary.current_logical_lsn();
@@ -3333,12 +3315,10 @@ mod receipt_tests {
     fn a_transaction_does_not_go_through_the_waiting_records() {
         let directory = tempfile::tempdir().unwrap();
         let rt = b406_open_primary(&directory.path().join("walk.rdb"));
-        rt.execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER)")
-            .unwrap();
-        rt.execute_query("CREATE KV cache").unwrap();
+        rt.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER)");
+        rt.exec("CREATE KV cache");
         for id in 0..200 {
-            rt.execute_query(&format!("INSERT INTO items (id, n) VALUES ({id}, 0)"))
-                .unwrap();
+            rt.exec(&format!("INSERT INTO items (id, n) VALUES ({id}, 0)"));
         }
         let primary = rt.primary_replication().unwrap();
         let waiting = || rt.inner.outbox_tracker.lock().unretired.len();
@@ -3356,7 +3336,7 @@ mod receipt_tests {
                 &format!("KV DELETE cache.k{id}"),
                 "KV INCR cache.counted",
             ] {
-                rt.execute_query(sql).unwrap();
+                rt.exec(sql);
             }
         }
         {
@@ -3374,7 +3354,7 @@ mod receipt_tests {
                 &format!("DELETE FROM items WHERE id = {id}"),
                 "COMMIT",
             ] {
-                rt.execute_query(sql).unwrap();
+                rt.exec(sql);
             }
         }
         assert!(waiting() <= 10, "{} records still wait", waiting());
@@ -3390,9 +3370,8 @@ mod receipt_tests {
         use crate::runtime::index_store::MutationTestPhase;
         let directory = tempfile::tempdir().unwrap();
         let rt = b406_open_primary(&directory.path().join("open.rdb"));
-        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
-        rt.execute_query("INSERT INTO items (id) VALUES (1)")
-            .unwrap();
+        rt.exec("CREATE TABLE items (id INTEGER)");
+        rt.exec("INSERT INTO items (id) VALUES (1)");
         let base = rt.primary_replication().unwrap().current_logical_lsn();
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let hook = {
@@ -3409,12 +3388,11 @@ mod receipt_tests {
         rt.index_store_ref()
             .set_mutation_test_hook(Some(Arc::new(hook)));
         for sql in ["BEGIN", "INSERT INTO items (id) VALUES (2)", "COMMIT"] {
-            rt.execute_query(sql).unwrap();
+            rt.exec(sql);
         }
         rt.index_store_ref().set_mutation_test_hook(None);
         assert_eq!(*seen.lock(), [(base + 1, base)]);
-        rt.execute_query("INSERT INTO items (id) VALUES (3)")
-            .unwrap();
+        rt.exec("INSERT INTO items (id) VALUES (3)");
         assert_eq!(b406_published(&rt, base), [base + 1, base + 2]);
     }
 
@@ -3422,7 +3400,7 @@ mod receipt_tests {
     fn records_that_the_background_left_out_are_written_with_the_next_change() {
         let directory = tempfile::tempdir().unwrap();
         let rt = b406_open_primary(&directory.path().join("left_out.rdb"));
-        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        rt.exec("CREATE TABLE items (id INTEGER)");
         let primary = rt.primary_replication().unwrap();
         let _stream = primary.register_active_wal_stream();
         primary.sync_durable_projections().unwrap();
@@ -3430,16 +3408,14 @@ mod receipt_tests {
 
         primary.break_projection_for_test(false);
         for id in 1..=2 {
-            rt.execute_query(&format!("INSERT INTO items (id) VALUES ({id})"))
-                .unwrap();
+            rt.exec(&format!("INSERT INTO items (id) VALUES ({id})"));
         }
         assert_eq!(primary.current_logical_lsn(), base + 2);
         assert!(b406_published(&rt, base).is_empty());
         assert_eq!(primary.durable_projection_lsn(), base);
 
         primary.break_projection_for_test(true);
-        rt.execute_query("INSERT INTO items (id) VALUES (3)")
-            .unwrap();
+        rt.exec("INSERT INTO items (id) VALUES (3)");
         assert!(!primary.needs_boot_projection_reconcile());
         assert_eq!(b406_published(&rt, base), [base + 1, base + 2, base + 3]);
         assert_eq!(primary.durable_projection_lsn(), base + 3);
@@ -3449,12 +3425,11 @@ mod receipt_tests {
     fn a_number_that_was_never_used_does_not_hold_up_other_writes() {
         let directory = tempfile::tempdir().unwrap();
         let rt = b406_open_primary(&directory.path().join("skipped.rdb"));
-        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        rt.exec("CREATE TABLE items (id INTEGER)");
         let primary = rt.primary_replication().unwrap();
         let store = rt.db().store();
         let (_, wait_for) = rt.with_commit_lsn(|| {
-            rt.execute_query("INSERT INTO items (id) VALUES (1)")
-                .unwrap();
+            rt.exec("INSERT INTO items (id) VALUES (1)");
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     let id = store.next_entity_id();
@@ -3498,7 +3473,7 @@ mod receipt_tests {
             "CREATE QUEUE history LOCK_DEADLINE_MS 600000",
             "QUEUE GROUP CREATE history workers",
         ] {
-            rt.execute_query(sql).unwrap();
+            rt.exec(sql);
         }
         rt.vcs_set_versioned("history", true).unwrap();
 
@@ -3545,9 +3520,7 @@ mod receipt_tests {
             );
         }
         for queue in ["jobs", "history"] {
-            let left = rt
-                .execute_query(&format!("QUEUE PEEK {queue} 1000"))
-                .unwrap();
+            let left = rt.exec(&format!("QUEUE PEEK {queue} 1000"));
             for row in &left.result.records {
                 match row.get("payload") {
                     Some(reddb_types::Value::Text(text)) => taken.push(text.to_string()),
@@ -3585,13 +3558,9 @@ mod receipt_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("valid commit receipt test setup");
-        runtime
-            .execute_query("CREATE TABLE receipts (id INT)")
-            .expect("valid commit receipt test setup");
+        runtime.exec("CREATE TABLE receipts (id INT)");
         let outer = CommitReceiptScope::begin(&runtime);
-        let first = runtime
-            .execute_query("INSERT INTO receipts (id) VALUES (1)")
-            .expect("valid commit receipt test setup");
+        let first = runtime.exec("INSERT INTO receipts (id) VALUES (1)");
         let first_lsn = crate::replication::CausalBookmark::decode(
             first
                 .bookmark
@@ -3604,9 +3573,7 @@ mod receipt_tests {
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    runtime
-                        .execute_query("INSERT INTO receipts (id) VALUES (2)")
-                        .expect("valid commit receipt test setup");
+                    runtime.exec("INSERT INTO receipts (id) VALUES (2)");
                 })
                 .join()
                 .expect("valid commit receipt test setup");
@@ -3618,12 +3585,8 @@ mod receipt_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("valid commit receipt test setup");
-        other
-            .execute_query("CREATE TABLE unrelated (id INT)")
-            .expect("valid commit receipt test setup");
-        other
-            .execute_query("INSERT INTO unrelated (id) VALUES (1), (2), (3)")
-            .expect("valid commit receipt test setup");
+        other.exec("CREATE TABLE unrelated (id INT)");
+        other.exec("INSERT INTO unrelated (id) VALUES (1), (2), (3)");
         assert_eq!(outer.lsn(), Some(first_lsn));
     }
 
@@ -3703,11 +3666,9 @@ mod receipt_tests {
         };
         {
             let rt = open();
-            rt.execute_query("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
-                .expect("create table");
+            rt.exec("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
             for i in 1..=10 {
-                rt.execute_query(&format!("INSERT INTO t (id, v) VALUES ({i}, {i})"))
-                    .expect("insert row");
+                rt.exec(&format!("INSERT INTO t (id, v) VALUES ({i}, {i})"));
             }
             assert!(outbox_count(&rt) >= 1);
         }
@@ -3718,8 +3679,7 @@ mod receipt_tests {
                 "boot recovery must hydrate PrimaryOutboxTracker"
             );
             for i in 11..=50 {
-                rt.execute_query(&format!("INSERT INTO t (id, v) VALUES ({i}, {i})"))
-                    .expect("post-restart insert");
+                rt.exec(&format!("INSERT INTO t (id, v) VALUES ({i}, {i})"));
             }
             let remaining = outbox_count(&rt);
             assert!(
@@ -3738,19 +3698,16 @@ mod receipt_tests {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_replication(crate::replication::ReplicationConfig::primary());
         let rt = RedDBRuntime::with_options(opts).expect("open paged primary");
-        rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, body TEXT)")
-            .expect("create table");
-        rt.execute_query("INSERT INTO items (id, body) VALUES (1, 'warmup')")
-            .expect("warmup insert");
+        rt.exec("CREATE TABLE items (id INT PRIMARY KEY, body TEXT)");
+        rt.exec("INSERT INTO items (id, body) VALUES (1, 'warmup')");
 
         let store = rt.db().store();
         let fsyncs_before = store.wal_fsync_count();
         let rows = 8;
         for i in 2..=(1 + rows) {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO items (id, body) VALUES ({i}, 'payload-{i}')"
-            ))
-            .expect("fused primary insert");
+            ));
         }
         let fsyncs_after = store.wal_fsync_count();
         let delta = fsyncs_after.saturating_sub(fsyncs_before);
@@ -3767,9 +3724,7 @@ mod receipt_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("reopen paged primary");
-        let res = reopened
-            .execute_query("SELECT id FROM items")
-            .expect("select items");
+        let res = reopened.exec("SELECT id FROM items");
         assert_eq!(res.result.records.len(), 1 + rows);
     }
 
@@ -3781,16 +3736,13 @@ mod receipt_tests {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_replication(crate::replication::ReplicationConfig::primary());
         let rt = RedDBRuntime::with_options(opts).expect("open paged primary");
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE accounts (id INT PRIMARY KEY, tenant TEXT, balance INT, payload TEXT)",
-        )
-        .expect("create table");
-        rt.execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
-            .expect("create secondary index");
-        rt.execute_query(
+        );
+        rt.exec("CREATE INDEX idx_accounts_tenant ON accounts (tenant)");
+        rt.exec(
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (1, 't-01', 100, 'warm')",
-        )
-        .expect("warmup insert");
+        );
 
         let primary = rt.primary_replication().expect("primary replication");
         let base_lsn = primary.current_logical_lsn();
@@ -3802,11 +3754,9 @@ mod receipt_tests {
             .map(|i| format!("({i}, 't-{:02}', {}, 'payload-{i}')", i % 10, i * 13))
             .collect::<Vec<_>>()
             .join(", ");
-        let res = rt
-            .execute_query(&format!(
-                "INSERT INTO accounts (id, tenant, balance, payload) VALUES {vals}"
-            ))
-            .expect("fused 100-row batch insert");
+        let res = rt.exec(&format!(
+            "INSERT INTO accounts (id, tenant, balance, payload) VALUES {vals}"
+        ));
         assert_eq!(res.affected_rows, batch_size as u64);
 
         let fsyncs_after = store.wal_fsync_count();
@@ -3852,13 +3802,9 @@ mod receipt_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("reopen paged primary");
-        let all = reopened
-            .execute_query("SELECT id FROM accounts")
-            .expect("select all after reopen");
+        let all = reopened.exec("SELECT id FROM accounts");
         assert_eq!(all.result.records.len(), 1 + batch_size);
-        let by_tenant = reopened
-            .execute_query("SELECT id FROM accounts WHERE tenant = 't-02'")
-            .expect("secondary index query after reopen");
+        let by_tenant = reopened.exec("SELECT id FROM accounts WHERE tenant = 't-02'");
         assert!(!by_tenant.result.records.is_empty());
     }
 
@@ -3875,16 +3821,13 @@ mod receipt_tests {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_replication(crate::replication::ReplicationConfig::primary());
         let rt = RedDBRuntime::with_options(opts).expect("open paged primary");
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE accounts (id INT PRIMARY KEY, tenant TEXT, balance INT, payload TEXT)",
-        )
-        .expect("create table");
-        rt.execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
-            .expect("create secondary index");
-        rt.execute_query(
+        );
+        rt.exec("CREATE INDEX idx_accounts_tenant ON accounts (tenant)");
+        rt.exec(
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (1, 't-01', 100, 'warm')",
-        )
-        .expect("warmup insert");
+        );
 
         let primary = rt.primary_replication().expect("primary replication");
         let _stream_guard = primary.register_active_wal_stream();
@@ -3984,9 +3927,7 @@ mod receipt_tests {
             "all {total_rows} concurrent commits must publish contiguous logical LSNs without gaps"
         );
 
-        let all = rt
-            .execute_query("SELECT COUNT(*) AS cnt FROM accounts")
-            .expect("count");
+        let all = rt.exec("SELECT COUNT(*) AS cnt FROM accounts");
         assert_eq!(
             all.result.records[0].get("cnt"),
             Some(&reddb_types::Value::Integer((1 + total_rows) as i64))
@@ -4055,13 +3996,8 @@ mod receipt_tests {
             let pp = dir.path().join("primary.rdb");
             let rp = dir.path().join("replica.rdb");
             let verify = |rt: &RedDBRuntime| {
-                assert!(rt
-                    .execute_query("QUEUE PEEK jobs COUNT 2")
-                    .unwrap()
-                    .result
-                    .records
-                    .is_empty());
-                let dead = rt.execute_query("QUEUE PEEK dead COUNT 2").unwrap();
+                assert!(rt.exec("QUEUE PEEK jobs COUNT 2").result.records.is_empty());
+                let dead = rt.exec("QUEUE PEEK dead COUNT 2");
                 assert_eq!(dead.result.records.len(), 1, "{durability}");
                 assert_eq!(
                     dead.result.records[0].get("payload"),
@@ -4071,19 +4007,13 @@ mod receipt_tests {
             {
                 let primary = b91_open_primary(&pp);
                 let replica = b91_open_replica(&rp);
-                primary
-                    .execute_query("CREATE QUEUE dead MAX_ATTEMPTS 7")
-                    .unwrap();
-                primary.execute_query(&format!(
+                primary.exec("CREATE QUEUE dead MAX_ATTEMPTS 7");
+                primary.exec(&format!(
                     "CREATE QUEUE jobs LEASE_DURABILITY {durability} MAX_ATTEMPTS 1 LOCK_DEADLINE_MS 600000 WITH DLQ dead"
-                )).unwrap();
-                primary
-                    .execute_query("QUEUE GROUP CREATE jobs workers")
-                    .unwrap();
-                primary.execute_query("QUEUE PUSH jobs 'poison'").unwrap();
-                let read = primary
-                    .execute_query("QUEUE READ jobs GROUP workers CONSUMER c COUNT 1")
-                    .unwrap();
+                ));
+                primary.exec("QUEUE GROUP CREATE jobs workers");
+                primary.exec("QUEUE PUSH jobs 'poison'");
+                let read = primary.exec("QUEUE READ jobs GROUP workers CONSUMER c COUNT 1");
                 let Some(Value::Text(id)) = read.result.records[0].get("delivery_id") else {
                     panic!("missing delivery")
                 };
@@ -4104,15 +4034,12 @@ mod receipt_tests {
                 let (cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
                 if expire {
                     assert!(primary
-                        .execute_query("QUEUE READ jobs GROUP workers CONSUMER c COUNT 1")
-                        .unwrap()
+                        .exec("QUEUE READ jobs GROUP workers CONSUMER c COUNT 1")
                         .result
                         .records
                         .is_empty());
                 } else {
-                    primary
-                        .execute_query(&format!("QUEUE NACK jobs WITH delivery_id = '{id}'"))
-                        .unwrap();
+                    primary.exec(&format!("QUEUE NACK jobs WITH delivery_id = '{id}'"));
                 }
                 let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
                 assert_eq!(end, cursor + 1, "{durability}");
@@ -4151,9 +4078,7 @@ mod receipt_tests {
     }
 
     fn assert_documents(rt: &RedDBRuntime, last_id: i64) {
-        let result = rt
-            .execute_query("SELECT doc_id, score FROM docs ORDER BY doc_id")
-            .unwrap();
+        let result = rt.exec("SELECT doc_id, score FROM docs ORDER BY doc_id");
         let number = |value: Option<&reddb_types::Value>| match value {
             Some(reddb_types::Value::Integer(n)) => *n,
             Some(reddb_types::Value::UnsignedInteger(n)) => *n as i64,
@@ -4171,19 +4096,14 @@ mod receipt_tests {
 
     fn seed_documents(primary: &RedDBRuntime, replica: &RedDBRuntime, unique: bool) -> u64 {
         for rt in [primary, replica] {
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .unwrap();
-            rt.execute_query("CREATE COLLECTION docs KIND document")
-                .unwrap();
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            rt.exec("CREATE COLLECTION docs KIND document");
             if unique {
-                rt.execute_query("CREATE UNIQUE INDEX doc_score ON docs (score) USING BTREE")
-                    .unwrap();
+                rt.exec("CREATE UNIQUE INDEX doc_score ON docs (score) USING BTREE");
             }
         }
         let before = primary.primary_replication().unwrap().current_logical_lsn();
-        primary
-            .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":0,"score":0})"#)
-            .unwrap();
+        primary.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":0,"score":0})"#);
         let (cursor, records) = b91_apply_spool_to_replica(primary, replica, before);
         assert_eq!(records.len(), 1);
         assert_documents(primary, 0);
@@ -4262,9 +4182,7 @@ mod receipt_tests {
             cursor = seed_documents(&primary, &replica, false);
             let store = primary.db().store();
             let syncs = store.wal_fsync_count();
-            let result = primary
-                .execute_query(&document_values(r#"({"doc_id":100,"score":1000})"#))
-                .unwrap();
+            let result = primary.exec(&document_values(r#"({"doc_id":100,"score":1000})"#));
             assert_eq!(result.affected_rows, 100);
             assert_eq!(store.wal_fsync_count() - syncs, 1);
             assert_eq!(
@@ -4294,17 +4212,17 @@ mod receipt_tests {
         let replica = b91_open_replica(&dir.path().join("replica.rdb"));
         let cursor = seed_documents(&primary, &replica, false);
         let sql = r#"INSERT INTO docs VALUES ({"doc_id":1,"score":10}),({"doc_id":2,"score":20})"#;
-        primary.execute_query("BEGIN").unwrap();
+        primary.exec("BEGIN");
         let xid = primary.current_xid().unwrap();
-        primary.execute_query(sql).unwrap();
+        primary.exec(sql);
         assert_eq!(primary.current_xid(), Some(xid));
         assert_eq!(
             primary.primary_replication().unwrap().current_logical_lsn(),
             cursor
         );
-        primary.execute_query("ROLLBACK").unwrap();
+        primary.exec("ROLLBACK");
         assert_documents(&primary, 0);
-        primary.execute_query(sql).unwrap();
+        primary.exec(sql);
         let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
         assert_eq!(end, cursor + 1);
         assert_eq!(records.len(), 1);
@@ -4326,9 +4244,7 @@ mod receipt_tests {
         expected_pairs.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (k, v) in &expected_pairs {
-            let got = rt
-                .execute_query(&format!("KV GET {collection}.{k}"))
-                .expect("kv get");
+            let got = rt.exec(&format!("KV GET {collection}.{k}"));
             let actual = got
                 .result
                 .records
@@ -4342,9 +4258,7 @@ mod receipt_tests {
             );
         }
         for k in absent {
-            let got = rt
-                .execute_query(&format!("KV GET {collection}.{k}"))
-                .expect("kv get absent");
+            let got = rt.exec(&format!("KV GET {collection}.{k}"));
             let actual = got
                 .result
                 .records
@@ -4357,9 +4271,7 @@ mod receipt_tests {
             );
         }
 
-        let list = rt
-            .execute_query(&format!("KV LIST {collection}"))
-            .expect("kv list");
+        let list = rt.exec(&format!("KV LIST {collection}"));
         let mut list_pairs: Vec<(String, reddb_types::Value)> = list
             .result
             .records
@@ -4377,9 +4289,7 @@ mod receipt_tests {
         list_pairs.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(list_pairs, expected_pairs, "{label}: KV LIST mismatch");
 
-        let sql = rt
-            .execute_query(&format!("SELECT key, value FROM {collection} ORDER BY key"))
-            .expect("sql select");
+        let sql = rt.exec(&format!("SELECT key, value FROM {collection} ORDER BY key"));
         let sql_pairs: Vec<(String, reddb_types::Value)> = sql
             .result
             .records
@@ -4407,8 +4317,8 @@ mod receipt_tests {
             let primary = b91_open_primary(&primary_path);
             let replica = b91_open_replica(&replica_path);
 
-            primary.execute_query("CREATE KV sample").unwrap();
-            primary.execute_query("KV PUT sample.counter = 10").unwrap();
+            primary.exec("CREATE KV sample");
+            primary.exec("KV PUT sample.counter = 10");
             let (mut cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
             b91_assert_kv_state_parity(
                 &replica,
@@ -4417,11 +4327,9 @@ mod receipt_tests {
                 &[],
                 "seed replica",
             );
-            primary.execute_query("BEGIN").unwrap();
-            primary
-                .execute_query("KV INCR sample.counter BY 3")
-                .unwrap();
-            primary.execute_query("COMMIT").unwrap();
+            primary.exec("BEGIN");
+            primary.exec("KV INCR sample.counter BY 3");
+            primary.exec("COMMIT");
             let (next_cursor, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
             cursor = next_cursor;
             assert_eq!(records.len(), 1, "single tx must emit 1 logical envelope");
@@ -4455,14 +4363,10 @@ mod receipt_tests {
                 &[],
                 "after single tx incr replica",
             );
-            primary.execute_query("BEGIN").unwrap();
-            primary
-                .execute_query("KV INCR sample.counter BY 3")
-                .unwrap();
-            primary
-                .execute_query("KV INCR sample.counter BY 4")
-                .unwrap();
-            primary.execute_query("COMMIT").unwrap();
+            primary.exec("BEGIN");
+            primary.exec("KV INCR sample.counter BY 3");
+            primary.exec("KV INCR sample.counter BY 4");
+            primary.exec("COMMIT");
             let (_, double_records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
             assert_eq!(double_records.len(), 1);
             let double_nested: Vec<ChangeRecord> = double_records[0]
@@ -4533,23 +4437,17 @@ mod receipt_tests {
             let primary = b91_open_primary(&primary_path);
             let replica = b91_open_replica(&replica_path);
 
-            primary.execute_query("CREATE KV sample").unwrap();
-            primary.execute_query("KV PUT sample.a = 'v1'").unwrap();
-            primary.execute_query("KV PUT sample.b = 100").unwrap();
-            primary.execute_query("KV PUT sample.c = 'orig'").unwrap();
+            primary.exec("CREATE KV sample");
+            primary.exec("KV PUT sample.a = 'v1'");
+            primary.exec("KV PUT sample.b = 100");
+            primary.exec("KV PUT sample.c = 'orig'");
             let (mut cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
-            primary.execute_query("BEGIN").unwrap();
-            primary.execute_query("KV PUT sample.a = 'v2'").unwrap();
-            primary.execute_query("KV DECR sample.b BY 25").unwrap();
-            primary
-                .execute_query("KV CAS sample.c EXPECT 'orig' SET 'swapped'")
-                .unwrap();
-            primary
-                .execute_query(
-                    "INSERT INTO sample KV (key, value) VALUES ('a', 'v3'), ('d', 'fresh')",
-                )
-                .unwrap();
-            primary.execute_query("COMMIT").unwrap();
+            primary.exec("BEGIN");
+            primary.exec("KV PUT sample.a = 'v2'");
+            primary.exec("KV DECR sample.b BY 25");
+            primary.exec("KV CAS sample.c EXPECT 'orig' SET 'swapped'");
+            primary.exec("INSERT INTO sample KV (key, value) VALUES ('a', 'v3'), ('d', 'fresh')");
+            primary.exec("COMMIT");
 
             let (next_cursor, _) = b91_apply_spool_to_replica(&primary, &replica, cursor);
             cursor = next_cursor;
@@ -4569,13 +4467,11 @@ mod receipt_tests {
         {
             let primary = b91_open_primary(&primary_path);
             let replica = b91_open_replica(&replica_path);
-            primary.execute_query("BEGIN").unwrap();
-            primary
-                .execute_query(
-                    "INSERT INTO sample KV (key, value) VALUES ('c', 'post_reopen'), ('e', 'added')",
-                )
-                .unwrap();
-            primary.execute_query("COMMIT").unwrap();
+            primary.exec("BEGIN");
+            primary.exec(
+                "INSERT INTO sample KV (key, value) VALUES ('c', 'post_reopen'), ('e', 'added')",
+            );
+            primary.exec("COMMIT");
             let _ = b91_apply_spool_to_replica(&primary, &replica, cursor);
 
             let expected = [
@@ -4596,11 +4492,9 @@ mod receipt_tests {
             let dir = tempfile::tempdir().unwrap();
             let primary = b91_open_primary(&dir.path().join("primary.rdb"));
             let replica = b91_open_replica(&dir.path().join("replica.rdb"));
-            primary.execute_query("CREATE KV sample").unwrap();
+            primary.exec("CREATE KV sample");
             if events {
-                primary
-                    .execute_query("ALTER TABLE sample ENABLE EVENTS (INSERT) TO sample_events")
-                    .unwrap();
+                primary.exec("ALTER TABLE sample ENABLE EVENTS (INSERT) TO sample_events");
             }
             let mut cursor = 0;
             for (statement, expected) in [
@@ -4610,7 +4504,7 @@ mod receipt_tests {
                 ("('b', 4), ('b', 5)", &[("a", 3), ("b", 5)]),
             ] {
                 let statement = format!("INSERT INTO sample KV (key, value) VALUES {statement}");
-                primary.execute_query(&statement).unwrap();
+                primary.exec(&statement);
                 cursor = b91_apply_spool_to_replica(&primary, &replica, cursor).0;
                 let expected: Vec<_> = expected
                     .iter()
@@ -4634,21 +4528,15 @@ mod receipt_tests {
             let primary = b91_open_primary(&primary_path);
             let replica = b91_open_replica(&replica_path);
 
-            primary.execute_query("CREATE KV sample").unwrap();
-            primary
-                .execute_query("KV PUT sample.item = 'init'")
-                .unwrap();
+            primary.exec("CREATE KV sample");
+            primary.exec("KV PUT sample.item = 'init'");
             let (mut cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
-            primary.execute_query("BEGIN").unwrap();
-            primary
-                .execute_query("KV PUT sample.item = 'keep'")
-                .unwrap();
-            primary.execute_query("SAVEPOINT sp1").unwrap();
-            primary
-                .execute_query("KV PUT sample.item = 'discard'")
-                .unwrap();
-            primary.execute_query("ROLLBACK TO SAVEPOINT sp1").unwrap();
-            primary.execute_query("COMMIT").unwrap();
+            primary.exec("BEGIN");
+            primary.exec("KV PUT sample.item = 'keep'");
+            primary.exec("SAVEPOINT sp1");
+            primary.exec("KV PUT sample.item = 'discard'");
+            primary.exec("ROLLBACK TO SAVEPOINT sp1");
+            primary.exec("COMMIT");
             let (next_cursor, _) = b91_apply_spool_to_replica(&primary, &replica, cursor);
             cursor = next_cursor;
             b91_assert_kv_state_parity(
@@ -4665,16 +4553,12 @@ mod receipt_tests {
                 &[],
                 "savepoint sp1 replica",
             );
-            primary.execute_query("BEGIN").unwrap();
-            primary.execute_query("SAVEPOINT sp2").unwrap();
-            primary
-                .execute_query("KV PUT sample.item = 'aborted'")
-                .unwrap();
-            primary.execute_query("ROLLBACK TO SAVEPOINT sp2").unwrap();
-            primary
-                .execute_query("KV PUT sample.item = 'final'")
-                .unwrap();
-            primary.execute_query("COMMIT").unwrap();
+            primary.exec("BEGIN");
+            primary.exec("SAVEPOINT sp2");
+            primary.exec("KV PUT sample.item = 'aborted'");
+            primary.exec("ROLLBACK TO SAVEPOINT sp2");
+            primary.exec("KV PUT sample.item = 'final'");
+            primary.exec("COMMIT");
             let (next_cursor, _) = b91_apply_spool_to_replica(&primary, &replica, cursor);
             cursor = next_cursor;
             b91_assert_kv_state_parity(
@@ -4685,12 +4569,10 @@ mod receipt_tests {
                 "savepoint sp2 replica",
             );
             let head_before_rb = primary.primary_replication().unwrap().current_logical_lsn();
-            primary.execute_query("BEGIN").unwrap();
-            primary
-                .execute_query("KV PUT sample.item = 'rolled_back'")
-                .unwrap();
-            primary.execute_query("KV DELETE sample.item").unwrap();
-            primary.execute_query("ROLLBACK").unwrap();
+            primary.exec("BEGIN");
+            primary.exec("KV PUT sample.item = 'rolled_back'");
+            primary.exec("KV DELETE sample.item");
+            primary.exec("ROLLBACK");
             assert_eq!(
                 primary.primary_replication().unwrap().current_logical_lsn(),
                 head_before_rb,
@@ -4710,17 +4592,15 @@ mod receipt_tests {
                 &[],
                 "after full rollback replica",
             );
-            primary.execute_query("CREATE KV vkv").unwrap();
-            primary
-                .execute_query("ALTER TABLE vkv SET VERSIONED = true")
-                .unwrap();
-            primary.execute_query("KV PUT vkv.vk = 'v1'").unwrap();
+            primary.exec("CREATE KV vkv");
+            primary.exec("ALTER TABLE vkv SET VERSIONED = true");
+            primary.exec("KV PUT vkv.vk = 'v1'");
             let (next_cursor, _) = b91_apply_spool_to_replica(&primary, &replica, cursor);
             cursor = next_cursor;
 
-            primary.execute_query("BEGIN").unwrap();
-            primary.execute_query("KV PUT vkv.vk = 'v2'").unwrap();
-            primary.execute_query("COMMIT").unwrap();
+            primary.exec("BEGIN");
+            primary.exec("KV PUT vkv.vk = 'v2'");
+            primary.exec("COMMIT");
             let (next_cursor, versioned_records) =
                 b91_apply_spool_to_replica(&primary, &replica, cursor);
             cursor = next_cursor;
@@ -4739,14 +4619,14 @@ mod receipt_tests {
                 "VERSIONED = true KV overwrite must NOT emit predecessor Delete records"
             );
             let head_before_vdel = primary.primary_replication().unwrap().current_logical_lsn();
-            primary.execute_query("KV DELETE vkv.vk").unwrap();
+            primary.exec("KV DELETE vkv.vk");
             assert_eq!(
                 primary.primary_replication().unwrap().current_logical_lsn(),
                 head_before_vdel + 1,
                 "autocommit VERSIONED KV DELETE must advance replication head"
             );
             let _ = b91_apply_spool_to_replica(&primary, &replica, cursor);
-            let vdel_get = primary.execute_query("KV GET vkv.vk").unwrap();
+            let vdel_get = primary.exec("KV GET vkv.vk");
             assert!(matches!(
                 vdel_get.result.records.first().and_then(|r| r.get("value")),
                 None | Some(reddb_types::Value::Null)
@@ -4780,13 +4660,9 @@ mod receipt_tests {
             let primary = b91_open_primary(&primary_path);
             let replica = b91_open_replica(&replica_path);
 
-            primary.execute_query("CREATE KV sample").unwrap();
-            primary
-                .execute_query("KV PUT sample.oldkey = 'old'")
-                .unwrap();
-            primary
-                .execute_query("KV PUT sample.keep = 'stay'")
-                .unwrap();
+            primary.exec("CREATE KV sample");
+            primary.exec("KV PUT sample.oldkey = 'old'");
+            primary.exec("KV PUT sample.keep = 'stay'");
             let (cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
             b91_assert_kv_state_parity(
                 &replica,
@@ -4800,7 +4676,7 @@ mod receipt_tests {
             );
 
             let head_before = primary.primary_replication().unwrap().current_logical_lsn();
-            let del_res = primary.execute_query("KV DELETE sample.oldkey").unwrap();
+            let del_res = primary.exec("KV DELETE sample.oldkey");
             let head_after = primary.primary_replication().unwrap().current_logical_lsn();
             assert_eq!(
                 head_after,
@@ -4817,8 +4693,8 @@ mod receipt_tests {
                 })
                 .expect("KV DELETE must return causal commit bookmark");
             assert_eq!(bookmark_lsn, head_after);
-            primary.execute_query("KV PUT sample.w1 = 'one'").unwrap();
-            primary.execute_query("KV PUT sample.w2 = 'two'").unwrap();
+            primary.exec("KV PUT sample.w1 = 'one'");
+            primary.exec("KV PUT sample.w2 = 'two'");
             let (_, applied) = b91_apply_spool_to_replica(&primary, &replica, cursor);
             assert_eq!(applied.len(), 3);
             assert_eq!(applied[0].operation, ChangeOperation::Delete);
@@ -4887,16 +4763,10 @@ mod receipt_tests {
             let primary = b91_open_primary(&primary_path);
             let replica = b91_open_replica(&replica_path);
 
-            primary.execute_query("CREATE KV sample").unwrap();
-            primary
-                .execute_query("KV PUT sample.t1 = 'v1' TAGS [grp, shared]")
-                .unwrap();
-            primary
-                .execute_query("KV PUT sample.t2 = 'v2' TAGS [grp]")
-                .unwrap();
-            primary
-                .execute_query("KV PUT sample.t3 = 'v3' TAGS [other]")
-                .unwrap();
+            primary.exec("CREATE KV sample");
+            primary.exec("KV PUT sample.t1 = 'v1' TAGS [grp, shared]");
+            primary.exec("KV PUT sample.t2 = 'v2' TAGS [grp]");
+            primary.exec("KV PUT sample.t3 = 'v3' TAGS [other]");
             let (cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
             let head_before = primary.primary_replication().unwrap().current_logical_lsn();
             primary
@@ -4948,9 +4818,7 @@ mod receipt_tests {
                 &[],
                 "primary restored after failed INVALIDATE TAGS",
             );
-            primary
-                .execute_query("INVALIDATE TAGS [grp] FROM sample")
-                .unwrap();
+            primary.exec("INVALIDATE TAGS [grp] FROM sample");
             assert_eq!(
                 primary.primary_replication().unwrap().current_logical_lsn(),
                 head_before + 1,

@@ -4391,12 +4391,11 @@ mod tests {
     use crate::RedDBRuntime;
 
     fn boot() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+        RedDBRuntime::in_memory().expect("runtime boots")
     }
 
     fn push(rt: &RedDBRuntime, queue: &str, payload: &str) {
-        rt.execute_query(&format!("QUEUE PUSH {queue} '{payload}'"))
-            .expect("push");
+        rt.exec(&format!("QUEUE PUSH {queue} '{payload}'"));
     }
 
     fn list_message_ids(store: &PrimaryQueueStore, queue: &str) -> Vec<MessageId> {
@@ -4408,10 +4407,9 @@ mod tests {
     }
 
     fn batch_ids(rt: &RedDBRuntime, queue: &str, group: &str, count: usize) -> Vec<String> {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "QUEUE READ {queue} GROUP {group} CONSUMER c COUNT {count}"
         ))
-        .expect("read")
         .result
         .records
         .iter()
@@ -4455,12 +4453,8 @@ mod tests {
                     .with_group_commit_max_statements(CONSUMERS)
             };
             let runtime = RedDBRuntime::with_options(options()).expect("runtime");
-            runtime
-                .execute_query("CREATE QUEUE competing")
-                .expect("queue");
-            runtime
-                .execute_query("QUEUE GROUP CREATE competing workers")
-                .expect("group");
+            runtime.exec("CREATE QUEUE competing");
+            runtime.exec("QUEUE GROUP CREATE competing workers");
             for message in 0..CONSUMERS * PER_CONSUMER {
                 push(&runtime, "competing", &format!("message-{message}"));
             }
@@ -4478,10 +4472,9 @@ mod tests {
                             );
                             start.wait();
                             let result = runtime
-                                .execute_query(&format!(
+                                .exec(&format!(
                                     "QUEUE READ competing GROUP workers CONSUMER c{consumer} COUNT {PER_CONSUMER}"
-                                ))
-                                .expect("concurrent read");
+                                ));
                             assert_eq!(result.result.records.len(), PER_CONSUMER);
                             result.result.records.into_iter().map(|row| {
                                 let Some(Value::Text(id)) = row.get("message_id") else {
@@ -4559,14 +4552,12 @@ mod tests {
                         .is_empty()
                 );
                 assert!(runtime
-                    .execute_query("QUEUE PENDING competing GROUP workers")
-                    .expect("pending")
+                    .exec("QUEUE PENDING competing GROUP workers")
                     .result
                     .records
                     .is_empty());
                 assert!(runtime
-                    .execute_query("QUEUE PEEK competing 100")
-                    .expect("retired payloads")
+                    .exec("QUEUE PEEK competing 100")
                     .result
                     .records
                     .is_empty());
@@ -4580,11 +4571,9 @@ mod tests {
         let rt = boot();
         for mode in ["WORK", "FANOUT"] {
             let q = format!("batch_{}", mode.to_lowercase());
-            rt.execute_query(&format!("CREATE QUEUE {q} {mode}"))
-                .expect("queue");
+            rt.exec(&format!("CREATE QUEUE {q} {mode}"));
             for group in ["a", "b"] {
-                rt.execute_query(&format!("QUEUE GROUP CREATE {q} {group}"))
-                    .expect("group");
+                rt.exec(&format!("QUEUE GROUP CREATE {q} {group}"));
             }
             for value in ["one", "two", "three"] {
                 push(&rt, &q, value);
@@ -4599,16 +4588,14 @@ mod tests {
                     .execute_query(&format!("QUEUE ACK {q} BATCH GROUP a ({bad})"))
                     .is_err());
                 assert_eq!(
-                    rt.execute_query(&format!("QUEUE PENDING {q} GROUP a"))
-                        .expect("pending")
+                    rt.exec(&format!("QUEUE PENDING {q} GROUP a"))
                         .result
                         .records
                         .len(),
                     3
                 );
             }
-            rt.execute_query(&format!("QUEUE ACK {q} BATCH GROUP a ({})", ids.join(",")))
-                .expect("ack");
+            rt.exec(&format!("QUEUE ACK {q} BATCH GROUP a ({})", ids.join(",")));
             assert!(batch_ids(&rt, &q, "a", 3).is_empty());
             assert_eq!(
                 batch_ids(&rt, &q, "b", 3).len(),
@@ -4620,37 +4607,32 @@ mod tests {
     #[test]
     fn ack_batch_rollback_restores_messages() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE batch_tx").expect("queue");
-        rt.execute_query("QUEUE GROUP CREATE batch_tx workers")
-            .expect("group");
+        rt.exec("CREATE QUEUE batch_tx");
+        rt.exec("QUEUE GROUP CREATE batch_tx workers");
         for value in ["one", "two"] {
             push(&rt, "batch_tx", value);
         }
         let ids = batch_ids(&rt, "batch_tx", "workers", 2);
-        rt.execute_query("BEGIN").expect("begin");
-        rt.execute_query(&format!(
+        rt.exec("BEGIN");
+        rt.exec(&format!(
             "QUEUE ACK batch_tx BATCH GROUP workers ({})",
             ids.join(",")
-        ))
-        .expect("ack");
-        rt.execute_query("ROLLBACK").expect("rollback");
+        ));
+        rt.exec("ROLLBACK");
         assert_eq!(
-            rt.execute_query("SELECT payload FROM QUEUE batch_tx")
-                .expect("messages")
+            rt.exec("SELECT payload FROM QUEUE batch_tx")
                 .result
                 .records
                 .len(),
             2
         );
         assert!(batch_ids(&rt, "batch_tx", "workers", 2).is_empty());
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "QUEUE ACK batch_tx BATCH GROUP workers ({})",
             ids.join(",")
-        ))
-        .expect("the same deliveries after rollback");
+        ));
         assert!(rt
-            .execute_query("SELECT payload FROM QUEUE batch_tx")
-            .expect("messages")
+            .exec("SELECT payload FROM QUEUE batch_tx")
             .result
             .records
             .is_empty());
@@ -4659,35 +4641,21 @@ mod tests {
     #[test]
     fn queue_table_join_filters_relevance_without_consuming_messages() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE email_jobs").expect("queue");
-        rt.execute_query("CREATE TABLE recipients (email TEXT, opened BOOLEAN)")
-            .expect("table");
-        rt.execute_query("INSERT INTO recipients (email, opened) VALUES ('a@example.com', false), ('b@example.com', true)").expect("rows");
+        rt.exec("CREATE QUEUE email_jobs");
+        rt.exec("CREATE TABLE recipients (email TEXT, opened BOOLEAN)");
+        rt.exec("INSERT INTO recipients (email, opened) VALUES ('a@example.com', false), ('b@example.com', true)");
         push(&rt, "email_jobs", "a@example.com");
         push(&rt, "email_jobs", "b@example.com");
         let sql = "SELECT q.payload FROM email_jobs q JOIN recipients r ON q.payload = r.email WHERE r.opened = false";
-        let relevant = rt.execute_query(sql).expect("join");
+        let relevant = rt.exec(sql);
         assert_eq!(relevant.result.records.len(), 1);
         assert_eq!(
             relevant.result.records[0].get("q.payload"),
             Some(&Value::text("a@example.com"))
         );
-        rt.execute_query("UPDATE recipients SET opened = true WHERE email = 'a@example.com'")
-            .expect("opened");
-        assert!(rt
-            .execute_query(sql)
-            .expect("fresh relevance")
-            .result
-            .records
-            .is_empty());
-        assert_eq!(
-            rt.execute_query("QUEUE PEEK email_jobs 10")
-                .expect("unconsumed")
-                .result
-                .records
-                .len(),
-            2
-        );
+        rt.exec("UPDATE recipients SET opened = true WHERE email = 'a@example.com'");
+        assert!(rt.exec(sql).result.records.is_empty());
+        assert_eq!(rt.exec("QUEUE PEEK email_jobs 10").result.records.len(), 2);
     }
 
     #[cfg(unix)]
@@ -4707,9 +4675,8 @@ mod tests {
                         .with_durability_mode(mode),
                 )
                 .expect("runtime");
-                rt.execute_query("CREATE QUEUE batches").expect("queue");
-                rt.execute_query("QUEUE GROUP CREATE batches workers")
-                    .expect("group");
+                rt.exec("CREATE QUEUE batches");
+                rt.exec("QUEUE GROUP CREATE batches workers");
                 for _ in 0..count {
                     push(&rt, "batches", "payload");
                 }
@@ -4727,11 +4694,9 @@ mod tests {
                         .count()
                 };
                 let before = batches();
-                let result = rt
-                    .execute_query(&format!(
-                        "QUEUE READ batches GROUP workers CONSUMER c COUNT {count}"
-                    ))
-                    .expect("read");
+                let result = rt.exec(&format!(
+                    "QUEUE READ batches GROUP workers CONSUMER c COUNT {count}"
+                ));
                 assert_eq!(
                     batches() - before,
                     count.div_ceil(256),
@@ -4750,8 +4715,7 @@ mod tests {
                         })
                         .collect::<Vec<_>>()
                         .join(",");
-                    rt.execute_query(&format!("QUEUE ACK batches BATCH GROUP workers ({ids})"))
-                        .expect("ACK batch");
+                    rt.exec(&format!("QUEUE ACK batches BATCH GROUP workers ({ids})"));
                 }
                 assert_eq!(
                     batches() - before,
@@ -4765,8 +4729,7 @@ mod tests {
     #[test]
     fn failed_delivery_and_ack_do_not_publish_partial_queue_state() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE publication_queue")
-            .expect("queue");
+        rt.exec("CREATE QUEUE publication_queue");
         push(&rt, "publication_queue", "payload");
         let ps = PrimaryQueueStore::new(rt.clone());
         let message = ps.list_queue_messages("publication_queue")[0].id.raw();
@@ -4891,8 +4854,7 @@ mod tests {
     #[test]
     fn failed_multi_message_publication_restores_every_delivery_and_ack() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE batch_failure")
-            .expect("queue");
+        rt.exec("CREATE QUEUE batch_failure");
         for value in ["one", "two", "three"] {
             push(&rt, "batch_failure", value);
         }
@@ -5008,10 +4970,7 @@ mod tests {
     #[test]
     fn lifecycle_config_reads_from_descriptor() {
         let rt = boot();
-        rt.execute_query(
-            "CREATE QUEUE qcfg MAX_ATTEMPTS 7 LOCK_DEADLINE_MS 4000 WITH DLQ qcfg_dlq",
-        )
-        .expect("create");
+        rt.exec("CREATE QUEUE qcfg MAX_ATTEMPTS 7 LOCK_DEADLINE_MS 4000 WITH DLQ qcfg_dlq");
         push(&rt, "qcfg", "p");
 
         let ps = PrimaryQueueStore::new(rt);
@@ -5031,15 +4990,12 @@ mod tests {
     #[test]
     fn queue_delivery_and_ack_do_not_scan_catalog_payloads() {
         let rt = boot();
-        rt.execute_query("CREATE TABLE unrelated (id INT)")
-            .expect("table");
+        rt.exec("CREATE TABLE unrelated (id INT)");
         for id in 0..64 {
-            rt.execute_query(&format!("INSERT INTO unrelated (id) VALUES ({id})"))
-                .expect("unrelated data");
+            rt.exec(&format!("INSERT INTO unrelated (id) VALUES ({id})"));
         }
-        rt.execute_query("CREATE QUEUE hot_queue").expect("queue");
-        rt.execute_query("QUEUE GROUP CREATE hot_queue workers")
-            .expect("group");
+        rt.exec("CREATE QUEUE hot_queue");
+        rt.exec("QUEUE GROUP CREATE hot_queue workers");
         for batch in [false, true] {
             push(&rt, "hot_queue", "payload");
             crate::catalog::take_observed_entities_for_test();
@@ -5049,7 +5005,7 @@ mod tests {
             } else {
                 format!("QUEUE ACK hot_queue GROUP workers {}", ids[0])
             };
-            rt.execute_query(&sql).expect("ACK");
+            rt.exec(&sql);
             assert_eq!(
                 crate::catalog::take_observed_entities_for_test(),
                 0,
@@ -5070,10 +5026,7 @@ mod tests {
             })
             .expect("runtime");
             if boot_index == 0 {
-                rt.execute_query(
-                    "CREATE QUEUE policies FANOUT LOCK_DEADLINE_MS 4000 WITH DLQ failures",
-                )
-                .expect("queue");
+                rt.exec("CREATE QUEUE policies FANOUT LOCK_DEADLINE_MS 4000 WITH DLQ failures");
             }
             let ps = PrimaryQueueStore::new(rt.clone());
             let config = ps.lifecycle_config("policies");
@@ -5098,12 +5051,9 @@ mod tests {
                 })
             );
             if boot_index == 1 {
-                rt.execute_query("ALTER QUEUE policies SET MODE WORK")
-                    .expect("mode");
-                rt.execute_query("ALTER QUEUE policies SET LOCK_DEADLINE_MS 9000")
-                    .expect("deadline");
-                rt.execute_query("ALTER QUEUE policies SET DLQ other_failures")
-                    .expect("DLQ");
+                rt.exec("ALTER QUEUE policies SET MODE WORK");
+                rt.exec("ALTER QUEUE policies SET LOCK_DEADLINE_MS 9000");
+                rt.exec("ALTER QUEUE policies SET DLQ other_failures");
                 let updated = ps.lifecycle_config("policies");
                 assert_eq!(updated.mode, QueueMode::Work);
                 assert_eq!(updated.lock_duration, Duration::from_millis(9000));
@@ -5133,7 +5083,7 @@ mod tests {
     #[test]
     fn deliver_then_ack_round_trip_against_real_engine() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qround").expect("create");
+        rt.exec("CREATE QUEUE qround");
         push(&rt, "qround", "alpha");
         push(&rt, "qround", "beta");
 
@@ -5166,8 +5116,7 @@ mod tests {
     #[test]
     fn nack_requeues_below_max_then_promotes_to_dlq_against_real_engine() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qdlq MAX_ATTEMPTS 2 WITH DLQ qdlq_dlq")
-            .expect("create");
+        rt.exec("CREATE QUEUE qdlq MAX_ATTEMPTS 2 WITH DLQ qdlq_dlq");
         push(&rt, "qdlq", "payload");
 
         let ps = PrimaryQueueStore::new(rt);
@@ -5209,7 +5158,7 @@ mod tests {
     #[test]
     fn mark_pending_persists_delivery_id_and_lock_deadline() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qpersist").expect("create");
+        rt.exec("CREATE QUEUE qpersist");
         push(&rt, "qpersist", "p1");
 
         let ps = PrimaryQueueStore::new(rt);
@@ -5273,9 +5222,7 @@ mod tests {
             )
             .expect("profile");
         let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
-        runtime
-            .execute_query("CREATE QUEUE indexed_queue MAX_ATTEMPTS 7")
-            .expect("queue");
+        runtime.exec("CREATE QUEUE indexed_queue MAX_ATTEMPTS 7");
         push(&runtime, "indexed_queue", "first");
         push(&runtime, "indexed_queue", "second");
         let seed = PrimaryQueueStore::new(runtime.clone());
@@ -5417,10 +5364,9 @@ mod tests {
     #[test]
     fn legacy_pending_is_resolvable_and_ackable_via_lifecycle() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qlegacy").expect("create");
+        rt.exec("CREATE QUEUE qlegacy");
         push(&rt, "qlegacy", "legacy-payload");
-        rt.execute_query("QUEUE READ qlegacy CONSUMER c1 COUNT 1")
-            .expect("legacy read reserves the message");
+        rt.exec("QUEUE READ qlegacy CONSUMER c1 COUNT 1");
 
         let ps = PrimaryQueueStore::new(rt);
         let msgs = ps.list_queue_messages("qlegacy");
@@ -5447,10 +5393,9 @@ mod tests {
     #[test]
     fn legacy_pending_excluded_from_available_and_counters_agree() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qcount").expect("create");
+        rt.exec("CREATE QUEUE qcount");
         push(&rt, "qcount", "p");
-        rt.execute_query("QUEUE READ qcount CONSUMER c1 COUNT 1")
-            .expect("legacy read");
+        rt.exec("QUEUE READ qcount CONSUMER c1 COUNT 1");
 
         let ps = PrimaryQueueStore::new(rt);
         let mid = ps.list_queue_messages("qcount")[0].id.raw();
@@ -5477,7 +5422,7 @@ mod tests {
     #[test]
     fn lifecycle_ack_rolled_back_revives_message() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qrollback").expect("create");
+        rt.exec("CREATE QUEUE qrollback");
         push(&rt, "qrollback", "m");
 
         let ps = PrimaryQueueStore::new(rt.clone());
@@ -5494,13 +5439,11 @@ mod tests {
             )
             .expect("reserve");
 
-        rt.execute_query("BEGIN").expect("begin");
+        rt.exec("BEGIN");
         ps.ack_pending(&txn, &did).expect("ack inside txn");
-        rt.execute_query("ROLLBACK").expect("rollback");
+        rt.exec("ROLLBACK");
 
-        let read = rt
-            .execute_query("QUEUE READ qrollback CONSUMER c COUNT 5")
-            .expect("read after rollback");
+        let read = rt.exec("QUEUE READ qrollback CONSUMER c COUNT 5");
         assert_eq!(
             read.result.len(),
             1,
@@ -5511,7 +5454,7 @@ mod tests {
     #[test]
     fn lifecycle_ack_committed_removes_message_matches_legacy() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qcommit").expect("create");
+        rt.exec("CREATE QUEUE qcommit");
         push(&rt, "qcommit", "m");
 
         let ps = PrimaryQueueStore::new(rt.clone());
@@ -5528,13 +5471,11 @@ mod tests {
             )
             .expect("reserve");
 
-        rt.execute_query("BEGIN").expect("begin");
+        rt.exec("BEGIN");
         ps.ack_pending(&txn, &did).expect("ack inside txn");
-        rt.execute_query("COMMIT").expect("commit");
+        rt.exec("COMMIT");
 
-        let read = rt
-            .execute_query("QUEUE READ qcommit CONSUMER c COUNT 5")
-            .expect("read after commit");
+        let read = rt.exec("QUEUE READ qcommit CONSUMER c COUNT 5");
         assert!(
             read.result.is_empty(),
             "committed lifecycle ack must remove the message \
@@ -5552,8 +5493,7 @@ mod tests {
     #[test]
     fn fanout_ack_retires_only_caller_group_against_real_engine() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qfan FANOUT")
-            .expect("create");
+        rt.exec("CREATE QUEUE qfan FANOUT");
         push(&rt, "qfan", "shared");
 
         let ps = PrimaryQueueStore::new(rt);
@@ -5581,22 +5521,17 @@ mod tests {
     #[test]
     fn push_batch_delivers_fifo_skips_first_attempts_row_and_acks_cleanly() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qbatch").expect("create");
-        rt.execute_query("QUEUE GROUP CREATE qbatch workers")
-            .expect("group");
+        rt.exec("CREATE QUEUE qbatch");
+        rt.exec("QUEUE GROUP CREATE qbatch workers");
         let vals = (0..32)
             .map(|i| format!("'msg-{i:02}'"))
             .collect::<Vec<_>>()
             .join(", ");
-        let pushed = rt
-            .execute_query(&format!("QUEUE PUSH qbatch BATCH ({vals})"))
-            .expect("push batch");
+        let pushed = rt.exec(&format!("QUEUE PUSH qbatch BATCH ({vals})"));
         assert_eq!(pushed.affected_rows, 32);
         assert_eq!(pushed.result.records.len(), 32);
 
-        let read = rt
-            .execute_query("QUEUE READ qbatch GROUP workers CONSUMER c0 COUNT 32")
-            .expect("read batch");
+        let read = rt.exec("QUEUE READ qbatch GROUP workers CONSUMER c0 COUNT 32");
         assert_eq!(read.result.records.len(), 32);
         for (i, rec) in read.result.records.iter().enumerate() {
             assert_eq!(
@@ -5626,10 +5561,9 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("QUEUE ACK qbatch BATCH GROUP workers ({ids})"))
-            .expect("ack batch");
+        rt.exec(&format!("QUEUE ACK qbatch BATCH GROUP workers ({ids})"));
 
-        let len = rt.execute_query("QUEUE LEN qbatch").expect("len");
+        let len = rt.exec("QUEUE LEN qbatch");
         assert_eq!(
             len.result.records[0].get("len"),
             Some(&Value::UnsignedInteger(0))
@@ -5645,15 +5579,11 @@ mod tests {
         let path = dir.path().join("queue_attempts_reopen.rdb");
         let options = RedDBOptions::persistent(path.clone());
         let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-        rt.execute_query("CREATE QUEUE qretry MAX_ATTEMPTS 2 WITH DLQ qretry_dlq")
-            .expect("create");
-        rt.execute_query("QUEUE GROUP CREATE qretry workers")
-            .expect("group");
-        rt.execute_query("QUEUE PUSH qretry 'job-1'").expect("push");
+        rt.exec("CREATE QUEUE qretry MAX_ATTEMPTS 2 WITH DLQ qretry_dlq");
+        rt.exec("QUEUE GROUP CREATE qretry workers");
+        rt.exec("QUEUE PUSH qretry 'job-1'");
 
-        let first = rt
-            .execute_query("QUEUE READ qretry GROUP workers CONSUMER c0 COUNT 1")
-            .expect("first read");
+        let first = rt.exec("QUEUE READ qretry GROUP workers CONSUMER c0 COUNT 1");
         assert_eq!(first.result.records.len(), 1);
         assert_eq!(
             first.result.records[0].get("delivery_count"),
@@ -5676,11 +5606,8 @@ mod tests {
             ps2.read_pending_attempt(&did1).expect("pending").attempts,
             1
         );
-        rt2.execute_query(&format!("QUEUE NACK qretry WITH delivery_id = '{did1}'"))
-            .expect("nack 1");
-        let second = rt2
-            .execute_query("QUEUE READ qretry GROUP workers CONSUMER c0 COUNT 1")
-            .expect("second read");
+        rt2.exec(&format!("QUEUE NACK qretry WITH delivery_id = '{did1}'"));
+        let second = rt2.exec("QUEUE READ qretry GROUP workers CONSUMER c0 COUNT 1");
         assert_eq!(second.result.records.len(), 1);
         assert_eq!(
             second.result.records[0].get("delivery_count"),
@@ -5690,11 +5617,8 @@ mod tests {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("expected delivery_id, got {other:?}"),
         };
-        rt2.execute_query(&format!("QUEUE NACK qretry WITH delivery_id = '{did2}'"))
-            .expect("nack 2");
-        let dlq = rt2
-            .execute_query("QUEUE POP qretry_dlq COUNT 5")
-            .expect("pop dlq");
+        rt2.exec(&format!("QUEUE NACK qretry WITH delivery_id = '{did2}'"));
+        let dlq = rt2.exec("QUEUE POP qretry_dlq COUNT 5");
         assert_eq!(dlq.result.records.len(), 1);
         assert_eq!(
             dlq.result.records[0].get("payload"),
@@ -5705,16 +5629,11 @@ mod tests {
     #[test]
     fn merged_attempts_preserved_across_lease_expiry_reclaim() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qexpire MAX_ATTEMPTS 5 LOCK_DEADLINE_MS 50")
-            .expect("create");
-        rt.execute_query("QUEUE GROUP CREATE qexpire workers")
-            .expect("group");
-        rt.execute_query("QUEUE PUSH qexpire 'exp-job'")
-            .expect("push");
+        rt.exec("CREATE QUEUE qexpire MAX_ATTEMPTS 5 LOCK_DEADLINE_MS 50");
+        rt.exec("QUEUE GROUP CREATE qexpire workers");
+        rt.exec("QUEUE PUSH qexpire 'exp-job'");
 
-        let r1 = rt
-            .execute_query("QUEUE READ qexpire GROUP workers CONSUMER c0 COUNT 1")
-            .expect("read 1");
+        let r1 = rt.exec("QUEUE READ qexpire GROUP workers CONSUMER c0 COUNT 1");
         assert_eq!(
             r1.result.records[0].get("delivery_count"),
             Some(&Value::UnsignedInteger(1))
@@ -5722,9 +5641,7 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(80));
 
-        let r2 = rt
-            .execute_query("QUEUE READ qexpire GROUP workers CONSUMER c1 COUNT 1")
-            .expect("read 2 after expiry");
+        let r2 = rt.exec("QUEUE READ qexpire GROUP workers CONSUMER c1 COUNT 1");
         assert_eq!(r2.result.records.len(), 1);
         assert_eq!(
             r2.result.records[0].get("delivery_count"),
@@ -5736,28 +5653,21 @@ mod tests {
     #[test]
     fn push_batch_respects_transaction_rollback_and_commit() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qtxn").expect("create");
-        rt.execute_query("QUEUE GROUP CREATE qtxn workers")
-            .expect("group");
+        rt.exec("CREATE QUEUE qtxn");
+        rt.exec("QUEUE GROUP CREATE qtxn workers");
 
-        rt.execute_query("BEGIN").expect("begin 1");
-        rt.execute_query("QUEUE PUSH qtxn BATCH ('rb1', 'rb2', 'rb3')")
-            .expect("push batch in txn");
-        rt.execute_query("ROLLBACK").expect("rollback");
+        rt.exec("BEGIN");
+        rt.exec("QUEUE PUSH qtxn BATCH ('rb1', 'rb2', 'rb3')");
+        rt.exec("ROLLBACK");
 
-        let empty = rt
-            .execute_query("QUEUE READ qtxn GROUP workers CONSUMER c0 COUNT 10")
-            .expect("read after rollback");
+        let empty = rt.exec("QUEUE READ qtxn GROUP workers CONSUMER c0 COUNT 10");
         assert!(empty.result.records.is_empty());
 
-        rt.execute_query("BEGIN").expect("begin 2");
-        rt.execute_query("QUEUE PUSH qtxn BATCH ('ok1', 'ok2')")
-            .expect("push batch 2");
-        rt.execute_query("COMMIT").expect("commit");
+        rt.exec("BEGIN");
+        rt.exec("QUEUE PUSH qtxn BATCH ('ok1', 'ok2')");
+        rt.exec("COMMIT");
 
-        let got = rt
-            .execute_query("QUEUE READ qtxn GROUP workers CONSUMER c0 COUNT 10")
-            .expect("read after commit");
+        let got = rt.exec("QUEUE READ qtxn GROUP workers CONSUMER c0 COUNT 10");
         let payloads: Vec<_> = got
             .result
             .records
@@ -5774,9 +5684,8 @@ mod tests {
         use std::sync::Mutex;
 
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qconc").expect("create");
-        rt.execute_query("QUEUE GROUP CREATE qconc workers")
-            .expect("group");
+        rt.exec("CREATE QUEUE qconc");
+        rt.exec("QUEUE GROUP CREATE qconc workers");
 
         let n_prod = 4usize;
         let batches_per_prod = 15usize;
@@ -5796,8 +5705,7 @@ mod tests {
                         .map(|i| format!("'p{p}-b{b}-i{i}'"))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    rt_p.execute_query(&format!("QUEUE PUSH qconc BATCH ({vals})"))
-                        .expect("concurrent push batch");
+                    rt_p.exec(&format!("QUEUE PUSH qconc BATCH ({vals})"));
                 }
             }));
         }
@@ -5811,11 +5719,9 @@ mod tests {
             c_handles.push(std::thread::spawn(move || {
                 let mut empty_after_done = 0u32;
                 loop {
-                    let read = rt_c
-                        .execute_query(&format!(
-                            "QUEUE READ qconc GROUP workers CONSUMER c{c} COUNT 16"
-                        ))
-                        .expect("concurrent read");
+                    let read = rt_c.exec(&format!(
+                        "QUEUE READ qconc GROUP workers CONSUMER c{c} COUNT 16"
+                    ));
                     if read.result.records.is_empty() {
                         if done_c.load(Ordering::Acquire) {
                             empty_after_done += 1;
@@ -5837,8 +5743,7 @@ mod tests {
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
-                    rt_c.execute_query(&format!("QUEUE ACK qconc BATCH GROUP workers ({ids})"))
-                        .expect("concurrent ack batch");
+                    rt_c.exec(&format!("QUEUE ACK qconc BATCH GROUP workers ({ids})"));
                     let mut guard = seen_c.lock().unwrap();
                     for r in &read.result.records {
                         if let Some(Value::Text(p)) = r.get("payload") {
@@ -5865,7 +5770,7 @@ mod tests {
             dups.lock().unwrap()
         );
         assert_eq!(seen.lock().unwrap().len(), total);
-        let len = rt.execute_query("QUEUE LEN qconc").expect("len");
+        let len = rt.exec("QUEUE LEN qconc");
         assert_eq!(
             len.result.records[0].get("len"),
             Some(&Value::UnsignedInteger(0))
@@ -5880,16 +5785,15 @@ mod tests {
                 let options = RedDBOptions::persistent(dir.path().join("promote.rdb"));
                 let rt = RedDBRuntime::with_options(options.clone()).unwrap();
                 let durability = if volatile { "VOLATILE" } else { "DURABLE" };
-                rt.execute_query("CREATE QUEUE dead MAX_ATTEMPTS 7")
-                    .unwrap();
-                rt.execute_query("QUEUE GROUP CREATE dead readers").unwrap();
-                rt.execute_query(&format!(
+                rt.exec("CREATE QUEUE dead MAX_ATTEMPTS 7");
+                rt.exec("QUEUE GROUP CREATE dead readers");
+                rt.exec(&format!(
                     "CREATE QUEUE jobs LEASE_DURABILITY {durability} MAX_ATTEMPTS 1 LOCK_DEADLINE_MS 600000 WITH DLQ dead"
-                )).unwrap();
-                rt.execute_query("QUEUE GROUP CREATE jobs workers").unwrap();
+                ));
+                rt.exec("QUEUE GROUP CREATE jobs workers");
                 push(&rt, "jobs", "poison");
                 let read = "QUEUE READ jobs GROUP workers CONSUMER c COUNT 1";
-                let result = rt.execute_query(read).unwrap();
+                let result = rt.exec(read);
                 let Some(Value::Text(id)) = result.result.records[0].get("delivery_id") else {
                     panic!("missing handle")
                 };
@@ -5904,7 +5808,7 @@ mod tests {
                         ps.refresh_pending_deadline(&ps.new_txn(), id, Instant::now())
                             .unwrap();
                     }
-                    assert!(rt.execute_query(read).unwrap().result.records.is_empty());
+                    assert!(rt.exec(read).result.records.is_empty());
                 } else {
                     let nack = format!("QUEUE NACK jobs WITH delivery_id = '{id}'");
                     rt.db()
@@ -5914,7 +5818,7 @@ mod tests {
                     assert!(rt.execute_query(&nack).is_err());
                     assert_eq!(list_message_ids(&ps, "jobs").len(), 1);
                     assert!(list_message_ids(&ps, "dead").is_empty());
-                    rt.execute_query(&nack).unwrap();
+                    rt.exec(&nack);
                 }
                 assert!(list_message_ids(&ps, "jobs").is_empty());
                 let ids = list_message_ids(&ps, "dead");
@@ -5928,9 +5832,7 @@ mod tests {
                 } else {
                     rt
                 };
-                let promoted = rt
-                    .execute_query("QUEUE READ dead GROUP readers CONSUMER d COUNT 1")
-                    .unwrap();
+                let promoted = rt.exec("QUEUE READ dead GROUP readers CONSUMER d COUNT 1");
                 assert_eq!(
                     promoted.result.records.len(),
                     1,
@@ -5952,20 +5854,18 @@ mod tests {
     fn b170c_fanout_expiry_promotes_only_the_exhausted_group() {
         for durability in ["DURABLE", "VOLATILE"] {
             let rt = boot();
-            rt.execute_query("CREATE QUEUE dead MAX_ATTEMPTS 7")
-                .unwrap();
-            rt.execute_query(&format!(
+            rt.exec("CREATE QUEUE dead MAX_ATTEMPTS 7");
+            rt.exec(&format!(
                 "CREATE QUEUE jobs FANOUT LEASE_DURABILITY {durability} MAX_ATTEMPTS 2 LOCK_DEADLINE_MS 600000 WITH DLQ dead"
-            )).unwrap();
+            ));
             for group in ["workers", "observers"] {
-                rt.execute_query(&format!("QUEUE GROUP CREATE jobs {group}"))
-                    .unwrap();
+                rt.exec(&format!("QUEUE GROUP CREATE jobs {group}"));
             }
             push(&rt, "jobs", "poison");
             let ps = PrimaryQueueStore::new(rt.clone());
             let read = "QUEUE READ jobs GROUP workers CONSUMER c COUNT 1";
             for _ in 0..2 {
-                let result = rt.execute_query(read).unwrap();
+                let result = rt.exec(read);
                 let Some(Value::Text(id)) = result.result.records[0].get("delivery_id") else {
                     panic!("missing handle")
                 };
@@ -5979,16 +5879,14 @@ mod tests {
                         .unwrap();
                 }
             }
-            assert!(rt.execute_query(read).unwrap().result.records.is_empty());
+            assert!(rt.exec(read).result.records.is_empty());
             assert_eq!(list_message_ids(&ps, "dead").len(), 1);
-            let other = rt
-                .execute_query("QUEUE READ jobs GROUP observers CONSUMER d COUNT 1")
-                .unwrap();
+            let other = rt.exec("QUEUE READ jobs GROUP observers CONSUMER d COUNT 1");
             assert_eq!(
                 other.result.records[0].get("payload"),
                 Some(&Value::text("poison"))
             );
-            assert!(rt.execute_query(read).unwrap().result.records.is_empty());
+            assert!(rt.exec(read).result.records.is_empty());
             assert_eq!(list_message_ids(&ps, "dead").len(), 1);
         }
     }
@@ -5999,9 +5897,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let options = RedDBOptions::persistent(dir.path().join("volatile.rdb"));
             let read = |rt: &RedDBRuntime| {
-                let result = rt
-                    .execute_query("QUEUE READ jobs GROUP workers CONSUMER c COUNT 2")
-                    .unwrap();
+                let result = rt.exec("QUEUE READ jobs GROUP workers CONSUMER c COUNT 2");
                 assert_eq!(result.result.records.len(), 2);
                 result
                     .result
@@ -6017,13 +5913,11 @@ mod tests {
             };
             let stale = {
                 let rt = RedDBRuntime::with_options(options.clone()).unwrap();
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "CREATE QUEUE jobs {mode} LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000"
-                ))
-                .unwrap();
-                rt.execute_query("QUEUE GROUP CREATE jobs workers").unwrap();
-                rt.execute_query("QUEUE PUSH jobs BATCH ('one', 'two')")
-                    .unwrap();
+                ));
+                rt.exec("QUEUE GROUP CREATE jobs workers");
+                rt.exec("QUEUE PUSH jobs BATCH ('one', 'two')");
                 let ids = read(&rt);
                 rt.flush().unwrap();
                 ids
@@ -6045,14 +5939,12 @@ mod tests {
             };
             assert!(rt.execute_query(&batch(&stale[1])).is_err());
             for id in &live {
-                rt.execute_query(&format!("QUEUE EXTEND jobs WITH delivery_id = '{id}'"))
-                    .unwrap();
+                rt.exec(&format!("QUEUE EXTEND jobs WITH delivery_id = '{id}'"));
             }
-            rt.execute_query(&batch(&live[1])).unwrap();
+            rt.exec(&batch(&live[1]));
             assert!(rt.execute_query(&batch(&live[1])).is_err());
             assert!(rt
-                .execute_query("QUEUE READ jobs GROUP workers CONSUMER c COUNT 2")
-                .unwrap()
+                .exec("QUEUE READ jobs GROUP workers CONSUMER c COUNT 2")
                 .result
                 .records
                 .is_empty());
@@ -6065,21 +5957,16 @@ mod tests {
         let path = dir.path().join("queue_volatile_crash.rdb");
         let options = RedDBOptions::persistent(path);
         let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-        rt.execute_query("CREATE QUEUE qvol LEASE_DURABILITY VOLATILE")
-            .expect("create");
-        rt.execute_query("QUEUE GROUP CREATE qvol workers")
-            .expect("group");
+        rt.exec("CREATE QUEUE qvol LEASE_DURABILITY VOLATILE");
+        rt.exec("QUEUE GROUP CREATE qvol workers");
 
         let vals = (0..50)
             .map(|i| format!("'vmsg-{i:02}'"))
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("QUEUE PUSH qvol BATCH ({vals})"))
-            .expect("push 50");
+        rt.exec(&format!("QUEUE PUSH qvol BATCH ({vals})"));
 
-        let r1 = rt
-            .execute_query("QUEUE READ qvol GROUP workers CONSUMER c0 COUNT 25")
-            .expect("read 25");
+        let r1 = rt.exec("QUEUE READ qvol GROUP workers CONSUMER c0 COUNT 25");
         assert_eq!(r1.result.records.len(), 25);
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(ps
@@ -6099,24 +5986,17 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("QUEUE ACK qvol BATCH GROUP workers ({ids})"))
-            .expect("ack 25");
-        let r2 = rt
-            .execute_query("QUEUE READ qvol GROUP workers CONSUMER c0 COUNT 10")
-            .expect("read 10 in-flight");
+        rt.exec(&format!("QUEUE ACK qvol BATCH GROUP workers ({ids})"));
+        let r2 = rt.exec("QUEUE READ qvol GROUP workers CONSUMER c0 COUNT 10");
         assert_eq!(r2.result.records.len(), 10);
-        let pending_view = rt
-            .execute_query("QUEUE PENDING qvol GROUP workers")
-            .expect("pending");
+        let pending_view = rt.exec("QUEUE PENDING qvol GROUP workers");
         assert_eq!(pending_view.result.records.len(), 10);
 
         rt.flush().expect("flush");
         drop(ps);
         drop(rt);
         let rt2 = RedDBRuntime::with_options(options).expect("reopen");
-        let recovered = rt2
-            .execute_query("QUEUE READ qvol GROUP workers CONSUMER c1 COUNT 50")
-            .expect("recover");
+        let recovered = rt2.exec("QUEUE READ qvol GROUP workers CONSUMER c1 COUNT 50");
         assert_eq!(recovered.result.records.len(), 25);
         let mut got: Vec<String> = recovered
             .result
@@ -6135,18 +6015,13 @@ mod tests {
     #[test]
     fn volatile_lease_extend_expiry_and_nack_to_dlq() {
         let rt = boot();
-        rt.execute_query(
+        rt.exec(
             "CREATE QUEUE qvol_dlq LEASE_DURABILITY VOLATILE MAX_ATTEMPTS 2 LOCK_DEADLINE_MS 60 WITH DLQ qvol_failed",
-        )
-        .expect("create");
-        rt.execute_query("QUEUE GROUP CREATE qvol_dlq workers")
-            .expect("group");
-        rt.execute_query("QUEUE PUSH qvol_dlq 'fragile'")
-            .expect("push");
+        );
+        rt.exec("QUEUE GROUP CREATE qvol_dlq workers");
+        rt.exec("QUEUE PUSH qvol_dlq 'fragile'");
 
-        let r1 = rt
-            .execute_query("QUEUE READ qvol_dlq GROUP workers CONSUMER c0 COUNT 1")
-            .expect("read 1");
+        let r1 = rt.exec("QUEUE READ qvol_dlq GROUP workers CONSUMER c0 COUNT 1");
         assert_eq!(
             r1.result.records[0].get("delivery_count"),
             Some(&Value::UnsignedInteger(1))
@@ -6155,14 +6030,11 @@ mod tests {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("expected delivery_id: {other:?}"),
         };
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "QUEUE EXTEND qvol_dlq WITH delivery_id = '{did1}'"
-        ))
-        .expect("extend volatile lease");
+        ));
         std::thread::sleep(Duration::from_millis(85));
-        let r2 = rt
-            .execute_query("QUEUE READ qvol_dlq GROUP workers CONSUMER c1 COUNT 1")
-            .expect("read 2");
+        let r2 = rt.exec("QUEUE READ qvol_dlq GROUP workers CONSUMER c1 COUNT 1");
         assert_eq!(r2.result.records.len(), 1);
         assert_eq!(
             r2.result.records[0].get("delivery_count"),
@@ -6172,11 +6044,8 @@ mod tests {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("expected delivery_id: {other:?}"),
         };
-        rt.execute_query(&format!("QUEUE NACK qvol_dlq WITH delivery_id = '{did2}'"))
-            .expect("nack to dlq");
-        let dlq = rt
-            .execute_query("QUEUE POP qvol_failed COUNT 5")
-            .expect("pop dlq");
+        rt.exec(&format!("QUEUE NACK qvol_dlq WITH delivery_id = '{did2}'"));
+        let dlq = rt.exec("QUEUE POP qvol_failed COUNT 5");
         assert_eq!(dlq.result.records.len(), 1);
         assert_eq!(
             dlq.result.records[0].get("payload"),
@@ -6191,10 +6060,8 @@ mod tests {
         use std::sync::Mutex;
 
         let rt = boot();
-        rt.execute_query("CREATE QUEUE qvol_conc LEASE_DURABILITY VOLATILE")
-            .expect("create");
-        rt.execute_query("QUEUE GROUP CREATE qvol_conc workers")
-            .expect("group");
+        rt.exec("CREATE QUEUE qvol_conc LEASE_DURABILITY VOLATILE");
+        rt.exec("QUEUE GROUP CREATE qvol_conc workers");
 
         let n_prod = 4usize;
         let batches_per_prod = 20usize;
@@ -6214,8 +6081,7 @@ mod tests {
                         .map(|i| format!("'vp{p}-b{b}-i{i}'"))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    rt_p.execute_query(&format!("QUEUE PUSH qvol_conc BATCH ({vals})"))
-                        .expect("push batch");
+                    rt_p.exec(&format!("QUEUE PUSH qvol_conc BATCH ({vals})"));
                 }
             }));
         }
@@ -6229,11 +6095,9 @@ mod tests {
             c_handles.push(std::thread::spawn(move || {
                 let mut empty = 0u32;
                 loop {
-                    let read = rt_c
-                        .execute_query(&format!(
-                            "QUEUE READ qvol_conc GROUP workers CONSUMER c{c} COUNT 16"
-                        ))
-                        .expect("volatile read");
+                    let read = rt_c.exec(&format!(
+                        "QUEUE READ qvol_conc GROUP workers CONSUMER c{c} COUNT 16"
+                    ));
                     if read.result.records.is_empty() {
                         if done_c.load(Ordering::Acquire) {
                             empty += 1;
@@ -6255,8 +6119,7 @@ mod tests {
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
-                    rt_c.execute_query(&format!("QUEUE ACK qvol_conc BATCH GROUP workers ({ids})"))
-                        .expect("volatile ack batch");
+                    rt_c.exec(&format!("QUEUE ACK qvol_conc BATCH GROUP workers ({ids})"));
                     let mut guard = seen_c.lock().unwrap();
                     for r in &read.result.records {
                         if let Some(Value::Text(p)) = r.get("payload") {
@@ -6283,7 +6146,7 @@ mod tests {
         assert!(ps
             .subject_rows(KIND_PENDING_LC, "qvol_conc", None, None)
             .is_empty());
-        let len = rt.execute_query("QUEUE LEN qvol_conc").expect("len");
+        let len = rt.exec("QUEUE LEN qvol_conc");
         assert_eq!(
             len.result.records[0].get("len"),
             Some(&Value::UnsignedInteger(0))
@@ -6293,24 +6156,18 @@ mod tests {
     #[test]
     fn fanout_contiguous_ack_persists_single_watermark_row_not_per_message_acked() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE ev_o1 FANOUT")
-            .expect("create fanout");
-        rt.execute_query("QUEUE GROUP CREATE ev_o1 analytics")
-            .expect("g1");
-        rt.execute_query("QUEUE GROUP CREATE ev_o1 billing")
-            .expect("g2");
+        rt.exec("CREATE QUEUE ev_o1 FANOUT");
+        rt.exec("QUEUE GROUP CREATE ev_o1 analytics");
+        rt.exec("QUEUE GROUP CREATE ev_o1 billing");
 
         let vals = (0..40)
             .map(|i| format!("'ev-{i:02}'"))
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("QUEUE PUSH ev_o1 BATCH ({vals})"))
-            .expect("push 40");
+        rt.exec(&format!("QUEUE PUSH ev_o1 BATCH ({vals})"));
 
         for _ in 0..2 {
-            let read = rt
-                .execute_query("QUEUE READ ev_o1 GROUP analytics CONSUMER a0 COUNT 20")
-                .expect("read 20");
+            let read = rt.exec("QUEUE READ ev_o1 GROUP analytics CONSUMER a0 COUNT 20");
             assert_eq!(read.result.records.len(), 20);
             let ids = read
                 .result
@@ -6322,8 +6179,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            rt.execute_query(&format!("QUEUE ACK ev_o1 BATCH GROUP analytics ({ids})"))
-                .expect("ack 20");
+            rt.exec(&format!("QUEUE ACK ev_o1 BATCH GROUP analytics ({ids})"));
         }
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(
@@ -6336,30 +6192,21 @@ mod tests {
                 .len(),
             1
         );
-        let a_done = rt
-            .execute_query("QUEUE READ ev_o1 GROUP analytics CONSUMER a0 COUNT 10")
-            .expect("analytics drained");
+        let a_done = rt.exec("QUEUE READ ev_o1 GROUP analytics CONSUMER a0 COUNT 10");
         assert!(a_done.result.records.is_empty());
 
-        let b_all = rt
-            .execute_query("QUEUE READ ev_o1 GROUP billing CONSUMER b0 COUNT 50")
-            .expect("billing reads all");
+        let b_all = rt.exec("QUEUE READ ev_o1 GROUP billing CONSUMER b0 COUNT 50");
         assert_eq!(b_all.result.records.len(), 40);
     }
 
     #[test]
     fn fanout_out_of_order_acks_compact_into_single_watermark_when_gap_closes() {
         let rt = boot();
-        rt.execute_query("CREATE QUEUE ev_ooo FANOUT")
-            .expect("create");
-        rt.execute_query("QUEUE GROUP CREATE ev_ooo g1")
-            .expect("group");
-        rt.execute_query("QUEUE PUSH ev_ooo BATCH ('m0', 'm1', 'm2', 'm3')")
-            .expect("push");
+        rt.exec("CREATE QUEUE ev_ooo FANOUT");
+        rt.exec("QUEUE GROUP CREATE ev_ooo g1");
+        rt.exec("QUEUE PUSH ev_ooo BATCH ('m0', 'm1', 'm2', 'm3')");
 
-        let read = rt
-            .execute_query("QUEUE READ ev_ooo GROUP g1 CONSUMER c0 COUNT 4")
-            .expect("read 4");
+        let read = rt.exec("QUEUE READ ev_ooo GROUP g1 CONSUMER c0 COUNT 4");
         assert_eq!(read.result.records.len(), 4);
         let dids: Vec<String> = read
             .result
@@ -6370,16 +6217,14 @@ mod tests {
                 other => panic!("expected delivery_id: {other:?}"),
             })
             .collect();
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
             dids[2]
-        ))
-        .expect("ack m2");
-        rt.execute_query(&format!(
+        ));
+        rt.exec(&format!(
             "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
             dids[1]
-        ))
-        .expect("ack m1");
+        ));
         let ps = PrimaryQueueStore::new(rt.clone());
         assert_eq!(
             ps.subject_rows(KIND_ACKED_LC, "ev_ooo", Some("g1"), None)
@@ -6389,11 +6234,10 @@ mod tests {
         assert!(ps
             .subject_rows(KIND_GROUP_OFFSET_LC, "ev_ooo", Some("g1"), None)
             .is_empty());
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
             dids[0]
-        ))
-        .expect("ack m0");
+        ));
         assert!(
             ps.subject_rows(KIND_ACKED_LC, "ev_ooo", Some("g1"), None)
                 .is_empty(),
@@ -6404,19 +6248,16 @@ mod tests {
                 .len(),
             1
         );
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
             dids[3]
-        ))
-        .expect("ack m3");
+        ));
         assert_eq!(
             ps.subject_rows(KIND_GROUP_OFFSET_LC, "ev_ooo", Some("g1"), None)
                 .len(),
             1
         );
-        let none = rt
-            .execute_query("QUEUE READ ev_ooo GROUP g1 CONSUMER c0 COUNT 5")
-            .expect("read drained");
+        let none = rt.exec("QUEUE READ ev_ooo GROUP g1 CONSUMER c0 COUNT 5");
         assert!(none.result.records.is_empty());
     }
 
@@ -6427,31 +6268,24 @@ mod tests {
         let options = RedDBOptions::persistent(path);
         let rt = RedDBRuntime::with_options(options.clone()).expect("open");
 
-        rt.execute_query("CREATE QUEUE work_only").expect("work");
-        rt.execute_query("QUEUE GROUP CREATE work_only wg")
-            .expect("wg");
+        rt.exec("CREATE QUEUE work_only");
+        rt.exec("QUEUE GROUP CREATE work_only wg");
         assert!(
             rt.execute_query("QUEUE GROUP SEEK work_only wg TO EARLIEST")
                 .is_err(),
             "QUEUE GROUP SEEK must reject WORK queues"
         );
 
-        rt.execute_query("CREATE QUEUE ev_seek FANOUT")
-            .expect("fanout");
-        rt.execute_query("QUEUE GROUP CREATE ev_seek g1")
-            .expect("g1");
-        rt.execute_query("QUEUE GROUP CREATE ev_seek g2")
-            .expect("g2");
+        rt.exec("CREATE QUEUE ev_seek FANOUT");
+        rt.exec("QUEUE GROUP CREATE ev_seek g1");
+        rt.exec("QUEUE GROUP CREATE ev_seek g2");
 
         let vals = (0..20)
             .map(|i| format!("'s-{i:02}'"))
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("QUEUE PUSH ev_seek BATCH ({vals})"))
-            .expect("push 20");
-        let g1_all = rt
-            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 20")
-            .expect("g1 read 20");
+        rt.exec(&format!("QUEUE PUSH ev_seek BATCH ({vals})"));
+        let g1_all = rt.exec("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 20");
         let g1_ids = g1_all
             .result
             .records
@@ -6462,12 +6296,9 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("QUEUE ACK ev_seek BATCH GROUP g1 ({g1_ids})"))
-            .expect("g1 ack 20");
+        rt.exec(&format!("QUEUE ACK ev_seek BATCH GROUP g1 ({g1_ids})"));
 
-        let g2_five = rt
-            .execute_query("QUEUE READ ev_seek GROUP g2 CONSUMER c2 COUNT 5")
-            .expect("g2 read 5");
+        let g2_five = rt.exec("QUEUE READ ev_seek GROUP g2 CONSUMER c2 COUNT 5");
         let g2_ids = g2_five
             .result
             .records
@@ -6478,11 +6309,8 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("QUEUE ACK ev_seek BATCH GROUP g2 ({g2_ids})"))
-            .expect("g2 ack 5");
-        let seek_off = rt
-            .execute_query("QUEUE GROUP SEEK ev_seek g1 TO OFFSET 10")
-            .expect("seek offset 10");
+        rt.exec(&format!("QUEUE ACK ev_seek BATCH GROUP g2 ({g2_ids})"));
+        let seek_off = rt.exec("QUEUE GROUP SEEK ev_seek g1 TO OFFSET 10");
         assert_eq!(
             seek_off.result.records[0].get("committed_offset"),
             Some(&Value::UnsignedInteger(10))
@@ -6496,9 +6324,7 @@ mod tests {
             other => panic!("expected committed_position: {other:?}"),
         };
 
-        let r_mid = rt
-            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5")
-            .expect("read 5 from offset 10");
+        let r_mid = rt.exec("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5");
         let mid_payloads: Vec<_> = r_mid
             .result
             .records
@@ -6525,15 +6351,12 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("QUEUE ACK ev_seek BATCH GROUP g1 ({mid_ids})"))
-            .expect("ack mid 5");
+        rt.exec(&format!("QUEUE ACK ev_seek BATCH GROUP g1 ({mid_ids})"));
         rt.flush().expect("flush");
         drop(rt);
         let rt2 = RedDBRuntime::with_options(options).expect("reopen");
 
-        let g1_tail = rt2
-            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 10")
-            .expect("g1 tail");
+        let g1_tail = rt2.exec("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 10");
         let g1_tail_payloads: Vec<_> = g1_tail
             .result
             .records
@@ -6547,63 +6370,47 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let g2_rest = rt2
-            .execute_query("QUEUE READ ev_seek GROUP g2 CONSUMER c2 COUNT 20")
-            .expect("g2 rest");
+        let g2_rest = rt2.exec("QUEUE READ ev_seek GROUP g2 CONSUMER c2 COUNT 20");
         assert_eq!(g2_rest.result.records.len(), 15);
         assert_eq!(
             g2_rest.result.records[0].get("payload"),
             Some(&Value::text("s-05"))
         );
-        let seek_pos = rt2
-            .execute_query(&format!(
-                "QUEUE GROUP SEEK ev_seek g1 TO POSITION '{}'",
-                mid_pos + 1
-            ))
-            .expect("seek position");
+        let seek_pos = rt2.exec(&format!(
+            "QUEUE GROUP SEEK ev_seek g1 TO POSITION '{}'",
+            mid_pos + 1
+        ));
         assert_eq!(
             seek_pos.result.records[0].get("lag"),
             Some(&Value::UnsignedInteger(10))
         );
-        let from_pos = rt2
-            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 1")
-            .expect("read from pos");
+        let from_pos = rt2.exec("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 1");
         assert_eq!(
             from_pos.result.records[0].get("payload"),
             Some(&Value::text("s-10"))
         );
-        let seek_early = rt2
-            .execute_query("QUEUE GROUP SEEK ev_seek g1 TO EARLIEST")
-            .expect("seek earliest");
+        let seek_early = rt2.exec("QUEUE GROUP SEEK ev_seek g1 TO EARLIEST");
         assert_eq!(
             seek_early.result.records[0].get("lag"),
             Some(&Value::UnsignedInteger(20))
         );
-        let replay = rt2
-            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 2")
-            .expect("replay");
+        let replay = rt2.exec("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 2");
         assert_eq!(
             replay.result.records[0].get("payload"),
             Some(&Value::text("s-00"))
         );
-        let seek_latest = rt2
-            .execute_query("QUEUE GROUP SEEK ev_seek g1 TO LATEST")
-            .expect("seek latest");
+        let seek_latest = rt2.exec("QUEUE GROUP SEEK ev_seek g1 TO LATEST");
         assert_eq!(
             seek_latest.result.records[0].get("lag"),
             Some(&Value::UnsignedInteger(0))
         );
         assert!(rt2
-            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5")
-            .expect("read at latest")
+            .exec("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5")
             .result
             .records
             .is_empty());
-        rt2.execute_query("QUEUE PUSH ev_seek 's-20'")
-            .expect("push future");
-        let after_latest = rt2
-            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5")
-            .expect("read future");
+        rt2.exec("QUEUE PUSH ev_seek 's-20'");
+        let after_latest = rt2.exec("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5");
         assert_eq!(after_latest.result.records.len(), 1);
         assert_eq!(
             after_latest.result.records[0].get("payload"),
@@ -6617,21 +6424,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let options = RedDBOptions::persistent(dir.path().join("fanout_failure.rdb"));
         let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-        rt.execute_query(
+        rt.exec(
             "CREATE QUEUE fanout_failure FANOUT LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000",
-        )
-        .expect("create");
+        );
         for group in ["g1", "g2"] {
-            rt.execute_query(&format!("QUEUE GROUP CREATE {Q} {group}"))
-                .expect("group");
+            rt.exec(&format!("QUEUE GROUP CREATE {Q} {group}"));
         }
-        rt.execute_query("QUEUE PUSH fanout_failure BATCH ('one','two','three')")
-            .expect("push");
+        rt.exec("QUEUE PUSH fanout_failure BATCH ('one','two','three')");
         let ps = PrimaryQueueStore::new(rt.clone());
         let read = |group: &str| {
-            let result = rt
-                .execute_query(&format!("QUEUE READ {Q} GROUP {group} CONSUMER c COUNT 3"))
-                .expect("read");
+            let result = rt.exec(&format!("QUEUE READ {Q} GROUP {group} CONSUMER c COUNT 3"));
             assert_eq!(result.result.records.len(), 3);
             result
                 .result
@@ -6682,11 +6484,10 @@ mod tests {
             }
             assert!(batch_ids(&rt, Q, &handles[0].group, 3).is_empty());
         }
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "QUEUE EXTEND {Q} WITH delivery_id = '{}'",
             other[1].delivery_id
-        ))
-        .expect("extend original lease");
+        ));
         for lease in [&other[1], &first[2]] {
             ps.ack_volatile_fanout_delivery(Q, &lease.delivery_id)
                 .expect("independent ack")
@@ -6713,41 +6514,32 @@ mod tests {
         let options = RedDBOptions::persistent(path);
         let rt = RedDBRuntime::with_options(options.clone()).expect("open");
 
-        rt.execute_query(
+        rt.exec(
             "CREATE QUEUE ev_vol FANOUT LEASE_DURABILITY VOLATILE MAX_ATTEMPTS 2 WITH DLQ ev_vol_dlq",
-        )
-        .expect("create");
-        rt.execute_query("QUEUE GROUP CREATE ev_vol g1")
-            .expect("g1");
-        rt.execute_query("QUEUE GROUP CREATE ev_vol g2")
-            .expect("g2");
+        );
+        rt.exec("QUEUE GROUP CREATE ev_vol g1");
+        rt.exec("QUEUE GROUP CREATE ev_vol g2");
 
         let vals = (0..25)
             .map(|i| format!("'vf-{i:02}'"))
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("QUEUE PUSH ev_vol BATCH ({vals})"))
-            .expect("push 25");
+        rt.exec(&format!("QUEUE PUSH ev_vol BATCH ({vals})"));
 
-        let r1 = rt
-            .execute_query("QUEUE READ ev_vol GROUP g1 CONSUMER c0 COUNT 15")
-            .expect("read 15");
+        let r1 = rt.exec("QUEUE READ ev_vol GROUP g1 CONSUMER c0 COUNT 15");
         assert_eq!(r1.result.records.len(), 15);
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(ps
             .subject_rows(KIND_PENDING_LC, "ev_vol", None, None)
             .is_empty());
-        let pend = rt
-            .execute_query("QUEUE PENDING ev_vol GROUP g1")
-            .expect("pending");
+        let pend = rt.exec("QUEUE PENDING ev_vol GROUP g1");
         assert_eq!(pend.result.records.len(), 15);
         let did0 = match r1.result.records[0].get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("expected delivery_id: {other:?}"),
         };
         assert!(did0.starts_with("vf_"));
-        rt.execute_query(&format!("QUEUE EXTEND ev_vol WITH delivery_id = '{did0}'"))
-            .expect("extend volatile fanout");
+        rt.exec(&format!("QUEUE EXTEND ev_vol WITH delivery_id = '{did0}'"));
         let ack_ids = r1.result.records[..10]
             .iter()
             .map(|r| match r.get("message_id") {
@@ -6756,8 +6548,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("QUEUE ACK ev_vol BATCH GROUP g1 ({ack_ids})"))
-            .expect("ack 10");
+        rt.exec(&format!("QUEUE ACK ev_vol BATCH GROUP g1 ({ack_ids})"));
         assert!(ps
             .subject_rows(KIND_ACKED_LC, "ev_vol", Some("g1"), None)
             .is_empty());
@@ -6766,27 +6557,19 @@ mod tests {
                 .len(),
             1
         );
-        let g2_one = rt
-            .execute_query("QUEUE READ ev_vol GROUP g2 CONSUMER b0 COUNT 1")
-            .expect("g2 read 1");
+        let g2_one = rt.exec("QUEUE READ ev_vol GROUP g2 CONSUMER b0 COUNT 1");
         let g2_did1 = match g2_one.result.records[0].get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("{other:?}"),
         };
-        rt.execute_query(&format!("QUEUE NACK ev_vol WITH delivery_id = '{g2_did1}'"))
-            .expect("nack 1");
-        let g2_retry = rt
-            .execute_query("QUEUE READ ev_vol GROUP g2 CONSUMER b0 COUNT 1")
-            .expect("g2 retry");
+        rt.exec(&format!("QUEUE NACK ev_vol WITH delivery_id = '{g2_did1}'"));
+        let g2_retry = rt.exec("QUEUE READ ev_vol GROUP g2 CONSUMER b0 COUNT 1");
         let g2_did2 = match g2_retry.result.records[0].get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("{other:?}"),
         };
-        rt.execute_query(&format!("QUEUE NACK ev_vol WITH delivery_id = '{g2_did2}'"))
-            .expect("nack 2 -> dlq");
-        let dlq = rt
-            .execute_query("QUEUE POP ev_vol_dlq COUNT 5")
-            .expect("pop dlq");
+        rt.exec(&format!("QUEUE NACK ev_vol WITH delivery_id = '{g2_did2}'"));
+        let dlq = rt.exec("QUEUE POP ev_vol_dlq COUNT 5");
         assert_eq!(dlq.result.records.len(), 1);
         assert_eq!(
             dlq.result.records[0].get("payload"),
@@ -6797,17 +6580,13 @@ mod tests {
         drop(rt);
         let rt2 = RedDBRuntime::with_options(options).expect("reopen");
 
-        let g1_rec = rt2
-            .execute_query("QUEUE READ ev_vol GROUP g1 CONSUMER c1 COUNT 30")
-            .expect("g1 recover");
+        let g1_rec = rt2.exec("QUEUE READ ev_vol GROUP g1 CONSUMER c1 COUNT 30");
         assert_eq!(g1_rec.result.records.len(), 15);
         assert_eq!(
             g1_rec.result.records[0].get("payload"),
             Some(&Value::text("vf-10"))
         );
-        let g2_rec = rt2
-            .execute_query("QUEUE READ ev_vol GROUP g2 CONSUMER b1 COUNT 30")
-            .expect("g2 recover");
+        let g2_rec = rt2.exec("QUEUE READ ev_vol GROUP g2 CONSUMER b1 COUNT 30");
         assert_eq!(g2_rec.result.records.len(), 24);
         assert_eq!(
             g2_rec.result.records[0].get("payload"),
@@ -6820,10 +6599,9 @@ mod tests {
         for kind in ["WORK", "FANOUT"] {
             let rt = boot();
             let read = |consumer: &str| {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "QUEUE READ switched GROUP g CONSUMER {consumer} COUNT 10"
                 ))
-                .expect("read")
                 .result
                 .records
                 .iter()
@@ -6840,24 +6618,20 @@ mod tests {
                 rt.execute_query(&format!("QUEUE ACK switched BATCH GROUP g ('{id}')"))
                     .is_ok()
             };
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "CREATE QUEUE switched {kind} LEASE_DURABILITY DURABLE LOCK_DEADLINE_MS 1500"
-            ))
-            .expect("create");
-            rt.execute_query("QUEUE GROUP CREATE switched g")
-                .expect("group");
+            ));
+            rt.exec("QUEUE GROUP CREATE switched g");
             for payload in ["a", "b", "c", "d"] {
                 push(&rt, "switched", payload);
             }
             let held = read("before");
             assert_eq!(held.len(), 4, "{kind}");
-            rt.execute_query("ALTER QUEUE switched SET LEASE_DURABILITY VOLATILE")
-                .expect("alter");
-            rt.execute_query(&format!(
+            rt.exec("ALTER QUEUE switched SET LEASE_DURABILITY VOLATILE");
+            rt.exec(&format!(
                 "QUEUE ACK switched WITH delivery_id = '{}'",
                 held[0].2
-            ))
-            .expect("ACK by delivery");
+            ));
             assert!(ack(&held[1].1), "{kind}: ACK by message");
             assert!(!ack(&held[1].1), "{kind}: a second ACK is refused");
             assert!(read("other").is_empty(), "{kind}: c and d are held");
@@ -6867,11 +6641,10 @@ mod tests {
             assert_eq!(later.len(), 1, "{kind}");
 
             std::thread::sleep(Duration::from_millis(1100));
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "QUEUE EXTEND switched WITH delivery_id = '{}'",
                 later[0].2
-            ))
-            .expect("extend");
+            ));
             std::thread::sleep(Duration::from_millis(500));
             let back = read("after");
             let mut payloads: Vec<_> = back.iter().map(|m| m.0.as_str()).collect();
@@ -6892,12 +6665,10 @@ mod tests {
             ("WORK", "DURABLE"),
         ] {
             let rt = boot();
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "CREATE QUEUE first_read {kind} LEASE_DURABILITY {durability}"
-            ))
-            .expect("create");
-            rt.execute_query("QUEUE GROUP CREATE first_read g")
-                .expect("group");
+            ));
+            rt.exec("QUEUE GROUP CREATE first_read g");
             for index in 0..20 {
                 push(&rt, "first_read", &format!("before-{index}"));
             }
@@ -6908,8 +6679,7 @@ mod tests {
             let reader = {
                 let rt = rt.clone();
                 std::thread::spawn(move || {
-                    rt.execute_query("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
-                        .expect("read")
+                    rt.exec("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
                         .result
                         .records
                         .len()
@@ -6926,8 +6696,7 @@ mod tests {
             drop(publication);
             let mut seen = reader.join().expect("reader");
             seen += rt
-                .execute_query("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
-                .expect("read the rest")
+                .exec("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
                 .result
                 .records
                 .len();
@@ -6942,7 +6711,7 @@ mod tests {
         let mut wrong = Vec::new();
         for kind in ["WORK", "FANOUT"] {
             for durability in ["DURABLE", "VOLATILE"] {
-                let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+                let rt = RedDBRuntime::in_memory().expect("runtime");
                 let run = |connection: u64, sql: &str| {
                     set_current_connection_id(connection);
                     let result = rt.execute_query(sql);
@@ -6990,12 +6759,9 @@ mod tests {
         use std::sync::Mutex;
 
         let rt = boot();
-        rt.execute_query("CREATE QUEUE ev_conc FANOUT LEASE_DURABILITY VOLATILE")
-            .expect("create");
-        rt.execute_query("QUEUE GROUP CREATE ev_conc g_fast")
-            .expect("g_fast");
-        rt.execute_query("QUEUE GROUP CREATE ev_conc g_audit")
-            .expect("g_audit");
+        rt.exec("CREATE QUEUE ev_conc FANOUT LEASE_DURABILITY VOLATILE");
+        rt.exec("QUEUE GROUP CREATE ev_conc g_fast");
+        rt.exec("QUEUE GROUP CREATE ev_conc g_audit");
 
         let n_prod = 2usize;
         let batches_per_prod = 20usize;
@@ -7012,8 +6778,7 @@ mod tests {
                         .map(|i| format!("'fp{p}-b{b}-i{i}'"))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    rt_p.execute_query(&format!("QUEUE PUSH ev_conc BATCH ({vals})"))
-                        .expect("push batch");
+                    rt_p.exec(&format!("QUEUE PUSH ev_conc BATCH ({vals})"));
                 }
             }));
         }
@@ -7036,11 +6801,9 @@ mod tests {
                 c_handles.push(std::thread::spawn(move || {
                     let mut empty = 0u32;
                     loop {
-                        let read = rt_c
-                            .execute_query(&format!(
-                                "QUEUE READ ev_conc GROUP {grp} CONSUMER c{c} COUNT 16"
-                            ))
-                            .expect("volatile fanout read");
+                        let read = rt_c.exec(&format!(
+                            "QUEUE READ ev_conc GROUP {grp} CONSUMER c{c} COUNT 16"
+                        ));
                         if read.result.records.is_empty() {
                             if done_c.load(Ordering::Acquire) {
                                 empty += 1;
@@ -7062,8 +6825,7 @@ mod tests {
                             })
                             .collect::<Vec<_>>()
                             .join(", ");
-                        rt_c.execute_query(&format!("QUEUE ACK ev_conc BATCH GROUP {grp} ({ids})"))
-                            .expect("volatile fanout ack batch");
+                        rt_c.exec(&format!("QUEUE ACK ev_conc BATCH GROUP {grp} ({ids})"));
                         let mut guard = seen_c.lock().unwrap();
                         for r in &read.result.records {
                             if let Some(Value::Text(p)) = r.get("payload") {
@@ -7114,7 +6876,7 @@ mod tests {
                 "group {group} has not finished message {message}"
             );
         }
-        let len = rt.execute_query("QUEUE LEN ev_conc").expect("len");
+        let len = rt.exec("QUEUE LEN ev_conc");
         assert_eq!(
             len.result.records[0].get("len"),
             Some(&Value::UnsignedInteger(total as u64))
@@ -7122,15 +6884,12 @@ mod tests {
     }
 
     fn take_one(rt: &RedDBRuntime, queue: &str, group: &str) {
-        let read = rt
-            .execute_query(&format!("QUEUE READ {queue} GROUP {group} CONSUMER c"))
-            .expect("read");
+        let read = rt.exec(&format!("QUEUE READ {queue} GROUP {group} CONSUMER c"));
         assert_eq!(read.result.records.len(), 1, "{queue} {group}");
         let Some(Value::Text(id)) = read.result.records[0].get("message_id") else {
             panic!("no message ID: {:?}", read.result.records);
         };
-        rt.execute_query(&format!("QUEUE ACK {queue} BATCH GROUP {group} ('{id}')"))
-            .expect("ack");
+        rt.exec(&format!("QUEUE ACK {queue} BATCH GROUP {group} ('{id}')"));
     }
 
     #[test]
@@ -7145,8 +6904,7 @@ mod tests {
                 rt.execute_query(sql).expect(sql);
             }
             for text in ["1", "2", "3"] {
-                rt.execute_query(&format!("QUEUE PUSH q '{text}'"))
-                    .expect("push");
+                rt.exec(&format!("QUEUE PUSH q '{text}'"));
                 take_one(&rt, "q", "g");
             }
             let ps = PrimaryQueueStore::new(rt.clone());
@@ -7168,14 +6926,12 @@ mod tests {
             }
             rt.queue_hot_index().invalidate_queue("q");
 
-            rt.execute_query("QUEUE PUSH q '4'").expect("push");
+            rt.exec("QUEUE PUSH q '4'");
             take_one(&rt, "q", "g");
             let left = |group| ps.subject_rows(KIND_ACKED_LC, "q", Some(group), None).len();
             assert_eq!(left("g"), 0, "{lease}");
             assert_eq!(left("other"), 1, "{lease}: it still counts");
-            let read = rt
-                .execute_query("QUEUE READ q GROUP other CONSUMER c COUNT 10")
-                .expect("read");
+            let read = rt.exec("QUEUE READ q GROUP other CONSUMER c COUNT 10");
             assert_eq!(read.result.records.len(), 3, "{lease}: 1, 3 and 4");
         }
     }

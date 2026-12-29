@@ -117,9 +117,7 @@ mod tests {
     #[test]
     fn a_panic_takes_the_items_back() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE t (id INT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE t (id INT)");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.store_whole_list(2, || -> Result<(), RedDBError> {
                 runtime.execute_query("INSERT INTO t (id) VALUES (1)")?;
@@ -127,7 +125,7 @@ mod tests {
             })
         }));
         assert!(panicked.is_err());
-        let rows = runtime.execute_query("SELECT * FROM t").expect("rows");
+        let rows = runtime.exec("SELECT * FROM t");
         assert!(rows.result.records.is_empty());
     }
 }

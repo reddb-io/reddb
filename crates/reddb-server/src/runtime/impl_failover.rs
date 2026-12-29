@@ -905,15 +905,9 @@ mod tests {
         assert_eq!(runtime.current_replication_term(), 2);
         assert!(runtime.primary_replication().is_some());
 
-        runtime
-            .execute_query("CREATE TABLE after_flip (id INT, label TEXT)")
-            .expect("ddl on promoted primary");
-        runtime
-            .execute_query("INSERT INTO after_flip (id, label) VALUES (1, 'hot')")
-            .expect("dml on promoted primary");
-        let rows = runtime
-            .execute_query("SELECT id, label FROM after_flip")
-            .expect("select on promoted primary");
+        runtime.exec("CREATE TABLE after_flip (id INT, label TEXT)");
+        runtime.exec("INSERT INTO after_flip (id, label) VALUES (1, 'hot')");
+        let rows = runtime.exec("SELECT id, label FROM after_flip");
         assert_eq!(rows.result.records.len(), 1);
         assert!(runtime.primary_logical_head_lsn() > 10);
 
@@ -945,9 +939,7 @@ mod tests {
                 RedDBRuntime::with_options(options).expect("boot primary")
             };
             let runtime = open();
-            runtime
-                .execute_query("CREATE TABLE kept (id INT)")
-                .expect("create table");
+            runtime.exec("CREATE TABLE kept (id INT)");
             let stopped_at = runtime.primary_logical_head_lsn();
             drop(runtime);
 
@@ -962,9 +954,7 @@ mod tests {
                     started_at
                 }
                 _ => {
-                    runtime
-                        .execute_query("INSERT INTO kept (id) VALUES (1)")
-                        .expect("insert");
+                    runtime.exec("INSERT INTO kept (id) VALUES (1)");
                     runtime.primary_logical_head_lsn()
                 }
             };
@@ -1064,16 +1054,12 @@ mod tests {
                 seed_v1.execute_query(sql).expect(sql);
             }
             create_items(&seed_v1, "globex");
-            seed_v1
-                .execute_query("INSERT INTO items (id, tag) VALUES (1, 'v1-old')")
-                .expect("insert v1");
+            seed_v1.exec("INSERT INTO items (id, tag) VALUES (1, 'v1-old')");
             seed_v1.checkpoint().expect("checkpoint v1");
             for id in 2..=40 {
-                seed_v1
-                    .execute_query(&format!(
-                        "INSERT INTO items (id, tag) VALUES ({id}, 'v1-late')"
-                    ))
-                    .expect("insert late v1");
+                seed_v1.exec(&format!(
+                    "INSERT INTO items (id, tag) VALUES ({id}, 'v1-late')"
+                ));
             }
         }
 
@@ -1098,9 +1084,7 @@ mod tests {
                 .ec_add("wallets", "arrivals", wallet, 7.0, None)
                 .expect("pending arrival");
             create_items(&seed_v2, "acme");
-            seed_v2
-                .execute_query("INSERT INTO items (id, tag) VALUES (42, 'v2-fresh')")
-                .expect("insert v2");
+            seed_v2.exec("INSERT INTO items (id, tag) VALUES (42, 'v2-fresh')");
             seed_v2.db().store().set_config_tree(
                 "replication",
                 &crate::json!({
@@ -1166,9 +1150,7 @@ mod tests {
             .complete_online_rebootstrap(25)
             .expect_err("a broken copy cannot be opened");
         check_previous();
-        let kept_rows = runtime
-            .execute_query("SELECT id, tag FROM items WHERE id = 1")
-            .expect("read after a failed switch");
+        let kept_rows = runtime.exec("SELECT id, tag FROM items WHERE id = 1");
         assert_eq!(kept_rows.result.records.len(), 1);
         assert_eq!(
             kept_rows.result.records[0].get("tag"),
@@ -1199,9 +1181,7 @@ mod tests {
         .expect("write the marker of the good copy");
         runtime.inner.db.begin_rebootstrap();
         assert!(runtime.is_rebootstrapping());
-        let pre_rows = runtime
-            .execute_query("SELECT id, tag FROM items WHERE id = 1")
-            .expect("non-causal read succeeds during rebootstrap");
+        let pre_rows = runtime.exec("SELECT id, tag FROM items WHERE id = 1");
         assert_eq!(pre_rows.result.records.len(), 1);
         assert_eq!(
             pre_rows.result.records[0].get("tag"),
@@ -1249,15 +1229,11 @@ mod tests {
             (1, 7.0)
         );
         assert_eq!(runtime.current_replication_term(), 5);
-        let old_lookup = runtime
-            .execute_query("SELECT id FROM items WHERE id = 1")
-            .expect("old id gone");
+        let old_lookup = runtime.exec("SELECT id FROM items WHERE id = 1");
         assert_eq!(old_lookup.result.records.len(), 0);
         assert_eq!(all_rows("after the switch"), 1);
         assert_eq!(owner(), Some(Some("acme".to_string())));
-        let new_lookup = runtime
-            .execute_query("SELECT id, tag FROM items WHERE id = 42")
-            .expect("new id visible");
+        let new_lookup = runtime.exec("SELECT id, tag FROM items WHERE id = 42");
         assert_eq!(new_lookup.result.records.len(), 1);
         assert_eq!(
             new_lookup.result.records[0].get("tag"),

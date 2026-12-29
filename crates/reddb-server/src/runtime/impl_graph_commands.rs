@@ -1800,8 +1800,7 @@ mod spatial_cold_reopen_tests {
     fn spatial_ids(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
         let column = if sql == SQL { "doc_id" } else { "entity_id" };
         let mut ids = rt
-            .execute_query(sql)
-            .unwrap()
+            .exec(sql)
             .result
             .records
             .iter()
@@ -1814,7 +1813,7 @@ mod spatial_cold_reopen_tests {
     }
 
     fn seed_places(rt: &RedDBRuntime) {
-        rt.execute_query("CREATE DOCUMENT places").unwrap();
+        rt.exec("CREATE DOCUMENT places");
         let docs = (0..14)
             .map(|i| {
                 let lat = if i < 7 {
@@ -1826,10 +1825,8 @@ mod spatial_cold_reopen_tests {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("INSERT INTO places DOCUMENT VALUES {docs}"))
-            .unwrap();
-        rt.execute_query("CREATE INDEX places_loc ON places (loc) USING H3 (7)")
-            .unwrap();
+        rt.exec(&format!("INSERT INTO places DOCUMENT VALUES {docs}"));
+        rt.exec("CREATE INDEX places_loc ON places (loc) USING H3 (7)");
     }
 
     fn b168a_check_snapshot(paged: bool) {
@@ -1849,13 +1846,12 @@ mod spatial_cold_reopen_tests {
             }
             RedDBRuntime::with_options(opts).unwrap()
         } else {
-            let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+            let rt = RedDBRuntime::in_memory().unwrap();
             seed_places(&rt);
             rt
         };
         rt.stop_background_tasks_for_test();
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .unwrap();
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         let manager = rt.db().store().get_collection("places").unwrap();
         assert_eq!(manager.has_backing(), paged);
         if paged {
@@ -1882,17 +1878,14 @@ mod spatial_cold_reopen_tests {
                 .h3_nearest_hits(&rights, "places", "loc", -23.42, -46.47, 3)
                 .is_some());
         }
-        rt.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
-            .unwrap();
+        rt.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
         let before = read();
         assert_eq!(before.each_ref().map(Vec::len), [7, 7, 3, 7, 7]);
 
         set_current_connection_id(10);
-        rt.execute_query("UPDATE places SET loc = {lat: 35.68, lon: 139.69} WHERE doc_id = 0")
-            .unwrap();
-        rt.execute_query("DELETE FROM places WHERE doc_id = 1")
-            .unwrap();
-        rt.execute_query(r#"INSERT INTO places DOCUMENT VALUES ({"doc_id":-1,"loc":{"lat":-23.4202,"lon":-46.47}})"#).unwrap();
+        rt.exec("UPDATE places SET loc = {lat: 35.68, lon: 139.69} WHERE doc_id = 0");
+        rt.exec("DELETE FROM places WHERE doc_id = 1");
+        rt.exec(r#"INSERT INTO places DOCUMENT VALUES ({"doc_id":-1,"loc":{"lat":-23.4202,"lon":-46.47}})"#);
         if paged {
             assert!(
                 !manager.scan(None, |_| true).is_empty(),
@@ -1905,7 +1898,7 @@ mod spatial_cold_reopen_tests {
 
         set_current_connection_id(20);
         assert_eq!(read(), before, "repeatable read, paged={paged}");
-        rt.execute_query("COMMIT").unwrap();
+        rt.exec("COMMIT");
         assert_eq!(read(), current, "fresh snapshot, paged={paged}");
         {
             let _guards = frame.install(&rt);
@@ -1968,10 +1961,8 @@ mod spatial_cold_reopen_tests {
 
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
-            seed.execute_query("CREATE DOCUMENT places_unindexed")
-                .expect("create unindexed");
-            seed.execute_query("CREATE DOCUMENT places_h3")
-                .expect("create h3");
+            seed.exec("CREATE DOCUMENT places_unindexed");
+            seed.exec("CREATE DOCUMENT places_h3");
 
             for i in 0..240usize {
                 let (lat, lon) = if i < 110 {
@@ -1983,21 +1974,17 @@ mod spatial_cold_reopen_tests {
                     (-23.42 + step, -46.47 + step)
                 };
                 let body = format!(r#"{{"loc":{{"lat":{lat},"lon":{lon}}},"pad":"{pad}_{i}"}}"#);
-                seed.execute_query(&format!(
+                seed.exec(&format!(
                     "INSERT INTO places_unindexed DOCUMENT VALUES ({body})"
-                ))
-                .expect("insert unindexed");
-                seed.execute_query(&format!("INSERT INTO places_h3 DOCUMENT VALUES ({body})"))
-                    .expect("insert h3");
+                ));
+                seed.exec(&format!("INSERT INTO places_h3 DOCUMENT VALUES ({body})"));
             }
-            seed.execute_query("CREATE INDEX idx_places_h3_loc ON places_h3 (loc) USING H3 (7)")
-                .expect("create h3 index");
+            seed.exec("CREATE INDEX idx_places_h3_loc ON places_h3 (loc) USING H3 (7)");
             seed.checkpoint().expect("checkpoint");
         }
         let mut rt = RedDBRuntime::with_options(opts).expect("cold reopen");
         rt.stop_background_tasks_for_test();
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
 
         for col in ["places_unindexed", "places_h3"] {
             let mgr = rt.db().store().get_collection(col).expect("collection");
@@ -2020,13 +2007,13 @@ mod spatial_cold_reopen_tests {
         let nearest_h3 = "SEARCH SPATIAL NEAREST -23.42 -46.47 K 5 COLLECTION places_h3 COLUMN loc";
         let radius_h3 =
             "SEARCH SPATIAL RADIUS -23.42 -46.47 2.0 COLLECTION places_h3 COLUMN loc LIMIT 50";
-        let q1 = rt.execute_query(bbox_unindexed).expect("unindexed bbox q1");
+        let q1 = rt.exec(bbox_unindexed);
         assert_eq!(
             q1.result.records.len(),
             15,
             "first unindexed SEARCH SPATIAL BBOX after cold reopen must return all 15 paged rows"
         );
-        let q2 = rt.execute_query(bbox_unindexed).expect("unindexed bbox q2");
+        let q2 = rt.exec(bbox_unindexed);
         assert_eq!(q2.result.records.len(), 15);
         let h3_bbox_cands =
             rt.h3_bbox_candidate_ids("places_h3", "loc", -23.44, -46.49, -23.40, -46.45);
@@ -2034,17 +2021,15 @@ mod spatial_cold_reopen_tests {
             h3_bbox_cands.as_ref().is_some_and(|s| s.len() >= 15),
             "H3 bbox index must yield candidates after cold reopen: {h3_bbox_cands:?}"
         );
-        let h3_bbox_res = rt.execute_query(bbox_h3).expect("h3 bbox");
+        let h3_bbox_res = rt.exec(bbox_h3);
         assert_eq!(
             h3_bbox_res.result.records.len(),
             15,
             "H3 SEARCH SPATIAL BBOX after cold reopen must return all 15 paged rows"
         );
-        let h3_rad_res = rt.execute_query(radius_h3).expect("h3 radius");
+        let h3_rad_res = rt.exec(radius_h3);
         assert_eq!(h3_rad_res.result.records.len(), 15);
-        let nearest_u = rt
-            .execute_query(nearest_unindexed)
-            .expect("nearest unindexed");
+        let nearest_u = rt.exec(nearest_unindexed);
         assert_eq!(
             nearest_u.result.records.len(),
             5,
@@ -2056,7 +2041,7 @@ mod spatial_cold_reopen_tests {
             h3_near_cands.as_ref().is_some_and(|s| s.len() >= 5),
             "H3 NEAREST ring expansion must resolve Document geo column after cold reopen"
         );
-        let nearest_i = rt.execute_query(nearest_h3).expect("nearest h3");
+        let nearest_i = rt.exec(nearest_h3);
         assert_eq!(
             nearest_i.result.records.len(),
             5,
@@ -2081,11 +2066,10 @@ mod spatial_cold_reopen_tests {
             })
             .collect();
         assert_eq!(dists_u, dists_i);
-        rt.execute_query(
+        rt.exec(
             r#"INSERT INTO places_h3 DOCUMENT VALUES ({"loc":{"lat":-23.4201,"lon":-46.4701},"pad":"live_overlay"})"#,
-        )
-        .expect("insert live overlay");
-        let h3_bbox_after_live = rt.execute_query(bbox_h3).expect("h3 bbox with live");
+        );
+        let h3_bbox_after_live = rt.exec(bbox_h3);
         assert_eq!(h3_bbox_after_live.result.records.len(), 16);
     }
 }

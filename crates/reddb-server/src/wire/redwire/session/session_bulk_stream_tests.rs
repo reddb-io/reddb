@@ -91,9 +91,7 @@ fn stream_rows_payload(rows: &[(i64, &str)]) -> Vec<u8> {
 #[tokio::test]
 async fn bulk_stream_rows_success_emits_no_response_frame() {
     let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect("runtime"));
-    runtime
-        .execute_query("CREATE TABLE target (id INT, name TEXT)")
-        .expect("create table");
+    runtime.exec("CREATE TABLE target (id INT, name TEXT)");
     let (server_io, mut client) = tokio::io::duplex(64 * 1024);
 
     let server_task = tokio::spawn(async move {
@@ -246,9 +244,7 @@ async fn queue_read_wait_longer_than_execution_deadline_keeps_readiness() {
 
     let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect("runtime"));
     runtime.configure_execution_admission(4, 4, DEADLINE_MS);
-    runtime
-        .execute_query("CREATE QUEUE idle_jobs")
-        .expect("create queue");
+    runtime.exec("CREATE QUEUE idle_jobs");
     let server_runtime = std::sync::Arc::clone(&runtime);
     let (server_io, mut client) = tokio::io::duplex(64 * 1024);
     let server_task =
@@ -360,9 +356,7 @@ async fn live_queue_wait_times_out_on_schedule_beside_a_ticketed_sql_wait() {
 
     let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect("runtime"));
     runtime.configure_execution_admission(4, 4, 100);
-    runtime
-        .execute_query("CREATE QUEUE shared_jobs")
-        .expect("create queue");
+    runtime.exec("CREATE QUEUE shared_jobs");
     let server_runtime = std::sync::Arc::clone(&runtime);
     let (server_io, mut client) = tokio::io::duplex(64 * 1024);
     let server_task =

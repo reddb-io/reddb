@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb::application::VcsUseCases;
@@ -6,7 +7,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
 }
 
 fn rid_of(value: &Value) -> u64 {
@@ -56,13 +57,11 @@ fn search_contents(rt: &RedDBRuntime, collection: &str, dense: &str, limit: usiz
 #[test]
 fn non_versioned_vector_delete_excludes_from_search() {
     let rt = rt();
-    rt.execute_query("CREATE VECTOR pvec_del DIM 2 METRIC cosine")
-        .expect("CREATE VECTOR");
+    rt.exec("CREATE VECTOR pvec_del DIM 2 METRIC cosine");
 
     let rid_a = insert_vector(&rt, "pvec_del", "[1.0, 0.0]", "a");
     insert_vector(&rt, "pvec_del", "[0.0, 1.0]", "b");
-    rt.execute_query(&format!("DELETE FROM pvec_del WHERE rid = {rid_a}"))
-        .expect("DELETE a");
+    rt.exec(&format!("DELETE FROM pvec_del WHERE rid = {rid_a}"));
 
     let hits = search_contents(&rt, "pvec_del", "[1.0, 0.0]", 5);
     assert!(
@@ -74,15 +73,13 @@ fn non_versioned_vector_delete_excludes_from_search() {
 #[test]
 fn versioned_vector_search_excludes_tombstoned_version() {
     let rt = rt();
-    rt.execute_query("CREATE VECTOR vvec_search DIM 2 METRIC cosine")
-        .expect("CREATE VECTOR");
+    rt.exec("CREATE VECTOR vvec_search DIM 2 METRIC cosine");
     VcsUseCases::new(&*rt)
         .set_versioned("vvec_search", true)
         .unwrap();
 
     let rid_v1 = insert_vector(&rt, "vvec_search", "[1.0, 0.0]", "v1");
-    rt.execute_query(&format!("DELETE FROM vvec_search WHERE rid = {rid_v1}"))
-        .expect("DELETE v1");
+    rt.exec(&format!("DELETE FROM vvec_search WHERE rid = {rid_v1}"));
     insert_vector(&rt, "vvec_search", "[1.0, 0.0]", "v2");
 
     let hits = search_contents(&rt, "vvec_search", "[1.0, 0.0]", 5);
@@ -96,16 +93,14 @@ fn versioned_vector_search_excludes_tombstoned_version() {
 #[test]
 fn versioned_vector_delete_excludes_from_search() {
     let rt = rt();
-    rt.execute_query("CREATE VECTOR vvec_del DIM 2 METRIC cosine")
-        .expect("CREATE VECTOR");
+    rt.exec("CREATE VECTOR vvec_del DIM 2 METRIC cosine");
     VcsUseCases::new(&*rt)
         .set_versioned("vvec_del", true)
         .unwrap();
 
     let rid = insert_vector(&rt, "vvec_del", "[1.0, 0.0]", "v1");
     insert_vector(&rt, "vvec_del", "[0.0, 1.0]", "keep");
-    rt.execute_query(&format!("DELETE FROM vvec_del WHERE rid = {rid}"))
-        .expect("DELETE v1");
+    rt.exec(&format!("DELETE FROM vvec_del WHERE rid = {rid}"));
 
     let hits = search_contents(&rt, "vvec_del", "[1.0, 0.0]", 5);
     assert!(
@@ -118,8 +113,7 @@ fn versioned_vector_delete_excludes_from_search() {
 fn versioned_vector_as_of_resolves_prior_version() {
     use reddb::application::{Author, CreateCommitInput};
     let rt = rt();
-    rt.execute_query("CREATE VECTOR vvec_asof DIM 2 METRIC cosine")
-        .expect("CREATE VECTOR");
+    rt.exec("CREATE VECTOR vvec_asof DIM 2 METRIC cosine");
     VcsUseCases::new(&*rt)
         .set_versioned("vvec_asof", true)
         .unwrap();
@@ -138,15 +132,12 @@ fn versioned_vector_as_of_resolves_prior_version() {
             allow_empty: true,
         })
         .expect("commit vector");
-    rt.execute_query(&format!("DELETE FROM vvec_asof WHERE rid = {rid_v1}"))
-        .expect("DELETE v1");
+    rt.exec(&format!("DELETE FROM vvec_asof WHERE rid = {rid_v1}"));
 
-    let historical = rt
-        .execute_query(&format!(
-            "SELECT content FROM vvec_asof AS OF COMMIT '{}'",
-            before.hash,
-        ))
-        .expect("historical vector payload");
+    let historical = rt.exec(&format!(
+        "SELECT content FROM vvec_asof AS OF COMMIT '{}'",
+        before.hash,
+    ));
     assert_eq!(historical.result.records.len(), 1);
     assert_eq!(
         historical.result.records[0].get("content"),
@@ -164,9 +155,7 @@ fn vector_autocommit_insert_history_survives_reopen() {
     let after;
     {
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
-        runtime
-            .execute_query("CREATE VECTOR vvec_recovery DIM 2 METRIC cosine")
-            .expect("create");
+        runtime.exec("CREATE VECTOR vvec_recovery DIM 2 METRIC cosine");
         runtime
             .vcs_set_versioned("vvec_recovery", true)
             .expect("versioned");
@@ -201,11 +190,9 @@ fn vector_autocommit_insert_history_survives_reopen() {
     }
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
     for (hash, count) in [(&before, 0), (&after, 2)] {
-        let result = runtime
-            .execute_query(&format!(
-                "SELECT content FROM vvec_recovery AS OF COMMIT '{hash}'",
-            ))
-            .expect("historical vector read");
+        let result = runtime.exec(&format!(
+            "SELECT content FROM vvec_recovery AS OF COMMIT '{hash}'",
+        ));
         assert_eq!(result.result.records.len(), count);
     }
 }
@@ -246,9 +233,7 @@ fn prepare_vector_pending_delete(
     let runtime =
         RedDBRuntime::with_options(vector_checkpoint_options(path, paged)).expect("runtime");
     set_current_connection_id(80004);
-    runtime
-        .execute_query("CREATE VECTOR vvec_recovery DIM 2 METRIC cosine")
-        .expect("create");
+    runtime.exec("CREATE VECTOR vvec_recovery DIM 2 METRIC cosine");
     runtime
         .vcs_set_versioned("vvec_recovery", true)
         .expect("versioned");
@@ -256,10 +241,8 @@ fn prepare_vector_pending_delete(
     if warm_checkpoint {
         runtime.checkpoint().expect("publish checkpoint base");
     }
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query(&format!("DELETE FROM vvec_recovery WHERE rid = {id}"))
-        .expect("pending delete");
+    runtime.exec("BEGIN");
+    runtime.exec(&format!("DELETE FROM vvec_recovery WHERE rid = {id}"));
     runtime.checkpoint().expect("checkpoint with active delete");
     runtime
 }
@@ -301,7 +284,7 @@ fn check_vector_checkpoint_pending_delete(paged: bool, warm_checkpoint: bool) {
     set_current_connection_id(80005);
     let hits = search_contents(&recovered, "vvec_recovery", "[1.0, 0.0]", 5);
     set_current_connection_id(80004);
-    runtime.execute_query("ROLLBACK").expect("rollback");
+    runtime.exec("ROLLBACK");
     clear_current_connection_id();
     assert_eq!(
         hits,
@@ -314,27 +297,24 @@ fn check_vector_checkpoint_pending_delete(paged: bool, warm_checkpoint: bool) {
 fn concurrent_versioned_vector_delete_conflicts_on_second_commit() {
     let rt = rt();
     set_current_connection_id(80001);
-    rt.execute_query("CREATE VECTOR vvec_wc DIM 2 METRIC cosine")
-        .expect("CREATE VECTOR");
+    rt.exec("CREATE VECTOR vvec_wc DIM 2 METRIC cosine");
     VcsUseCases::new(&*rt)
         .set_versioned("vvec_wc", true)
         .unwrap();
     let rid = insert_vector(&rt, "vvec_wc", "[1.0, 0.0]", "v1");
 
     set_current_connection_id(80002);
-    rt.execute_query("BEGIN").expect("T1 begin");
+    rt.exec("BEGIN");
     set_current_connection_id(80003);
-    rt.execute_query("BEGIN").expect("T2 begin");
+    rt.exec("BEGIN");
 
     set_current_connection_id(80002);
-    rt.execute_query(&format!("DELETE FROM vvec_wc WHERE rid = {rid}"))
-        .expect("T1 delete");
+    rt.exec(&format!("DELETE FROM vvec_wc WHERE rid = {rid}"));
     set_current_connection_id(80003);
-    rt.execute_query(&format!("DELETE FROM vvec_wc WHERE rid = {rid}"))
-        .expect("T2 delete");
+    rt.exec(&format!("DELETE FROM vvec_wc WHERE rid = {rid}"));
 
     set_current_connection_id(80002);
-    rt.execute_query("COMMIT").expect("T1 commit");
+    rt.exec("COMMIT");
     set_current_connection_id(80003);
     let err = rt
         .execute_query("COMMIT")

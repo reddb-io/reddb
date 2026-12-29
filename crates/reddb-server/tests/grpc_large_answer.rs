@@ -1,13 +1,16 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb_grpc_proto::RedDBClient;
 use reddb_server::auth::{store::AuthStore, AuthConfig};
 use reddb_server::grpc::{GrpcServerOptions, RedDBGrpcServer};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_client_reads_an_answer_above_4_mib() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions::default(),
@@ -17,16 +20,12 @@ async fn the_client_reads_an_answer_above_4_mib() {
     let address = listener.local_addr().expect("address").to_string();
     tokio::spawn(async move { server.serve_on(listener).await.expect("server") });
 
-    runtime
-        .execute_query("CREATE TABLE pages (id INT, body TEXT)")
-        .expect("table");
+    runtime.exec("CREATE TABLE pages (id INT, body TEXT)");
     for id in 0..10 {
         let body = "x".repeat(500_000);
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO pages (id, body) VALUES ({id}, '{body}')"
-            ))
-            .expect("row");
+        runtime.exec(&format!(
+            "INSERT INTO pages (id, body) VALUES ({id}, '{body}')"
+        ));
     }
 
     let mut client = RedDBClient::connect(&address, None).await.expect("connect");

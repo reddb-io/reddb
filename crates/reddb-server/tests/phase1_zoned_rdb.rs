@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -66,14 +69,10 @@ fn a_promoted_embedded_store_never_creates_a_phase_one_sidecar() {
             RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open runtime");
         assert_no_phase1_sidecars(dir.path(), "store creation");
 
-        runtime
-            .execute_query("CREATE TABLE users (id INT, name TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE users (id INT, name TEXT)");
         assert_no_phase1_sidecars(dir.path(), "DDL");
 
-        runtime
-            .execute_query("INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'linus')")
-            .expect("insert rows");
+        runtime.exec("INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'linus')");
         assert_no_phase1_sidecars(dir.path(), "DML");
 
         runtime.flush().expect("checkpoint");
@@ -86,18 +85,14 @@ fn a_promoted_embedded_store_never_creates_a_phase_one_sidecar() {
             RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen runtime");
         assert_no_phase1_sidecars(dir.path(), "reopen");
 
-        let rows = runtime
-            .execute_query("SELECT * FROM users")
-            .expect("select rows");
+        let rows = runtime.exec("SELECT * FROM users");
         assert_eq!(
             rows.result.records.len(),
             2,
             "the round trip must survive the zoned layout"
         );
 
-        runtime
-            .execute_query("INSERT INTO users (id, name) VALUES (3, 'grace')")
-            .expect("insert after reopen");
+        runtime.exec("INSERT INTO users (id, name) VALUES (3, 'grace')");
         runtime.flush().expect("checkpoint after reopen");
         assert_no_phase1_sidecars(dir.path(), "DML + checkpoint after reopen");
     }
@@ -114,12 +109,8 @@ fn the_promoted_embedded_profile_keeps_everything_in_one_file() {
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
         .expect("open runtime");
-        runtime
-            .execute_query("CREATE TABLE t (id INT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO t (id) VALUES (1)")
-            .expect("insert row");
+        runtime.exec("CREATE TABLE t (id INT)");
+        runtime.exec("INSERT INTO t (id) VALUES (1)");
         runtime.flush().expect("checkpoint");
     }
 

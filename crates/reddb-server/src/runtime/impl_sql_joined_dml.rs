@@ -661,7 +661,7 @@ mod tests {
     }
 
     fn assert_stock(db: &RedDBRuntime, code: i64) {
-        let result = db.execute_query("SELECT id, code FROM stock").unwrap();
+        let result = db.exec("SELECT id, code FROM stock");
         let rows = &result.result.records;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
@@ -672,11 +672,10 @@ mod tests {
     fn repeated_merge_errors_return_to_the_callers_savepoint() {
         let db = stock("INSERT INTO arrivals (id, code) VALUES (1, 50), (1, 60)");
         let parent = db.current_xid().unwrap();
-        db.execute_query("SAVEPOINT user_sp").unwrap();
+        db.exec("SAVEPOINT user_sp");
         let writer = db.current_xid().unwrap();
         assert_ne!(writer, parent);
-        db.execute_query("UPDATE stock SET code = 41 WHERE id = 1")
-            .unwrap();
+        db.exec("UPDATE stock SET code = 41 WHERE id = 1");
 
         for _ in 0..2 {
             let error = db.execute_query(MERGE).unwrap_err().to_string();
@@ -684,29 +683,27 @@ mod tests {
             assert_eq!(db.current_xid(), Some(writer));
             assert_stock(&db, 41);
         }
-        db.execute_query("UPDATE stock SET code = 42 WHERE id = 1")
-            .unwrap();
+        db.exec("UPDATE stock SET code = 42 WHERE id = 1");
         assert_stock(&db, 42);
-        db.execute_query("ROLLBACK TO SAVEPOINT user_sp").unwrap();
+        db.exec("ROLLBACK TO SAVEPOINT user_sp");
         assert_stock(&db, 40);
-        db.execute_query("RELEASE SAVEPOINT user_sp").unwrap();
+        db.exec("RELEASE SAVEPOINT user_sp");
         assert_eq!(db.current_xid(), Some(parent));
-        db.execute_query("COMMIT").unwrap();
+        db.exec("COMMIT");
     }
 
     #[test]
     fn failed_merge_insert_undoes_only_the_statement_update() {
         let db = stock("INSERT INTO arrivals (id, code) VALUES (1, 50), (2, 50)");
         let parent = db.current_xid().unwrap();
-        db.execute_query("UPDATE stock SET code = 41 WHERE id = 1")
-            .unwrap();
+        db.exec("UPDATE stock SET code = 41 WHERE id = 1");
         let error = db.execute_query(MERGE).unwrap_err().to_string();
         assert!(
             error.contains("duplicate key violates unique index 'stock_code'"),
             "{error}"
         );
         assert_eq!(db.current_xid(), Some(parent));
-        db.execute_query("COMMIT").unwrap();
+        db.exec("COMMIT");
         assert_stock(&db, 41);
     }
 
@@ -737,8 +734,7 @@ mod tests {
         assert_eq!(db.current_xid(), Some(writer));
 
         let ids = |table: &str| {
-            db.execute_query(&format!("SELECT id FROM {table} ORDER BY id"))
-                .unwrap()
+            db.exec(&format!("SELECT id FROM {table} ORDER BY id"))
                 .result
                 .records
                 .iter()
@@ -747,9 +743,9 @@ mod tests {
         };
         assert_eq!(ids("orders"), [Value::Integer(2)]);
         assert_eq!(ids("lines"), [Value::Integer(22)]);
-        db.execute_query("ROLLBACK TO SAVEPOINT user_sp").unwrap();
-        db.execute_query("RELEASE SAVEPOINT user_sp").unwrap();
-        db.execute_query("COMMIT").unwrap();
+        db.exec("ROLLBACK TO SAVEPOINT user_sp");
+        db.exec("RELEASE SAVEPOINT user_sp");
+        db.exec("COMMIT");
         assert_eq!(ids("orders"), [Value::Integer(1), Value::Integer(2)]);
         assert_eq!(ids("lines"), [Value::Integer(11), Value::Integer(22)]);
     }

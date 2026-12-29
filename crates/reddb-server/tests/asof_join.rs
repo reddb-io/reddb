@@ -3,11 +3,11 @@ use reddb_server::auth::{
     AuthStore, Role, UserId,
 };
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn setup(statements: &[&str]) -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     for sql in statements {
         rt.execute_query(sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"));

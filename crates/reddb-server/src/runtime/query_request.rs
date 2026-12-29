@@ -1520,9 +1520,7 @@ mod fast_classify_tests {
             );
         }
         let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE VECTOR v DIM 2 METRIC cosine")
-            .expect("collection");
+        runtime.exec("CREATE VECTOR v DIM 2 METRIC cosine");
         for sql in [
             "VECTOR SEARCH v SIMILAR TO [1, 2] LIMIT",
             "VECTOR SEARCH v SIMILAR TO [1, 2] DELETE FROM v",
@@ -1549,12 +1547,8 @@ mod fast_classify_tests {
             .with_auto_checkpoint(0);
         let mut runtime = RedDBRuntime::with_options(opts).expect("runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        runtime
-            .execute_query("CREATE TABLE m14_ovf (id INTEGER PRIMARY KEY, tag TEXT, payload BLOB)")
-            .expect("create table");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
+        runtime.exec("CREATE TABLE m14_ovf (id INTEGER PRIMARY KEY, tag TEXT, payload BLOB)");
         let inline_payload: Vec<u8> = (0..128u32).map(|i| (i & 0xFF) as u8).collect();
         let mut prng: u64 = 0x9E37_79B9_7F4A_7C15;
         let overflow_payload: Vec<u8> = (0..9_000usize)
@@ -1713,9 +1707,7 @@ mod fast_classify_tests {
         }
         let runtime =
             RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("in-memory rt");
-        runtime
-            .execute_query("CREATE TABLE b114a_docs (id INTEGER PRIMARY KEY, note TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE b114a_docs (id INTEGER PRIMARY KEY, note TEXT)");
         let prepared = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(&runtime, &prepared);
 
@@ -1739,9 +1731,7 @@ mod fast_classify_tests {
             "expected 1 preparsed handoff hit and 0 reparses"
         );
 
-        let rows = runtime
-            .execute_query("SELECT id, note FROM b114a_docs ORDER BY id ASC")
-            .expect("select back");
+        let rows = runtime.exec("SELECT id, note FROM b114a_docs ORDER BY id ASC");
         assert_eq!(rows.result.records.len(), 2);
         assert_eq!(
             rows.result.records[0].get("note"),
@@ -1760,11 +1750,9 @@ mod fast_classify_tests {
         assert_eq!(ret.result.records.len(), 1);
         assert_eq!(ret.result.records[0].get("id"), Some(&Value::Integer(3)));
 
-        runtime
-            .execute_query(
-                "CREATE TABLE b114a_checked (id INTEGER PRIMARY KEY, score INTEGER CHECK (score > 0))",
-            )
-            .expect("create checked table");
+        runtime.exec(
+            "CREATE TABLE b114a_checked (id INTEGER PRIMARY KEY, score INTEGER CHECK (score > 0))",
+        );
         let check_err = executor.execute(QueryRequest::sql(
             "INSERT INTO b114a_checked (id, score) VALUES (1, -5)",
             Vec::new(),
@@ -1773,15 +1761,9 @@ mod fast_classify_tests {
             check_err.is_err(),
             "CHECK constraint must be enforced on fallback"
         );
-        runtime
-            .execute_query("CREATE TABLE b114a_rls (id INTEGER PRIMARY KEY, owner TEXT)")
-            .expect("create rls table");
-        runtime
-            .execute_query("ALTER TABLE b114a_rls ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
-        runtime
-            .execute_query("CREATE POLICY p_owner ON b114a_rls FOR ALL USING (owner = 'alice')")
-            .expect("create rls policy");
+        runtime.exec("CREATE TABLE b114a_rls (id INTEGER PRIMARY KEY, owner TEXT)");
+        runtime.exec("ALTER TABLE b114a_rls ENABLE ROW LEVEL SECURITY");
+        runtime.exec("CREATE POLICY p_owner ON b114a_rls FOR ALL USING (owner = 'alice')");
         struct ClearAuthGuard;
         impl Drop for ClearAuthGuard {
             fn drop(&mut self) {
@@ -1837,9 +1819,7 @@ mod fast_classify_tests {
         {
             let rw_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&ro_path))
                 .expect("rw runtime");
-            rw_rt
-                .execute_query("CREATE TABLE b114a_docs (id INTEGER PRIMARY KEY, note TEXT)")
-                .expect("create ro table");
+            rw_rt.exec("CREATE TABLE b114a_docs (id INTEGER PRIMARY KEY, note TEXT)");
             rw_rt.checkpoint().expect("checkpoint ro table");
         }
         let ro_rt = RedDBRuntime::with_options(
@@ -1853,9 +1833,7 @@ mod fast_classify_tests {
             Vec::new(),
         ));
         assert!(ro_err.is_err(), "read-only mode must reject batch INSERT");
-        let ro_count = ro_rt
-            .execute_query("SELECT COUNT(*) AS n FROM b114a_docs")
-            .expect("count ro table");
+        let ro_count = ro_rt.exec("SELECT COUNT(*) AS n FROM b114a_docs");
         assert_eq!(
             ro_count.result.records[0].get("n"),
             Some(&Value::Integer(0))
@@ -1905,7 +1883,7 @@ mod fast_classify_tests {
             "CREATE TABLE point_items (id INT PRIMARY KEY, note TEXT MASKED WITH REDACT)",
             "INSERT INTO point_items (id, note) VALUES (1, 'private')",
         ] {
-            runtime.execute_query(sql).unwrap();
+            runtime.exec(sql);
         }
         let registry = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -1952,7 +1930,7 @@ mod fast_classify_tests {
             "CREATE TABLE planned (id INT, note TEXT)",
             "INSERT INTO planned (id, note) VALUES (1, 'one')",
         ] {
-            runtime.execute_query(sql).unwrap();
+            runtime.exec(sql);
         }
         let registry = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -1962,9 +1940,7 @@ mod fast_classify_tests {
         executor.execute(request()).unwrap();
         assert_eq!(registry.parse_count(), 1);
 
-        runtime
-            .execute_query("ALTER TABLE planned ADD COLUMN extra TEXT DEFAULT 'new'")
-            .unwrap();
+        runtime.exec("ALTER TABLE planned ADD COLUMN extra TEXT DEFAULT 'new'");
         let refused = executor.execute(request().pinned()).unwrap_err();
         assert!(
             matches!(&refused, RedDBError::Query(message) if message == NEEDS_REPLAN),
@@ -2008,12 +1984,12 @@ mod fast_classify_tests {
     fn a_prepared_statement_runs_in_the_tenant_that_it_names() {
         let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
         for sql in TENANT_ROWS {
-            runtime.execute_query(sql).unwrap();
+            runtime.exec(sql);
         }
         let registry = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(&runtime, &registry);
         let everyone = "SELECT val FROM ten";
-        let before = values(&runtime.execute_query(everyone).unwrap(), "val");
+        let before = values(&runtime.exec(everyone), "val");
         for (statement, column, acme, globex) in [
             ("SELECT val FROM ten", "val", &["A", "B"][..], &["G"][..]),
             (
@@ -2043,17 +2019,14 @@ mod fast_classify_tests {
         ] {
             for (tenant, expected) in [("acme", acme), ("globex", globex)] {
                 let sql = format!("WITHIN TENANT '{tenant}' {statement}");
-                assert_eq!(
-                    values(&runtime.execute_query(&sql).unwrap(), column),
-                    expected
-                );
+                assert_eq!(values(&runtime.exec(&sql), column), expected);
                 let id = registry.prepare(&runtime, &sql).unwrap().id;
                 for _ in 0..2 {
                     let result = executor
                         .execute(QueryRequest::prepared(id, Vec::new()))
                         .unwrap();
                     assert_eq!(values(&result, column), expected, "{sql}");
-                    let after = runtime.execute_query(everyone).unwrap();
+                    let after = runtime.exec(everyone);
                     assert_eq!(values(&after, "val"), before, "after {sql}");
                 }
             }
@@ -2075,20 +2048,14 @@ mod fast_classify_tests {
         assert!(executor
             .execute(QueryRequest::prepared(id, vec![ParamValue::Int64(4)]))
             .is_err());
-        assert_eq!(
-            values(&runtime.execute_query(everyone).unwrap(), "val"),
-            before
-        );
+        assert_eq!(values(&runtime.exec(everyone), "val"), before);
         let params = vec![ParamValue::Int64(4), ParamValue::Text("C".to_string())];
         executor
             .execute(QueryRequest::prepared(id, params))
             .unwrap();
         for (tenant, expected) in [("acme", &["A", "B", "C"][..]), ("globex", &["G"])] {
             let sql = format!("WITHIN TENANT '{tenant}' {everyone}");
-            assert_eq!(
-                values(&runtime.execute_query(&sql).unwrap(), "val"),
-                expected
-            );
+            assert_eq!(values(&runtime.exec(&sql), "val"), expected);
         }
     }
 
@@ -2097,7 +2064,7 @@ mod fast_classify_tests {
         use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
         let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
         for sql in TENANT_ROWS {
-            runtime.execute_query(sql).unwrap();
+            runtime.exec(sql);
         }
         let users = crate::auth::store::AuthStore::new(crate::auth::AuthConfig::default());
         runtime.set_auth_store(std::sync::Arc::new(users));
@@ -2147,7 +2114,7 @@ mod fast_classify_tests {
                 "CREATE TABLE notes (id INT, note TEXT)",
                 "INSERT INTO notes (id, note) VALUES (1, 'shown'), (2, 'hidden')",
             ] {
-                runtime.execute_query(sql).unwrap();
+                runtime.exec(sql);
             }
             let registry = PreparedRegistry::new();
             let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -2170,7 +2137,7 @@ mod fast_classify_tests {
                 assert_eq!(read(id).result.records.len(), 2);
             }
             for change in changes {
-                runtime.execute_query(change).unwrap();
+                runtime.exec(change);
             }
             for id in ids {
                 let seen = read(id);
@@ -2188,24 +2155,12 @@ mod fast_classify_tests {
 
         let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
             .expect("in-memory runtime");
-        runtime
-            .execute_query("CREATE TABLE b118a_items (id INTEGER PRIMARY KEY, val TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO b118a_items (id, val) VALUES (1, 'one'), (2, 'two')")
-            .expect("seed rows");
-        runtime
-            .execute_query("CREATE KV b118a_kv")
-            .expect("create kv");
-        runtime
-            .execute_query("KV PUT b118a_kv.k1 = 'v1'")
-            .expect("seed kv");
-        runtime
-            .execute_query("CREATE QUEUE b118a_q")
-            .expect("create queue");
-        runtime
-            .execute_query("QUEUE PUSH b118a_q 'msg1'")
-            .expect("seed queue");
+        runtime.exec("CREATE TABLE b118a_items (id INTEGER PRIMARY KEY, val TEXT)");
+        runtime.exec("INSERT INTO b118a_items (id, val) VALUES (1, 'one'), (2, 'two')");
+        runtime.exec("CREATE KV b118a_kv");
+        runtime.exec("KV PUT b118a_kv.k1 = 'v1'");
+        runtime.exec("CREATE QUEUE b118a_q");
+        runtime.exec("QUEUE PUSH b118a_q 'msg1'");
 
         let registry = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -2305,9 +2260,7 @@ mod fast_classify_tests {
                 Vec::new(),
             ))
             .expect("sibling/subsequent read-write insert must succeed");
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS n FROM b118a_items")
-            .expect("count");
+        let count = runtime.exec("SELECT COUNT(*) AS n FROM b118a_items");
         assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(3)));
         assert_eq!(
             reddb_wire::routing::HASH_SLOT_COUNT,

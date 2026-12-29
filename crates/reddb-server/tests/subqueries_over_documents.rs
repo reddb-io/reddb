@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 
 const ITEMS: [(i64, &str, Option<&str>, Option<i64>); 6] = [
     (1, "ant", Some("a"), Some(1)),
@@ -73,7 +73,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Result<Vec<String>, String> {
 }
 
 fn runtime(kind: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let create = match kind {
         "table" => vec!["CREATE TABLE items (id INTEGER, name TEXT, shop TEXT, price INTEGER)"],
         "binary" => vec![

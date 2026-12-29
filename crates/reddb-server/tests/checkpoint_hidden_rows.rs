@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard};
 
@@ -59,8 +62,7 @@ fn run(runtime: &RedDBRuntime, connection: u64, sql: &str) {
 fn notes(runtime: &RedDBRuntime, connection: u64, sql: &str) -> Vec<String> {
     set_current_connection_id(connection);
     let mut found: Vec<String> = runtime
-        .execute_query(sql)
-        .expect("read visible rows")
+        .exec(sql)
         .result
         .records
         .iter()
@@ -339,8 +341,7 @@ fn proven_points_append_without_copying_the_collection() {
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     close_and_scrub(runtime, &path);
     let rows = open(&path)
-        .execute_query("SELECT value FROM c ORDER BY timestamp")
-        .expect("read appended points")
+        .exec("SELECT value FROM c ORDER BY timestamp")
         .result
         .records;
     assert_eq!(rows.len() as u64, PUBLISHED + CHANGED);
@@ -364,8 +365,7 @@ fn deleting_a_published_point_stages_the_copy_before_publication() {
     );
     close_and_scrub(runtime, &path);
     let result = open(&path)
-        .execute_query("SELECT value FROM c ORDER BY timestamp")
-        .expect("read points after deletion")
+        .exec("SELECT value FROM c ORDER BY timestamp")
         .result;
     assert_eq!(result.records.len() as u64, PUBLISHED + CHANGED - 1);
     assert_eq!(result.records[0].get("value"), Some(&Value::Float(1.0)));

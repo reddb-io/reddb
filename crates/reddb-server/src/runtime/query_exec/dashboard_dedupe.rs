@@ -1321,12 +1321,10 @@ mod tests {
     }
 
     fn seed_metrics_table(rt: &RedDBRuntime, table: &str, rows: usize) {
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query(&format!(
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec(&format!(
             "CREATE TABLE {table} (id INT PRIMARY KEY, region TEXT, tenant_id TEXT, amount INT)"
-        ))
-        .expect("create table");
+        ));
         for chunk_start in (0..rows).step_by(100) {
             let end = (chunk_start + 100).min(rows);
             let vals = (chunk_start..end)
@@ -1337,10 +1335,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO {table} (id, region, tenant_id, amount) VALUES {vals}"
-            ))
-            .expect("seed rows");
+            ));
         }
     }
 
@@ -1375,16 +1372,13 @@ mod tests {
                 "invalid SET CONFIG must never persist"
             );
             seed_metrics_table(&rt, "off_tbl", 40);
-            let r = rt
-                .execute_query("SELECT COUNT(*) AS n, SUM(amount) AS s FROM off_tbl")
-                .expect("off agg");
+            let r = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM off_tbl");
             assert_eq!(extract_i64(&r, "n"), 40);
             assert_eq!(extract_i64(&r, "s"), 400);
             assert_eq!(coord.metrics_snapshot().shared_hits_total, 0);
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'shadow'"
-            ))
-            .expect("set shadow");
+            ));
             assert_eq!(coord.mode(), DashboardDedupeMode::Shadow);
             let mut metrics_body = String::new();
             rt.execution_admission()
@@ -1395,10 +1389,9 @@ mod tests {
             assert!(metrics_body.contains("reddb_dashboard_dedupe_shadow_proposed_total "));
             assert!(metrics_body.contains("reddb_dashboard_dedupe_discards_total "));
             assert!(metrics_body.contains("reddb_dashboard_dedupe_bypassed_total "));
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-            ))
-            .expect("set enabled");
+            ));
             assert_eq!(coord.mode(), DashboardDedupeMode::Enabled);
             rt.checkpoint().expect("checkpoint");
         }
@@ -1425,13 +1418,12 @@ mod tests {
         );
         seed_metrics_table(&rt, "dash_orders", 200);
         let sql = "SELECT region, COUNT(*) AS n, SUM(amount) AS s FROM dash_orders GROUP BY region ORDER BY region";
-        let expected = rt.execute_query(sql).expect("oracle").result;
+        let expected = rt.exec(sql).result;
 
         let coord = coordinator_for_store(&rt.db().store());
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-        ))
-        .expect("enable dedupe");
+        ));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
         {
@@ -1454,9 +1446,7 @@ mod tests {
         let mut handles = Vec::new();
         {
             let rt = Arc::clone(&rt);
-            handles.push(std::thread::spawn(move || {
-                rt.execute_query(sql).expect("leader")
-            }));
+            handles.push(std::thread::spawn(move || rt.exec(sql)));
         }
         {
             let mut entered = leader_entered.0.lock();
@@ -1476,7 +1466,7 @@ mod tests {
             let barrier = Arc::clone(&follower_start);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                rt.execute_query(sql).expect("follower")
+                rt.exec(sql)
             }));
         }
         follower_start.wait();
@@ -1508,10 +1498,9 @@ mod tests {
             "7 concurrent followers in enabled mode must hit shared in-flight result"
         );
         assert_eq!(after_enabled.active_inflight, 0);
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'shadow'"
-        ))
-        .expect("shadow dedupe");
+        ));
         let release2 = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered2 = Arc::new((Mutex::new(false), Condvar::new()));
         {
@@ -1534,9 +1523,7 @@ mod tests {
         let mut shadow_handles = Vec::new();
         {
             let rt = Arc::clone(&rt);
-            shadow_handles.push(std::thread::spawn(move || {
-                rt.execute_query(sql).expect("shadow leader")
-            }));
+            shadow_handles.push(std::thread::spawn(move || rt.exec(sql)));
         }
         {
             let mut entered = leader_entered2.0.lock();
@@ -1546,9 +1533,7 @@ mod tests {
         }
         for _ in 0..7 {
             let rt = Arc::clone(&rt);
-            shadow_handles.push(std::thread::spawn(move || {
-                rt.execute_query(sql).expect("shadow follower")
-            }));
+            shadow_handles.push(std::thread::spawn(move || rt.exec(sql)));
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while coord.metrics_snapshot().shadow_proposed_total - before_shadow.shadow_proposed_total
@@ -1596,30 +1581,24 @@ mod tests {
             )
             .expect("runtime"),
         );
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query(&format!(
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-        ))
-        .expect("enable dedupe");
-        rt.execute_query(
+        ));
+        rt.exec(
             "CREATE TABLE iso_tbl (id INT PRIMARY KEY, region TEXT, tenant_id TEXT, secret_code TEXT MASKED WITH REDACT, amount INT)",
-        )
-        .expect("create iso_tbl");
-        rt.execute_query(
+        );
+        rt.exec(
             "INSERT INTO iso_tbl (id, region, tenant_id, secret_code, amount) VALUES \
              (1, 'us', 't1', 'ALPHA', 10), \
              (2, 'us', 't2', 'BETA', 20), \
              (3, 'eu', 't1', 'GAMMA', 30), \
              (4, 'eu', 't2', 'DELTA', 40)",
-        )
-        .expect("seed iso_tbl");
-        rt.execute_query("ALTER TABLE iso_tbl ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
-        rt.execute_query(
+        );
+        rt.exec("ALTER TABLE iso_tbl ENABLE ROW LEVEL SECURITY");
+        rt.exec(
             "CREATE POLICY tenant_iso ON iso_tbl FOR SELECT USING (tenant_id = CURRENT_TENANT())",
-        )
-        .expect("create rls policy");
+        );
 
         let coord = coordinator_for_store(&rt.db().store());
         let start_hits = coord.metrics_snapshot().shared_hits_total;
@@ -1692,13 +1671,11 @@ mod tests {
             .expect("role bob admin");
         assert_eq!(extract_i64(&r_role, "s"), 10);
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
-        let r_mask_reader = rt
-            .execute_query("SELECT MIN(secret_code) AS sc FROM iso_tbl WHERE region = 'us'")
-            .expect("masked reader");
+        let r_mask_reader =
+            rt.exec("SELECT MIN(secret_code) AS sc FROM iso_tbl WHERE region = 'us'");
         set_current_auth_principal(UserId::platform("bob".to_string()), Role::Admin);
-        let r_mask_admin = rt
-            .execute_query("SELECT MIN(secret_code) AS sc FROM iso_tbl WHERE region = 'us'")
-            .expect("unmasked admin");
+        let r_mask_admin =
+            rt.exec("SELECT MIN(secret_code) AS sc FROM iso_tbl WHERE region = 'us'");
         assert_ne!(
             r_mask_reader.result.records[0].get("sc"),
             r_mask_admin.result.records[0].get("sc"),
@@ -1708,24 +1685,20 @@ mod tests {
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
         let bypassed_before_tx = coord.metrics_snapshot().bypassed_total;
-        rt.execute_query("BEGIN").expect("begin");
+        rt.exec("BEGIN");
         let r_tx = rt
             .execute_query_with_params(base_sql, &[Value::text("us")])
             .expect("in-tx agg");
         assert_eq!(extract_i64(&r_tx, "s"), 10);
-        rt.execute_query("ROLLBACK").expect("rollback");
+        rt.exec("ROLLBACK");
         assert!(
             coord.metrics_snapshot().bypassed_total > bypassed_before_tx,
             "explicit BEGIN transaction must bypass dashboard dedupe"
         );
         set_current_connection_id(104);
         let bypassed_before_vol = coord.metrics_snapshot().bypassed_total;
-        let _ = rt
-            .execute_query("SELECT COUNT(*) AS n, MAX(NOW()) AS t FROM iso_tbl")
-            .expect("volatile NOW()");
-        let _ = rt
-            .execute_query("SELECT COUNT(*) AS n, MAX(GEN_RANDOM_UUID()) AS u FROM iso_tbl")
-            .expect("volatile GEN_RANDOM_UUID()");
+        let _ = rt.exec("SELECT COUNT(*) AS n, MAX(NOW()) AS t FROM iso_tbl");
+        let _ = rt.exec("SELECT COUNT(*) AS n, MAX(GEN_RANDOM_UUID()) AS u FROM iso_tbl");
         assert!(
             coord.metrics_snapshot().bypassed_total >= bypassed_before_vol + 2,
             "volatile NOW() and GEN_RANDOM_UUID() queries must bypass dashboard dedupe"
@@ -1733,12 +1706,11 @@ mod tests {
         clear_current_auth_identity();
         clear_current_tenant();
         set_current_connection_id(105);
-        rt.execute_query("BEGIN").expect("begin post-cut tx");
-        rt.execute_query(
+        rt.exec("BEGIN");
+        rt.exec(
             "INSERT INTO iso_tbl (id, region, tenant_id, secret_code, amount) VALUES (5, 'us', 't1', 'EPSILON', 500)",
-        )
-        .expect("insert post-cut row");
-        rt.execute_query("COMMIT").expect("commit post-cut tx");
+        );
+        rt.exec("COMMIT");
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
         let r_post_write = rt
@@ -1757,8 +1729,7 @@ mod tests {
         assert_eq!(extract_i64(&r_leader, "n"), 1);
         assert_eq!(extract_i64(&r_leader, "s"), 10);
         let ddl_before = rt.ddl_epoch();
-        rt.execute_query("ALTER TABLE iso_tbl ADD COLUMN extra_tag TEXT")
-            .expect("alter table");
+        rt.exec("ALTER TABLE iso_tbl ADD COLUMN extra_tag TEXT");
         assert!(
             rt.ddl_epoch() > ddl_before,
             "ALTER TABLE must advance ddl_epoch"
@@ -1792,10 +1763,9 @@ mod tests {
             .expect("runtime"),
         );
         seed_metrics_table(&rt, "live_tbl", 50);
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-        ))
-        .expect("enable dedupe");
+        ));
         let coord = coordinator_for_store(&rt.db().store());
         let before = coord.metrics_snapshot();
 
@@ -1808,10 +1778,9 @@ mod tests {
             let mut next_id = 51i64;
             while !stop_clone.load(Ordering::Acquire) {
                 writer_rt
-                    .execute_query(&format!(
+                    .exec(&format!(
                         "INSERT INTO live_tbl (id, region, tenant_id, amount) VALUES ({next_id}, 'us', 't1', 10)"
-                    ))
-                    .expect("concurrent write");
+                    ));
                 next_id += 1;
                 writes_clone.fetch_add(1, Ordering::Release);
                 std::thread::sleep(Duration::from_millis(2));
@@ -1826,7 +1795,7 @@ mod tests {
                 let b = Arc::clone(&barrier);
                 readers.push(std::thread::spawn(move || {
                     b.wait();
-                    let res = rt.execute_query(sql).expect("concurrent agg read");
+                    let res = rt.exec(sql);
                     (extract_i64(&res, "n"), extract_i64(&res, "s"))
                 }));
             }
@@ -1845,7 +1814,7 @@ mod tests {
         );
 
         let final_rows = 50 + writes_done.load(Ordering::Acquire) as i64;
-        let final_res = rt.execute_query(sql).expect("final agg");
+        let final_res = rt.exec(sql);
         assert_eq!(extract_i64(&final_res, "n"), final_rows);
         assert_eq!(extract_i64(&final_res, "s"), final_rows * 10);
 
@@ -1867,10 +1836,9 @@ mod tests {
             .expect("runtime"),
         );
         seed_metrics_table(&rt, "cancel_tbl", 100);
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-        ))
-        .expect("enable dedupe");
+        ));
         let coord = coordinator_for_store(&rt.db().store());
         let sql = "SELECT COUNT(*) AS n, SUM(amount) AS s FROM cancel_tbl";
         let before_cancel = coord.metrics_snapshot();

@@ -25,7 +25,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<(Option<Value>, Option<Value>)
 
 #[test]
 fn no_statement_with_an_unknown_function_runs() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(
         &runtime,
         &[
@@ -78,7 +78,7 @@ fn no_statement_with_an_unknown_function_runs() {
 
 #[test]
 fn every_function_with_every_wrong_argument_is_an_error_or_has_a_value() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let fill = "INSERT INTO uf (n, s, b) VALUES (1, 'a', TRUE), (2, 'b', FALSE), (3, 'c', TRUE)";
     run(
         &runtime,
@@ -182,7 +182,7 @@ fn a_function_that_finds_nothing_matches_no_row_through_not() {
             );
         }
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(
         &runtime,
         &[
@@ -244,7 +244,7 @@ fn a_function_that_finds_nothing_matches_no_row_through_not() {
 
 #[test]
 fn a_condition_that_cannot_be_evaluated_is_an_error_in_every_place() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(
         &runtime,
         &[
@@ -277,7 +277,7 @@ fn a_condition_that_cannot_be_evaluated_is_an_error_in_every_place() {
 fn a_document_with_another_type_matches_neither_a_condition_nor_its_opposite() {
     let mut faults = Vec::new();
     for (binary, name) in [(true, "name"), (false, "body.name")] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let fill = "INSERT INTO docs DOCUMENT VALUES ({\"name\": \"a\"}), ({\"name\": \"x\"}), ({\"name\": 5})";
         run(
             &runtime,
@@ -397,7 +397,7 @@ fn a_stored_policy_shows_no_row(condition: &str) {
 #[test]
 fn a_check_and_its_opposite_do_the_same_without_a_value() {
     const FAILS: &[&str] = &["SUBSTR(b, b)", "SUBSTR(s)", "CA_STATE(n)", "NO_SUCH(n)"];
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let stores_row = |condition: &str| -> Result<bool, String> {
         let create = format!(
             "CREATE TABLE checked (n INT, x BLOB, p GEOPOINT, b BOOLEAN, s TEXT CHECK ({condition}))"

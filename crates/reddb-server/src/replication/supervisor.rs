@@ -4894,13 +4894,9 @@ mod tests {
             RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
         )
         .expect("primary runtime");
-        runtime
-            .execute_query("CREATE TABLE pv_guard (id INT)")
-            .expect("ddl");
+        runtime.exec("CREATE TABLE pv_guard (id INT)");
         for i in 1..=5 {
-            runtime
-                .execute_query(&format!("INSERT INTO pv_guard (id) VALUES ({i})"))
-                .expect("insert");
+            runtime.exec(&format!("INSERT INTO pv_guard (id) VALUES ({i})"));
         }
         let head_lsn = runtime.current_durable_logical_lsn();
         assert!(head_lsn >= 5);

@@ -17,7 +17,7 @@ fn timestamp(iso: &str) -> Value {
 
 #[test]
 fn occurrences_expand_filtered_rules_before_order_offset_and_limit() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("memory database");
+    let runtime = RedDBRuntime::in_memory().expect("memory database");
     execute(&runtime, "CREATE TABLE bookings (id INTEGER PRIMARY KEY, room INTEGER, schedule CRON('America/New_York'))");
     execute(&runtime, "INSERT INTO bookings (id, room, schedule) VALUES (1, 7, '30 1 * * *'), (2, 7, '45 1 * * *'), (3, 8, '* * * * *'), (4, 7, NULL)");
     execute(&runtime, "CREATE INDEX by_room ON bookings (room)");
@@ -85,7 +85,7 @@ fn occurrences_expand_filtered_rules_before_order_offset_and_limit() {
 
 #[test]
 fn first_conflict_includes_carry_in_and_respects_visibility_and_updates() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("memory database");
+    let rt = RedDBRuntime::in_memory().expect("memory database");
     execute(&rt, "CREATE TABLE bookings (id INTEGER PRIMARY KEY, room INTEGER, schedule CRON, duration_ms INTEGER)");
     execute(&rt, "INSERT INTO bookings (id, room, schedule, duration_ms) VALUES (1,7,'30 23 * * *',1800000),(2,7,'45 23 * * *',3600000),(3,8,'0 23 * * *',7200000),(4,7,'30 0 * * *',900000)");
     execute(
@@ -261,7 +261,7 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
 
 #[test]
 fn cron_uses_utc_without_a_column_modifier_and_rejects_invalid_zones_and_windows() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("memory database");
+    let runtime = RedDBRuntime::in_memory().expect("memory database");
     for sql in [
         "CREATE TABLE bad (schedule CRON('America/Missing'))",
         "CREATE TABLE bad (schedule CRON(3))",
@@ -403,7 +403,7 @@ fn cron_index_matches_the_scan_after_reopen_and_mutations() {
 
 #[test]
 fn cron_index_prunes_selective_minutes_and_rechecks_cross_hour_windows() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     execute(
         &runtime,
         "CREATE TABLE clock_slots (id INTEGER, schedule CRON)",

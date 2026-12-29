@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 mod support;
 
@@ -104,9 +105,8 @@ fn attach_policy(store: &AuthStore, user: reddb::auth::UserId, policy: &str) {
 #[test]
 fn sql_create_attach_and_show_iam_policy_applies_at_runtime() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE orders (id INT)").unwrap();
-    rt.execute_query("INSERT INTO orders (id) VALUES (1)")
-        .unwrap();
+    rt.exec("CREATE TABLE orders (id INT)");
+    rt.exec("INSERT INTO orders (id) VALUES (1)");
     let other = r#"{"id":"other-table","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:other"]}]}"#;
     store
         .put_policy(reddb::auth::policies::Policy::from_json_str(other).unwrap())
@@ -123,15 +123,13 @@ fn sql_create_attach_and_show_iam_policy_applies_at_runtime() {
     let policy = r#"{"id":"sql-read-orders","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:orders"]}]}"#;
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
     as_user("admin", Role::Admin, || {
-        rt.execute_query(&format!("CREATE POLICY 'sql-read-orders' AS '{}'", policy))
-            .unwrap();
-        rt.execute_query("ATTACH POLICY 'sql-read-orders' TO USER alice")
-            .unwrap();
+        rt.exec(&format!("CREATE POLICY 'sql-read-orders' AS '{}'", policy));
+        rt.exec("ATTACH POLICY 'sql-read-orders' TO USER alice");
     });
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
 
     let show = as_user("admin", Role::Admin, || {
-        rt.execute_query("SHOW POLICIES FOR USER alice").unwrap()
+        rt.exec("SHOW POLICIES FOR USER alice")
     });
     assert!(
         show.result.records.iter().any(|record| {
@@ -152,17 +150,14 @@ fn sql_create_attach_and_show_iam_policy_applies_at_runtime() {
 }
 
 fn seed_document(rt: &RedDBRuntime) {
-    rt.execute_query(
+    rt.exec(
         r#"INSERT INTO docs DOCUMENT VALUES ({"public":"ok","secret":"no","nested":{"public":"yes","secret":"hidden"}})"#,
-    )
-    .unwrap();
+    );
 }
 
 fn setup_users_table(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE TABLE users (id INT, name TEXT, email TEXT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO users (id, name, email) VALUES (1, 'Ada', 'a@example.com')")
-        .unwrap();
+    rt.exec("CREATE TABLE users (id INT, name TEXT, email TEXT)");
+    rt.exec("INSERT INTO users (id, name, email) VALUES (1, 'Ada', 'a@example.com')");
 }
 
 fn err_string<T: std::fmt::Debug>(result: Result<T, reddb::RedDBError>) -> String {
@@ -273,8 +268,7 @@ fn subscription_create_requires_select_on_source() {
 #[test]
 fn subscription_alter_requires_write_on_target_queue() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE users (id INT, email TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE users (id INT, email TEXT)");
     attach_alice_policy(
         &store,
         "events-source-only",
@@ -298,8 +292,7 @@ fn subscription_alter_requires_write_on_target_queue() {
 #[test]
 fn subscription_redact_covers_column_policy_without_warning() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE users (id INT, email TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE users (id INT, email TEXT)");
     attach_alice_policy(
         &store,
         "events-redact-covered",
@@ -325,8 +318,7 @@ fn subscription_redact_covers_column_policy_without_warning() {
 #[test]
 fn subscription_redact_gap_warns_but_allows_ddl() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE users (id INT, email TEXT, name TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE users (id INT, email TEXT, name TEXT)");
     attach_alice_policy(
         &store,
         "events-redact-gap",
@@ -420,14 +412,10 @@ fn select_column_policy_denies_wildcard_when_any_declared_column_denied() {
 #[test]
 fn select_column_policy_resolves_aliases_across_table_joins() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE users (id INT, name TEXT, email TEXT)")
-        .unwrap();
-    rt.execute_query("CREATE TABLE orders (id INT, user_id INT, total INT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO users (id, name, email) VALUES (1, 'Ada', 'a@example.com')")
-        .unwrap();
-    rt.execute_query("INSERT INTO orders (id, user_id, total) VALUES (10, 1, 42)")
-        .unwrap();
+    rt.exec("CREATE TABLE users (id INT, name TEXT, email TEXT)");
+    rt.exec("CREATE TABLE orders (id INT, user_id INT, total INT)");
+    rt.exec("INSERT INTO users (id, name, email) VALUES (1, 'Ada', 'a@example.com')");
+    rt.exec("INSERT INTO orders (id, user_id, total) VALUES (10, 1, 42)");
     attach_alice_policy(
         &store,
         "join-users-orders",
@@ -456,9 +444,8 @@ fn select_column_policy_resolves_aliases_across_table_joins() {
 #[test]
 fn runtime_uses_attached_iam_policy_for_dml() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE orders (id INT)").unwrap();
-    rt.execute_query("INSERT INTO orders (id) VALUES (1)")
-        .unwrap();
+    rt.exec("CREATE TABLE orders (id INT)");
+    rt.exec("INSERT INTO orders (id) VALUES (1)");
 
     let policy = r#"{
         "id":"read-orders",
@@ -491,10 +478,8 @@ fn runtime_uses_attached_iam_policy_for_dml() {
 #[test]
 fn update_set_column_policy_allows_allowed_target() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE accounts (id INT, status TEXT, secret TEXT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')")
-        .unwrap();
+    rt.exec("CREATE TABLE accounts (id INT, status TEXT, secret TEXT)");
+    rt.exec("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')");
     attach_platform_policy(
         &store,
         r#"{
@@ -522,10 +507,8 @@ fn update_set_column_policy_allows_allowed_target() {
 #[test]
 fn update_set_column_policy_blocks_denied_target_column() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE accounts (id INT, status TEXT, secret TEXT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')")
-        .unwrap();
+    rt.exec("CREATE TABLE accounts (id INT, status TEXT, secret TEXT)");
+    rt.exec("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')");
     attach_platform_policy(
         &store,
         r#"{
@@ -548,19 +531,15 @@ fn update_set_column_policy_blocks_denied_target_column() {
         "unexpected error: {msg}"
     );
 
-    let selected = rt
-        .execute_query("SELECT secret FROM accounts WHERE id = 1")
-        .unwrap();
+    let selected = rt.exec("SELECT secret FROM accounts WHERE id = 1");
     assert_eq!(text_field(&selected, "secret"), "s1");
 }
 
 #[test]
 fn update_set_column_policy_blocks_multi_column_update_when_one_target_is_denied() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE accounts (id INT, status TEXT, secret TEXT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')")
-        .unwrap();
+    rt.exec("CREATE TABLE accounts (id INT, status TEXT, secret TEXT)");
+    rt.exec("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')");
     attach_platform_policy(
         &store,
         r#"{
@@ -583,9 +562,7 @@ fn update_set_column_policy_blocks_multi_column_update_when_one_target_is_denied
         "unexpected error: {msg}"
     );
 
-    let selected = rt
-        .execute_query("SELECT status, secret FROM accounts WHERE id = 1")
-        .unwrap();
+    let selected = rt.exec("SELECT status, secret FROM accounts WHERE id = 1");
     assert_eq!(text_field(&selected, "status"), "old");
     assert_eq!(text_field(&selected, "secret"), "s1");
 }
@@ -593,10 +570,8 @@ fn update_set_column_policy_blocks_multi_column_update_when_one_target_is_denied
 #[test]
 fn update_set_column_allow_does_not_bypass_missing_table_allow() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE accounts (id INT, status TEXT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO accounts (id, status) VALUES (1, 'old')")
-        .unwrap();
+    rt.exec("CREATE TABLE accounts (id INT, status TEXT)");
+    rt.exec("INSERT INTO accounts (id, status) VALUES (1, 'old')");
     attach_platform_policy(
         &store,
         r#"{
@@ -618,19 +593,15 @@ fn update_set_column_allow_does_not_bypass_missing_table_allow() {
         "unexpected error: {msg}"
     );
 
-    let selected = rt
-        .execute_query("SELECT status FROM accounts WHERE id = 1")
-        .unwrap();
+    let selected = rt.exec("SELECT status FROM accounts WHERE id = 1");
     assert_eq!(text_field(&selected, "status"), "old");
 }
 
 #[test]
 fn update_set_column_policy_uses_tenant_context() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE accounts (id INT, status TEXT, secret TEXT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')")
-        .unwrap();
+    rt.exec("CREATE TABLE accounts (id INT, status TEXT, secret TEXT)");
+    rt.exec("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')");
 
     attach_tenant_policy(
         &store,
@@ -661,9 +632,7 @@ fn update_set_column_policy_uses_tenant_context() {
         "unexpected error: {msg}"
     );
 
-    let selected = rt
-        .execute_query("SELECT status, secret FROM accounts WHERE id = 1")
-        .unwrap();
+    let selected = rt.exec("SELECT status, secret FROM accounts WHERE id = 1");
     assert_eq!(text_field(&selected, "status"), "active");
     assert_eq!(text_field(&selected, "secret"), "s1");
 }
@@ -671,10 +640,7 @@ fn update_set_column_policy_uses_tenant_context() {
 #[test]
 fn vector_search_blocks_denied_content_projection() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query(
-        "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'secret')",
-    )
-    .unwrap();
+    rt.exec("INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'secret')");
     attach_platform_policy(
         &store,
         r#"{
@@ -701,10 +667,7 @@ fn vector_search_blocks_denied_content_projection() {
 #[test]
 fn graph_match_blocks_denied_node_property_projection() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query(
-        "INSERT INTO social NODE (label, name, secret) VALUES ('User', 'alice', 'pii')",
-    )
-    .unwrap();
+    rt.exec("INSERT INTO social NODE (label, name, secret) VALUES ('User', 'alice', 'pii')");
     attach_platform_policy(
         &store,
         r#"{
@@ -731,13 +694,11 @@ fn graph_match_blocks_denied_node_property_projection() {
 #[test]
 fn timeseries_select_blocks_denied_tags_projection() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TIMESERIES metrics RETENTION 7 d")
-        .unwrap();
-    rt.execute_query(
+    rt.exec("CREATE TIMESERIES metrics RETENTION 7 d");
+    rt.exec(
         "INSERT INTO metrics (metric, value, tags, timestamp) VALUES \
          ('cpu', 50.0, {tenant: 'acme', host: 'a1'}, 1704067200000000000)",
-    )
-    .unwrap();
+    );
     attach_platform_policy(
         &store,
         r#"{
@@ -763,8 +724,7 @@ fn timeseries_select_blocks_denied_tags_projection() {
 #[test]
 fn kv_invalidate_tags_requires_iam_action() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("KV PUT sessions.blob = 'payload' TAGS [user:42]")
-        .unwrap();
+    rt.exec("KV PUT sessions.blob = 'payload' TAGS [user:42]");
     attach_platform_policy(
         &store,
         r#"{
@@ -806,14 +766,10 @@ fn kv_invalidate_tags_requires_iam_action() {
 #[test]
 fn destructive_ddl_requires_drop_or_truncate_policy_before_mutation() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE ddl_drop_guard (id INT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO ddl_drop_guard (id) VALUES (1)")
-        .unwrap();
-    rt.execute_query("CREATE TABLE ddl_truncate_guard (id INT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO ddl_truncate_guard (id) VALUES (1)")
-        .unwrap();
+    rt.exec("CREATE TABLE ddl_drop_guard (id INT)");
+    rt.exec("INSERT INTO ddl_drop_guard (id) VALUES (1)");
+    rt.exec("CREATE TABLE ddl_truncate_guard (id INT)");
+    rt.exec("INSERT INTO ddl_truncate_guard (id) VALUES (1)");
 
     attach_alice_policy(
         &store,
@@ -848,9 +804,7 @@ fn destructive_ddl_requires_drop_or_truncate_policy_before_mutation() {
         denied_truncate.contains("collection:ddl_truncate_guard"),
         "got {denied_truncate}"
     );
-    let rows_after_denied_truncate = rt
-        .execute_query("SELECT id FROM ddl_truncate_guard")
-        .unwrap();
+    let rows_after_denied_truncate = rt.exec("SELECT id FROM ddl_truncate_guard");
     assert_eq!(
         rows_after_denied_truncate.result.records.len(),
         1,
@@ -870,9 +824,7 @@ fn destructive_ddl_requires_drop_or_truncate_policy_before_mutation() {
         rt.execute_query("TRUNCATE TABLE ddl_truncate_guard")
     })
     .unwrap();
-    let rows_after_allowed_truncate = rt
-        .execute_query("SELECT id FROM ddl_truncate_guard")
-        .unwrap();
+    let rows_after_allowed_truncate = rt.exec("SELECT id FROM ddl_truncate_guard");
     assert!(rows_after_allowed_truncate.result.records.is_empty());
     assert!(
         rt.db().collection_contract("ddl_truncate_guard").is_some(),
@@ -899,9 +851,8 @@ fn destructive_ddl_requires_drop_or_truncate_policy_before_mutation() {
 #[test]
 fn group_policy_applies_through_alter_user_membership() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE orders (id INT)").unwrap();
-    rt.execute_query("INSERT INTO orders (id) VALUES (1)")
-        .unwrap();
+    rt.exec("CREATE TABLE orders (id INT)");
+    rt.exec("INSERT INTO orders (id) VALUES (1)");
 
     let policy = r#"{
         "id":"group-read-orders",
@@ -921,8 +872,7 @@ fn group_policy_applies_through_alter_user_membership() {
         .unwrap();
 
     let show = as_user("admin", Role::Admin, || {
-        rt.execute_query("SHOW POLICIES FOR GROUP analysts")
-            .unwrap()
+        rt.exec("SHOW POLICIES FOR GROUP analysts")
     });
     assert_eq!(show.result.records.len(), 2);
     let header_id = match show.result.records[0].get("id").unwrap() {
@@ -940,8 +890,7 @@ fn group_policy_applies_through_alter_user_membership() {
     );
 
     as_user("admin", Role::Admin, || {
-        rt.execute_query("ALTER USER alice ADD GROUP analysts")
-            .unwrap();
+        rt.exec("ALTER USER alice ADD GROUP analysts");
     });
 
     let read = as_user("alice", Role::Write, || {
@@ -955,8 +904,7 @@ fn group_policy_applies_through_alter_user_membership() {
     assert!(write.is_err(), "group policy should not allow writes");
 
     as_user("admin", Role::Admin, || {
-        rt.execute_query("ALTER USER alice DROP GROUP analysts")
-            .unwrap();
+        rt.exec("ALTER USER alice DROP GROUP analysts");
     });
 
     let denied = as_user("alice", Role::Write, || {
@@ -968,13 +916,11 @@ fn group_policy_applies_through_alter_user_membership() {
 #[test]
 fn grant_to_public_compiles_to_implicit_public_policy() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE orders (id INT)").unwrap();
-    rt.execute_query("INSERT INTO orders (id) VALUES (1)")
-        .unwrap();
+    rt.exec("CREATE TABLE orders (id INT)");
+    rt.exec("INSERT INTO orders (id) VALUES (1)");
 
     as_user("admin", Role::Admin, || {
-        rt.execute_query("GRANT SELECT ON TABLE orders TO PUBLIC")
-            .unwrap();
+        rt.exec("GRANT SELECT ON TABLE orders TO PUBLIC");
     });
 
     assert!(store.iam_authorization_enabled());
@@ -987,8 +933,7 @@ fn grant_to_public_compiles_to_implicit_public_policy() {
     );
 
     as_user("admin", Role::Admin, || {
-        rt.execute_query("REVOKE SELECT ON TABLE orders FROM PUBLIC")
-            .unwrap();
+        rt.exec("REVOKE SELECT ON TABLE orders FROM PUBLIC");
     });
 
     let denied = as_user("alice", Role::Write, || {
@@ -1000,13 +945,11 @@ fn grant_to_public_compiles_to_implicit_public_policy() {
 #[test]
 fn revoke_removes_synthetic_grant_policy() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE orders (id INT)").unwrap();
-    rt.execute_query("INSERT INTO orders (id) VALUES (1)")
-        .unwrap();
+    rt.exec("CREATE TABLE orders (id INT)");
+    rt.exec("INSERT INTO orders (id) VALUES (1)");
 
     let grant_result = as_user("admin", Role::Admin, || {
-        rt.execute_query("GRANT SELECT ON TABLE orders TO alice")
-            .unwrap()
+        rt.exec("GRANT SELECT ON TABLE orders TO alice")
     });
     assert_eq!(
         grant_result.statement_type, "grant",
@@ -1036,8 +979,7 @@ fn revoke_removes_synthetic_grant_policy() {
     );
 
     as_user("admin", Role::Admin, || {
-        rt.execute_query("REVOKE SELECT ON TABLE orders FROM alice")
-            .unwrap();
+        rt.exec("REVOKE SELECT ON TABLE orders FROM alice");
     });
 
     let remaining: Vec<String> = store.list_policies().iter().map(|p| p.id.clone()).collect();
@@ -1102,9 +1044,8 @@ fn revoke_takes_away_only_what_it_names() {
     for grantee in ["alice", "PUBLIC"] {
         for &(steps, expected, policies) in cases {
             let (_dir, rt, store) = runtime_with_auth();
-            rt.execute_query("CREATE TABLE orders (id INT)").unwrap();
-            rt.execute_query("INSERT INTO orders (id) VALUES (1)")
-                .unwrap();
+            rt.exec("CREATE TABLE orders (id INT)");
+            rt.exec("INSERT INTO orders (id) VALUES (1)");
             for step in steps {
                 let to = if step.starts_with("GRANT") {
                     "TO"
@@ -1174,8 +1115,7 @@ fn with_needs_only_the_rights_to_the_tables_it_reads() {
 #[test]
 fn insert_column_policy_allows_named_columns_with_table_allow() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE orders (id INT, note TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE orders (id INT, note TEXT)");
 
     attach_policy(
         &store,
@@ -1201,8 +1141,7 @@ fn insert_column_policy_allows_named_columns_with_table_allow() {
 #[test]
 fn insert_column_policy_denies_explicit_denied_column() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE orders (id INT, public TEXT, secret TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE orders (id INT, public TEXT, secret TEXT)");
 
     attach_policy(
         &store,
@@ -1230,8 +1169,7 @@ fn insert_column_policy_denies_explicit_denied_column() {
 #[test]
 fn insert_column_policy_ignores_omitted_denied_columns() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE orders (id INT, public TEXT, secret TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE orders (id INT, public TEXT, secret TEXT)");
 
     attach_policy(
         &store,
@@ -1258,8 +1196,7 @@ fn insert_column_policy_ignores_omitted_denied_columns() {
 #[test]
 fn insert_column_policy_denies_tenant_auto_fill_target() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE events (id INT, tenant_id TEXT) TENANT BY (tenant_id)")
-        .unwrap();
+    rt.exec("CREATE TABLE events (id INT, tenant_id TEXT) TENANT BY (tenant_id)");
 
     attach_policy(
         &store,
@@ -1288,8 +1225,7 @@ fn insert_column_policy_denies_tenant_auto_fill_target() {
 #[test]
 fn insert_column_policy_applies_to_multi_row_insert() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE orders (id INT, note TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE orders (id INT, note TEXT)");
 
     attach_policy(
         &store,
@@ -1313,7 +1249,7 @@ fn insert_column_policy_applies_to_multi_row_insert() {
 #[test]
 fn insert_column_allow_does_not_bypass_missing_table_allow() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE orders (id INT)").unwrap();
+    rt.exec("CREATE TABLE orders (id INT)");
 
     attach_policy(
         &store,

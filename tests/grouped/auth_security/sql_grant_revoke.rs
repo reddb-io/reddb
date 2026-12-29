@@ -1,7 +1,7 @@
 use reddb::auth::privileges::{Action, GrantPrincipal, Resource};
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_rql::ast::{GrantObjectKind, GrantPrincipalRef, QueryExpr};
 use reddb_rql::Parser;
 use std::sync::Arc;
@@ -97,7 +97,7 @@ fn revoke_grant_option_for_parses() {
 
 #[test]
 fn create_user_rql_creates_tenant_scoped_user() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("admin", "p", Role::Admin).unwrap();
     rt.set_auth_store(Arc::clone(&store));

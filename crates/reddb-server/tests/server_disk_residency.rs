@@ -1,8 +1,11 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::storage::memory_budget::resolve_for_boot;
 use reddb_server::storage::memory_pools::{BudgetShares, MemoryPool};
 use reddb_server::storage::{DeployProfile, RedDB, StoragePackaging};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn explicit_residency_preserves_sql_indexes_counts_and_shared_budget_on_reopen() {
@@ -21,18 +24,14 @@ fn explicit_residency_preserves_sql_indexes_counts_and_shared_budget_on_reopen()
             rt.db().store().config().resident_memory_bytes_max,
             Some(shares.share_bytes(MemoryPool::SegmentArena))
         );
-        rt.execute_query("CREATE TABLE test_rows (id INT, a INT, b INT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX rows_a ON test_rows (a) USING HASH")
-            .unwrap();
-        rt.execute_query("CREATE INDEX rows_b ON test_rows (b) USING BTREE")
-            .unwrap();
+        rt.exec("CREATE TABLE test_rows (id INT, a INT, b INT)");
+        rt.exec("CREATE INDEX rows_a ON test_rows (a) USING HASH");
+        rt.exec("CREATE INDEX rows_b ON test_rows (b) USING BTREE");
         for id in 0..64 {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO test_rows (id, a, b) VALUES ({id}, {}, {id})",
                 id % 4
-            ))
-            .unwrap();
+            ));
         }
         rt.flush().unwrap();
     }
@@ -42,7 +41,7 @@ fn explicit_residency_preserves_sql_indexes_counts_and_shared_budget_on_reopen()
             rt.db().store().config().resident_memory_bytes_max,
             Some(shares.share_bytes(MemoryPool::SegmentArena))
         );
-        let result = rt.execute_query("SELECT id FROM test_rows WHERE a = 3 AND b BETWEEN 0 AND 63 ORDER BY id LIMIT 3 OFFSET 1").unwrap();
+        let result = rt.exec("SELECT id FROM test_rows WHERE a = 3 AND b BETWEEN 0 AND 63 ORDER BY id LIMIT 3 OFFSET 1");
         let ids: Vec<_> = result
             .result
             .records
@@ -53,22 +52,16 @@ fn explicit_residency_preserves_sql_indexes_counts_and_shared_budget_on_reopen()
             ids,
             vec![Value::Integer(7), Value::Integer(11), Value::Integer(15)]
         );
-        let result = rt
-            .execute_query("SELECT COUNT(*) AS n FROM test_rows")
-            .unwrap();
+        let result = rt.exec("SELECT COUNT(*) AS n FROM test_rows");
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             if round == 0 { "64" } else { "63" }
         );
         if round == 0 {
-            rt.execute_query("DELETE FROM test_rows WHERE id = 63")
-                .unwrap();
-            rt.execute_query("UPDATE test_rows SET b = 999 WHERE id = 0")
-                .unwrap();
+            rt.exec("DELETE FROM test_rows WHERE id = 63");
+            rt.exec("UPDATE test_rows SET b = 999 WHERE id = 0");
         } else {
-            let result = rt
-                .execute_query("SELECT id FROM test_rows WHERE b = 999")
-                .unwrap();
+            let result = rt.exec("SELECT id FROM test_rows WHERE b = 999");
             assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(0)));
         }
         rt.flush().unwrap();
@@ -132,9 +125,8 @@ fn explicit_residency_does_not_convert_legacy_snapshots_or_create_missing_files(
     ordinary.create_if_missing = true;
     {
         let rt = RedDBRuntime::with_options(ordinary.clone()).unwrap();
-        rt.execute_query("CREATE TABLE preserved (id INT)").unwrap();
-        rt.execute_query("INSERT INTO preserved (id) VALUES (42)")
-            .unwrap();
+        rt.exec("CREATE TABLE preserved (id INT)");
+        rt.exec("INSERT INTO preserved (id) VALUES (42)");
         rt.flush().unwrap();
     }
     let before = std::fs::read(&path).unwrap();
@@ -145,7 +137,7 @@ fn explicit_residency_does_not_convert_legacy_snapshots_or_create_missing_files(
     assert!(error.contains("native paged database"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let rt = RedDBRuntime::with_options(ordinary).unwrap();
-    let result = rt.execute_query("SELECT id FROM preserved").unwrap();
+    let result = rt.exec("SELECT id FROM preserved");
     assert_eq!(
         result.result.records[0].get("id"),
         Some(&Value::Integer(42))
@@ -163,12 +155,9 @@ fn explicit_residency_prepares_existing_native_rows_and_indexes() {
     {
         let rt = RedDBRuntime::with_options(resident).unwrap();
         assert_eq!(rt.db().store().config().resident_memory_bytes_max, None);
-        rt.execute_query("CREATE TABLE legacy_rows (id INT, value TEXT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX legacy_value ON legacy_rows (value) USING HASH")
-            .unwrap();
-        rt.execute_query("INSERT INTO legacy_rows (id, value) VALUES (42, 'preserved')")
-            .unwrap();
+        rt.exec("CREATE TABLE legacy_rows (id INT, value TEXT)");
+        rt.exec("CREATE INDEX legacy_value ON legacy_rows (value) USING HASH");
+        rt.exec("INSERT INTO legacy_rows (id, value) VALUES (42, 'preserved')");
         rt.flush().unwrap();
     }
     let bounded = RedDBOptions::persistent(&path)
@@ -176,9 +165,7 @@ fn explicit_residency_prepares_existing_native_rows_and_indexes() {
         .with_bounded_disk_residency(true);
     for _ in 0..2 {
         let rt = RedDBRuntime::with_options(bounded.clone()).unwrap();
-        let result = rt
-            .execute_query("SELECT id FROM legacy_rows WHERE value = 'preserved'")
-            .unwrap();
+        let result = rt.exec("SELECT id FROM legacy_rows WHERE value = 'preserved'");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("id"),

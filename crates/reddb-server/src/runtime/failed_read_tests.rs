@@ -22,9 +22,7 @@ fn a_failed_read_fails_one_statement_only() {
         .with_memory_budget(1024 * 1024 * 1024)
         .with_bounded_disk_residency(true);
     let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
-    runtime
-        .execute_query("CREATE TABLE numbers (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)")
-        .expect("table");
+    runtime.exec("CREATE TABLE numbers (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)");
     let note = "x".repeat(200);
     for start in (0..ROWS).step_by(1_000) {
         let rows: Vec<_> = (start..start + 1_000)
@@ -34,7 +32,7 @@ fn a_failed_read_fails_one_statement_only() {
             "INSERT INTO numbers (id, n, note) VALUES {}",
             rows.join(", ")
         );
-        runtime.execute_query(&sql).expect("rows");
+        runtime.exec(&sql);
     }
     runtime.checkpoint().expect("checkpoint");
     drop(runtime);
@@ -69,7 +67,7 @@ fn a_failed_read_fails_one_statement_only() {
         let (first, _) = with_failed_pager_reads(0, 1, || runtime.execute_query(&update));
         let expected = if first.is_ok() { -1 } else { id * 3 };
         assert_eq!(number(&runtime, &read), Ok(Some(expected)), "{update}");
-        runtime.execute_query(&update).expect("again");
+        runtime.exec(&update);
         assert_eq!(number(&runtime, &read), Ok(Some(-1)));
     }
     runtime
@@ -109,7 +107,7 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
             "INSERT INTO numbers (id, n, note) VALUES {}",
             rows.join(", ")
         );
-        runtime.execute_query(&sql).expect("rows");
+        runtime.exec(&sql);
     };
     for start in (0..ROWS).step_by(1_000) {
         insert(&runtime, start..start + 1_000);
@@ -168,9 +166,7 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
                 }
                 check(&runtime, false, &step);
                 insert(&runtime, ROWS + 100..ROWS + 101);
-                runtime
-                    .execute_query(&format!("DELETE FROM numbers WHERE id = {}", ROWS + 100))
-                    .expect("delete");
+                runtime.exec(&format!("DELETE FROM numbers WHERE id = {}", ROWS + 100));
                 runtime
                     .checkpoint()
                     .unwrap_or_else(|error| panic!("{step}, the next checkpoint: {error}"));

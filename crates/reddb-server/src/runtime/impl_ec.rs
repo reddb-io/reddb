@@ -699,9 +699,7 @@ mod tests {
         )
         .expect("new primary");
         let after = primary.primary_logical_head_lsn();
-        primary
-            .execute_query("SET CONFIG ec.wallets.balance.reducer = 'sum'")
-            .expect("change reducer");
+        primary.exec("SET CONFIG ec.wallets.balance.reducer = 'sum'");
         let applier = LogicalChangeApplier::new(after);
         let replication = primary.primary_replication().expect("primary log");
         for (_, bytes) in replication.wal_buffer.read_since(after, usize::MAX) {

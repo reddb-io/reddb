@@ -854,22 +854,16 @@ mod checkpoint_route_tests {
                 .with_bounded_disk_residency(true),
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE busy (id INTEGER PRIMARY KEY, score INTEGER)")
-            .expect("create");
+        runtime.exec("CREATE TABLE busy (id INTEGER PRIMARY KEY, score INTEGER)");
         for start in (0..20_000).step_by(500) {
             let values = (start..start + 500)
                 .map(|id| format!("({id}, {})", id % 7))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!("INSERT INTO busy (id, score) VALUES {values}"))
-                .expect("load");
+            runtime.exec(&format!("INSERT INTO busy (id, score) VALUES {values}"));
         }
         runtime.checkpoint().expect("baseline");
-        runtime
-            .execute_query("UPDATE busy SET score = score + 1 WHERE id < 100")
-            .expect("change");
+        runtime.exec("UPDATE busy SET score = score + 1 WHERE id < 100");
         runtime
     }
 

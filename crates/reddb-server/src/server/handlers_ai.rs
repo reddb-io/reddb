@@ -2689,12 +2689,8 @@ mod tests {
         const NO_VENICE: &str = r#"{"effect":"deny","actions":["ai:provider:venice"],"resources":["ai-provider:venice"]}"#;
         const NO_OPENAI: &str = r#"{"effect":"deny","actions":["ai:provider:openai"],"resources":["ai-provider:openai"]}"#;
         let (runtime, count) = crate::ai::tests::runtime_with_counting_embeddings();
-        runtime
-            .execute_query("CREATE TABLE notes (id INT, body TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO notes (id, body) VALUES (1, 'one')")
-            .expect("row");
+        runtime.exec("CREATE TABLE notes (id INT, body TEXT)");
+        runtime.exec("INSERT INTO notes (id, body) VALUES (1, 'one')");
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,

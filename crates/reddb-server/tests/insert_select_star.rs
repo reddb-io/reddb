@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 const SETUP: &[&str] = &[
@@ -11,7 +11,7 @@ const SETUP: &[&str] = &[
 const BOTH: [&str; 2] = ["ann|c1|1", "bob|c2|2"];
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in SETUP {
         run(&runtime, sql);
     }

@@ -2524,7 +2524,7 @@ mod tests {
     }
 
     fn run_group_agg_map(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, (i64, i64)> {
-        let res = rt.execute_query(sql).expect("group query");
+        let res = rt.exec(sql);
         let cols = &res.result.columns;
         let mut out = BTreeMap::new();
         for rec in &res.result.records {
@@ -2583,10 +2583,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("stage2 fixture");
         let rt = open_persistent_runtime(&dir, "stage2.rdb", 512 * 1024 * 1024);
 
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER, payload TEXT)",
-        )
-        .expect("create table");
+        );
         let mut batch = Vec::new();
         for i in 1..=2_500i64 {
             let tenant = if i % 50 == 0 {
@@ -2605,7 +2604,7 @@ mod tests {
                     "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
                     batch.join(", ")
                 );
-                rt.execute_query(&sql).expect("insert batch");
+                rt.exec(&sql);
                 batch.clear();
             }
         }
@@ -2653,20 +2652,17 @@ mod tests {
         assert_eq!(stats3.repairs, 0);
         assert_eq!(stats3.hits, 2);
         for i in (1..=64i64).step_by(2) {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "UPDATE accounts SET tenant = 't{}', balance = {} WHERE id = {}",
                 (i + 5) % 16,
                 i * 100,
                 i
-            ))
-            .expect("sparse update");
+            ));
         }
-        rt.execute_query("DELETE FROM accounts WHERE id IN (2, 4, 6, 50)")
-            .expect("sparse delete");
-        rt.execute_query(
+        rt.exec("DELETE FROM accounts WHERE id IN (2, 4, 6, 50)");
+        rt.exec(
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (9001, 't_new', 5000, 'p'), (9002, NULL, 777, 'p')",
-        )
-        .expect("sparse insert");
+        );
         let after_repair = run_group_agg_map(&rt, sql);
         let stats_after_repair = rt
             .memory_accounting()
@@ -2691,27 +2687,21 @@ mod tests {
     fn stage2_projection_bypasses_edge_256mib_and_tx_local_writes_and_preserves_mvcc_snapshots() {
         let dir_edge = tempfile::tempdir().expect("edge fixture");
         let rt_edge = open_persistent_runtime(&dir_edge, "edge.rdb", 256 * 1024 * 1024);
-        rt_edge
-            .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)")
-            .unwrap();
+        rt_edge.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)");
         let mut batch = Vec::with_capacity(250);
         for i in 1..=1_200 {
             batch.push(format!("({i}, {}, {})", i % 5, i * 10));
             if batch.len() == 250 || i == 1_200 {
-                rt_edge
-                    .execute_query(&format!(
-                        "INSERT INTO t (id, g, v) VALUES {}",
-                        batch.join(", ")
-                    ))
-                    .unwrap();
+                rt_edge.exec(&format!(
+                    "INSERT INTO t (id, g, v) VALUES {}",
+                    batch.join(", ")
+                ));
                 batch.clear();
             }
         }
         rt_edge.checkpoint().unwrap();
         for _ in 0..3 {
-            let r = rt_edge
-                .execute_query("SELECT g, COUNT(*), SUM(v) FROM t GROUP BY g")
-                .unwrap();
+            let r = rt_edge.exec("SELECT g, COUNT(*), SUM(v) FROM t GROUP BY g");
             assert_eq!(r.result.records.len(), 5);
         }
         assert_eq!(
@@ -2724,21 +2714,17 @@ mod tests {
         assert_eq!(rt_edge.memory_accounting().elastic_accel_bytes(), 0);
         let dir_tx = tempfile::tempdir().expect("tx fixture");
         let rt_tx = open_persistent_runtime(&dir_tx, "tx.rdb", 512 * 1024 * 1024);
-        rt_tx
-            .execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)")
-            .unwrap();
+        rt_tx.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)");
         for chunk in 0..5 {
             let start = chunk * 250 + 1;
             let end = start + 249;
             let vals: Vec<String> = (start..=end)
                 .map(|i| format!("({i}, {}, 10)", i % 10))
                 .collect();
-            rt_tx
-                .execute_query(&format!(
-                    "INSERT INTO items (id, grp, amt) VALUES {}",
-                    vals.join(", ")
-                ))
-                .unwrap();
+            rt_tx.exec(&format!(
+                "INSERT INTO items (id, grp, amt) VALUES {}",
+                vals.join(", ")
+            ));
         }
         rt_tx.checkpoint().unwrap();
 
@@ -2753,20 +2739,16 @@ mod tests {
                 .builds,
             1
         );
-        rt_tx.execute_query("BEGIN").unwrap();
-        rt_tx
-            .execute_query("INSERT INTO items (id, grp, amt) VALUES (9000, 0, 9000)")
-            .unwrap();
+        rt_tx.exec("BEGIN");
+        rt_tx.exec("INSERT INTO items (id, grp, amt) VALUES (9000, 0, 9000)");
         let res_tx = run_group_agg_map(&rt_tx, sql);
         let before_g0 = before.get("Integer(0)").copied().unwrap();
         let tx_g0 = res_tx.get("Integer(0)").copied().unwrap();
         assert_eq!(tx_g0, (before_g0.0 + 1, before_g0.1 + 9000));
-        rt_tx.execute_query("ROLLBACK").unwrap();
+        rt_tx.exec("ROLLBACK");
         let after_rb = run_group_agg_map(&rt_tx, sql);
         assert_eq!(after_rb, before);
-        rt_tx
-            .execute_query("UPDATE items SET amt = 25 WHERE id <= 600")
-            .unwrap();
+        rt_tx.exec("UPDATE items SET amt = 25 WHERE id <= 600");
         let after_dense = run_group_agg_map(&rt_tx, sql);
         let st_dense = rt_tx
             .memory_accounting()
@@ -2794,10 +2776,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("stage2 parallel fixture");
         let rt = open_persistent_runtime(&dir, "stage2_par.rdb", 1024 * 1024 * 1024);
 
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE ledger (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER, pad TEXT)",
-        )
-        .expect("create table");
+        );
         let pad = "x".repeat(96);
         let total_rows = 18_000i64;
         let mut batch = Vec::with_capacity(500);
@@ -2808,11 +2789,10 @@ mod tests {
                 (i * 13) % 5000 - 1000
             ));
             if batch.len() == 500 {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO ledger (id, region, amount, pad) VALUES {}",
                     batch.join(", ")
-                ))
-                .expect("bulk insert");
+                ));
                 batch.clear();
             }
         }
@@ -2890,9 +2870,9 @@ mod tests {
         );
         let minmax_sql =
             "SELECT region, COUNT(amount), MIN(amount), MAX(amount) FROM ledger GROUP BY region";
-        let mm1 = rt.execute_query(minmax_sql).expect("minmax 1");
-        let mm2 = rt.execute_query(minmax_sql).expect("minmax 2");
-        let mm3 = rt.execute_query(minmax_sql).expect("minmax 3");
+        let mm1 = rt.exec(minmax_sql);
+        let mm2 = rt.exec(minmax_sql);
+        let mm3 = rt.exec(minmax_sql);
         let to_map = |res: crate::runtime::RuntimeQueryResult| {
             let cols = &res.result.columns;
             let mut m = BTreeMap::new();
@@ -2911,8 +2891,7 @@ mod tests {
         let mm1_map = to_map(mm1);
         assert_eq!(mm1_map, to_map(mm2));
         assert_eq!(mm1_map, to_map(mm3));
-        rt.execute_query("UPDATE ledger SET amount = amount + 500 WHERE id <= 20")
-            .expect("update 20");
+        rt.exec("UPDATE ledger SET amount = amount + 500 WHERE id <= 20");
         rt.checkpoint().expect("re-checkpoint");
         let after_ckpt = run_group_agg_map(&rt, sum_sql);
         assert!(
@@ -2948,17 +2927,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let rt = open_persistent_runtime(&dir, "c5_gc_recovery.rdb", 2 * 1024 * 1024 * 1024);
 
-        rt.execute_query("CREATE TABLE orders (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)")
-            .expect("create orders");
+        rt.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)");
         for start in (0..2_400i64).step_by(300) {
             let values = (start..start + 300)
                 .map(|id| format!("({id}, {}, {})", id % 12, (id * 11) % 1_000))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO orders (id, grp, amt) VALUES {values}"
-            ))
-            .expect("insert orders");
+            ));
         }
         rt.checkpoint().expect("initial checkpoint");
 
@@ -2982,8 +2959,7 @@ mod tests {
         assert_eq!(st2.serial_hits + st2.parallel_hits, st2.hits);
         assert!(st2.last_effective_workers >= 1);
         assert_eq!(sum_fallback_reasons(&st2), st2.fallbacks);
-        rt.execute_query("UPDATE orders SET amt = amt + 5 WHERE id < 400")
-            .expect("update 400");
+        rt.exec("UPDATE orders SET amt = amt + 5 WHERE id < 400");
         rt.checkpoint().expect("forced checkpoint after updates");
         let rt_bg = rt.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3057,15 +3033,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let rt = open_persistent_runtime(&dir, "c5_cpu_yield.rdb", 2 * 1024 * 1024 * 1024);
 
-        rt.execute_query("CREATE TABLE sales (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)")
-            .expect("create sales");
+        rt.exec("CREATE TABLE sales (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)");
         for start in (0..1_500i64).step_by(300) {
             let values = (start..start + 300)
                 .map(|id| format!("({id}, {}, {})", id % 10, (id * 3) % 500))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!("INSERT INTO sales (id, grp, amt) VALUES {values}"))
-                .expect("insert sales");
+            rt.exec(&format!("INSERT INTO sales (id, grp, amt) VALUES {values}"));
         }
         rt.checkpoint().expect("checkpoint");
 

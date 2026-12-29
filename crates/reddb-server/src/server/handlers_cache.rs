@@ -441,9 +441,7 @@ mod tests {
     use crate::auth::{AuthConfig, AuthStore, Role, UserId};
 
     fn server() -> RedDBServer {
-        RedDBServer::new(
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("test runtime"),
-        )
+        RedDBServer::new(RedDBRuntime::in_memory().expect("test runtime"))
     }
 
     fn request(

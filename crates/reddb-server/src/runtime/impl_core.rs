@@ -338,6 +338,13 @@ impl RedDBRuntime {
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
 
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn exec(&self, query: &str) -> RuntimeQueryResult {
+        self.execute_query(query)
+            .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
+    }
+
     pub fn execute_query_with_params(
         &self,
         query: &str,

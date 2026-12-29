@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::collections::HashMap;
 
 use reddb::auth::{AuthConfig, AuthStore, Role};
@@ -34,21 +35,15 @@ fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
 
 #[test]
 fn ddl_and_rls_control_events_record_allowed_denied_and_error_outcomes() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open");
+    let rt = RedDBRuntime::in_memory().expect("runtime should open");
     let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user("reader", "p", Role::Read).unwrap();
     rt.set_auth_store(auth);
 
-    rt.execute_query("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) TENANT BY (tenant_id)")
-        .expect("tenant-scoped DDL should succeed");
-    rt.execute_query(
-        "CREATE POLICY tenant_docs ON docs FOR SELECT USING (tenant_id = CURRENT_TENANT())",
-    )
-    .expect("RLS policy DDL should succeed");
-    rt.execute_query("DROP POLICY tenant_docs ON docs")
-        .expect("RLS policy drop should succeed");
-    rt.execute_query("TRUNCATE COLLECTION docs")
-        .expect("destructive DDL should succeed");
+    rt.exec("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) TENANT BY (tenant_id)");
+    rt.exec("CREATE POLICY tenant_docs ON docs FOR SELECT USING (tenant_id = CURRENT_TENANT())");
+    rt.exec("DROP POLICY tenant_docs ON docs");
+    rt.exec("TRUNCATE COLLECTION docs");
 
     let denied = as_user("reader", Role::Read, || {
         rt.execute_query("CREATE TABLE denied_docs (id INT)")
@@ -91,8 +86,7 @@ fn backup_control_event_records_snapshot_and_wal_metadata() {
 
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path()))
         .expect("runtime should open");
-    rt.execute_query("CREATE TABLE docs (id INT)")
-        .expect("table should be created before backup");
+    rt.exec("CREATE TABLE docs (id INT)");
 
     let backup = rt.trigger_backup().expect("backup should succeed");
     assert!(backup.snapshot_id > 0);

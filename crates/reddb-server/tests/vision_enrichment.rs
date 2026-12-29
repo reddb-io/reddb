@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb_server::runtime::ai::cdc_enrichment::{
@@ -6,7 +9,7 @@ use reddb_server::runtime::ai::cdc_enrichment::{
 use reddb_server::runtime::ai::vision::{
     install_local_vision_backend, LocalVisionBackend, VisionDetection, VisionRequest, VisionResult,
 };
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 
 struct MockVisionProvider;
 
@@ -60,20 +63,18 @@ fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
 #[test]
 fn vision_detections_are_written_filterable_and_pending_excluded() {
     install_mock();
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
 
-    rt.execute_query(
+    rt.exec(
         "CREATE TABLE photos (id INT, photo TEXT, vision_detections JSON) \
          WITH (VISION (image_field = 'photo', outputs = ('detections'), \
          provider = 'local', model = 'mock-vision'))",
-    )
-    .expect("create photos with vision policy");
+    );
 
     let (fixture, uri) = write_fixture("primary");
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO photos (id, photo) VALUES (1, '{uri}')"
-    ))
-    .expect("insert row");
+    ));
     assert_eq!(
         row_count(
             &rt,
@@ -142,20 +143,18 @@ fn vision_detections_are_written_filterable_and_pending_excluded() {
 #[test]
 fn vision_image_embedding_is_queryable_via_vector_search() {
     install_mock();
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
 
-    rt.execute_query(
+    rt.exec(
         "CREATE TABLE frames (id INT, photo TEXT, vision_detections JSON) \
          WITH (VISION (image_field = 'photo', outputs = ('detections', 'embedding'), \
          provider = 'local', model = 'mock-vision'))",
-    )
-    .expect("create frames with vision policy");
+    );
 
     let (fixture, uri) = write_fixture("embedding");
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO frames (id, photo) VALUES (1, '{uri}')"
-    ))
-    .expect("insert row");
+    ));
     assert_eq!(
         row_count(
             &rt,
@@ -189,18 +188,16 @@ fn vision_image_embedding_is_queryable_via_vector_search() {
 #[test]
 fn vision_fetch_failure_retries_then_dead_letters() {
     install_mock();
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
 
-    rt.execute_query(
+    rt.exec(
         "CREATE TABLE shots (id INT, photo TEXT, vision_detections JSON) \
          WITH (VISION (image_field = 'photo', outputs = ('detections'), \
          provider = 'local', model = 'mock-vision'))",
-    )
-    .expect("create shots with vision policy");
-    rt.execute_query(
+    );
+    rt.exec(
         "INSERT INTO shots (id, photo) VALUES (1, 'file:///nonexistent/reddb-vision-missing.png')",
-    )
-    .expect("insert row");
+    );
 
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
     let s0 = consumer.tick(&rt, 0).expect("tick 0");

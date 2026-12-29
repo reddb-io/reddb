@@ -532,9 +532,7 @@ mod tests {
             )
             .expect("profile");
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        runtime
-            .execute_query("KV PUT cold_keys.item = 7")
-            .expect("seed");
+        runtime.exec("KV PUT cold_keys.item = 7");
         let expected = runtime
             .get_kv("cold_keys", "item")
             .expect("resident REST read");
@@ -589,12 +587,8 @@ mod tests {
         runtime
             .vcs_set_versioned("versioned_keys", true)
             .expect("retain history");
-        runtime
-            .execute_query("KV PUT versioned_keys.item = 7")
-            .expect("first version");
-        runtime
-            .execute_query("KV PUT versioned_keys.item = 9")
-            .expect("second version");
+        runtime.exec("KV PUT versioned_keys.item = 7");
+        runtime.exec("KV PUT versioned_keys.item = 9");
         let expected = runtime
             .get_kv("versioned_keys", "item")
             .expect("resident value");
@@ -628,9 +622,7 @@ mod tests {
                 .expect("cold latest version"),
             expected
         );
-        let result = runtime
-            .execute_query("KV LIST versioned_keys")
-            .expect("cold keyed list");
+        let result = runtime.exec("KV LIST versioned_keys");
         assert_eq!(result.result.records.len(), 1);
         let manager = store
             .get_collection(vcs_collections::SETTINGS)
@@ -666,9 +658,7 @@ mod tests {
     #[test]
     fn kv_read_resolver_requires_validation_and_preserves_legacy_policy_difference() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("KV PUT shared.item = 7")
-            .expect("seed");
+        runtime.exec("KV PUT shared.item = 7");
         let mut contract = runtime
             .db()
             .collection_contract("shared")
@@ -704,19 +694,13 @@ mod tests {
         let options = crate::RedDBOptions::persistent(dir.path().join("b67_kv_read.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        runtime
-            .execute_query("CREATE KV ttl_bench")
-            .expect("create kv");
+        runtime.exec("CREATE KV ttl_bench");
 
         let now_ms = current_unix_ms();
         let past_ms = now_ms.saturating_sub(5_000);
         let future_ms = now_ms.saturating_add(600_000);
-        runtime
-            .execute_query("KV PUT ttl_bench.k_exp = 'gone'")
-            .expect("put expired");
-        runtime
-            .execute_query("KV PUT ttl_bench.k_live = 'stay'")
-            .expect("put live");
+        runtime.exec("KV PUT ttl_bench.k_exp = 'gone'");
+        runtime.exec("KV PUT ttl_bench.k_live = 'stay'");
         let store = runtime.db().store();
         let (_, exp_id) = runtime
             .get_kv("ttl_bench", "k_exp")
@@ -752,9 +736,7 @@ mod tests {
                 .map(|(v, _)| v),
             Some(Value::text("stay"))
         );
-        let sql_res = runtime
-            .execute_query("SELECT key, value FROM ttl_bench ORDER BY key")
-            .expect("resident sql select");
+        let sql_res = runtime.exec("SELECT key, value FROM ttl_bench ORDER BY key");
         assert_eq!(sql_res.result.records.len(), 1);
         assert_eq!(
             sql_res.result.records[0].get("key"),
@@ -788,17 +770,13 @@ mod tests {
                 .map(|(v, _)| v),
             Some(Value::text("stay"))
         );
-        let sql_backed = runtime
-            .execute_query("SELECT key, value FROM ttl_bench ORDER BY key")
-            .expect("backed sql select");
+        let sql_backed = runtime.exec("SELECT key, value FROM ttl_bench ORDER BY key");
         assert_eq!(sql_backed.result.records.len(), 1);
         assert_eq!(
             sql_backed.result.records[0].get("key"),
             Some(&Value::text("k_live"))
         );
-        runtime
-            .execute_query("KV PUT ttl_bench.k_exp = 'reborn'")
-            .expect("rewrite expired key");
+        runtime.exec("KV PUT ttl_bench.k_exp = 'reborn'");
         assert_eq!(
             runtime
                 .get_kv("ttl_bench", "k_exp")

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -202,9 +203,7 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE issue_828_tail (id INTEGER, name TEXT)")
-        .expect("create table");
+    primary.exec("CREATE TABLE issue_828_tail (id INTEGER, name TEXT)");
 
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -258,9 +257,7 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         "await-data pull must wait for the next WAL record instead of returning an empty poll"
     );
 
-    primary
-        .execute_query("INSERT INTO issue_828_tail (id, name) VALUES (1, 'one')")
-        .expect("insert first row");
+    primary.exec("INSERT INTO issue_828_tail (id, name) VALUES (1, 'one')");
     let pushed = tokio::time::timeout(Duration::from_secs(2), pending)
         .await
         .expect("tail-follow pull returns after primary write")
@@ -292,9 +289,7 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         "acked streamed apply should drive replica lag to zero without waiting for a poll tick"
     );
 
-    primary
-        .execute_query("INSERT INTO issue_828_tail (id, name) VALUES (2, 'two')")
-        .expect("insert second row");
+    primary.exec("INSERT INTO issue_828_tail (id, name) VALUES (2, 'two')");
     let resumed = client
         .pull_wal_records(pull_request("replica_a", &replica_key.key, 0, false))
         .await
@@ -322,9 +317,7 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE issue_828_binary_tail (id INTEGER, name TEXT)")
-        .expect("create table");
+    primary.exec("CREATE TABLE issue_828_binary_tail (id INTEGER, name TEXT)");
 
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -376,9 +369,7 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         "binary await-data stream must wait for the next WAL record"
     );
 
-    primary
-        .execute_query("INSERT INTO issue_828_binary_tail (id, name) VALUES (1, 'one')")
-        .expect("insert row");
+    primary.exec("INSERT INTO issue_828_binary_tail (id, name) VALUES (1, 'one')");
     let pushed = tokio::time::timeout(Duration::from_secs(2), pending)
         .await
         .expect("binary tail-follow returns after primary write")

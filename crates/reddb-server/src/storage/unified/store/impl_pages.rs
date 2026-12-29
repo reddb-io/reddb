@@ -4420,19 +4420,16 @@ mod checkpoint_work_tests {
 
     fn seed_reopen_table(path: &Path) {
         let rt = open_bounded(path);
-        rt.execute_query("CREATE TABLE reopen_items (id BIGINT PRIMARY KEY, amount BIGINT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX reopen_by_amount ON reopen_items (amount) USING BTREE")
-            .unwrap();
+        rt.exec("CREATE TABLE reopen_items (id BIGINT PRIMARY KEY, amount BIGINT)");
+        rt.exec("CREATE INDEX reopen_by_amount ON reopen_items (amount) USING BTREE");
         for first in (0..10_000).step_by(500) {
             let values = (first..first + 500)
                 .map(|n| format!("({n}, {n})"))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO reopen_items (id, amount) VALUES {values}"
-            ))
-            .unwrap();
+            ));
         }
         rt.checkpoint().unwrap();
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
@@ -4451,8 +4448,7 @@ mod checkpoint_work_tests {
 
     fn assert_reopen_rows(rt: &crate::RedDBRuntime, deleted: bool, amount_at_nine: i64) {
         let rows = rt
-            .execute_query("SELECT id, amount FROM reopen_items ORDER BY id")
-            .unwrap()
+            .exec("SELECT id, amount FROM reopen_items ORDER BY id")
             .result
             .records;
         assert_eq!(rows.len(), if deleted { 9_999 } else { 10_000 });
@@ -4468,12 +4464,11 @@ mod checkpoint_work_tests {
     fn disk_preflight_checks_pending_and_deferred_points_before_counting_on_an_append() {
         let dir = tempfile::tempdir().unwrap();
         let rt = open_bounded(&dir.path().join("preflight.rdb"));
-        rt.execute_query("CREATE TIMESERIES ticks").unwrap();
+        rt.exec("CREATE TIMESERIES ticks");
         let append = |time| {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO ticks (metric, value, tags, timestamp) VALUES ('cpu', 1.0, {{host: 's'}}, {time})"
-            ))
-            .unwrap();
+            ));
         };
         append(1_700_000_000_000_000_000u64);
         rt.checkpoint().unwrap();
@@ -4521,17 +4516,13 @@ mod checkpoint_work_tests {
                 .map(|n| format!("('cpu', {n}.0, {{host: 's'}}, {})", END - n))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO ticks (metric, value, tags, timestamp) VALUES {values}"
-            ))
-            .unwrap();
+            ));
         };
         let verify = |rt: &crate::RedDBRuntime, count: usize| {
             let rows = rt
-                .execute_query(
-                    "SELECT value FROM ticks WHERE tags.host = 's' ORDER BY timestamp DESC",
-                )
-                .unwrap()
+                .exec("SELECT value FROM ticks WHERE tags.host = 's' ORDER BY timestamp DESC")
                 .result
                 .records;
             assert_eq!(rows.len(), count);
@@ -4557,7 +4548,7 @@ mod checkpoint_work_tests {
         let path = dir.path().join("ticks.rdb");
         {
             let rt = open_bounded(&path);
-            rt.execute_query("CREATE TIMESERIES ticks").unwrap();
+            rt.exec("CREATE TIMESERIES ticks");
             append(&rt, 0..1);
             rt.checkpoint().unwrap();
             append(&rt, 1..513);
@@ -4637,8 +4628,7 @@ mod checkpoint_work_tests {
             assert_eq!(images(), expected);
             REOPEN_WORK.with(|work| work.set(Some((REOPEN_TABLE, 0, 0))));
             if read {
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .unwrap();
+                rt.exec("SET CONFIG runtime.result_cache.enabled = false");
                 assert_reopen_rows(&rt, false, 9);
             }
             if flush {
@@ -4670,34 +4660,30 @@ mod checkpoint_work_tests {
         let path = dir.path().join("dirty.rdb");
         seed_reopen_table(&path);
         let rt = open_bounded(&path);
-        rt.execute_query("BEGIN").unwrap();
-        rt.execute_query("DELETE FROM reopen_items WHERE id = 7")
-            .unwrap();
-        rt.execute_query("ROLLBACK").unwrap();
+        rt.exec("BEGIN");
+        rt.exec("DELETE FROM reopen_items WHERE id = 7");
+        rt.exec("ROLLBACK");
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
         drop(rt);
         scrub_reopened(&path);
 
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, false, 9);
-        rt.execute_query("DELETE FROM reopen_items WHERE id = 7")
-            .unwrap();
+        rt.exec("DELETE FROM reopen_items WHERE id = 7");
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
         drop(rt);
         scrub_reopened(&path);
 
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, true, 9);
-        rt.execute_query("UPDATE reopen_items SET amount = 41000 WHERE id = 9")
-            .unwrap();
+        rt.exec("UPDATE reopen_items SET amount = 41000 WHERE id = 9");
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
         drop(rt);
         scrub_reopened(&path);
 
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, true, 41_000);
-        rt.execute_query("UPDATE reopen_items SET amount = 42000 WHERE id = 9")
-            .unwrap();
+        rt.exec("UPDATE reopen_items SET amount = 42000 WHERE id = 9");
         assert!(rt.db().store().wal_bytes() > 0);
         drop(rt);
         let rt = open_bounded(&path);
@@ -4708,9 +4694,8 @@ mod checkpoint_work_tests {
 
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, true, 42_000);
-        rt.execute_query("UPDATE reopen_items SET amount = 43000 WHERE id = 9")
-            .unwrap();
-        rt.execute_query("VACUUM reopen_items").unwrap();
+        rt.exec("UPDATE reopen_items SET amount = 43000 WHERE id = 9");
+        rt.exec("VACUUM reopen_items");
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
         drop(rt);
         scrub_reopened(&path);
@@ -4734,8 +4719,7 @@ mod checkpoint_work_tests {
         let original = store.btree_indices.read()[REOPEN_TABLE]
             .sealed_primary_image()
             .unwrap();
-        rt.execute_query("CREATE INDEX reopen_by_id ON reopen_items (id) USING BTREE")
-            .unwrap();
+        rt.exec("CREATE INDEX reopen_by_id ON reopen_items (id) USING BTREE");
         rt.checkpoint().unwrap();
         assert!(store.key_indices.read()[REOPEN_TABLE]
             .secondary
@@ -4758,7 +4742,7 @@ mod checkpoint_work_tests {
             store.btree_indices.read()[REOPEN_TABLE].sealed_primary_image(),
             Some(original)
         );
-        let indexes = rt.execute_query("SHOW INDEXES ON reopen_items").unwrap();
+        let indexes = rt.exec("SHOW INDEXES ON reopen_items");
         assert!(indexes
             .result
             .records
@@ -4781,9 +4765,7 @@ mod checkpoint_work_tests {
         scrub_reopened(&path);
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, false, 9);
-        let result = rt
-            .execute_query("SELECT id FROM reopen_items WHERE amount = 9")
-            .unwrap();
+        let result = rt.exec("SELECT id FROM reopen_items WHERE amount = 9");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(result.result.records[0].get("id"), Some(&Value::BigInt(9)));
     }
@@ -5210,9 +5192,7 @@ mod checkpoint_work_tests {
         {
             let runtime = crate::RedDBRuntime::with_options(options.clone())
                 .expect("prepare bounded runtime");
-            runtime
-                .execute_query("CREATE TABLE payloads (value TEXT)")
-                .expect("payload table");
+            runtime.exec("CREATE TABLE payloads (value TEXT)");
             let store = runtime.db().store();
             let baseline = (1..=BASE_ROWS)
                 .map(|id| {
@@ -5254,9 +5234,7 @@ mod checkpoint_work_tests {
         let runtime =
             crate::RedDBRuntime::with_options(options.clone()).expect("cold bounded reopen");
         CHECKPOINT_SERIALIZED_ROWS.with(|count| count.set(0));
-        runtime
-            .execute_query("CREATE TABLE ddl_probe (id INTEGER)")
-            .expect("small DDL after cold WAL replay");
+        runtime.exec("CREATE TABLE ddl_probe (id INTEGER)");
         let serialized = CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get());
         assert_eq!(
             serialized, 0,
@@ -5310,9 +5288,7 @@ mod checkpoint_work_tests {
                 .columns,
             vec![Value::text("w".repeat(PAYLOAD_BYTES))]
         );
-        reopened
-            .execute_query("INSERT INTO ddl_probe (id) VALUES (1)")
-            .expect("reopened DDL contract accepts writes");
+        reopened.exec("INSERT INTO ddl_probe (id) VALUES (1)");
     }
 
     #[test]
@@ -6983,16 +6959,14 @@ mod checkpoint_work_tests {
             .map(|i| format!(r#"([1,0], 'item-{i:02}', '{{"category":"batch"}}')"#))
             .collect::<Vec<_>>()
             .join(",");
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO emb VECTOR (embedding, content, metadata) VALUES {values}"
-        ))
-        .unwrap();
+        ));
     }
 
     fn b145_visible(rt: &crate::RedDBRuntime, expected: usize) {
         let rows = rt
-            .execute_query("SELECT content FROM emb ORDER BY content")
-            .unwrap()
+            .exec("SELECT content FROM emb ORDER BY content")
             .result
             .records;
         assert_eq!(rows.len(), expected);
@@ -7003,10 +6977,7 @@ mod checkpoint_work_tests {
             );
         }
         let hits = rt
-            .execute_query(
-                "VECTOR SEARCH emb SIMILAR TO [1,0] WHERE category = 'batch' MODE EXACT LIMIT 64",
-            )
-            .unwrap()
+            .exec("VECTOR SEARCH emb SIMILAR TO [1,0] WHERE category = 'batch' MODE EXACT LIMIT 64")
             .result
             .records;
         assert_eq!(hits.len(), expected, "metadata-filtered vector search");
@@ -7018,14 +6989,11 @@ mod checkpoint_work_tests {
         const CHILD: &str = "REDDB_TEST_B145_PATH";
         if let Some(path) = std::env::var_os(CHILD) {
             let rt = open_bounded(Path::new(&path));
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .unwrap();
-            rt.execute_query("CREATE VECTOR emb DIM 2 METRIC cosine")
-                .unwrap();
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            rt.exec("CREATE VECTOR emb DIM 2 METRIC cosine");
             b145_batch(&rt, 0);
             set_current_connection_id(301);
-            rt.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
-                .unwrap();
+            rt.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
             b145_visible(&rt, 16);
             let mode = std::env::var("REDDB_TEST_B145_MODE").unwrap();
             if mode == "control" {
@@ -7036,7 +7004,7 @@ mod checkpoint_work_tests {
             }
             for (connection, start) in [(302, 16), (303, 32)] {
                 set_current_connection_id(connection);
-                rt.execute_query("BEGIN").unwrap();
+                rt.exec("BEGIN");
                 b145_batch(&rt, start);
             }
             set_current_connection_id(304);
@@ -7062,12 +7030,12 @@ mod checkpoint_work_tests {
                 std::process::exit(73);
             }
             set_current_connection_id(302);
-            rt.execute_query("COMMIT").unwrap();
+            rt.exec("COMMIT");
             set_current_connection_id(303);
-            rt.execute_query("ROLLBACK").unwrap();
+            rt.exec("ROLLBACK");
             set_current_connection_id(301);
             b145_visible(&rt, 16);
-            rt.execute_query("COMMIT").unwrap();
+            rt.exec("COMMIT");
             set_current_connection_id(304);
             b145_visible(&rt, 32);
             std::process::exit(74);
@@ -7119,12 +7087,11 @@ mod checkpoint_work_tests {
     fn b145_rollback_alone_does_not_block_the_first_base() {
         let dir = tempfile::tempdir().unwrap();
         let rt = open_bounded(&dir.path().join("rollback.rdb"));
-        rt.execute_query("CREATE VECTOR emb DIM 2 METRIC cosine")
-            .unwrap();
+        rt.exec("CREATE VECTOR emb DIM 2 METRIC cosine");
         b145_batch(&rt, 0);
-        rt.execute_query("BEGIN").unwrap();
+        rt.exec("BEGIN");
         b145_batch(&rt, 16);
-        rt.execute_query("ROLLBACK").unwrap();
+        rt.exec("ROLLBACK");
         rt.checkpoint().unwrap();
         let manager = rt.db().store().get_collection("emb").unwrap();
         manager
@@ -7182,8 +7149,7 @@ mod checkpoint_work_tests {
                 ("SELECT key, value FROM scratch ORDER BY key", "value"),
             ] {
                 let mut actual = runtime
-                    .execute_query(sql)
-                    .unwrap()
+                    .exec(sql)
                     .result
                     .records
                     .iter()
@@ -7614,10 +7580,7 @@ mod checkpoint_work_tests {
 
         let check_queries = |runtime: &RedDBRuntime, phase: &str| {
             let rows = runtime
-                .execute_query(
-                    "SELECT rid, id, metric, region, units, value FROM ticks ORDER BY id ASC",
-                )
-                .expect("select ticks");
+                .exec("SELECT rid, id, metric, region, units, value FROM ticks ORDER BY id ASC");
             let recs = &rows.result.records;
             assert_eq!(recs.len(), 2, "{phase}: expected 2 rows");
             assert_eq!(
@@ -7657,10 +7620,9 @@ mod checkpoint_work_tests {
             );
 
             let grouped = runtime
-                .execute_query(
+                .exec(
                     "SELECT region, COUNT(*) AS n, AVG(units) AS a FROM ticks GROUP BY region ORDER BY region ASC",
-                )
-                .expect("group by region");
+                );
             let grecs = &grouped.result.records;
             assert_eq!(grecs.len(), 2, "{phase}: expected 2 region groups");
             assert_eq!(
@@ -7702,21 +7664,15 @@ mod checkpoint_work_tests {
                 "new paged db must initialize on >= V12 codec"
             );
             assert_eq!(runtime.db().store().format_version(), STORE_VERSION_CURRENT);
-            runtime
-                .execute_query("CREATE TIMESERIES ticks")
-                .expect("create timeseries");
-            runtime
-                .execute_query(
-                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+            runtime.exec("CREATE TIMESERIES ticks");
+            runtime.exec(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 1.0, 1700000000000000000, 900001, 'a', 40)",
-                )
-                .expect("insert 1");
-            runtime
-                .execute_query(
-                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+            );
+            runtime.exec(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 2.0, 1700000000000000001, 900002, 'b', 41)",
-                )
-                .expect("insert 2");
+            );
 
             check_queries(&runtime, "pre-checkpoint");
             runtime.checkpoint().expect("checkpoint");
@@ -7745,21 +7701,15 @@ mod checkpoint_work_tests {
         {
             let runtime = RedDBRuntime::with_options(live_opts.clone()).expect("open live db");
             assert_eq!(runtime.db().store().format_version(), STORE_VERSION_CURRENT);
-            runtime
-                .execute_query("CREATE TIMESERIES ticks")
-                .expect("create timeseries");
-            runtime
-                .execute_query(
-                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+            runtime.exec("CREATE TIMESERIES ticks");
+            runtime.exec(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 1.0, 1700000000000000000, 900001, 'a', 40)",
-                )
-                .expect("insert 1");
-            runtime
-                .execute_query(
-                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+            );
+            runtime.exec(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 2.0, 1700000000000000001, 900002, 'b', 41)",
-                )
-                .expect("insert 2");
+            );
         }
         assert!(
             live_wal.exists() && std::fs::metadata(&live_wal).expect("wal metadata").len() > 0,
@@ -7771,9 +7721,7 @@ mod checkpoint_work_tests {
             recovered.db().store().format_version(),
             STORE_VERSION_CURRENT
         );
-        let rows = recovered
-            .execute_query("SELECT id, region, units FROM ticks ORDER BY id ASC")
-            .expect("select after crash");
+        let rows = recovered.exec("SELECT id, region, units FROM ticks ORDER BY id ASC");
         assert_eq!(rows.result.records.len(), 2);
         assert_eq!(
             rows.result.records[0].get("id"),
@@ -7800,10 +7748,9 @@ mod checkpoint_work_tests {
             Some(&Value::Integer(41))
         );
         let grouped = recovered
-            .execute_query(
+            .exec(
                 "SELECT region, COUNT(*) AS n, AVG(units) AS a FROM ticks GROUP BY region ORDER BY region ASC",
-            )
-            .expect("group by after crash");
+            );
         assert_eq!(grouped.result.records.len(), 2);
         assert_eq!(
             grouped.result.records[0].get("region"),
@@ -7844,22 +7791,16 @@ mod checkpoint_work_tests {
                 embedded.db().store().format_version(),
                 STORE_VERSION_CURRENT
             );
-            embedded
-                .execute_query("CREATE TIMESERIES ticks")
-                .expect("embedded create ts");
-            embedded
-                .execute_query(
-                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+            embedded.exec("CREATE TIMESERIES ticks");
+            embedded.exec(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 3.0, 1700000000000000002, 777, 'eu', 99)",
-                )
-                .expect("embedded insert ts");
+            );
         }
         let embedded_reopened =
             RedDBRuntime::with_options(RedDBOptions::persistent(&embedded_path))
                 .expect("embedded reopen");
-        let emb_rows = embedded_reopened
-            .execute_query("SELECT id, region, units FROM ticks")
-            .expect("embedded select");
+        let emb_rows = embedded_reopened.exec("SELECT id, region, units FROM ticks");
         assert_eq!(emb_rows.result.records.len(), 1);
         assert_eq!(
             emb_rows.result.records[0].get("id"),
@@ -7906,15 +7847,11 @@ mod checkpoint_work_tests {
                     .is_some(),
                 "existing V11 rows must stay readable"
             );
-            runtime
-                .execute_query("CREATE TIMESERIES legacy_ts")
-                .expect("create ts on v11");
-            runtime
-                .execute_query(
-                    "INSERT INTO legacy_ts (metric, value, timestamp) \
+            runtime.exec("CREATE TIMESERIES legacy_ts");
+            runtime.exec(
+                "INSERT INTO legacy_ts (metric, value, timestamp) \
                      VALUES ('cpu', 1.5, 1700000000000000000)",
-                )
-                .expect("plain timeseries without extra fields works on v11");
+            );
             let err = runtime
                 .execute_query(
                     "INSERT INTO legacy_ts (metric, value, timestamp, id, region, units) \
@@ -7926,9 +7863,7 @@ mod checkpoint_work_tests {
                 msg.contains("format version") || msg.contains("legacy"),
                 "unexpected error message: {msg}"
             );
-            let cnt = runtime
-                .execute_query("SELECT COUNT(*) AS n FROM legacy_ts")
-                .expect("count after rejected insert");
+            let cnt = runtime.exec("SELECT COUNT(*) AS n FROM legacy_ts");
             assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(1)));
             assert_eq!(runtime.db().store().format_version(), STORE_VERSION_V11);
             runtime.checkpoint().expect("checkpoint v11");
@@ -7940,9 +7875,7 @@ mod checkpoint_work_tests {
             .store()
             .get("legacy_items", seeded_id)
             .is_some());
-        let cnt = reopened
-            .execute_query("SELECT COUNT(*) AS n FROM legacy_ts")
-            .expect("count after reopen");
+        let cnt = reopened.exec("SELECT COUNT(*) AS n FROM legacy_ts");
         assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(1)));
     }
 }

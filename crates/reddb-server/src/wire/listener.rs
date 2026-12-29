@@ -853,14 +853,12 @@ mod tests {
     }
 
     fn seed_users_table(rt: &RedDBRuntime) {
-        rt.execute_query("CREATE TABLE users (id INT, name TEXT, age INT, city TEXT)")
-            .unwrap();
+        rt.exec("CREATE TABLE users (id INT, name TEXT, age INT, city TEXT)");
         for i in 0..20u32 {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO users (id, name, age, city) VALUES ({i}, 'u{i}', {}, 'NYC')",
                 18 + (i % 30)
-            ))
-            .unwrap();
+            ));
         }
     }
 
@@ -986,10 +984,10 @@ mod tests {
         };
         let expected = values(expected);
         set_current_connection_id(7_031);
-        runtime.execute_query("BEGIN").expect("begin");
+        runtime.exec("BEGIN");
         assert_eq!(short(1, 1), None, "inside a transaction");
         assert_eq!(values(answers()), expected);
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("ROLLBACK");
         clear_current_connection_id();
         assert_eq!(short(3, 1), None, "a table with a row policy");
         assert_eq!(short(4, 1), None, "its value is no placeholder");
@@ -1167,7 +1165,7 @@ mod tests {
             "INSERT INTO ten (id, org, val) VALUES (1, 'acme', 'A'), (2, 'globex', 'G')",
             "ALTER TABLE ten ENABLE TENANCY ON (org)",
         ] {
-            runtime.execute_query(sql).unwrap();
+            runtime.exec(sql);
         }
         let mut stmts = PreparedStatements::default();
         for (id, tenant) in [(1, "acme"), (2, "globex"), (3, "none")] {
@@ -1200,9 +1198,7 @@ mod tests {
 
         assert!(!String::from_utf8_lossy(&ok[5..]).contains("extra"));
 
-        runtime
-            .execute_query("ALTER TABLE users ADD COLUMN extra TEXT DEFAULT 'new'")
-            .unwrap();
+        runtime.exec("ALTER TABLE users ADD COLUMN extra TEXT DEFAULT 'new'");
         let wider = handle_execute_prepared(
             &runtime,
             &execute_payload(101, &[Value::Integer(1)]),
@@ -1210,9 +1206,7 @@ mod tests {
         );
         assert_eq!(wider.get(4), Some(&MSG_RESULT));
         assert!(String::from_utf8_lossy(&wider[5..]).contains("extra"));
-        runtime
-            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
+        runtime.exec("CREATE INDEX idx_id ON users (id) USING HASH");
         let again = handle_execute_prepared(
             &runtime,
             &execute_payload(101, &[Value::Integer(1)]),
@@ -1416,9 +1410,7 @@ mod tests {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         let runtime = create_runtime();
         seed_users_table(&runtime);
-        runtime
-            .execute_query("CREATE INDEX idx_age ON users (age) USING HASH")
-            .unwrap();
+        runtime.exec("CREATE INDEX idx_age ON users (age) USING HASH");
         let mut stmts = PreparedStatements::default();
         let statement = "SELECT id, name FROM users WHERE age = 20";
         let _ = handle_prepare(&runtime, &prepare_payload(62, statement), &mut stmts);
@@ -1433,14 +1425,12 @@ mod tests {
         assert!(read().contains("u2"));
 
         set_current_connection_id(62_001);
-        runtime.execute_query("BEGIN").unwrap();
-        runtime
-            .execute_query("UPDATE users SET age = 50 WHERE id = 2")
-            .unwrap();
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE users SET age = 50 WHERE id = 2");
         clear_current_connection_id();
         let seen = read();
         set_current_connection_id(62_001);
-        runtime.execute_query("ROLLBACK").unwrap();
+        runtime.exec("ROLLBACK");
         clear_current_connection_id();
         assert!(seen.contains("u2"), "the update is not committed: {seen:?}");
     }
@@ -1449,9 +1439,7 @@ mod tests {
     fn execute_prepared_uses_direct_scan_for_eligible_shape() {
         let runtime = create_runtime();
         seed_users_table(&runtime);
-        runtime
-            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
+        runtime.exec("CREATE INDEX idx_id ON users (id) USING HASH");
 
         let mut stmts = PreparedStatements::default();
         let _ = handle_prepare(
@@ -1727,8 +1715,7 @@ mod tests {
     }
 
     fn seed_target_table(rt: &RedDBRuntime) {
-        rt.execute_query("CREATE TABLE target (id INT, name TEXT)")
-            .unwrap();
+        rt.exec("CREATE TABLE target (id INT, name TEXT)");
     }
 
     fn stream_start_payload(coll: &str, cols: &[&str]) -> Vec<u8> {
@@ -1757,10 +1744,9 @@ mod tests {
     fn every_binary_insert_keeps_the_rules_of_a_table_without_a_key() {
         let runtime = create_runtime();
         runtime
-            .execute_query(
+            .exec(
                 "CREATE TABLE target (id INT CHECK (id > 0), name TEXT NOT NULL,                  state TEXT DEFAULT 'new')",
-            )
-            .expect("table");
+            );
         let rows = |id: Value, name: Value| {
             let mut payload = 1u32.to_le_bytes().to_vec();
             for value in [&id, &name] {
@@ -1794,13 +1780,9 @@ mod tests {
             }
             let answer = send(call, &rows(Value::Integer(1), Value::text("a")));
             assert_eq!(answer.get(4), Some(&MSG_BULK_OK), "{call}");
-            let stored = runtime
-                .execute_query("SELECT id FROM target WHERE state = 'new'")
-                .expect("rows");
+            let stored = runtime.exec("SELECT id FROM target WHERE state = 'new'");
             assert_eq!(stored.result.records.len(), index + 1, "{call}");
-            let all = runtime
-                .execute_query("SELECT id FROM target")
-                .expect("rows");
+            let all = runtime.exec("SELECT id FROM target");
             assert_eq!(all.result.records.len(), index + 1, "{call}");
         }
     }
@@ -1847,7 +1829,7 @@ mod tests {
             body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
         ]);
         assert_eq!(count, 10);
-        let got = runtime.execute_query("SELECT id FROM target").unwrap();
+        let got = runtime.exec("SELECT id FROM target");
         assert_eq!(got.result.records.len(), 10);
     }
 
@@ -1974,8 +1956,7 @@ mod tests {
             "streaming bulk must enforce the role floor"
         );
         assert!(runtime
-            .execute_query("SELECT id FROM target")
-            .expect("query")
+            .exec("SELECT id FROM target")
             .result
             .records
             .is_empty());

@@ -22,7 +22,7 @@ fn fixture(result_limit: Option<usize>) -> RedDBRuntime {
         "CREATE INDEX admission_age ON admission (age) USING BTREE",
         "CREATE INDEX admission_city_age ON admission (city, age) USING BTREE",
     ] {
-        runtime.execute_query(sql).unwrap();
+        runtime.exec(sql);
     }
     for id in 1..=3 {
         runtime.execute_query_with_params(

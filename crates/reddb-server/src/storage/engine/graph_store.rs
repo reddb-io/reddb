@@ -776,18 +776,15 @@ mod tests {
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
             )
             .expect("open graph");
-            runtime
-                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
+            runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
             runtime
         };
         let check = |rt: &RedDBRuntime| {
             let result = rt
-                .execute_query(
+                .exec(
                     "MATCH (n)-[:calls]->(m) WHERE n.type = 'person' \
                      RETURN n.label AS who, n.type AS kind, m.node_type AS peer",
                 )
-                .expect("match by category")
                 .result;
             assert_eq!(result.len(), 1, "expected only the person as source");
             let row = &result.records[0];

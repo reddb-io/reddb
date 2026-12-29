@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::catalog::CollectionModel;
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 
 fn declared_model(rt: &RedDBRuntime, collection: &str) -> Option<CollectionModel> {
     rt.db()
@@ -18,10 +21,8 @@ fn kv_collection_model_survives_single_file_restart() {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
             .expect("runtime boots persistent (single-file)");
-        rt.execute_query("CREATE KV sessions")
-            .expect("create kv collection");
-        rt.execute_query("KV PUT sessions.token = 'abc123'")
-            .expect("kv put");
+        rt.exec("CREATE KV sessions");
+        rt.exec("KV PUT sessions.token = 'abc123'");
 
         assert_eq!(
             declared_model(&rt, "sessions"),
@@ -84,10 +85,8 @@ fn qualify_kv_kill(mode: &str, test_name: &str) {
         let path = std::path::PathBuf::from(path);
         let mode = std::env::var(MODE).unwrap();
         let runtime = RedDBRuntime::with_options(options(&path, &mode)).unwrap();
-        runtime.execute_query("CREATE KV sessions").unwrap();
-        runtime
-            .execute_query("KV PUT sessions.token = 'acknowledged'")
-            .unwrap();
+        runtime.exec("CREATE KV sessions");
+        runtime.exec("KV PUT sessions.token = 'acknowledged'");
         assert_eq!(
             declared_model(&runtime, "sessions"),
             Some(CollectionModel::KV)
@@ -135,7 +134,7 @@ fn qualify_kv_kill(mode: &str, test_name: &str) {
                 Some(CollectionModel::KV),
                 "{mode}: reopen {reopen} lost native model"
             );
-            let result = runtime.execute_query("KV GET sessions.token").unwrap();
+            let result = runtime.exec("KV GET sessions.token");
             assert!(
                 !result.result.records.is_empty(),
                 "{mode}: lost acknowledged KV value"

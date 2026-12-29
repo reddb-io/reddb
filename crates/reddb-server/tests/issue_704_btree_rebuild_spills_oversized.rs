@@ -1,4 +1,7 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn issue_704_rebuild_preserves_value_above_overflow_threshold() {
@@ -18,12 +21,10 @@ fn issue_704_rebuild_preserves_value_above_overflow_threshold() {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
             .expect("runtime boots persistent");
-        rt.execute_query("CREATE TABLE big_rows (tag TEXT, blob TEXT)")
-            .expect("create big_rows table");
-        rt.execute_query(&format!(
+        rt.exec("CREATE TABLE big_rows (tag TEXT, blob TEXT)");
+        rt.exec(&format!(
             "INSERT INTO big_rows (tag, blob) VALUES ('legacy', '{hex_value}')"
-        ))
-        .expect("insert oversized row");
+        ));
         rt.checkpoint().expect("checkpoint succeeds");
         drop(rt);
     }
@@ -31,9 +32,7 @@ fn issue_704_rebuild_preserves_value_above_overflow_threshold() {
     let rt2 = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
         .expect("runtime reopens persistent");
 
-    let result = rt2
-        .execute_query("SELECT tag, blob FROM big_rows WHERE tag = 'legacy'")
-        .expect("select after reopen");
+    let result = rt2.exec("SELECT tag, blob FROM big_rows WHERE tag = 'legacy'");
 
     assert_eq!(
         result.result.records.len(),

@@ -1,17 +1,19 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::storage::blockchain::{
     compute_block_hash, verify_chain, Block, GENESIS_PREV_HASH,
 };
-use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime, RuntimeQueryResult};
+use reddb_server::{RedDBError, RedDBRuntime, RuntimeQueryResult};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn select_all(rt: &RedDBRuntime, name: &str) -> RuntimeQueryResult {
-    rt.execute_query(&format!("SELECT * FROM {name}"))
-        .expect("select")
+    rt.exec(&format!("SELECT * FROM {name}"))
 }
 
 fn sort_by_height(res: &mut RuntimeQueryResult) {
@@ -35,8 +37,7 @@ fn hex32(bytes: &[u8]) -> String {
 #[test]
 fn caller_prev_hash_mismatch_returns_chain_conflict() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     let tip = rt
         .chain_tip_for_collection("audit_log")
         .expect("genesis tip exists");
@@ -64,8 +65,7 @@ fn caller_prev_hash_mismatch_returns_chain_conflict() {
 #[test]
 fn caller_height_mismatch_returns_chain_conflict() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     let tip = rt.chain_tip_for_collection("audit_log").unwrap();
     let prev = hex32(&tip.hash);
     let bad_height = tip.height + 99;
@@ -87,8 +87,7 @@ fn caller_height_mismatch_returns_chain_conflict() {
 #[test]
 fn caller_timestamp_outside_60s_returns_chain_conflict() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     let tip = rt.chain_tip_for_collection("audit_log").unwrap();
     let prev = hex32(&tip.hash);
     let height = tip.height + 1;
@@ -110,8 +109,7 @@ fn caller_timestamp_outside_60s_returns_chain_conflict() {
 #[test]
 fn caller_supplied_correct_values_appended_and_hash_recomputed() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     let tip = rt.chain_tip_for_collection("audit_log").unwrap();
     let prev = hex32(&tip.hash);
     let height = tip.height + 1;
@@ -120,7 +118,7 @@ fn caller_supplied_correct_values_appended_and_hash_recomputed() {
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
          VALUES ('alice', '{prev}', {height}, {ts})"
     );
-    rt.execute_query(&stmt).expect("insert with correct triple");
+    rt.exec(&stmt);
 
     let new_tip = rt.chain_tip_for_collection("audit_log").unwrap();
     assert_eq!(new_tip.height, height);
@@ -134,16 +132,13 @@ fn caller_supplied_correct_values_appended_and_hash_recomputed() {
 #[test]
 fn tip_cache_advances_atomically_with_insert() {
     let rt = rt();
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     let t0 = rt.chain_tip_for_collection("audit_log").unwrap();
-    rt.execute_query("INSERT INTO audit_log (actor) VALUES ('alice')")
-        .expect("insert");
+    rt.exec("INSERT INTO audit_log (actor) VALUES ('alice')");
     let t1 = rt.chain_tip_for_collection("audit_log").unwrap();
     assert_eq!(t1.height, t0.height + 1);
     assert_eq!(t1.height, 1);
-    rt.execute_query("INSERT INTO audit_log (actor) VALUES ('bob')")
-        .expect("insert");
+    rt.exec("INSERT INTO audit_log (actor) VALUES ('bob')");
     let t2 = rt.chain_tip_for_collection("audit_log").unwrap();
     assert_eq!(t2.height, 2);
 }
@@ -151,8 +146,7 @@ fn tip_cache_advances_atomically_with_insert() {
 #[test]
 fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
     let rt = Arc::new(rt());
-    rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
-        .expect("create");
+    rt.exec("CREATE COLLECTION audit_log KIND blockchain");
 
     let tip = rt.chain_tip_for_collection("audit_log").unwrap();
     let prev_hex = hex32(&tip.hash);
@@ -195,7 +189,7 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
          VALUES ('loser-retry', '{retry_prev}', {retry_height}, {retry_ts})"
     );
-    rt.execute_query(&retry_stmt).expect("retry after conflict");
+    rt.exec(&retry_stmt);
     let mut res = select_all(&rt, "audit_log");
     sort_by_height(&mut res);
     let mut blocks = Vec::new();

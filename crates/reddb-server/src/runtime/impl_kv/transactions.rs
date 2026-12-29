@@ -412,18 +412,12 @@ mod tests {
         if let Some(path) = std::env::var_os(CHILD_PATH) {
             let operational = std::env::var(CHILD_PROFILE).unwrap() == "true";
             let runtime = open(Path::new(&path), operational);
-            runtime
-                .execute_query("SET SECRET token = 'original'")
-                .unwrap();
+            runtime.exec("SET SECRET token = 'original'");
             runtime.checkpoint().unwrap();
             super::super::super::execution_context::set_current_connection_id(121);
-            runtime.execute_query("BEGIN").unwrap();
-            runtime
-                .execute_query("SET SECRET token = 'pending'")
-                .unwrap();
-            runtime
-                .execute_query("SET SECRET absent = 'pending-new-key'")
-                .unwrap();
+            runtime.exec("BEGIN");
+            runtime.exec("SET SECRET token = 'pending'");
+            runtime.exec("SET SECRET absent = 'pending-new-key'");
             let vault_store = runtime.inner.db.snapshot().store();
             let _publication = vault_store.vault_publication_lock.lock();
             let _: RedDBResult<_> =
@@ -477,9 +471,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(snapshot.get_collection("red.vault").unwrap().count(), 1);
             }
-            let revealed = runtime
-                .execute_query("VAULT REVEAL red.vault.token")
-                .unwrap();
+            let revealed = runtime.exec("VAULT REVEAL red.vault.token");
             assert_eq!(
                 revealed.result.records[0].get("value"),
                 Some(&Value::text("original"))
@@ -488,11 +480,7 @@ mod tests {
                 .execute_query("VAULT REVEAL red.vault.absent")
                 .is_err());
             assert_eq!(
-                runtime
-                    .execute_query("VAULT HISTORY red.vault.token")
-                    .unwrap()
-                    .result
-                    .len(),
+                runtime.exec("VAULT HISTORY red.vault.token").result.len(),
                 1
             );
         }

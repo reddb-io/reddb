@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -11,8 +12,7 @@ fn session_clause_persists_across_restart() {
     let rt = {
         let rt = path.open_runtime();
         let q = &rt;
-        q.execute_query("CREATE TIMESERIES events WITH SESSION_KEY user_id SESSION_GAP 30 m")
-            .expect("create timeseries with session clause");
+        q.exec("CREATE TIMESERIES events WITH SESSION_KEY user_id SESSION_GAP 30 m");
 
         let snapshot = rt.db().catalog_model_snapshot();
         let descriptor = snapshot
@@ -64,8 +64,7 @@ fn session_clause_persists_across_restart() {
 fn timeseries_without_clause_keeps_session_fields_null() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
-    q.execute_query("CREATE TIMESERIES bare RETENTION 1 d")
-        .expect("create plain timeseries");
+    q.exec("CREATE TIMESERIES bare RETENTION 1 d");
     let snapshot = rt.db().catalog_model_snapshot();
     let descriptor = snapshot
         .collections

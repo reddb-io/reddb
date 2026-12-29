@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     CreateDocumentInput, CreateEdgeInput, CreateKvInput, CreateNodeInput, CreateRowInput,
     CreateVectorInput, ExecuteQueryInput, ExplainQueryInput, SearchSimilarInput,
@@ -41,21 +42,17 @@ fn embedded_phase3_census_has_no_dwb_sidecars_and_no_shm() {
 
     {
         let rt = RedDBRuntime::with_options(embedded_options(path)).expect("runtime opens");
-        rt.execute_query("CREATE TABLE phase3_rows (id INT, label TEXT)")
-            .expect("ddl");
+        rt.exec("CREATE TABLE phase3_rows (id INT, label TEXT)");
         for i in 0..96 {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO phase3_rows (id, label) VALUES ({i}, 'row-{i}')"
-            ))
-            .expect("page-heavy insert");
+            ));
         }
         rt.checkpoint().expect("checkpoint");
     }
     {
         let rt = RedDBRuntime::with_options(embedded_options(path)).expect("runtime reopens");
-        let rows = rt
-            .execute_query("SELECT id FROM phase3_rows")
-            .expect("select after reopen");
+        let rows = rt.exec("SELECT id FROM phase3_rows");
         assert_eq!(rows.result.records.len(), 96);
         rt.checkpoint().expect("second checkpoint");
     }

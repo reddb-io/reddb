@@ -1,17 +1,20 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
 };
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::runtime::RuntimeQueryResult;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 const NOTE: &str = "DO UPDATE SET note = EXCLUDED.note";
 const SALARY: &str = "DO UPDATE SET note = EXCLUDED.note, salary = EXCLUDED.salary";
 
 fn runtime() -> (RedDBRuntime, Arc<AuthStore>) {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(
         &runtime,
         &[
@@ -90,9 +93,7 @@ fn upserts(id: u32, action: &str) -> [String; 2] {
 fn stored(runtime: &RedDBRuntime) -> Vec<String> {
     let mut rows = Vec::new();
     for collection in ["pay", "docs"] {
-        let result = runtime
-            .execute_query(&format!("SELECT id, note, salary FROM {collection}"))
-            .expect("stored rows");
+        let result = runtime.exec(&format!("SELECT id, note, salary FROM {collection}"));
         rows.extend(result.result.records.iter().map(|row| {
             let values = ["id", "note", "salary"].map(|name| format!("{:?}", row.get(name)));
             format!("{collection} {}", values.join(" "))
@@ -238,11 +239,9 @@ fn an_upsert_of_an_updated_document_obeys_row_policies_and_masks() {
 
     root(&runtime, &["ALTER TABLE mail DISABLE ROW LEVEL SECURITY"]);
     for (id, note) in [(1, "d"), (2, "c")] {
-        let found = runtime
-            .execute_query(&format!(
-                "SELECT id FROM mail WHERE id = {id} AND note = '{note}'"
-            ))
-            .expect("stored note");
+        let found = runtime.exec(&format!(
+            "SELECT id FROM mail WHERE id = {id} AND note = '{note}'"
+        ));
         assert_eq!(found.result.records.len(), 1, "{id} {note}");
     }
 }

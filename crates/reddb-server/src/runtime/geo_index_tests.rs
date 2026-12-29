@@ -112,7 +112,7 @@ fn places(
         drop(runtime);
         RedDBRuntime::with_options(options).expect("open again")
     } else {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
+        let runtime = RedDBRuntime::in_memory().expect("open");
         fill(&runtime);
         runtime
     };
@@ -527,7 +527,7 @@ fn an_open_transaction_sees_its_own_places_from_disk() {
 
 #[test]
 fn rows_of_a_table_are_the_same_with_and_without_the_index() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
+    let runtime = RedDBRuntime::in_memory().expect("open");
     run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     run(&runtime, "CREATE TABLE places (n INT, loc GEOPOINT)");
     let points = points();
@@ -594,7 +594,7 @@ fn rows_of_a_table_are_the_same_with_and_without_the_index() {
 
 #[test]
 fn documents_saved_as_text_are_found_through_the_index() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
+    let runtime = RedDBRuntime::in_memory().expect("open");
     run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     run(&runtime, "SET CONFIG storage.binary_document_body = false");
     run(&runtime, "CREATE DOCUMENT places");
@@ -637,7 +637,7 @@ fn documents_saved_as_text_are_found_through_the_index() {
 
 #[test]
 fn counts_of_a_table_use_the_index() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
+    let runtime = RedDBRuntime::in_memory().expect("open");
     run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     run(
         &runtime,

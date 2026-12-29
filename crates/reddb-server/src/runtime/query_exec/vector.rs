@@ -992,17 +992,14 @@ mod b50_cold_vector_metadata_tests {
             let mut tech_ids = Vec::new();
             {
                 let rt = RedDBRuntime::with_options(open_opts()).expect("open initial");
-                rt.execute_query("CREATE VECTOR emb DIM 4 METRIC cosine")
-                    .expect("create vector collection");
+                rt.exec("CREATE VECTOR emb DIM 4 METRIC cosine");
                 for i in 0..6usize {
                     let y = 0.01 * (i as f32 + 1.0);
-                    let res = rt
-                        .execute_query(&format!(
-                            "INSERT INTO emb VECTOR (embedding, content, metadata) \
+                    let res = rt.exec(&format!(
+                        "INSERT INTO emb VECTOR (embedding, content, metadata) \
                              VALUES ([1.0, {y:.4}, 0.0, 0.0], 'json-tech-{i}', \
                              '{{\"category\":\"tech\",\"tier\":1}}')"
-                        ))
-                        .expect("insert json metadata vector");
+                    ));
                     if let Some(id) = res
                         .result
                         .records
@@ -1019,29 +1016,25 @@ mod b50_cold_vector_metadata_tests {
                 }
                 for i in 0..6usize {
                     let y = 0.02 * (i as f32 + 1.0);
-                    rt.execute_query(&format!(
+                    rt.exec(&format!(
                         "INSERT INTO emb VECTOR (dense, content) \
                          VALUES ([1.0, {y:.4}, 0.05, 0.0], 'with-tech-{i}') \
                          WITH METADATA (category='tech', tier=2)"
-                    ))
-                    .expect("insert WITH METADATA vector");
+                    ));
                 }
                 for i in 0..60usize {
                     let cat = if i % 2 == 0 { "art" } else { "news" };
                     let y = 0.001 * (i as f32 + 1.0);
-                    rt.execute_query(&format!(
+                    rt.exec(&format!(
                         "INSERT INTO emb VECTOR (embedding, content, metadata) \
                          VALUES ([1.0, {y:.5}, 0.0, 0.0], '{cat}-{i}', \
                          '{{\"category\":\"{cat}\",\"tier\":9}}')"
-                    ))
-                    .expect("insert non-matching vector");
+                    ));
                 }
-                let live_exact = rt
-                    .execute_query(
-                        "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
+                let live_exact = rt.exec(
+                    "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                          WHERE category = 'tech' MODE EXACT LIMIT 12",
-                    )
-                    .expect("live exact filtered search");
+                );
                 assert_eq!(
                     live_exact.result.records.len(),
                     12,
@@ -1075,12 +1068,10 @@ mod b50_cold_vector_metadata_tests {
                     "{label}: reopened bounded collection must be cold-backed on disk"
                 );
             }
-            let cold_exact_1 = rt
-                .execute_query(
-                    "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
+            let cold_exact_1 = rt.exec(
+                "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                      WHERE category = 'tech' MODE EXACT LIMIT 12",
-                )
-                .expect("cold exact filtered search #1");
+            );
             let contents_1 = extract_contents(&cold_exact_1);
             assert_eq!(
                 contents_1.len(),
@@ -1113,12 +1104,10 @@ mod b50_cold_vector_metadata_tests {
                 stats_1.metadata_rejected, 60,
                 "{label}: cold exact #1 metadata_rejected should be 60, not 72"
             );
-            let cold_exact_2 = rt
-                .execute_query(
-                    "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
+            let cold_exact_2 = rt.exec(
+                "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                      WHERE category = 'tech' AND tier = 2 MODE EXACT LIMIT 10",
-                )
-                .expect("cold exact filtered search #2 (SQ8 path)");
+            );
             let contents_2 = extract_contents(&cold_exact_2);
             assert_eq!(
                 contents_2.len(),
@@ -1129,12 +1118,10 @@ mod b50_cold_vector_metadata_tests {
                 contents_2.iter().all(|c| c.starts_with("with-tech-")),
                 "{label}: unexpected SQ8 cold results: {contents_2:?}"
             );
-            let cold_approx = rt
-                .execute_query(
-                    "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
+            let cold_approx = rt.exec(
+                "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                      WHERE category = 'tech' MODE APPROXIMATE LIMIT 12",
-                )
-                .expect("cold approximate filtered search (turbo path)");
+            );
             let contents_approx = extract_contents(&cold_approx);
             assert_eq!(
                 contents_approx.len(),
@@ -1272,8 +1259,7 @@ mod b144_vector_topk_tests {
 
     fn runtime(metric: &str) -> RedDBRuntime {
         let rt = RedDBRuntime::in_memory().expect("runtime");
-        rt.execute_query(&format!("CREATE VECTOR v DIM {DIM} METRIC {metric}"))
-            .expect("create");
+        rt.exec(&format!("CREATE VECTOR v DIM {DIM} METRIC {metric}"));
         insert_rows(&rt);
         rt
     }
@@ -1289,11 +1275,10 @@ mod b144_vector_topk_tests {
                     row % 7
                 )
             };
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'c{row}'){metadata}",
                 vector(row)
-            ))
-            .expect("insert");
+            ));
         }
     }
 
@@ -1331,8 +1316,7 @@ mod b144_vector_topk_tests {
         let _lock = vector_sq8_override_lock();
         for metric in ["cosine", "l2", "inner_product"] {
             let rt = runtime(metric);
-            rt.execute_query("DELETE FROM v WHERE content = 'c3'")
-                .expect("delete");
+            rt.exec("DELETE FROM v WHERE content = 'c3'");
             let mut cached = 0;
             for filter in [
                 "",
@@ -1384,14 +1368,12 @@ mod b144_vector_topk_tests {
         };
         for metric in ["cosine", "l2", "inner_product"] {
             let rt = RedDBRuntime::in_memory().expect("runtime");
-            rt.execute_query(&format!("CREATE VECTOR v DIM {DIM} METRIC {metric}"))
-                .expect("create");
+            rt.exec(&format!("CREATE VECTOR v DIM {DIM} METRIC {metric}"));
             for row in 0..ROWS {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'c{row}')",
                     clustered(row)
-                ))
-                .expect("insert");
+                ));
             }
             for limit in [1, 10, 64] {
                 for row in [1, 42, 777] {
@@ -1447,13 +1429,12 @@ mod b144_vector_topk_tests {
             (9, 400, Some("ROLLBACK")),
         ] {
             set_current_connection_id(connection);
-            rt.execute_query("BEGIN").expect("begin");
+            rt.exec("BEGIN");
             for copy in 0..copies {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'hidden{copy}')",
                     vector(42)
-                ))
-                .expect("insert");
+                ));
             }
             if let Some(end) = end {
                 rt.execute_query(end).expect(end);
@@ -1544,11 +1525,10 @@ mod b144_vector_topk_tests {
 
         let _lock = vector_sq8_override_lock();
         let rt = RedDBRuntime::in_memory().expect("runtime");
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'first')",
             vector(0)
-        ))
-        .expect("insert");
+        ));
         let store = rt.db().store();
         let entities = (1..MANY)
             .map(|row| UnifiedEntity::vector(store.next_entity_id(), "v", values(row)))
@@ -1709,12 +1689,11 @@ mod b234_vector_cache_snapshot_tests {
     fn seed(rt: &RedDBRuntime) {
         for row in 0..ROWS {
             let angle = 0.2 + row as f32 * 0.005;
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO v VECTOR (dense, content) VALUES ([{}, {}, 0.0, 0.0], 'c{row}')",
                 angle.cos(),
                 angle.sin()
-            ))
-            .expect("insert");
+            ));
         }
     }
 
@@ -1841,7 +1820,7 @@ mod b234_vector_cache_snapshot_tests {
             for sql in [EXACT, APPROXIMATE] {
                 let (_dir, rt) = database(paged);
                 let recreate = || {
-                    rt.execute_query("DROP VECTOR v").expect("drop");
+                    rt.exec("DROP VECTOR v");
                     seed(&rt);
                     if paged {
                         rt.checkpoint().expect("checkpoint");
@@ -1894,8 +1873,8 @@ mod b234_vector_cache_snapshot_tests {
         let _lock = vector_sq8_override_lock();
         for paged in [false, true] {
             let begin = |rt: &RedDBRuntime| {
-                rt.execute_query("BEGIN").expect("begin");
-                rt.execute_query(INSERT_BEST).expect("insert");
+                rt.exec("BEGIN");
+                rt.exec(INSERT_BEST);
             };
             let (early, late) = write_in_the_gap(paged, begin, sql("COMMIT"));
             assert_eq!(early, SEEDED, "paged={paged}");
@@ -1908,8 +1887,8 @@ mod b234_vector_cache_snapshot_tests {
         let _lock = vector_sq8_override_lock();
         for paged in [false, true] {
             let begin = |rt: &RedDBRuntime| {
-                rt.execute_query("BEGIN").expect("begin");
-                rt.execute_query(INSERT_BEST).expect("insert");
+                rt.exec("BEGIN");
+                rt.exec(INSERT_BEST);
             };
             let (early, late) = write_in_the_gap(paged, begin, sql("ROLLBACK"));
             assert_eq!(early, SEEDED, "paged={paged}");
@@ -1926,11 +1905,11 @@ mod b234_vector_cache_snapshot_tests {
             let early = frame(&rt);
             {
                 let _writer = Connection::enter(WRITER);
-                rt.execute_query("BEGIN").expect("begin");
+                rt.exec("BEGIN");
                 for _ in 0..200 {
-                    rt.execute_query(INSERT_BEST).expect("insert");
+                    rt.exec(INSERT_BEST);
                 }
-                rt.execute_query("COMMIT").expect("commit");
+                rt.exec("COMMIT");
             }
             let late = frame(&rt);
             search(&rt, &late, EXACT, true);
@@ -2099,7 +2078,7 @@ mod b234_vector_cache_snapshot_tests {
         let _writer = Connection::enter(WRITER);
         for row in 0..65 {
             assert_eq!(copied(), ROWS as u64, "{row} new rows");
-            rt.execute_query(INSERT_BEST).expect("insert");
+            rt.exec(INSERT_BEST);
             check(&rt, "insert");
         }
         assert_eq!(copied(), ROWS as u64 + 65);
@@ -2220,7 +2199,7 @@ mod b234_vector_cache_snapshot_tests {
                     }
                     25 if !policy => {
                         early.clear();
-                        rt.execute_query("DROP VECTOR v").expect("drop");
+                        rt.exec("DROP VECTOR v");
                         seed(&rt);
                         rows = ROWS as u64;
                         ("drop and create", true)

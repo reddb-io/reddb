@@ -6,7 +6,7 @@ use reddb_server::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
     set_current_tenant,
 };
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use std::sync::Arc;
 
 type Caller = (Option<&'static str>, &'static str, Role);
@@ -37,7 +37,7 @@ fn run(runtime: &RedDBRuntime, caller: Option<Caller>, sql: &str) -> Result<Stri
 }
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in setup {
         run(&runtime, None, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     }

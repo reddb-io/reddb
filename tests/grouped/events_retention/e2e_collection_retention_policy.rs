@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -11,18 +12,13 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
 
-    q.execute_query("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true")
-        .expect("create events table");
-    q.execute_query("INSERT INTO events (id, msg) VALUES (1, 'hello')")
-        .expect("insert row");
-    q.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
-        .expect("set retention");
+    q.exec("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true");
+    q.exec("INSERT INTO events (id, msg) VALUES (1, 'hello')");
+    q.exec("ALTER COLLECTION events SET RETENTION 1 s");
 
     std::thread::sleep(std::time::Duration::from_millis(1_100));
 
-    let after = q
-        .execute_query("SELECT id FROM events")
-        .expect("select after retention set");
+    let after = q.exec("SELECT id FROM events");
     assert_eq!(
         after.result.records.len(),
         0,
@@ -30,12 +26,9 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
     );
     rt.sweep_retention_tick(1_000);
 
-    q.execute_query("ALTER COLLECTION events UNSET RETENTION")
-        .expect("unset retention");
+    q.exec("ALTER COLLECTION events UNSET RETENTION");
 
-    let after_sweep = q
-        .execute_query("SELECT id FROM events")
-        .expect("select after sweep + unset");
+    let after_sweep = q.exec("SELECT id FROM events");
     assert_eq!(
         after_sweep.result.records.len(),
         0,
@@ -48,8 +41,7 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
 fn alter_set_retention_without_timestamp_column_is_rejected() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
-    q.execute_query("CREATE TABLE plain (id INTEGER, name TEXT)")
-        .expect("create plain table");
+    q.exec("CREATE TABLE plain (id INTEGER, name TEXT)");
     let err = q
         .execute_query("ALTER COLLECTION plain SET RETENTION 7 DAYS")
         .expect_err("retention without timestamp column must error");
@@ -67,10 +59,8 @@ fn retention_policy_persists_across_restart() {
     let rt = {
         let rt = path.open_runtime();
         let q = &rt;
-        q.execute_query("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true")
-            .expect("create events");
-        q.execute_query("ALTER COLLECTION events SET RETENTION 7 DAYS")
-            .expect("set retention");
+        q.exec("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true");
+        q.exec("ALTER COLLECTION events SET RETENTION 7 DAYS");
         let snapshot = rt.db().catalog_model_snapshot();
         let desc = snapshot
             .collections
@@ -141,22 +131,16 @@ fn explicit_retention_uses_the_named_column_after_reopen() {
             .expect_err("invalid retention column");
         assert!(error.to_string().contains("temporal NOT NULL"), "{error}");
     }
-    rt.execute_query("ALTER COLLECTION business_events SET RETENTION 30 d ON occurred_at")
-        .expect("set explicit policy");
+    rt.exec("ALTER COLLECTION business_events SET RETENTION 30 d ON occurred_at");
     rt.execute_query("ALTER TABLE business_events RENAME COLUMN occurred_at TO event_time")
         .expect_err("active retention column cannot be renamed");
 
     let rt = support::checkpoint_and_reopen(&path, rt);
-    rt.execute_query("ALTER COLLECTION business_events SET RETENTION 60 d")
-        .expect("change duration without changing the configured column");
-    let result = rt
-        .execute_query("SELECT id FROM business_events ORDER BY id LIMIT 1")
-        .unwrap();
+    rt.exec("ALTER COLLECTION business_events SET RETENTION 60 d");
+    let result = rt.exec("SELECT id FROM business_events ORDER BY id LIMIT 1");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
-    let result = rt
-        .execute_query("SELECT COUNT(*) AS count FROM business_events")
-        .unwrap();
+    let result = rt.exec("SELECT COUNT(*) AS count FROM business_events");
     assert_eq!(
         result.result.records[0]
             .get("count")
@@ -164,9 +148,7 @@ fn explicit_retention_uses_the_named_column_after_reopen() {
             .as_deref(),
         Some("1")
     );
-    let result = rt
-        .execute_query("SELECT COUNT(*) AS count FROM business_events WHERE id = 1")
-        .unwrap();
+    let result = rt.exec("SELECT COUNT(*) AS count FROM business_events WHERE id = 1");
     assert_eq!(
         result.result.records[0]
             .get("count")
@@ -175,11 +157,8 @@ fn explicit_retention_uses_the_named_column_after_reopen() {
         Some("0")
     );
     rt.sweep_retention_tick(1024);
-    rt.execute_query("ALTER COLLECTION business_events UNSET RETENTION")
-        .unwrap();
-    let result = rt
-        .execute_query("SELECT id FROM business_events ORDER BY id")
-        .unwrap();
+    rt.exec("ALTER COLLECTION business_events UNSET RETENTION");
+    let result = rt.exec("SELECT id FROM business_events ORDER BY id");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
 }

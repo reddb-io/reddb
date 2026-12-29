@@ -99,7 +99,7 @@ fn registrations_are_there_after_a_restart() {
 fn ca_lookback_never_publishes_a_rolled_back_sample() {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     set_current_connection_id(41);
     for sql in [
         "CREATE TABLE readings (id INT PRIMARY KEY, ts BIGINT, val FLOAT)",
@@ -143,7 +143,7 @@ fn ca_lookback_never_publishes_a_rolled_back_sample() {
 
 #[test]
 fn ca_lookback_requires_room_for_one_complete_bucket() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE readings (ts BIGINT, val FLOAT)",
         "INSERT INTO readings (ts, val) VALUES (1000000000, 7.0)",
@@ -256,7 +256,7 @@ fn ca_refresh_lookback_rebuilds_recent_buckets_after_reopen() {
 
 #[test]
 fn registrations_are_no_settings() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     scalar(&runtime, &model(0));
     let settings = runtime.execute_query("SHOW CONFIG").expect("settings");
     let settings = format!("{:?}", settings.result.records);

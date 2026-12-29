@@ -6,14 +6,14 @@ use reddb_server::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
     set_current_tenant,
 };
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 use std::sync::Arc;
 
 const SECRETS: [&str; 6] = ["s3cret", "9000", "theirs", "globex", "bob@", "cfg-value"];
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE open (id INT, txt TEXT)",
         "INSERT INTO open (id, txt) VALUES (1, 'free')",
@@ -377,7 +377,7 @@ fn system_collections_stay_closed() {
 
 #[test]
 fn the_shortcut_serves_only_a_server_without_login_and_policies() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE plain (id INT)",
         "INSERT INTO plain (id) VALUES (1)",

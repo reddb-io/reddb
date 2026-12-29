@@ -1,5 +1,9 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+#[allow(unused_imports)]
+use runtime_ext::RuntimeTestExt;
 
 fn metric(result: &reddb_server::RuntimeQueryResult, name: &str) -> u64 {
     match result.result.records[0].get(name) {
@@ -12,16 +16,12 @@ fn metric(result: &reddb_server::RuntimeQueryResult, name: &str) -> u64 {
 fn concurrent_counts_report_only_their_own_scan() {
     let runtime = RedDBRuntime::memory_only().expect("runtime");
     for (table, n) in [("short_scan", 35), ("long_scan", 149)] {
-        runtime
-            .execute_query(&format!("CREATE TABLE {table} (bucket INT)"))
-            .expect("create");
+        runtime.exec(&format!("CREATE TABLE {table} (bucket INT)"));
         let values: Vec<_> = (0..n).map(|i| format!("({})", i % 3)).collect();
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO {table} (bucket) VALUES {}",
-                values.join(",")
-            ))
-            .expect("insert");
+        runtime.exec(&format!(
+            "INSERT INTO {table} (bucket) VALUES {}",
+            values.join(",")
+        ));
     }
     let barrier = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
@@ -33,7 +33,7 @@ fn concurrent_counts_report_only_their_own_scan() {
                 for k in [0, 1, 2, 3, 0] {
                     let sql =
                         format!("EXPLAIN ANALYZE SELECT COUNT(*) FROM {table} WHERE bucket = {k}");
-                    let r = runtime.execute_query(&sql).expect("analyze");
+                    let r = runtime.exec(&sql);
                     assert_eq!(metric(&r, "rows_examined"), n);
                     assert_eq!(
                         metric(&r, "rows_matched"),
@@ -62,9 +62,7 @@ fn row_security_hides_physical_scan_counts() {
     ] {
         runtime.execute_query(sql).expect(sql);
     }
-    let r = runtime
-        .execute_query("EXPLAIN ANALYZE SELECT COUNT(*) FROM scoped_rows WHERE bucket = 1")
-        .expect("analyze");
+    let r = runtime.exec("EXPLAIN ANALYZE SELECT COUNT(*) FROM scoped_rows WHERE bucket = 1");
     assert_eq!(metric(&r, "actual_rows"), 1);
     for name in [
         "rows_examined",
@@ -86,22 +84,15 @@ fn filtered_count_rechecks_expiry_after_insert_and_reopen() {
         let options = RedDBOptions::persistent(directory.path().join(format!("ttl-{paged}.rdb")))
             .with_bounded_disk_residency(paged);
         let count = |rt: &RedDBRuntime| {
-            let result = rt
-                .execute_query("EXPLAIN ANALYZE SELECT COUNT(*) FROM events WHERE bucket=7")
-                .expect("count");
+            let result = rt.exec("EXPLAIN ANALYZE SELECT COUNT(*) FROM events WHERE bucket=7");
             metric(&result, "rows_matched")
         };
         {
             let rt = RedDBRuntime::with_options(options.clone()).expect("create");
-            rt.execute_query("CREATE TABLE events (bucket INT)")
-                .expect("table");
-            rt.execute_query("INSERT INTO events (bucket) VALUES (7),(8)")
-                .expect("rows");
+            rt.exec("CREATE TABLE events (bucket INT)");
+            rt.exec("INSERT INTO events (bucket) VALUES (7),(8)");
             assert_eq!(count(&rt), 1);
-            rt.execute_query(
-                "INSERT INTO events (bucket, _expires_at) VALUES (7,1),(7,4102444800000)",
-            )
-            .expect("expired and live rows");
+            rt.exec("INSERT INTO events (bucket, _expires_at) VALUES (7,1),(7,4102444800000)");
             assert_eq!(count(&rt), 2);
             rt.flush().expect("flush");
         }
@@ -121,11 +112,9 @@ fn indexed_count_skips_expired_candidates() {
         rt.execute_query(stmt).expect(stmt);
     }
     for (id, expected) in [(1, 1), (2, 0)] {
-        let result = rt
-            .execute_query(&format!(
-                "SELECT COUNT(*) AS n FROM events WHERE id={id} AND bucket=7"
-            ))
-            .expect("indexed count");
+        let result = rt.exec(&format!(
+            "SELECT COUNT(*) AS n FROM events WHERE id={id} AND bucket=7"
+        ));
         assert_eq!(
             result.result.records[0].get("n"),
             Some(&Value::Integer(expected))
@@ -141,19 +130,13 @@ fn reopened_paged_count_reports_decodes_even_on_cache_hits() {
         .with_memory_budget(64 << 20);
     {
         let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
-        runtime
-            .execute_query("CREATE TABLE counts (bucket INT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO counts (bucket) VALUES (1),(2),(1),(NULL)")
-            .expect("rows");
+        runtime.exec("CREATE TABLE counts (bucket INT)");
+        runtime.exec("INSERT INTO counts (bucket) VALUES (1),(2),(1),(NULL)");
         runtime.flush().expect("checkpoint");
     }
     let runtime = RedDBRuntime::with_options(options).expect("reopen");
     for attempt in 0..2 {
-        let r = runtime
-            .execute_query("EXPLAIN ANALYZE SELECT COUNT(*) FROM counts WHERE bucket = 1")
-            .expect("analyze");
+        let r = runtime.exec("EXPLAIN ANALYZE SELECT COUNT(*) FROM counts WHERE bucket = 1");
         assert_eq!(metric(&r, "rows_examined"), 4);
         assert_eq!(metric(&r, "decoded_rows"), 4);
         assert_eq!(metric(&r, "resident_rows"), 0);
@@ -216,45 +199,35 @@ fn pager_attributes_one_file_read_and_one_cache_hit_to_separate_scopes() {
 #[test]
 fn sealed_counts_keep_sql_visibility_and_fallback() {
     let rt = RedDBRuntime::memory_only().expect("runtime");
-    rt.execute_query("CREATE TABLE events (id INT, bucket INT)")
-        .unwrap();
+    rt.exec("CREATE TABLE events (id INT, bucket INT)");
     let manager = rt.db().store().get_collection("events").unwrap();
     for start in [0, 3] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO events (id,bucket) VALUES ({start},7),({},8),({},7)",
             start + 1,
             start + 2
-        ))
-        .unwrap();
+        ));
         manager.seal_current().unwrap();
     }
-    rt.execute_query("INSERT INTO events (id,bucket) VALUES (6,7)")
-        .unwrap();
+    rt.exec("INSERT INTO events (id,bucket) VALUES (6,7)");
     let count = |expected| {
-        let r = rt
-            .execute_query("SELECT COUNT(*) AS n FROM events WHERE bucket=7")
-            .unwrap();
+        let r = rt.exec("SELECT COUNT(*) AS n FROM events WHERE bucket=7");
         assert_eq!(
             r.result.records[0].get("n"),
             Some(&Value::Integer(expected))
         );
-        let r = rt
-            .execute_query("EXPLAIN ANALYZE SELECT COUNT(*) FROM events WHERE bucket=7")
-            .unwrap();
+        let r = rt.exec("EXPLAIN ANALYZE SELECT COUNT(*) FROM events WHERE bucket=7");
         assert_eq!(metric(&r, "rows_matched"), expected as u64);
     };
     count(5);
-    rt.execute_query("BEGIN").unwrap();
-    rt.execute_query("UPDATE events SET bucket=7 WHERE id=1")
-        .unwrap();
+    rt.exec("BEGIN");
+    rt.exec("UPDATE events SET bucket=7 WHERE id=1");
     count(6);
-    rt.execute_query("ROLLBACK").unwrap();
+    rt.exec("ROLLBACK");
     count(5);
-    rt.execute_query("INSERT INTO events (id,bucket) VALUES (7,NULL)")
-        .unwrap();
+    rt.exec("INSERT INTO events (id,bucket) VALUES (7,NULL)");
     count(5);
-    rt.execute_query("INSERT INTO events (id,bucket,_expires_at) VALUES (8,7,1)")
-        .unwrap();
+    rt.exec("INSERT INTO events (id,bucket,_expires_at) VALUES (8,7,1)");
     count(5);
 }
 
@@ -266,13 +239,11 @@ fn parallel_count_captures_growing_and_sealed_together() {
         return;
     }
     let rt = RedDBRuntime::memory_only().unwrap();
-    rt.execute_query("CREATE TABLE events (bucket INT)")
-        .unwrap();
+    rt.exec("CREATE TABLE events (bucket INT)");
     let manager = rt.db().store().get_collection("events").unwrap();
     let mut first_id = None;
     for i in 0..3 {
-        rt.execute_query(&format!("INSERT INTO events (bucket) VALUES ({i})"))
-            .unwrap();
+        rt.exec(&format!("INSERT INTO events (bucket) VALUES ({i})"));
         if i == 0 {
             manager.for_each_entity(|row| {
                 first_id = Some(row.id);

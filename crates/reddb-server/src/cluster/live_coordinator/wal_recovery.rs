@@ -1408,8 +1408,7 @@ mod tests {
             dir.path().join("follower.rdb"),
         ))
         .unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         let (peer, lower, _) =
             mirrored_ranges_with_inventory(rt.clone(), Some("inventory".into()), None);
         assert!(peer.runtime.set(rt.clone()).is_ok());
@@ -1450,9 +1449,7 @@ mod tests {
             dir.path().join("owner.rdb"),
         ))
         .unwrap();
-        owner
-            .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
+        owner.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         LogicalChangeApplier::new(0)
             .apply_fenced_batch(&owner.db(), &rows, ApplyMode::Replica, None)
             .unwrap();
@@ -1836,8 +1833,7 @@ mod tests {
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             {
                 let rt = open();
-                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                    .unwrap();
+                rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
                 LogicalChangeApplier::new(0)
                     .apply_range_batch(&rt.db(), &rows[..1], &authority)
                     .unwrap();
@@ -1928,12 +1924,8 @@ mod tests {
     #[test]
     fn elected_owner_rechecks_the_actual_suffix_before_reissuing_it() {
         let runtime = RedDBRuntime::in_memory().unwrap();
-        runtime
-            .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
-        runtime
-            .execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
-            .unwrap();
+        runtime.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+        runtime.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(runtime.clone());
         assert!(peer.runtime.set(runtime.clone()).is_ok());
         let promoted = lower.transfer_to(
@@ -2109,8 +2101,7 @@ mod tests {
             let open =
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             let apply = |rt: &RedDBRuntime, rows: &[ChangeRecord]| {
-                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                    .unwrap();
+                rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
                 LogicalChangeApplier::new(0)
                     .apply_fenced_batch(&rt.db(), rows, ApplyMode::Replica, None)
                     .unwrap();
@@ -2259,8 +2250,7 @@ mod tests {
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             {
                 let rt = open();
-                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                    .unwrap();
+                rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
                 LogicalChangeApplier::new(0)
                     .apply_fenced_batch(
                         &rt.db(),
@@ -2389,19 +2379,15 @@ mod tests {
             dir.path().join("ts-owner.rdb"),
         ))
         .unwrap();
-        owner_rt.execute_query(ddl).unwrap();
-        owner_rt
-            .execute_query(
-                r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
+        owner_rt.exec(ddl);
+        owner_rt.exec(
+            r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
                    VALUES ('cpu',42,{"host":"east","env":"prod"},1796601600000000000)"#,
-            )
-            .unwrap();
-        owner_rt
-            .execute_query(
-                r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
+        );
+        owner_rt.exec(
+            r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
                    VALUES ('cpu',99,{"host":"north","env":"prod"},1796601601000000000)"#,
-            )
-            .unwrap();
+        );
 
         let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
         let mut wire = WireRangeOwnership::from_range(&base_lower);
@@ -2430,7 +2416,7 @@ mod tests {
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             {
                 let rt = open();
-                rt.execute_query(ddl).unwrap();
+                rt.exec(ddl);
                 crate::runtime::intern_timeseries_series(
                     &rt.db().store(),
                     "cloud_metrics",
@@ -2514,11 +2500,9 @@ mod tests {
             assert_eq!(peer.evicted_range_rows_total(), 0);
             assert_eq!(peer.local_range_applied_lsn("cloud_metrics", 0), 2);
             for (host, expected_count) in [("east", 1), ("north", 1), ("west", 0)] {
-                let res = rt
-                    .execute_query(&format!(
-                        "SELECT metric, value FROM cloud_metrics WHERE tags.host = '{host}'"
-                    ))
-                    .unwrap();
+                let res = rt.exec(&format!(
+                    "SELECT metric, value FROM cloud_metrics WHERE tags.host = '{host}'"
+                ));
                 assert_eq!(res.result.records.len(), expected_count);
             }
         }
@@ -2533,10 +2517,8 @@ mod tests {
         ))
         .unwrap();
         let table_ddl = r#"CREATE TABLE "items" (id INT PRIMARY KEY, val INT)"#;
-        owner_rt.execute_query(table_ddl).unwrap();
-        owner_rt
-            .execute_query(r#"INSERT INTO "items" (id, val) VALUES (1, 10), (2, 20)"#)
-            .unwrap();
+        owner_rt.exec(table_ddl);
+        owner_rt.exec(r#"INSERT INTO "items" (id, val) VALUES (1, 10), (2, 20)"#);
         let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
         let mut wire = WireRangeOwnership::from_range(&base_lower);
         wire.collection = "items".into();
@@ -2552,15 +2534,9 @@ mod tests {
         initial[1].lsn = 2;
         let row1_id = initial[0].entity_id;
         let row2_id = initial[1].entity_id;
-        owner_rt
-            .execute_query(r#"UPDATE "items" SET val = 111 WHERE id = 1"#)
-            .unwrap();
-        owner_rt
-            .execute_query(r#"DELETE FROM "items" WHERE id = 2"#)
-            .unwrap();
-        owner_rt
-            .execute_query(r#"INSERT INTO "items" (id, val) VALUES (3, 30)"#)
-            .unwrap();
+        owner_rt.exec(r#"UPDATE "items" SET val = 111 WHERE id = 1"#);
+        owner_rt.exec(r#"DELETE FROM "items" WHERE id = 2"#);
+        owner_rt.exec(r#"INSERT INTO "items" (id, val) VALUES (3, 30)"#);
 
         let updated_entity = owner_store
             .try_get_table_row_by_logical_id("items", EntityId::new(row1_id))
@@ -2612,7 +2588,7 @@ mod tests {
         let seed_mirror = |name: &str| {
             let path = dir.path().join(name);
             let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
-            rt.execute_query(table_ddl).unwrap();
+            rt.exec(table_ddl);
             LogicalChangeApplier::new(0)
                 .apply_range_batch(&rt.db(), &initial, &authority)
                 .unwrap();
@@ -2682,9 +2658,7 @@ mod tests {
         assert_eq!(peer_same.evicted_range_rows_total(), 0);
         assert_eq!(peer_same.local_range_applied_lsn("items", 0), 5);
 
-        let rows = mirror_rt_same
-            .execute_query(r#"SELECT id, val FROM "items" ORDER BY id"#)
-            .unwrap();
+        let rows = mirror_rt_same.exec(r#"SELECT id, val FROM "items" ORDER BY id"#);
         assert_eq!(
             rows.result.records.len(),
             2,
@@ -2703,10 +2677,8 @@ mod tests {
         ))
         .unwrap();
         let doc_ddl = "CREATE DOCUMENT notes";
-        doc_owner.execute_query(doc_ddl).unwrap();
-        doc_owner
-            .execute_query(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d1","text":"v1"})"#)
-            .unwrap();
+        doc_owner.exec(doc_ddl);
+        doc_owner.exec(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d1","text":"v1"})"#);
         let (doc_coord, doc_base, _) = two_mirrored_ranges(doc_owner.clone());
         let mut doc_wire = WireRangeOwnership::from_range(&doc_base);
         doc_wire.collection = "notes".into();
@@ -2717,9 +2689,7 @@ mod tests {
         assert_eq!(doc_initial.len(), 1);
         doc_initial[0].lsn = 1;
 
-        doc_owner
-            .execute_query(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d2","text":"v2"})"#)
-            .unwrap();
+        doc_owner.exec(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d2","text":"v2"})"#);
         let doc_after = doc_coord.snapshot_rows(&doc_store, &doc_wire, 1).unwrap();
         let doc2 = doc_after
             .iter()
@@ -2748,7 +2718,7 @@ mod tests {
         };
         {
             let rt = open_doc_mirror();
-            rt.execute_query(doc_ddl).unwrap();
+            rt.exec(doc_ddl);
             LogicalChangeApplier::new(0)
                 .apply_range_batch(&rt.db(), &doc_initial, &authority)
                 .unwrap();
@@ -2787,9 +2757,7 @@ mod tests {
         assert!(doc_reply.applied);
         assert_eq!(doc_reply.rows, 2);
         assert_eq!(doc_peer.evicted_range_rows_total(), 0);
-        let remaining_docs = doc_mirror_rt
-            .execute_query("SELECT body FROM notes")
-            .unwrap();
+        let remaining_docs = doc_mirror_rt.exec("SELECT body FROM notes");
         assert_eq!(remaining_docs.result.records.len(), 1);
     }
 
@@ -2801,7 +2769,7 @@ mod tests {
         ))
         .unwrap();
         let ddl = "CREATE TIMESERIES cloud_metrics";
-        owner_rt.execute_query(ddl).unwrap();
+        owner_rt.exec(ddl);
         for batch in 0..20 {
             let mut values = Vec::with_capacity(50);
             for offset in 0..50 {
@@ -2813,12 +2781,10 @@ mod tests {
                     r#"('cpu',{idx},{{"host":"h{host}","env":"{env}"}},{ts})"#
                 ));
             }
-            owner_rt
-                .execute_query(&format!(
-                    "INSERT INTO cloud_metrics (metric,value,tags,timestamp) VALUES {}",
-                    values.join(",")
-                ))
-                .unwrap();
+            owner_rt.exec(&format!(
+                "INSERT INTO cloud_metrics (metric,value,tags,timestamp) VALUES {}",
+                values.join(",")
+            ));
         }
 
         let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
@@ -2834,7 +2800,7 @@ mod tests {
             dir.path().join("ts-scale-target.rdb"),
         ))
         .unwrap();
-        target_rt.execute_query(ddl).unwrap();
+        target_rt.exec(ddl);
         let authority = RangeAuthority {
             range_id: 0,
             min_term: 1,
@@ -2871,17 +2837,11 @@ mod tests {
         }
         assert_eq!(chunk_count, 2);
 
-        let total = target_rt
-            .execute_query("SELECT metric FROM cloud_metrics")
-            .unwrap();
+        let total = target_rt.exec("SELECT metric FROM cloud_metrics");
         assert_eq!(total.result.records.len(), 1_000);
-        let h42 = target_rt
-            .execute_query("SELECT metric FROM cloud_metrics WHERE tags.host = 'h42'")
-            .unwrap();
+        let h42 = target_rt.exec("SELECT metric FROM cloud_metrics WHERE tags.host = 'h42'");
         assert_eq!(h42.result.records.len(), 10);
-        let prod = target_rt
-            .execute_query("SELECT metric FROM cloud_metrics WHERE tags.env = 'prod'")
-            .unwrap();
+        let prod = target_rt.exec("SELECT metric FROM cloud_metrics WHERE tags.env = 'prod'");
         assert_eq!(prod.result.records.len(), 500);
     }
 

@@ -2264,7 +2264,7 @@ mod tests {
             options("primary.rdb").with_replication(ReplicationConfig::primary()),
         )
         .unwrap();
-        primary.execute_query("CREATE TIMESERIES latency").unwrap();
+        primary.exec("CREATE TIMESERIES latency");
         let id = primary
             .insert_timeseries_point(
                 "latency",
@@ -2317,9 +2317,7 @@ mod tests {
             options("primary.rdb").with_replication(ReplicationConfig::primary()),
         )
         .expect("primary");
-        primary
-            .execute_query("CREATE TIMESERIES latency")
-            .expect("series");
+        primary.exec("CREATE TIMESERIES latency");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
         let server = RedDBGrpcServer::with_options(
@@ -2538,7 +2536,7 @@ mod tests {
         catch_up(&primary, &replica);
         assert_eq!(columns(&replica), ["LEVEL"]);
         primary.repair_keyword_indexes();
-        primary.execute_query(&insert(3, "c")).expect("insert");
+        primary.exec(&insert(3, "c"));
         catch_up(&primary, &replica);
         for (name, runtime) in [("primary", &primary), ("replica", &replica)] {
             assert_eq!(columns(runtime), ["level"], "{name}");
@@ -2644,9 +2642,7 @@ mod tests {
         catch_up();
         check_logged_rows(&primary, &[1], "primary");
         check_logged_rows(&replica, &[1], "replica");
-        primary
-            .execute_query("UPDATE logged SET n = n + 1 WHERE val = 'v-8'")
-            .expect("next update");
+        primary.exec("UPDATE logged SET n = n + 1 WHERE val = 'v-8'");
         catch_up();
         check_logged_rows(&replica, &[2], "replica after the next update");
         replica.checkpoint().expect("replica checkpoint");
@@ -2780,13 +2776,9 @@ mod tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("primary");
-        primary
-            .execute_query("CREATE TABLE stage_t (id INTEGER PRIMARY KEY, v TEXT)")
-            .expect("create table");
+        primary.exec("CREATE TABLE stage_t (id INTEGER PRIMARY KEY, v TEXT)");
         for i in 1..=4i64 {
-            primary
-                .execute_query(&format!("INSERT INTO stage_t (id, v) VALUES ({i}, 'v{i}')"))
-                .expect("insert");
+            primary.exec(&format!("INSERT INTO stage_t (id, v) VALUES ({i}, 'v{i}')"));
         }
         let repl = primary.primary_replication().expect("primary repl");
         repl.sync_durable_projections()
@@ -2846,9 +2838,7 @@ mod tests {
             .validate_replica_relay_history(&replica_id)
             .expect("validate + recover staged WAL");
         assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), head);
-        let count_res = replica
-            .execute_query("SELECT COUNT(*) AS cnt FROM stage_t")
-            .expect("count recovered rows");
+        let count_res = replica.exec("SELECT COUNT(*) AS cnt FROM stage_t");
         assert_eq!(
             count_res.result.records[0].get("cnt"),
             Some(&Value::Integer(4))
@@ -2950,16 +2940,12 @@ mod tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("primary");
-        primary
-            .execute_query("CREATE TABLE rrp_t (id INTEGER PRIMARY KEY, v TEXT)")
-            .expect("create table");
+        primary.exec("CREATE TABLE rrp_t (id INTEGER PRIMARY KEY, v TEXT)");
         let ddl_lsn = primary.primary_logical_head_lsn();
         for i in 1..=20i64 {
-            primary
-                .execute_query(&format!(
-                    "INSERT INTO rrp_t (id, v) VALUES ({i}, 'row-{i}')"
-                ))
-                .expect("insert");
+            primary.exec(&format!(
+                "INSERT INTO rrp_t (id, v) VALUES ({i}, 'row-{i}')"
+            ));
         }
         let repl = primary.primary_replication().expect("primary repl");
         repl.sync_durable_projections()
@@ -3093,9 +3079,7 @@ mod tests {
             .validate_replica_relay_history(&replica_id)
             .expect("validate_replica_relay_history must seal RRP1 and replay staged tail");
         assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), head);
-        let count_res = replica
-            .execute_query("SELECT COUNT(*) AS cnt FROM rrp_t")
-            .expect("query recovered rows");
+        let count_res = replica.exec("SELECT COUNT(*) AS cnt FROM rrp_t");
         assert_eq!(
             count_res.result.records[0].get("cnt"),
             Some(&Value::Integer(20))

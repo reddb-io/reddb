@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -27,8 +28,7 @@ fn assert_contains_all(haystack: &str, needles: &[&str], context: &str) {
 #[test]
 fn select_star_from_sketch_points_to_freq_read_form() {
     let rt = runtime();
-    rt.execute_query("CREATE SKETCH clicks")
-        .expect("create sketch");
+    rt.exec("CREATE SKETCH clicks");
     let message = err_text(&rt, "SELECT * FROM clicks");
     assert_contains_all(
         &message,
@@ -40,8 +40,7 @@ fn select_star_from_sketch_points_to_freq_read_form() {
 #[test]
 fn select_star_from_filter_points_to_contains_read_form() {
     let rt = runtime();
-    rt.execute_query("CREATE FILTER sessions")
-        .expect("create filter");
+    rt.exec("CREATE FILTER sessions");
     let message = err_text(&rt, "SELECT * FROM sessions");
     assert_contains_all(
         &message,
@@ -89,8 +88,7 @@ fn create_table_unsupported_ttl_unit_lists_supported_units() {
 #[test]
 fn insert_with_ttl_unsupported_unit_lists_supported_units() {
     let rt = runtime();
-    rt.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)")
-        .expect("create table");
+    rt.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
     let message = err_text(
         &rt,
         "INSERT INTO t (id, body) VALUES (1, 'x') WITH TTL 5 fortnights",
@@ -105,7 +103,7 @@ fn insert_with_ttl_unsupported_unit_lists_supported_units() {
 #[test]
 fn select_from_queue_unsupported_projection_points_to_queue_verbs() {
     let rt = runtime();
-    rt.execute_query("CREATE QUEUE jobs").expect("create queue");
+    rt.exec("CREATE QUEUE jobs");
     let message = err_text(&rt, "SELECT id + 1 FROM QUEUE jobs");
     assert_contains_all(
         &message,

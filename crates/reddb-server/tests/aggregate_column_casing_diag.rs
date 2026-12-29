@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult};
+use reddb_server::{RedDBRuntime, RuntimeQueryResult};
 
 fn col_names(r: &RuntimeQueryResult) -> Vec<String> {
     r.result.records[0]
@@ -30,7 +30,7 @@ fn run(rt: &RedDBRuntime, label: &str, sql: &str) -> Vec<String> {
 
 #[test]
 fn aggregate_column_name_casing_diag() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
     seed(&rt);
 
     println!("\n===== AGGREGATE COLUMN-NAME CASING DIAGNOSTIC =====\n");

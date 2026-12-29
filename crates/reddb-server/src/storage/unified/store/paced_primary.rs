@@ -1984,10 +1984,9 @@ mod tests {
                 .map(|id| format!("({id}, {}, 'v-{id}')", id % 16))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO {table} (id, grp, val) VALUES {values}"
-            ))
-            .expect("bulk insert");
+            ));
         }
     }
 
@@ -2091,11 +2090,10 @@ mod tests {
             let rows: Vec<String> = (0..100)
                 .map(|id| format!("({id}, {id}, 'v-{id}', 0)"))
                 .collect();
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO logged (id, grp, val, n) VALUES {}",
                 rows.join(",")
-            ))
-            .expect("rows");
+            ));
             rt.checkpoint().expect("publish the table");
             rt.checkpoint().expect("publish its indexes");
             let (id, engine, condition) = if fast {
@@ -2528,12 +2526,10 @@ mod tests {
             {
                 let rt = open_disk_runtime(&path);
                 for tbl in ["multi_a", "multi_b"] {
-                    rt.execute_query(&format!(
+                    rt.exec(&format!(
                         "CREATE TABLE {tbl} (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)"
-                    ))
-                    .expect("create table");
-                    rt.execute_query(&format!("CREATE INDEX idx_{tbl}_grp ON {tbl} (grp)"))
-                        .expect("create index");
+                    ));
+                    rt.exec(&format!("CREATE INDEX idx_{tbl}_grp ON {tbl} (grp)"));
                     insert_rows(&rt, tbl, 0..rows);
                 }
 
@@ -2562,17 +2558,14 @@ mod tests {
                 }
                 for tbl in ["multi_a", "multi_b"] {
                     for id in rows..rows + 64 {
-                        rt.execute_query(&format!(
+                        rt.exec(&format!(
                             "INSERT INTO {tbl} (id, grp, val) VALUES ({id}, 99, 'post-{id}')"
-                        ))
-                        .expect("post-cutoff insert");
+                        ));
                     }
-                    rt.execute_query(&format!(
+                    rt.exec(&format!(
                         "UPDATE {tbl} SET grp = 77, val = 'updated' WHERE id >= 10 AND id < 20"
-                    ))
-                    .expect("post-cutoff update");
-                    rt.execute_query(&format!("DELETE FROM {tbl} WHERE id >= 20 AND id < 30"))
-                        .expect("post-cutoff delete");
+                    ));
+                    rt.exec(&format!("DELETE FROM {tbl} WHERE id >= 20 AND id < 30"));
                 }
 
                 super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
@@ -2602,8 +2595,7 @@ mod tests {
                 let rt = open_disk_runtime(&path);
                 for tbl in ["multi_a", "multi_b"] {
                     let cnt = rt
-                        .execute_query(&format!("SELECT COUNT(*) AS c FROM {tbl}"))
-                        .expect("count")
+                        .exec(&format!("SELECT COUNT(*) AS c FROM {tbl}"))
                         .result
                         .records[0]
                         .get("c")
@@ -2616,15 +2608,13 @@ mod tests {
                     );
 
                     let post_rows = rt
-                        .execute_query(&format!("SELECT id FROM {tbl} WHERE grp = 99"))
-                        .expect("secondary index post-cutoff inserts")
+                        .exec(&format!("SELECT id FROM {tbl} WHERE grp = 99"))
                         .result
                         .records;
                     assert_eq!(post_rows.len(), 64, "{tbl} post-cutoff inserts via index");
 
                     let updated_rows = rt
-                        .execute_query(&format!("SELECT id, val FROM {tbl} WHERE grp = 77"))
-                        .expect("secondary index post-cutoff updates")
+                        .exec(&format!("SELECT id, val FROM {tbl} WHERE grp = 77"))
                         .result
                         .records;
                     assert_eq!(
@@ -2634,8 +2624,7 @@ mod tests {
                     );
 
                     let deleted_rows = rt
-                        .execute_query(&format!("SELECT id FROM {tbl} WHERE id >= 20 AND id < 30"))
-                        .expect("deleted check")
+                        .exec(&format!("SELECT id FROM {tbl} WHERE id >= 20 AND id < 30"))
                         .result
                         .records;
                     assert!(deleted_rows.is_empty(), "{tbl} deleted rows resurrected");
@@ -2659,14 +2648,9 @@ mod tests {
 
             {
                 let rt = Arc::new(open_disk_runtime(&path));
-                rt.execute_query(
-                    "CREATE TABLE hot_tbl (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)",
-                )
-                .expect("create hot_tbl");
-                rt.execute_query("CREATE INDEX idx_hot_grp ON hot_tbl (grp)")
-                    .expect("create hot index");
-                rt.execute_query("CREATE TABLE side_tbl (id INTEGER PRIMARY KEY, val INTEGER)")
-                    .expect("create side_tbl");
+                rt.exec("CREATE TABLE hot_tbl (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)");
+                rt.exec("CREATE INDEX idx_hot_grp ON hot_tbl (grp)");
+                rt.exec("CREATE TABLE side_tbl (id INTEGER PRIMARY KEY, val INTEGER)");
 
                 insert_rows(&rt, "hot_tbl", 0..base_rows);
 
@@ -2682,20 +2666,18 @@ mod tests {
                 while !stop_hot.load(Ordering::Acquire) && inserted.len() < 300 {
                     let t0 = Instant::now();
                     rt_hot
-                        .execute_query(&format!(
+                        .exec(&format!(
                             "INSERT INTO hot_tbl (id, grp, val) VALUES ({next_id}, 88, 'live-{next_id}')"
-                        ))
-                        .expect("concurrent hot insert");
+                        ));
                     max_write_ms = max_write_ms.max(t0.elapsed().as_millis() as u64);
                     inserted.push(next_id);
                     next_id += 1;
                     if inserted.len() % 10 == 0 {
                         let target = (inserted.len() as i64) * 3;
                         rt_hot
-                            .execute_query(&format!(
+                            .exec(&format!(
                                 "UPDATE hot_tbl SET grp = 55, val = 'upd-{target}' WHERE id = {target}"
-                            ))
-                            .expect("concurrent hot update");
+                            ));
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -2712,12 +2694,10 @@ mod tests {
                         let mut max_write_ms = 0u64;
                         while !stop_side.load(Ordering::Acquire) && inserted.len() < 300 {
                             let t0 = Instant::now();
-                            rt_side
-                                .execute_query(&format!(
-                                    "INSERT INTO side_tbl (id, val) VALUES ({next_id}, {})",
-                                    next_id * 10
-                                ))
-                                .expect("concurrent side insert");
+                            rt_side.exec(&format!(
+                                "INSERT INTO side_tbl (id, val) VALUES ({next_id}, {})",
+                                next_id * 10
+                            ));
                             max_write_ms = max_write_ms.max(t0.elapsed().as_millis() as u64);
                             inserted.push(next_id);
                             next_id += 1;
@@ -2762,11 +2742,7 @@ mod tests {
             }
             {
                 let rt = open_disk_runtime(&path);
-                let hot_cnt = rt
-                    .execute_query("SELECT COUNT(*) AS c FROM hot_tbl")
-                    .expect("hot count")
-                    .result
-                    .records[0]
+                let hot_cnt = rt.exec("SELECT COUNT(*) AS c FROM hot_tbl").result.records[0]
                     .get("c")
                     .unwrap()
                     .clone();
@@ -2776,26 +2752,20 @@ mod tests {
                 );
 
                 let live_via_idx = rt
-                    .execute_query("SELECT id FROM hot_tbl WHERE grp = 88")
-                    .expect("secondary index scan for live inserts")
+                    .exec("SELECT id FROM hot_tbl WHERE grp = 88")
                     .result
                     .records
                     .len();
                 assert_eq!(live_via_idx, expected_hot_inserts.len());
 
                 let updated_via_idx = rt
-                    .execute_query("SELECT id FROM hot_tbl WHERE grp = 55")
-                    .expect("secondary index scan for live updates")
+                    .exec("SELECT id FROM hot_tbl WHERE grp = 55")
                     .result
                     .records
                     .len();
                 assert_eq!(updated_via_idx, expected_hot_inserts.len() / 10);
 
-                let side_cnt = rt
-                    .execute_query("SELECT COUNT(*) AS c FROM side_tbl")
-                    .expect("side count")
-                    .result
-                    .records[0]
+                let side_cnt = rt.exec("SELECT COUNT(*) AS c FROM side_tbl").result.records[0]
                     .get("c")
                     .unwrap()
                     .clone();
@@ -2821,31 +2791,23 @@ mod tests {
 
             {
                 let rt = open_disk_runtime(&path);
-                rt.execute_query(
-                    "CREATE TABLE mvcc_t (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)",
-                )
-                .expect("create table");
-                rt.execute_query("CREATE INDEX idx_mvcc_grp ON mvcc_t (grp)")
-                    .expect("create index");
+                rt.exec("CREATE TABLE mvcc_t (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)");
+                rt.exec("CREATE INDEX idx_mvcc_grp ON mvcc_t (grp)");
                 insert_rows(&rt, "mvcc_t", 0..base_rows);
                 set_current_connection_id(101);
-                rt.execute_query("BEGIN").expect("begin c1");
-                rt.execute_query(&format!(
+                rt.exec("BEGIN");
+                rt.exec(&format!(
                     "INSERT INTO mvcc_t (id, grp, val) VALUES ({}, 41, 'c1-ins')",
                     base_rows + 1
-                ))
-                .expect("c1 insert");
-                rt.execute_query("UPDATE mvcc_t SET grp = 41, val = 'c1-upd' WHERE id = 1")
-                    .expect("c1 update");
+                ));
+                rt.exec("UPDATE mvcc_t SET grp = 41, val = 'c1-upd' WHERE id = 1");
                 set_current_connection_id(102);
-                rt.execute_query("BEGIN").expect("begin c2");
-                rt.execute_query(&format!(
+                rt.exec("BEGIN");
+                rt.exec(&format!(
                     "INSERT INTO mvcc_t (id, grp, val) VALUES ({}, 42, 'c2-ins')",
                     base_rows + 2
-                ))
-                .expect("c2 insert");
-                rt.execute_query("UPDATE mvcc_t SET grp = 42, val = 'c2-upd' WHERE id = 2")
-                    .expect("c2 update");
+                ));
+                rt.exec("UPDATE mvcc_t SET grp = 42, val = 'c2-upd' WHERE id = 2");
                 clear_current_connection_id();
                 let store = rt.db().store();
                 let prepared = store
@@ -2854,14 +2816,13 @@ mod tests {
                     .expect("expected staged mvcc_t");
                 assert!(prepared.collections.contains_key("mvcc_t"));
                 set_current_connection_id(101);
-                rt.execute_query("COMMIT").expect("commit c1");
+                rt.exec("COMMIT");
                 set_current_connection_id(103);
-                rt.execute_query("BEGIN").expect("begin c3");
-                rt.execute_query(&format!(
+                rt.exec("BEGIN");
+                rt.exec(&format!(
                     "INSERT INTO mvcc_t (id, grp, val) VALUES ({}, 43, 'c3-ins')",
                     base_rows + 3
-                ))
-                .expect("c3 insert");
+                ));
                 clear_current_connection_id();
                 store
                     .persist_checkpoint(
@@ -2873,27 +2834,24 @@ mod tests {
                     )
                     .expect("publish checkpoint");
                 set_current_connection_id(102);
-                rt.execute_query("ROLLBACK").expect("rollback c2");
+                rt.exec("ROLLBACK");
                 set_current_connection_id(103);
-                rt.execute_query("COMMIT").expect("commit c3");
+                rt.exec("COMMIT");
                 clear_current_connection_id();
                 let c1 = rt
-                    .execute_query("SELECT id FROM mvcc_t WHERE grp = 41 ORDER BY id")
-                    .expect("c1 query")
+                    .exec("SELECT id FROM mvcc_t WHERE grp = 41 ORDER BY id")
                     .result
                     .records;
                 assert_eq!(c1.len(), 2, "c1 insert + update must be visible");
 
                 let c2 = rt
-                    .execute_query("SELECT id FROM mvcc_t WHERE grp = 42")
-                    .expect("c2 query")
+                    .exec("SELECT id FROM mvcc_t WHERE grp = 42")
                     .result
                     .records;
                 assert!(c2.is_empty(), "rolled-back c2 must be invisible");
 
                 let c3 = rt
-                    .execute_query("SELECT id FROM mvcc_t WHERE grp = 43")
-                    .expect("c3 query")
+                    .exec("SELECT id FROM mvcc_t WHERE grp = 43")
                     .result
                     .records;
                 assert_eq!(c3.len(), 1, "committed c3 must be visible");
@@ -2906,8 +2864,7 @@ mod tests {
                 let mut by_grp: BTreeMap<i64, usize> = BTreeMap::new();
                 for grp in [41, 42, 43] {
                     let n = rt
-                        .execute_query(&format!("SELECT id FROM mvcc_t WHERE grp = {grp}"))
-                        .expect("reopened grp query")
+                        .exec(&format!("SELECT id FROM mvcc_t WHERE grp = {grp}"))
                         .result
                         .records
                         .len();
@@ -2917,11 +2874,7 @@ mod tests {
                 assert_eq!(by_grp[&42], 0, "c2 rolled back");
                 assert_eq!(by_grp[&43], 1, "c3 durable");
 
-                let total = rt
-                    .execute_query("SELECT COUNT(*) AS c FROM mvcc_t")
-                    .expect("total count")
-                    .result
-                    .records[0]
+                let total = rt.exec("SELECT COUNT(*) AS c FROM mvcc_t").result.records[0]
                     .get("c")
                     .unwrap()
                     .clone();
@@ -3035,12 +2988,8 @@ mod tests {
 
             {
                 let rt = open_disk_runtime(&path);
-                rt.execute_query(
-                    "CREATE TABLE accounts (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)",
-                )
-                .expect("create table");
-                rt.execute_query("CREATE INDEX idx_accounts_grp ON accounts (grp)")
-                    .expect("create secondary index");
+                rt.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)");
+                rt.exec("CREATE INDEX idx_accounts_grp ON accounts (grp)");
                 insert_rows(&rt, "accounts", 0..initial_rows);
 
                 let rt_hook = rt.clone();
@@ -3056,22 +3005,18 @@ mod tests {
                                 initial_rows..initial_rows + pass0_rows,
                             );
                             rt_hook
-                                .execute_query(
+                                .exec(
                                     "UPDATE accounts SET grp = 77, val = 'p0' WHERE id >= 10 AND id < 20",
-                                )
-                                .expect("pass0 update");
-                            rt_hook
-                                .execute_query("DELETE FROM accounts WHERE id >= 20 AND id < 30")
-                                .expect("pass0 delete");
+                                );
+                            rt_hook.exec("DELETE FROM accounts WHERE id >= 20 AND id < 30");
                         }
                         1 => {
                             let start = initial_rows + pass0_rows;
                             insert_rows(&rt_hook, "accounts", start..start + pass1_rows);
                             rt_hook
-                                .execute_query(
+                                .exec(
                                     "UPDATE accounts SET grp = 88, val = 'p1' WHERE id >= 30 AND id < 40",
-                                )
-                                .expect("pass1 update");
+                                );
                         }
                         2 => {
                             let start = initial_rows + pass0_rows + pass1_rows;
@@ -3125,31 +3070,22 @@ mod tests {
             }
             let reopened = open_disk_runtime(&path);
             let expected_count = total_inserted - 10;
-            let cnt = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts")
-                .expect("count after reopen");
+            let cnt = reopened.exec("SELECT COUNT(*) AS c FROM accounts");
             assert_eq!(
                 cnt.result.records[0].get("c"),
                 Some(&Value::Integer(expected_count))
             );
-            let p0 = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts WHERE grp = 77")
-                .expect("grp=77 index query");
+            let p0 = reopened.exec("SELECT COUNT(*) AS c FROM accounts WHERE grp = 77");
             assert_eq!(p0.result.records[0].get("c"), Some(&Value::Integer(10)));
-            let p1 = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts WHERE grp = 88")
-                .expect("grp=88 index query");
+            let p1 = reopened.exec("SELECT COUNT(*) AS c FROM accounts WHERE grp = 88");
             assert_eq!(p1.result.records[0].get("c"), Some(&Value::Integer(10)));
-            let deleted = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts WHERE id >= 20 AND id < 30")
-                .expect("deleted range");
+            let deleted =
+                reopened.exec("SELECT COUNT(*) AS c FROM accounts WHERE id >= 20 AND id < 30");
             assert_eq!(deleted.result.records[0].get("c"), Some(&Value::Integer(0)));
-            let tail = reopened
-                .execute_query(&format!(
-                    "SELECT id, val FROM accounts WHERE id = {}",
-                    total_inserted - 1
-                ))
-                .expect("tail row");
+            let tail = reopened.exec(&format!(
+                "SELECT id, val FROM accounts WHERE id = {}",
+                total_inserted - 1
+            ));
             assert_eq!(tail.result.records.len(), 1);
             assert_eq!(
                 tail.result.records[0].get("val"),
@@ -3172,10 +3108,9 @@ mod tests {
 
             {
                 let rt = open_disk_runtime(&path);
-                rt.execute_query(
+                rt.exec(
                     "CREATE TABLE overflow_tbl (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)",
-                )
-                .expect("create table");
+                );
                 insert_rows(&rt, "overflow_tbl", 0..initial_rows);
 
                 let rt_hook = rt.clone();
@@ -3207,9 +3142,7 @@ mod tests {
                 rt.checkpoint().expect("fallback authoritative checkpoint");
             }
             let reopened = open_disk_runtime(&path);
-            let cnt = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM overflow_tbl")
-                .expect("count after fallback checkpoint");
+            let cnt = reopened.exec("SELECT COUNT(*) AS c FROM overflow_tbl");
             assert_eq!(
                 cnt.result.records[0].get("c"),
                 Some(&Value::Integer(initial_rows + burst_rows))

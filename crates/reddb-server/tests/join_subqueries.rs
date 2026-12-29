@@ -2,7 +2,7 @@ use reddb_server::runtime::query_request::{
     ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
 use reddb_server::storage::query::UnifiedRecord;
-use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime};
+use reddb_server::{RedDBError, RedDBRuntime};
 use reddb_types::Value;
 
 const SETUP: &[&str] = &[
@@ -24,7 +24,7 @@ const JOINED: &str = "emp e JOIN ev v ON e.id = v.eid";
 const ALL: &[&str] = &["ana 2011", "ana 2016", "bia 2017", "caio 2011"];
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in SETUP {
         rows(&runtime, sql);
     }

@@ -1,5 +1,5 @@
 use reddb::runtime::RuntimeQueryResult;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -76,7 +76,7 @@ fn message(res: &RuntimeQueryResult) -> String {
 }
 
 fn fresh() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open in-memory RedDB")
+    RedDBRuntime::in_memory().expect("open in-memory RedDB")
 }
 
 fn assert_guide_quotes(text: &str) {

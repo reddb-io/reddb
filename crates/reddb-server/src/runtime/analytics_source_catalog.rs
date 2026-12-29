@@ -397,10 +397,7 @@ mod tests {
     #[test]
     fn b184_unclosed_comments_cannot_register_a_catalog_entry() {
         let rt = crate::RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(
-            "CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)",
-        )
-        .unwrap();
+        rt.exec("CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)");
         for prefix in ["/*", "/* outer /* inner */ "] {
             let err = rt.execute_query(&format!("{prefix}{CREATE}")).unwrap_err();
             assert!(
@@ -410,7 +407,7 @@ mod tests {
         }
         assert!(parse_create_statement("-- note").unwrap().is_none());
         assert!(list(&rt.db().store()).is_empty());
-        rt.execute_query(CREATE).unwrap();
+        rt.exec(CREATE);
     }
 
     #[test]
@@ -454,27 +451,22 @@ mod tests {
         let registry;
         {
             let rt = open();
-            rt.execute_query(
+            rt.exec(
                 "CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)",
-            )
-            .unwrap();
-            rt.execute_query(
+            );
+            rt.exec(
                 "INSERT INTO visits (id, ts, visit_kind, actor_id) VALUES (1, 20, 'open', 'a')",
-            )
-            .unwrap();
-            let duplicate = rt.execute_query(
+            );
+            let duplicate = rt.exec(
                 "INSERT INTO visits (id, ts, visit_kind, actor_id) VALUES (1, 30, 'close', 'b') \
                  ON CONFLICT (id) DO NOTHING",
-            ).unwrap();
+            );
             assert_eq!(duplicate.affected_rows, 0);
-            rt.execute_query(CREATE).unwrap();
+            rt.exec(CREATE);
             registry = rt.db().store().get_config(REGISTRY_KEY).unwrap();
             assert!(matches!(&registry, Value::Text(raw) if raw.contains("\"clicks\"")));
-            rt.execute_query("CREATE RANKING recent ON visits (ts DESC) TOP 10")
-                .unwrap();
-            let live = rt
-                .execute_query("SELECT name FROM ReD.analytics.sources")
-                .unwrap();
+            rt.exec("CREATE RANKING recent ON visits (ts DESC) TOP 10");
+            let live = rt.exec("SELECT name FROM ReD.analytics.sources");
             assert_eq!(live.result.records.len(), 1);
             assert_eq!(
                 live.result.records[0].get("name"),
@@ -493,7 +485,7 @@ mod tests {
             ),
             ("sHoW RaNkInGs;", "name", "recent"),
         ] {
-            let result = rt.execute_query(sql).unwrap();
+            let result = rt.exec(sql);
             assert_eq!(result.result.records.len(), 1, "{sql}");
             assert_eq!(
                 result.result.records[0].get(column),
@@ -510,7 +502,7 @@ mod tests {
             "SELECT name FROM red.analytics.sources",
             "SELECT name FROM ReD.analytics.sources",
         ] {
-            let rows = rt.execute_query(sql).unwrap().result.records;
+            let rows = rt.exec(sql).result.records;
             let mut names: Vec<_> = rows
                 .iter()
                 .map(|row| match row.get("name") {
@@ -530,10 +522,9 @@ mod tests {
         let open = || crate::RedDBRuntime::with_options(options.clone()).unwrap();
         {
             let rt = open();
-            rt.execute_query("CREATE TABLE visits (ts INT, visit_kind TEXT, actor_id TEXT)")
-                .unwrap();
+            rt.exec("CREATE TABLE visits (ts INT, visit_kind TEXT, actor_id TEXT)");
             assert_sources(&rt, &[]);
-            rt.execute_query(CREATE).unwrap();
+            rt.exec(CREATE);
             assert_sources(&rt, &["clicks"]);
             rt.checkpoint().unwrap();
         }
@@ -542,8 +533,7 @@ mod tests {
             assert_sources(&rt, &["clicks"]);
             let err = rt.execute_query(CREATE).unwrap_err();
             assert!(err.to_string().contains("already exists"), "{err}");
-            rt.execute_query(&CREATE.replace("clicks", "views"))
-                .unwrap();
+            rt.exec(&CREATE.replace("clicks", "views"));
             assert_sources(&rt, &["clicks", "views"]);
             rt.checkpoint().unwrap();
         }
@@ -601,18 +591,16 @@ mod tests {
         {
             let rt = crate::RedDBRuntime::with_options(options.clone()).unwrap();
             for table in ["visits", "orders"] {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "CREATE TABLE {table} (ts INT, visit_kind TEXT, actor_id TEXT)"
-                ))
-                .unwrap();
+                ));
             }
-            rt.execute_query(CREATE).unwrap();
-            rt.execute_query(
+            rt.exec(CREATE);
+            rt.exec(
                 &CREATE
                     .replace("clicks", "purchases")
                     .replace("visits", "orders"),
-            )
-            .unwrap();
+            );
             assert_sources(&rt, &["clicks", "purchases"]);
             check(&rt);
             rt.checkpoint().unwrap();

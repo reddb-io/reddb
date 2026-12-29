@@ -258,9 +258,7 @@ fn no_statement_leaves_a_secret_in_plain_text() {
                 }
             }
         }
-        runtime
-            .execute_query("INSERT INTO control (id, v) VALUES (1, 'zqcontroltext')")
-            .expect("control row");
+        runtime.exec("INSERT INTO control (id, v) VALUES (1, 'zqcontroltext')");
         let mut control = Vec::new();
         files_with(dir.path(), "zqcontroltext", &mut control);
         assert!(!control.is_empty(), "the search misses a text column");
@@ -484,9 +482,7 @@ fn bulk_text_for_a_protected_column_is_never_stored_as_text() {
                 if column == "pw" && (result.is_ok() || stored != 0) {
                     wrong.push(format!("{label}: answered {result:?}, stored {stored}"));
                 }
-                runtime
-                    .execute_query(&format!("DELETE FROM {table}"))
-                    .expect("delete");
+                runtime.exec(&format!("DELETE FROM {table}"));
                 needles.push((label, text));
             }
         }
@@ -526,11 +522,9 @@ fn storage_refuses_a_password_that_is_not_hashed() {
         };
         for table in ["keyed", "plain"] {
             let key = if table == "keyed" { "PRIMARY KEY" } else { "" };
-            runtime
-                .execute_query(&format!(
-                    "CREATE TABLE {table} (id INTEGER {key}, n INTEGER, pw PASSWORD)"
-                ))
-                .expect("table");
+            runtime.exec(&format!(
+                "CREATE TABLE {table} (id INTEGER {key}, n INTEGER, pw PASSWORD)"
+            ));
             let columns = || Arc::new(["id", "n", "pw"].map(String::from).to_vec());
             let values = |rows: i64| {
                 (0..rows)
@@ -576,11 +570,9 @@ fn storage_refuses_a_password_that_is_not_hashed() {
                 }
             }
             assert_eq!(matches(&runtime, table, "id >= 0"), 0, "{table}");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO {table} (id, n, pw) VALUES (1, 1, PASSWORD('right'))"
-                ))
-                .expect("row");
+            runtime.exec(&format!(
+                "INSERT INTO {table} (id, n, pw) VALUES (1, 1, PASSWORD('right'))"
+            ));
             let error = runtime
                 .execute_query_with_params(
                     &format!("UPDATE {table} SET pw = $1 WHERE id = 1"),
@@ -603,11 +595,9 @@ fn a_row_from_an_older_version_can_still_be_updated() {
     let (runtime, _key) = open(dir.path(), true);
     for table in ["keyed", "plain"] {
         let key = if table == "keyed" { "PRIMARY KEY" } else { "" };
-        runtime
-            .execute_query(&format!(
-                "CREATE TABLE {table} (id INTEGER {key}, n INTEGER, pw PASSWORD)"
-            ))
-            .expect("table");
+        runtime.exec(&format!(
+            "CREATE TABLE {table} (id INTEGER {key}, n INTEGER, pw PASSWORD)"
+        ));
         with_plaintext_allowed(|| {
             runtime.create_rows_batch(typed_rows(table, 1, 2, "@@plain@@old password"))
         })

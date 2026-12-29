@@ -20,7 +20,7 @@ fn seed(rt: &RedDBRuntime, ddl: &str, collection: &str) {
 
 #[test]
 fn columnar_hypertable_seals_through_columnar_arm_and_reads_back() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
     seed(
         &rt,
         "CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'",
@@ -42,7 +42,7 @@ fn columnar_hypertable_seals_through_columnar_arm_and_reads_back() {
 
 #[test]
 fn non_columnar_hypertable_seals_row_oriented() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
     seed(
         &rt,
         "CREATE HYPERTABLE mem TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR",
@@ -68,7 +68,7 @@ fn non_columnar_hypertable_seals_row_oriented() {
 
 #[test]
 fn automatic_columnar_skips_tiny_chunks_until_they_cross_the_floor() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
     rt.execute_query("CREATE HYPERTABLE tiny TIME_COLUMN ts CHUNK_INTERVAL '1h'")
         .expect("create hypertable");
 

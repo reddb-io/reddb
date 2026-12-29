@@ -188,12 +188,8 @@ fn select_star_shows_no_name_that_the_join_added() {
 #[test]
 fn a_third_relation_keeps_the_values_of_the_first_two() {
     let runtime = people();
-    runtime
-        .execute_query("CREATE DOCUMENT _loose")
-        .expect("create");
-    runtime
-        .execute_query("INSERT INTO _loose DOCUMENT VALUES ({\"n\": 1, \"email\": \"own\"})")
-        .expect("insert");
+    runtime.exec("CREATE DOCUMENT _loose");
+    runtime.exec("INSERT INTO _loose DOCUMENT VALUES ({\"n\": 1, \"email\": \"own\"})");
     for (first, name) in [
         ("(SELECT n, email FROM has WHERE n = 1) o", "o"),
         ("(SELECT * FROM loose WHERE n = 1) AS o", "o"),

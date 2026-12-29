@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 const EDGE: i64 = 1 << 53;
@@ -74,7 +74,7 @@ fn numbers(records: &[reddb_server::storage::query::UnifiedRecord]) -> Vec<i64> 
 }
 
 fn runtime(numbers: &[i64]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     change(&runtime, "CREATE TABLE n (id INT, big BIGINT, same BIGINT)");
     change(&runtime, "CREATE DOCUMENT docs");
     for (id, n) in numbers.iter().enumerate() {
@@ -210,7 +210,7 @@ fn join_having_and_order_by_calculate_exactly() {
 
 #[test]
 fn a_condition_that_overflows_is_refused_and_changes_nothing() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE n (id INT, big BIGINT, small BIGINT)",
         "INSERT INTO n (id, big, small) VALUES (1, 9223372036854775807, -9223372036854775807)",
@@ -241,7 +241,7 @@ fn a_condition_that_overflows_is_refused_and_changes_nothing() {
 
 #[test]
 fn unsigned_numbers_are_compared_exactly_too() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE u (id INT, n UNSIGNED)",
         "INSERT INTO u (id, n) VALUES (1, 9007199254740992), (2, 9007199254740993)",

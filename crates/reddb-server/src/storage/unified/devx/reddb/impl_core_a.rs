@@ -1997,9 +1997,7 @@ mod serverless_readiness_tests {
             .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
             .expect("serverless profile");
         let runtime = Arc::new(crate::RedDBRuntime::with_options(options).expect("runtime"));
-        runtime
-            .execute_query("CREATE TABLE readiness_probe (value INT)")
-            .expect("collection");
+        runtime.exec("CREATE TABLE readiness_probe (value INT)");
         runtime.checkpoint().expect("published native state");
         let expected = runtime
             .db()
@@ -2105,9 +2103,7 @@ mod b73_embedded_atomicity_tests {
     use reddb_types::Value;
 
     fn query_count(rt: &crate::RedDBRuntime, table: &str) -> i64 {
-        let res = rt
-            .execute_query(&format!("SELECT COUNT(*) AS n FROM {table}"))
-            .expect("count query");
+        let res = rt.exec(&format!("SELECT COUNT(*) AS n FROM {table}"));
         match res.result.records[0].get("n") {
             Some(Value::Integer(n)) => *n,
             other => panic!("unexpected count value: {other:?}"),
@@ -2115,9 +2111,7 @@ mod b73_embedded_atomicity_tests {
     }
 
     fn verify_baseline_rows(rt: &crate::RedDBRuntime, table: &str, baseline: i64) {
-        let res = rt
-            .execute_query(&format!("SELECT id, val FROM {table} ORDER BY id"))
-            .expect("baseline rows query");
+        let res = rt.exec(&format!("SELECT id, val FROM {table} ORDER BY id"));
         assert_eq!(res.result.records.len(), baseline as usize);
         for (idx, row) in res.result.records.iter().enumerate() {
             let expected_id = (idx as i64) + 1;
@@ -2155,11 +2149,9 @@ mod b73_embedded_atomicity_tests {
                 .with_durability_mode(DurabilityMode::WalDurableGrouped),
         )
         .expect("open embedded runtime");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, payload TEXT)")
-            .expect("create table");
-        rt.execute_query("BEGIN").expect("begin seed1");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec("CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, payload TEXT)");
+        rt.exec("BEGIN");
         for id in 1..=25_i64 {
             rt.execute_query_with_params(
                 "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
@@ -2172,9 +2164,9 @@ mod b73_embedded_atomicity_tests {
             )
             .expect("insert seed1");
         }
-        rt.execute_query("COMMIT").expect("commit seed1");
+        rt.exec("COMMIT");
         rt.checkpoint().expect("checkpoint seed1");
-        rt.execute_query("BEGIN").expect("begin seed2");
+        rt.exec("BEGIN");
         for id in 26..=50_i64 {
             rt.execute_query_with_params(
                 "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
@@ -2187,7 +2179,7 @@ mod b73_embedded_atomicity_tests {
             )
             .expect("insert seed2");
         }
-        rt.execute_query("COMMIT").expect("commit seed2");
+        rt.exec("COMMIT");
 
         let baseline = 50_i64;
         let before_artifact = EmbeddedRdbArtifact::open(&path).expect("open before");
@@ -2195,7 +2187,7 @@ mod b73_embedded_atomicity_tests {
             .expect("read wal before")
             .len();
         let before = std::fs::read(&path).expect("read before image");
-        rt.execute_query("BEGIN").expect("begin txn");
+        rt.exec("BEGIN");
         for i in 1..=100_i64 {
             let id = baseline + i;
             rt.execute_query_with_params(
@@ -2209,7 +2201,7 @@ mod b73_embedded_atomicity_tests {
             )
             .expect("insert txn row");
         }
-        rt.execute_query("COMMIT").expect("commit txn");
+        rt.exec("COMMIT");
 
         let after_artifact = EmbeddedRdbArtifact::open(&path).expect("open after");
         let after_wal_frames = EmbeddedRdbArtifact::read_wal_payloads(&after_artifact)
@@ -2298,13 +2290,9 @@ mod b73_embedded_atomicity_tests {
                     .with_durability_mode(DurabilityMode::Strict),
             )
             .expect("open strict runtime");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = true")
-                .expect("enable result cache");
-            rt.execute_query(
-                "CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, payload TEXT)",
-            )
-            .expect("create table");
-            rt.execute_query("BEGIN").expect("begin seed");
+            rt.exec("SET CONFIG runtime.result_cache.enabled = true");
+            rt.exec("CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, payload TEXT)");
+            rt.exec("BEGIN");
             for id in 1..=10_i64 {
                 rt.execute_query_with_params(
                     "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
@@ -2317,7 +2305,7 @@ mod b73_embedded_atomicity_tests {
                 )
                 .expect("seed row");
             }
-            rt.execute_query("COMMIT").expect("commit seed");
+            rt.exec("COMMIT");
             assert_eq!(query_count(&rt, "items"), 10);
             rt.checkpoint().expect("checkpoint seed");
 
@@ -2327,7 +2315,7 @@ mod b73_embedded_atomicity_tests {
             .expect("wal before")
             .len();
             let before = std::fs::read(&path).expect("read before");
-            rt.execute_query("BEGIN").expect("begin strict txn");
+            rt.exec("BEGIN");
             for id in 11..=70_i64 {
                 rt.execute_query_with_params(
                     "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
@@ -2340,7 +2328,7 @@ mod b73_embedded_atomicity_tests {
                 )
                 .expect("insert strict row");
             }
-            rt.execute_query("COMMIT").expect("commit strict txn");
+            rt.exec("COMMIT");
 
             let after_frames = EmbeddedRdbArtifact::read_wal_payloads(
                 &EmbeddedRdbArtifact::open(&path).expect("open after"),
@@ -2392,11 +2380,9 @@ mod b73_embedded_atomicity_tests {
                     .with_durability_mode(DurabilityMode::Async),
             )
             .expect("open async runtime");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
-            rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, val INT, payload TEXT)")
-                .expect("create table");
-            rt.execute_query("BEGIN").expect("begin seed");
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            rt.exec("CREATE TABLE items (id INT PRIMARY KEY, val INT, payload TEXT)");
+            rt.exec("BEGIN");
             for id in 1..=10_i64 {
                 rt.execute_query_with_params(
                     "INSERT INTO items (id, val, payload) VALUES ($1, $2, $3)",
@@ -2408,12 +2394,12 @@ mod b73_embedded_atomicity_tests {
                 )
                 .expect("insert seed");
             }
-            rt.execute_query("COMMIT").expect("commit seed");
+            rt.exec("COMMIT");
             rt.checkpoint().expect("checkpoint seed");
 
             let before = std::fs::read(&path).expect("read before async");
             for tx in 0..2_i64 {
-                rt.execute_query("BEGIN").expect("begin async tx");
+                rt.exec("BEGIN");
                 for i in 1..=30_i64 {
                     let id = 10 + tx * 30 + i;
                     rt.execute_query_with_params(
@@ -2426,7 +2412,7 @@ mod b73_embedded_atomicity_tests {
                     )
                     .expect("insert async row");
                 }
-                rt.execute_query("COMMIT").expect("commit async tx");
+                rt.exec("COMMIT");
             }
             rt.db()
                 .store()
@@ -2484,10 +2470,8 @@ mod b73_embedded_atomicity_tests {
                 .with_durability_mode(DurabilityMode::WalDurableGrouped),
         )
         .expect("open runtime");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, val INT, payload TEXT)")
-            .expect("create table");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec("CREATE TABLE items (id INT PRIMARY KEY, val INT, payload TEXT)");
         rt.checkpoint().expect("initial checkpoint");
         let mut next_id = 1_i64;
         let filler_payload = "W".repeat(900);
@@ -2528,7 +2512,7 @@ mod b73_embedded_atomicity_tests {
             wal_end - tail_start
         );
         let before = std::fs::read(&path).expect("read before wrap");
-        rt.execute_query("BEGIN").expect("begin wrapped txn");
+        rt.exec("BEGIN");
         for i in 0..100_i64 {
             let id = baseline + 1 + i;
             rt.execute_query_with_params(
@@ -2541,7 +2525,7 @@ mod b73_embedded_atomicity_tests {
             )
             .expect("insert wrapped row");
         }
-        rt.execute_query("COMMIT").expect("commit wrapped txn");
+        rt.exec("COMMIT");
 
         let after_open = EmbeddedRdbArtifact::open(&path).expect("open after wrap");
         let after_boundary = after_open.manifest.wal_recovery_boundary as usize;
@@ -2627,12 +2611,10 @@ mod b73_embedded_atomicity_tests {
                         .with_durability_mode(mode),
                 )
                 .expect("open runtime");
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable result cache");
-                rt.execute_query("CREATE TABLE blobs (id INT PRIMARY KEY, body TEXT)")
-                    .expect("create table");
+                rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+                rt.exec("CREATE TABLE blobs (id INT PRIMARY KEY, body TEXT)");
                 rt.checkpoint().expect("checkpoint empty table");
-                rt.execute_query("BEGIN").expect("begin oversized txn");
+                rt.exec("BEGIN");
                 for id in 1..=120_i64 {
                     let mut state = (id as u64)
                         .wrapping_mul(6364136223846793005)
@@ -2651,8 +2633,8 @@ mod b73_embedded_atomicity_tests {
                     )
                     .expect("insert oversized row");
                 }
-                rt.execute_query("COMMIT").expect("commit oversized txn");
-                rt.execute_query("BEGIN").expect("begin followup txn");
+                rt.exec("COMMIT");
+                rt.exec("BEGIN");
                 for id in 121..=140_i64 {
                     rt.execute_query_with_params(
                         "INSERT INTO blobs (id, body) VALUES ($1, $2)",
@@ -2663,7 +2645,7 @@ mod b73_embedded_atomicity_tests {
                     )
                     .expect("insert followup row");
                 }
-                rt.execute_query("COMMIT").expect("commit followup txn");
+                rt.exec("COMMIT");
             }
 
             let open = EmbeddedRdbArtifact::open(&path).expect("open after oversized");
@@ -2691,12 +2673,9 @@ mod b73_embedded_atomicity_tests {
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
             )
             .expect("open runtime");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
-            rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, val INT)")
-                .expect("create table");
-            rt.execute_query("INSERT INTO items (id, val) VALUES (1, 10)")
-                .expect("seed row");
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            rt.exec("CREATE TABLE items (id INT PRIMARY KEY, val INT)");
+            rt.exec("INSERT INTO items (id, val) VALUES (1, 10)");
             rt.checkpoint().expect("checkpoint seed");
             rt.db().store().format_version()
         };
@@ -2732,12 +2711,10 @@ mod b73_embedded_atomicity_tests {
             )
             .expect("reopen with legacy frames");
             assert_eq!(query_count(&rt, "items"), 3);
-            rt.execute_query("BEGIN").expect("begin mixed txn");
-            rt.execute_query("INSERT INTO items (id, val) VALUES (4, 40)")
-                .expect("insert 4");
-            rt.execute_query("INSERT INTO items (id, val) VALUES (5, 50)")
-                .expect("insert 5");
-            rt.execute_query("COMMIT").expect("commit mixed txn");
+            rt.exec("BEGIN");
+            rt.exec("INSERT INTO items (id, val) VALUES (4, 40)");
+            rt.exec("INSERT INTO items (id, val) VALUES (5, 50)");
+            rt.exec("COMMIT");
         }
         let rt = crate::RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
@@ -2757,10 +2734,8 @@ mod b73_embedded_atomicity_tests {
                 .with_durability_mode(DurabilityMode::WalDurableGrouped),
         )
         .expect("open runtime");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, grp INT, val INT, body TEXT)")
-            .expect("create table");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec("CREATE TABLE accounts (id INT PRIMARY KEY, grp INT, val INT, body TEXT)");
         let mut seed_sql = String::from("INSERT INTO accounts (id, grp, val, body) VALUES ");
         for id in 1..=6_000_i64 {
             if id > 1 {
@@ -2774,12 +2749,12 @@ mod b73_embedded_atomicity_tests {
                 id * 3
             );
         }
-        rt.execute_query(&seed_sql).expect("seed 6000 rows");
+        rt.exec(&seed_sql);
         rt.checkpoint().expect("checkpoint baseline");
 
         let overflows_before = rt.db().store().embedded_wal_overflow_checkpoint_count();
         for batch in 0..200_i64 {
-            rt.execute_query("BEGIN").expect("begin batch");
+            rt.exec("BEGIN");
             for slot in 0..100_i64 {
                 let id = 6_001 + batch * 100 + slot;
                 rt.execute_query_with_params(
@@ -2795,7 +2770,7 @@ mod b73_embedded_atomicity_tests {
                 )
                 .expect("insert row");
             }
-            rt.execute_query("COMMIT").expect("commit batch");
+            rt.exec("COMMIT");
         }
         let overflows = rt
             .db()
@@ -2815,7 +2790,7 @@ mod b73_embedded_atomicity_tests {
             open_after_200.manifest.wal_region_bytes
         );
         let before = std::fs::read(&path).expect("read before 201st txn");
-        rt.execute_query("BEGIN").expect("begin 201st txn");
+        rt.exec("BEGIN");
         for slot in 0..100_i64 {
             let id = 26_001 + slot;
             rt.execute_query_with_params(
@@ -2829,7 +2804,7 @@ mod b73_embedded_atomicity_tests {
             )
             .expect("insert 201st row");
         }
-        rt.execute_query("COMMIT").expect("commit 201st txn");
+        rt.exec("COMMIT");
         let after = std::fs::read(&path).expect("read after 201st txn");
         drop(rt);
 
@@ -2884,15 +2859,13 @@ mod b73_embedded_atomicity_tests {
                 .with_durability_mode(DurabilityMode::Strict),
         )
         .expect("open strict runtime");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, body TEXT)")
-            .expect("create table");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec("CREATE TABLE items (id INT PRIMARY KEY, body TEXT)");
         rt.checkpoint().expect("checkpoint empty");
 
         let overflows_before = rt.db().store().embedded_wal_overflow_checkpoint_count();
         for batch in 0..40_i64 {
-            rt.execute_query("BEGIN").expect("begin strict batch");
+            rt.exec("BEGIN");
             for slot in 0..100_i64 {
                 let id = 1 + batch * 100 + slot;
                 rt.execute_query_with_params(
@@ -2906,7 +2879,7 @@ mod b73_embedded_atomicity_tests {
                 )
                 .expect("insert strict row");
             }
-            rt.execute_query("COMMIT").expect("commit strict batch");
+            rt.exec("COMMIT");
         }
         let overflows = rt
             .db()
@@ -2939,16 +2912,12 @@ mod b73_embedded_atomicity_tests {
                 reddb_file::STORE_VERSION_CURRENT,
                 "brand-new embedded single-file database must open at STORE_VERSION_CURRENT before any checkpoint"
             );
-            rt.execute_query("CREATE TIMESERIES ticks")
-                .expect("create timeseries");
-            rt.execute_query(
+            rt.exec("CREATE TIMESERIES ticks");
+            rt.exec(
                 "INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('cpu', 1.0, 1700000000000000000, 'a', 40)",
-            )
-            .expect("insert extra timeseries fields before any checkpoint");
+            );
 
-            let live = rt
-                .execute_query("SELECT metric, value, region, units FROM ticks")
-                .expect("select live");
+            let live = rt.exec("SELECT metric, value, region, units FROM ticks");
             assert_eq!(live.result.records.len(), 1);
             assert_eq!(
                 live.result.records[0].get("region"),
@@ -2975,9 +2944,7 @@ mod b73_embedded_atomicity_tests {
             reopened.db().store().format_version(),
             reddb_file::STORE_VERSION_CURRENT
         );
-        let rows = reopened
-            .execute_query("SELECT metric, value, region, units FROM ticks")
-            .expect("select after abrupt reopen");
+        let rows = reopened.exec("SELECT metric, value, region, units FROM ticks");
         assert_eq!(rows.result.records.len(), 1);
         assert_eq!(
             rows.result.records[0].get("metric"),
@@ -3007,12 +2974,10 @@ mod b73_embedded_atomicity_tests {
             rt.db().store().format_version(),
             reddb_file::STORE_VERSION_CURRENT
         );
-        rt.execute_query("CREATE TIMESERIES ticks")
-            .expect("create timeseries");
-        rt.execute_query(
+        rt.exec("CREATE TIMESERIES ticks");
+        rt.exec(
             "INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('mem', 2.5, 1700000000000000001, 'eu', 80)",
-        )
-        .expect("insert extra fields on fresh non-paged primary");
+        );
 
         rt.db().mark_embedded_snapshot_clean_for_close();
         drop(rt);
@@ -3022,9 +2987,7 @@ mod b73_embedded_atomicity_tests {
             reopened.db().store().format_version(),
             reddb_file::STORE_VERSION_CURRENT
         );
-        let rows = reopened
-            .execute_query("SELECT region, units FROM ticks")
-            .expect("select after reopen");
+        let rows = reopened.exec("SELECT region, units FROM ticks");
         assert_eq!(rows.result.records.len(), 1);
         assert_eq!(
             rows.result.records[0].get("region"),
@@ -3078,21 +3041,16 @@ mod b73_embedded_atomicity_tests {
 
     #[test]
     fn b88d_in_memory_opens_v14_and_accepts_timeseries_extra_fields() {
-        let rt = crate::RedDBRuntime::with_options(RedDBOptions::memory_only())
-            .expect("open memory_only");
+        let rt = crate::RedDBRuntime::memory_only().expect("open memory_only");
         assert_eq!(
             rt.db().store().format_version(),
             reddb_file::STORE_VERSION_CURRENT
         );
-        rt.execute_query("CREATE TIMESERIES ticks")
-            .expect("create timeseries");
-        rt.execute_query(
+        rt.exec("CREATE TIMESERIES ticks");
+        rt.exec(
             "INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('io', 3.0, 1700000000000000002, 'us', 12)",
-        )
-        .expect("insert extra fields in memory_only");
-        let rows = rt
-            .execute_query("SELECT region, units FROM ticks")
-            .expect("select in memory_only");
+        );
+        let rows = rt.exec("SELECT region, units FROM ticks");
         assert_eq!(rows.result.records.len(), 1);
         assert_eq!(
             rows.result.records[0].get("region"),

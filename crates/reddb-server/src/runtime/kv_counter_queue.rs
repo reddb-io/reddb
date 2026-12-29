@@ -35,7 +35,7 @@ mod tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("open");
-        runtime.execute_query("CREATE KV counts").expect("catalog");
+        runtime.exec("CREATE KV counts");
         let base = runtime.primary_logical_head_lsn();
         let row = runtime.inner.rmw_locks.lock_for("counts", "hot");
         let gate = row.lock();
@@ -102,7 +102,7 @@ mod tests {
                 None => crate::RedDBOptions::in_memory(),
             };
             let runtime = RedDBRuntime::with_options(options).expect("open");
-            runtime.execute_query("CREATE KV counts").expect("catalog");
+            runtime.exec("CREATE KV counts");
             let ops = KvAtomicOps::new(&runtime);
             for round in 1..=2 {
                 for (key, command, expected) in commands {
@@ -118,7 +118,7 @@ mod tests {
                         .expect("known key");
                     }
                     execution_context::set_current_connection_id(6861);
-                    runtime.execute_query("BEGIN").expect("idle transaction");
+                    runtime.exec("BEGIN");
                     execution_context::set_current_connection_id(6862);
                     let lock = runtime.inner.rmw_locks.lock_for("counts", key);
                     let gate = lock.lock();
@@ -141,7 +141,7 @@ mod tests {
                     drop(gate);
                     waiter.join().expect("thread").expect(command);
                     execution_context::set_current_connection_id(6861);
-                    runtime.execute_query("COMMIT").expect("end");
+                    runtime.exec("COMMIT");
                     let expected = expected(stored);
                     assert_eq!(
                         ops.get(CollectionModel::KV, "counts", key).expect("read"),
@@ -149,8 +149,7 @@ mod tests {
                         "{command}, round {round}"
                     );
                     let rows = runtime
-                        .execute_query(&format!("SELECT key FROM counts WHERE key = '{key}'"))
-                        .expect("rows")
+                        .exec(&format!("SELECT key FROM counts WHERE key = '{key}'"))
                         .result
                         .records
                         .len();
@@ -170,9 +169,9 @@ mod tests {
         let options = crate::RedDBOptions::persistent(dir.path().join("group.rdb"))
             .with_bounded_disk_residency(false);
         let runtime = RedDBRuntime::with_options(options).expect("open");
-        runtime.execute_query("CREATE KV rate").expect("catalog");
+        runtime.exec("CREATE KV rate");
         execution_context::set_current_connection_id(6864);
-        runtime.execute_query("BEGIN").expect("idle transaction");
+        runtime.exec("BEGIN");
         let lock = runtime.inner.rmw_locks.lock_for("rate", "token");
         let gate = lock.lock();
         let writers: Vec<_> = (0..8)
@@ -255,9 +254,7 @@ mod tests {
             .with_bounded_disk_residency(false);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
         assert!(runtime.db().store().config().embedded_wal_path.is_some());
-        runtime
-            .execute_query("CREATE KV rate")
-            .expect("create rate");
+        runtime.exec("CREATE KV rate");
         let ops = KvAtomicOps::new(&runtime);
         ops.set_with_tags(
             "rate",
@@ -362,9 +359,7 @@ mod tests {
                 runtime.db().store().wal_lane_count() > 0,
                 "paged profile must expose WAL lanes"
             );
-            runtime
-                .execute_query("CREATE KV counters")
-                .expect("create kv");
+            runtime.exec("CREATE KV counters");
             let ops = KvAtomicOps::new(&runtime);
             ops.set(
                 CollectionModel::KV,

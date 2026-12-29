@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS;
 
@@ -32,8 +33,7 @@ fn foreign_keys_raise_the_reader_floor_only_after_valid_ddl() {
         };
         {
             let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-            rt.execute_query("CREATE TABLE parent (a TEXT, b INT, PRIMARY KEY(a,b))")
-                .expect("parent");
+            rt.exec("CREATE TABLE parent (a TEXT, b INT, PRIMARY KEY(a,b))");
             rt.execute_query("CREATE TABLE invalid (x INT, FOREIGN KEY(x) REFERENCES parent(b))")
                 .expect_err("parent key must be unique");
             rt.checkpoint().expect("initial snapshot");
@@ -41,11 +41,9 @@ fn foreign_keys_raise_the_reader_floor_only_after_valid_ddl() {
                 !floor(&rt),
                 "ordinary and rejected DDL must leave existing readers compatible"
             );
-            rt.execute_query("CREATE TABLE child (x TEXT, y INT, FOREIGN KEY(x,y) REFERENCES parent(a,b) ON DELETE CASCADE)").expect("child");
-            rt.execute_query("INSERT INTO parent (a,b) VALUES ('key',2)")
-                .expect("parent data");
-            rt.execute_query("INSERT INTO child (x,y) VALUES ('key',2),('optional',NULL)")
-                .expect("MATCH SIMPLE");
+            rt.exec("CREATE TABLE child (x TEXT, y INT, FOREIGN KEY(x,y) REFERENCES parent(a,b) ON DELETE CASCADE)");
+            rt.exec("INSERT INTO parent (a,b) VALUES ('key',2)");
+            rt.exec("INSERT INTO child (x,y) VALUES ('key',2),('optional',NULL)");
             assert!(
                 floor(&rt),
                 "reader floor must already be durable before checkpoint"
@@ -56,17 +54,14 @@ fn foreign_keys_raise_the_reader_floor_only_after_valid_ddl() {
         assert!(floor(&rt));
         rt.execute_query("UPDATE child SET y=3 WHERE x='key'")
             .expect_err("orphan after reopen");
-        let ddl = rt.execute_query("SHOW CREATE TABLE child").expect("DDL");
+        let ddl = rt.exec("SHOW CREATE TABLE child");
         assert!(ddl.result.records[0]
             .get("ddl")
             .expect("ddl")
             .to_string()
             .contains("ON DELETE CASCADE"));
-        rt.execute_query("DELETE FROM parent WHERE b=2")
-            .expect("restored cascade");
-        let rows = rt
-            .execute_query("SELECT x FROM child")
-            .expect("read remaining rows");
+        rt.exec("DELETE FROM parent WHERE b=2");
+        let rows = rt.exec("SELECT x FROM child");
         assert_eq!(rows.result.records.len(), 1);
         assert_eq!(
             rows.result.records[0].get("x"),

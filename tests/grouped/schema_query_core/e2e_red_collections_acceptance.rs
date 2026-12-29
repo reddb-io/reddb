@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -33,7 +34,7 @@ const COLLECTION_COLUMNS: [&str; 19] = [
 ];
 
 fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -97,9 +98,7 @@ fn select_star_from_red_collections_returns_collection_inventory() {
     let rt = open_runtime();
     seed_collection_inventory(&rt);
 
-    let result = rt
-        .execute_query("SELECT * FROM red.collections")
-        .expect("SELECT * FROM red.collections should execute");
+    let result = rt.exec("SELECT * FROM red.collections");
 
     assert_collection_columns(&result.result.columns);
     let names = names(&result.result.records);
@@ -156,12 +155,8 @@ fn show_collections_reaches_same_result_as_selecting_red_collections() {
     let rt = open_runtime();
     seed_collection_inventory(&rt);
 
-    let via_select = rt
-        .execute_query("SELECT * FROM red.collections WHERE internal = false")
-        .expect("filtered SELECT * FROM red.collections should execute");
-    let via_show = rt
-        .execute_query("SHOW COLLECTIONS")
-        .expect("SHOW COLLECTIONS should execute");
+    let via_select = rt.exec("SELECT * FROM red.collections WHERE internal = false");
+    let via_show = rt.exec("SHOW COLLECTIONS");
 
     assert_collection_columns(&via_show.result.columns);
     assert_eq!(via_show.result.columns, via_select.result.columns);
@@ -176,15 +171,11 @@ fn dlq_is_internal_and_show_collections_hides_it_by_default() {
     let rt = open_runtime();
     exec(&rt, "CREATE QUEUE foo WITH DLQ failed_foo");
 
-    let catalog = rt
-        .execute_query("SELECT name, internal FROM red.collections WHERE name = 'failed_foo'")
-        .expect("red.collections should include DLQ metadata");
+    let catalog = rt.exec("SELECT name, internal FROM red.collections WHERE name = 'failed_foo'");
     assert_eq!(catalog.result.records.len(), 1);
     assert!(bool_field(&catalog.result.records[0], "internal"));
 
-    let shown = rt
-        .execute_query("SHOW COLLECTIONS")
-        .expect("SHOW COLLECTIONS should execute");
+    let shown = rt.exec("SHOW COLLECTIONS");
     let shown_names = names(&shown.result.records);
     assert!(shown_names.iter().any(|name| name == "foo"));
     assert!(
@@ -198,9 +189,7 @@ fn show_collections_including_internal_returns_dlq() {
     let rt = open_runtime();
     exec(&rt, "CREATE QUEUE foo WITH DLQ failed_foo");
 
-    let shown = rt
-        .execute_query("SHOW COLLECTIONS INCLUDING INTERNAL")
-        .expect("SHOW COLLECTIONS INCLUDING INTERNAL should execute");
+    let shown = rt.exec("SHOW COLLECTIONS INCLUDING INTERNAL");
     let shown_names = names(&shown.result.records);
     assert!(shown_names.iter().any(|name| name == "foo"));
     assert!(
@@ -369,9 +358,7 @@ fn persistent_collection_disk_bytes_fit_cluster_status_db_size() {
     exec(&rt, "INSERT INTO orders (id, tenant_id) VALUES (1, 'acme')");
     rt.checkpoint().expect("checkpoint should flush pages");
 
-    let catalog = rt
-        .execute_query("SELECT on_disk_bytes FROM red.collections WHERE name = 'orders'")
-        .expect("red.collections should expose collection bytes");
+    let catalog = rt.exec("SELECT on_disk_bytes FROM red.collections WHERE name = 'orders'");
     let collection_bytes: u64 = catalog
         .result
         .records

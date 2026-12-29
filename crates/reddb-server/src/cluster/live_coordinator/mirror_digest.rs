@@ -471,10 +471,8 @@ mod tests {
     #[test]
     fn cold_vacancy_warms_only_with_a_retained_wal_tip() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
-        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+        rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(rt.clone());
         assert!(peer.runtime.set(rt.clone()).is_ok());
         let owner = lower.transfer_to(
@@ -505,10 +503,8 @@ mod tests {
     #[test]
     fn election_prepares_a_finished_copy_without_admitting_it() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
-        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+        rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(rt.clone());
         assert!(peer.runtime.set(rt).is_ok());
         let range = lower.update_replicas([node_identity_for_id("node-3")]);
@@ -539,10 +535,8 @@ mod tests {
     #[test]
     fn surviving_hot_mirror_prepares_without_owner_authority() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
-        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+        rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(rt.clone());
         assert!(peer.runtime.set(rt).is_ok());
         let range = lower.update_replicas([peer.local_identity.clone()]);
@@ -564,10 +558,8 @@ mod tests {
     #[test]
     fn election_preparation_neither_admits_nor_certifies_a_changed_image() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
-        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+        rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(rt.clone());
         assert!(peer.runtime.set(rt.clone()).is_ok());
         let promoted = lower.transfer_to(
@@ -618,10 +610,8 @@ mod tests {
     #[test]
     fn concurrent_range_scans_preserve_only_same_image_hashes() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
-        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+        rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
         let coll = rt.db().store().get_collection("kv").unwrap();
         let scan = |range: &RangeOwnership| {
@@ -667,10 +657,8 @@ mod tests {
         };
         {
             let rt = open();
-            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                .unwrap();
-            rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3)"#)
-                .unwrap();
+            rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+            rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3)"#);
             rt.checkpoint().unwrap();
         }
         let rt = open();
@@ -678,8 +666,7 @@ mod tests {
         let store = rt.db().store();
         let coll = store.get_collection("kv").unwrap();
         assert!(coll.has_backing());
-        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (6)"#)
-            .unwrap();
+        rt.exec(r#"INSERT INTO "kv" (id) VALUES (6)"#);
         let mut resident = Vec::new();
         coll.for_each_entity(|row| {
             resident.push(row.id);
@@ -690,8 +677,7 @@ mod tests {
         metadata.set("revision", MetadataValue::Int(7));
         store.set_metadata("kv", resident[0], metadata).unwrap();
         coll.force_seal().unwrap().unwrap();
-        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (12)"#)
-            .unwrap();
+        rt.exec(r#"INSERT INTO "kv" (id) VALUES (12)"#);
         for range in [lower, upper] {
             let wire = WireRangeOwnership::from_range(&range);
             let rows = peer.snapshot_rows(&store, &wire, 1).unwrap();
@@ -713,15 +699,13 @@ mod tests {
         };
         {
             let rt = open();
-            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                .unwrap();
+            rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
             for first in (0..=MAX_RECORDS).step_by(256) {
                 let values = (first..first + 256)
                     .map(|id| format!("({id})"))
                     .collect::<Vec<_>>()
                     .join(",");
-                rt.execute_query(&format!(r#"INSERT INTO "kv" (id) VALUES {values}"#))
-                    .unwrap();
+                rt.exec(&format!(r#"INSERT INTO "kv" (id) VALUES {values}"#));
             }
             rt.checkpoint().unwrap();
         }
@@ -783,10 +767,8 @@ mod tests {
         };
         {
             let rt = open();
-            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                .unwrap();
-            rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
-                .unwrap();
+            rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+            rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
             rt.checkpoint().unwrap();
         }
         let rt = open();
@@ -824,13 +806,11 @@ mod tests {
     #[test]
     fn mirror_digest_matches_snapshot_with_metadata_and_large_text() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY, payload TEXT)"#)
-            .unwrap();
-        rt.execute_query(&format!(
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY, payload TEXT)"#);
+        rt.exec(&format!(
             r#"INSERT INTO "kv" (id, payload) VALUES (2, '{}'), (3, 'b'), (6, 'c'), (12, 'd')"#,
             "x".repeat(100_000)
-        ))
-        .unwrap();
+        ));
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
         let store = rt.db().store();
         for (range, version) in [

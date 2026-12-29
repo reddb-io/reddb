@@ -5472,12 +5472,9 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query("CREATE TABLE ordered_rows (id INTEGER, label TEXT, payload TEXT)")
-            .expect("table");
-        seed.execute_query("CREATE UNIQUE INDEX ordered_id ON ordered_rows (id) USING BTREE")
-            .expect("numeric index");
-        seed.execute_query("CREATE INDEX ordered_label ON ordered_rows (label) USING BTREE")
-            .expect("text index");
+        seed.exec("CREATE TABLE ordered_rows (id INTEGER, label TEXT, payload TEXT)");
+        seed.exec("CREATE UNIQUE INDEX ordered_id ON ordered_rows (id) USING BTREE");
+        seed.exec("CREATE INDEX ordered_label ON ordered_rows (label) USING BTREE");
         for id in 0..32 {
             seed.execute_query_with_params(
                 "INSERT INTO ordered_rows (id, label, payload) VALUES ($1, $2, $3)",
@@ -5579,9 +5576,7 @@ mod tests {
         drop(runtime);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
         verify(&runtime);
-        runtime
-            .execute_query("CREATE INDEX events_id ON events (id) USING BTREE")
-            .expect("second index");
+        runtime.exec("CREATE INDEX events_id ON events (id) USING BTREE");
         verify(&runtime);
         runtime.flush().expect("checkpoint both indexes");
         drop(runtime);
@@ -5600,14 +5595,11 @@ mod tests {
                     .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
                     .expect("paged");
                 let seed = open(&options);
-                seed.execute_query("CREATE TABLE events (id INTEGER, uid TEXT)")
-                    .unwrap();
-                seed.execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
-                    .unwrap();
-                seed.execute_query(
+                seed.exec("CREATE TABLE events (id INTEGER, uid TEXT)");
+                seed.exec("CREATE INDEX events_uid ON events (uid) USING BTREE");
+                seed.exec(
                     "INSERT INTO events (id,uid) VALUES (7,'00112233445566778899AABBCCDDEEFF')",
-                )
-                .unwrap();
+                );
                 seed.flush().unwrap();
                 let mut contract = seed.db().collection_contract("events").unwrap();
                 let uid = contract
@@ -5637,10 +5629,9 @@ mod tests {
                 [7],
                 "old index on first open, paged={paged}"
             );
-            rt.execute_query(
+            rt.exec(
                 "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')",
-            )
-            .expect("native row");
+            );
             let verify = |rt: &RedDBRuntime| {
                 let predicate = "uid='00112233-4455-6677-8899-aabbccddeeff'";
                 let mut result = ids(rt, &format!("SELECT id FROM events WHERE {predicate}"));
@@ -5666,7 +5657,7 @@ mod tests {
             drop(rt);
             let rt = open_fixture();
             verify(&rt);
-            rt.execute_query("UPDATE events SET uid='00000000-0000-0000-0000-000000000009' WHERE id=7 AND uid='00112233-4455-6677-8899-aabbccddeeff'").expect("update legacy row");
+            rt.exec("UPDATE events SET uid='00000000-0000-0000-0000-000000000009' WHERE id=7 AND uid='00112233-4455-6677-8899-aabbccddeeff'");
             assert_eq!(
                 ids(
                     &rt,
@@ -5744,18 +5735,11 @@ mod tests {
             RedDBOptions::persistent(&source).with_bounded_disk_residency(false),
         )
         .unwrap();
-        runtime
-            .execute_query("CREATE TABLE events (id INTEGER, uid UUID)")
-            .unwrap();
-        runtime
-            .execute_query("CREATE INDEX events_uid ON events (uid) USING BTREE")
-            .unwrap();
+        runtime.exec("CREATE TABLE events (id INTEGER, uid UUID)");
+        runtime.exec("CREATE INDEX events_uid ON events (uid) USING BTREE");
         runtime.flush().unwrap();
         runtime
-            .execute_query(
-                "INSERT INTO events (id,uid) VALUES (42,'00112233-4455-6677-8899-aabbccddeeff')",
-            )
-            .unwrap();
+            .exec("INSERT INTO events (id,uid) VALUES (42,'00112233-4455-6677-8899-aabbccddeeff')");
         let path = directory.path().join("copy.rdb");
         std::fs::copy(&source, &path).unwrap();
         drop(runtime);
@@ -5854,11 +5838,7 @@ mod tests {
             1,
             "row 8 already holds the value"
         );
-        runtime
-            .execute_query(
-                "INSERT INTO ordered_rows (id, label, payload) VALUES (90, 'key-90', 'new')",
-            )
-            .expect("insert");
+        runtime.exec("INSERT INTO ordered_rows (id, label, payload) VALUES (90, 'key-90', 'new')");
         assert_eq!(
             affected(
                 "UPDATE ordered_rows SET payload = 'later' WHERE label IN ('key-90', 'key-03')"
@@ -5890,11 +5870,7 @@ mod tests {
     #[test]
     fn range_reads_do_not_wait_for_the_publication_lock() {
         let (_directory, runtime, _options) = fixture();
-        runtime
-            .execute_query(
-                "INSERT INTO ordered_rows (id, label, payload) VALUES (40, 'key-40', 'new')",
-            )
-            .expect("resident row");
+        runtime.exec("INSERT INTO ordered_rows (id, label, payload) VALUES (40, 'key-40', 'new')");
         ids(
             &runtime,
             "SELECT id FROM ordered_rows WHERE id BETWEEN 1 AND 1",
@@ -5992,11 +5968,9 @@ mod tests {
             })
             .collect();
         for id in 100..140 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO ordered_rows (id, label, payload) VALUES ({id}, 'key-{id}', 'p')"
-                ))
-                .expect("insert");
+            runtime.exec(&format!(
+                "INSERT INTO ordered_rows (id, label, payload) VALUES ({id}, 'key-{id}', 'p')"
+            ));
             inserted.store(id + 1, Ordering::SeqCst);
             if id % 4 == 3 {
                 runtime.checkpoint().expect("checkpoint");
@@ -6035,7 +6009,7 @@ mod tests {
         let rows: Vec<String> = rows.map(|id| format!("({id}, {id})")).collect();
         for rows in rows.chunks(1000) {
             let sql = format!("INSERT INTO numbers (id, v) VALUES {}", rows.join(", "));
-            runtime.execute_query(&sql).expect("insert numbers");
+            runtime.exec(&sql);
         }
     }
 
@@ -6110,17 +6084,11 @@ mod tests {
         verify(&runtime, "before the checkpoint");
         runtime.flush().expect("checkpoint");
         verify(&runtime, "after the checkpoint");
-        runtime
-            .execute_query("INSERT INTO numbers (id, v) VALUES (3000, 14)")
-            .expect("row in memory");
-        runtime
-            .execute_query("CREATE INDEX numbers_id ON numbers (id) USING BTREE")
-            .expect("second index");
+        runtime.exec("INSERT INTO numbers (id, v) VALUES (3000, 14)");
+        runtime.exec("CREATE INDEX numbers_id ON numbers (id) USING BTREE");
         let sql = "SELECT id FROM numbers WHERE id BETWEEN 995 AND 3000";
         assert_eq!(sorted_ids(&runtime, sql), [995, 996, 997, 998, 999, 3000]);
-        runtime
-            .execute_query("DELETE FROM numbers WHERE id = 3000")
-            .expect("remove the row");
+        runtime.exec("DELETE FROM numbers WHERE id = 3000");
         drop(runtime);
         verify(
             &RedDBRuntime::with_options(options).expect("reopen"),
@@ -6167,9 +6135,7 @@ mod tests {
         rolled_back(&runtime, 2001, 32);
         runtime.flush().expect("checkpoint with the extra row");
         clean_up(&runtime, 30, "entry on disk");
-        runtime
-            .execute_query("INSERT INTO numbers (id, v) VALUES (3000, 32)")
-            .expect("same value");
+        runtime.exec("INSERT INTO numbers (id, v) VALUES (3000, 32)");
         let verify = |runtime: &RedDBRuntime, when: &str| {
             let sql = "SELECT id FROM numbers WHERE v BETWEEN 30 AND 39";
             let mut expected: Vec<_> = (30..40).collect();
@@ -6238,9 +6204,7 @@ mod tests {
         drop(runtime);
 
         let runtime = open(&options);
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("result cache");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         deny_scan_table(&runtime, "numbers");
         verify(&runtime, "after a restart");
         let range = "SELECT id FROM numbers WHERE v BETWEEN 100 AND 299";
@@ -6280,13 +6244,9 @@ mod tests {
                     );
                 }
                 if method == "BTREE" {
-                    runtime
-                        .execute_query("CREATE INDEX numbers_hash ON numbers (v) USING HASH")
-                        .expect("equality index");
+                    runtime.exec("CREATE INDEX numbers_hash ON numbers (v) USING HASH");
                 } else {
-                    runtime
-                        .execute_query("DROP INDEX numbers_hash ON numbers")
-                        .expect("drop the equality index");
+                    runtime.exec("DROP INDEX numbers_hash ON numbers");
                 }
             }
             runtime.flush().expect("checkpoint");
@@ -6302,9 +6262,8 @@ mod tests {
             )
             .unwrap();
         let seed = RedDBRuntime::with_options(options.clone()).unwrap();
-        seed.execute_query("CREATE DOCUMENT range_docs").unwrap();
-        seed.execute_query("CREATE INDEX range_score ON range_docs (score) USING BTREE")
-            .unwrap();
+        seed.exec("CREATE DOCUMENT range_docs");
+        seed.exec("CREATE INDEX range_score ON range_docs (score) USING BTREE");
         let mut state = 0x3141_5926_5358_9793u64;
         let payload: String = (0..14 * 1024)
             .map(|_| {
@@ -6315,16 +6274,14 @@ mod tests {
             })
             .collect();
         for score in 0..64 {
-            seed.execute_query(&format!(
+            seed.exec(&format!(
                 r#"INSERT INTO range_docs DOCUMENT VALUES ({{"score":{score},"payload":"{payload}"}})"#
-            )).unwrap();
+            ));
         }
         seed.flush().unwrap();
         drop(seed);
         let runtime = open(&options);
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .unwrap();
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         deny_scan_table(&runtime, "range_docs");
         (directory, runtime)
     }
@@ -6430,9 +6387,7 @@ mod tests {
     #[test]
     fn b123_between_reuses_only_complete_bounded_paged_batches() {
         let (_directory, runtime, _options) = fixture();
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .unwrap();
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         deny_scan(&runtime);
         for (end, expected_fetches) in [(5, 3), (8, 12)] {
             POINT_FETCHES.set(0);
@@ -6517,28 +6472,22 @@ mod tests {
             )
             .unwrap();
         let runtime = RedDBRuntime::with_options(options.clone()).unwrap();
-        runtime.execute_query("CREATE TABLE sparse_items (id INT, score INT, note TEXT MASKED WITH REDACT) WITH TTL 3600 s").unwrap();
-        runtime
-            .execute_query("CREATE INDEX score_idx ON sparse_items (score) USING BTREE")
-            .unwrap();
+        runtime.exec("CREATE TABLE sparse_items (id INT, score INT, note TEXT MASKED WITH REDACT) WITH TTL 3600 s");
+        runtime.exec("CREATE INDEX score_idx ON sparse_items (score) USING BTREE");
         let values = (0..96)
             .map(|i| format!("({i}, {}, 'private')", if i % 31 == 0 { 7 } else { 42 }))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO sparse_items (id, score, note) VALUES {values}"
-            ))
-            .unwrap();
+        runtime.exec(&format!(
+            "INSERT INTO sparse_items (id, score, note) VALUES {values}"
+        ));
         let sql = "SELECT id FROM sparse_items WHERE score BETWEEN 6 AND 8 ORDER BY id";
         let expected = [0, 31, 62, 93];
         assert_eq!(ids(&runtime, sql), expected);
         runtime.checkpoint().unwrap();
         drop(runtime);
         let runtime = open(&options);
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .unwrap();
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         assert_eq!(ids(&runtime, sql), expected);
         {
             struct ClearIdentity;
@@ -6549,9 +6498,7 @@ mod tests {
             }
             let _identity = ClearIdentity;
             set_current_auth_identity("reader".into(), crate::auth::Role::Read);
-            let rows = runtime
-                .execute_query("SELECT note FROM sparse_items WHERE score BETWEEN 6 AND 8")
-                .unwrap();
+            let rows = runtime.exec("SELECT note FROM sparse_items WHERE score BETWEEN 6 AND 8");
             assert_eq!(rows.result.records.len(), expected.len());
             assert!(rows
                 .result
@@ -6559,16 +6506,12 @@ mod tests {
                 .iter()
                 .all(|row| row.get("note") == Some(&Value::text("REDACTED"))));
         }
-        runtime.execute_query("BEGIN").unwrap();
-        runtime
-            .execute_query("UPDATE sparse_items SET score = 9 WHERE id = 31")
-            .unwrap();
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE sparse_items SET score = 9 WHERE id = 31");
         assert_eq!(ids(&runtime, sql), [0, 62, 93]);
-        runtime.execute_query("ROLLBACK").unwrap();
+        runtime.exec("ROLLBACK");
         assert_eq!(ids(&runtime, sql), expected);
-        runtime
-            .execute_query("DELETE FROM sparse_items WHERE id = 62")
-            .unwrap();
+        runtime.exec("DELETE FROM sparse_items WHERE id = 62");
         assert_eq!(ids(&runtime, sql), [0, 31, 93]);
         let batch = crate::runtime::retention_sweeper::DISK_RESIDENT_SWEEPER_BATCH;
         for _ in 0..96usize.div_ceil(batch) + 1 {
@@ -6583,11 +6526,7 @@ mod tests {
     #[test]
     fn a_range_with_no_key_between_its_bounds_finds_no_rows() {
         let (_directory, runtime, _options) = fixture();
-        runtime
-            .execute_query(
-                "INSERT INTO ordered_rows (id, label, payload) VALUES (40, 'key-40', 'new')",
-            )
-            .expect("resident row");
+        runtime.exec("INSERT INTO ordered_rows (id, label, payload) VALUES (40, 'key-40', 'new')");
         assert!(ids(
             &runtime,
             "SELECT id FROM ordered_rows WHERE id BETWEEN 5 AND 3"
@@ -6769,16 +6708,9 @@ mod tests {
     fn a_declined_index_gives_way_to_one_that_bounds_another_column() {
         let (_directory, runtime, options) = fixture();
         runtime
-            .execute_query(
-                "CREATE TABLE windows (id INTEGER, owner TEXT, opened INTEGER, closed INTEGER)",
-            )
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX windows_opened ON windows (owner, opened) USING BTREE")
-            .expect("opened index");
-        runtime
-            .execute_query("CREATE INDEX windows_closed ON windows (owner, closed) USING BTREE")
-            .expect("closed index");
+            .exec("CREATE TABLE windows (id INTEGER, owner TEXT, opened INTEGER, closed INTEGER)");
+        runtime.exec("CREATE INDEX windows_opened ON windows (owner, opened) USING BTREE");
+        runtime.exec("CREATE INDEX windows_closed ON windows (owner, closed) USING BTREE");
         for id in 0..300 {
             runtime
                 .execute_query_with_params(
@@ -6829,7 +6761,7 @@ mod tests {
             "SELECT 1",
             "SELECT id FROM ordered_rows WHERE payload = 'absent'",
         ];
-        runtime.execute_query("SELECT 2").expect("warm-up");
+        runtime.exec("SELECT 2");
         let store = runtime.db().store();
         let (held, holding) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
@@ -6859,25 +6791,19 @@ mod tests {
     fn one_walk_after_a_restart_finds_the_live_version_of_every_row() {
         let (_directory, runtime, options) = fixture();
         for id in 1..=4 {
-            runtime
-                .execute_query(&format!(
-                    "UPDATE ordered_rows SET payload = 'second' WHERE id = {id}"
-                ))
-                .expect("first update");
+            runtime.exec(&format!(
+                "UPDATE ordered_rows SET payload = 'second' WHERE id = {id}"
+            ));
         }
         runtime.flush().expect("checkpoint");
         drop(runtime);
         let runtime = open(&options);
-        runtime
-            .execute_query("UPDATE ordered_rows SET payload = 'third' WHERE id = 1")
-            .expect("update after restart");
+        runtime.exec("UPDATE ordered_rows SET payload = 'third' WHERE id = 1");
         deny_scan(&runtime);
         for id in 2..=4 {
-            runtime
-                .execute_query(&format!(
-                    "UPDATE ordered_rows SET payload = 'third' WHERE id = {id}"
-                ))
-                .expect("update without another walk");
+            runtime.exec(&format!(
+                "UPDATE ordered_rows SET payload = 'third' WHERE id = {id}"
+            ));
         }
     }
 
@@ -6954,9 +6880,7 @@ mod tests {
                 .expect("lookup")
                 .map(|candidates| candidates.len())
         };
-        runtime
-            .execute_query("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE")
-            .expect("declare");
+        runtime.exec("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE");
         assert_eq!(lookup(&runtime), Some(1));
         runtime
             .db()
@@ -7034,10 +6958,8 @@ mod tests {
         assert!(runtime
             .execute_query("INSERT INTO ordered_rows (id, label) VALUES (40, 'duplicate')")
             .is_err());
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("UPDATE ordered_rows SET id = 60 WHERE id = 3")
-            .expect("own update");
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE ordered_rows SET id = 60 WHERE id = 3");
         assert_eq!(
             ids(
                 &runtime,
@@ -7045,12 +6967,8 @@ mod tests {
             ),
             [40, 50, 60]
         );
-        runtime
-            .execute_query("SAVEPOINT nested")
-            .expect("savepoint");
-        runtime
-            .execute_query("DELETE FROM ordered_rows WHERE id = 40")
-            .expect("own delete");
+        runtime.exec("SAVEPOINT nested");
+        runtime.exec("DELETE FROM ordered_rows WHERE id = 40");
         assert_eq!(
             ids(
                 &runtime,
@@ -7058,10 +6976,8 @@ mod tests {
             ),
             [50, 60]
         );
-        runtime
-            .execute_query("ROLLBACK TO SAVEPOINT nested")
-            .expect("rollback savepoint");
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("ROLLBACK TO SAVEPOINT nested");
+        runtime.exec("ROLLBACK");
         assert_eq!(
             ids(
                 &runtime,
@@ -7305,20 +7221,14 @@ mod tests {
     #[test]
     fn paged_btree_drop_recreate_preserves_new_definition() {
         let (_directory, runtime, options) = fixture();
-        runtime
-            .execute_query("DROP INDEX ordered_id ON ordered_rows")
-            .expect("drop");
+        runtime.exec("DROP INDEX ordered_id ON ordered_rows");
         assert!(!runtime
             .index_store_ref()
             .paged_btrees
             .read()
             .contains_key(&("ordered_rows".into(), "ordered_id".into())));
-        runtime
-            .execute_query("CREATE INDEX ordered_id ON ordered_rows (label) USING BTREE")
-            .expect("recreate");
-        runtime
-            .execute_query("INSERT INTO ordered_rows (id, label) VALUES (80, 'key-10')")
-            .expect("write after recreate");
+        runtime.exec("CREATE INDEX ordered_id ON ordered_rows (label) USING BTREE");
+        runtime.exec("INSERT INTO ordered_rows (id, label) VALUES (80, 'key-10')");
         runtime.flush().expect("checkpoint");
         drop(runtime);
         let runtime = open(&options);
@@ -7351,9 +7261,7 @@ mod tests {
     #[test]
     fn like_prefix_matches_an_unindexed_column_after_edits_and_with_escapes() {
         let (_directory, runtime, _options) = fixture();
-        runtime
-            .execute_query("CREATE TABLE plain_labels (id INTEGER, label TEXT)")
-            .unwrap();
+        runtime.exec("CREATE TABLE plain_labels (id INTEGER, label TEXT)");
         for table in ["ordered_rows", "plain_labels"] {
             for (i, label) in [r"tag\a", "tag_a", "tag%", "tag", "tah", "TAG", "tagged"]
                 .iter()
@@ -7366,14 +7274,10 @@ mod tests {
                     )
                     .unwrap();
             }
-            runtime
-                .execute_query(&format!(
-                    "UPDATE {table} SET label = 'tagged' WHERE id = 55"
-                ))
-                .unwrap();
-            runtime
-                .execute_query(&format!("DELETE FROM {table} WHERE id = 56"))
-                .unwrap();
+            runtime.exec(&format!(
+                "UPDATE {table} SET label = 'tagged' WHERE id = 55"
+            ));
+            runtime.exec(&format!("DELETE FROM {table} WHERE id = 56"));
         }
         for pattern in [r"tag\%", r"tag\_%", r"tag\%%", "tag_%", "tag%", "tagged%"] {
             let sql = |table: &str| {
@@ -7392,9 +7296,9 @@ mod tests {
     #[test]
     fn like_prefix_preserves_unicode_nulls_and_patterns_after_reopening() {
         let (_directory, runtime, options) = fixture();
-        runtime.execute_query(
+        runtime.exec(
             "INSERT INTO ordered_rows (id, label) VALUES (32, 'é'), (33, 'école'), (34, 'ê'), (35, NULL), (36, 'École'), (37, 'é%')"
-        ).expect("labels");
+        );
         let check = |db: &RedDBRuntime| {
             for (pattern, expected) in [
                 ("é%", vec![32, 33, 37]),
@@ -7430,9 +7334,7 @@ mod tests {
     fn a_range_beside_null_keys_uses_the_index_and_coerced_numbers_do_not_change_it() {
         use super::*;
         let (_directory, runtime, options) = fixture();
-        runtime
-            .execute_query("INSERT INTO ordered_rows (id, label) VALUES (80, NULL)")
-            .expect("null");
+        runtime.exec("INSERT INTO ordered_rows (id, label) VALUES (80, NULL)");
         let filter = Filter::Compare {
             field: FieldRef::column("ordered_rows", "label"),
             op: CompareOp::Ge,
@@ -7474,22 +7376,18 @@ mod tests {
             (3, "account, bucket, id"),
             (5, "account, bucket, category, shard, id"),
         ] {
-            runtime.execute_query(&format!("CREATE TABLE compound_{arity} (account TEXT, bucket INTEGER, category TEXT, shard TEXT, id INTEGER)")).expect("compound table");
+            runtime.exec(&format!("CREATE TABLE compound_{arity} (account TEXT, bucket INTEGER, category TEXT, shard TEXT, id INTEGER)"));
             let uniqueness = if arity == 2 { "UNIQUE " } else { "" };
-            runtime
-                .execute_query(&format!(
-                    "CREATE {uniqueness}INDEX compound_key ON compound_{arity} ({columns}) USING BTREE"
-                ))
-                .expect("compound index");
+            runtime.exec(&format!(
+                "CREATE {uniqueness}INDEX compound_key ON compound_{arity} ({columns}) USING BTREE"
+            ));
             for account in ["alpha", "alpha-prefix", "beta"] {
                 for id in 0..16 {
                     runtime.execute_query_with_params(&format!("INSERT INTO compound_{arity} (account, bucket, category, shard, id) VALUES ($1, 1, 'events', 'west', $2)"), &[Value::text(account), Value::Integer(id)]).expect("compound row");
                 }
             }
         }
-        runtime
-            .execute_query("CREATE INDEX range_only ON compound_3 (id) USING BTREE")
-            .expect("competing scalar range");
+        runtime.exec("CREATE INDEX range_only ON compound_3 (id) USING BTREE");
         runtime.flush().expect("persist");
         drop(runtime);
         let runtime = open(&options);
@@ -7820,26 +7718,20 @@ mod tests {
         use reddb_rql::ast::{CompareOp, FieldRef, Filter};
 
         let (directory, runtime, options) = fixture();
-        runtime
-            .execute_query(
-                "CREATE TABLE jobs (park_id INTEGER NOT NULL, environment TEXT NOT NULL, \
+        runtime.exec(
+            "CREATE TABLE jobs (park_id INTEGER NOT NULL, environment TEXT NOT NULL, \
                  completed_at INTEGER NOT NULL, id INTEGER NOT NULL, window_end INTEGER NOT NULL)",
-            )
-            .expect("jobs table");
-        runtime
-            .execute_query(
-                "CREATE INDEX jobs_window ON jobs \
+        );
+        runtime.exec(
+            "CREATE INDEX jobs_window ON jobs \
                  (park_id, environment, completed_at, id, window_end) USING BTREE",
-            )
-            .expect("jobs index");
+        );
         for id in 0..256 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO jobs (park_id, environment, completed_at, id, window_end) \
+            runtime.exec(&format!(
+                "INSERT INTO jobs (park_id, environment, completed_at, id, window_end) \
                      VALUES (7, 'prod', {id}, {id}, {})",
-                    id + 1_000
-                ))
-                .expect("job row");
+                id + 1_000
+            ));
         }
         runtime.flush().expect("jobs checkpoint");
         drop(runtime);
@@ -7955,11 +7847,9 @@ mod tests {
     fn paged_composite_exact_null_prefix_without_trailing_range_never_scans_source() {
         let (_directory, runtime, options) = fixture();
         runtime
-            .execute_query("CREATE TABLE monitoring_exports (status TEXT, estimated_at TEXT, received_at TEXT, payload TEXT)")
-            .expect("monitoring table");
+            .exec("CREATE TABLE monitoring_exports (status TEXT, estimated_at TEXT, received_at TEXT, payload TEXT)");
         runtime
-            .execute_query("CREATE INDEX monitoring_pending ON monitoring_exports (status, estimated_at, received_at) USING BTREE")
-            .expect("monitoring index");
+            .exec("CREATE INDEX monitoring_pending ON monitoring_exports (status, estimated_at, received_at) USING BTREE");
         for values in [
             "('accepted', NULL, '2026-11-06T00:00:02Z', 'second')",
             "('accepted', NULL, '2026-11-06T00:00:01Z', 'first')",
@@ -7967,10 +7857,9 @@ mod tests {
             "('rejected', NULL, '2026-11-06T00:00:00Z', 'rejected')",
         ] {
             runtime
-                .execute_query(&format!(
+                .exec(&format!(
                     "INSERT INTO monitoring_exports (status, estimated_at, received_at, payload) VALUES {values}"
-                ))
-                .expect("monitoring row");
+                ));
         }
         runtime.flush().expect("monitoring checkpoint");
         drop(runtime);
@@ -7981,8 +7870,7 @@ mod tests {
             .rebuild_runtime_indexes_for_table("monitoring_exports")
             .expect("prepared monitoring metadata-only restore");
         let result = runtime
-            .execute_query("SELECT payload FROM monitoring_exports WHERE status = 'accepted' AND estimated_at IS NULL ORDER BY received_at LIMIT 100")
-            .expect("pending monitoring exports");
+            .exec("SELECT payload FROM monitoring_exports WHERE status = 'accepted' AND estimated_at IS NULL ORDER BY received_at LIMIT 100");
         let payloads: Vec<_> = result
             .result
             .records
@@ -8005,9 +7893,7 @@ mod tests {
                 .len(),
             4
         );
-        runtime
-            .execute_query("INSERT INTO compound_3 (account, bucket, id) VALUES ('beta', NULL, 80)")
-            .expect("other prefix");
+        runtime.exec("INSERT INTO compound_3 (account, bucket, id) VALUES ('beta', NULL, 80)");
         runtime.flush().expect("publish other prefix family");
         assert_eq!(
             runtime
@@ -8018,11 +7904,7 @@ mod tests {
                 .len(),
             4
         );
-        runtime
-            .execute_query(
-                "INSERT INTO compound_3 (account, bucket, id) VALUES ('alpha', NULL, 80)",
-            )
-            .expect("mixed target prefix");
+        runtime.exec("INSERT INTO compound_3 (account, bucket, id) VALUES ('alpha', NULL, 80)");
         let found = |runtime: &RedDBRuntime| {
             runtime
                 .index_store_ref()
@@ -8042,11 +7924,7 @@ mod tests {
     #[test]
     fn paged_composite_btree_unique_overlay_and_rollback_survive_reopen() {
         let (_directory, runtime, options) = composite_fixture();
-        runtime
-            .execute_query(
-                "UPDATE compound_2 SET account = 'moved' WHERE account = 'alpha' AND id = 1",
-            )
-            .expect("move prefix");
+        runtime.exec("UPDATE compound_2 SET account = 'moved' WHERE account = 'alpha' AND id = 1");
         assert_eq!(ids(&runtime, "SELECT id FROM compound_2 WHERE account = 'alpha' AND id BETWEEN 0 AND 2 ORDER BY id"), [0,2]);
         assert_eq!(
             ids(
@@ -8058,13 +7936,9 @@ mod tests {
         assert!(runtime
             .execute_query("INSERT INTO compound_2 (account, id) VALUES ('moved', 1)")
             .is_err());
-        runtime
-            .execute_query("INSERT INTO compound_2 (account, id) VALUES ('different', 1)")
-            .expect("same suffix, different prefix");
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("UPDATE compound_2 SET id = 9 WHERE account = 'moved' AND id = 1")
-            .expect("own write");
+        runtime.exec("INSERT INTO compound_2 (account, id) VALUES ('different', 1)");
+        runtime.exec("BEGIN");
+        runtime.exec("UPDATE compound_2 SET id = 9 WHERE account = 'moved' AND id = 1");
         assert_eq!(
             ids(
                 &runtime,
@@ -8072,7 +7946,7 @@ mod tests {
             ),
             [9]
         );
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("ROLLBACK");
         runtime.flush().expect("publish");
         drop(runtime);
         let runtime = open(&options);
@@ -8131,14 +8005,8 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query(
-            "CREATE TABLE events_paged (region TEXT, created_at INTEGER, id INTEGER)",
-        )
-        .expect("table");
-        seed.execute_query(
-            "CREATE INDEX idx_paged_rc ON events_paged (region, created_at) USING BTREE",
-        )
-        .expect("composite index");
+        seed.exec("CREATE TABLE events_paged (region TEXT, created_at INTEGER, id INTEGER)");
+        seed.exec("CREATE INDEX idx_paged_rc ON events_paged (region, created_at) USING BTREE");
         let mut expected_100 = Vec::new();
         let mut expected_between = Vec::new();
         let mut expected_lt_2 = Vec::new();
@@ -8255,19 +8123,11 @@ mod tests {
         );
         drop(runtime);
         let runtime = open(&options);
-        runtime
-            .execute_query("DELETE FROM events_paged WHERE region = 'r1' AND created_at = 100")
-            .expect("commit delete");
-        runtime
-            .execute_query(
-                "INSERT INTO events_paged (region, created_at, id) VALUES ('r9', 100, 9100)",
-            )
-            .expect("commit insert");
-        runtime
-            .execute_query(
-                "UPDATE events_paged SET created_at = 100 WHERE region = 'r2' AND created_at = 101",
-            )
-            .expect("commit update");
+        runtime.exec("DELETE FROM events_paged WHERE region = 'r1' AND created_at = 100");
+        runtime.exec("INSERT INTO events_paged (region, created_at, id) VALUES ('r9', 100, 9100)");
+        runtime.exec(
+            "UPDATE events_paged SET created_at = 100 WHERE region = 'r2' AND created_at = 101",
+        );
         expected_100.retain(|id| *id != 1100);
         expected_100.push(9100);
         expected_100.push(2101);
@@ -8287,13 +8147,9 @@ mod tests {
         );
         assert_eq!(stats.matched_ids, expected_100.len());
         assert!(stats.keys_visited < 50, "got {}", stats.keys_visited);
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query(
-                "INSERT INTO events_paged (region, created_at, id) VALUES ('r9', 100, 99100)",
-            )
-            .expect("tx insert");
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("BEGIN");
+        runtime.exec("INSERT INTO events_paged (region, created_at, id) VALUES ('r9', 100, 99100)");
+        runtime.exec("ROLLBACK");
         assert_eq!(
             ids(
                 &runtime,
@@ -8324,14 +8180,8 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query(
-            "CREATE TABLE metrics_paged (tenant TEXT, env TEXT, ts INTEGER, id INTEGER)",
-        )
-        .expect("table");
-        seed.execute_query(
-            "CREATE INDEX idx_paged_tet ON metrics_paged (tenant, env, ts) USING BTREE",
-        )
-        .expect("3col index");
+        seed.exec("CREATE TABLE metrics_paged (tenant TEXT, env TEXT, ts INTEGER, id INTEGER)");
+        seed.exec("CREATE INDEX idx_paged_tet ON metrics_paged (tenant, env, ts) USING BTREE");
         let mut expected_eq = Vec::new();
         let mut expected_rng = Vec::new();
         for t in 0..2i64 {
@@ -8411,10 +8261,8 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query("CREATE TABLE uuids_paged (uid TEXT, bucket INTEGER, id INTEGER)")
-            .expect("table");
-        seed.execute_query("CREATE INDEX idx_paged_ub ON uuids_paged (uid, bucket) USING BTREE")
-            .expect("idx");
+        seed.exec("CREATE TABLE uuids_paged (uid TEXT, bucket INTEGER, id INTEGER)");
+        seed.exec("CREATE INDEX idx_paged_ub ON uuids_paged (uid, bucket) USING BTREE");
         for i in 0..600i64 {
             seed.execute_query_with_params(
                 "INSERT INTO uuids_paged (uid, bucket, id) VALUES ($1, $2, $3)",
@@ -8513,32 +8361,21 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query(
+        seed.exec(
             "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER, payload TEXT)",
-        )
-        .expect("create orders");
-        seed.execute_query("CREATE INDEX ix_orders_ta ON orders (tenant_id, amount) USING BTREE")
-            .expect("create covering btree");
-        seed.execute_query(
+        );
+        seed.exec("CREATE INDEX ix_orders_ta ON orders (tenant_id, amount) USING BTREE");
+        seed.exec(
             "CREATE TABLE unindexed_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER)",
-        )
-        .expect("create unindexed");
-        seed.execute_query(
+        );
+        seed.exec(
             "CREATE TABLE empty_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)",
-        )
-        .expect("create empty");
-        seed.execute_query(
-            "CREATE INDEX ix_empty_ta ON empty_orders (tenant_id, amount) USING BTREE",
-        )
-        .expect("create empty idx");
-        seed.execute_query(
+        );
+        seed.exec("CREATE INDEX ix_empty_ta ON empty_orders (tenant_id, amount) USING BTREE");
+        seed.exec(
             "CREATE TABLE overflow_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER NOT NULL)",
-        )
-        .expect("create overflow");
-        seed.execute_query(
-            "CREATE INDEX ix_ov_ta ON overflow_orders (tenant_id, amount) USING BTREE",
-        )
-        .expect("create overflow idx");
+        );
+        seed.exec("CREATE INDEX ix_ov_ta ON overflow_orders (tenant_id, amount) USING BTREE");
         let mut id = 1i64;
         for g in -100..100i64 {
             for r in 0..10i64 {
@@ -8665,10 +8502,9 @@ mod tests {
         runtime.invalidate_result_cache();
         super::reset_test_covering_btree_agg_trace();
         let no_scan_res = runtime
-            .execute_query(
+            .exec(
                 "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
-            )
-            .expect("covering BTREE must answer without scanning primary table");
+            );
         assert_eq!(no_scan_res.result.records.len(), 10);
         let (ns_hits, ns_postings, _) = super::test_covering_btree_agg_trace();
         assert_eq!(ns_hits, 1);
@@ -8712,12 +8548,10 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query(
+        seed.exec(
             "CREATE TABLE ledger (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)",
-        )
-        .expect("create");
-        seed.execute_query("CREATE INDEX ix_ledger_ta ON ledger (tenant_id, amount) USING BTREE")
-            .expect("idx");
+        );
+        seed.exec("CREATE INDEX ix_ledger_ta ON ledger (tenant_id, amount) USING BTREE");
         for i in 1..=600i64 {
             let tenant = (i % 60) - 30;
             seed.execute_query_with_params(
@@ -8734,22 +8568,13 @@ mod tests {
         drop(seed);
 
         let runtime = open(&options);
+        runtime.exec("DELETE FROM ledger WHERE tenant_id = -30");
+        runtime.exec("UPDATE ledger SET tenant_id = -999, amount = 777 WHERE id IN (1, 61, 121)");
+        runtime.exec("UPDATE ledger SET amount = NULL WHERE id = 2");
         runtime
-            .execute_query("DELETE FROM ledger WHERE tenant_id = -30")
-            .expect("delete group -30");
-        runtime
-            .execute_query(
-                "UPDATE ledger SET tenant_id = -999, amount = 777 WHERE id IN (1, 61, 121)",
-            )
-            .expect("update move group");
-        runtime
-            .execute_query("UPDATE ledger SET amount = NULL WHERE id = 2")
-            .expect("update to null");
-        runtime
-            .execute_query(
+            .exec(
                 "INSERT INTO ledger (id, tenant_id, amount) VALUES (9001, -1000, -50), (9002, -1000, 150), (9003, -29, 333), (9004, NULL, 42)",
-            )
-            .expect("dirty inserts");
+            );
 
         for sql in [
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM ledger GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
@@ -8783,14 +8608,10 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query(
+        seed.exec(
             "CREATE TABLE sparse_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER)",
-        )
-        .expect("create");
-        seed.execute_query(
-            "CREATE INDEX ix_sparse_ta ON sparse_orders (tenant_id, amount) USING BTREE",
-        )
-        .expect("idx");
+        );
+        seed.exec("CREATE INDEX ix_sparse_ta ON sparse_orders (tenant_id, amount) USING BTREE");
         for i in 1..=100i64 {
             seed.execute_query_with_params(
                 "INSERT INTO sparse_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
@@ -8809,9 +8630,7 @@ mod tests {
         let sql = "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM sparse_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5";
         let (hits_clean, _, _) = b71b_assert_oracle_parity(&runtime, sql);
         assert_eq!(hits_clean, 1);
-        runtime
-            .execute_query("INSERT INTO sparse_orders (id, tenant_id) VALUES (9999, 1)")
-            .expect("insert missing-field row");
+        runtime.exec("INSERT INTO sparse_orders (id, tenant_id) VALUES (9999, 1)");
         let (hits_dirty, _, skip_dirty) = b71b_assert_oracle_parity(&runtime, sql);
         assert_eq!((hits_dirty, skip_dirty), (1, None));
 
@@ -8823,7 +8642,7 @@ mod tests {
         let (hits_reopen, _, skip_reopen) = b71b_assert_oracle_parity(&reopened, sql);
         assert_eq!((hits_reopen, skip_reopen), (1, None));
         reopened.invalidate_result_cache();
-        let grouped = reopened.execute_query(sql).expect("verify grouped count");
+        let grouped = reopened.exec(sql);
         let tenant_one = grouped
             .result
             .records
@@ -8843,28 +8662,18 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query(
+        seed.exec(
             "CREATE TABLE ttl_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER) WITH TTL 60 s",
-        )
-        .expect("create ttl");
-        seed.execute_query("CREATE INDEX ix_ttl_ta ON ttl_orders (tenant_id, amount) USING BTREE")
-            .expect("ttl idx");
-        seed.execute_query(
+        );
+        seed.exec("CREATE INDEX ix_ttl_ta ON ttl_orders (tenant_id, amount) USING BTREE");
+        seed.exec(
             "CREATE TABLE masked_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER MASKED WITH DEFAULT)",
-        )
-        .expect("create masked");
-        seed.execute_query(
-            "CREATE INDEX ix_masked_ta ON masked_orders (tenant_id, amount) USING BTREE",
-        )
-        .expect("masked idx");
-        seed.execute_query(
+        );
+        seed.exec("CREATE INDEX ix_masked_ta ON masked_orders (tenant_id, amount) USING BTREE");
+        seed.exec(
             "CREATE TABLE plain_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER)",
-        )
-        .expect("create plain");
-        seed.execute_query(
-            "CREATE INDEX ix_plain_ta ON plain_orders (tenant_id, amount) USING BTREE",
-        )
-        .expect("plain idx");
+        );
+        seed.exec("CREATE INDEX ix_plain_ta ON plain_orders (tenant_id, amount) USING BTREE");
         for i in 1..=100i64 {
             seed.execute_query_with_params(
                 "INSERT INTO ttl_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
@@ -8889,10 +8698,9 @@ mod tests {
         runtime.invalidate_result_cache();
         super::reset_test_covering_btree_agg_trace();
         let ttl_res = runtime
-            .execute_query(
+            .exec(
                 "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM ttl_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
-            )
-            .expect("ttl query");
+            );
         assert_eq!(ttl_res.result.records.len(), 5);
         assert_eq!(super::test_covering_btree_agg_trace().0, 0);
         {
@@ -8917,33 +8725,27 @@ mod tests {
         }
 
         let plain_sql = "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM plain_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5";
-        runtime
-            .execute_query("BEGIN ISOLATION LEVEL SERIALIZABLE")
-            .expect("begin ssi");
+        runtime.exec("BEGIN ISOLATION LEVEL SERIALIZABLE");
         let (ssi_hits, _, ssi_skip) = b71b_assert_oracle_parity(&runtime, plain_sql);
         assert_eq!(ssi_hits, 0);
         assert_eq!(ssi_skip, Some(super::CoveringBtreeSkipReason::SafetyGate));
-        runtime.execute_query("ROLLBACK").expect("rollback ssi");
-        runtime.execute_query("BEGIN").expect("begin rw");
-        runtime
-            .execute_query(
-                "INSERT INTO plain_orders (id, tenant_id, amount) VALUES (9999, -50, 1234)",
-            )
-            .expect("uncommitted insert");
+        runtime.exec("ROLLBACK");
+        runtime.exec("BEGIN");
+        runtime.exec("INSERT INTO plain_orders (id, tenant_id, amount) VALUES (9999, -50, 1234)");
         let (tx_hits, _, tx_skip) = b71b_assert_oracle_parity(&runtime, plain_sql);
         assert_eq!(tx_hits, 0);
         assert_eq!(tx_skip, Some(super::CoveringBtreeSkipReason::SafetyGate));
-        let in_tx = runtime.execute_query(plain_sql).expect("in tx query");
+        let in_tx = runtime.exec(plain_sql);
         assert_eq!(
             in_tx.result.records[0].get("tenant_id"),
             Some(&Value::Integer(-50))
         );
-        runtime.execute_query("ROLLBACK").expect("rollback rw");
+        runtime.exec("ROLLBACK");
         let before_disabled = super::covering_btree_agg_stats().skip_disabled;
         runtime.invalidate_result_cache();
         super::set_test_disable_covering_btree_agg(true);
         super::reset_test_covering_btree_agg_trace();
-        let _ = runtime.execute_query(plain_sql).expect("disabled query");
+        let _ = runtime.exec(plain_sql);
         let (dis_hits, _, dis_skip) = super::test_covering_btree_agg_trace();
         assert_eq!(dis_hits, 0);
         assert_eq!(dis_skip, Some(super::CoveringBtreeSkipReason::Disabled));
@@ -8970,14 +8772,12 @@ mod tests {
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
         for tbl in ["uniform_t", "low_card_t", "skew_first_t", "skew_last_t"] {
-            seed.execute_query(&format!(
+            seed.exec(&format!(
                 "CREATE TABLE {tbl} (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER NOT NULL)"
-            ))
-            .expect("create");
-            seed.execute_query(&format!(
+            ));
+            seed.exec(&format!(
                 "CREATE INDEX ix_{tbl} ON {tbl} (tenant_id, amount) USING BTREE"
-            ))
-            .expect("idx");
+            ));
         }
         let n = 4_800i64;
         for start in (0..n).step_by(100) {
@@ -9002,11 +8802,10 @@ mod tests {
                 ("skew_first_t", sf_vals),
                 ("skew_last_t", sl_vals),
             ] {
-                seed.execute_query(&format!(
+                seed.exec(&format!(
                     "INSERT INTO {tbl} (id, tenant_id, amount) VALUES {}",
                     vals.join(",")
-                ))
-                .expect("batch insert");
+                ));
             }
         }
         seed.checkpoint().expect("checkpoint cost tables");
@@ -9059,12 +8858,10 @@ mod tests {
             let vals: Vec<String> = (start..start + 100)
                 .map(|j| format!("({},{},{})", 10_000 + j, j % 240, j))
                 .collect();
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO uniform_t (id, tenant_id, amount) VALUES {}",
-                    vals.join(",")
-                ))
-                .expect("dirty overlay burst");
+            runtime.exec(&format!(
+                "INSERT INTO uniform_t (id, tenant_id, amount) VALUES {}",
+                vals.join(",")
+            ));
         }
         let (ov_hits, _, ov_skip) = b71b_assert_oracle_parity(
             &runtime,
@@ -9089,7 +8886,7 @@ mod tests {
         let sql = format!(
             "SELECT COUNT(*) AS cnt, COUNT(amount) AS nn, SUM(amount) AS s, AVG(amount) AS a, MIN(amount) AS mn, MAX(amount) AS mx FROM {table}{where_clause}"
         );
-        let result = runtime.execute_query(&sql).expect("sql oracle");
+        let result = runtime.exec(&sql);
         assert_eq!(result.result.records.len(), 1);
         let row = &result.result.records[0];
         let count = match row.get("cnt").unwrap_or(&Value::Null) {
@@ -9199,14 +8996,10 @@ mod tests {
             )
             .expect("profile");
         let runtime = open(&options);
-        runtime
-            .execute_query("CREATE TABLE b74a_metrics (id INTEGER, bucket INTEGER, amount INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query(
-                "CREATE INDEX idx_b74a_bucket_amount ON b74a_metrics (bucket, amount) USING BTREE",
-            )
-            .expect("create index");
+        runtime.exec("CREATE TABLE b74a_metrics (id INTEGER, bucket INTEGER, amount INTEGER)");
+        runtime.exec(
+            "CREATE INDEX idx_b74a_bucket_amount ON b74a_metrics (bucket, amount) USING BTREE",
+        );
         let mut id = 1i64;
         for bucket_start in (0..150i64).step_by(5) {
             let mut vals = Vec::with_capacity(150);
@@ -9221,12 +9014,10 @@ mod tests {
                     id += 1;
                 }
             }
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO b74a_metrics (id, bucket, amount) VALUES {}",
-                    vals.join(",")
-                ))
-                .expect("batch insert");
+            runtime.exec(&format!(
+                "INSERT INTO b74a_metrics (id, bucket, amount) VALUES {}",
+                vals.join(",")
+            ));
         }
         runtime.flush().expect("checkpoint");
         assert!(
@@ -9330,12 +9121,8 @@ mod tests {
             )
             .expect("profile");
         let runtime = open(&options);
-        runtime
-            .execute_query("CREATE TABLE b74a_rw (id INTEGER, bucket INTEGER, amount INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX idx_b74a_rw ON b74a_rw (bucket, amount) USING BTREE")
-            .expect("create index");
+        runtime.exec("CREATE TABLE b74a_rw (id INTEGER, bucket INTEGER, amount INTEGER)");
+        runtime.exec("CREATE INDEX idx_b74a_rw ON b74a_rw (bucket, amount) USING BTREE");
         let mut id = 1i64;
         for chunk in (1..=120i64).step_by(10) {
             let mut vals = Vec::with_capacity(100);
@@ -9352,12 +9139,10 @@ mod tests {
                     id += 1;
                 }
             }
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO b74a_rw (id, bucket, amount) VALUES {}",
-                    vals.join(",")
-                ))
-                .expect("insert");
+            runtime.exec(&format!(
+                "INSERT INTO b74a_rw (id, bucket, amount) VALUES {}",
+                vals.join(",")
+            ));
         }
         runtime.flush().expect("checkpoint");
         let base = b74a_assert_summary_matches_oracle(
@@ -9371,12 +9156,10 @@ mod tests {
         assert!(base.telemetry.used_summary);
         assert!(base.telemetry.leaves_skipped >= 10);
         assert_eq!(base.telemetry.repaired_rows, 0);
-        runtime
-            .execute_query(
-                "INSERT INTO b74a_rw (id, bucket, amount) VALUES \
+        runtime.exec(
+            "INSERT INTO b74a_rw (id, bucket, amount) VALUES \
                  (5001, 55, 4242), (5002, -5, 777), (5003, 500, 888), (5004, 55, NULL)",
-            )
-            .expect("live inserts");
+        );
         let after_ins = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_rw",
@@ -9390,17 +9173,11 @@ mod tests {
         let full_after_ins =
             b74a_assert_summary_matches_oracle(&runtime, "b74a_rw", "idx_b74a_rw", None, None, 64);
         assert_eq!(full_after_ins.telemetry.repaired_rows, 0);
-        runtime
-            .execute_query("UPDATE b74a_rw SET amount = 12345 WHERE bucket = 50 AND amount = 500")
-            .expect("update same span");
-        runtime
-            .execute_query("UPDATE b74a_rw SET bucket = 200 WHERE bucket = 40 AND amount = 401")
-            .expect("update move out");
-        runtime
-            .execute_query(
-                "UPDATE b74a_rw SET bucket = 45, amount = -7777 WHERE bucket = 2 AND amount = 21",
-            )
-            .expect("update move in");
+        runtime.exec("UPDATE b74a_rw SET amount = 12345 WHERE bucket = 50 AND amount = 500");
+        runtime.exec("UPDATE b74a_rw SET bucket = 200 WHERE bucket = 40 AND amount = 401");
+        runtime.exec(
+            "UPDATE b74a_rw SET bucket = 45, amount = -7777 WHERE bucket = 2 AND amount = 21",
+        );
         let after_upd = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_rw",
@@ -9411,12 +9188,8 @@ mod tests {
         );
         assert!(after_upd.telemetry.used_summary);
         assert!(after_upd.telemetry.repaired_rows >= 3);
-        runtime
-            .execute_query("DELETE FROM b74a_rw WHERE bucket = 60 AND amount = -99999")
-            .expect("delete min");
-        runtime
-            .execute_query("DELETE FROM b74a_rw WHERE bucket = 60 AND amount = 99999")
-            .expect("delete max");
+        runtime.exec("DELETE FROM b74a_rw WHERE bucket = 60 AND amount = -99999");
+        runtime.exec("DELETE FROM b74a_rw WHERE bucket = 60 AND amount = 99999");
         let after_del_extremes = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_rw",
@@ -9432,11 +9205,9 @@ mod tests {
             "deleting interior MIN/MAX must trigger targeted leaf extreme repair: {:?}",
             after_del_extremes.telemetry
         );
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("INSERT INTO b74a_rw (id, bucket, amount) VALUES (9001, 55, 555555)")
-            .expect("tx insert");
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("BEGIN");
+        runtime.exec("INSERT INTO b74a_rw (id, bucket, amount) VALUES (9001, 55, 555555)");
+        runtime.exec("ROLLBACK");
         let after_rollback = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_rw",
@@ -9450,12 +9221,8 @@ mod tests {
             after_del_extremes.summary.count
         );
         assert_eq!(after_rollback.summary.sum, after_del_extremes.summary.sum);
-        runtime
-            .execute_query("CREATE TABLE b74a_flt (id INTEGER, bucket INTEGER, amount FLOAT)")
-            .expect("create float table");
-        runtime
-            .execute_query("CREATE INDEX idx_b74a_flt ON b74a_flt (bucket, amount) USING BTREE")
-            .expect("create float index");
+        runtime.exec("CREATE TABLE b74a_flt (id INTEGER, bucket INTEGER, amount FLOAT)");
+        runtime.exec("CREATE INDEX idx_b74a_flt ON b74a_flt (bucket, amount) USING BTREE");
         let mut fid = 1i64;
         for chunk in (1..=60i64).step_by(10) {
             let mut vals = Vec::with_capacity(100);
@@ -9470,12 +9237,10 @@ mod tests {
                     fid += 1;
                 }
             }
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO b74a_flt (id, bucket, amount) VALUES {}",
-                    vals.join(",")
-                ))
-                .expect("float insert");
+            runtime.exec(&format!(
+                "INSERT INTO b74a_flt (id, bucket, amount) VALUES {}",
+                vals.join(",")
+            ));
         }
         runtime.flush().expect("float checkpoint");
         let _ = b74a_assert_summary_matches_oracle(
@@ -9486,9 +9251,7 @@ mod tests {
             Some(55),
             64,
         );
-        runtime
-            .execute_query("DELETE FROM b74a_flt WHERE bucket = 30 AND amount > 1000000.0")
-            .expect("delete huge float");
+        runtime.exec("DELETE FROM b74a_flt WHERE bucket = 30 AND amount > 1000000.0");
         let flt_after = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_flt",
@@ -9517,12 +9280,8 @@ mod tests {
             )
             .expect("profile");
         let runtime = open(&options);
-        runtime
-            .execute_query("CREATE TABLE b74a_def (id INTEGER, bucket INTEGER, amount INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX idx_b74a_def ON b74a_def (bucket, amount) USING BTREE")
-            .expect("create index");
+        runtime.exec("CREATE TABLE b74a_def (id INTEGER, bucket INTEGER, amount INTEGER)");
+        runtime.exec("CREATE INDEX idx_b74a_def ON b74a_def (bucket, amount) USING BTREE");
         let mut id = 1i64;
         for chunk in (0..60i64).step_by(10) {
             let mut vals = Vec::with_capacity(100);
@@ -9533,12 +9292,10 @@ mod tests {
                     id += 1;
                 }
             }
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO b74a_def (id, bucket, amount) VALUES {}",
-                    vals.join(",")
-                ))
-                .expect("insert");
+            runtime.exec(&format!(
+                "INSERT INTO b74a_def (id, bucket, amount) VALUES {}",
+                vals.join(",")
+            ));
         }
         runtime.flush().expect("checkpoint");
         let provider = runtime
@@ -9702,12 +9459,8 @@ mod tests {
             )
             .expect("profile");
         let runtime = open(&options);
-        runtime
-            .execute_query("CREATE TABLE b74a_life (id INTEGER, bucket INTEGER, amount INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX idx_b74a_life ON b74a_life (bucket, amount) USING BTREE")
-            .expect("create index");
+        runtime.exec("CREATE TABLE b74a_life (id INTEGER, bucket INTEGER, amount INTEGER)");
+        runtime.exec("CREATE INDEX idx_b74a_life ON b74a_life (bucket, amount) USING BTREE");
         let mut id = 1i64;
         for chunk in (0..60i64).step_by(10) {
             let mut vals = Vec::with_capacity(100);
@@ -9717,12 +9470,10 @@ mod tests {
                     id += 1;
                 }
             }
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO b74a_life (id, bucket, amount) VALUES {}",
-                    vals.join(",")
-                ))
-                .expect("insert");
+            runtime.exec(&format!(
+                "INSERT INTO b74a_life (id, bucket, amount) VALUES {}",
+                vals.join(",")
+            ));
         }
         runtime.flush().expect("checkpoint 1");
         let r0 = b74a_assert_summary_matches_oracle(
@@ -9736,12 +9487,10 @@ mod tests {
         assert!(r0.telemetry.used_summary);
         assert!(runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
         for step in 0..1_025i64 {
-            runtime
-                .execute_query(&format!(
-                    "UPDATE b74a_life SET amount = {} WHERE id = 1",
-                    10_000 + step
-                ))
-                .expect("overflow update");
+            runtime.exec(&format!(
+                "UPDATE b74a_life SET amount = {} WHERE id = 1",
+                10_000 + step
+            ));
         }
         let (lower_owned, upper_owned) = super::encode_prefix_between_bounds(
             Some(&Value::Integer(5)),
@@ -9850,12 +9599,8 @@ mod tests {
             )
             .expect("profile");
         let runtime = open(&options);
-        runtime
-            .execute_query("CREATE TABLE b74a_dup (id INTEGER, bucket INTEGER, amount INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX idx_b74a_dup ON b74a_dup (bucket, amount) USING BTREE")
-            .expect("create index");
+        runtime.exec("CREATE TABLE b74a_dup (id INTEGER, bucket INTEGER, amount INTEGER)");
+        runtime.exec("CREATE INDEX idx_b74a_dup ON b74a_dup (bucket, amount) USING BTREE");
         let mut id = 1i64;
         for group in (0..40i64).step_by(4) {
             let mut vals = Vec::with_capacity(100);
@@ -9865,12 +9610,10 @@ mod tests {
                     id += 1;
                 }
             }
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO b74a_dup (id, bucket, amount) VALUES {}",
-                    vals.join(",")
-                ))
-                .expect("insert dups");
+            runtime.exec(&format!(
+                "INSERT INTO b74a_dup (id, bucket, amount) VALUES {}",
+                vals.join(",")
+            ));
         }
         runtime.flush().expect("checkpoint");
 
@@ -9888,12 +9631,8 @@ mod tests {
                 "range {lo}..={hi} should use summary"
             );
         }
-        runtime
-            .execute_query("DELETE FROM b74a_dup WHERE id IN (51, 52, 126, 251, 501)")
-            .expect("delete dups");
-        runtime
-            .execute_query("UPDATE b74a_dup SET amount = 999 WHERE id IN (76, 301)")
-            .expect("update dups");
+        runtime.exec("DELETE FROM b74a_dup WHERE id IN (51, 52, 126, 251, 501)");
+        runtime.exec("UPDATE b74a_dup SET amount = 999 WHERE id IN (76, 301)");
 
         for (lo, hi) in [(0, 39), (2, 36), (5, 30), (10, 25)] {
             let _ = b74a_assert_summary_matches_oracle(
@@ -9925,12 +9664,8 @@ mod tests {
             RedDBRuntime::with_options(options.clone())
         })
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE b74c_dup (id INTEGER, bucket INTEGER, amount INTEGER)")
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX idx_b74c_dup ON b74c_dup (bucket, amount) USING BTREE")
-            .expect("create index");
+        runtime.exec("CREATE TABLE b74c_dup (id INTEGER, bucket INTEGER, amount INTEGER)");
+        runtime.exec("CREATE INDEX idx_b74c_dup ON b74c_dup (bucket, amount) USING BTREE");
         let mut id = 1i64;
         for bucket in [1i64, 2, 3] {
             let mut vals = Vec::with_capacity(260);
@@ -9942,12 +9677,10 @@ mod tests {
                 vals.push(format!("({id}, {bucket}, {})", j + 100));
                 id += 1;
             }
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO b74c_dup (id, bucket, amount) VALUES {}",
-                    vals.join(",")
-                ))
-                .expect("insert group");
+            runtime.exec(&format!(
+                "INSERT INTO b74c_dup (id, bucket, amount) VALUES {}",
+                vals.join(",")
+            ));
         }
         runtime.flush().expect("checkpoint");
 

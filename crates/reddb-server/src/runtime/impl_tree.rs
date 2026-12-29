@@ -2143,10 +2143,7 @@ mod tests {
                     })
                     .collect();
                 nodes.sort();
-                let valid = runtime
-                    .execute_query(&format!("TREE VALIDATE {graph}.org"))
-                    .expect("validate")
-                    .result;
+                let valid = runtime.exec(&format!("TREE VALIDATE {graph}.org")).result;
                 assert_eq!(
                     valid.records[0].get("ok"),
                     Some(&Value::Boolean(true)),
@@ -2163,9 +2160,7 @@ mod tests {
     }
 
     fn grown(runtime: &RedDBRuntime, graph: &str, sql: &[&str]) -> Vec<String> {
-        runtime
-            .execute_query(&format!("CREATE GRAPH {graph}"))
-            .expect("graph");
+        runtime.exec(&format!("CREATE GRAPH {graph}"));
         let root = number(
             runtime,
             &format!("CREATE TREE org IN {graph} ROOT LABEL company MAX_CHILDREN 6"),
@@ -2182,11 +2177,9 @@ mod tests {
         let b = add(root, "b");
         let c = add(root, "c");
         let leaf = add(a, "leaf");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO {graph} EDGE (label, from_rid, to_rid) VALUES ('friend', {leaf}, {b})"
-            ))
-            .expect("edge");
+        runtime.exec(&format!(
+            "INSERT INTO {graph} EDGE (label, from_rid, to_rid) VALUES ('friend', {leaf}, {b})"
+        ));
         sql.iter()
             .map(|sql| {
                 [("{t}", graph.to_string())]
@@ -2344,7 +2337,7 @@ mod tests {
         drop(runtime);
         let runtime = open();
         check(&runtime, "after a restart");
-        runtime.execute_query("VACUUM").expect("vacuum");
+        runtime.exec("VACUUM");
         check(&runtime, "after VACUUM");
         assert!(shape(&runtime, "together_6").1.is_empty());
         runtime.checkpoint().expect("checkpoint");
@@ -2647,7 +2640,7 @@ mod tests {
         let files = directory.path().join("server");
         std::fs::create_dir(&files).expect("directory");
         let runtime = open_in(&files);
-        runtime.execute_query("CREATE GRAPH g").expect("graph");
+        runtime.exec("CREATE GRAPH g");
         let make = "CREATE TREE org IN g ROOT LABEL company MAX_CHILDREN 3";
         let copies = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let step = {
@@ -2668,12 +2661,10 @@ mod tests {
             let runtime = open_in(&files);
             left += runtime.db().tree_definitions_named("g", "org").len();
             for number in 0..40 {
-                runtime
-                    .execute_query(&format!("INSERT INTO g NODE (label) VALUES ('n{number}')"))
-                    .expect("node");
+                runtime.exec(&format!("INSERT INTO g NODE (label) VALUES ('n{number}')"));
             }
             assert_eq!(shape(&runtime, "g").0, None);
-            runtime.execute_query(make).expect("create again");
+            runtime.exec(make);
             assert_eq!(shape(&runtime, "g").0, Some(Vec::new()));
             assert_eq!(runtime.db().tree_definitions_named("g", "org").len(), 1);
         }
@@ -2816,7 +2807,7 @@ mod tests {
     fn commands_of_many_clients_leave_a_whole_tree() {
         let directory = tempfile::tempdir().expect("directory");
         let runtime = open_in(directory.path());
-        runtime.execute_query("CREATE GRAPH g").expect("graph");
+        runtime.exec("CREATE GRAPH g");
         let make = "CREATE TREE org IN g ROOT LABEL company MAX_CHILDREN 200";
         let root = number(&runtime, make, "root_id");
         std::thread::scope(|scope| {

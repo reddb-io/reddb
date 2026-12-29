@@ -11,7 +11,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn rows(runtime: &RedDBRuntime) -> Vec<(i64, String)> {
-    let answer = runtime.execute_query("SELECT id, x FROM t").expect("rows");
+    let answer = runtime.exec("SELECT id, x FROM t");
     let records = answer.result.records.iter();
     let mut rows: Vec<_> = records
         .map(|row| {
@@ -28,7 +28,7 @@ fn rows(runtime: &RedDBRuntime) -> Vec<(i64, String)> {
 
 #[test]
 fn after_a_time_as_a_replica_the_numbers_go_on_above_the_rows() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let new_number = |x: &str| {
         run(&runtime, &format!("INSERT INTO t (x) VALUES ('{x}')"));
         let mut rows = rows(&runtime).into_iter();

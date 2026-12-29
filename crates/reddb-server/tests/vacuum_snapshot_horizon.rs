@@ -1,5 +1,5 @@
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult};
+use reddb_server::{RedDBRuntime, RuntimeQueryResult};
 
 fn execute(runtime: &RedDBRuntime, connection: u64, sql: &str) -> RuntimeQueryResult {
     set_current_connection_id(connection);
@@ -9,8 +9,7 @@ fn execute(runtime: &RedDBRuntime, connection: u64, sql: &str) -> RuntimeQueryRe
 }
 
 fn fixture() -> RedDBRuntime {
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime opens");
+    let runtime = RedDBRuntime::in_memory().expect("in-memory runtime opens");
     execute(
         &runtime,
         1,

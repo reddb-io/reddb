@@ -2836,10 +2836,9 @@ mod tests {
                 "B-84b reserve must be strictly OFF by default"
             );
             let active_max = admission.active_max();
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 1"
-            ))
-            .expect("set analytics_max_concurrency=1");
+            ));
             assert_eq!(
                 rt.execution_admission().analytics_reserve_policy(),
                 AnalyticsReservePolicy {
@@ -2884,10 +2883,9 @@ mod tests {
             );
             assert_eq!(rt2.execution_admission().effective_analytics_max(), 1);
 
-            rt2.execute_query(&format!(
+            rt2.exec(&format!(
                 "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 0"
-            ))
-            .expect("disable back to 0");
+            ));
             assert_eq!(
                 rt2.execution_admission().analytics_reserve_policy(),
                 AnalyticsReservePolicy::disabled()

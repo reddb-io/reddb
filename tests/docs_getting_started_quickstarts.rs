@@ -1,5 +1,5 @@
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use std::fs;
 use std::path::PathBuf;
 
@@ -84,7 +84,7 @@ fn run_quickstart(file: &str) {
         set_current_connection_id(1);
     }
 
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory())
+    let rt = RedDBRuntime::in_memory()
         .unwrap_or_else(|err| panic!("{file}: could not open in-memory RedDB: {err}"));
 
     let mut executed = 0usize;

@@ -1314,9 +1314,7 @@ mod tests {
         let replica_path = dir.path().join("replica.rdb");
         let (replica, users) = open(&replica_path, ReplicationConfig::standalone());
         let applier = LogicalChangeApplier::new(0);
-        primary
-            .execute_query("CREATE METRICS sre DOWNSAMPLE 1h:raw:sum")
-            .expect("create");
+        primary.exec("CREATE METRICS sre DOWNSAMPLE 1h:raw:sum");
         follow(&primary, &replica, &applier);
         let before = applier.last_applied_lsn();
         let write = |value| {
@@ -1336,9 +1334,7 @@ mod tests {
                 .expect("sample")
         };
         let old = write(7);
-        primary
-            .execute_query("TRUNCATE METRICS sre")
-            .expect("truncate");
+        primary.exec("TRUNCATE METRICS sre");
         let new = write(9);
         let records: Vec<_> = published(&primary, before)
             .iter()
@@ -1379,9 +1375,7 @@ mod tests {
             ReplicationConfig::standalone(),
         );
         let applier = LogicalChangeApplier::new(0);
-        primary
-            .execute_query("CREATE METRICS sre DOWNSAMPLE 1h:raw:sum")
-            .expect("create");
+        primary.exec("CREATE METRICS sre DOWNSAMPLE 1h:raw:sum");
         let id = primary
             .insert_timeseries_point(
                 "sre",
@@ -1419,9 +1413,7 @@ mod tests {
         store
             .create_collection(occupied)
             .expect("occupy on replica");
-        primary
-            .execute_query("TRUNCATE METRICS sre")
-            .expect("truncate");
+        primary.exec("TRUNCATE METRICS sre");
         let records = published(&primary, before);
         let reset = ChangeRecord::decode(&records[0]).expect("reset record");
         refused(&reset, "occupied metrics target");
@@ -1498,9 +1490,7 @@ mod tests {
             .expect("reserve on primary");
         assert_eq!(stored_rows(&replica, occupied), None);
 
-        primary
-            .execute_query("TRUNCATE METRICS sre")
-            .expect("reset");
+        primary.exec("TRUNCATE METRICS sre");
         let reset = published(&primary, applier.last_applied_lsn());
         assert!(!reset.is_empty());
         let check = |expected: &str, recreated: bool| {
@@ -1528,7 +1518,7 @@ mod tests {
             assert_eq!(history(&replica), [3.0]);
         };
         check("red_metrics_rollup_sre_1h_g2", false);
-        primary.execute_query("DROP METRICS sre").expect("drop");
+        primary.exec("DROP METRICS sre");
         primary.execute_query(create).expect(create);
         check("red_metrics_rollup_sre_1h_g3", true);
     }
@@ -2093,7 +2083,7 @@ mod tests {
                 "CREATE TABLE own (id INTEGER)".to_string(),
                 format!("INSERT INTO own (id) VALUES {}", own.join(", ")),
             ] {
-                replica.execute_query(&sql).expect("rows of the replica");
+                replica.exec(&sql);
             }
             let mut row = 0;
             for change in ["UPDATE t SET n = 10", "DELETE FROM t"] {
@@ -2272,7 +2262,7 @@ mod tests {
         assert!(replica.index_store_ref().list_indices("notes").is_empty());
 
         let waiting = || {
-            let peek = replica.execute_query("QUEUE PEEK jobs 10").expect("peek");
+            let peek = replica.exec("QUEUE PEEK jobs 10");
             peek.result.records.len()
         };
         run("CREATE QUEUE jobs");
@@ -2463,9 +2453,7 @@ mod tests {
             unsealed(&promoted, "keys.main").as_deref(),
             Some("plain-main")
         );
-        promoted
-            .execute_query("VAULT PUT keys.main = 'plain-new'")
-            .expect("write after the promotion");
+        promoted.exec("VAULT PUT keys.main = 'plain-new'");
         assert_eq!(
             unsealed(&promoted, "keys.main").as_deref(),
             Some("plain-new")
@@ -2588,7 +2576,7 @@ mod tests {
         let (primary, _users) = open(&path("primary.rdb"), ReplicationConfig::primary());
         let (replica, _copied) = open(&path("replica.rdb"), ReplicationConfig::standalone());
         let applier = LogicalChangeApplier::new(0);
-        primary.execute_query("CREATE GRAPH people").expect("graph");
+        primary.exec("CREATE GRAPH people");
         follow(&primary, &replica, &applier);
         let on = |connection: u64, sql: &str| {
             set_current_connection_id(connection);
@@ -2773,9 +2761,7 @@ mod tests {
         let path = |name: &str| directory.path().join(name);
         let (primary, _users) = open(&path("primary.rdb"), ReplicationConfig::primary());
         let applier = LogicalChangeApplier::new(0);
-        primary
-            .execute_query("CREATE TABLE sales (id INT)")
-            .expect("table");
+        primary.exec("CREATE TABLE sales (id INT)");
         let (replica, copied) = open(&path("replica.rdb"), ReplicationConfig::standalone());
         follow(&primary, &replica, &applier);
         drop((copied, replica));
@@ -2808,12 +2794,8 @@ mod tests {
         let (primary, _users) = open(&path("primary.rdb"), ReplicationConfig::primary());
         let applier = LogicalChangeApplier::new(0);
         let (replica, copied) = open(&path("replica.rdb"), ReplicationConfig::standalone());
-        primary
-            .execute_query("CREATE TABLE sales (id INT)")
-            .expect("table");
-        primary
-            .execute_query("INSERT INTO sales (id) VALUES (1), (2)")
-            .expect("rows");
+        primary.exec("CREATE TABLE sales (id INT)");
+        primary.exec("INSERT INTO sales (id) VALUES (1), (2)");
         follow(&primary, &replica, &applier);
         for sql in [
             "CREATE MATERIALIZED VIEW stored AS SELECT id FROM sales WHERE id = 1",
@@ -2837,9 +2819,7 @@ mod tests {
             answer(&replica, "SELECT id FROM stored"),
             [[Some(Value::Integer(2))]]
         );
-        primary
-            .execute_query("DROP MATERIALIZED VIEW stored")
-            .expect("drop");
+        primary.exec("DROP MATERIALIZED VIEW stored");
         follow(&primary, &replica, &applier);
         assert!(replica.execute_query("SELECT id FROM stored").is_err());
     }
@@ -3033,9 +3013,7 @@ mod tests {
         let (promoted, _copied) = open(&replica_path, ReplicationConfig::primary());
         assert_eq!(ids(&promoted, "some"), [id(1)]);
         assert!(promoted.execute_query("SELECT id FROM gone").is_err());
-        promoted
-            .execute_query("CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE id = 2")
-            .expect("replace");
+        promoted.exec("CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE id = 2");
         assert_eq!(ids(&promoted, "some"), [id(2)]);
     }
 
@@ -3066,7 +3044,7 @@ mod tests {
         primary.execute_query(sql).expect(sql);
         follow(&primary, &replica, &applier);
         assert_eq!(ids(), [[Some(Value::Integer(2))]]);
-        primary.execute_query("DROP VIEW some").expect("drop");
+        primary.exec("DROP VIEW some");
         follow(&primary, &replica, &applier);
         assert!(replica.execute_query("SELECT id FROM some").is_err());
     }

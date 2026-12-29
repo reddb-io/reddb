@@ -1,8 +1,11 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use reddb_server::RedDBRuntime;
+use runtime_ext::RuntimeTestExt;
 use std::time::{Duration, Instant};
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -55,9 +58,7 @@ fn wait_above_operator_set_cap_is_rejected_with_active_cap_value() {
         msg.contains("queue.max_wait_ms"),
         "error should name the cap key, got: {msg:?}"
     );
-    let read = rt
-        .execute_query("QUEUE READ qwait_cap_tight GROUP workers CONSUMER c1 COUNT 1 WAIT 250ms")
-        .expect("WAIT at the cap should be accepted");
+    let read = rt.exec("QUEUE READ qwait_cap_tight GROUP workers CONSUMER c1 COUNT 1 WAIT 250ms");
     assert!(read.result.records.is_empty());
 }
 
@@ -85,9 +86,7 @@ fn wait_inside_explicit_transaction_is_rejected_as_autocommit_only() {
         "rejection should be immediate, no parking, elapsed={elapsed:?}"
     );
     exec(&rt, "ROLLBACK");
-    let read = rt
-        .execute_query("QUEUE READ qwait_txn GROUP workers CONSUMER c1 COUNT 1 WAIT 100ms")
-        .expect("autocommit WAIT after rollback should be accepted");
+    let read = rt.exec("QUEUE READ qwait_txn GROUP workers CONSUMER c1 COUNT 1 WAIT 100ms");
     assert!(read.result.records.is_empty());
 }
 
@@ -98,9 +97,7 @@ fn wait_with_no_clause_is_unaffected_by_cap_and_txn_checks() {
     exec(&rt, "QUEUE GROUP CREATE qwait_none workers");
 
     exec(&rt, "BEGIN");
-    let read = rt
-        .execute_query("QUEUE READ qwait_none GROUP workers CONSUMER c1 COUNT 1")
-        .expect("non-WAIT read inside a txn is still accepted");
+    let read = rt.exec("QUEUE READ qwait_none GROUP workers CONSUMER c1 COUNT 1");
     assert!(read.result.records.is_empty());
     exec(&rt, "COMMIT");
 }

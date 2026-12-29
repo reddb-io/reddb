@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -82,13 +85,9 @@ fn get(addr: std::net::SocketAddr, path: &str) -> serde_json::Value {
 #[test]
 fn collection_pages_bound_payload_memory_and_preserve_cursor_and_row_schema() {
     let _measurement = measurement_lock();
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-    runtime
-        .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-        .unwrap();
-    runtime
-        .execute_query("CREATE TABLE wide_rows (id INTEGER, payload JSON)")
-        .unwrap();
+    let runtime = RedDBRuntime::in_memory().unwrap();
+    runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
+    runtime.exec("CREATE TABLE wide_rows (id INTEGER, payload JSON)");
     let payload = format!("{{\"value\":\"{}\"}}", "x".repeat(16 * 1024)).into_bytes();
     for start in (0_i64..1024).step_by(64) {
         let mut params = Vec::with_capacity(128);
@@ -197,16 +196,10 @@ fn cold_vault_reads_do_not_retain_all_version_payloads() {
         )
         .expect("test certificate"),
     ));
-    runtime
-        .execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-        .expect("vault");
+    runtime.exec("CREATE VAULT secrets WITH OWN MASTER KEY");
     let plaintext = ascii_noise(256 * 1024);
-    runtime
-        .execute_query(&format!("VAULT PUT secrets.seed = '{plaintext}'"))
-        .expect("large version");
-    runtime
-        .execute_query("ROTATE VAULT secrets.seed = 'latest'")
-        .expect("small latest version");
+    runtime.exec(&format!("VAULT PUT secrets.seed = '{plaintext}'"));
+    runtime.exec("ROTATE VAULT secrets.seed = 'latest'");
     let manager = store.get_collection("secrets").expect("secrets");
     let mut large = None;
     let mut small = None;
@@ -248,7 +241,7 @@ fn cold_vault_reads_do_not_retain_all_version_payloads() {
         runtime.invalidate_result_cache();
         let baseline = LIVE_BYTES.load(Ordering::Relaxed);
         PEAK_BYTES.store(baseline, Ordering::Relaxed);
-        let result = runtime.execute_query(query).expect("Vault read");
+        let result = runtime.exec(query);
         let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
         eprintln!("cold_vault_versions={VERSIONS} query={query} extra_peak_bytes={extra}");
         assert!(
@@ -294,10 +287,9 @@ fn cold_collection_pages_include_persisted_rows_in_runtime_and_http() {
     let _measurement = measurement_lock();
     let (_directory, runtime) = cold_runtime();
     runtime
-        .execute_query(
+        .exec(
             r#"CREATE TABLE native_scan ("key" TEXT, "value" TEXT, "version" INT, "tombstone" BOOLEAN)"#,
-        )
-        .expect("declare native scan");
+        );
     install_native_history(
         &runtime,
         "native_scan",
@@ -307,8 +299,7 @@ fn cold_collection_pages_include_persisted_rows_in_runtime_and_http() {
         |version| Value::text(format!("persisted-{version}")),
     );
     runtime
-        .execute_query(r#"INSERT INTO native_scan ("key","value","version","tombstone") VALUES ('overlay','resident',7,false)"#)
-        .expect("resident overlay");
+        .exec(r#"INSERT INTO native_scan ("key","value","version","tombstone") VALUES ('overlay','resident',7,false)"#);
     let mut identities = Vec::new();
     let mut cursor = None;
     loop {
@@ -367,10 +358,9 @@ fn cold_collection_scan_propagates_decode_limit_instead_of_returning_empty_page(
     let _measurement = measurement_lock();
     let (_directory, runtime) = cold_runtime();
     runtime
-        .execute_query(
+        .exec(
             r#"CREATE TABLE denied_scan ("key" TEXT, "value" TEXT, "version" INT, "tombstone" BOOLEAN)"#,
-        )
-        .expect("declare denied scan");
+        );
     install_native_history(&runtime, "denied_scan", "wide", 1, 32, |_| {
         Value::text("x".repeat(1024))
     });
@@ -387,9 +377,9 @@ fn cold_collection_scan_propagates_decode_limit_instead_of_returning_empty_page(
 fn cold_collection_page_skips_payloads_before_its_requested_window() {
     let _measurement = measurement_lock();
     let (_directory, runtime) = cold_runtime();
-    runtime
-        .execute_query(r#"CREATE TABLE skip_scan ("key" TEXT, "value" TEXT, "version" INT, "tombstone" BOOLEAN)"#)
-        .expect("declare skip scan");
+    runtime.exec(
+        r#"CREATE TABLE skip_scan ("key" TEXT, "value" TEXT, "version" INT, "tombstone" BOOLEAN)"#,
+    );
     install_native_history(
         &runtime,
         "skip_scan",
@@ -420,8 +410,7 @@ fn cold_collection_page_skips_payloads_before_its_requested_window() {
         assert!(error.to_string().contains("limit"), "{error}");
     }
     runtime
-        .execute_query(r#"CREATE TABLE visible_scan ("key" TEXT, "value" TEXT, "version" INT, "tombstone" BOOLEAN)"#)
-        .unwrap();
+        .exec(r#"CREATE TABLE visible_scan ("key" TEXT, "value" TEXT, "version" INT, "tombstone" BOOLEAN)"#);
     install_native_history(
         &runtime,
         "visible_scan",
@@ -458,7 +447,7 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
 
     let _measurement = measurement_lock();
     let (_directory, cold) = cold_runtime();
-    let resident = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("resident runtime");
+    let resident = RedDBRuntime::in_memory().expect("resident runtime");
     resident.db().store().get_or_create_collection("wire_rows");
     cold.db().store().get_or_create_collection("wire_rows");
     let store = cold.db().store();
@@ -631,9 +620,7 @@ fn install_native_history(
 fn cold_config_current_reads_and_writes_do_not_retain_old_payloads() {
     let _measurement = measurement_lock();
     let (_directory, runtime) = cold_runtime();
-    runtime
-        .execute_query("PUT CONFIG cfg_versions seed = 'initial'")
-        .expect("declare config");
+    runtime.exec("PUT CONFIG cfg_versions seed = 'initial'");
     let large = Value::text(ascii_noise(1024 * 1024));
     const VERSIONS: u64 = 16;
     install_native_history(
@@ -655,7 +642,7 @@ fn cold_config_current_reads_and_writes_do_not_retain_old_payloads() {
         runtime.invalidate_result_cache();
         let baseline = LIVE_BYTES.load(Ordering::Relaxed);
         PEAK_BYTES.store(baseline, Ordering::Relaxed);
-        let result = runtime.execute_query(query).expect("current Config read");
+        let result = runtime.exec(query);
         let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
         eprintln!("cold_config_versions={VERSIONS} query={query} extra_peak_bytes={extra}");
         assert!(
@@ -670,9 +657,7 @@ fn cold_config_current_reads_and_writes_do_not_retain_old_payloads() {
     }
     let baseline = LIVE_BYTES.load(Ordering::Relaxed);
     PEAK_BYTES.store(baseline, Ordering::Relaxed);
-    runtime
-        .execute_query("PUT CONFIG cfg_versions seed = 'updated'")
-        .expect("next version");
+    runtime.exec("PUT CONFIG cfg_versions seed = 'updated'");
     let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
     eprintln!("cold_config_versions={VERSIONS} mutation=PUT extra_peak_bytes={extra}");
     assert!(
@@ -688,9 +673,7 @@ fn cold_config_current_reads_and_writes_do_not_retain_old_payloads() {
             .count(),
         VERSIONS as usize
     );
-    let history = runtime
-        .execute_query("HISTORY CONFIG cfg_versions seed")
-        .expect("full retained history");
+    let history = runtime.exec("HISTORY CONFIG cfg_versions seed");
     let versions: Vec<_> = history
         .result
         .records

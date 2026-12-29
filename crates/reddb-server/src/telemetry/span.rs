@@ -88,7 +88,6 @@ pub fn listener_span(transport: &'static str, bind: impl std::fmt::Display) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RedDBOptions;
     use crate::auth::{Role, UserId};
     use crate::runtime::execution_context as context;
     use crate::RedDBRuntime;
@@ -150,7 +149,7 @@ mod tests {
     }
 
     fn logged(test: impl FnOnce(&RedDBRuntime, &Seen)) {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let seen = Seen::default();
         let subscriber = tracing_subscriber::registry().with(seen.clone());
         tracing::subscriber::with_default(subscriber, || {

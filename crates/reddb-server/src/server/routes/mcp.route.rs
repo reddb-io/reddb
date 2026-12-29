@@ -175,7 +175,6 @@ fn mcp_rpc(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RedDBOptions;
     use crate::json::from_str as json_from_str;
     use crate::runtime::RedDBRuntime;
     use std::collections::BTreeMap;
@@ -186,7 +185,7 @@ mod tests {
             require_auth: true,
             ..AuthConfig::default()
         }));
-        let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("memory runtime");
+        let rt = RedDBRuntime::memory_only().expect("memory runtime");
         let server = RedDBServer::new(rt).with_auth(Arc::clone(&store));
         store.create_user("reader", "pw", Role::Read).unwrap();
         store.create_user("writer", "pw", Role::Write).unwrap();
@@ -467,13 +466,9 @@ mod tests {
 
     #[test]
     fn http_mcp_accept_text_toon_negotiates_toon_rpc_tool_output() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE metrics (id BIGINT PRIMARY KEY, label TEXT, val BIGINT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO metrics (id, label, val) VALUES (1, 'cpu', 42)")
-            .expect("seed");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime.exec("CREATE TABLE metrics (id BIGINT PRIMARY KEY, label TEXT, val BIGINT)");
+        runtime.exec("INSERT INTO metrics (id, label, val) VALUES (1, 'cpu', 42)");
         let server = RedDBServer::new(runtime);
 
         let mut headers = BTreeMap::new();

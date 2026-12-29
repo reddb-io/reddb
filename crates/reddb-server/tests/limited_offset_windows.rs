@@ -1,24 +1,21 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
+use runtime_ext::RuntimeTestExt;
 
 fn fixture() -> RedDBRuntime {
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("fixture runtime opens");
-    runtime
-        .execute_query("CREATE TABLE page_rows (id INTEGER)")
-        .expect("fixture table is created");
+    let runtime = RedDBRuntime::in_memory().expect("fixture runtime opens");
+    runtime.exec("CREATE TABLE page_rows (id INTEGER)");
     for id in 0..10 {
-        runtime
-            .execute_query(&format!("INSERT INTO page_rows (id) VALUES ({id})"))
-            .expect("fixture row is inserted");
+        runtime.exec(&format!("INSERT INTO page_rows (id) VALUES ({id})"));
     }
     runtime
 }
 
 fn identifiers(runtime: &RedDBRuntime, query: &str) -> Vec<String> {
     runtime
-        .execute_query(query)
-        .expect("valid page query")
+        .exec(query)
         .result
         .records
         .iter()
@@ -108,9 +105,7 @@ fn filtered_windows_count_only_matching_rows() {
 fn finite_windows_preserve_explicit_projection_aliases() {
     let runtime = fixture();
     let expected = identifiers(&runtime, "SELECT id FROM page_rows");
-    let result = runtime
-        .execute_query("SELECT id AS selected_id FROM page_rows LIMIT 2 OFFSET 3")
-        .expect("projected page executes");
+    let result = runtime.exec("SELECT id AS selected_id FROM page_rows LIMIT 2 OFFSET 3");
     assert_eq!(result.result.records.len(), 2);
     for (record, expected) in result.result.records.iter().zip(expected.iter().skip(3)) {
         assert_eq!(

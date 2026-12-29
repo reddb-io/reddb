@@ -501,17 +501,16 @@ fn stable_oid(input: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RedDBOptions, RedDBRuntime};
+    use crate::RedDBRuntime;
 
     fn runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
+        RedDBRuntime::in_memory().expect("runtime")
     }
 
     #[test]
     fn information_schema_columns_comes_from_red_columns() {
         let rt = runtime();
-        rt.execute_query("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL)")
-            .expect("create users");
+        rt.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL)");
 
         let result = translate_pg_catalog_query(
             &rt,
@@ -544,10 +543,8 @@ mod tests {
     #[test]
     fn pg_indexes_comes_from_red_indices() {
         let rt = runtime();
-        rt.execute_query("CREATE TABLE users (id INT, email TEXT)")
-            .expect("create users");
-        rt.execute_query("CREATE INDEX users_email_idx ON users (email) USING HASH")
-            .expect("create index");
+        rt.exec("CREATE TABLE users (id INT, email TEXT)");
+        rt.exec("CREATE INDEX users_email_idx ON users (email) USING HASH");
 
         let result = translate_pg_catalog_query(&rt, "SELECT * FROM pg_catalog.pg_indexes")
             .expect("translate")
@@ -563,10 +560,8 @@ mod tests {
     #[test]
     fn pg_class_lists_tables_and_indexes() {
         let rt = runtime();
-        rt.execute_query("CREATE TABLE users (id INT, email TEXT)")
-            .expect("create users");
-        rt.execute_query("CREATE INDEX users_email_idx ON users (email)")
-            .expect("create index");
+        rt.exec("CREATE TABLE users (id INT, email TEXT)");
+        rt.exec("CREATE INDEX users_email_idx ON users (email)");
 
         let result = translate_pg_catalog_query(&rt, "SELECT * FROM pg_catalog.pg_class")
             .expect("translate")

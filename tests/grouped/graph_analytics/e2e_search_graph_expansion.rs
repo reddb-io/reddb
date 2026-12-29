@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{SearchContextInput, VcsUseCases};
 use reddb::runtime::{ContextSearchResult, DiscoveryMethod};
 use reddb::storage::{EntityData, EntityKind};
@@ -379,9 +380,7 @@ fn search_graph_edge_versions_follow_reader_snapshot() {
     execute(&runtime, "BEGIN");
     set_current_connection_id(75012);
     execute(&runtime, "BEGIN");
-    let changed = runtime
-        .execute_query("UPDATE links EDGES SET visible=false WHERE label='step'")
-        .expect("update edges");
+    let changed = runtime.exec("UPDATE links EDGES SET visible=false WHERE label='step'");
     assert_eq!(
         changed.affected_rows, 2,
         "fixture writer updated both edges"

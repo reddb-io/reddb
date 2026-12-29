@@ -1,6 +1,10 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::replication::ReplicationConfig;
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime};
+#[allow(unused_imports)]
+use runtime_ext::RuntimeTestExt;
 
 fn is_catalog_create_envelope(record: &reddb_server::replication::cdc::ChangeRecord) -> bool {
     use reddb_server::replication::cdc::ChangeOperation;
@@ -60,24 +64,19 @@ fn rollback_never_publishes_logical_changes() {
             .with_replication(ReplicationConfig::primary()),
     )
     .expect("primary");
-    runtime
-        .execute_query("CREATE TABLE rollback_rows (id INT)")
-        .expect("schema");
+    runtime.exec("CREATE TABLE rollback_rows (id INT)");
     let before = runtime.primary_logical_head_lsn();
     set_current_connection_id(9001);
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query("INSERT INTO rollback_rows (id) VALUES (42)")
-        .expect("insert");
+    runtime.exec("BEGIN");
+    runtime.exec("INSERT INTO rollback_rows (id) VALUES (42)");
     let during = runtime.primary_logical_head_lsn();
-    runtime.execute_query("ROLLBACK").expect("rollback");
+    runtime.exec("ROLLBACK");
     clear_current_connection_id();
     assert_eq!(during, before, "uncommitted changes must remain private");
     assert_eq!(runtime.primary_logical_head_lsn(), before);
     assert!(logical_records(&runtime).is_empty());
     assert!(runtime
-        .execute_query("SELECT * FROM rollback_rows")
-        .expect("query")
+        .exec("SELECT * FROM rollback_rows")
         .result
         .records
         .is_empty());
@@ -91,15 +90,13 @@ fn approximate_search_on_a_replica_finds_vectors_that_arrive_later() {
             .with_replication(ReplicationConfig::primary()),
     )
     .expect("primary");
-    let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
+    let replica = RedDBRuntime::in_memory().expect("replica store");
     for runtime in [&primary, &replica] {
-        runtime
-            .execute_query("CREATE VECTOR places DIM 2 METRIC cosine")
-            .expect("schema");
+        runtime.exec("CREATE VECTOR places DIM 2 METRIC cosine");
     }
     let nearest = |runtime: &RedDBRuntime, point: &str| {
         let sql = format!("VECTOR SEARCH places SIMILAR TO {point} MODE APPROXIMATE LIMIT 1");
-        let found = runtime.execute_query(&sql).expect("search").result.records;
+        let found = runtime.exec(&sql).result.records;
         found
             .first()
             .and_then(|row| row.get("content"))
@@ -124,11 +121,9 @@ fn approximate_search_on_a_replica_finds_vectors_that_arrive_later() {
         applied = records.len();
     };
     let insert = |rows: &str| {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO places VECTOR (embedding, content) VALUES {rows}"
-            ))
-            .expect("insert");
+        primary.exec(&format!(
+            "INSERT INTO places VECTOR (embedding, content) VALUES {rows}"
+        ));
     };
     insert("([1, 0], 'east')");
     catch_up();
@@ -159,14 +154,12 @@ fn a_replica_gets_the_edges_of_a_new_node() {
                 .with_replication(ReplicationConfig::primary()),
         )
         .expect("primary");
-        let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
+        let replica = RedDBRuntime::in_memory().expect("replica store");
         for runtime in [&primary, &replica] {
-            runtime.execute_query("CREATE GRAPH people").expect("graph");
+            runtime.exec("CREATE GRAPH people");
         }
         if versioned {
-            primary
-                .execute_query("ALTER TABLE people SET VERSIONED = true")
-                .expect("versioned");
+            primary.exec("ALTER TABLE people SET VERSIONED = true");
         }
         let entities = EntityUseCases::new(&primary);
         let node = |label: &str, targets: &[EntityId]| {
@@ -198,9 +191,7 @@ fn a_replica_gets_the_edges_of_a_new_node() {
                 .expect("apply");
         }
         let edges = |runtime: &RedDBRuntime| {
-            let found = runtime
-                .execute_query("MATCH (a)-[e:knows]->(b) RETURN a.label AS a, b.label AS b")
-                .expect("edges");
+            let found = runtime.exec("MATCH (a)-[e:knows]->(b) RETURN a.label AS a, b.label AS b");
             let mut edges: Vec<_> = found
                 .result
                 .records
@@ -221,33 +212,21 @@ fn commit_publishes_only_surviving_savepoint_changes_in_commit_order() {
     let path = directory.path().join("primary.rdb");
     let options = RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
     let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
-    let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
+    let replica = RedDBRuntime::in_memory().expect("replica store");
     for runtime in [&primary, &replica] {
-        runtime
-            .execute_query("CREATE TABLE committed_rows (id INT)")
-            .expect("schema");
+        runtime.exec("CREATE TABLE committed_rows (id INT)");
     }
     let schema = primary.primary_logical_head_lsn();
     set_current_connection_id(9002);
-    primary.execute_query("BEGIN").expect("begin");
-    primary
-        .execute_query("INSERT INTO committed_rows (id) VALUES (1)")
-        .expect("insert");
-    primary
-        .execute_query("SAVEPOINT discarded")
-        .expect("savepoint");
-    primary
-        .execute_query("INSERT INTO committed_rows (id) VALUES (2)")
-        .expect("insert");
-    primary
-        .execute_query("ROLLBACK TO SAVEPOINT discarded")
-        .expect("rollback savepoint");
+    primary.exec("BEGIN");
+    primary.exec("INSERT INTO committed_rows (id) VALUES (1)");
+    primary.exec("SAVEPOINT discarded");
+    primary.exec("INSERT INTO committed_rows (id) VALUES (2)");
+    primary.exec("ROLLBACK TO SAVEPOINT discarded");
     clear_current_connection_id();
-    primary
-        .execute_query("INSERT INTO committed_rows (id) VALUES (3)")
-        .expect("autocommit");
+    primary.exec("INSERT INTO committed_rows (id) VALUES (3)");
     set_current_connection_id(9002);
-    primary.execute_query("COMMIT").expect("commit");
+    primary.exec("COMMIT");
     clear_current_connection_id();
     let records = logical_records(&primary);
     assert_eq!(records.len(), 2, "aborted savepoint must not be published");
@@ -267,16 +246,14 @@ fn commit_publishes_only_surviving_savepoint_changes_in_commit_order() {
     }
     assert_eq!(
         replica
-            .execute_query("SELECT * FROM committed_rows")
-            .expect("query")
+            .exec("SELECT * FROM committed_rows")
             .result
             .records
             .len(),
         2
     );
     assert!(replica
-        .execute_query("SELECT * FROM committed_rows WHERE id = 2")
-        .expect("query")
+        .exec("SELECT * FROM committed_rows WHERE id = 2")
         .result
         .records
         .is_empty());
@@ -299,12 +276,8 @@ fn durable_transaction_recovers_projection_after_process_loss() {
             RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("primary");
-            runtime
-                .execute_query("CREATE TABLE crash_rows (id INT)")
-                .expect("schema");
-            runtime
-                .execute_query("INSERT INTO crash_rows (id) VALUES (99)")
-                .expect("seed deleted row");
+            runtime.exec("CREATE TABLE crash_rows (id INT)");
+            runtime.exec("INSERT INTO crash_rows (id) VALUES (99)");
             runtime.flush().expect("checkpoint schema");
         }
         let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
@@ -323,9 +296,7 @@ fn durable_transaction_recovers_projection_after_process_loss() {
             "{point}: the process stopped before the commit"
         );
         let recovered = RedDBRuntime::with_options(options.clone()).expect("recover");
-        let rows = recovered
-            .execute_query("SELECT id FROM crash_rows ORDER BY id")
-            .expect("query");
+        let rows = recovered.exec("SELECT id FROM crash_rows ORDER BY id");
         let ids: Vec<String> = rows
             .result
             .records
@@ -365,27 +336,17 @@ fn transaction_projection_crash_child() {
     )
     .expect("primary");
     set_current_connection_id(9010);
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query("INSERT INTO crash_rows (id) VALUES (1), (2)")
-        .expect("insert");
-    runtime
-        .execute_query("SAVEPOINT removed")
-        .expect("savepoint");
-    runtime
-        .execute_query("INSERT INTO crash_rows (id) VALUES (3)")
-        .expect("discarded insert");
-    runtime
-        .execute_query("ROLLBACK TO SAVEPOINT removed")
-        .expect("rollback savepoint");
-    runtime
-        .execute_query("DELETE FROM crash_rows WHERE id = 99")
-        .expect("delete");
+    runtime.exec("BEGIN");
+    runtime.exec("INSERT INTO crash_rows (id) VALUES (1), (2)");
+    runtime.exec("SAVEPOINT removed");
+    runtime.exec("INSERT INTO crash_rows (id) VALUES (3)");
+    runtime.exec("ROLLBACK TO SAVEPOINT removed");
+    runtime.exec("DELETE FROM crash_rows WHERE id = 99");
     let point = std::env::var("REDDB_TRANSACTION_REPLICATION_CRASH_TEST").expect("crash point");
     let marker = std::path::Path::new(&path).with_extension("committing");
     std::fs::write(marker, b"").expect("marker");
     std::env::set_var("REDDB_TRANSACTION_REPLICATION_CRASH_AT", point);
-    runtime.execute_query("COMMIT").expect("commit");
+    runtime.exec("COMMIT");
     panic!("expected crash point");
 }
 
@@ -659,8 +620,7 @@ fn a_statement_and_its_records_survive_a_crash_together() {
             );
 
             let primary = RedDBRuntime::with_options(options.clone()).expect("recover");
-            let replica =
-                RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
+            let replica = RedDBRuntime::in_memory().expect("replica store");
             for sql in *setup {
                 run(&replica, sql);
             }
@@ -746,7 +706,7 @@ fn statement_crash_child() {
     std::fs::write(marker, b"").expect("marker");
     let point = std::env::var("REDDB_STATEMENT_CRASH_POINT").expect("crash point");
     std::env::set_var("REDDB_TRANSACTION_REPLICATION_CRASH_AT", point);
-    runtime.execute_query(&sql).expect("statement");
+    runtime.exec(&sql);
     panic!("expected crash point");
 }
 
@@ -836,8 +796,7 @@ fn queue_commands_at_a_crash(versioned: bool) {
             );
 
             let primary = RedDBRuntime::with_options(options.clone()).expect("recover");
-            let replica =
-                RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
+            let replica = RedDBRuntime::in_memory().expect("replica store");
             for record in logical_records(&primary) {
                 reddb_server::replication::logical::LogicalChangeApplier::apply_record(
                     replica.db().as_ref(),
@@ -862,7 +821,7 @@ fn queue_commands_at_a_crash(versioned: bool) {
                 wrong.push(format!("{name}, {point}: messages {here:?}"));
             }
             if name == "push with a key" {
-                primary.execute_query(&command).expect("the same PUSH");
+                primary.exec(&command);
                 let messages = queue_rows(&primary)[0].len();
                 if messages != 5 {
                     wrong.push(format!("{name}, {point}: {messages} messages, not 5"));
@@ -883,12 +842,8 @@ fn pushes_at_the_same_time_respect_their_key_and_the_size_of_the_queue() {
             options = options.with_replication(replication);
         }
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        runtime
-            .execute_query("CREATE QUEUE jobs")
-            .expect("first queue");
-        runtime
-            .execute_query("CREATE QUEUE small MAX_SIZE 5")
-            .expect("second queue");
+        runtime.exec("CREATE QUEUE jobs");
+        runtime.exec("CREATE QUEUE small MAX_SIZE 5");
         let start = std::sync::Barrier::new(CLIENTS);
         let answers: Vec<_> = std::thread::scope(|scope| {
             let clients: Vec<_> = (0..CLIENTS)
@@ -897,9 +852,7 @@ fn pushes_at_the_same_time_respect_their_key_and_the_size_of_the_queue() {
                     scope.spawn(move || {
                         set_current_connection_id(7_000 + client as u64);
                         start.wait();
-                        let same_key = runtime
-                            .execute_query("QUEUE PUSH jobs 'once' DEDUP 'k'")
-                            .expect("PUSH with a key");
+                        let same_key = runtime.exec("QUEUE PUSH jobs 'once' DEDUP 'k'");
                         let id = same_key.result.records[0]
                             .get("message_id")
                             .and_then(|value| value.as_text())
@@ -937,9 +890,7 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     let path = directory.path().join("primary.rdb");
     let options = RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
     let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
-    primary
-        .execute_query("CREATE TABLE durable_rows (id INT)")
-        .expect("schema");
+    primary.exec("CREATE TABLE durable_rows (id INT)");
     let schema = primary.primary_logical_head_lsn();
     let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
     close_spool(&primary.primary_replication().expect("primary replication"));
@@ -947,11 +898,9 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     std::fs::rename(&spool, &saved).expect("retain original spool");
     std::fs::create_dir(&spool).expect("make spool append fail");
     set_current_connection_id(9020);
-    primary.execute_query("BEGIN").expect("begin");
-    primary
-        .execute_query("INSERT INTO durable_rows (id) VALUES (1)")
-        .expect("insert");
-    primary.execute_query("COMMIT").expect("stored");
+    primary.exec("BEGIN");
+    primary.exec("INSERT INTO durable_rows (id) VALUES (1)");
+    primary.exec("COMMIT");
     clear_current_connection_id();
     let replication = primary.primary_replication().expect("primary replication");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -969,8 +918,7 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     );
     assert_eq!(
         primary
-            .execute_query("SELECT * FROM durable_rows")
-            .expect("local rows")
+            .exec("SELECT * FROM durable_rows")
             .result
             .records
             .len(),
@@ -978,18 +926,14 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     );
     std::fs::remove_dir(&spool).expect("remove injected failure");
     std::fs::rename(&saved, &spool).expect("restore original spool");
-    primary
-        .execute_query("INSERT INTO durable_rows (id) VALUES (3)")
-        .expect("recover and publish");
+    primary.exec("INSERT INTO durable_rows (id) VALUES (3)");
     let records = logical_records(&primary);
     assert_eq!(
         records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
         vec![schema + 1, schema + 2, schema + 3]
     );
-    let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
-    replica
-        .execute_query("CREATE TABLE durable_rows (id INT)")
-        .expect("replica schema");
+    let replica = RedDBRuntime::in_memory().expect("replica store");
+    replica.exec("CREATE TABLE durable_rows (id INT)");
     let applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
     for record in &records {
         applier
@@ -1002,8 +946,7 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     }
     assert_eq!(
         replica
-            .execute_query("SELECT * FROM durable_rows")
-            .expect("replica rows")
+            .exec("SELECT * FROM durable_rows")
             .result
             .records
             .len(),
@@ -1088,19 +1031,11 @@ fn transaction_batch_is_one_record_and_cdc_cursor_survives_reopen() {
     let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
         .with_replication(ReplicationConfig::primary());
     let primary = RedDBRuntime::with_options(options.clone()).expect("primary runtime should open");
-    primary
-        .execute_query("CREATE TABLE batched (id INT)")
-        .expect("batched table should be created");
+    primary.exec("CREATE TABLE batched (id INT)");
     set_current_connection_id(9030);
-    primary
-        .execute_query("BEGIN")
-        .expect("transaction should begin");
-    primary
-        .execute_query("INSERT INTO batched (id) VALUES (1), (2), (3)")
-        .expect("batched insert should succeed");
-    primary
-        .execute_query("COMMIT")
-        .expect("insert transaction should commit");
+    primary.exec("BEGIN");
+    primary.exec("INSERT INTO batched (id) VALUES (1), (2), (3)");
+    primary.exec("COMMIT");
     clear_current_connection_id();
     let records = logical_records(&primary);
     assert_eq!(records.len(), 1);
@@ -1109,23 +1044,15 @@ fn transaction_batch_is_one_record_and_cdc_cursor_survives_reopen() {
         reddb_server::replication::cdc::ChangeOperation::Transaction
     );
     set_current_connection_id(9030);
-    primary
-        .execute_query("BEGIN")
-        .expect("transaction should begin");
-    primary
-        .execute_query("DELETE FROM batched")
-        .expect("batched delete should succeed");
-    primary
-        .execute_query("COMMIT")
-        .expect("delete transaction should commit");
+    primary.exec("BEGIN");
+    primary.exec("DELETE FROM batched");
+    primary.exec("COMMIT");
     clear_current_connection_id();
     let before = primary.cdc_current_lsn();
     assert!(before >= 6);
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("primary runtime should reopen");
-    reopened
-        .execute_query("INSERT INTO batched (id) VALUES (4)")
-        .expect("post-reopen insert should succeed");
+    reopened.exec("INSERT INTO batched (id) VALUES (4)");
     assert!(reopened.cdc_current_lsn() > before);
     assert_eq!(logical_records(&reopened).len(), 3);
 }
@@ -1136,13 +1063,9 @@ fn oversized_transaction_cannot_commit_a_partial_source_or_projection() {
     let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
         .with_replication(ReplicationConfig::primary());
     let primary = RedDBRuntime::with_options(options.clone()).expect("primary runtime should open");
-    primary
-        .execute_query("CREATE TABLE bounded (id INT, payload BLOB)")
-        .expect("bounded table should be created");
+    primary.exec("CREATE TABLE bounded (id INT, payload BLOB)");
     set_current_connection_id(9040);
-    primary
-        .execute_query("BEGIN")
-        .expect("transaction should begin");
+    primary.exec("BEGIN");
     let mut seed = 1u64;
     let bytes = (0..5 * 1024 * 1024)
         .map(|_| {
@@ -1166,8 +1089,7 @@ fn oversized_transaction_cannot_commit_a_partial_source_or_projection() {
     assert!(primary.execute_query("COMMIT").is_err());
     clear_current_connection_id();
     assert!(primary
-        .execute_query("SELECT id FROM bounded")
-        .expect("bounded table should remain queryable")
+        .exec("SELECT id FROM bounded")
         .result
         .records
         .is_empty());
@@ -1175,8 +1097,7 @@ fn oversized_transaction_cannot_commit_a_partial_source_or_projection() {
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("primary runtime should reopen");
     assert!(reopened
-        .execute_query("SELECT id FROM bounded")
-        .expect("bounded table should remain queryable after reopen")
+        .exec("SELECT id FROM bounded")
         .result
         .records
         .is_empty());
@@ -1189,28 +1110,22 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
     let options = RedDBOptions::persistent(directory.path().join("primary_batch.rdb"))
         .with_replication(ReplicationConfig::primary());
     let primary = RedDBRuntime::with_options(options.clone()).expect("primary runtime should open");
-    primary
-        .execute_query("CREATE TABLE bulk_items (id INT, note TEXT)")
-        .expect("table should be created");
+    primary.exec("CREATE TABLE bulk_items (id INT, note TEXT)");
     let schema = primary.primary_logical_head_lsn();
 
     let values = (1..=50)
         .map(|i| format!("({i}, 'row-{i}')"))
         .collect::<Vec<_>>()
         .join(", ");
-    primary
-        .execute_query(&format!(
-            "INSERT INTO bulk_items (id, note) VALUES {values}"
-        ))
-        .expect("50-row autocommit insert should succeed");
+    primary.exec(&format!(
+        "INSERT INTO bulk_items (id, note) VALUES {values}"
+    ));
     primary
         .primary_replication()
         .expect("primary replication")
         .sync_durable_projections()
         .expect("sync durable projections");
-    primary
-        .execute_query("INSERT INTO bulk_items (id, note) VALUES (51, 'row-51')")
-        .expect("single-row follow-up insert should succeed");
+    primary.exec("INSERT INTO bulk_items (id, note) VALUES (51, 'row-51')");
 
     let mut outbox_rows = 0usize;
     if let Some(manager) = primary.db().store().get_collection("red.storage.metadata") {
@@ -1240,9 +1155,7 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
     let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
     let started = reopened.primary_logical_head_lsn();
     assert!(started <= schema + 52);
-    reopened
-        .execute_query("INSERT INTO bulk_items (id, note) VALUES (52, 'row-52')")
-        .expect("post-reopen insert should succeed");
+    reopened.exec("INSERT INTO bulk_items (id, note) VALUES (52, 'row-52')");
     let after_reopen = logical_records(&reopened);
     assert_eq!(after_reopen.len(), 52);
     assert_eq!(after_reopen.last().map(|r| r.lsn), Some(started + 1));
@@ -1254,16 +1167,12 @@ fn outbox_backed_projection_amortizes_syncs_and_recovers_cleanly() {
     let options = RedDBOptions::persistent(directory.path().join("primary_proj.rdb"))
         .with_replication(ReplicationConfig::primary());
     let primary = RedDBRuntime::with_options(options.clone()).expect("primary runtime should open");
-    primary
-        .execute_query("CREATE TABLE proj_items (id INT, note TEXT)")
-        .expect("table should be created");
+    primary.exec("CREATE TABLE proj_items (id INT, note TEXT)");
 
     for i in 1..=20 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO proj_items (id, note) VALUES ({i}, 'row-{i}')"
-            ))
-            .expect("single-row insert should succeed");
+        primary.exec(&format!(
+            "INSERT INTO proj_items (id, note) VALUES ({i}, 'row-{i}')"
+        ));
     }
 
     let repl = primary.primary_replication().expect("primary replication");
@@ -1306,9 +1215,7 @@ fn async_projection_worker_io_failure_latches_and_recovers_in_order() {
     let path = directory.path().join("primary_async_err.rdb");
     let options = RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
     let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
-    primary
-        .execute_query("CREATE TABLE async_rows (id INT)")
-        .expect("schema");
+    primary.exec("CREATE TABLE async_rows (id INT)");
     let schema = primary.primary_logical_head_lsn();
     let repl = primary.primary_replication().expect("primary replication");
     let _stream_guard = repl.register_active_wal_stream();
@@ -1324,9 +1231,7 @@ fn async_projection_worker_io_failure_latches_and_recovers_in_order() {
     assert!(!sync_err.to_string().is_empty());
     std::fs::remove_dir(&spool).expect("remove injected failure");
     std::fs::rename(&saved, &spool).expect("restore original spool");
-    primary
-        .execute_query("INSERT INTO async_rows (id) VALUES (2)")
-        .expect("recovery commit should succeed");
+    primary.exec("INSERT INTO async_rows (id) VALUES (2)");
     repl.sync_durable_projections()
         .expect("projections should sync cleanly after recovery");
     let records = logical_records(&primary);
@@ -1353,44 +1258,23 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
         .with_replication(ReplicationConfig::primary());
     let primary = RedDBRuntime::with_options(options.clone()).expect("open primary");
 
-    primary
-        .execute_query("CREATE KV kv_b48")
-        .expect("create kv catalog");
+    primary.exec("CREATE KV kv_b48");
     for i in 0..10usize {
-        primary
-            .execute_query(&format!("KV PUT kv_b48.k{i} = 'seed-{i}' EXPIRE 600s"))
-            .expect("seed kv");
+        primary.exec(&format!("KV PUT kv_b48.k{i} = 'seed-{i}' EXPIRE 600s"));
     }
     for round in 1..=30usize {
         let i = round % 10;
-        primary
-            .execute_query(&format!("KV PUT kv_b48.k{i} = 'val-{round}'"))
-            .expect("overwrite kv");
+        primary.exec(&format!("KV PUT kv_b48.k{i} = 'val-{round}'"));
     }
     for _ in 0..10usize {
-        primary
-            .execute_query("KV INCR kv_b48.hits")
-            .expect("kv incr");
+        primary.exec("KV INCR kv_b48.hits");
     }
-    primary
-        .execute_query("KV PUT kv_b48.guard = 'keep-me' EXPIRE 600s")
-        .expect("seed guard");
-    primary
-        .execute_query("KV CAS kv_b48.guard EXPECT 'keep-me' SET 'swapped'")
-        .expect("kv cas");
-    primary
-        .execute_query("SET CONFIG durability.mode = 'strict'")
-        .expect("set strict");
-    primary
-        .execute_query("KV PUT kv_b48.guard = 'strict-ok'")
-        .expect("strict overwrite");
+    primary.exec("KV PUT kv_b48.guard = 'keep-me' EXPIRE 600s");
+    primary.exec("KV CAS kv_b48.guard EXPECT 'keep-me' SET 'swapped'");
+    primary.exec("SET CONFIG durability.mode = 'strict'");
+    primary.exec("KV PUT kv_b48.guard = 'strict-ok'");
     assert_eq!(
-        primary
-            .execute_query("KV GET kv_b48.guard")
-            .expect("read strict guard")
-            .result
-            .records[0]
-            .get("value"),
+        primary.exec("KV GET kv_b48.guard").result.records[0].get("value"),
         Some(&Value::text("strict-ok"))
     );
     let mut outbox_rows = 0usize;
@@ -1436,35 +1320,18 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
     assert_eq!(
-        reopened
-            .execute_query("KV GET kv_b48.guard")
-            .expect("guard after reopen")
-            .result
-            .records[0]
-            .get("value"),
+        reopened.exec("KV GET kv_b48.guard").result.records[0].get("value"),
         Some(&Value::text("strict-ok"))
     );
     assert_eq!(
-        reopened
-            .execute_query("KV GET kv_b48.k0")
-            .expect("k0 after reopen")
-            .result
-            .records[0]
-            .get("value"),
+        reopened.exec("KV GET kv_b48.k0").result.records[0].get("value"),
         Some(&Value::text("val-30"))
     );
     assert_eq!(
-        reopened
-            .execute_query("KV GET kv_b48.hits")
-            .expect("hits after reopen")
-            .result
-            .records[0]
-            .get("value"),
+        reopened.exec("KV GET kv_b48.hits").result.records[0].get("value"),
         Some(&Value::Integer(10))
     );
-    reopened
-        .execute_query("KV PUT kv_b48.after = 'reopened'")
-        .expect("post-reopen kv put");
+    reopened.exec("KV PUT kv_b48.after = 'reopened'");
     assert!(reopened.primary_logical_head_lsn() > head_before_drop);
 }
 
@@ -1591,25 +1458,15 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         let replica_opts = replica_base_opts.clone().with_replication(replica_cfg);
         let p_seed = primary.clone();
         let seed_lsn = tokio::task::spawn_blocking(move || {
-            p_seed
-                .execute_query("CREATE TABLE beacon (id INT PRIMARY KEY)")
-                .expect("create beacon");
-            p_seed
-                .execute_query(&format!(
-                    "CREATE QUEUE events FANOUT LEASE_DURABILITY {lease_mode}"
-                ))
-                .expect("create fanout queue");
+            p_seed.exec("CREATE TABLE beacon (id INT PRIMARY KEY)");
+            p_seed.exec(&format!(
+                "CREATE QUEUE events FANOUT LEASE_DURABILITY {lease_mode}"
+            ));
             if preseed_groups {
-                p_seed
-                    .execute_query("QUEUE GROUP CREATE events grp")
-                    .expect("preseed grp");
-                p_seed
-                    .execute_query("QUEUE GROUP CREATE events untouched")
-                    .expect("preseed untouched");
+                p_seed.exec("QUEUE GROUP CREATE events grp");
+                p_seed.exec("QUEUE GROUP CREATE events untouched");
             }
-            p_seed
-                .execute_query("INSERT INTO beacon (id) VALUES (1)")
-                .expect("seed beacon");
+            p_seed.exec("INSERT INTO beacon (id) VALUES (1)");
             p_seed.primary_logical_head_lsn()
         })
         .await
@@ -1625,17 +1482,13 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         let (mid_p0, mid_p1, after_ack_lsn) = tokio::task::spawn_blocking(move || {
             if !preseed_groups {
                 let lsn_before_groups = p_ops.primary_logical_head_lsn();
-                p_ops
-                    .execute_query("QUEUE GROUP CREATE events grp")
-                    .expect("create grp");
+                p_ops.exec("QUEUE GROUP CREATE events grp");
                 let lsn_after_grp = p_ops.primary_logical_head_lsn();
                 assert!(
                     lsn_after_grp > lsn_before_groups,
                     "{lease_mode}: GROUP CREATE grp must advance primary logical head"
                 );
-                p_ops
-                    .execute_query("QUEUE GROUP CREATE events untouched")
-                    .expect("create untouched");
+                p_ops.exec("QUEUE GROUP CREATE events untouched");
                 let lsn_after_untouched = p_ops.primary_logical_head_lsn();
                 assert!(
                     lsn_after_untouched > lsn_after_grp,
@@ -1644,15 +1497,11 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
             }
 
             for payload in ["p0", "p1", "p2", "p3"] {
-                p_ops
-                    .execute_query(&format!("QUEUE PUSH events '{payload}'"))
-                    .expect("push msg");
+                p_ops.exec(&format!("QUEUE PUSH events '{payload}'"));
             }
 
             let lsn_before_read = p_ops.primary_logical_head_lsn();
-            let read_res = p_ops
-                .execute_query("QUEUE READ events GROUP grp CONSUMER alice COUNT 2")
-                .expect("read p0,p1");
+            let read_res = p_ops.exec("QUEUE READ events GROUP grp CONSUMER alice COUNT 2");
             assert_eq!(extract_payloads(&read_res), vec!["p0", "p1"]);
             let lsn_after_read = p_ops.primary_logical_head_lsn();
             if is_volatile {
@@ -1678,17 +1527,13 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
                 .expect("p1 id")
                 .to_string();
             let lsn_before_ack = p_ops.primary_logical_head_lsn();
-            p_ops
-                .execute_query(&format!("QUEUE ACK events GROUP grp '{mid_p1}'"))
-                .expect("ack p1 out-of-order");
+            p_ops.exec(&format!("QUEUE ACK events GROUP grp '{mid_p1}'"));
             let lsn_after_ack = p_ops.primary_logical_head_lsn();
             assert!(
                 lsn_after_ack > lsn_before_ack,
                 "{lease_mode}: FANOUT out-of-order ACK must advance primary logical head"
             );
-            p_ops
-                .execute_query("INSERT INTO beacon (id) VALUES (2)")
-                .expect("witness write");
+            p_ops.exec("INSERT INTO beacon (id) VALUES (2)");
             (mid_p0, mid_p1, p_ops.primary_logical_head_lsn())
         })
         .await
@@ -1699,12 +1544,8 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         let mid_p0_chk = mid_p0.clone();
         let mid_p1_chk = mid_p1.clone();
         tokio::task::spawn_blocking(move || {
-            let pending_grp = r_check
-                .execute_query("QUEUE PENDING events GROUP grp")
-                .expect("replica must know group 'grp' without NotFound");
-            let pending_untouched = r_check
-                .execute_query("QUEUE PENDING events GROUP untouched")
-                .expect("replica must know group 'untouched' without NotFound");
+            let pending_grp = r_check.exec("QUEUE PENDING events GROUP grp");
+            let pending_untouched = r_check.exec("QUEUE PENDING events GROUP untouched");
             assert!(pending_untouched.result.records.is_empty());
             if !is_volatile {
                 let pending_ids: Vec<String> = pending_grp
@@ -1813,32 +1654,24 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         let mid_p0_close = mid_p0.clone();
         let seek_lsn = tokio::task::spawn_blocking(move || {
             if is_volatile {
-                let rr = p2_ops
-                    .execute_query("QUEUE READ events GROUP grp CONSUMER alice2 COUNT 1")
-                    .expect("re-read p0");
+                let rr = p2_ops.exec("QUEUE READ events GROUP grp CONSUMER alice2 COUNT 1");
                 assert_eq!(extract_payloads(&rr), vec!["p0"]);
             }
             let before_close = p2_ops.primary_logical_head_lsn();
-            p2_ops
-                .execute_query(&format!("QUEUE ACK events GROUP grp '{mid_p0_close}'"))
-                .expect("ack p0 to close hole");
+            p2_ops.exec(&format!("QUEUE ACK events GROUP grp '{mid_p0_close}'"));
             assert!(
                 p2_ops.primary_logical_head_lsn() > before_close,
                 "{lease_mode}: closing out-of-order hole must advance primary logical head"
             );
 
             let before_seek = p2_ops.primary_logical_head_lsn();
-            p2_ops
-                .execute_query("QUEUE GROUP SEEK events grp TO EARLIEST")
-                .expect("seek grp to earliest");
+            p2_ops.exec("QUEUE GROUP SEEK events grp TO EARLIEST");
             let after_seek = p2_ops.primary_logical_head_lsn();
             assert!(
                 after_seek > before_seek,
                 "{lease_mode}: GROUP SEEK must advance primary logical head"
             );
-            p2_ops
-                .execute_query("INSERT INTO beacon (id) VALUES (3)")
-                .expect("witness 3");
+            p2_ops.exec("INSERT INTO beacon (id) VALUES (3)");
             p2_ops.flush().expect("flush p2");
             p2_ops.primary_logical_head_lsn()
         })
@@ -1867,9 +1700,8 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
                         .expect("reopen profile 3"),
                 )
                 .expect("cold reopen 3");
-                let grp_read = reopened
-                    .execute_query("QUEUE READ events GROUP grp CONSUMER verifier2 COUNT 10")
-                    .expect("post-seek grp read");
+                let grp_read =
+                    reopened.exec("QUEUE READ events GROUP grp CONSUMER verifier2 COUNT 10");
                 assert_eq!(
                     extract_payloads(&grp_read),
                     vec!["p0", "p1", "p2", "p3"],
@@ -1911,9 +1743,7 @@ async fn a_large_row_reaches_the_replica_and_one_that_cannot_be_sent_is_refused(
             .with_replication(ReplicationConfig::primary()),
     )
     .expect("open primary");
-    primary
-        .execute_query("CREATE TABLE files (id INT PRIMARY KEY, body BLOB)")
-        .expect("create table");
+    primary.exec("CREATE TABLE files (id INT PRIMARY KEY, body BLOB)");
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind primary");
     let address = listener.local_addr().expect("primary address").to_string();
@@ -2030,22 +1860,14 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
             .with_replication(ReplicationConfig::primary().with_term(1));
         let primary = RedDBRuntime::with_options(opts.clone()).expect("open primary");
 
-        primary
-            .execute_query(&format!(
-                "CREATE QUEUE events FANOUT LEASE_DURABILITY {lease_mode}"
-            ))
-            .expect("create fanout queue");
-        primary
-            .execute_query("QUEUE GROUP CREATE events grp")
-            .expect("create grp");
+        primary.exec(&format!(
+            "CREATE QUEUE events FANOUT LEASE_DURABILITY {lease_mode}"
+        ));
+        primary.exec("QUEUE GROUP CREATE events grp");
         for payload in ["p0", "p1", "p2"] {
-            primary
-                .execute_query(&format!("QUEUE PUSH events '{payload}'"))
-                .expect("push");
+            primary.exec(&format!("QUEUE PUSH events '{payload}'"));
         }
-        let read_res = primary
-            .execute_query("QUEUE READ events GROUP grp CONSUMER alice COUNT 2")
-            .expect("read p0,p1");
+        let read_res = primary.exec("QUEUE READ events GROUP grp CONSUMER alice COUNT 2");
         let mid_p1 = read_res.result.records[1]
             .get("message_id")
             .and_then(|v| v.as_text())
@@ -2054,7 +1876,7 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
 
         let lsn_before_txn = primary.primary_logical_head_lsn();
         set_current_connection_id(9860 + u64::from(is_volatile));
-        primary.execute_query("BEGIN").expect("begin");
+        primary.exec("BEGIN");
 
         let ack_err = primary
             .execute_query(&format!("QUEUE ACK events GROUP grp '{mid_p1}'"))
@@ -2080,7 +1902,7 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
             "{lease_mode}: unexpected GROUP SEEK error: {seek_err}"
         );
 
-        primary.execute_query("ROLLBACK").expect("rollback");
+        primary.exec("ROLLBACK");
         clear_current_connection_id();
 
         assert_eq!(
@@ -2118,9 +1940,7 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
         )
         .expect("reopen");
         if is_volatile {
-            let reread = reopened
-                .execute_query("QUEUE READ events GROUP grp CONSUMER verifier COUNT 10")
-                .expect("volatile cold read");
+            let reread = reopened.exec("QUEUE READ events GROUP grp CONSUMER verifier COUNT 10");
             let payloads: Vec<String> = reread
                 .result
                 .records
@@ -2133,9 +1953,7 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
                 .collect();
             assert_eq!(payloads, vec!["p0", "p1", "p2"]);
         } else {
-            let pending = reopened
-                .execute_query("QUEUE PENDING events GROUP grp")
-                .expect("durable cold pending");
+            let pending = reopened.exec("QUEUE PENDING events GROUP grp");
             assert_eq!(
                 pending.result.records.len(),
                 2,
@@ -2155,16 +1973,12 @@ enum ReplicatedEntry {
 #[cfg(debug_assertions)]
 fn items_and_keys(runtime: &RedDBRuntime) -> Vec<ReplicatedEntry> {
     let mut all = Vec::new();
-    let items = runtime
-        .execute_query("SELECT id, n FROM items")
-        .expect("items");
+    let items = runtime.exec("SELECT id, n FROM items");
     for row in &items.result.records {
         let [id, n] = ["id", "n"].map(|name| row.get(name).expect(name).as_integer().expect(name));
         all.push(ReplicatedEntry::Item(id, n));
     }
-    let cache = runtime
-        .execute_query("SELECT key, value FROM cache")
-        .expect("cache");
+    let cache = runtime.exec("SELECT key, value FROM cache");
     for row in &cache.result.records {
         let key = row.get("key").expect("key").as_text().expect("key text");
         let value = row
@@ -2323,10 +2137,10 @@ fn commits_without_a_replica_child() {
             std::fs::write(marker, b"").expect("marker");
             std::env::set_var("REDDB_TRANSACTION_REPLICATION_CRASH_AT", &point);
         }
-        runtime.execute_query("COMMIT").expect("commit");
+        runtime.exec("COMMIT");
         if id % 2 == 1 {
             let delete = format!("KV DELETE cache.k{id}");
-            runtime.execute_query(&delete).expect("delete a key");
+            runtime.exec(&delete);
         }
     }
     panic!("the last commit did not stop");

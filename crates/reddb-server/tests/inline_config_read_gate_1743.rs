@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb_server::auth::policies::Policy;
@@ -50,14 +53,10 @@ fn resolver_matches(rt: &RedDBRuntime, resolver_expr: &str) -> bool {
 #[test]
 fn inline_config_resolver_gates_on_config_read() {
     let rt = RedDBRuntime::in_memory().expect("runtime boots");
-    rt.execute_query("CREATE TABLE t (id INT)")
-        .expect("create t");
-    rt.execute_query("INSERT INTO t (id) VALUES (1)")
-        .expect("insert t");
-    rt.execute_query("SET CONFIG ai.openrouter.default.key = 'sk-secret'")
-        .expect("stage sensitive config key");
-    rt.execute_query("SET CONFIG app.feature.key = 'sk-secret'")
-        .expect("stage ordinary config key");
+    rt.exec("CREATE TABLE t (id INT)");
+    rt.exec("INSERT INTO t (id) VALUES (1)");
+    rt.exec("SET CONFIG ai.openrouter.default.key = 'sk-secret'");
+    rt.exec("SET CONFIG app.feature.key = 'sk-secret'");
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user("reader", "p", Role::Read).expect("reader");
     auth.create_user("tenant", "p", Role::Read).expect("tenant");

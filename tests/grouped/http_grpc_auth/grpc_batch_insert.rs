@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,7 +39,7 @@ fn build_runtime_and_server(
     u16,
 ) {
     let (db, runtime) = support::persistent_runtime("grpc-batch-insert");
-    runtime.execute_query(table_ddl).expect("create table");
+    runtime.exec(table_ddl);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
     let port = listener.local_addr().expect("gRPC address").port();
     let auth_store = Arc::new(AuthStore::new(AuthConfig::default()));
@@ -105,9 +106,7 @@ async fn grpc_batch_insert_happy_path_returns_count_and_preserves_order() {
     assert!(reply.ok);
     assert_eq!(reply.count, 3);
 
-    let qr = runtime
-        .execute_query(&format!("SELECT name FROM {table} ORDER BY id ASC"))
-        .expect("scan");
+    let qr = runtime.exec(&format!("SELECT name FROM {table} ORDER BY id ASC"));
     let names: Vec<String> = qr
         .result
         .records
@@ -164,9 +163,7 @@ async fn grpc_batch_insert_idempotency_key_replays_committed_result() {
         .into_inner();
     assert_eq!(reply2.count, 1, "replay must echo prior count");
 
-    let qr = runtime
-        .execute_query(&format!("SELECT name FROM {table}"))
-        .expect("scan");
+    let qr = runtime.exec(&format!("SELECT name FROM {table}"));
     let names: Vec<String> = qr
         .result
         .records
@@ -227,9 +224,7 @@ async fn grpc_batch_insert_row_failure_rolls_back_with_row_index_metadata() {
         Some("1"),
     );
 
-    let qr = runtime
-        .execute_query(&format!("SELECT name FROM {table}"))
-        .expect("scan");
+    let qr = runtime.exec(&format!("SELECT name FROM {table}"));
     assert!(
         qr.result.records.is_empty(),
         "row 0 leaked despite row 1 failure"
@@ -286,9 +281,7 @@ async fn grpc_batch_insert_schema_validation_pinpoints_failing_row() {
         Some("1"),
     );
 
-    let qr = runtime
-        .execute_query(&format!("SELECT event_name FROM {table}"))
-        .expect("scan");
+    let qr = runtime.exec(&format!("SELECT event_name FROM {table}"));
     assert!(
         qr.result.records.is_empty(),
         "row 0 leaked despite row 1 schema rejection"
@@ -330,9 +323,7 @@ async fn grpc_batch_insert_oversize_returns_resource_exhausted_before_storage() 
         Some("BatchTooLarge"),
     );
 
-    let qr = runtime
-        .execute_query(&format!("SELECT name FROM {table}"))
-        .expect("scan");
+    let qr = runtime.exec(&format!("SELECT name FROM {table}"));
     assert!(
         qr.result.records.is_empty(),
         "oversize batch leaked rows into storage"

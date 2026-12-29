@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,20 +24,14 @@ fn boot(dir: &Path, remote_key: &str) -> (RedDBRuntime, Option<LeaseBootPlan>) {
 }
 
 fn rows(runtime: &RedDBRuntime) -> usize {
-    runtime
-        .execute_query("SELECT id FROM takeover_rows")
-        .expect("read rows")
-        .result
-        .len()
+    runtime.exec("SELECT id FROM takeover_rows").result.len()
 }
 
 fn wait_archived(runtime: &RedDBRuntime, remote_key: &str) {
     const MARKER: &str = "after_takeover_inserts_42fb9b6e";
-    runtime
-        .execute_query(&format!(
-            "INSERT INTO archive_fence (tag) VALUES ('{MARKER}')"
-        ))
-        .expect("mark the end of the first batch");
+    runtime.exec(&format!(
+        "INSERT INTO archive_fence (tag) VALUES ('{MARKER}')"
+    ));
     let prefix = reddb_file::serverless_wal_prefix(remote_key);
     let archive = runtime
         .serverless_wal_archive()
@@ -109,21 +106,17 @@ fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
 
     let (a, plan) = boot(&root.path().join("a"), &remote_key);
     start_prepared_lease_loop(&a, plan).expect("first writer claims");
-    a.execute_query("CREATE TABLE takeover_rows (id INT)")
-        .expect("create");
-    a.execute_query("CREATE TABLE archive_fence (tag TEXT)")
-        .expect("create archive fence");
+    a.exec("CREATE TABLE takeover_rows (id INT)");
+    a.exec("CREATE TABLE archive_fence (tag TEXT)");
     for id in 1..=5 {
-        a.execute_query(&format!("INSERT INTO takeover_rows (id) VALUES ({id})"))
-            .expect("insert");
+        a.exec(&format!("INSERT INTO takeover_rows (id) VALUES ({id})"));
     }
     wait_archived(&a, &remote_key);
     assert_archived_without_marks(&root.path().join("a"), &remote_key);
     let (b, plan_b) = boot(&root.path().join("b"), &remote_key);
     assert_eq!(rows(&b), 5);
     for id in 6..=10 {
-        a.execute_query(&format!("INSERT INTO takeover_rows (id) VALUES ({id})"))
-            .expect("insert");
+        a.exec(&format!("INSERT INTO takeover_rows (id) VALUES ({id})"));
     }
     a.graceful_shutdown(false).expect("graceful sleep");
     drop(a);

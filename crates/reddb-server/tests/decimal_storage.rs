@@ -54,7 +54,7 @@ fn decimal_columns_keep_their_value_after_reopen() {
 
 #[test]
 fn typed_parameters_and_float_literals_agree() {
-    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("runtime");
     run(&db, "CREATE TABLE dst (id INT, v FLOAT)");
     run(&db, "INSERT INTO dst (id, v) VALUES (1, 1.5), (2, 0)");
     db.execute_query_with_params(
@@ -78,7 +78,7 @@ fn typed_parameters_and_float_literals_agree() {
 
 #[test]
 fn only_whole_decimals_fit_an_integer_column() {
-    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("runtime");
     run(&db, "CREATE TABLE src (id INT, d DECIMAL)");
     run(&db, "CREATE TABLE dst (id INT, v INT)");
     run(&db, "INSERT INTO src (id, d) VALUES (1, '1.5')");

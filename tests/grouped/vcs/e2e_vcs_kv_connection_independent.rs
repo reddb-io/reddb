@@ -1,8 +1,9 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb::application::VcsUseCases;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 #[test]
@@ -83,7 +84,7 @@ fn simultaneous_committers_do_not_lose_branch_heads() {
 }
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
 }
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
@@ -94,9 +95,7 @@ fn checkpoint_on(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
     set_current_connection_id(conn);
     rt.execute_query(&format!("CHECKPOINT '{msg}'"))
         .unwrap_or_else(|err| panic!("CHECKPOINT '{msg}': {err:?}"));
-    let result = rt
-        .execute_query("SELECT hash FROM red.commits ORDER BY height DESC LIMIT 1")
-        .expect("red.commits");
+    let result = rt.exec("SELECT hash FROM red.commits ORDER BY height DESC LIMIT 1");
     match result.result.records.first().and_then(|r| r.get("hash")) {
         Some(Value::Text(hash)) => hash.to_string(),
         other => panic!("expected text hash from red.commits, got {other:?}"),
@@ -135,12 +134,12 @@ fn commit_on_other_connection_captures_writer_head() {
     const WRITER: u64 = 7001;
     const COMMITTER: u64 = 9002;
     set_current_connection_id(WRITER);
-    rt.execute_query("KV PUT spike.'k' = 'v1'").unwrap();
+    rt.exec("KV PUT spike.'k' = 'v1'");
     vcs(&rt).set_versioned("spike", true).unwrap();
-    rt.execute_query("KV PUT spike.'k' = 'v1'").unwrap();
+    rt.exec("KV PUT spike.'k' = 'v1'");
     let c1 = checkpoint_on(&rt, COMMITTER, "c1");
     set_current_connection_id(WRITER);
-    rt.execute_query("KV PUT spike.'k' = 'v2'").unwrap();
+    rt.exec("KV PUT spike.'k' = 'v2'");
     assert_eq!(
         as_of_live(&rt, "spike", "k"),
         Some("v2".to_string()),
@@ -176,17 +175,17 @@ fn cross_connection_multi_version_chain() {
     const COMMITTER: u64 = 5000;
 
     set_current_connection_id(4001);
-    rt.execute_query("KV PUT xconn.'k' = 'seed'").unwrap();
+    rt.exec("KV PUT xconn.'k' = 'seed'");
     vcs(&rt).set_versioned("xconn", true).unwrap();
-    rt.execute_query("KV PUT xconn.'k' = 'v1'").unwrap();
+    rt.exec("KV PUT xconn.'k' = 'v1'");
     let p1 = checkpoint_on(&rt, COMMITTER, "v1");
 
     set_current_connection_id(4002);
-    rt.execute_query("KV PUT xconn.'k' = 'v2'").unwrap();
+    rt.exec("KV PUT xconn.'k' = 'v2'");
     let p2 = checkpoint_on(&rt, COMMITTER, "v2");
 
     set_current_connection_id(4003);
-    rt.execute_query("KV PUT xconn.'k' = 'v3'").unwrap();
+    rt.exec("KV PUT xconn.'k' = 'v3'");
     let p3 = checkpoint_on(&rt, COMMITTER, "v3");
 
     assert_eq!(as_of_value(&rt, "xconn", "k", &p1), Some("v1".to_string()));

@@ -2679,7 +2679,7 @@ mod telemetry_merge_tests {
     use crate::telemetry::{LogFormat, TelemetryConfig};
 
     fn fresh_runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
+        RedDBRuntime::in_memory().expect("runtime")
     }
 
     fn set_str(runtime: &RedDBRuntime, key: &str, value: &str) {
@@ -3337,7 +3337,7 @@ mod tests {
     #[test]
     fn required_auth_simple_preset_waits_for_durable_admin() {
         let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
             enabled: true,
             require_auth: true,
@@ -3355,23 +3355,14 @@ mod tests {
     }
 
     fn row_count(runtime: &RedDBRuntime) -> usize {
-        runtime
-            .execute_query("SELECT * FROM t")
-            .expect("select")
-            .result
-            .records
-            .len()
+        runtime.exec("SELECT * FROM t").result.records.len()
     }
 
     fn server_with_one_row(config: &ServerCommandConfig, checkpoint: bool) {
         let runtime =
             RedDBRuntime::with_options(config.to_db_options().expect("options")).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER)")
-            .expect("create");
-        runtime
-            .execute_query("INSERT INTO t (id) VALUES (1)")
-            .expect("insert");
+        runtime.exec("CREATE TABLE t (id INTEGER)");
+        runtime.exec("INSERT INTO t (id) VALUES (1)");
         runtime.audit_log().record_event(
             crate::runtime::audit_log::AuditEvent::builder("test/server_run")
                 .principal("operator")
@@ -3605,8 +3596,7 @@ mod tests {
             ]
         );
 
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
         let mut config = no_auth_test_config(true);
         let server = apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &config);
         assert!(server.websocket_allowed_origins().is_empty());
@@ -3790,7 +3780,7 @@ mod tests {
     }
 
     fn fresh_runtime_and_store() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig::default()));
         (runtime, auth_store)
     }
@@ -4313,13 +4303,9 @@ mod tests {
             "regulated preset should create the query-audit stream"
         );
 
-        runtime
-            .execute_query("CREATE TABLE docs (id INT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO docs (id) VALUES (1)")
-            .expect("insert");
-        runtime.execute_query("SELECT * FROM docs").expect("select");
+        runtime.exec("CREATE TABLE docs (id INT)");
+        runtime.exec("INSERT INTO docs (id) VALUES (1)");
+        runtime.exec("SELECT * FROM docs");
         let rows = runtime
             .db()
             .store()
@@ -4434,31 +4420,24 @@ mod tests {
                 .managed
         );
 
-        let registry_rows = runtime
-            .execute_query(&format!(
-                "SELECT id, managed FROM red.registry WHERE id = '{}'",
-                REGULATED_PROTECT_MANAGED_POLICY
-            ))
-            .expect("red.registry query");
+        let registry_rows = runtime.exec(&format!(
+            "SELECT id, managed FROM red.registry WHERE id = '{}'",
+            REGULATED_PROTECT_MANAGED_POLICY
+        ));
         assert_eq!(registry_rows.result.records.len(), 1);
         assert_eq!(
             registry_rows.result.records[0].get("managed"),
             Some(&Value::Boolean(true))
         );
 
-        let managed_policy_rows = runtime
-            .execute_query(&format!(
-                "SELECT policy_id FROM red.managed_policies WHERE policy_id = '{}'",
-                REGULATED_PROTECT_MANAGED_POLICY
-            ))
-            .expect("red.managed_policies query");
+        let managed_policy_rows = runtime.exec(&format!(
+            "SELECT policy_id FROM red.managed_policies WHERE policy_id = '{}'",
+            REGULATED_PROTECT_MANAGED_POLICY
+        ));
         assert_eq!(managed_policy_rows.result.records.len(), 1);
 
         let capability_rows = runtime
-            .execute_query(
-                "SELECT action FROM red.control_capabilities WHERE action = 'evidence:export'",
-            )
-            .expect("red.control_capabilities query");
+            .exec("SELECT action FROM red.control_capabilities WHERE action = 'evidence:export'");
         assert_eq!(capability_rows.result.records.len(), 1);
 
         auth_store
@@ -4517,13 +4496,11 @@ mod tests {
             "denied mutation must leave managed policy installed"
         );
 
-        let denied_events = runtime
-            .execute_query(&format!(
-                "SELECT action, resource, outcome FROM red.control_events \
+        let denied_events = runtime.exec(&format!(
+            "SELECT action, resource, outcome FROM red.control_events \
                  WHERE action = 'policy:drop' AND resource = 'policy:{}'",
-                REGULATED_PROTECT_MANAGED_POLICY
-            ))
-            .expect("red.control_events denied policy drop");
+            REGULATED_PROTECT_MANAGED_POLICY
+        ));
         assert_eq!(denied_events.result.records.len(), 1);
         assert_eq!(
             denied_events.result.records[0].get("outcome"),
@@ -4539,24 +4516,18 @@ mod tests {
             "error should name the managed config guardrail: {err}"
         );
 
-        let denied_config_events = runtime
-            .execute_query(
-                "SELECT action, resource, outcome FROM red.control_events \
+        let denied_config_events = runtime.exec(
+            "SELECT action, resource, outcome FROM red.control_events \
                  WHERE action = 'config:write' AND resource = 'config:red.config/audit.enabled'",
-            )
-            .expect("red.control_events denied config write");
+        );
         assert_eq!(denied_config_events.result.records.len(), 1);
         assert_eq!(
             denied_config_events.result.records[0].get("outcome"),
             Some(&Value::text("denied"))
         );
 
-        runtime
-            .execute_query("CREATE TABLE regulated_docs (id INT)")
-            .expect("create user table");
-        runtime
-            .execute_query("SELECT * FROM regulated_docs")
-            .expect("select user table");
+        runtime.exec("CREATE TABLE regulated_docs (id INT)");
+        runtime.exec("SELECT * FROM regulated_docs");
         let audit_rows = runtime
             .db()
             .store()

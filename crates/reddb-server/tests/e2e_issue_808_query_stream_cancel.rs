@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{RedDBRuntime, RedDBServer};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::thread;
@@ -11,7 +11,7 @@ struct ServerHandle {
 }
 
 fn start_server() -> ServerHandle {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
     let server = RedDBServer::new(runtime);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("server addr");

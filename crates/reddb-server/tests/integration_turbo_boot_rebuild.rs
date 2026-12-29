@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::storage::engine::turboquant::storage::BLOCK_LANES;
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 
 struct TempDb {
     _dir: tempfile::TempDir,
@@ -56,8 +59,7 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
             .expect("runtime boots persistent");
-        rt.execute_query("CREATE COLLECTION turbo_boot KIND vector.turbo DIM 8 METRIC cosine")
-            .expect("create vector.turbo collection");
+        rt.exec("CREATE COLLECTION turbo_boot KIND vector.turbo DIM 8 METRIC cosine");
         for (i, v) in vectors.iter().enumerate() {
             insert_vector(&rt, "turbo_boot", i, v);
         }
@@ -70,11 +72,9 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
         .map(|v| format!("{v}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let runtime_hits = rt
-        .execute_query(&format!(
-            "VECTOR SEARCH turbo_boot SIMILAR TO [{query_lit}] LIMIT 5"
-        ))
-        .expect("search after reopen");
+    let runtime_hits = rt.exec(&format!(
+        "VECTOR SEARCH turbo_boot SIMILAR TO [{query_lit}] LIMIT 5"
+    ));
 
     fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
         let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
@@ -126,8 +126,7 @@ fn turbo_recovery_is_deterministic_across_restarts() {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
             .expect("runtime boots persistent");
-        rt.execute_query("CREATE COLLECTION turbo_det KIND vector.turbo DIM 8 METRIC cosine")
-            .expect("create vector.turbo collection");
+        rt.exec("CREATE COLLECTION turbo_det KIND vector.turbo DIM 8 METRIC cosine");
         for (i, v) in vectors.iter().enumerate() {
             insert_vector(&rt, "turbo_det", i, v);
         }
@@ -142,11 +141,9 @@ fn turbo_recovery_is_deterministic_across_restarts() {
     let run = || -> Vec<String> {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
             .expect("runtime reopens persistent");
-        let hits = rt
-            .execute_query(&format!(
-                "VECTOR SEARCH turbo_det SIMILAR TO [{query_lit}] LIMIT 5"
-            ))
-            .expect("search after reopen");
+        let hits = rt.exec(&format!(
+            "VECTOR SEARCH turbo_det SIMILAR TO [{query_lit}] LIMIT 5"
+        ));
         hits.result
             .records
             .iter()
@@ -177,10 +174,9 @@ fn a_start_with_an_insert_does_not_grow_the_file_by_a_megabyte() {
         for n in 0..COLLECTIONS {
             let name = format!("codes{n}");
             if start == 0 {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "CREATE COLLECTION {name} KIND vector.turbo DIM 8 METRIC cosine"
-                ))
-                .expect("create");
+                ));
             }
             insert_vector(&rt, &name, start, &synth_vector(start));
         }

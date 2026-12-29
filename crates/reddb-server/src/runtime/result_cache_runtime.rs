@@ -1170,8 +1170,7 @@ mod vector_tests {
         )
         .expect("runtime");
         rt.stop_background_tasks_for_test();
-        rt.execute_query("CREATE VECTOR template DIM 2 METRIC cosine")
-            .expect("vector collection");
+        rt.exec("CREATE VECTOR template DIM 2 METRIC cosine");
         let db = rt.db();
         let mut contract = db.collection_contract("template").expect("vector contract");
         contract.name = "embeddings".to_string();
@@ -1180,19 +1179,11 @@ mod vector_tests {
             .expect("legacy collection");
         db.save_collection_contract(contract)
             .expect("legacy vector contract");
-        rt.execute_query("INSERT INTO embeddings VECTOR (dense) VALUES ([0.8,0.6])")
-            .expect("fractional vector");
+        rt.exec("INSERT INTO embeddings VECTOR (dense) VALUES ([0.8,0.6])");
 
         let sql = "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1";
         let key = crate::runtime::statement_frame::result_cache_key(sql);
-        let search = || {
-            rt.execute_query(sql)
-                .expect("search")
-                .result
-                .stats
-                .vector
-                .expect("metrics")
-        };
+        let search = || rt.exec(sql).result.stats.vector.expect("metrics");
         let store = db.store();
         let _publication = store.vault_publication_lock.lock();
         rt.ensure_result_cache_format().expect("cache format");
@@ -1203,9 +1194,7 @@ mod vector_tests {
         assert!(!search().cache_hit);
         assert!(rt.inner.result_blob_entries.read().4.contains(&key));
         assert!(search().cache_hit);
-        let analyzed = rt
-            .execute_query(&format!("EXPLAIN ANALYZE {sql}"))
-            .expect("fresh analysis");
+        let analyzed = rt.exec(&format!("EXPLAIN ANALYZE {sql}"));
         let metrics = analyzed.result.stats.vector.expect("fresh metrics");
         assert!(!metrics.cache_hit);
         assert_eq!(metrics.access_path, "vector_exact_scan");
@@ -1251,12 +1240,10 @@ mod crash_tests {
     }
 
     fn invalidate_during_lookup(config: &'static str) {
-        let mut runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("CREATE TABLE cached (id INT)")
-            .unwrap();
-        runtime.execute_query("SELECT id FROM cached").unwrap();
+        runtime.exec("CREATE TABLE cached (id INT)");
+        runtime.exec("SELECT id FROM cached");
         let epoch = runtime.result_cache_snapshot().0.unwrap();
         let key = runtime
             .inner
@@ -1323,7 +1310,7 @@ mod crash_tests {
             runtime.execute_query(sql).expect(sql);
         }
         let hits = runtime.result_cache_metrics().0;
-        runtime.execute_query(READ).expect("repeated read");
+        runtime.exec(READ);
         assert_eq!(
             runtime.result_cache_metrics().0,
             hits + 1,
@@ -1363,13 +1350,9 @@ mod crash_tests {
     fn payload_without_a_data_epoch_is_not_rehydrated() {
         assert!(super::decode_result_cache_payload(b"invalid-payload").is_none());
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE cache_version (id INT)")
-            .expect("table");
-        runtime
-            .execute_query("SELECT id FROM cache_version")
-            .expect("cache empty read");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime.exec("CREATE TABLE cache_version (id INT)");
+        runtime.exec("SELECT id FROM cache_version");
         let entries = runtime.inner.result_blob_entries.read();
         let entry = entries.0.values().next().expect("cached result");
         let bytes = super::encode_result_cache_payload(entry).expect("encode");
@@ -1386,7 +1369,7 @@ mod crash_tests {
 
     #[test]
     fn result_cache_format_waits_for_wal_capture_to_finish() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         crate::storage::UnifiedStore::begin_deferred_store_wal_capture();
         let during_capture = runtime.result_cache_snapshot().0;
         let actions = crate::storage::UnifiedStore::take_deferred_store_wal_capture();
@@ -1399,27 +1382,23 @@ mod crash_tests {
 
     #[test]
     fn write_and_control_statements_do_not_initialize_result_cache_format() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
             "CREATE TABLE cache_format_gate (id INT)",
             "INSERT INTO cache_format_gate (id) VALUES (1)",
             "BEGIN",
             "ROLLBACK",
         ] {
-            runtime.execute_query(sql).expect("non-read statement");
+            runtime.exec(sql);
             assert!(!runtime.db().store().result_cache_format_fenced(), "{sql}");
         }
-        runtime.execute_query("SCRUB").expect("uncached scrub");
+        runtime.exec("SCRUB");
         assert!(!runtime.db().store().result_cache_format_fenced());
-        runtime
-            .execute_query("SELECT * FROM red.stats WHERE collection = 'cache_format_gate'")
-            .expect("computed stats read");
+        runtime.exec("SELECT * FROM red.stats WHERE collection = 'cache_format_gate'");
         assert!(!runtime.db().store().result_cache_format_fenced());
-        runtime.execute_query("SHOW STATS").expect("show stats");
+        runtime.exec("SHOW STATS");
         assert!(!runtime.db().store().result_cache_format_fenced());
-        runtime
-            .execute_query("SELECT id FROM cache_format_gate")
-            .expect("read statement");
+        runtime.exec("SELECT id FROM cache_format_gate");
         assert!(runtime.db().store().result_cache_format_fenced());
     }
 
@@ -1427,7 +1406,7 @@ mod crash_tests {
     fn uncached_native_read_frame_does_not_initialize_result_cache_format() {
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let _frame = StatementExecutionFrame::build(
             &runtime,
             StatementIdentity::UncachedText("SEARCH CONTEXT"),
@@ -1440,7 +1419,7 @@ mod crash_tests {
     fn a_statement_leaves_the_durable_tier_to_the_sweeper() {
         use std::sync::atomic::Ordering;
         use std::time::Instant;
-        let mut runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime.stop_background_tasks_for_test();
         for sql in [
             "CREATE TABLE cached_rows (id INT)",
@@ -1450,7 +1429,7 @@ mod crash_tests {
         }
         runtime.inner.result_blob_entries.write().5 = Some(Instant::now());
         let sql = "SELECT id FROM cached_rows ORDER BY id";
-        runtime.execute_query(sql).expect("read");
+        runtime.exec(sql);
         assert_eq!(
             runtime.inner.result_blob_entries.read().4.len(),
             1,
@@ -1458,15 +1437,7 @@ mod crash_tests {
         );
 
         let hits = runtime.inner.result_cache_hits.load(Ordering::Relaxed);
-        assert_eq!(
-            runtime
-                .execute_query(sql)
-                .expect("hit")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(runtime.exec(sql).result.records.len(), 1);
         assert_eq!(
             runtime.inner.result_cache_hits.load(Ordering::Relaxed),
             hits + 1,
@@ -1479,15 +1450,7 @@ mod crash_tests {
             runtime.inner.result_blob_entries.read().4.is_empty(),
             "the sweeper moves it to the durable tier"
         );
-        assert_eq!(
-            runtime
-                .execute_query(sql)
-                .expect("hit")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(runtime.exec(sql).result.records.len(), 1);
         assert_eq!(
             runtime.inner.result_cache_hits.load(Ordering::Relaxed),
             hits + 2
@@ -1505,15 +1468,11 @@ mod crash_tests {
         )
         .expect("runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("CREATE TABLE attachments (id INT, payload TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE attachments (id INT, payload TEXT)");
         let payload = "x".repeat(250_000);
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO attachments (id, payload) VALUES (1, '{payload}')"
-            ))
-            .expect("insert attachment");
+        runtime.exec(&format!(
+            "INSERT INTO attachments (id, payload) VALUES (1, '{payload}')"
+        ));
         let sql = "SELECT payload FROM attachments ORDER BY id";
         let store = runtime.db().store();
         let l2_bytes = || runtime.result_blob_cache().stats().l2_bytes_in_use();
@@ -1528,7 +1487,7 @@ mod crash_tests {
             runtime.promote_volatile_result_cache_entry();
         };
 
-        let first = runtime.execute_query(sql).expect("cold read");
+        let first = runtime.exec(sql);
         assert_eq!(first.result.records.len(), 1);
         assert!(first.result.retained_memory_bytes() >= payload.len());
         let before = wal_bytes();
@@ -1542,7 +1501,7 @@ mod crash_tests {
         );
 
         let hits = runtime.result_cache_metrics().0;
-        let second = runtime.execute_query(sql).expect("memory hit");
+        let second = runtime.exec(sql);
         assert_eq!(runtime.result_cache_metrics().0, hits + 1);
         assert_eq!(
             second.result.records[0].get("payload"),
@@ -1554,15 +1513,8 @@ mod crash_tests {
         assert!(l2_bytes() > 0, "sweeper skipped a reused result");
         assert!(wal_bytes() > before, "no WAL append on L2 publication");
 
-        runtime
-            .execute_query("DELETE FROM attachments WHERE id = 1")
-            .expect("invalidate dependency");
-        assert!(runtime
-            .execute_query(sql)
-            .expect("fresh read")
-            .result
-            .records
-            .is_empty());
+        runtime.exec("DELETE FROM attachments WHERE id = 1");
+        assert!(runtime.exec(sql).result.records.is_empty());
     }
 
     #[test]
@@ -1570,7 +1522,7 @@ mod crash_tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
             "CREATE TABLE promotion_gate (id INT)",
             "INSERT INTO promotion_gate (id) VALUES (1)",
@@ -1578,7 +1530,7 @@ mod crash_tests {
             "INSERT INTO promotion_gate (id) VALUES (2)",
             "SELECT id FROM promotion_gate ORDER BY id",
         ] {
-            runtime.execute_query(sql).expect("prepare volatile result");
+            runtime.exec(sql);
         }
 
         let guard = runtime.inner.result_blob_promotion.lock();
@@ -1586,8 +1538,7 @@ mod crash_tests {
         let (read_tx, read_rx) = mpsc::channel();
         let reader_thread = std::thread::spawn(move || {
             let rows = reader
-                .execute_query("SELECT id FROM promotion_gate ORDER BY id")
-                .expect("cached read")
+                .exec("SELECT id FROM promotion_gate ORDER BY id")
                 .result
                 .records
                 .len();
@@ -1622,8 +1573,7 @@ mod crash_tests {
         let before = runtime.result_cache_metrics();
         assert_eq!(
             runtime
-                .execute_query("SELECT id FROM promotion_gate ORDER BY id")
-                .expect("read after invalidation")
+                .exec("SELECT id FROM promotion_gate ORDER BY id")
                 .result
                 .records
                 .len(),
@@ -1724,7 +1674,7 @@ mod crash_tests {
             "INSERT INTO live_gap (id) VALUES (1)",
             "SELECT id FROM live_gap ORDER BY id",
         ] {
-            runtime.execute_query(sql).expect("prepare cache");
+            runtime.exec(sql);
         }
         let (published_tx, published_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
@@ -1752,8 +1702,7 @@ mod crash_tests {
         let (read_tx, read_rx) = mpsc::channel();
         let reader_thread = std::thread::spawn(move || {
             let rows = reader
-                .execute_query("SELECT id FROM live_gap ORDER BY id")
-                .expect("read during publication")
+                .exec("SELECT id FROM live_gap ORDER BY id")
                 .result
                 .records
                 .len();
@@ -1797,9 +1746,7 @@ mod crash_tests {
             runtime.execute_query(sql).expect(sql);
         }
         let before = runtime.result_cache_metrics();
-        runtime
-            .execute_query("SELECT id FROM cached_items ORDER BY id")
-            .expect("warm hit");
+        runtime.exec("SELECT id FROM cached_items ORDER BY id");
         assert_eq!(runtime.result_cache_metrics().0 - before.0, 1);
         let (pending_tx, pending_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
@@ -1887,9 +1834,7 @@ mod crash_tests {
                         },
                     ));
                 }
-                runtime
-                    .execute_query("SELECT * FROM format_data")
-                    .expect("format activation");
+                runtime.exec("SELECT * FROM format_data");
                 panic!("format crash point was not reached");
             }
             for sql in [
@@ -1897,7 +1842,7 @@ mod crash_tests {
                 "INSERT INTO cache_gap (id) VALUES (1)",
                 "SELECT id FROM cache_gap ORDER BY id",
             ] {
-                runtime.execute_query(sql).expect("prepare cache");
+                runtime.exec(sql);
             }
             if operation == "format_fence" {
                 assert!(runtime.db().store().result_cache_format_fenced());
@@ -1910,16 +1855,12 @@ mod crash_tests {
                     (key.clone(), entry.clone())
                 };
                 super::super::execution_context::set_current_connection_id(901);
-                runtime.execute_query("BEGIN").expect("begin transaction");
-                runtime
-                    .execute_query("INSERT INTO cache_gap (id) VALUES (2)")
-                    .expect("stage insert");
+                runtime.exec("BEGIN");
+                runtime.exec("INSERT INTO cache_gap (id) VALUES (2)");
                 let reader = runtime.clone();
                 std::thread::spawn(move || {
                     super::super::execution_context::set_current_connection_id(902);
-                    let read = reader
-                        .execute_query("SELECT id FROM cache_gap ORDER BY id")
-                        .expect("cache committed view");
+                    let read = reader.exec("SELECT id FROM cache_gap ORDER BY id");
                     assert_eq!(
                         read.result.records.len(),
                         1,
@@ -1974,9 +1915,7 @@ mod crash_tests {
                 "transaction" => "COMMIT",
                 _ => panic!("unknown operation"),
             };
-            runtime
-                .execute_query(sql)
-                .expect("hook must terminate before return");
+            runtime.exec(sql);
             panic!("storage-published hook was not reached");
         }
 
@@ -2015,9 +1954,7 @@ mod crash_tests {
             )
             .expect("reopen");
             let before = runtime.result_cache_metrics();
-            let cached = runtime
-                .execute_query("SELECT id FROM cache_gap ORDER BY id")
-                .expect("cached read");
+            let cached = runtime.exec("SELECT id FROM cache_gap ORDER BY id");
             let after = runtime.result_cache_metrics();
             let values = |result: &crate::runtime::RuntimeQueryResult| {
                 result
@@ -2030,12 +1967,8 @@ mod crash_tests {
                     })
                     .collect::<Vec<_>>()
             };
-            runtime
-                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
-            let actual = runtime
-                .execute_query("SELECT id FROM cache_gap ORDER BY id")
-                .expect("authoritative read");
+            runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
+            let actual = runtime.exec("SELECT id FROM cache_gap ORDER BY id");
             let actual = values(&actual);
             if let Some(expected) = expected {
                 assert_eq!(actual, expected, "{operation} committed data must survive");
@@ -2129,8 +2062,7 @@ mod crash_tests {
         let before = runtime.result_cache_metrics();
         assert_eq!(
             runtime
-                .execute_query("SELECT id FROM warm_fence ORDER BY id")
-                .expect("read")
+                .exec("SELECT id FROM warm_fence ORDER BY id")
                 .result
                 .records
                 .len(),
@@ -2182,9 +2114,7 @@ mod crash_tests {
                     .count(),
                 1
             );
-            runtime
-                .execute_query("SELECT * FROM format_data")
-                .expect("activate format after recovery");
+            runtime.exec("SELECT * FROM format_data");
             assert!(runtime.db().store().result_cache_format_fenced());
         }
     }

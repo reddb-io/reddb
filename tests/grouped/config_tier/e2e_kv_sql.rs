@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -88,24 +89,17 @@ fn attach_policy_to_user(
 fn set_kv_stores_plain_entry_and_dollar_kv_resolves_verbatim() {
     let (_path, rt, auth) = open_runtime_with_auth("kv_sql_set_and_resolve");
 
-    rt.execute_query("CREATE TABLE items (id INT, val TEXT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO items (id, val) VALUES (1, 'plain-val'), (2, 'other')")
-        .expect("insert rows");
-    rt.execute_query("SET KV acme.key = 'plain-val'")
-        .expect("SET KV should succeed");
+    rt.exec("CREATE TABLE items (id INT, val TEXT)");
+    rt.exec("INSERT INTO items (id, val) VALUES (1, 'plain-val'), (2, 'other')");
+    rt.exec("SET KV acme.key = 'plain-val'");
     assert_eq!(auth.plain_kv_get("acme.key").as_deref(), Some("plain-val"));
     assert!(auth.vault_kv_get("acme.key").is_none());
-    let projected = rt
-        .execute_query("SELECT $kv.acme.key AS kv_value FROM items LIMIT 1")
-        .expect("project kv");
+    let projected = rt.exec("SELECT $kv.acme.key AS kv_value FROM items LIMIT 1");
     assert_eq!(
         projected.result.records[0].get("kv_value"),
         Some(&Value::Text("plain-val".into()))
     );
-    let filtered = rt
-        .execute_query("SELECT id FROM items WHERE val = $kv.acme.key")
-        .expect("filter by kv");
+    let filtered = rt.exec("SELECT id FROM items WHERE val = $kv.acme.key");
     assert_eq!(filtered.result.records.len(), 1);
     assert_eq!(
         filtered.result.records[0].get("id"),
@@ -117,12 +111,10 @@ fn set_kv_stores_plain_entry_and_dollar_kv_resolves_verbatim() {
 fn delete_kv_removes_entry() {
     let (_path, rt, auth) = open_runtime_with_auth("kv_sql_delete");
 
-    rt.execute_query("SET KV acme.key = 'v'")
-        .expect("SET KV should succeed");
+    rt.exec("SET KV acme.key = 'v'");
     assert_eq!(auth.plain_kv_get("acme.key").as_deref(), Some("v"));
 
-    rt.execute_query("DELETE KV acme.key")
-        .expect("DELETE KV should succeed");
+    rt.exec("DELETE KV acme.key");
     assert!(auth.plain_kv_get("acme.key").is_none());
 }
 
@@ -132,10 +124,8 @@ fn dollar_kv_reference_requires_kv_read_policy_in_policy_only_mode() {
     auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
 
     auth.plain_kv_set("acme.key".to_string(), "match-me".to_string());
-    rt.execute_query("CREATE TABLE items (id INT, val TEXT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO items (id, val) VALUES (1, 'match-me')")
-        .expect("insert row");
+    rt.exec("CREATE TABLE items (id INT, val TEXT)");
+    rt.exec("INSERT INTO items (id, val) VALUES (1, 'match-me')");
     attach_policy_to_user(
         &auth,
         "alice",

@@ -1,7 +1,7 @@
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::runtime::RuntimeQueryResult;
-use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
+use reddb_server::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
 fn root(runtime: &RedDBRuntime, sql: &str) {
@@ -61,7 +61,7 @@ fn table(runtime: &RedDBRuntime, name: &str, deep: &str, using: &str) {
 
 #[test]
 fn no_statement_reaches_a_row_without_the_object_of_a_policy() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let mut wrong = Vec::new();
     let kinds = [", deep JSON", ""];
     for (kind, deep) in kinds.into_iter().enumerate() {
@@ -109,7 +109,7 @@ fn no_statement_reaches_a_row_without_the_object_of_a_policy() {
 
 #[test]
 fn a_row_with_the_object_stays_reachable() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for (number, (using, expected)) in [
         ("deep.n NOT IN (10)", vec![1]),
         ("NOT (deep.n = 10)", vec![1]),

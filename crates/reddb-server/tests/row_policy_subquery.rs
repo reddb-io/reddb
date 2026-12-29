@@ -8,7 +8,7 @@ use reddb_types::Value;
 const BLOCKED: &str = "id NOT IN (SELECT b_id FROM block)";
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(
         &runtime,
         &[

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb::application::{
@@ -7,11 +8,11 @@ use reddb::application::{
 use reddb::json::Value as RedJsonValue;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::EntityId;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
 }
 
 fn author() -> Author {
@@ -121,8 +122,7 @@ fn assert_conflict(err: &reddb::RedDBError) {
 fn versioned_document_patch_retains_prior_version_for_as_of() {
     let rt = rt();
     set_current_connection_id(60001);
-    rt.execute_query("CREATE DOCUMENT vdoc_hist")
-        .expect("CREATE DOCUMENT");
+    rt.exec("CREATE DOCUMENT vdoc_hist");
     vcs(&rt).set_versioned("vdoc_hist", true).unwrap();
 
     let rid = insert_doc(&rt, "vdoc_hist", 1);
@@ -144,15 +144,13 @@ fn versioned_document_patch_retains_prior_version_for_as_of() {
 fn versioned_document_delete_keeps_history_for_as_of() {
     let rt = rt();
     set_current_connection_id(60002);
-    rt.execute_query("CREATE DOCUMENT vdoc_del")
-        .expect("CREATE DOCUMENT");
+    rt.exec("CREATE DOCUMENT vdoc_del");
     vcs(&rt).set_versioned("vdoc_del", true).unwrap();
 
     let rid = insert_doc(&rt, "vdoc_del", 1);
     let p1 = commit(&rt, 60002, "p1");
 
-    rt.execute_query(&format!("DELETE FROM vdoc_del WHERE rid = {rid}"))
-        .expect("DELETE document");
+    rt.exec(&format!("DELETE FROM vdoc_del WHERE rid = {rid}"));
     let _p2 = commit(&rt, 60002, "p2");
 
     assert_eq!(
@@ -172,21 +170,20 @@ fn versioned_document_delete_keeps_history_for_as_of() {
 fn concurrent_versioned_document_patch_conflicts_on_second_commit() {
     let rt = rt();
     set_current_connection_id(60003);
-    rt.execute_query("CREATE DOCUMENT vdoc_wc")
-        .expect("CREATE DOCUMENT");
+    rt.exec("CREATE DOCUMENT vdoc_wc");
     vcs(&rt).set_versioned("vdoc_wc", true).unwrap();
     let rid = insert_doc(&rt, "vdoc_wc", 1);
     commit(&rt, 60003, "seed");
     set_current_connection_id(60004);
-    rt.execute_query("BEGIN").expect("T1 begin");
+    rt.exec("BEGIN");
     set_current_connection_id(60005);
-    rt.execute_query("BEGIN").expect("T2 begin");
+    rt.exec("BEGIN");
     set_current_connection_id(60004);
     patch_doc_a(&rt, "vdoc_wc", rid, 2);
     set_current_connection_id(60005);
     patch_doc_a(&rt, "vdoc_wc", rid, 3);
     set_current_connection_id(60004);
-    rt.execute_query("COMMIT").expect("T1 commit");
+    rt.exec("COMMIT");
     set_current_connection_id(60005);
     let err = rt
         .execute_query("COMMIT")
@@ -205,8 +202,7 @@ fn concurrent_versioned_document_patch_conflicts_on_second_commit() {
 fn non_versioned_document_is_last_writer_wins() {
     let rt = rt();
     set_current_connection_id(60007);
-    rt.execute_query("CREATE DOCUMENT plain_doc")
-        .expect("CREATE DOCUMENT");
+    rt.exec("CREATE DOCUMENT plain_doc");
 
     let rid = insert_doc(&rt, "plain_doc", 1);
     commit(&rt, 60007, "p1");
@@ -217,8 +213,7 @@ fn non_versioned_document_is_last_writer_wins() {
 
     assert_eq!(live_a(&rt, "plain_doc", rid), Some(3), "last writer wins");
     let count = rt
-        .execute_query(&format!("SELECT body.a FROM plain_doc WHERE rid = {rid}"))
-        .expect("scan plain_doc")
+        .exec(&format!("SELECT body.a FROM plain_doc WHERE rid = {rid}"))
         .result
         .records
         .len();

@@ -1,5 +1,6 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::storage::UnifiedEntity;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -44,10 +45,8 @@ static QUERY_ALLOCATOR: QueryAllocator = QueryAllocator;
 
 #[test]
 fn exact_search_does_not_clone_catalog_payloads() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    runtime
-        .execute_query("CREATE VECTOR bounded_vectors DIM 2 METRIC cosine")
-        .expect("collection");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    runtime.exec("CREATE VECTOR bounded_vectors DIM 2 METRIC cosine");
     let store = runtime.db().store();
     for _ in 0..16_384 {
         let id = store.next_entity_id();
@@ -59,9 +58,7 @@ fn exact_search_does_not_clone_catalog_payloads() {
             .expect("fixture vector");
     }
     let sql = "VECTOR SEARCH bounded_vectors SIMILAR TO [1,0] MODE EXACT LIMIT 3";
-    runtime
-        .execute_query("VECTOR SEARCH bounded_vectors SIMILAR TO [1,0] MODE EXACT LIMIT 4")
-        .expect("warm catalog");
+    runtime.exec("VECTOR SEARCH bounded_vectors SIMILAR TO [1,0] MODE EXACT LIMIT 4");
     LARGEST_ALLOCATION.with(|largest| largest.set(0));
     TRACK_ALLOCATIONS.with(|enabled| enabled.set(true));
     let result = runtime.execute_query(sql);
@@ -100,11 +97,9 @@ fn context_expansion_does_not_copy_selected_vector_payloads_again() {
     for sealed in [false, true] {
         for dimension in [128, 16_384] {
             let runtime = RedDBRuntime::in_memory().expect("runtime");
-            runtime
-                .execute_query(&format!(
-                    "CREATE VECTOR embeddings DIM {dimension} METRIC cosine"
-                ))
-                .expect("collection");
+            runtime.exec(&format!(
+                "CREATE VECTOR embeddings DIM {dimension} METRIC cosine"
+            ));
             let store = runtime.db().store();
             let vector = vec![1.0; dimension];
             for _ in 0..4 {
@@ -190,9 +185,7 @@ fn exact_search_candidates_bulk_sealed() {
 fn assert_exact_search_candidate_allocations(bulk: bool, sealed: bool) {
     for count in [0, 1, 16_384] {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE VECTOR cursor_vectors DIM 2 METRIC cosine")
-            .expect("collection");
+        runtime.exec("CREATE VECTOR cursor_vectors DIM 2 METRIC cosine");
         let store = runtime.db().store();
         let entities: Vec<_> = (0..count)
             .map(|_| {

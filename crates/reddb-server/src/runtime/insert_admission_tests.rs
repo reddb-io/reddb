@@ -373,11 +373,9 @@ fn columnar_writers_keep_rows_in_the_active_tenant() {
     let active = no_caller(Some("acme"));
     let columns = Arc::new(vec!["id".to_string(), "org".to_string()]);
     for (table, id) in [("keyed_t", "INTEGER PRIMARY KEY"), ("plain_t", "INTEGER")] {
-        runtime
-            .execute_query(&format!(
-                "CREATE TABLE {table} (id {id}, org TEXT) TENANT BY (org)"
-            ))
-            .expect("tenant table");
+        runtime.exec(&format!(
+            "CREATE TABLE {table} (id {id}, org TEXT) TENANT BY (org)"
+        ));
         for prevalidated in [false, true] {
             for (org, allowed) in [("other", false), ("acme", true)] {
                 for count in [1, 2] {
@@ -485,9 +483,7 @@ fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
 #[test]
 fn a_denied_column_is_denied_on_every_road() {
     let (_dir, runtime) = runtime_with_tables();
-    runtime
-        .execute_query("CREATE TABLE defaulted (id INTEGER, n INTEGER DEFAULT 5)")
-        .expect("table");
+    runtime.exec("CREATE TABLE defaulted (id INTEGER, n INTEGER DEFAULT 5)");
     let store = policy_only_store();
     for (id, statements) in [
         (
@@ -554,9 +550,7 @@ fn a_refused_insert_does_not_tell_whether_the_key_exists() {
     use crate::application::{CreateRowInput, CreateRowsBatchInput};
 
     let (_dir, runtime) = runtime_with_tables();
-    runtime
-        .execute_query("INSERT INTO keyed (id, n) VALUES (700, 1)")
-        .expect("row");
+    runtime.exec("INSERT INTO keyed (id, n) VALUES (700, 1)");
     install_users(&runtime);
     let user = caller("no_grant", Role::Write);
     let row = |id: i64| CreateRowInput {
@@ -603,14 +597,10 @@ fn a_refused_insert_does_not_tell_whether_the_key_exists() {
 fn a_ledger_only_takes_rows_from_sql() {
     let (_dir, runtime) = runtime_with_tables();
     let signer = "ab".repeat(32);
-    runtime
-        .execute_query("CREATE COLLECTION chain KIND blockchain")
-        .expect("ledger");
-    runtime
-        .execute_query(&format!(
-            "CREATE COLLECTION signed KIND blockchain SIGNED_BY ('{signer}')"
-        ))
-        .expect("signed ledger");
+    runtime.exec("CREATE COLLECTION chain KIND blockchain");
+    runtime.exec(&format!(
+        "CREATE COLLECTION signed KIND blockchain SIGNED_BY ('{signer}')"
+    ));
     let rows_in = |table: &str| {
         runtime
             .db()

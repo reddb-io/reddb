@@ -25,9 +25,7 @@ fn runtime(options: RedDBOptions) -> RedDBRuntime {
         .expect("vault");
         auth.ensure_vault_secret_key();
         runtime.set_auth_store(Arc::new(auth));
-        runtime
-            .execute_query("SET SECRET my.attack = 'a'")
-            .expect("secret");
+        runtime.exec("SET SECRET my.attack = 'a'");
     } else {
         runtime.set_auth_store(Arc::new(AuthStore::new(AuthConfig::default())));
     }
@@ -73,8 +71,7 @@ fn ids(result: RedDBResult<RuntimeQueryResult>) -> Vec<i64> {
 
 fn uses_of_the_secret(runtime: &RedDBRuntime) -> usize {
     runtime
-        .execute_query("SELECT action FROM red.control_events WHERE action = 'vault:use'")
-        .expect("events")
+        .exec("SELECT action FROM red.control_events WHERE action = 'vault:use'")
         .result
         .records
         .len()
@@ -146,9 +143,7 @@ fn a_statement_with_a_secret_lets_a_write_in_progress_finish() {
                 let _write = locks.lock();
                 begun.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(300));
-                writer
-                    .execute_query("INSERT INTO t (id, token) VALUES (4, 'b')")
-                    .unwrap();
+                writer.exec("INSERT INTO t (id, token) VALUES (4, 'b')");
                 write_finished.send(None).unwrap();
             });
             wait_for_begin.recv().unwrap();
@@ -235,9 +230,7 @@ fn a_statement_looks_a_secret_up_once() {
         check(&database, sql, expected);
     }
     let before = uses_of_the_secret(&database);
-    let deleted = database
-        .execute_query("DELETE FROM t WHERE token = $secret.my.attack")
-        .expect("delete");
+    let deleted = database.exec("DELETE FROM t WHERE token = $secret.my.attack");
     assert_eq!(deleted.affected_rows, 2);
     assert_eq!(uses_of_the_secret(&database) - before, 1);
     assert_eq!(ids(database.execute_query("SELECT id FROM t")), [2]);
@@ -279,9 +272,7 @@ fn a_definition_does_not_look_its_secret_up() {
 #[test]
 fn a_failed_lookup_stops_the_statement_before_it_reads_a_row() {
     let runtime = runtime(RedDBOptions::in_memory());
-    runtime
-        .execute_query("CREATE TABLE empty (id INTEGER, token TEXT)")
-        .expect("table");
+    runtime.exec("CREATE TABLE empty (id INTEGER, token TEXT)");
     for sql in [
         "SELECT id FROM empty WHERE token = $secrets.platform.x",
         "SELECT id FROM t WHERE id = 1 AND token = $secrets.platform.x",
@@ -314,9 +305,7 @@ fn a_secret_that_a_statement_changes_is_looked_up_again() {
         clear_current_auth_identity();
         assert_eq!(secret(), text("a"));
     }
-    runtime
-        .execute_query("SET SECRET my.attack = 'b'")
-        .expect("new value");
+    runtime.exec("SET SECRET my.attack = 'b'");
     assert_eq!(secret(), text("b"));
 }
 
@@ -324,17 +313,13 @@ fn a_secret_that_a_statement_changes_is_looked_up_again() {
 fn a_table_that_is_scanned_in_parallel_knows_the_secret() {
     use crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
     let (_directory, runtime) = runtime_with_vault();
-    runtime
-        .execute_query("CREATE TABLE many (id INTEGER, token TEXT)")
-        .expect("table");
+    runtime.exec("CREATE TABLE many (id INTEGER, token TEXT)");
     let last = 2 * MIN_PARALLEL_ROWS;
     let rows = (1..=last)
         .map(|id| format!("({id}, '{}')", if id == last { "a" } else { "b" }))
         .collect::<Vec<_>>()
         .join(",");
-    runtime
-        .execute_query(&format!("INSERT INTO many (id, token) VALUES {rows}"))
-        .expect("rows");
+    runtime.exec(&format!("INSERT INTO many (id, token) VALUES {rows}"));
     let found = runtime.execute_query("SELECT id FROM many WHERE token = $secret.my.attack");
     assert_eq!(ids(found), [last as i64]);
 }

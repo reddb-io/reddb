@@ -4013,12 +4013,8 @@ mod collection_boundary_tests {
     #[test]
     fn shared_collection_boundary_enforces_role_and_tenant_aware_iam() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE secret_rows (id INT, value TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO secret_rows (id, value) VALUES (1, 'seed')")
-            .expect("seed");
+        runtime.exec("CREATE TABLE secret_rows (id INT, value TEXT)");
+        runtime.exec("INSERT INTO secret_rows (id, value) VALUES (1, 'seed')");
 
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -4414,11 +4410,9 @@ mod b155_tests {
             ),
         ]);
         for table in ["b312_hidden", "b312_open"] {
-            runtime
-                .execute_query(&format!(
-                    "CREATE TABLE {table} (id INTEGER PRIMARY KEY, at INTEGER, score INTEGER)"
-                ))
-                .expect("table");
+            runtime.exec(&format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, at INTEGER, score INTEGER)"
+            ));
         }
         let ranking =
             |name: &str, table: &str| format!("CREATE RANKING {name} ON {table} (score) TOP 5");
@@ -5108,12 +5102,8 @@ mod b186_tests {
         assert!(!run(&runtime, None, "deny_any_note", statement)
             .expect("before the write")
             .contains("77"));
-        runtime
-            .execute_query("CREATE TABLE b186_late (id INTEGER)")
-            .expect("create");
-        runtime
-            .execute_query("INSERT INTO b186_late (id) VALUES (77)")
-            .expect("insert");
+        runtime.exec("CREATE TABLE b186_late (id INTEGER)");
+        runtime.exec("INSERT INTO b186_late (id) VALUES (77)");
         assert!(run(&runtime, None, "deny_any_note", statement)
             .expect("after the write")
             .contains("77"));
@@ -5409,9 +5399,7 @@ mod b187_tests {
             "writer",
             &deny(r#""table:b187_secret","table:b187_open""#),
         );
-        runtime
-            .execute_query("INSERT INTO b187_open (id, note) VALUES (2, 'MARKLATER')")
-            .expect("insert");
+        runtime.exec("INSERT INTO b187_open (id, note) VALUES (2, 'MARKLATER')");
         let error = scheduled_refresh(&runtime, "b187_live").expect_err("revoked");
         assert!(error.contains("denied"), "{error}");
         let seen = read("b187_live");

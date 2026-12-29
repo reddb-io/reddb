@@ -1,4 +1,5 @@
-use reddb::{RedDBOptions, RedDBRuntime};
+use crate::runtime_ext::RuntimeTestExt;
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 #[derive(Clone, Copy)]
@@ -80,17 +81,15 @@ const CORPUS: &[Restaurant] = &[
 ];
 
 fn runtime(indexed: bool) -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE VECTOR restaurants DIM 2 METRIC cosine")
-        .expect("create vector collection");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    rt.exec("CREATE VECTOR restaurants DIM 2 METRIC cosine");
     for row in CORPUS {
         rt.execute_query(&insert_sql(row)).unwrap_or_else(|err| {
             panic!("insert {} should succeed: {err:?}", row.content);
         });
     }
     if indexed {
-        rt.execute_query("CREATE INDEX idx_restaurant_location ON restaurants (location) USING H3")
-            .expect("create h3 index");
+        rt.exec("CREATE INDEX idx_restaurant_location ON restaurants (location) USING H3");
     }
     rt
 }

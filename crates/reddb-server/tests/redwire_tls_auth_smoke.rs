@@ -6,7 +6,7 @@ use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::wire::redwire::start_redwire_tls_listener_on;
 use reddb_server::wire::tls::generate_self_signed_cert;
 use reddb_server::wire::WireTlsConfig;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_wire::redwire::{
     build_auth_response_anonymous_payload, build_auth_response_bearer_payload,
     build_auth_response_frame, build_client_hello_frame, read_frame_async, write_frame_async,
@@ -18,7 +18,7 @@ use tokio::time::timeout;
 
 async fn authenticate(with_store: bool, method: &str, valid_token: bool) -> MessageKind {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         ..Default::default()

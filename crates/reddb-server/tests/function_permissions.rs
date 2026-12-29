@@ -6,7 +6,7 @@ use reddb_server::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
     set_current_tenant,
 };
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ const WINDOW: &str = "TS_ADAPTIVE_WINDOW('pay', 'ts', '', 0, 'amount', 0, 1500)"
 const SECRET: &str = "777001";
 
 fn runtime(policies: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let now = std::time::UNIX_EPOCH.elapsed().expect("time").as_nanos();
     root(
         &runtime,

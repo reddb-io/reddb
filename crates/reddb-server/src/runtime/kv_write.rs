@@ -278,9 +278,7 @@ mod tests {
     #[test]
     fn replacement_refuses_changed_contract_without_deleting_previous() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("KV PUT changed.item = 'original'")
-            .expect("seed");
+        runtime.exec("KV PUT changed.item = 'original'");
         let (_, previous) = runtime
             .get_kv("changed", "item")
             .expect("read")
@@ -333,7 +331,7 @@ mod tests {
         .into_iter()
         .map(|(name, options)| {
             let runtime = RedDBRuntime::with_options(options).expect("open");
-            runtime.execute_query("CREATE KV pairs").expect("catalog");
+            runtime.exec("CREATE KV pairs");
             (name, runtime)
         })
         .collect()
@@ -346,8 +344,7 @@ mod tests {
 
     fn rows_of(runtime: &RedDBRuntime, key: &str) -> Vec<Value> {
         runtime
-            .execute_query(&format!("SELECT value FROM pairs WHERE key = '{key}'"))
-            .expect("rows")
+            .exec(&format!("SELECT value FROM pairs WHERE key = '{key}'"))
             .result
             .records
             .iter()
@@ -526,7 +523,7 @@ mod tests {
         let keys = ["put", "insert", "gone"];
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
-            runtime.execute_query("CREATE KV pairs").expect("catalog");
+            runtime.exec("CREATE KV pairs");
             for key in keys {
                 store_rows(&runtime, key, &[1, 2]);
             }

@@ -194,7 +194,7 @@ fn versioned_changes_follow_their_transaction_through_a_kill_of_a_primary() {
 
 #[test]
 fn changes_without_old_versions_stay_refused_in_a_transaction() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     seed(&rt, "plain");
     set_current_connection_id(8200);
     for sql in statements("plain") {

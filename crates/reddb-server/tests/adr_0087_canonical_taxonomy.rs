@@ -24,7 +24,7 @@ use reddb_types::Value;
 const TEST_VAULT_CERT: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime boots")
+    RedDBRuntime::in_memory().expect("in-memory runtime boots")
 }
 
 fn rt_with_vault() -> (tempfile::TempDir, RedDBRuntime) {

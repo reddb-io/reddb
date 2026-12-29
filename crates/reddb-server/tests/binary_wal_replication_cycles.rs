@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::Arc;
@@ -364,12 +367,8 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         RedDBOptions::persistent(primary_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE cycle_items (id TEXT, value INTEGER)")
-        .expect("create cycle table");
-    primary
-        .execute_query("INSERT INTO cycle_items (id, value) VALUES ('before', 1)")
-        .expect("seed primary snapshot");
+    primary.exec("CREATE TABLE cycle_items (id TEXT, value INTEGER)");
+    primary.exec("INSERT INTO cycle_items (id, value) VALUES ('before', 1)");
 
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -426,12 +425,10 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         "phase 1 writes must start only after snapshot bootstrap"
     );
     for index in 0..5 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO cycle_items (id, value) VALUES ('phase1-{index}', {})",
-                index + 10
-            ))
-            .expect("write phase 1 mutation");
+        primary.exec(&format!(
+            "INSERT INTO cycle_items (id, value) VALUES ('phase1-{index}', {})",
+            index + 10
+        ));
     }
     assert_eq!(
         primary.primary_logical_head_lsn(),
@@ -459,19 +456,13 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     join_child(recovery_child, "1 recovery", 0).await;
     assert_persisted_replica(&replica_path, 1, phase1_baseline + 1, phase1_target);
 
-    primary
-        .execute_query("UPDATE cycle_items SET value = 100 WHERE id = 'phase1-0'")
-        .expect("phase 2 update");
-    primary
-        .execute_query("DELETE FROM cycle_items WHERE id = 'before'")
-        .expect("phase 2 delete");
+    primary.exec("UPDATE cycle_items SET value = 100 WHERE id = 'phase1-0'");
+    primary.exec("DELETE FROM cycle_items WHERE id = 'before'");
     for index in 0..3 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO cycle_items (id, value) VALUES ('phase2-{index}', {})",
-                index + 20
-            ))
-            .expect("write phase 2 insert");
+        primary.exec(&format!(
+            "INSERT INTO cycle_items (id, value) VALUES ('phase2-{index}', {})",
+            index + 20
+        ));
     }
     let phase2_target = primary.primary_logical_head_lsn();
     assert_eq!(

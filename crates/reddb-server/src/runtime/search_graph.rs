@@ -1117,9 +1117,7 @@ mod tests {
                     "CREATE POLICY edges ON EDGES OF earlier_edges USING (false)",
                     "ALTER TABLE earlier_edges ENABLE ROW LEVEL SECURITY",
                 ] {
-                    runtime
-                        .execute_query(query)
-                        .expect("deny first visible copy");
+                    runtime.exec(query);
                 }
             }
             let mut memory = GraphMemory::new(&runtime);
@@ -1459,7 +1457,7 @@ mod tests {
                 "CREATE POLICY edges ON EDGES OF links USING (true)",
                 "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
             ] {
-                runtime.execute_query(query).expect("policy");
+                runtime.exec(query);
             }
                 if sealed {
                     store
@@ -1559,9 +1557,7 @@ mod tests {
             "CREATE POLICY nodes ON NODES OF links USING (false)",
             "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
         ] {
-            runtime
-                .execute_query(query)
-                .expect("concurrent policy change");
+            runtime.exec(query);
         }
         let error = selection
             .finish(&graph, &mut hydrated, &mut memory, &mut policies)
@@ -1622,7 +1618,7 @@ mod tests {
                 "CREATE POLICY edges ON EDGES OF links USING (true)",
                 "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
             ] {
-                runtime.execute_query(query).expect("policy");
+                runtime.exec(query);
             }
             if sealed {
                 store

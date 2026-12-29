@@ -1,4 +1,4 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn read(rt: &RedDBRuntime, queue: &str) -> Option<String> {
@@ -17,7 +17,7 @@ fn read(rt: &RedDBRuntime, queue: &str) -> Option<String> {
 
 #[test]
 fn extending_a_stored_delivery_keeps_the_deliveries_of_other_queues() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     let mut deliveries = Vec::new();
     for (queue, options) in [
         ("stored", ""),

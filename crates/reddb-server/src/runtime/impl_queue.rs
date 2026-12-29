@@ -5290,15 +5290,13 @@ mod presence_integration_tests {
 
     #[test]
     fn consumed_events_do_not_count_against_later_ones() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE QUEUE t_events").unwrap();
-        rt.execute_query("CREATE TABLE t (id INT, v TEXT) WITH EVENTS TO t_events")
-            .unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE QUEUE t_events");
+        rt.exec("CREATE TABLE t (id INT, v TEXT) WITH EVENTS TO t_events");
         for id in 0..8 {
             let v = "x".repeat(1024);
-            rt.execute_query(&format!("INSERT INTO t (id, v) VALUES ({id}, '{v}')"))
-                .unwrap();
-            let popped = rt.execute_query("QUEUE POP t_events").unwrap();
+            rt.exec(&format!("INSERT INTO t (id, v) VALUES ({id}, '{v}')"));
+            let popped = rt.exec("QUEUE POP t_events");
             assert_eq!(popped.result.records.len(), 1, "event {id} is missing");
         }
         assert!(rt
@@ -5318,10 +5316,9 @@ mod presence_integration_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         ] {
             let rt = RedDBRuntime::with_options(options).unwrap();
-            rt.execute_query("CREATE QUEUE jobs").unwrap();
+            rt.exec("CREATE QUEUE jobs");
             for message in 0..200 {
-                rt.execute_query(&format!("QUEUE PUSH jobs 'm{message}'"))
-                    .unwrap();
+                rt.exec(&format!("QUEUE PUSH jobs 'm{message}'"));
             }
             let (finished, wait) = std::sync::mpsc::channel();
             for query in [
@@ -5333,7 +5330,7 @@ mod presence_integration_tests {
                 let (rt, finished) = (rt.clone(), finished.clone());
                 std::thread::spawn(move || {
                     for _ in 0..150 {
-                        rt.execute_query(query).unwrap();
+                        rt.exec(query);
                     }
                     finished.send(query).unwrap();
                 });
@@ -5372,11 +5369,9 @@ mod presence_integration_tests {
                 let read = read
                     .replace("jobs", &format!("jobs{at}"))
                     .replace("others", &format!("others{at}"));
-                rt.execute_query(&format!("CREATE QUEUE jobs{at}")).unwrap();
-                rt.execute_query(&format!("CREATE QUEUE others{at}"))
-                    .unwrap();
-                rt.execute_query(&format!("QUEUE PUSH jobs{at} 'first'"))
-                    .unwrap();
+                rt.exec(&format!("CREATE QUEUE jobs{at}"));
+                rt.exec(&format!("CREATE QUEUE others{at}"));
+                rt.exec(&format!("QUEUE PUSH jobs{at} 'first'"));
                 let (finished, wait) = std::sync::mpsc::channel();
                 let (writer, write_finished) = (rt.clone(), finished.clone());
                 let (begun, wait_for_begin) = std::sync::mpsc::channel();
@@ -5385,15 +5380,13 @@ mod presence_integration_tests {
                     let _write = store.vault_publication_lock.lock();
                     begun.send(()).unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(500));
-                    writer
-                        .execute_query(&format!("QUEUE PUSH jobs{at} 'second'"))
-                        .unwrap();
+                    writer.exec(&format!("QUEUE PUSH jobs{at} 'second'"));
                     write_finished.send(()).unwrap();
                 });
                 wait_for_begin.recv().unwrap();
                 let (reader, command) = (rt.clone(), read.clone());
                 std::thread::spawn(move || {
-                    reader.execute_query(&command).unwrap();
+                    reader.exec(&command);
                     finished.send(()).unwrap();
                 });
                 let limit = std::time::Duration::from_secs(10);
@@ -5408,7 +5401,7 @@ mod presence_integration_tests {
 
     #[test]
     fn a_reader_sees_the_attempts_of_every_message() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
         for sql in [
             "CREATE QUEUE jobs MAX_ATTEMPTS 5",
             "QUEUE GROUP CREATE jobs workers",
@@ -5416,9 +5409,9 @@ mod presence_integration_tests {
             "QUEUE PUSH jobs 'two'",
             "QUEUE READ jobs GROUP workers CONSUMER w COUNT 1",
         ] {
-            rt.execute_query(sql).unwrap();
+            rt.exec(sql);
         }
-        let answer = rt.execute_query("SELECT attempts FROM QUEUE jobs").unwrap();
+        let answer = rt.exec("SELECT attempts FROM QUEUE jobs");
         let attempts: Vec<_> = answer
             .result
             .records
@@ -5429,7 +5422,7 @@ mod presence_integration_tests {
     }
 
     fn queue_len(rt: &RedDBRuntime, queue: &str) -> u64 {
-        let answer = rt.execute_query(&format!("QUEUE LEN {queue}")).unwrap();
+        let answer = rt.exec(&format!("QUEUE LEN {queue}"));
         match answer.result.records[0].get("len") {
             Some(Value::UnsignedInteger(len)) => *len,
             other => panic!("length of {queue}: {other:?}"),
@@ -5439,22 +5432,17 @@ mod presence_integration_tests {
     #[test]
     fn events_stop_exactly_at_max_size_with_one_writer() {
         for hidden in [false, true] {
-            let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-            rt.execute_query("CREATE QUEUE t_events MAX_SIZE 5")
-                .unwrap();
-            rt.execute_query("CREATE TABLE t (id INT) WITH EVENTS TO t_events")
-                .unwrap();
+            let rt = RedDBRuntime::in_memory().unwrap();
+            rt.exec("CREATE QUEUE t_events MAX_SIZE 5");
+            rt.exec("CREATE TABLE t (id INT) WITH EVENTS TO t_events");
             if hidden {
-                rt.execute_query("ALTER TABLE t_events ENABLE ROW LEVEL SECURITY")
-                    .unwrap();
+                rt.exec("ALTER TABLE t_events ENABLE ROW LEVEL SECURITY");
             }
             for id in 0..8 {
-                rt.execute_query(&format!("INSERT INTO t (id) VALUES ({id})"))
-                    .unwrap();
+                rt.exec(&format!("INSERT INTO t (id) VALUES ({id})"));
             }
             if hidden {
-                rt.execute_query("ALTER TABLE t_events DISABLE ROW LEVEL SECURITY")
-                    .unwrap();
+                rt.exec("ALTER TABLE t_events DISABLE ROW LEVEL SECURITY");
             }
             assert_eq!(queue_len(&rt, "t_events"), 5, "hidden: {hidden}");
             assert_eq!(queue_len(&rt, "t_events_outbox_dlq"), 3, "hidden: {hidden}");
@@ -5465,19 +5453,16 @@ mod presence_integration_tests {
     fn events_of_several_writers_stay_near_max_size() {
         const WRITERS: u64 = 4;
         const EACH: u64 = 10;
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE QUEUE t_events MAX_SIZE 5")
-            .unwrap();
-        rt.execute_query("CREATE TABLE t (id INT) WITH EVENTS TO t_events")
-            .unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE QUEUE t_events MAX_SIZE 5");
+        rt.exec("CREATE TABLE t (id INT) WITH EVENTS TO t_events");
         std::thread::scope(|scope| {
             for writer in 0..WRITERS {
                 let rt = &rt;
                 scope.spawn(move || {
                     for n in 0..EACH {
                         let id = writer * EACH + n;
-                        rt.execute_query(&format!("INSERT INTO t (id) VALUES ({id})"))
-                            .unwrap();
+                        rt.exec(&format!("INSERT INTO t (id) VALUES ({id})"));
                     }
                 });
             }
@@ -5489,7 +5474,7 @@ mod presence_integration_tests {
 
     #[test]
     fn an_event_queue_created_by_another_writer_is_used() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
         let store = rt.db().store();
         std::thread::scope(|scope| {
             let publication = store.vault_publication_lock.lock();
@@ -5513,8 +5498,8 @@ mod presence_integration_tests {
     fn a_collection_of_another_kind_is_not_used_instead() {
         use crate::catalog::CollectionModel;
         use crate::runtime::ddl::polymorphic_resolver::create_if_missing;
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE plain (id INT)").unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE plain (id INT)");
         let create = |name: &str, model| {
             create_if_missing(&rt.db(), name, model).map_err(|err| err.to_string())
         };
@@ -5527,7 +5512,7 @@ mod presence_integration_tests {
             assert!(error.contains("model mismatch"), "{error}");
         }
         assert!(rt.execute_query("KV PUT plain.a = 1").is_err());
-        let rows = rt.execute_query("SELECT * FROM plain").unwrap();
+        let rows = rt.exec("SELECT * FROM plain");
         assert!(rows.result.records.is_empty());
         assert_eq!(create("plain", CollectionModel::TABLE), Ok(false));
         assert_eq!(create("fresh", CollectionModel::KV), Ok(true));
@@ -5537,7 +5522,7 @@ mod presence_integration_tests {
     #[test]
     fn first_writes_of_several_clients_all_succeed() {
         const WRITERS: usize = 8;
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
         let mut errors = Vec::new();
         for n in 0..40 {
             let start = std::sync::Barrier::new(WRITERS);
@@ -5564,22 +5549,18 @@ mod presence_integration_tests {
     fn writers_that_fill_an_event_queue_together_all_succeed() {
         const WRITERS: u64 = 8;
         const QUEUES: usize = 40;
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
         for n in 0..QUEUES {
-            rt.execute_query(&format!("CREATE QUEUE q{n} MAX_SIZE 1"))
-                .unwrap();
-            rt.execute_query(&format!("CREATE TABLE t{n} (id INT) WITH EVENTS TO q{n}"))
-                .unwrap();
-            rt.execute_query(&format!("INSERT INTO t{n} (id) VALUES (0)"))
-                .unwrap();
+            rt.exec(&format!("CREATE QUEUE q{n} MAX_SIZE 1"));
+            rt.exec(&format!("CREATE TABLE t{n} (id INT) WITH EVENTS TO q{n}"));
+            rt.exec(&format!("INSERT INTO t{n} (id) VALUES (0)"));
             let start = std::sync::Barrier::new(WRITERS as usize);
             std::thread::scope(|scope| {
                 for id in 1..=WRITERS {
                     let (rt, start) = (&rt, &start);
                     scope.spawn(move || {
                         start.wait();
-                        rt.execute_query(&format!("INSERT INTO t{n} (id) VALUES ({id})"))
-                            .unwrap();
+                        rt.exec(&format!("INSERT INTO t{n} (id) VALUES ({id})"));
                     });
                 }
             });
@@ -5590,13 +5571,11 @@ mod presence_integration_tests {
 
     #[test]
     fn queue_read_emits_consumer_presence_heartbeat() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE QUEUE tasks").unwrap();
-        rt.execute_query("QUEUE GROUP CREATE tasks workers")
-            .unwrap();
-        rt.execute_query("QUEUE PUSH tasks {'job':'a'}").unwrap();
-        rt.execute_query("QUEUE READ tasks GROUP workers CONSUMER w1")
-            .unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE QUEUE tasks");
+        rt.exec("QUEUE GROUP CREATE tasks workers");
+        rt.exec("QUEUE PUSH tasks {'job':'a'}");
+        rt.exec("QUEUE READ tasks GROUP workers CONSUMER w1");
 
         let snap = rt.queue_consumer_presence_snapshot(DEFAULT_PRESENCE_TTL_MS);
         assert_eq!(snap.len(), 1, "exactly one heartbeat recorded");
@@ -5616,13 +5595,11 @@ mod presence_integration_tests {
 
     #[test]
     fn queue_read_returns_opaque_delivery_id() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE QUEUE tasks").unwrap();
-        rt.execute_query("QUEUE PUSH tasks 'job'").unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE QUEUE tasks");
+        rt.exec("QUEUE PUSH tasks 'job'");
 
-        let read = rt
-            .execute_query("QUEUE READ tasks CONSUMER w1 COUNT 1 WAIT 1ms")
-            .unwrap();
+        let read = rt.exec("QUEUE READ tasks CONSUMER w1 COUNT 1 WAIT 1ms");
         let row = &read.result.records[0];
         assert!(matches!(
             row.get("delivery_id"),
@@ -5649,12 +5626,10 @@ mod presence_integration_tests {
 
     #[test]
     fn empty_queue_read_still_heartbeats() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE QUEUE empty_q").unwrap();
-        rt.execute_query("QUEUE GROUP CREATE empty_q workers")
-            .unwrap();
-        rt.execute_query("QUEUE READ empty_q GROUP workers CONSUMER w1")
-            .unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE QUEUE empty_q");
+        rt.exec("QUEUE GROUP CREATE empty_q workers");
+        rt.exec("QUEUE READ empty_q GROUP workers CONSUMER w1");
 
         let snap = rt.queue_consumer_presence_snapshot(DEFAULT_PRESENCE_TTL_MS);
         assert_eq!(
@@ -5698,8 +5673,8 @@ mod redwire_wait_async_tests {
     }
 
     fn runtime_with_queue(queue: &str) -> RedDBRuntime {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query(&format!("CREATE QUEUE {queue}")).unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec(&format!("CREATE QUEUE {queue}"));
         rt
     }
 
@@ -5747,8 +5722,7 @@ mod redwire_wait_async_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn live_wait_delivers_through_the_blocking_probe() {
         let rt = runtime_with_queue("probe_delivery_q");
-        rt.execute_query("QUEUE PUSH probe_delivery_q 'job'")
-            .unwrap();
+        rt.exec("QUEUE PUSH probe_delivery_q 'job'");
 
         let outcome = rt
             .redwire_queue_wait_json(
@@ -5829,17 +5803,14 @@ mod redwire_wait_async_tests {
     #[test]
     fn pending_counts_by_group_tracks_live_read_and_ack_lifecycle() {
         let rt = runtime_with_queue("metrics_live_q");
-        rt.execute_query("QUEUE GROUP CREATE metrics_live_q workers")
-            .unwrap();
-        rt.execute_query("QUEUE PUSH metrics_live_q 'm1'").unwrap();
-        rt.execute_query("QUEUE PUSH metrics_live_q 'm2'").unwrap();
+        rt.exec("QUEUE GROUP CREATE metrics_live_q workers");
+        rt.exec("QUEUE PUSH metrics_live_q 'm1'");
+        rt.exec("QUEUE PUSH metrics_live_q 'm2'");
 
         let store = rt.db().store();
         assert!(pending_counts_by_group(store.as_ref()).is_empty());
 
-        let r1 = rt
-            .execute_query("QUEUE READ metrics_live_q GROUP workers CONSUMER c1 COUNT 1")
-            .unwrap();
+        let r1 = rt.exec("QUEUE READ metrics_live_q GROUP workers CONSUMER c1 COUNT 1");
         let id1 = first_message_id(&r1);
         assert_eq!(
             pending_counts_by_group(store.as_ref())
@@ -5848,9 +5819,7 @@ mod redwire_wait_async_tests {
             Some(1)
         );
 
-        let r2 = rt
-            .execute_query("QUEUE READ metrics_live_q GROUP workers CONSUMER c2 COUNT 1")
-            .unwrap();
+        let r2 = rt.exec("QUEUE READ metrics_live_q GROUP workers CONSUMER c2 COUNT 1");
         let id2 = first_message_id(&r2);
         assert_eq!(
             pending_counts_by_group(store.as_ref())
@@ -5859,8 +5828,7 @@ mod redwire_wait_async_tests {
             Some(2)
         );
 
-        rt.execute_query(&format!("QUEUE ACK metrics_live_q GROUP workers '{id1}'"))
-            .unwrap();
+        rt.exec(&format!("QUEUE ACK metrics_live_q GROUP workers '{id1}'"));
         assert_eq!(
             pending_counts_by_group(store.as_ref())
                 .get(&("metrics_live_q".to_string(), "workers".to_string()))
@@ -5868,8 +5836,7 @@ mod redwire_wait_async_tests {
             Some(1)
         );
 
-        rt.execute_query(&format!("QUEUE ACK metrics_live_q GROUP workers '{id2}'"))
-            .unwrap();
+        rt.exec(&format!("QUEUE ACK metrics_live_q GROUP workers '{id2}'"));
         assert!(pending_counts_by_group(store.as_ref()).is_empty());
     }
 
@@ -5879,14 +5846,10 @@ mod redwire_wait_async_tests {
         let db_path = dir.path().join("queue_pending_paged.rdb");
         let id1 = {
             let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).unwrap();
-            rt.execute_query("CREATE QUEUE metrics_paged_q").unwrap();
-            rt.execute_query("QUEUE GROUP CREATE metrics_paged_q workers")
-                .unwrap();
-            rt.execute_query("QUEUE PUSH metrics_paged_q 'paged-job'")
-                .unwrap();
-            let read = rt
-                .execute_query("QUEUE READ metrics_paged_q GROUP workers CONSUMER c1 COUNT 1")
-                .unwrap();
+            rt.exec("CREATE QUEUE metrics_paged_q");
+            rt.exec("QUEUE GROUP CREATE metrics_paged_q workers");
+            rt.exec("QUEUE PUSH metrics_paged_q 'paged-job'");
+            let read = rt.exec("QUEUE READ metrics_paged_q GROUP workers CONSUMER c1 COUNT 1");
             let id = first_message_id(&read);
             assert_eq!(
                 pending_counts_by_group(rt.db().store().as_ref())
@@ -5908,8 +5871,7 @@ mod redwire_wait_async_tests {
             "pending gauge must still see paged-out queue_pending_lc rows after cold reopen"
         );
 
-        rt.execute_query(&format!("QUEUE ACK metrics_paged_q GROUP workers '{id1}'"))
-            .unwrap();
+        rt.exec(&format!("QUEUE ACK metrics_paged_q GROUP workers '{id1}'"));
         assert!(
             pending_counts_by_group(store.as_ref()).is_empty(),
             "pending gauge must clear after acking paged delivery"
@@ -5919,13 +5881,9 @@ mod redwire_wait_async_tests {
     #[test]
     fn pending_counts_by_group_counts_legacy_rows_dedups_and_skips_tombstones() {
         let rt = runtime_with_queue("metrics_legacy_q");
-        rt.execute_query("QUEUE GROUP CREATE metrics_legacy_q workers")
-            .unwrap();
-        rt.execute_query("QUEUE PUSH metrics_legacy_q 'live-job'")
-            .unwrap();
-        let read = rt
-            .execute_query("QUEUE READ metrics_legacy_q GROUP workers CONSUMER c1 COUNT 1")
-            .unwrap();
+        rt.exec("QUEUE GROUP CREATE metrics_legacy_q workers");
+        rt.exec("QUEUE PUSH metrics_legacy_q 'live-job'");
+        let read = rt.exec("QUEUE READ metrics_legacy_q GROUP workers CONSUMER c1 COUNT 1");
         let live_id = first_message_id(&read);
 
         let store = rt.db().store();
@@ -5986,10 +5944,9 @@ mod redwire_wait_async_tests {
 
         store.delete(QUEUE_META_COLLECTION, legacy_row_id).unwrap();
         store.delete(QUEUE_META_COLLECTION, dup_row_id).unwrap();
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "QUEUE ACK metrics_legacy_q GROUP workers '{live_id}'"
-        ))
-        .unwrap();
+        ));
         assert!(pending_counts_by_group(store.as_ref()).is_empty());
     }
 
@@ -6013,7 +5970,7 @@ mod redwire_wait_async_tests {
                                       commit_tx: bool| {
             let head_before = rt.primary_logical_head_lsn();
             set_current_connection_id(conn_id);
-            rt.execute_query("BEGIN").expect("begin");
+            rt.exec("BEGIN");
             let outcome = rt.execute_query(sql);
             let head_during = rt.primary_logical_head_lsn();
             let finish_sql = if commit_tx { "COMMIT" } else { "ROLLBACK" };
@@ -6036,19 +5993,16 @@ mod redwire_wait_async_tests {
 
         {
             let rt = open_primary();
-            rt.execute_query("CREATE QUEUE q_dur_fan FANOUT").unwrap();
-            rt.execute_query("QUEUE GROUP CREATE q_dur_fan existing_dur")
-                .unwrap();
-            rt.execute_query("QUEUE PUSH q_dur_fan 'f1'").unwrap();
+            rt.exec("CREATE QUEUE q_dur_fan FANOUT");
+            rt.exec("QUEUE GROUP CREATE q_dur_fan existing_dur");
+            rt.exec("QUEUE PUSH q_dur_fan 'f1'");
 
-            rt.execute_query("CREATE QUEUE q_vol_fan FANOUT LEASE_DURABILITY VOLATILE")
-                .unwrap();
-            rt.execute_query("QUEUE GROUP CREATE q_vol_fan existing_vol")
-                .unwrap();
-            rt.execute_query("QUEUE PUSH q_vol_fan 'vf1'").unwrap();
+            rt.exec("CREATE QUEUE q_vol_fan FANOUT LEASE_DURABILITY VOLATILE");
+            rt.exec("QUEUE GROUP CREATE q_vol_fan existing_vol");
+            rt.exec("QUEUE PUSH q_vol_fan 'vf1'");
 
-            rt.execute_query("CREATE QUEUE q_work").unwrap();
-            rt.execute_query("QUEUE PUSH q_work 'w1'").unwrap();
+            rt.exec("CREATE QUEUE q_work");
+            rt.exec("QUEUE PUSH q_work 'w1'");
             assert_tx_fails_closed(&rt, 86_401, "QUEUE GROUP CREATE q_dur_fan third", false);
             assert_tx_fails_closed(&rt, 86_402, "QUEUE GROUP CREATE q_vol_fan third", false);
             assert_tx_fails_closed(&rt, 86_403, "QUEUE GROUP CREATE q_work third", false);
@@ -6089,24 +6043,16 @@ mod redwire_wait_async_tests {
                 false,
             );
             set_current_connection_id(86_410);
-            rt.execute_query("BEGIN").expect("begin inspect");
+            rt.exec("BEGIN");
             assert_eq!(
-                rt.execute_query("QUEUE PEEK q_dur_fan COUNT 1")
-                    .expect("peek inside tx")
-                    .result
-                    .records
-                    .len(),
+                rt.exec("QUEUE PEEK q_dur_fan COUNT 1").result.records.len(),
                 1
             );
-            rt.execute_query("QUEUE LEN q_dur_fan")
-                .expect("len inside tx");
-            rt.execute_query("QUEUE PENDING q_dur_fan GROUP existing_dur")
-                .expect("pending inside tx");
-            let work_in_tx = rt
-                .execute_query("QUEUE READ q_work CONSUMER wc1 COUNT 1")
-                .expect("WORK queue read remains allowed inside tx");
+            rt.exec("QUEUE LEN q_dur_fan");
+            rt.exec("QUEUE PENDING q_dur_fan GROUP existing_dur");
+            let work_in_tx = rt.exec("QUEUE READ q_work CONSUMER wc1 COUNT 1");
             assert_eq!(work_in_tx.result.records.len(), 1);
-            rt.execute_query("ROLLBACK").expect("rollback inspect");
+            rt.exec("ROLLBACK");
             clear_current_connection_id();
 
             rt.checkpoint().expect("checkpoint");
@@ -6131,23 +6077,16 @@ mod redwire_wait_async_tests {
                 .all(|(q, _)| q != "q_dur_fan" && q != "q_vol_fan"),
             "zero FANOUT pending leases may leak across aborted BEGIN/ROLLBACK/COMMIT"
         );
-        rt.execute_query("QUEUE GROUP CREATE q_dur_fan third")
-            .expect("autocommit group create");
+        rt.exec("QUEUE GROUP CREATE q_dur_fan third");
         assert!(queue_group_exists(store.as_ref(), "q_dur_fan", "third").unwrap());
 
-        let dur_read = rt
-            .execute_query("QUEUE READ q_dur_fan GROUP existing_dur CONSUMER c1 COUNT 1")
-            .expect("autocommit durable fanout read");
+        let dur_read = rt.exec("QUEUE READ q_dur_fan GROUP existing_dur CONSUMER c1 COUNT 1");
         assert_eq!(dur_read.result.records.len(), 1);
 
-        let dur_auto_read = rt
-            .execute_query("QUEUE READ q_dur_fan CONSUMER auto_dur COUNT 1")
-            .expect("autocommit implicit fanout read");
+        let dur_auto_read = rt.exec("QUEUE READ q_dur_fan CONSUMER auto_dur COUNT 1");
         assert_eq!(dur_auto_read.result.records.len(), 1);
 
-        let vol_read = rt
-            .execute_query("QUEUE READ q_vol_fan GROUP existing_vol CONSUMER c1 COUNT 1")
-            .expect("autocommit volatile fanout read");
+        let vol_read = rt.exec("QUEUE READ q_vol_fan GROUP existing_vol CONSUMER c1 COUNT 1");
         assert_eq!(vol_read.result.records.len(), 1);
     }
 }

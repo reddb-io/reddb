@@ -1805,16 +1805,12 @@ mod catalog_observation_tests {
             .expect("the database opens")
         };
         let rows = |runtime: &crate::RedDBRuntime| {
-            let result = runtime.execute_query("SELECT id FROM kept").expect("read");
+            let result = runtime.exec("SELECT id FROM kept");
             result.result.records.len()
         };
         let runtime = open(live.path());
-        runtime
-            .execute_query("CREATE TABLE kept (id INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO kept (id) VALUES (1), (2), (3)")
-            .expect("rows");
+        runtime.exec("CREATE TABLE kept (id INTEGER)");
+        runtime.exec("INSERT INTO kept (id) VALUES (1), (2), (3)");
         runtime.checkpoint().expect("checkpoint");
         let store = runtime.db().store();
         let mut header = store.physical_file_header().expect("header");
@@ -1880,9 +1876,7 @@ mod catalog_observation_tests {
             let killed = tempfile::tempdir().unwrap();
             let runtime = crate::RedDBRuntime::with_options(options(&live.path().join("data.rdb")))
                 .expect("runtime");
-            runtime
-                .execute_query("CREATE TABLE odd (id INTEGER)")
-                .expect("table");
+            runtime.exec("CREATE TABLE odd (id INTEGER)");
             let store = runtime.db().store();
             let Some(Value::Text(document)) = store
                 .try_get_storage_metadata(PHYSICAL_METADATA_KEY)
@@ -1964,16 +1958,12 @@ mod catalog_observation_tests {
             .unwrap()
         };
         let runtime = open(&path, false);
-        runtime
-            .execute_query("CREATE TABLE retained (v INTEGER)")
-            .unwrap();
+        runtime.exec("CREATE TABLE retained (v INTEGER)");
         runtime.checkpoint().unwrap();
         let store = runtime.db().store();
         let previous = store.physical_file_header().unwrap();
         let old = disk_image(&store);
-        runtime
-            .execute_query("INSERT INTO retained (v) VALUES (17)")
-            .unwrap();
+        runtime.exec("INSERT INTO retained (v) VALUES (17)");
         runtime.checkpoint().unwrap();
         let header = store.physical_file_header().unwrap();
         assert!(header.sequence > previous.sequence);
@@ -2040,12 +2030,8 @@ mod catalog_observation_tests {
             .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
             .expect("paged profile");
         let runtime = crate::RedDBRuntime::with_options(options).expect("paged runtime");
-        runtime
-            .execute_query("CREATE TABLE retained (value INTEGER)")
-            .expect("retained table");
-        runtime
-            .execute_query("INSERT INTO retained (value) VALUES (17)")
-            .expect("retained row");
+        runtime.exec("CREATE TABLE retained (value INTEGER)");
+        runtime.exec("INSERT INTO retained (value) VALUES (17)");
         runtime.checkpoint().expect("publish retained row");
 
         let db = runtime.db();
@@ -2109,9 +2095,7 @@ mod catalog_observation_tests {
         );
         assert!(!PhysicalMetadataFile::metadata_binary_path_for(&path).exists());
         assert!(db.load_internal_physical_metadata().unwrap().is_some());
-        let rows = runtime
-            .execute_query("SELECT value FROM retained")
-            .expect("retained row remains queryable");
+        let rows = runtime.exec("SELECT value FROM retained");
         assert_eq!(rows.result.records.len(), 1);
     }
 
@@ -2125,12 +2109,8 @@ mod catalog_observation_tests {
             .expect("paged profile");
         {
             let runtime = crate::RedDBRuntime::with_options(options).expect("paged runtime");
-            runtime
-                .execute_query("CREATE TABLE retained_source (value INTEGER)")
-                .expect("retained table");
-            runtime
-                .execute_query("INSERT INTO retained_source (value) VALUES (17)")
-                .expect("retained row");
+            runtime.exec("CREATE TABLE retained_source (value INTEGER)");
+            runtime.exec("INSERT INTO retained_source (value) VALUES (17)");
             runtime.checkpoint().expect("initial checkpoint");
         }
         let options = RedDBOptions::persistent(&path).with_memory_budget(64 * 1024 * 1024);
@@ -2144,18 +2124,14 @@ mod catalog_observation_tests {
             );
             for cycle in 0..6 {
                 let table = format!("discarded_source_{}", cycle % 4);
-                runtime
-                    .execute_query(&format!("CREATE TABLE {table} (value INTEGER)"))
-                    .expect("temporary table");
+                runtime.exec(&format!("CREATE TABLE {table} (value INTEGER)"));
                 runtime.checkpoint().expect("publish derived descriptors");
                 let before = runtime.db().physical_metadata().expect("physical metadata");
                 assert!(before
                     .indexes
                     .iter()
                     .any(|index| index.collection.as_deref() == Some(table.as_str())));
-                runtime
-                    .execute_query(&format!("DROP TABLE {table}"))
-                    .expect("drop temporary table");
+                runtime.exec(&format!("DROP TABLE {table}"));
                 for _ in 0..2 {
                     runtime.checkpoint().expect("checkpoint after drop");
                     let metadata = runtime.db().physical_metadata().expect("physical metadata");
@@ -2263,14 +2239,10 @@ mod catalog_observation_tests {
         )
         .expect("runtime");
         for number in 0..4 {
-            runtime
-                .execute_query(&format!("CREATE TABLE source_{number} (payload TEXT)"))
-                .expect("table");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO source_{number} (payload) VALUES ('searchable payload')"
-                ))
-                .expect("row");
+            runtime.exec(&format!("CREATE TABLE source_{number} (payload TEXT)"));
+            runtime.exec(&format!(
+                "INSERT INTO source_{number} (payload) VALUES ('searchable payload')"
+            ));
         }
         runtime.checkpoint().expect("published artifacts");
         let db = runtime.db();

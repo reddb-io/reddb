@@ -10093,12 +10093,10 @@ mod bounded_wal_replay_tests {
             assert!(rt
                 .execute_query("SET CONFIG durability.mode = 'not_a_mode'")
                 .is_err());
-            rt.execute_query(
+            rt.exec(
                 "CREATE TABLE fast_events (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(50)')",
-            )
-            .expect("create async_window table");
-            rt.execute_query("CREATE TABLE strict_orders (id INT PRIMARY KEY, body TEXT)")
-                .expect("create strict table");
+            );
+            rt.exec("CREATE TABLE strict_orders (id INT PRIMARY KEY, body TEXT)");
             assert_eq!(
                 rt.db().store().collection_async_window_ms("fast_events"),
                 Some(50)
@@ -10116,10 +10114,9 @@ mod bounded_wal_replay_tests {
                 .clone();
             let before_fast = commit.fsync_count();
             for i in 1..=40 {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO fast_events (id, body) VALUES ({i}, 'ev-{i}')"
-                ))
-                .expect("insert fast event");
+                ));
             }
             let fast_fsyncs = commit.fsync_count().saturating_sub(before_fast);
             assert!(
@@ -10128,26 +10125,22 @@ mod bounded_wal_replay_tests {
             );
             let before_strict = commit.fsync_count();
             for i in 1..=3 {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO strict_orders (id, body) VALUES ({i}, 'ord-{i}')"
-                ))
-                .expect("insert strict order");
+                ));
             }
             let strict_fsyncs = commit.fsync_count().saturating_sub(before_strict);
             assert!(
                 strict_fsyncs >= 3,
                 "strict ACID table must remain synchronously durable alongside async_window table, got {strict_fsyncs}"
             );
-            rt.execute_query("SET CONFIG durability.mode = 'async_window(100)'")
-                .expect("switch to live async_window");
+            rt.exec("SET CONFIG durability.mode = 'async_window(100)'");
             assert_eq!(
                 rt.db().store().effective_durability_mode(),
                 DurabilityMode::Async
             );
-            rt.execute_query("INSERT INTO strict_orders (id, body) VALUES (4, 'ord-4')")
-                .expect("insert under live async");
-            rt.execute_query("SET CONFIG durability.mode = 'sync'")
-                .expect("switch back to sync");
+            rt.exec("INSERT INTO strict_orders (id, body) VALUES (4, 'ord-4')");
+            rt.exec("SET CONFIG durability.mode = 'sync'");
             assert_eq!(
                 rt.db().store().effective_durability_mode(),
                 DurabilityMode::WalDurableGrouped
@@ -10164,17 +10157,12 @@ mod bounded_wal_replay_tests {
                 rt.db().store().collection_async_window_ms("strict_orders"),
                 None
             );
-            let fast_cnt = rt
-                .execute_query("SELECT COUNT(*) FROM fast_events")
-                .expect("count fast_events");
-            let strict_cnt = rt
-                .execute_query("SELECT COUNT(*) FROM strict_orders")
-                .expect("count strict_orders");
+            let fast_cnt = rt.exec("SELECT COUNT(*) FROM fast_events");
+            let strict_cnt = rt.exec("SELECT COUNT(*) FROM strict_orders");
             assert!(format!("{fast_cnt:?}").contains("40"), "{fast_cnt:?}");
             assert!(format!("{strict_cnt:?}").contains('4'), "{strict_cnt:?}");
 
-            rt.execute_query("DROP TABLE fast_events")
-                .expect("drop fast_events");
+            rt.exec("DROP TABLE fast_events");
             assert_eq!(
                 rt.db().store().collection_async_window_ms("fast_events"),
                 None,
@@ -10303,12 +10291,10 @@ mod bounded_wal_replay_tests {
                 .with_durability_mode(DurabilityMode::WalDurableGrouped),
         )
         .expect("open persistent runtime");
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')",
-        )
-        .expect("create fast_tbl");
-        rt.execute_query("CREATE TABLE strict_tbl (id INT PRIMARY KEY, body TEXT)")
-            .expect("create strict_tbl");
+        );
+        rt.exec("CREATE TABLE strict_tbl (id INT PRIMARY KEY, body TEXT)");
         let store = rt.db().store();
         let baseline = store.wal_fsync_count();
         for seq in 1u64..=24 {
@@ -10443,12 +10429,10 @@ mod bounded_wal_replay_tests {
                 .with_group_commit_window_ms(0),
         )
         .expect("open persistent runtime");
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE async_tbl (id INT PRIMARY KEY) WITH (durability = 'async_window(1)')",
-        )
-        .expect("create async_tbl");
-        rt.execute_query("CREATE TABLE sync_tbl (id INT PRIMARY KEY)")
-            .expect("create sync_tbl");
+        );
+        rt.exec("CREATE TABLE sync_tbl (id INT PRIMARY KEY)");
         let store = rt.db().store();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -10499,17 +10483,15 @@ mod bounded_wal_replay_tests {
         let db_path = dir.path().join("b59_kv_batch.rdb");
         let opts = crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options");
         let rt = crate::RedDBRuntime::with_options(opts.clone()).expect("open embedded runtime");
-        rt.execute_query("CREATE KV bench_kv").expect("create kv");
+        rt.exec("CREATE KV bench_kv");
         let vals_plain: String = (0..50)
             .map(|i| format!("('k_{i:03}', 'val_{i:03}')"))
             .collect::<Vec<_>>()
             .join(", ");
         let before_plain = rt.db().store().wal_fsync_count();
-        let res = rt
-            .execute_query(&format!(
-                "INSERT INTO bench_kv KV (key, value) VALUES {vals_plain}"
-            ))
-            .expect("batch insert plain");
+        let res = rt.exec(&format!(
+            "INSERT INTO bench_kv KV (key, value) VALUES {vals_plain}"
+        ));
         assert_eq!(res.affected_rows, 50);
         let delta_plain = rt
             .db()
@@ -10526,10 +10508,9 @@ mod bounded_wal_replay_tests {
             .join(", ");
         let before_ttl = rt.db().store().wal_fsync_count();
         let res_ttl = rt
-            .execute_query(&format!(
+            .exec(&format!(
                 "INSERT INTO bench_kv KV (key, value) VALUES {vals_ttl} WITH TTL 60000 RETURNING key, value"
-            ))
-            .expect("batch insert ttl");
+            ));
         assert_eq!(res_ttl.affected_rows, 50);
         assert_eq!(res_ttl.result.records.len(), 50);
         let delta_ttl = rt.db().store().wal_fsync_count().saturating_sub(before_ttl);
@@ -10565,31 +10546,26 @@ mod bounded_wal_replay_tests {
             crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options"),
         )
         .expect("open embedded runtime");
-        rt.execute_query("CREATE KV bench_kv").expect("create kv");
-        rt.execute_query("CREATE TABLE bench_tbl (id INT PRIMARY KEY, body TEXT)")
-            .expect("create table");
-        rt.execute_query("SET CONFIG durability.mode = 'async_window(1000)'")
-            .expect("set async_window");
+        rt.exec("CREATE KV bench_kv");
+        rt.exec("CREATE TABLE bench_tbl (id INT PRIMARY KEY, body TEXT)");
+        rt.exec("SET CONFIG durability.mode = 'async_window(1000)'");
         assert_eq!(
             rt.db().store().effective_durability_mode(),
             DurabilityMode::Async
         );
         let before = rt.db().store().wal_fsync_count();
         for i in 0..100 {
-            rt.execute_query(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"))
-                .expect("async kv put");
-            rt.execute_query(&format!(
+            rt.exec(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"));
+            rt.exec(&format!(
                 "INSERT INTO bench_tbl (id, body) VALUES ({i}, 'row_{i:03}')"
-            ))
-            .expect("async table insert");
+            ));
         }
         let during_window = rt.db().store().wal_fsync_count().saturating_sub(before);
         assert!(
             during_window <= 2,
             "200 embedded async_window(1000) writes must not fsync per op (got {during_window})"
         );
-        rt.execute_query("SET CONFIG durability.mode = 'sync'")
-            .expect("set sync");
+        rt.exec("SET CONFIG durability.mode = 'sync'");
         assert_eq!(
             rt.db().store().effective_durability_mode(),
             DurabilityMode::WalDurableGrouped
@@ -10598,12 +10574,10 @@ mod bounded_wal_replay_tests {
             rt.db().store().wal_fsync_count() > before,
             "tightening from async_window to sync must flush buffered writes durably"
         );
-        rt.execute_query("SET CONFIG durability.mode = 'async_window(40)'")
-            .expect("set short async_window");
+        rt.exec("SET CONFIG durability.mode = 'async_window(40)'");
         let before_timer = rt.db().store().wal_fsync_count();
         for i in 100..120 {
-            rt.execute_query(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"))
-                .expect("timer kv put");
+            rt.exec(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"));
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         while rt.db().store().wal_fsync_count() == before_timer && Instant::now() < deadline {
@@ -10625,9 +10599,7 @@ mod bounded_wal_replay_tests {
                 .expect("kv key survived reopen");
             assert_eq!(v, reddb_types::Value::text(format!("av_{i:03}")));
         }
-        let cnt = reopened
-            .execute_query("SELECT COUNT(*) AS c FROM bench_tbl")
-            .expect("count table");
+        let cnt = reopened.exec("SELECT COUNT(*) AS c FROM bench_tbl");
         assert_eq!(
             cnt.result.records[0].get("c"),
             Some(&reddb_types::Value::Integer(100))
@@ -10788,15 +10760,13 @@ mod bounded_wal_replay_tests {
         const INSERTS_PER_TABLE: i64 = 20;
 
         for tbl in &tables {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "CREATE TABLE {tbl} (id INTEGER PRIMARY KEY, val INTEGER, note TEXT)"
-            ))
-            .expect("create table");
+            ));
             for id in 1..=SEED_ROWS {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO {tbl} (id, val, note) VALUES ({id}, 0, 'seed')"
-                ))
-                .expect("seed insert");
+                ));
             }
         }
         rt.flush().expect("initial checkpoint");
@@ -10843,11 +10813,9 @@ mod bounded_wal_replay_tests {
                     }
                     for extra in 1..=INSERTS_PER_TABLE {
                         let new_id = SEED_ROWS + extra;
-                        worker_rt
-                            .execute_query(&format!(
-                                "INSERT INTO {tbl} (id, val, note) VALUES ({new_id}, {extra}, 'new')"
-                            ))
-                            .expect("insert under concurrent checkpoint");
+                        worker_rt.exec(&format!(
+                            "INSERT INTO {tbl} (id, val, note) VALUES ({new_id}, {extra}, 'new')"
+                        ));
                     }
                 }));
             }
@@ -10887,17 +10855,13 @@ mod bounded_wal_replay_tests {
 
         let reopened = crate::RedDBRuntime::with_options(opts).expect("reopen runtime");
         for tbl in &tables {
-            let cnt = reopened
-                .execute_query(&format!("SELECT COUNT(*) AS c FROM {tbl}"))
-                .expect("count reopened table");
+            let cnt = reopened.exec(&format!("SELECT COUNT(*) AS c FROM {tbl}"));
             assert_eq!(
                 cnt.result.records[0].get("c"),
                 Some(&Value::Integer(SEED_ROWS + INSERTS_PER_TABLE)),
                 "row count mismatch after reopen for {tbl}"
             );
-            let row = reopened
-                .execute_query(&format!("SELECT val FROM {tbl} WHERE id = 1"))
-                .expect("select updated row");
+            let row = reopened.exec(&format!("SELECT val FROM {tbl} WHERE id = 1"));
             assert_eq!(
                 row.result.records[0].get("val"),
                 Some(&Value::Integer(170)),

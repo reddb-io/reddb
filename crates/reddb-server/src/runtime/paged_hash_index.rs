@@ -2415,16 +2415,14 @@ mod tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query("CREATE TABLE range_rows (id INTEGER PRIMARY KEY, payload INTEGER)")
-            .expect("table");
+        seed.exec("CREATE TABLE range_rows (id INTEGER PRIMARY KEY, payload INTEGER)");
         let rows = (-128..128)
             .map(|id| format!("({},0)", id * 2))
             .collect::<Vec<_>>()
             .join(",");
-        seed.execute_query(&format!(
+        seed.exec(&format!(
             "INSERT INTO range_rows (id, payload) VALUES {rows}"
-        ))
-        .expect("sparse rows");
+        ));
         seed.flush().expect("checkpoint");
         drop(seed);
 
@@ -2468,9 +2466,7 @@ mod tests {
             0,
             "BETWEEN uses postings after a key change"
         );
-        let rows = runtime
-            .execute_query("SELECT id FROM range_rows WHERE payload = 2 ORDER BY id")
-            .expect("read updated rows");
+        let rows = runtime.exec("SELECT id FROM range_rows WHERE payload = 2 ORDER BY id");
         let ids: Vec<_> = rows
             .result
             .records
@@ -2483,9 +2479,7 @@ mod tests {
             100
         );
         assert!(visits.load(Ordering::Relaxed) > 0, "broad range scans");
-        runtime
-            .execute_query("ALTER TABLE range_rows ADD COLUMN note TEXT")
-            .expect("schema-on-read ALTER");
+        runtime.exec("ALTER TABLE range_rows ADD COLUMN note TEXT");
         visits.store(0, Ordering::Relaxed);
         assert_eq!(
             affected("UPDATE range_rows SET payload = 4 WHERE id BETWEEN -2 AND 1"),
@@ -2517,8 +2511,7 @@ mod tests {
             .map(|id| format!("({id},'mail-{id}',0)"))
             .collect::<Vec<_>>()
             .join(",");
-        seed.execute_query(&format!("INSERT INTO in_rows (id, email, n) VALUES {rows}"))
-            .expect("rows");
+        seed.exec(&format!("INSERT INTO in_rows (id, email, n) VALUES {rows}"));
         seed.flush().expect("checkpoint");
         drop(seed);
 
@@ -2540,8 +2533,7 @@ mod tests {
         let affected = |sql: &str| runtime.execute_query(sql).expect(sql).affected_rows;
         let changed = || {
             runtime
-                .execute_query("SELECT id, n FROM in_rows WHERE n <> 0 ORDER BY id")
-                .expect("changed rows")
+                .exec("SELECT id, n FROM in_rows WHERE n <> 0 ORDER BY id")
                 .result
                 .records
                 .iter()
@@ -2773,7 +2765,7 @@ mod tests {
                             "INSERT INTO hash_rows (id, email) VALUES ({}, 'concurrent-{round}')",
                             round + 10
                         );
-                        runtime.execute_query(&sql).expect("concurrent insert");
+                        runtime.exec(&sql);
                         runtime.flush().expect("concurrent checkpoint");
                     } else {
                         assert_eq!(lookup(&runtime, "alpha").len(), 1);
@@ -2801,12 +2793,8 @@ mod tests {
     #[test]
     fn key_lookups_do_not_wait_for_the_publication_lock() {
         let (_directory, runtime) = fixture();
-        runtime
-            .execute_query("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')")
-            .expect("resident row");
-        runtime
-            .execute_query("SELECT id FROM hash_rows WHERE email = 'beta'")
-            .expect("first statement");
+        runtime.exec("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')");
+        runtime.exec("SELECT id FROM hash_rows WHERE email = 'beta'");
         assert!(runtime.db().store().result_cache_format_fenced());
         let (held, wait_held) = std::sync::mpsc::channel();
         let (release, wait_release) = std::sync::mpsc::channel::<()>();
@@ -2827,8 +2815,7 @@ mod tests {
                 let found = ["alpha", "gamma", "absent"].map(|key| lookup(&runtime, key).len());
                 let selected = ["alpha", "gamma"].map(|key| {
                     runtime
-                        .execute_query(&format!("SELECT id FROM hash_rows WHERE email = '{key}'"))
-                        .expect("select by key")
+                        .exec(&format!("SELECT id FROM hash_rows WHERE email = '{key}'"))
                         .result
                         .records
                         .len()
@@ -2875,12 +2862,10 @@ mod tests {
             })
             .collect();
         for n in 0..40 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO hash_rows (id, email) VALUES ({}, 'key-{n}')",
-                    100 + n
-                ))
-                .expect("insert");
+            runtime.exec(&format!(
+                "INSERT INTO hash_rows (id, email) VALUES ({}, 'key-{n}')",
+                100 + n
+            ));
             inserted.store(n + 1, Ordering::SeqCst);
             if n % 4 == 3 {
                 runtime.flush().expect("checkpoint");
@@ -3048,24 +3033,16 @@ mod tests {
     #[test]
     fn autocommit_insert_does_not_turn_indexed_statements_into_scans() {
         let (_directory, runtime) = fixture();
-        runtime
-            .execute_query("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')")
-            .expect("autocommit insert");
+        runtime.exec("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')");
         let scanned = track_backing_scans(&runtime);
-        let selected = runtime
-            .execute_query("SELECT id FROM hash_rows WHERE email = 'alpha'")
-            .expect("indexed select");
+        let selected = runtime.exec("SELECT id FROM hash_rows WHERE email = 'alpha'");
         assert_eq!(selected.result.records.len(), 1);
         assert!(
             !scanned.load(std::sync::atomic::Ordering::SeqCst),
             "a SELECT by indexed key scanned the collection after an autocommit INSERT"
         );
-        runtime
-            .execute_query("INSERT INTO hash_rows (id, email) VALUES (4, 'delta')")
-            .expect("second autocommit insert");
-        let updated = runtime
-            .execute_query("UPDATE hash_rows SET payload = 'x' WHERE email = 'beta'")
-            .expect("indexed update");
+        runtime.exec("INSERT INTO hash_rows (id, email) VALUES (4, 'delta')");
+        let updated = runtime.exec("UPDATE hash_rows SET payload = 'x' WHERE email = 'beta'");
         assert_eq!(updated.affected_rows, 1);
         assert!(
             !scanned.load(std::sync::atomic::Ordering::SeqCst),
@@ -3195,7 +3172,7 @@ mod tests {
         }
         assert_eq!(read(by_id, 2).0, found(0).0, "beside an open transaction");
         assert_eq!(read(by_id, 3), found(0), "beside an open transaction");
-        runtime.execute_query("COMMIT").expect("commit");
+        runtime.exec("COMMIT");
         assert_eq!(read(by_id, 2), found(7));
         assert_eq!(read(by_id, 3).0, Vec::new());
     }
@@ -3387,9 +3364,7 @@ mod tests {
         let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
         assert_eq!(rows("SELECT code FROM loading WHERE id = 2"), 1);
         assert_eq!(rows("SELECT id FROM loading WHERE code = 'absent'"), 0);
-        runtime
-            .execute_query("INSERT INTO loading (id, code) VALUES (3, 'c'), (4, 'd')")
-            .expect("new keys");
+        runtime.exec("INSERT INTO loading (id, code) VALUES (3, 'c'), (4, 'd')");
         for (duplicate, sql) in [
             (
                 "primary key",
@@ -3577,9 +3552,7 @@ mod tests {
         assert_eq!(rows("SELECT v FROM loaded WHERE id = 'b'"), 1);
         assert_eq!(rows("SELECT v FROM loaded WHERE id = 'absent'"), 0);
         assert_eq!(rows("SELECT v FROM loaded WHERE email = 'c@x'"), 1);
-        runtime
-            .execute_query("INSERT INTO loaded (id, email, v) VALUES ('d', 'd@x', '4')")
-            .expect("a new key is admitted");
+        runtime.exec("INSERT INTO loaded (id, email, v) VALUES ('d', 'd@x', '4')");
         assert!(
             runtime
                 .execute_query("INSERT INTO loaded (id, email, v) VALUES ('a', 'e@x', '5')")
@@ -3609,20 +3582,16 @@ mod tests {
         const ROWS: usize = 2_000;
         if let Some(path) = std::env::var_os(LONG_REPLAY_CHILD) {
             let runtime = replay_runtime_with(std::path::Path::new(&path), 1024);
-            runtime
-                .execute_query("CREATE TABLE long_replay (id INTEGER PRIMARY KEY, note TEXT)")
-                .expect("table");
+            runtime.exec("CREATE TABLE long_replay (id INTEGER PRIMARY KEY, note TEXT)");
             let note = "x".repeat(8 * 1024);
             for first in (0..ROWS).step_by(100) {
                 let rows: Vec<_> = (first..first + 100)
                     .map(|id| format!("({id}, '{note}')"))
                     .collect();
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO long_replay (id, note) VALUES {}",
-                        rows.join(",")
-                    ))
-                    .expect("rows");
+                runtime.exec(&format!(
+                    "INSERT INTO long_replay (id, note) VALUES {}",
+                    rows.join(",")
+                ));
             }
             std::process::exit(0);
         }
@@ -3657,11 +3626,9 @@ mod tests {
                 "the primary key must still see row {id}"
             );
         }
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO long_replay (id, note) VALUES ({ROWS}, 'new')"
-            ))
-            .expect("a new key is admitted");
+        runtime.exec(&format!(
+            "INSERT INTO long_replay (id, note) VALUES ({ROWS}, 'new')"
+        ));
         assert_eq!(
             SCANNING_LOOKUPS.with(std::cell::Cell::get),
             before,
@@ -3848,8 +3815,7 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query("CREATE TABLE ledger (id TEXT PRIMARY KEY, code TEXT, payload TEXT)")
-            .expect("create");
+        seed.exec("CREATE TABLE ledger (id TEXT PRIMARY KEY, code TEXT, payload TEXT)");
         let mut state = 0x4d595df4d0f33173_u64;
         let mut payload = || {
             (0..2000)
@@ -3869,10 +3835,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            seed.execute_query(&format!(
+            seed.exec(&format!(
                 "INSERT INTO ledger (id, code, payload) VALUES {rows}"
-            ))
-            .expect("seed rows");
+            ));
         }
         seed.flush().expect("seed checkpoint");
         drop(seed);
@@ -3917,16 +3882,14 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.execute_query("CREATE TABLE wide (seq INTEGER, payload TEXT)")
-            .expect("create");
+        seed.exec("CREATE TABLE wide (seq INTEGER, payload TEXT)");
         let payload = "x".repeat(2000);
         for batch in 0..ROWS / 100 {
             let rows = (0..100)
                 .map(|row| format!("({}, '{payload}')", batch * 100 + row))
                 .collect::<Vec<_>>()
                 .join(",");
-            seed.execute_query(&format!("INSERT INTO wide (seq, payload) VALUES {rows}"))
-                .expect("seed rows");
+            seed.exec(&format!("INSERT INTO wide (seq, payload) VALUES {rows}"));
         }
         seed.flush().expect("seed checkpoint");
         drop(seed);
@@ -3934,9 +3897,7 @@ mod tests {
             RedDBRuntime::with_options(options.with_memory_budget(16 * 1024 * 1024))
         })
         .expect("cold runtime");
-        runtime
-            .execute_query("INSERT INTO wide (seq, payload) VALUES (10000, 'new')")
-            .expect("pending row");
+        runtime.exec("INSERT INTO wide (seq, payload) VALUES (10000, 'new')");
         let store = runtime.db().store();
         let pager = Arc::clone(store.pager().expect("pager"));
         let manager = store.get_collection("wide").expect("wide");
@@ -4161,17 +4122,9 @@ mod tests {
             .with_auto_checkpoint(0);
         let mut runtime = RedDBRuntime::with_options(opts).expect("runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        runtime
-            .execute_query(
-                "CREATE TABLE m14_zc (id INTEGER PRIMARY KEY, grp INTEGER, payload BLOB)",
-            )
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX idx_m14_zc_grp ON m14_zc (grp)")
-            .expect("create secondary index");
+        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
+        runtime.exec("CREATE TABLE m14_zc (id INTEGER PRIMARY KEY, grp INTEGER, payload BLOB)");
+        runtime.exec("CREATE INDEX idx_m14_zc_grp ON m14_zc (grp)");
 
         let inline_payload: Vec<u8> = (0..128u32).map(|i| (i & 0xFF) as u8).collect();
         let mut prng: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -4183,7 +4136,7 @@ mod tests {
                 (prng >> 56) as u8
             })
             .collect();
-        runtime.execute_query("BEGIN").expect("begin bulk load");
+        runtime.exec("BEGIN");
         for id in 1i64..=200 {
             runtime
                 .execute_query_with_params(
@@ -4220,7 +4173,7 @@ mod tests {
                 )
                 .expect("insert multi-leaf dup group");
         }
-        runtime.execute_query("COMMIT").expect("commit bulk load");
+        runtime.exec("COMMIT");
         runtime.checkpoint().expect("publish paged B-trees");
 
         let store = runtime.db().store();
@@ -4228,24 +4181,24 @@ mod tests {
         let inline_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 42";
         let overflow_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 1007";
         let miss_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 999999";
-        let r_inline = runtime.execute_query(inline_sql).expect("warm inline");
+        let r_inline = runtime.exec(inline_sql);
         assert_eq!(r_inline.result.records.len(), 1);
         assert_eq!(
             r_inline.result.records[0].get("payload"),
             Some(&Value::Blob(inline_payload.clone()))
         );
-        let r_ovf = runtime.execute_query(overflow_sql).expect("warm overflow");
+        let r_ovf = runtime.exec(overflow_sql);
         assert_eq!(r_ovf.result.records.len(), 1);
         assert_eq!(
             r_ovf.result.records[0].get("payload"),
             Some(&Value::Blob(overflow_payload.clone()))
         );
-        let r_miss = runtime.execute_query(miss_sql).expect("warm miss");
+        let r_miss = runtime.exec(miss_sql);
         assert!(r_miss.result.records.is_empty());
 
         let before = pager.cache_stats();
         for _ in 0..32 {
-            let res = runtime.execute_query(inline_sql).expect("hot inline");
+            let res = runtime.exec(inline_sql);
             assert_eq!(res.result.records.len(), 1);
             assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(42)));
             assert_eq!(
@@ -4253,7 +4206,7 @@ mod tests {
                 Some(&Value::Blob(inline_payload.clone()))
             );
 
-            let res = runtime.execute_query(overflow_sql).expect("hot overflow");
+            let res = runtime.exec(overflow_sql);
             assert_eq!(res.result.records.len(), 1);
             assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(1007)));
             assert_eq!(
@@ -4261,7 +4214,7 @@ mod tests {
                 Some(&Value::Blob(overflow_payload.clone()))
             );
 
-            let res = runtime.execute_query(miss_sql).expect("hot miss");
+            let res = runtime.exec(miss_sql);
             assert!(res.result.records.is_empty());
         }
         let after = pager.cache_stats();
@@ -4282,34 +4235,21 @@ mod tests {
             "warm lookups must actually traverse borrowed cached B-tree pages: delta={}",
             after.hits.saturating_sub(before.hits)
         );
-        let dup_grp = runtime
-            .execute_query("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 777")
-            .expect("multi-leaf group count");
+        let dup_grp = runtime.exec("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 777");
         assert_eq!(
             dup_grp.result.records[0].get("cnt"),
             Some(&Value::Integer(1_200))
         );
 
-        let ovf_grp = runtime
-            .execute_query("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 99")
-            .expect("overflow group count");
+        let ovf_grp = runtime.exec("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 99");
         assert_eq!(
             ovf_grp.result.records[0].get("cnt"),
             Some(&Value::Integer(16))
         );
-        runtime
-            .execute_query("UPDATE m14_zc SET grp = 888 WHERE id = 1007")
-            .expect("update published row");
-        runtime
-            .execute_query("DELETE FROM m14_zc WHERE id = 42")
-            .expect("delete published row");
-        assert!(runtime
-            .execute_query(inline_sql)
-            .expect("deleted row")
-            .result
-            .records
-            .is_empty());
-        let updated = runtime.execute_query(overflow_sql).expect("updated row");
+        runtime.exec("UPDATE m14_zc SET grp = 888 WHERE id = 1007");
+        runtime.exec("DELETE FROM m14_zc WHERE id = 42");
+        assert!(runtime.exec(inline_sql).result.records.is_empty());
+        let updated = runtime.exec(overflow_sql);
         assert_eq!(updated.result.records.len(), 1);
         assert_eq!(
             updated.result.records[0].get("grp"),
@@ -4380,48 +4320,32 @@ mod tests {
                     let path = dir.path().join("b90c.rdb");
                     let (options, runtime) = b90c_open_runtime(path, paged);
 
-                    runtime
-                        .execute_query("CREATE COLLECTION docs KIND DOCUMENT")
-                        .expect("create docs");
+                    runtime.exec("CREATE COLLECTION docs KIND DOCUMENT");
 
                     let create_idx_sql =
                         format!("CREATE INDEX idx_docs_id ON docs (id) USING {method}");
                     if !insert_before_index {
-                        runtime.execute_query(&create_idx_sql).expect("create idx");
+                        runtime.exec(&create_idx_sql);
                     }
-                    runtime
-                        .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"solo"})"#)
-                        .expect("insert solo");
+                    runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"solo"})"#);
                     let r_solo = b90c_rid_for_name(&runtime, "docs", "solo");
-                    runtime
-                        .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#)
-                        .expect("insert absent");
+                    runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#);
                     let r_absent = b90c_rid_for_name(&runtime, "docs", "absent");
+                    runtime.exec(&format!(
+                        r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"also"}})"#
+                    ));
                     runtime
-                        .execute_query(&format!(
-                            r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"also"}})"#
-                        ))
-                        .expect("insert also");
-                    runtime
-                        .execute_query(
-                            r#"INSERT INTO docs DOCUMENT VALUES ({"id":null,"name":"null_id"})"#,
-                        )
-                        .expect("insert null_id");
+                        .exec(r#"INSERT INTO docs DOCUMENT VALUES ({"id":null,"name":"null_id"})"#);
                     let r_null = b90c_rid_for_name(&runtime, "docs", "null_id");
-                    runtime
-                        .execute_query(
-                            r#"INSERT INTO docs DOCUMENT VALUES ({"id":50,"name":"other"})"#,
-                        )
-                        .expect("insert other");
+                    runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"id":50,"name":"other"})"#);
                     let r_other = b90c_rid_for_name(&runtime, "docs", "other");
                     runtime
-                        .execute_query(&format!(
+                        .exec(&format!(
                             r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_other},"name":"collision"}})"#
-                        ))
-                        .expect("insert collision");
+                        ));
 
                     if insert_before_index {
-                        runtime.execute_query(&create_idx_sql).expect("create idx");
+                        runtime.exec(&create_idx_sql);
                     }
 
                     let verify = |rt: &RedDBRuntime, phase: &str| {
@@ -4511,14 +4435,10 @@ mod tests {
                 let path = dir.path().join("b90c_dml.rdb");
                 let (options, runtime) = b90c_open_runtime(path, paged);
 
-                runtime
-                    .execute_query("CREATE COLLECTION docs KIND DOCUMENT")
-                    .expect("create docs");
-                runtime
-                    .execute_query(&format!(
-                        "CREATE INDEX idx_docs_id ON docs (id) USING {method}"
-                    ))
-                    .expect("create idx");
+                runtime.exec("CREATE COLLECTION docs KIND DOCUMENT");
+                runtime.exec(&format!(
+                    "CREATE INDEX idx_docs_id ON docs (id) USING {method}"
+                ));
 
                 for doc in [
                     r#"{"name":"upd_add"}"#,
@@ -4527,9 +4447,7 @@ mod tests {
                     r#"{"name":"del_me"}"#,
                     r#"{"id":77,"name":"keep"}"#,
                 ] {
-                    runtime
-                        .execute_query(&format!("INSERT INTO docs DOCUMENT VALUES ({doc})"))
-                        .expect("insert doc");
+                    runtime.exec(&format!("INSERT INTO docs DOCUMENT VALUES ({doc})"));
                 }
 
                 let r_add = b90c_rid_for_name(&runtime, "docs", "upd_add");
@@ -4565,20 +4483,12 @@ mod tests {
                     ),
                     vec!["del_me".to_string()]
                 );
-                runtime
-                    .execute_query(&format!("UPDATE docs SET id = 9999 WHERE id = {r_add}"))
-                    .expect("update add explicit id");
-                runtime
-                    .execute_query(&format!("UPDATE docs SET id = NULL WHERE id = {r_null}"))
-                    .expect("update set id null");
-                runtime
-                    .execute_query(&format!(
-                        "UPDATE docs SET name = 'renamed' WHERE id = {r_rename}"
-                    ))
-                    .expect("update non-id field on id-less doc");
-                runtime
-                    .execute_query(&format!("DELETE FROM docs WHERE id = {r_del}"))
-                    .expect("delete id-less doc");
+                runtime.exec(&format!("UPDATE docs SET id = 9999 WHERE id = {r_add}"));
+                runtime.exec(&format!("UPDATE docs SET id = NULL WHERE id = {r_null}"));
+                runtime.exec(&format!(
+                    "UPDATE docs SET name = 'renamed' WHERE id = {r_rename}"
+                ));
+                runtime.exec(&format!("DELETE FROM docs WHERE id = {r_del}"));
 
                 let verify = |rt: &RedDBRuntime, phase: &str| {
                     let ctx = format!("method={method} paged={paged} phase={phase}");
@@ -4632,9 +4542,7 @@ mod tests {
                     RedDBRuntime::with_options(options.clone()).expect("reopen resident")
                 };
                 verify(&reopened, "cold_reopen");
-                reopened
-                    .execute_query(&format!("DELETE FROM docs WHERE id = {r_rename}"))
-                    .expect("delete renamed id-less doc");
+                reopened.exec(&format!("DELETE FROM docs WHERE id = {r_rename}"));
                 assert!(
                     b90c_sorted_names(
                         &reopened,
@@ -4664,15 +4572,9 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("b90c negative tempdir");
         let (_, runtime) = b90c_open_runtime(dir.path().join("b90c_neg.rdb"), false);
-        runtime
-            .execute_query("CREATE TABLE tbl (id INTEGER, body JSON, name TEXT)")
-            .expect("create tbl");
-        runtime
-            .execute_query("CREATE INDEX idx_tbl_id ON tbl (id) USING BTREE")
-            .expect("create idx_tbl_id");
-        runtime
-            .execute_query(r#"INSERT INTO tbl (id, body, name) VALUES (NULL, {"x":1}, 'row1')"#)
-            .expect("insert tbl");
+        runtime.exec("CREATE TABLE tbl (id INTEGER, body JSON, name TEXT)");
+        runtime.exec("CREATE INDEX idx_tbl_id ON tbl (id) USING BTREE");
+        runtime.exec(r#"INSERT INTO tbl (id, body, name) VALUES (NULL, {"x":1}, 'row1')"#);
         let tbl_rid = b90c_rid_for_name(&runtime, "tbl", "row1");
         assert!(
             b90c_sorted_names(
@@ -4682,21 +4584,13 @@ mod tests {
             .is_empty(),
             "regular TABLE rows with id=NULL must never match LogicalId"
         );
-        runtime
-            .execute_query("CREATE COLLECTION docs KIND DOCUMENT")
-            .expect("create docs");
-        runtime
-            .execute_query("CREATE INDEX idx_docs_body_id ON docs (body.id) USING HASH")
-            .expect("create body.id idx");
-        runtime
-            .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#)
-            .expect("insert absent");
+        runtime.exec("CREATE COLLECTION docs KIND DOCUMENT");
+        runtime.exec("CREATE INDEX idx_docs_body_id ON docs (body.id) USING HASH");
+        runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#);
         let r_absent = b90c_rid_for_name(&runtime, "docs", "absent");
-        runtime
-            .execute_query(&format!(
-                r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"explicit"}})"#
-            ))
-            .expect("insert explicit");
+        runtime.exec(&format!(
+            r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"explicit"}})"#
+        ));
         assert_eq!(
             b90c_sorted_names(
                 &runtime,
@@ -4714,20 +4608,14 @@ mod tests {
         let (_, rt) = b90c_open_runtime(path, true);
         let runtime = Arc::new(rt);
 
-        runtime
-            .execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, code INTEGER, label TEXT)")
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX idx_items_code ON items (code) USING HASH")
-            .expect("create hash index");
+        runtime.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, code INTEGER, label TEXT)");
+        runtime.exec("CREATE INDEX idx_items_code ON items (code) USING HASH");
 
         for i in 1..=200i64 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v1_{i}')",
-                    i * 10
-                ))
-                .expect("insert v1");
+            runtime.exec(&format!(
+                "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v1_{i}')",
+                i * 10
+            ));
         }
         runtime
             .flush()
@@ -4746,10 +4634,7 @@ mod tests {
                             let id = ((tid as i64 * 17 + step) % 200) + 1;
                             let code = id * 10;
                             let res = rt
-                                .execute_query(&format!(
-                                    "SELECT id, label FROM items WHERE code = {code}"
-                                ))
-                                .expect("published point read");
+                                .exec(&format!("SELECT id, label FROM items WHERE code = {code}"));
                             assert_eq!(res.result.records.len(), 1);
                             assert_eq!(
                                 res.result.records[0].get("id"),
@@ -4768,59 +4653,43 @@ mod tests {
             r.join().expect("b105 reader thread");
         }
         for i in 201..=250i64 {
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v2_{i}')",
-                    i * 10
-                ))
-                .expect("insert v2");
+            runtime.exec(&format!(
+                "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v2_{i}')",
+                i * 10
+            ));
         }
-        runtime
-            .execute_query("UPDATE items SET label = 'updated_42' WHERE id = 42")
-            .expect("update 42");
+        runtime.exec("UPDATE items SET label = 'updated_42' WHERE id = 42");
         runtime.flush().expect("checkpoint 2 swaps generation");
 
-        let hit_new = runtime
-            .execute_query("SELECT id, label FROM items WHERE code = 2500")
-            .expect("read new row after ckpt 2");
+        let hit_new = runtime.exec("SELECT id, label FROM items WHERE code = 2500");
         assert_eq!(hit_new.result.records.len(), 1);
         assert_eq!(
             hit_new.result.records[0].get("label"),
             Some(&reddb_types::Value::text("v2_250"))
         );
-        let hit_upd = runtime
-            .execute_query("SELECT id, label FROM items WHERE code = 420")
-            .expect("read updated row after ckpt 2");
+        let hit_upd = runtime.exec("SELECT id, label FROM items WHERE code = 420");
         assert_eq!(hit_upd.result.records.len(), 1);
         assert_eq!(
             hit_upd.result.records[0].get("label"),
             Some(&reddb_types::Value::text("updated_42"))
         );
         let epoch_before = secondary_index_mutation_epoch();
-        runtime
-            .execute_query("DROP INDEX idx_items_code ON items")
-            .expect("drop index");
+        runtime.exec("DROP INDEX idx_items_code ON items");
         assert!(
             secondary_index_mutation_epoch() > epoch_before,
             "DROP INDEX must advance secondary_index_mutation_epoch"
         );
-        let after_drop = runtime
-            .execute_query("SELECT id, label FROM items WHERE code = 2500")
-            .expect("read after drop falls back cleanly");
+        let after_drop = runtime.exec("SELECT id, label FROM items WHERE code = 2500");
         assert_eq!(after_drop.result.records.len(), 1);
         assert_eq!(
             after_drop.result.records[0].get("label"),
             Some(&reddb_types::Value::text("v2_250"))
         );
-        runtime
-            .execute_query("CREATE INDEX idx_items_code ON items (label) USING HASH")
-            .expect("recreate index on label");
+        runtime.exec("CREATE INDEX idx_items_code ON items (label) USING HASH");
         runtime
             .flush()
             .expect("checkpoint 3 builds recreated index");
-        let recreated = runtime
-            .execute_query("SELECT id FROM items WHERE label = 'v2_250'")
-            .expect("read via recreated index");
+        let recreated = runtime.exec("SELECT id FROM items WHERE label = 'v2_250'");
         assert_eq!(recreated.result.records.len(), 1);
         assert_eq!(
             recreated.result.records[0].get("id"),

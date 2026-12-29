@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -96,11 +97,10 @@ fn bootstrap_creates_protected_system_config_and_vault_collections() {
     let (_path, rt) = runtime("system_config_vault_bootstrap");
 
     let rows = rt
-        .execute_query(
+        .exec(
             "SELECT name, model, profile, internal FROM red.collections \
              WHERE name IN ('red.config', 'red.vault') ORDER BY name",
         )
-        .expect("system collections should be visible through red.collections")
         .result
         .records;
 
@@ -135,12 +135,9 @@ fn system_config_and_vault_reject_public_create_drop_and_truncate() {
         assert_system_schema_denied(&rt, sql);
     }
 
-    rt.execute_query("CREATE TABLE red_config_user (id INTEGER)")
-        .expect("a user collection that merely shares the prefix remains valid");
-    rt.execute_query("TRUNCATE COLLECTION red_config_user")
-        .expect("user collection remains mutable");
-    rt.execute_query("DROP COLLECTION red_config_user")
-        .expect("user collection remains droppable");
+    rt.exec("CREATE TABLE red_config_user (id INTEGER)");
+    rt.exec("TRUNCATE COLLECTION red_config_user");
+    rt.exec("DROP COLLECTION red_config_user");
 }
 
 #[test]
@@ -150,15 +147,10 @@ fn system_config_reads_and_writes_require_normalized_system_capabilities() {
     auth.create_user("alice", "p", Role::Write).unwrap();
     rt.set_auth_store(Arc::clone(&auth));
 
-    rt.execute_query("PUT CONFIG red.config mode = 'dark'")
-        .expect("bootstrap write without IAM policy should seed system config");
-    rt.execute_query("CREATE TABLE probes (id INTEGER)")
-        .expect("create projection probe table");
-    rt.execute_query("INSERT INTO probes (id) VALUES (1)")
-        .expect("insert projection probe row");
-    let projected = rt
-        .execute_query("SELECT $config.mode AS cfg_mode FROM probes")
-        .expect("$config alias should read from red.config");
+    rt.exec("PUT CONFIG red.config mode = 'dark'");
+    rt.exec("CREATE TABLE probes (id INTEGER)");
+    rt.exec("INSERT INTO probes (id) VALUES (1)");
+    let projected = rt.exec("SELECT $config.mode AS cfg_mode FROM probes");
     assert_eq!(
         projected.result.records[0].get("cfg_mode"),
         Some(&Value::text("dark"))
@@ -209,8 +201,7 @@ fn system_vault_reads_and_writes_require_normalized_system_capabilities() {
     let (_path, rt, auth) = runtime_with_vault("system_vault_capabilities");
     auth.create_user("alice", "p", Role::Write).unwrap();
 
-    rt.execute_query("VAULT PUT red.vault.api_key = 'first'")
-        .expect("bootstrap write without IAM policy should seed system vault");
+    rt.exec("VAULT PUT red.vault.api_key = 'first'");
     attach_user_policy(
         &auth,
         "alice",

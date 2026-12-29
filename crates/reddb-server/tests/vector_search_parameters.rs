@@ -1,9 +1,12 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::query_request::{
     ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
 use reddb_server::storage::query::UnifiedRecord;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn a_vector_query_literal_does_not_need_parameter_state() {
@@ -44,22 +47,18 @@ fn text(vector: &[f32]) -> String {
 
 fn open(path: &std::path::Path) -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open");
-    runtime
-        .execute_query("CREATE VECTOR v DIM 8 METRIC cosine")
-        .unwrap();
+    runtime.exec("CREATE VECTOR v DIM 8 METRIC cosine");
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
     for i in 0..300 {
         let vector = text(&random.vector());
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO v VECTOR (embedding, content, metadata) VALUES \
+        runtime.exec(&format!(
+            "INSERT INTO v VECTOR (embedding, content, metadata) VALUES \
                  ({vector}, 'c{i}', '{{\"kind\":\"k{}\",\"n\":{},\"score\":{}.5,\"live\":{}}}')",
-                i % 7,
-                i % 40,
-                i % 9,
-                i % 2 == 0
-            ))
-            .unwrap();
+            i % 7,
+            i % 40,
+            i % 9,
+            i % 2 == 0
+        ));
     }
     runtime
 }
@@ -160,7 +159,7 @@ fn an_answer_belongs_to_its_values() {
             let params = [Value::Vector(vector.clone())];
             let got = found(runtime.execute_query_with_params(sql, &params).unwrap());
             let same = format!("VECTOR SEARCH v SIMILAR TO {} LIMIT 1", text(vector));
-            assert_eq!(got, found(runtime.execute_query(&same).unwrap()));
+            assert_eq!(got, found(runtime.exec(&same)));
             let values = vec![ParamValue::Vector(vector.clone())];
             let again = QueryRequestExecutor::new(&runtime, &registry)
                 .execute(QueryRequest::prepared(prepared.id, values))

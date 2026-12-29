@@ -1015,17 +1015,11 @@ mod security_boundary_tests {
     #[test]
     fn typed_entity_boundary_filters_before_pagination_and_hides_foreign_ids() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query(
-                "CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) TENANT BY (tenant_id)",
-            )
-            .expect("tenant table");
-        runtime
-            .execute_query(
-                "INSERT INTO docs (id, tenant_id, body) VALUES \
+        runtime.exec("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) TENANT BY (tenant_id)");
+        runtime.exec(
+            "INSERT INTO docs (id, tenant_id, body) VALUES \
                  (1, 'acme', 'first'), (2, 'globex', 'hidden'), (3, 'acme', 'second')",
-            )
-            .expect("seed platform rows");
+        );
 
         let unfiltered = runtime
             .scan_collection("docs", None, 10)
@@ -1088,24 +1082,18 @@ mod security_boundary_tests {
     #[test]
     fn scan_collection_pages_the_mvcc_view_across_rollback() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE docs (id INT, body TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO docs (id, body) VALUES (1, 'kept')")
-            .expect("seed row");
+        runtime.exec("CREATE TABLE docs (id INT, body TEXT)");
+        runtime.exec("INSERT INTO docs (id, body) VALUES (1, 'kept')");
 
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("DELETE FROM docs WHERE id = 1")
-            .expect("delete in transaction");
+        runtime.exec("BEGIN");
+        runtime.exec("DELETE FROM docs WHERE id = 1");
         let deleted = runtime
             .scan_collection("docs", None, 1)
             .expect("scan own transaction");
         assert_eq!(deleted.total, 0);
         assert!(deleted.items.is_empty());
 
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("ROLLBACK");
         let restored = runtime
             .scan_collection("docs", None, 1)
             .expect("scan after rollback");
@@ -1196,15 +1184,13 @@ mod security_boundary_tests {
             .spawn(|| {
                 let runtime = RedDBRuntime::in_memory().expect("runtime");
                 runtime
-                    .execute_query(
+                    .exec(
                         "CREATE TABLE b128_masked (id INTEGER PRIMARY KEY, secret TEXT MASKED WITH DEFAULT)",
-                    )
-                    .expect("masked table");
+                    );
                 runtime
-                    .execute_query(
+                    .exec(
                         "INSERT INTO b128_masked (id, secret) VALUES (1, 'b128_secret_canary')",
-                    )
-                    .expect("seed secret");
+                    );
                 let id = runtime
                     .scan_collection("b128_masked", None, 1)
                     .expect("seeded row")
@@ -1252,8 +1238,7 @@ mod security_boundary_tests {
                 };
                 with_snapshot_bundle(&admin_scope, || {
                     runtime
-                        .execute_query("GRANT UNMASK ON TABLE b128_masked TO b128_reader")
-                        .expect("grant unmask");
+                        .exec("GRANT UNMASK ON TABLE b128_masked TO b128_reader");
                 });
                 for path in &paths {
                     let body = request(&server, &tokens[0], path);
@@ -1261,8 +1246,7 @@ mod security_boundary_tests {
                 }
                 with_snapshot_bundle(&admin_scope, || {
                     runtime
-                        .execute_query("REVOKE UNMASK ON TABLE b128_masked FROM b128_reader")
-                        .expect("revoke unmask");
+                        .exec("REVOKE UNMASK ON TABLE b128_masked FROM b128_reader");
                 });
                 for path in &paths {
                     let body = request(&server, &tokens[0], path);
@@ -1324,26 +1308,22 @@ pub(super) mod checkpoint_cut_test {
         if let Some(path) = std::env::var_os(CHILD) {
             let db = RedDBRuntime::with_options(options(Path::new(&path))).unwrap();
             assert!(db.db().is_paged());
-            db.execute_query("CREATE TABLE changes (id INTEGER PRIMARY KEY)")
-                .unwrap();
-            db.execute_query("INSERT INTO changes (id) VALUES (0)")
-                .unwrap();
+            db.exec("CREATE TABLE changes (id INTEGER PRIMARY KEY)");
+            db.exec("INSERT INTO changes (id) VALUES (0)");
             db.checkpoint().unwrap();
             for start in (1..CLUSTER_DELTA_ROWS).step_by(512) {
                 let values = (start..(start + 512).min(CLUSTER_DELTA_ROWS))
                     .map(|id| format!("({id})"))
                     .collect::<Vec<_>>()
                     .join(",");
-                db.execute_query(&format!("INSERT INTO changes (id) VALUES {values}"))
-                    .unwrap();
+                db.exec(&format!("INSERT INTO changes (id) VALUES {values}"));
             }
             assert!(!db
                 .checkpoint_cluster_delta(CLUSTER_DELTA_ROWS, &mut None, || None)
                 .unwrap());
-            db.execute_query(&format!(
+            db.exec(&format!(
                 "INSERT INTO changes (id) VALUES ({CLUSTER_DELTA_ROWS})"
-            ))
-            .unwrap();
+            ));
             let (ready, cut) = mpsc::channel();
             let (resume, proceed) = mpsc::channel();
             let worker = db.clone();
@@ -1365,8 +1345,7 @@ pub(super) mod checkpoint_cut_test {
                 .unwrap();
             cut.recv_timeout(Duration::from_secs(60))
                 .expect("published delta");
-            db.execute_query("INSERT INTO changes (id) VALUES (-1)")
-                .unwrap();
+            db.exec("INSERT INTO changes (id) VALUES (-1)");
             resume.send(()).unwrap();
             handle.join().unwrap();
             assert!(!db
@@ -1388,8 +1367,7 @@ pub(super) mod checkpoint_cut_test {
         );
         let db = RedDBRuntime::with_options(options(&path)).unwrap();
         let mut ids: Vec<_> = db
-            .execute_query("SELECT id FROM changes")
-            .unwrap()
+            .exec("SELECT id FROM changes")
             .result
             .records
             .into_iter()
@@ -1416,16 +1394,15 @@ pub(super) mod checkpoint_cut_test {
                 "CREATE SKETCH late_counts",
                 "SKETCH ADD late_counts 'red' 3",
             ] {
-                db.execute_query(sql).unwrap();
+                db.exec(sql);
             }
             if let Ok(point) = std::env::var(INTERRUPT) {
                 assert_eq!(
-                    db.execute_query("INSERT INTO late_rows (v) VALUES (42)")
-                        .unwrap()
+                    db.exec("INSERT INTO late_rows (v) VALUES (42)")
                         .affected_rows,
                     1
                 );
-                db.execute_query("SKETCH ADD late_counts 'red' 4").unwrap();
+                db.exec("SKETCH ADD late_counts 'red' 4");
                 std::env::set_var(point, "1");
                 db.checkpoint().unwrap();
                 std::process::exit(72);
@@ -1440,12 +1417,11 @@ pub(super) mod checkpoint_cut_test {
             cut.recv_timeout(Duration::from_secs(60))
                 .expect("durable data cut");
             assert_eq!(
-                db.execute_query("INSERT INTO late_rows (v) VALUES (42)")
-                    .unwrap()
+                db.exec("INSERT INTO late_rows (v) VALUES (42)")
                     .affected_rows,
                 1
             );
-            db.execute_query("SKETCH ADD late_counts 'red' 4").unwrap();
+            db.exec("SKETCH ADD late_counts 'red' 4");
             resume.send(()).unwrap();
             builder.join().unwrap();
             std::process::exit(72);
@@ -1488,14 +1464,10 @@ pub(super) mod checkpoint_cut_test {
                     .expect("physical header");
                 assert_eq!(header.sequence, physical.superblock.sequence);
             }
-            let rows = db
-                .execute_query("SELECT v FROM late_rows")
-                .unwrap()
-                .result
-                .records;
+            let rows = db.exec("SELECT v FROM late_rows").result.records;
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get("v"), Some(&reddb_types::Value::Integer(42)));
-            let counts = db.execute_query("SKETCH COUNT late_counts 'red'").unwrap();
+            let counts = db.exec("SKETCH COUNT late_counts 'red'");
             assert_eq!(
                 counts.result.records[0]
                     .get("estimate")
@@ -1535,21 +1507,18 @@ pub(super) mod checkpoint_cut_test {
 
         {
             let rt = open(&path);
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
-            rt.execute_query(
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            rt.exec(
                 "CREATE TABLE b120_sales (id BIGINT PRIMARY KEY, grp INTEGER, total BIGINT, val TEXT)",
-            )
-            .expect("create table");
+            );
             for base in (0i64..5_000).step_by(500) {
                 let values = (base..(base + 500).min(5_000))
                     .map(|i| format!("({i}, {}, {}, 'row-{i}')", i % 16, i % 1009))
                     .collect::<Vec<_>>()
                     .join(",");
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO b120_sales (id, grp, total, val) VALUES {values}"
-                ))
-                .expect("insert rows");
+                ));
             }
             rt.checkpoint().expect("checkpoint projected table");
             let before_noop = rt.db().store().volume_delta_telemetry().checkpoints_total;
@@ -1561,16 +1530,13 @@ pub(super) mod checkpoint_cut_test {
                 "already-projected table must not run a redundant follow-up cut"
             );
 
-            let plan_row = rt
-                .execute_query(&explain)
-                .expect("explain before drop")
-                .result;
+            let plan_row = rt.exec(&explain).result;
             assert_eq!(
                 plan_row.records[0].get("table_scan"),
                 Some(&reddb_types::Value::text("columnar")),
                 "expected columnar projection to remain active after checkpoint"
             );
-            let agg = rt.execute_query(query).expect("agg before drop").result;
+            let agg = rt.exec(query).result;
             assert_eq!(
                 agg.records[0].get("n"),
                 Some(&reddb_types::Value::Integer(expected_n))
@@ -1591,18 +1557,14 @@ pub(super) mod checkpoint_cut_test {
         assert_eq!(scrub.unclassified_pages, 0);
         {
             let rt = open(&path);
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
-            let plan_row = rt
-                .execute_query(&explain)
-                .expect("explain after reopen")
-                .result;
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            let plan_row = rt.exec(&explain).result;
             assert_eq!(
                 plan_row.records[0].get("table_scan"),
                 Some(&reddb_types::Value::text("columnar")),
                 "expected columnar projection to survive reopen"
             );
-            let agg = rt.execute_query(query).expect("agg after reopen").result;
+            let agg = rt.exec(query).result;
             assert_eq!(
                 agg.records[0].get("n"),
                 Some(&reddb_types::Value::Integer(expected_n))
@@ -1644,13 +1606,11 @@ pub(super) mod checkpoint_cut_test {
             )
             .expect("open runtime");
             rt.stop_background_tasks_for_test();
-            rt.execute_query("CREATE TABLE b120_tiny (id BIGINT PRIMARY KEY, val INTEGER)")
-                .expect("create tiny table");
+            rt.exec("CREATE TABLE b120_tiny (id BIGINT PRIMARY KEY, val INTEGER)");
             for i in 0..100 {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO b120_tiny (id, val) VALUES ({i}, {i})"
-                ))
-                .expect("insert tiny");
+                ));
             }
             let before_cp = rt.db().store().volume_delta_telemetry().checkpoints_total;
             rt.checkpoint().expect("checkpoint tiny table");

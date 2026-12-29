@@ -88,9 +88,7 @@ mod tests {
     #[test]
     fn set_config_refuses_values_that_it_would_lose() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("SET CONFIG app.token = 'first'")
-            .expect("text");
+        runtime.exec("SET CONFIG app.token = 'first'");
         for value in [
             "SECRET('five')",
             "PASSWORD('five')",
@@ -186,17 +184,14 @@ mod tests {
         .expect("runtime");
         let shown = |runtime: &RedDBRuntime| -> Vec<Value> {
             runtime
-                .execute_query("SHOW CONFIG probe.string")
-                .expect("show")
+                .exec("SHOW CONFIG probe.string")
                 .result
                 .records
                 .iter()
                 .filter_map(|record| record.get("value").cloned())
                 .collect()
         };
-        runtime
-            .execute_query("SET CONFIG probe.string = 'saved'")
-            .expect("set");
+        runtime.exec("SET CONFIG probe.string = 'saved'");
         let store = runtime.db().store();
         store.persist().expect("checkpoint");
         let manager = store
@@ -208,9 +203,7 @@ mod tests {
             "fixture must be cold"
         );
         assert_eq!(shown(&runtime), vec![Value::text("saved")]);
-        runtime
-            .execute_query("SET CONFIG probe.string = 'newer'")
-            .expect("replace");
+        runtime.exec("SET CONFIG probe.string = 'newer'");
         assert_eq!(shown(&runtime), vec![Value::text("newer")]);
     }
 

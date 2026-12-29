@@ -1,8 +1,11 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_rql::ast::{
     DEFAULT_QUEUE_IN_FLIGHT_CAP_PER_GROUP, DEFAULT_QUEUE_LOCK_DEADLINE_MS,
     DEFAULT_QUEUE_MAX_ATTEMPTS,
 };
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
+use runtime_ext::RuntimeTestExt;
 
 fn descriptor_for(runtime: &RedDBRuntime, queue: &str) -> reddb_server::CollectionDescriptor {
     runtime
@@ -16,8 +19,8 @@ fn descriptor_for(runtime: &RedDBRuntime, queue: &str) -> reddb_server::Collecti
 
 #[test]
 fn create_queue_defaults_land_on_descriptor_hot_fields() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE QUEUE q_defaults").expect("create");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    rt.exec("CREATE QUEUE q_defaults");
 
     let desc = descriptor_for(&rt, "q_defaults");
     assert_eq!(desc.queue_max_attempts, Some(DEFAULT_QUEUE_MAX_ATTEMPTS));
@@ -34,15 +37,14 @@ fn create_queue_defaults_land_on_descriptor_hot_fields() {
 
 #[test]
 fn create_queue_with_all_policy_clauses_round_trips_to_descriptor() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query(
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    rt.exec(
         "CREATE QUEUE q_full \
          MAX_ATTEMPTS 9 \
          LOCK_DEADLINE_MS 45000 \
          IN_FLIGHT_CAP_PER_GROUP 250 \
          WITH DLQ q_full_dlq",
-    )
-    .expect("create with all policy clauses");
+    );
 
     let desc = descriptor_for(&rt, "q_full");
     assert_eq!(desc.queue_max_attempts, Some(9));
@@ -53,29 +55,25 @@ fn create_queue_with_all_policy_clauses_round_trips_to_descriptor() {
 
 #[test]
 fn alter_queue_mutates_each_policy_field_independently() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE QUEUE q_mut").expect("create");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    rt.exec("CREATE QUEUE q_mut");
 
-    rt.execute_query("ALTER QUEUE q_mut SET MAX_ATTEMPTS 11")
-        .expect("alter max_attempts");
+    rt.exec("ALTER QUEUE q_mut SET MAX_ATTEMPTS 11");
     assert_eq!(descriptor_for(&rt, "q_mut").queue_max_attempts, Some(11));
 
-    rt.execute_query("ALTER QUEUE q_mut SET LOCK_DEADLINE_MS 90000")
-        .expect("alter lock_deadline_ms");
+    rt.exec("ALTER QUEUE q_mut SET LOCK_DEADLINE_MS 90000");
     assert_eq!(
         descriptor_for(&rt, "q_mut").queue_lock_deadline_ms,
         Some(90_000)
     );
 
-    rt.execute_query("ALTER QUEUE q_mut SET IN_FLIGHT_CAP_PER_GROUP 17")
-        .expect("alter in_flight_cap_per_group");
+    rt.exec("ALTER QUEUE q_mut SET IN_FLIGHT_CAP_PER_GROUP 17");
     assert_eq!(
         descriptor_for(&rt, "q_mut").queue_in_flight_cap_per_group,
         Some(17)
     );
 
-    rt.execute_query("ALTER QUEUE q_mut SET DLQ q_mut_dlq")
-        .expect("alter dlq");
+    rt.exec("ALTER QUEUE q_mut SET DLQ q_mut_dlq");
     assert_eq!(
         descriptor_for(&rt, "q_mut").queue_dlq_target.as_deref(),
         Some("q_mut_dlq")
@@ -84,9 +82,8 @@ fn alter_queue_mutates_each_policy_field_independently() {
 
 #[test]
 fn descriptor_omits_queue_policy_fields_for_non_queue_collections() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE TABLE t (id INT PRIMARY KEY)")
-        .expect("create table");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    rt.exec("CREATE TABLE t (id INT PRIMARY KEY)");
 
     let desc = descriptor_for(&rt, "t");
     assert!(desc.queue_mode.is_none());
@@ -98,8 +95,8 @@ fn descriptor_omits_queue_policy_fields_for_non_queue_collections() {
 
 #[test]
 fn alter_queue_rejects_dlq_equal_to_source() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-    rt.execute_query("CREATE QUEUE q_self").expect("create");
+    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    rt.exec("CREATE QUEUE q_self");
     let err = rt
         .execute_query("ALTER QUEUE q_self SET DLQ q_self")
         .expect_err("self-DLQ rejected");

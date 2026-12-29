@@ -338,9 +338,7 @@ mod tests {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(folder.path().join("data.rdb")))
                 .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-            .expect("table");
+        runtime.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
         (folder, runtime)
     }
 

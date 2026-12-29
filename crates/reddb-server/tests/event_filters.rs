@@ -1,9 +1,9 @@
 use reddb_server::serde_json::{self, Value as Json};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
+    RedDBRuntime::in_memory().expect("runtime")
 }
 
 fn run(db: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQueryResult {

@@ -1,12 +1,12 @@
 use reddb_server::storage::query::unified::UnifiedResult;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 struct Db(RedDBRuntime);
 
 impl Db {
     fn new(mode: &str) -> Self {
-        let db = Self(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"));
+        let db = Self(RedDBRuntime::in_memory().expect("runtime"));
         for sql in [
             &format!(
                 "CREATE TABLE v (id INTEGER PRIMARY KEY, n INTEGER, name TEXT, \
@@ -260,7 +260,7 @@ fn a_write_with_a_second_table_reads_the_value() {
 #[test]
 fn a_value_that_fails_never_hides_a_change() {
     let new = || {
-        let db = Db(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"));
+        let db = Db(RedDBRuntime::in_memory().expect("runtime"));
         for sql in [
             "CREATE TABLE z (id INTEGER PRIMARY KEY, n INTEGER, name TEXT)",
             "INSERT INTO z (id, n) VALUES (1, 5), (2, 0), (3, 2)",

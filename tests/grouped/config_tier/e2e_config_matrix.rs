@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -133,8 +134,7 @@ fn tier_b_optional_keys_stay_silent_until_user_sets_them() {
         pre.as_deref() == Some("Null") || pre.is_none(),
         "Tier B key leaked a default into red.config: {pre:?}"
     );
-    rt.execute_query("SET CONFIG concurrency.locking.deadlock_timeout_ms = 7500")
-        .unwrap();
+    rt.exec("SET CONFIG concurrency.locking.deadlock_timeout_ms = 7500");
     assert!(show_value(&rt, "concurrency.locking.deadlock_timeout_ms")
         .unwrap()
         .contains("7500"));
@@ -144,8 +144,7 @@ fn tier_b_optional_keys_stay_silent_until_user_sets_them() {
 fn env_override_wins_over_persisted_value_via_readers() {
     use reddb::runtime::config_overlay::env_name_for;
     let rt = open_runtime();
-    rt.execute_query("SET CONFIG concurrency.locking.deadlock_timeout_ms = 1234")
-        .unwrap();
+    rt.exec("SET CONFIG concurrency.locking.deadlock_timeout_ms = 1234");
     drop(rt);
 
     let var = env_name_for("concurrency.locking.deadlock_timeout_ms");
@@ -153,7 +152,7 @@ fn env_override_wins_over_persisted_value_via_readers() {
         std::env::set_var(&var, "9999");
     }
     let rt = open_runtime();
-    let _ = rt.execute_query("SHOW CONFIG durability.mode").unwrap();
+    let _ = rt.exec("SHOW CONFIG durability.mode");
     unsafe {
         std::env::remove_var(&var);
     }
@@ -224,7 +223,7 @@ fn a_configuration_file_does_not_change_an_existing_database() {
         )
     };
     let settings = |rt: &RedDBRuntime| -> std::collections::BTreeMap<String, String> {
-        let shown = rt.execute_query("SHOW CONFIG").expect("SHOW CONFIG");
+        let shown = rt.exec("SHOW CONFIG");
         let rows = shown.result.records.iter();
         rows.map(|row| {
             (
@@ -286,7 +285,7 @@ fn lock_manager_deadlock_timeout_reads_env_override() {
         std::env::set_var(&var, "2500");
     }
     let rt = open_runtime();
-    let _ = rt.execute_query("SHOW CONFIG concurrency").unwrap();
+    let _ = rt.exec("SHOW CONFIG concurrency");
     unsafe {
         std::env::remove_var(&var);
     }

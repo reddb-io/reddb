@@ -44,8 +44,7 @@ mod tests {
     const RED_CONFIG_COLLECTION: &str = "red.config";
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory())
-            .expect("in-memory runtime should open")
+        RedDBRuntime::in_memory().expect("in-memory runtime should open")
     }
 
     #[test]
@@ -83,8 +82,7 @@ mod tests {
     #[test]
     fn configured_value_is_read_back() {
         let rt = mk_runtime();
-        rt.execute_query("SET CONFIG stream.executor.max_materialized_rows = 42")
-            .expect("set config ok");
+        rt.exec("SET CONFIG stream.executor.max_materialized_rows = 42");
         assert_eq!(
             max_materialized_rows(&rt.db()).expect("configured limit"),
             42
@@ -101,10 +99,9 @@ mod tests {
             ("'many'", DEFAULT_MAX_MATERIALIZED_ROWS),
             ("10", 10),
         ] {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "SET CONFIG stream.executor.max_materialized_rows = {value}"
-            ))
-            .expect("set config ok");
+            ));
             for _ in 0..2 {
                 assert_eq!(
                     max_materialized_rows(&rt.db()).expect("limit"),
@@ -118,8 +115,7 @@ mod tests {
     #[test]
     fn zero_means_unbounded() {
         let rt = mk_runtime();
-        rt.execute_query("SET CONFIG stream.executor.max_materialized_rows = 0")
-            .expect("set config ok");
+        rt.exec("SET CONFIG stream.executor.max_materialized_rows = 0");
         assert_eq!(
             max_materialized_rows(&rt.db()).expect("unbounded config"),
             usize::MAX
@@ -147,7 +143,7 @@ mod tests {
             other => panic!("expected MaterializationLimitExceeded, got {other:?}"),
         }
         run("SET CONFIG stream.executor.max_materialized_rows = 90000").expect("limit");
-        let answer = rt.execute_query(join).expect("as many rows as allowed");
+        let answer = rt.exec(join);
         assert_eq!(answer.result.records.len(), 90_000);
     }
 
@@ -170,10 +166,9 @@ mod tests {
         ));
         let join = "FROM many a JOIN many b ON a.grp = b.grp";
         let limit = |rows: usize| {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "SET CONFIG stream.executor.max_materialized_rows = {rows}"
-            ))
-            .expect("limit");
+            ));
         };
 
         limit(10_000);
@@ -212,7 +207,7 @@ mod tests {
             "SET CONFIG stream.executor.max_materialized_rows = 1",
             "SET CONFIG stream.executor.max_materialized_rows = 2",
         ] {
-            runtime.execute_query(sql).expect("seed limit and groups");
+            runtime.exec(sql);
         }
         runtime.flush().expect("persist configured limit");
         drop(runtime);
@@ -251,30 +246,12 @@ mod tests {
             ),
             "{error:?}"
         );
-        runtime
-            .execute_query("SET CONFIG stream.executor.max_materialized_rows = 4")
-            .expect("newest overlay limit");
-        assert_eq!(
-            runtime
-                .execute_query(sql)
-                .expect("raised limit")
-                .result
-                .records
-                .len(),
-            3
-        );
+        runtime.exec("SET CONFIG stream.executor.max_materialized_rows = 4");
+        assert_eq!(runtime.exec(sql).result.records.len(), 3);
         runtime.flush().expect("persist new limit");
         drop(runtime);
         let reopened = cold_open(&options);
-        assert_eq!(
-            reopened
-                .execute_query(sql)
-                .expect("persisted new limit")
-                .result
-                .records
-                .len(),
-            3
-        );
+        assert_eq!(reopened.exec(sql).result.records.len(), 3);
     }
 
     #[test]

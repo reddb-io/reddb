@@ -3291,13 +3291,9 @@ mod tests {
     fn mcp_toon_rpc_supports_per_call_format_and_initialize_negotiation() {
         let mut srv = make_server();
         srv.runtime
-            .execute_query("CREATE TABLE agents (id BIGINT PRIMARY KEY, name TEXT, score BIGINT)")
-            .expect("create table");
+            .exec("CREATE TABLE agents (id BIGINT PRIMARY KEY, name TEXT, score BIGINT)");
         srv.runtime
-            .execute_query(
-                "INSERT INTO agents (id, name, score) VALUES (1, 'Ada', 99), (2, 'Linus', 100)",
-            )
-            .expect("seed");
+            .exec("INSERT INTO agents (id, name, score) VALUES (1, 'Ada', 99), (2, 'Linus', 100)");
         let toon_resp = srv.handle_tools_call(
             Some(&JsonValue::Number(1.0)),
             Some(&parse_json(

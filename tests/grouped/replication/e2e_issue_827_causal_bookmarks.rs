@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -25,12 +26,9 @@ fn writes_return_opaque_bookmark_with_term_and_commit_lsn() {
     )
     .expect("runtime");
 
-    rt.execute_query("CREATE TABLE issue_827_bookmark (id INT, name TEXT)")
-        .expect("create table");
+    rt.exec("CREATE TABLE issue_827_bookmark (id INT, name TEXT)");
     let start = rt.primary_logical_head_lsn();
-    let inserted = rt
-        .execute_query("INSERT INTO issue_827_bookmark (id, name) VALUES (1, 'ana')")
-        .expect("insert");
+    let inserted = rt.exec("INSERT INTO issue_827_bookmark (id, name) VALUES (1, 'ana')");
 
     let token = inserted.bookmark.expect("write returns bookmark");
     assert!(
@@ -50,20 +48,15 @@ fn causal_session_carries_extracts_and_injects_bookmark() {
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
     .expect("runtime");
-    rt.execute_query("CREATE TABLE issue_827_session (id INT, name TEXT)")
-        .expect("create table");
+    rt.exec("CREATE TABLE issue_827_session (id INT, name TEXT)");
 
     let mut writer = rt.causal_session();
-    writer
-        .execute_query("INSERT INTO issue_827_session (id, name) VALUES (1, 'rio')")
-        .expect("insert through session");
+    writer.exec("INSERT INTO issue_827_session (id, name) VALUES (1, 'rio')");
     let token = writer.bookmark_token().expect("session exposes bookmark");
 
     let mut reader = rt.causal_session();
     reader.inject_bookmark(&token).expect("inject bookmark");
-    let result = reader
-        .execute_query("SELECT name FROM issue_827_session WHERE id = 1")
-        .expect("causal read waits and succeeds");
+    let result = reader.exec("SELECT name FROM issue_827_session WHERE id = 1");
 
     assert_eq!(result.result.records.len(), 1);
 }

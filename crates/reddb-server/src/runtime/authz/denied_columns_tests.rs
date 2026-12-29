@@ -31,7 +31,7 @@ fn attach(auth: &AuthStore, user: &str, statements: &[String]) {
 }
 
 fn runtime(binary: bool) -> (RedDBRuntime, Arc<AuthStore>) {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         &format!("SET CONFIG storage.binary_document_body = {binary}"),
         "CREATE DOCUMENT docs",
@@ -559,7 +559,7 @@ fn ask_does_not_confirm_a_value_the_caller_may_not_read() {
 #[test]
 fn a_plan_needs_the_rights_of_its_statement() {
     let (runtime, auth) = runtime(true);
-    runtime.execute_query("ANALYZE people").expect("analyze");
+    runtime.exec("ANALYZE people");
     attach(&auth, "side_only", &[statement("allow", &["table:side"])]);
     let server = crate::server::RedDBServer::new(runtime.clone());
     let plans = |sql: &str| {
@@ -685,9 +685,7 @@ fn a_foreign_name_does_not_show_a_denied_column() {
             "{sql}: {error}"
         );
     }
-    let stored = runtime
-        .execute_query("SELECT note FROM people")
-        .expect("stored");
+    let stored = runtime.exec("SELECT note FROM people");
     assert!(!crate::runtime::masking::tests::seen(&stored).contains("alice"));
     for sql in [
         "SELECT p.note FROM people p",
@@ -819,9 +817,7 @@ fn a_join_reads_the_column_of_the_relation_it_names() {
     assert!(shown.contains(OWN), "{sql}: {shown}");
     let copy = "INSERT INTO copies (n, email) SELECT p.n, o.email FROM people p LEFT JOIN has o ON o.n = p.n";
     let _ = read(&runtime, "named", copy);
-    let copies = runtime
-        .execute_query("SELECT n, email FROM copies")
-        .expect("copies");
+    let copies = runtime.exec("SELECT n, email FROM copies");
     assert!(!crate::runtime::masking::tests::seen(&copies).contains("alice"));
 }
 

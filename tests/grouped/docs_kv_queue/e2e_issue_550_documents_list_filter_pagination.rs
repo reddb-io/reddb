@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -80,15 +81,13 @@ fn http_request(addr: &str, method: &str, path: &str, body: Option<JsonValue>) -
 }
 
 fn seed_documents(rt: &RedDBRuntime, collection: &str, count: usize) {
-    rt.execute_query(&format!("CREATE DOCUMENT {collection}"))
-        .expect("CREATE DOCUMENT");
+    rt.exec(&format!("CREATE DOCUMENT {collection}"));
     for i in 0..count {
         let kind = if i % 2 == 0 { "login" } else { "logout" };
         let payload = format!(r#"{{"event_type":"{kind}","seq":{i},"meta":{{"i":{i}}}}}"#);
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO {collection} DOCUMENT VALUES ({payload})"
-        ))
-        .expect("INSERT DOCUMENT");
+        ));
     }
 }
 
@@ -96,12 +95,10 @@ fn seed_documents(rt: &RedDBRuntime, collection: &str, count: usize) {
 fn sql_select_with_where_limit_offset_returns_expected_slice() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_basic", 10);
-    let page = rt
-        .execute_query(
-            "SELECT event_type, seq FROM issue550_sql_basic \
+    let page = rt.exec(
+        "SELECT event_type, seq FROM issue550_sql_basic \
              WHERE event_type = 'login' ORDER BY seq LIMIT 2 OFFSET 1",
-        )
-        .expect("filtered LIMIT/OFFSET page should succeed");
+    );
     assert_eq!(
         page.result.records.len(),
         2,
@@ -118,27 +115,22 @@ fn sql_create_index_on_document_attribute_registers_and_filters() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_indexed", 10);
 
-    rt.execute_query("CREATE INDEX idx_issue550_event_type ON issue550_sql_indexed (event_type)")
-        .expect("CREATE INDEX on document attribute should succeed");
+    rt.exec("CREATE INDEX idx_issue550_event_type ON issue550_sql_indexed (event_type)");
 
-    let indices = rt
-        .execute_query(
-            "SELECT name, collection, columns FROM red.indices \
+    let indices = rt.exec(
+        "SELECT name, collection, columns FROM red.indices \
              WHERE collection = 'issue550_sql_indexed'",
-        )
-        .expect("red.indices should expose document attribute index");
+    );
     assert_eq!(indices.result.records.len(), 1);
     assert_eq!(
         text_field(&indices.result.records[0], "name"),
         "idx_issue550_event_type"
     );
 
-    let page = rt
-        .execute_query(
-            "SELECT event_type, seq FROM issue550_sql_indexed \
+    let page = rt.exec(
+        "SELECT event_type, seq FROM issue550_sql_indexed \
              WHERE event_type = 'logout' ORDER BY seq LIMIT 2 OFFSET 1",
-        )
-        .expect("indexed document attribute filter should succeed");
+    );
     assert_eq!(page.result.records.len(), 2);
     assert_eq!(text_field(&page.result.records[0], "event_type"), "logout");
     assert_eq!(number_field(&page.result.records[0], "seq"), 3.0);
@@ -150,12 +142,10 @@ fn sql_select_with_filter_that_matches_nothing_returns_empty_page() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_empty_filter", 4);
 
-    let page = rt
-        .execute_query(
-            "SELECT event_type, seq FROM issue550_sql_empty_filter \
+    let page = rt.exec(
+        "SELECT event_type, seq FROM issue550_sql_empty_filter \
              WHERE event_type = 'never_inserted' LIMIT 5 OFFSET 0",
-        )
-        .expect("non-matching WHERE should succeed");
+    );
     assert!(
         page.result.records.is_empty(),
         "non-matching filter should yield zero rows; got {:?}",
@@ -168,12 +158,10 @@ fn sql_select_beyond_end_offset_returns_empty_page() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_beyond_end", 3);
 
-    let page = rt
-        .execute_query(
-            "SELECT event_type, seq FROM issue550_sql_beyond_end \
+    let page = rt.exec(
+        "SELECT event_type, seq FROM issue550_sql_beyond_end \
              ORDER BY seq LIMIT 10 OFFSET 100",
-        )
-        .expect("OFFSET past the end should succeed");
+    );
     assert!(
         page.result.records.is_empty(),
         "OFFSET past the end should return zero rows; got {:?}",

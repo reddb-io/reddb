@@ -1,8 +1,8 @@
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE wa (id INT, name TEXT)",
         "INSERT INTO wa (id, name) VALUES (1, 'one'), (2, 'two'), (3, 'two')",

@@ -42,18 +42,16 @@ fn load(runtime: &RedDBRuntime, table: &str, count: i64) {
         format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, team INTEGER, score INTEGER)"),
         format!("CREATE INDEX {table}_team ON {table} (team) USING BTREE"),
     ] {
-        runtime.execute_query(&sql).expect("define the table");
+        runtime.exec(&sql);
     }
     for start in (0..count).step_by(500) {
         let values = (start..(start + 500).min(count))
             .map(|id| format!("({id}, {}, 0)", id / 100))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO {table} (id, team, score) VALUES {values}"
-            ))
-            .expect("load rows");
+        runtime.exec(&format!(
+            "INSERT INTO {table} (id, team, score) VALUES {values}"
+        ));
     }
 }
 
@@ -82,7 +80,7 @@ fn a_point_read_does_not_wait_for_a_save() {
         "UPDATE scores SET score = 7 WHERE id < 100",
         "DELETE FROM scores WHERE id >= 200 AND id < 300",
     ] {
-        runtime.execute_query(sql).expect("change rows");
+        runtime.exec(sql);
     }
     let found = Arc::new(Mutex::new(None));
     let hook = {
@@ -117,9 +115,7 @@ fn an_index_stays_readable_while_its_proof_is_sealed() {
     load(&runtime, "scores", 6_000);
     runtime.checkpoint().expect("first save");
     for turn in 1..=3 {
-        runtime
-            .execute_query(&format!("UPDATE scores SET score = {turn} WHERE id < 2000"))
-            .expect("change rows");
+        runtime.exec(&format!("UPDATE scores SET score = {turn} WHERE id < 2000"));
         let before = {
             let tree = team_index(&runtime, "scores");
             (
@@ -223,17 +219,13 @@ fn reads_beside_many_saves_find_the_right_rows() {
                         return;
                     }
                     let from = 1_000 + (turn * 37) % 1_900;
-                    runtime
-                        .execute_query(&format!(
-                            "UPDATE t{table} SET score = score + 1 WHERE id >= {from} AND id < {}",
-                            from + 100
-                        ))
-                        .expect("change rows");
+                    runtime.exec(&format!(
+                        "UPDATE t{table} SET score = score + 1 WHERE id >= {from} AND id < {}",
+                        from + 100
+                    ));
                     let id = removed[table].load(Ordering::Acquire);
                     if id < 900 {
-                        runtime
-                            .execute_query(&format!("DELETE FROM t{table} WHERE id = {id}"))
-                            .expect("remove a row");
+                        runtime.exec(&format!("DELETE FROM t{table} WHERE id = {id}"));
                         removed[table].store(id + 1, Ordering::Release);
                     }
                 }

@@ -2161,7 +2161,7 @@ mod xid_resume_tests {
                 "UPDATE crash_rows SET payload = 'pending' WHERE id = 1",
                 "INSERT INTO crash_rows (id, payload) VALUES (2, 'pending')",
             ] {
-                runtime.execute_query(sql).expect("crash fixture statement");
+                runtime.exec(sql);
             }
             runtime
                 .flush()
@@ -2197,9 +2197,7 @@ mod xid_resume_tests {
         let path = directory.path().join("crash.rdb");
         assert!(path.is_file());
         let runtime = open(path.clone());
-        let result = runtime
-            .execute_query("SELECT id, payload FROM crash_rows ORDER BY id")
-            .expect("committed preimage");
+        let result = runtime.exec("SELECT id, payload FROM crash_rows ORDER BY id");
         assert_eq!(
             result.result.records.len(),
             1,
@@ -2210,15 +2208,11 @@ mod xid_resume_tests {
             result.result.records[0].get("payload"),
             Some(&Value::text("committed"))
         );
-        runtime
-            .execute_query("INSERT INTO crash_rows (id, payload) VALUES (3, 'after')")
-            .expect("new writer after recovery");
+        runtime.exec("INSERT INTO crash_rows (id, payload) VALUES (3, 'after')");
         runtime.flush().expect("recovered checkpoint");
         drop(runtime);
         let reopened = open(path);
-        let result = reopened
-            .execute_query("SELECT id FROM crash_rows ORDER BY id")
-            .expect("second recovery");
+        let result = reopened.exec("SELECT id FROM crash_rows ORDER BY id");
         assert_eq!(result.result.records.len(), 2);
         assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(1)));
         assert_eq!(result.result.records[1].get("id"), Some(&Value::Integer(3)));
@@ -2237,12 +2231,8 @@ mod xid_resume_tests {
             RedDBRuntime::with_options(options)
         })
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE resume_rows (id INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO resume_rows (id) VALUES (1)")
-            .expect("row");
+        runtime.exec("CREATE TABLE resume_rows (id INTEGER)");
+        runtime.exec("INSERT INTO resume_rows (id) VALUES (1)");
         runtime.flush().expect("publish complete XID summary");
         let store = runtime.db().store();
         assert!(store.startup_xid_high_water_mark().is_some());
@@ -2285,14 +2275,10 @@ mod b72c_reopen_tests {
     fn build_26k_embedded_fixture(path: &std::path::Path, rows: i64) {
         let options = RedDBOptions::embedded_single_file(path).expect("embedded options");
         let runtime = RedDBRuntime::with_options(options).expect("create fixture");
-        runtime
-            .execute_query(
-                "CREATE TABLE bench (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, payload TEXT)",
-            )
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX idx_bench_grp ON bench (grp) USING BTREE")
-            .expect("create secondary index");
+        runtime.exec(
+            "CREATE TABLE bench (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, payload TEXT)",
+        );
+        runtime.exec("CREATE INDEX idx_bench_grp ON bench (grp) USING BTREE");
         let chunk = 500i64;
         let mut id = 1i64;
         while id <= rows {
@@ -2311,7 +2297,7 @@ mod b72c_reopen_tests {
                     r
                 ));
             }
-            runtime.execute_query(&sql).expect("insert chunk");
+            runtime.exec(&sql);
             id = end + 1;
         }
         runtime.flush().expect("flush fixture");
@@ -2361,9 +2347,7 @@ mod b72c_reopen_tests {
             open_us.push(t0.elapsed().as_micros());
 
             let t1 = Instant::now();
-            let cnt = runtime
-                .execute_query("SELECT COUNT(*) FROM bench")
-                .expect("count");
+            let cnt = runtime.exec("SELECT COUNT(*) FROM bench");
             count_us.push(t1.elapsed().as_micros());
             assert_eq!(cnt.result.records.len(), 1);
 
@@ -2386,9 +2370,7 @@ mod b72c_reopen_tests {
             );
 
             let t3 = Instant::now();
-            let rng = runtime
-                .execute_query("SELECT id FROM bench WHERE grp = 42")
-                .expect("secondary idx lookup");
+            let rng = runtime.exec("SELECT id FROM bench WHERE grp = 42");
             range_us.push(t3.elapsed().as_micros());
             assert_eq!(rng.result.records.len(), (total_rows / 100) as usize);
 
@@ -2412,34 +2394,23 @@ mod b72c_reopen_tests {
             0,
             "clean reopen rows must already match declared schema without recompaction"
         );
-        let agg = rt
-            .execute_query("SELECT grp, COUNT(*) AS c, SUM(val) AS s FROM bench GROUP BY grp")
-            .expect("group by");
+        let agg = rt.exec("SELECT grp, COUNT(*) AS c, SUM(val) AS s FROM bench GROUP BY grp");
         assert_eq!(agg.result.records.len(), 100);
         assert!(
             rt.execute_query("INSERT INTO bench (id, grp, val, payload) VALUES (1, 0, 0, 'dup')")
                 .is_err(),
             "PK uniqueness must stay enforced after fast reopen"
         );
-        rt.execute_query(
-            "INSERT INTO bench (id, grp, val, payload) VALUES (99999, 7, 777, 'fresh')",
-        )
-        .expect("post-reopen insert");
-        rt.execute_query("UPDATE bench SET val = 888 WHERE id = 99999")
-            .expect("post-reopen update");
-        let updated = rt
-            .execute_query("SELECT val FROM bench WHERE id = 99999")
-            .expect("read updated");
+        rt.exec("INSERT INTO bench (id, grp, val, payload) VALUES (99999, 7, 777, 'fresh')");
+        rt.exec("UPDATE bench SET val = 888 WHERE id = 99999");
+        let updated = rt.exec("SELECT val FROM bench WHERE id = 99999");
         assert_eq!(updated.result.records.len(), 1);
         assert_eq!(
             updated.result.records[0].get("val"),
             Some(&Value::Integer(888))
         );
-        rt.execute_query("DELETE FROM bench WHERE id = 99999")
-            .expect("post-reopen delete");
-        let gone = rt
-            .execute_query("SELECT id FROM bench WHERE id = 99999")
-            .expect("read deleted");
+        rt.exec("DELETE FROM bench WHERE id = 99999");
+        let gone = rt.exec("SELECT id FROM bench WHERE id = 99999");
         assert!(gone.result.records.is_empty());
     }
 
@@ -2456,29 +2427,22 @@ mod b72c_reopen_tests {
                 RedDBOptions::embedded_single_file(&path).expect("embedded options"),
             )
             .expect("create");
-            rt.execute_query(
+            rt.exec(
                 "CREATE TABLE orders (z_id INTEGER PRIMARY KEY, a_grp INTEGER, m_val INTEGER, b_note TEXT)",
-            )
-            .expect("create orders");
-            rt.execute_query("CREATE INDEX idx_orders_grp_bt ON orders (a_grp) USING BTREE")
-                .expect("btree idx");
-            rt.execute_query("CREATE INDEX idx_orders_val_h ON orders (m_val) USING HASH")
-                .expect("hash idx");
-            rt.execute_query("CREATE INDEX idx_orders_grp_bm ON orders (a_grp) USING BITMAP")
-                .expect("bitmap idx");
-            rt.execute_query("CREATE INDEX idx_orders_comp ON orders (a_grp, m_val) USING BTREE")
-                .expect("composite idx");
+            );
+            rt.exec("CREATE INDEX idx_orders_grp_bt ON orders (a_grp) USING BTREE");
+            rt.exec("CREATE INDEX idx_orders_val_h ON orders (m_val) USING HASH");
+            rt.exec("CREATE INDEX idx_orders_grp_bm ON orders (a_grp) USING BITMAP");
+            rt.exec("CREATE INDEX idx_orders_comp ON orders (a_grp, m_val) USING BTREE");
 
             for id in 1..=120i64 {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO orders (z_id, a_grp, m_val, b_note) VALUES ({id}, {}, {}, 'ord-{id}')",
                     id % 12,
                     id * 5
-                ))
-                .expect("insert order");
+                ));
             }
-            rt.execute_query("DELETE FROM orders WHERE z_id IN (25, 50, 75)")
-                .expect("delete gap rows");
+            rt.exec("DELETE FROM orders WHERE z_id IN (25, 50, 75)");
             let mgr = rt.db().store().get_collection("orders").expect("orders");
             let sample = mgr
                 .query_all(|e| {
@@ -2496,44 +2460,25 @@ mod b72c_reopen_tests {
                 crate::storage::MetadataValue::Int(ttl_deadline),
             );
             mgr.set_metadata(ttl_entity_id, meta).expect("set ttl");
-            rt.execute_query(
-                "CREATE TABLE flex_items (id INTEGER PRIMARY KEY, price INTEGER) FLEXIBLE",
-            )
-            .expect("create flex");
-            rt.execute_query("INSERT INTO flex_items (id, price) VALUES (1, 100)")
-                .expect("flex 1");
-            rt.execute_query(
+            rt.exec("CREATE TABLE flex_items (id INTEGER PRIMARY KEY, price INTEGER) FLEXIBLE");
+            rt.exec("INSERT INTO flex_items (id, price) VALUES (1, 100)");
+            rt.exec(
                 "INSERT INTO flex_items (id, price, color, wattage) VALUES (2, 200, 'red', 60)",
-            )
-            .expect("flex 2");
-            rt.execute_query("CREATE KV bench_kv").expect("create kv");
-            rt.execute_query(
-                "INSERT INTO bench_kv KV (key, value) VALUES ('k1', 'v1'), ('k2', 'v2')",
-            )
-            .expect("insert kv");
-            rt.execute_query("CREATE DOCUMENT docs")
-                .expect("create docs");
-            rt.execute_query("CREATE INDEX idx_docs_kind ON docs (kind) USING HASH")
-                .expect("doc idx");
-            rt.execute_query(
-                r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":1,"kind":"spec","score":90})"#,
-            )
-            .expect("insert doc 1");
-            rt.execute_query(
-                r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":2,"kind":"other","score":10})"#,
-            )
-            .expect("insert doc 2");
-            rt.execute_query("CREATE VECTOR vecs DIM 3 METRIC cosine")
-                .expect("create vecs");
-            rt.execute_query(
+            );
+            rt.exec("CREATE KV bench_kv");
+            rt.exec("INSERT INTO bench_kv KV (key, value) VALUES ('k1', 'v1'), ('k2', 'v2')");
+            rt.exec("CREATE DOCUMENT docs");
+            rt.exec("CREATE INDEX idx_docs_kind ON docs (kind) USING HASH");
+            rt.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":1,"kind":"spec","score":90})"#);
+            rt.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":2,"kind":"other","score":10})"#);
+            rt.exec("CREATE VECTOR vecs DIM 3 METRIC cosine");
+            rt.exec(
                 "INSERT INTO vecs VECTOR (dense, content) VALUES ([1.0, 0.0, 0.0], 'alpha') WITH METADATA (tag='keep')",
-            )
-            .expect("vec 1");
-            rt.execute_query(
+            );
+            rt.exec(
                 "INSERT INTO vecs VECTOR (dense, content) VALUES ([0.0, 1.0, 0.0], 'beta') WITH METADATA (tag='drop')",
-            )
-            .expect("vec 2");
-            rt.execute_query("CREATE GRAPH net").expect("create graph");
+            );
+            rt.exec("CREATE GRAPH net");
             let node_id = rt.db().store().next_entity_id();
             let mut props = std::collections::HashMap::new();
             props.insert("name".to_owned(), Value::text("Ada"));
@@ -2600,33 +2545,23 @@ mod b72c_reopen_tests {
                 Some(&Value::text("ord-42"))
             );
 
-            let range = rt
-                .execute_query("SELECT z_id FROM orders WHERE a_grp >= 2 AND a_grp <= 4")
-                .expect("btree range");
+            let range = rt.exec("SELECT z_id FROM orders WHERE a_grp >= 2 AND a_grp <= 4");
             assert_eq!(range.result.records.len(), 28);
 
-            let hash_q = rt
-                .execute_query("SELECT z_id FROM orders WHERE m_val = 200")
-                .expect("hash eq");
+            let hash_q = rt.exec("SELECT z_id FROM orders WHERE m_val = 200");
             assert_eq!(hash_q.result.records.len(), 1);
             assert_eq!(
                 hash_q.result.records[0].get("z_id"),
                 Some(&Value::Integer(40))
             );
 
-            let comp_q = rt
-                .execute_query("SELECT z_id FROM orders WHERE a_grp = 4 AND m_val = 200")
-                .expect("composite");
+            let comp_q = rt.exec("SELECT z_id FROM orders WHERE a_grp = 4 AND m_val = 200");
             assert_eq!(comp_q.result.records.len(), 1);
 
-            let cnt = rt
-                .execute_query("SELECT COUNT(*) AS n FROM orders")
-                .expect("count");
+            let cnt = rt.exec("SELECT COUNT(*) AS n FROM orders");
             assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(117)));
 
-            let grp = rt
-                .execute_query("SELECT a_grp, SUM(m_val) AS s FROM orders GROUP BY a_grp")
-                .expect("group by");
+            let grp = rt.exec("SELECT a_grp, SUM(m_val) AS s FROM orders GROUP BY a_grp");
             assert_eq!(grp.result.records.len(), 12);
             let mgr = rt.db().store().get_collection("orders").expect("orders");
             assert_eq!(
@@ -2634,9 +2569,7 @@ mod b72c_reopen_tests {
                 Some(ttl_deadline as u64),
                 "pass {pass}: TTL expiry metadata must survive fast reopen"
             );
-            let flex = rt
-                .execute_query("SELECT * FROM flex_items WHERE id = 2")
-                .expect("flex select");
+            let flex = rt.exec("SELECT * FROM flex_items WHERE id = 2");
             assert_eq!(flex.result.records.len(), 1);
             assert_eq!(
                 flex.result.records[0].get("color"),
@@ -2646,9 +2579,7 @@ mod b72c_reopen_tests {
                 flex.result.records[0].get("wattage"),
                 Some(&Value::Integer(60))
             );
-            let flex1 = rt
-                .execute_query("SELECT id, color FROM flex_items WHERE id = 1")
-                .expect("flex missing");
+            let flex1 = rt.exec("SELECT id, color FROM flex_items WHERE id = 1");
             assert!(
                 matches!(
                     flex1.result.records[0].get("color"),
@@ -2656,20 +2587,15 @@ mod b72c_reopen_tests {
                 ),
                 "sparse custom field absent on row 1 must return missing/null"
             );
-            let kv = rt
-                .execute_query("SELECT value FROM bench_kv WHERE key = 'k2'")
-                .expect("kv");
+            let kv = rt.exec("SELECT value FROM bench_kv WHERE key = 'k2'");
             assert_eq!(kv.result.records.len(), 1);
             assert_eq!(kv.result.records[0].get("value"), Some(&Value::text("v2")));
-            let doc = rt
-                .execute_query("SELECT body FROM docs WHERE kind = 'spec'")
-                .expect("doc body idx");
+            let doc = rt.exec("SELECT body FROM docs WHERE kind = 'spec'");
             assert_eq!(doc.result.records.len(), 1);
             let vec_q = rt
-                .execute_query(
+                .exec(
                     "VECTOR SEARCH vecs SIMILAR TO [1.0, 0.0, 0.0] WHERE tag = 'keep' MODE EXACT LIMIT 5",
-                )
-                .expect("vec search");
+                );
             assert_eq!(vec_q.result.records.len(), 1);
             assert_eq!(
                 rt.db()
@@ -2695,12 +2621,10 @@ mod b72c_reopen_tests {
                 RedDBOptions::embedded_single_file(&path).expect("embedded options"),
             )
             .expect("create");
-            rt.execute_query(
+            rt.exec(
                 "CREATE TABLE ledger (z_id INTEGER PRIMARY KEY, a_bucket INTEGER, amount INTEGER)",
-            )
-            .expect("create");
-            rt.execute_query("CREATE INDEX idx_ledger_bucket ON ledger (a_bucket) USING BTREE")
-                .expect("idx");
+            );
+            rt.exec("CREATE INDEX idx_ledger_bucket ON ledger (a_bucket) USING BTREE");
             let mut sql = String::from("INSERT INTO ledger (z_id, a_bucket, amount) VALUES ");
             for i in 1..=500i64 {
                 if i > 1 {
@@ -2708,22 +2632,19 @@ mod b72c_reopen_tests {
                 }
                 sql.push_str(&format!("({i}, {}, {})", i % 10, i * 2));
             }
-            rt.execute_query(&sql).expect("seed 500");
+            rt.exec(&sql);
             rt.flush().expect("snapshot 500");
-            rt.execute_query("BEGIN").expect("begin");
+            rt.exec("BEGIN");
             for i in 501..=520i64 {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO ledger (z_id, a_bucket, amount) VALUES ({i}, {}, {})",
                     i % 10,
                     i * 3
-                ))
-                .expect("wal insert");
+                ));
             }
-            rt.execute_query("UPDATE ledger SET amount = 99999 WHERE z_id = 10")
-                .expect("wal update");
-            rt.execute_query("DELETE FROM ledger WHERE z_id = 20")
-                .expect("wal delete");
-            rt.execute_query("COMMIT").expect("commit");
+            rt.exec("UPDATE ledger SET amount = 99999 WHERE z_id = 10");
+            rt.exec("DELETE FROM ledger WHERE z_id = 20");
+            rt.exec("COMMIT");
             std::fs::copy(&path, &crash_path).expect("copy crash image");
         }
 
@@ -2740,9 +2661,7 @@ mod b72c_reopen_tests {
         )
         .expect("reopen with dirty WAL");
 
-        let cnt = rt
-            .execute_query("SELECT COUNT(*) AS n FROM ledger")
-            .expect("count");
+        let cnt = rt.exec("SELECT COUNT(*) AS n FROM ledger");
         assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(519)));
 
         let upd = rt
@@ -2774,9 +2693,7 @@ mod b72c_reopen_tests {
             wal_row.result.records[0].get("amount"),
             Some(&Value::Integer(520 * 3))
         );
-        let bucket0 = rt
-            .execute_query("SELECT z_id FROM ledger WHERE a_bucket = 0")
-            .expect("bucket 0");
+        let bucket0 = rt.exec("SELECT z_id FROM ledger WHERE a_bucket = 0");
         assert_eq!(bucket0.result.records.len(), 51);
     }
 
@@ -2789,13 +2706,10 @@ mod b72c_reopen_tests {
                 RedDBOptions::embedded_single_file(&path).expect("embedded options"),
             )
             .expect("create");
-            rt.execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-                .expect("create");
-            rt.execute_query("INSERT INTO items (id, label) VALUES (1, 'ok'), (2, 'good')")
-                .expect("insert");
+            rt.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)");
+            rt.exec("INSERT INTO items (id, label) VALUES (1, 'ok'), (2, 'good')");
             rt.flush().expect("flush slot 1");
-            rt.execute_query("INSERT INTO items (id, label) VALUES (3, 'third')")
-                .expect("insert 3");
+            rt.exec("INSERT INTO items (id, label) VALUES (3, 'third')");
             rt.flush().expect("flush slot 2");
         }
         let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("artifact");

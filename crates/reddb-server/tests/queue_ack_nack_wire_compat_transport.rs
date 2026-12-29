@@ -1,7 +1,10 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::impl_queue::TUPLE_DEPRECATION_EMITS;
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static EMISSION_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -12,7 +15,7 @@ fn fresh_connection_id() -> u64 {
 }
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -29,10 +32,9 @@ fn enqueue_and_deliver(
 ) -> (String, String) {
     exec(rt, &format!("QUEUE PUSH {queue} '{payload}'"));
     let read = rt
-        .execute_query(&format!(
+        .exec(&format!(
             "QUEUE READ {queue} GROUP {group} CONSUMER {consumer} COUNT 1"
         ))
-        .expect("read")
         .result;
     assert_eq!(read.records.len(), 1, "read returned a delivery");
     let message_id = match read.records[0].get("message_id") {
@@ -44,10 +46,7 @@ fn enqueue_and_deliver(
 }
 
 fn lookup_delivery_id(rt: &RedDBRuntime, queue: &str, message_id: &str, _group: &str) -> String {
-    let meta = rt
-        .execute_query("SELECT * FROM red_queue_meta")
-        .expect("scan red_queue_meta")
-        .result;
+    let meta = rt.exec("SELECT * FROM red_queue_meta").result;
     for row in &meta.records {
         let row_queue = match row.get("queue") {
             Some(Value::Text(s)) => s.to_string(),
@@ -80,9 +79,7 @@ fn ack_legacy_tuple_only_succeeds_and_emits_deprecation() {
 
     let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
-    let res = rt
-        .execute_query(&format!("QUEUE ACK q_tuple GROUP workers '{message_id}'"))
-        .expect("tuple ACK succeeds");
+    let res = rt.exec(&format!("QUEUE ACK q_tuple GROUP workers '{message_id}'"));
     assert_eq!(res.affected_rows, 0);
     let after = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     assert_eq!(
@@ -91,8 +88,7 @@ fn ack_legacy_tuple_only_succeeds_and_emits_deprecation() {
         "tuple ACK must emit one deprecation log line"
     );
     let (message_id_2, _) = enqueue_and_deliver(&rt, "q_tuple", "workers", "worker1", "job-2");
-    rt.execute_query(&format!("QUEUE ACK q_tuple GROUP workers '{message_id_2}'"))
-        .expect("second tuple ACK succeeds");
+    rt.exec(&format!("QUEUE ACK q_tuple GROUP workers '{message_id_2}'"));
     let after_2 = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     assert_eq!(
         after_2 - after,
@@ -115,10 +111,9 @@ fn ack_delivery_id_only_succeeds_and_does_not_emit_deprecation() {
 
     let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "QUEUE ACK q_did WITH delivery_id = '{delivery_id}'"
-    ))
-    .expect("delivery_id ACK succeeds");
+    ));
     let after = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     assert_eq!(
         after - before,
@@ -138,14 +133,10 @@ fn ack_with_both_handles_resolves_via_delivery_id_and_ignores_tuple() {
     exec(&rt, "QUEUE GROUP CREATE q_both workers");
     let (_message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_both", "workers", "worker1", "job-1");
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "QUEUE ACK q_both GROUP bogus_group '9999999999' WITH delivery_id = '{delivery_id}'"
-    ))
-    .expect("delivery_id wins over the supplied tuple");
-    let meta = rt
-        .execute_query("SELECT * FROM red_queue_meta")
-        .expect("scan meta")
-        .result;
+    ));
+    let meta = rt.exec("SELECT * FROM red_queue_meta").result;
     let still_pending = meta.records.iter().any(|row| {
         matches!(row.get("delivery_id"), Some(Value::Text(d)) if d.as_ref() == delivery_id.as_str())
     });
@@ -163,10 +154,9 @@ fn ack_stale_delivery_id_errors_instead_of_falling_back_to_tuple() {
     exec(&rt, "QUEUE GROUP CREATE q_stale workers");
     let (message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_stale", "workers", "worker1", "job-1");
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "QUEUE ACK q_stale WITH delivery_id = '{delivery_id}'"
-    ))
-    .expect("first ACK clears delivery");
+    ));
     let err = rt
         .execute_query(&format!(
             "QUEUE ACK q_stale GROUP workers '{message_id}' WITH delivery_id = '{delivery_id}'"
@@ -192,10 +182,9 @@ fn nack_legacy_tuple_only_succeeds_and_emits_deprecation() {
 
     let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "QUEUE NACK q_nack_tuple GROUP workers '{message_id}'"
-    ))
-    .expect("tuple NACK succeeds");
+    ));
     let after = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     assert_eq!(
         after - before,
@@ -218,10 +207,9 @@ fn nack_delivery_id_only_succeeds_and_does_not_emit_deprecation() {
 
     let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "QUEUE NACK q_nack_did WITH delivery_id = '{delivery_id}'"
-    ))
-    .expect("delivery_id NACK succeeds");
+    ));
     let after = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     assert_eq!(after - before, 0, "delivery_id-only NACK must not emit");
 
@@ -237,10 +225,9 @@ fn nack_stale_delivery_id_errors() {
     exec(&rt, "QUEUE GROUP CREATE q_nack_stale workers");
     let (_message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_nack_stale", "workers", "worker1", "job-1");
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "QUEUE ACK q_nack_stale WITH delivery_id = '{delivery_id}'"
-    ))
-    .expect("clear the delivery via ACK first");
+    ));
     let err = rt
         .execute_query(&format!(
             "QUEUE NACK q_nack_stale WITH delivery_id = '{delivery_id}'"

@@ -22746,8 +22746,7 @@ mod tests {
             for (i, listener) in listeners.into_iter().enumerate() {
                 let rt = open_rt(i);
                 if disable_cache {
-                    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                        .expect("disable result cache");
+                    rt.exec("SET CONFIG runtime.result_cache.enabled = false");
                 }
                 let sup = SupervisorNode::new_data(
                     rt.clone(),
@@ -22878,7 +22877,7 @@ mod tests {
             if let Some(sql) = create_sql {
                 for rt in &self.rts {
                     let _guard = LocalExecGuard::enter();
-                    rt.execute_query(sql).expect("create collection");
+                    rt.exec(sql);
                 }
             }
             let ev = ClusterCatalogEvent::EstablishCollection {
@@ -22945,7 +22944,7 @@ mod tests {
 
     fn check_native_route(ddl: &str, insert: &str, expected: &str) {
         let runtime = RedDBRuntime::in_memory().unwrap();
-        runtime.execute_query(ddl).unwrap();
+        runtime.exec(ddl);
         let ClusterStatement::Ddl {
             collection,
             shard_column,
@@ -22967,7 +22966,7 @@ mod tests {
         else {
             panic!("not a single-key write for {insert}");
         };
-        runtime.execute_query(insert).unwrap();
+        runtime.exec(insert);
         let store = runtime.db().store();
         let coll = store.get_collection(&collection).unwrap();
         let mut keys = Vec::new();
@@ -23087,7 +23086,7 @@ mod tests {
             ),
         ] {
             let rt = RedDBRuntime::in_memory().unwrap();
-            rt.execute_query(ddl).unwrap();
+            rt.exec(ddl);
             let (coord, _, _) = two_mirrored_ranges(rt.clone());
             assert!(coord.runtime.set(rt).is_ok());
             let topology = coord.build_topology_reply("kv");
@@ -23195,7 +23194,7 @@ mod tests {
         use crate::RedDBOptions;
 
         let local = ClusterPeerInfo::data("a", "a:5001", "", "");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
         let config = SupervisorConfig::from_failover_profile(
             "a",
             "a:5001",
@@ -23244,7 +23243,7 @@ mod tests {
         let n1 = ClusterPeerInfo::data("node-1", "n1:5001", "", "");
         let n2 = ClusterPeerInfo::data("node-2", "n2:5001", "", "");
         let n3 = ClusterPeerInfo::data("node-3", "n3:5001", "", "");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
         let config = SupervisorConfig::from_failover_profile(
             "node-2",
             "n2:5001",
@@ -23631,8 +23630,7 @@ mod tests {
         let coll = CollectionId::new("orders").unwrap();
         let node = |name: &str, id: u64| {
             let rt = RedDBRuntime::in_memory().unwrap();
-            rt.execute_query("CREATE TABLE orders (id BIGINT PRIMARY KEY)")
-                .unwrap();
+            rt.exec("CREATE TABLE orders (id BIGINT PRIMARY KEY)");
             let sup = SupervisorNode::new_data(
                 rt.clone(),
                 SupervisorConfig::from_failover_profile(
@@ -23745,7 +23743,7 @@ mod tests {
     #[test]
     fn scatter_kv_uses_the_real_key_even_when_omitted_or_shadowed() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(r#"CREATE KV "kv""#).unwrap();
+        rt.exec(r#"CREATE KV "kv""#);
         let key_in = |lower: bool| {
             (0..100)
                 .map(|n| format!("pedido{n}"))
@@ -23755,10 +23753,9 @@ mod tests {
         let owned = key_in(true);
         let mirrored = key_in(false);
         for (key, value) in [(&owned, &mirrored), (&mirrored, &owned)] {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 r#"INSERT INTO "kv" KV (key,value) VALUES ('{key}','{value}')"#
-            ))
-            .unwrap();
+            ));
         }
         let (coord, lower, _) = two_mirrored_ranges(rt.clone());
         assert!(coord.runtime.set(rt).is_ok());
@@ -23808,10 +23805,8 @@ mod tests {
     #[test]
     fn scatter_retries_after_a_local_install_finishes() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
-        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+        rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3)"#);
         let (coord, lower, upper) = two_mirrored_ranges(rt.clone());
         assert!(coord.runtime.set(rt).is_ok());
         coord.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
@@ -24026,10 +24021,8 @@ mod tests {
     #[test]
     fn catalog_replay_evicts_only_ranges_still_unowned_at_commit() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
-        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+        rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
         assert!(peer.runtime.set(rt.clone()).is_ok());
         let image = |range: &RangeOwnership| {
@@ -24089,10 +24082,8 @@ mod tests {
     #[test]
     fn replaying_a_departure_and_its_replacement_evicts_only_the_displaced_rows() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
-        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+        rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
         assert!(peer.runtime.set(rt.clone()).is_ok());
         let local_owner = lower.transfer_to(
@@ -24139,8 +24130,7 @@ mod tests {
         for restart in [false, true] {
             let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             if !restart {
-                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                    .unwrap();
+                rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
             }
             let (peer, lower, _) = two_mirrored_ranges(rt.clone());
             assert!(peer.runtime.set(rt.clone()).is_ok());
@@ -24293,8 +24283,7 @@ mod tests {
         )
         .unwrap();
         if child.is_some() {
-            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                .unwrap();
+            rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         }
         let (peer, _, _) = two_mirrored_ranges(rt.clone());
         peer.attach_runtime(rt.clone(), tokio::runtime::Handle::current())
@@ -24338,10 +24327,8 @@ mod tests {
         };
         {
             let rt = open();
-            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                .unwrap();
-            rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(7)"#)
-                .unwrap();
+            rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+            rt.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(7)"#);
             rt.checkpoint().unwrap();
         }
         let rt = open();
@@ -24399,13 +24386,11 @@ mod tests {
     fn live_and_snapshot_series_use_the_receivers_tag_dictionary() {
         let source = RedDBRuntime::in_memory().unwrap();
         let ddl = "CREATE TIMESERIES cpu_metrics";
-        source.execute_query(ddl).unwrap();
-        source
-            .execute_query(
-                r#"INSERT INTO cpu_metrics (metric,value,tags,timestamp)
+        source.exec(ddl);
+        source.exec(
+            r#"INSERT INTO cpu_metrics (metric,value,tags,timestamp)
                    VALUES ('cpu',42,{"host":"east"},1796601600000000000)"#,
-            )
-            .unwrap();
+        );
         let (peer, lower, _) = two_mirrored_ranges(source.clone());
         let mut wire = WireRangeOwnership::from_range(&lower);
         wire.collection = "cpu_metrics".into();
@@ -24429,7 +24414,7 @@ mod tests {
         };
         for snapshot in [true, false] {
             let target = RedDBRuntime::in_memory().unwrap();
-            target.execute_query(ddl).unwrap();
+            target.exec(ddl);
             crate::runtime::intern_timeseries_series(
                 &target.db().store(),
                 "cpu_metrics",
@@ -24456,7 +24441,7 @@ mod tests {
             for (host, count) in [("east", 1), ("west", 0)] {
                 let sql =
                     format!("SELECT metric, tags FROM cpu_metrics WHERE tags.host = '{host}'");
-                let result = target.execute_query(&sql).unwrap();
+                let result = target.exec(&sql);
                 assert_eq!(
                     result.result.records.len(),
                     count,
@@ -24471,8 +24456,7 @@ mod tests {
     }
 
     fn mirror_replica_of(rt: RedDBRuntime) -> Arc<LiveClusterCoordinator> {
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         let (coord, _, _) = two_mirrored_ranges(rt.clone());
         assert!(coord.runtime.set(rt).is_ok());
         coord
@@ -24514,8 +24498,8 @@ mod tests {
         }
 
         let _guard = LocalExecGuard::enter();
-        runtime.execute_query("CREATE QUEUE jobs FANOUT").unwrap();
-        runtime.execute_query("QUEUE GROUP CREATE jobs g").unwrap();
+        runtime.exec("CREATE QUEUE jobs FANOUT");
+        runtime.exec("QUEUE GROUP CREATE jobs g");
         let waits = runtime.queue_wait_registry();
         for seek in [
             "QUEUE GROUP SEEK jobs g TO EARLIEST",
@@ -24624,8 +24608,7 @@ mod tests {
             let rows = peer
                 .runtime_ref()
                 .unwrap()
-                .execute_query(r#"SELECT id FROM "kv" ORDER BY id"#)
-                .unwrap();
+                .exec(r#"SELECT id FROM "kv" ORDER BY id"#);
             let id = |row: &crate::storage::query::unified::UnifiedRecord| match row.get("id") {
                 Some(Value::Integer(id)) => *id as u64,
                 other => panic!("{other:?}"),
@@ -25219,9 +25202,8 @@ mod tests {
     #[test]
     fn displaced_mirror_fence_does_not_block_document_projections() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query(r#"CREATE DOCUMENT "kv""#).unwrap();
-        rt.execute_query(r#"INSERT INTO "kv" DOCUMENT VALUES ({"pet":1,"anexo":"Luna"})"#)
-            .unwrap();
+        rt.exec(r#"CREATE DOCUMENT "kv""#);
+        rt.exec(r#"INSERT INTO "kv" DOCUMENT VALUES ({"pet":1,"anexo":"Luna"})"#);
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
         assert!(peer.runtime.set(rt).is_ok());
         peer.shard_columns
@@ -25445,14 +25427,7 @@ mod tests {
                 .fenced
         );
         let rt = peer.runtime_ref().unwrap();
-        assert_eq!(
-            rt.execute_query(r#"SELECT id FROM "kv""#)
-                .unwrap()
-                .result
-                .records
-                .len(),
-            34
-        );
+        assert_eq!(rt.exec(r#"SELECT id FROM "kv""#).result.records.len(), 34);
         for id in 1..=34 {
             assert!(rt.db().store().get("kv", EntityId::new(id)).is_some());
         }
@@ -25476,16 +25451,13 @@ mod tests {
     #[test]
     fn mirror_upsert_ships_the_live_successor_of_the_public_cdc_id() {
         let db = RedDBRuntime::in_memory().unwrap();
-        db.execute_query("CREATE TABLE events (id BIGINT PRIMARY KEY, payload TEXT)")
-            .unwrap();
-        db.execute_query("INSERT INTO events (id, payload) VALUES (7, 'initial')")
-            .unwrap();
+        db.exec("CREATE TABLE events (id BIGINT PRIMARY KEY, payload TEXT)");
+        db.exec("INSERT INTO events (id, payload) VALUES (7, 'initial')");
         let cursor = db.cdc_current_lsn();
-        db.execute_query(
+        db.exec(
             "INSERT INTO events (id, payload) VALUES (7, 'updated') \
              ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload",
-        )
-        .unwrap();
+        );
         let event = db
             .cdc_poll(cursor, 16)
             .into_iter()
@@ -25527,15 +25499,14 @@ mod tests {
             .checkpoint_compression
             .set(Box::new(move |name| coord.third_replica_rows(name)))
             .is_ok());
-        db.execute_query(r#"CREATE KV "kv""#).unwrap();
+        db.exec(r#"CREATE KV "kv""#);
         let payload = "sensor-reading:".repeat(80);
         for upper in [false, true] {
             let key = (0..1000)
                 .map(|n| format!("item{n}"))
                 .find(|key| (hash_shard_key_to_slot(key.as_bytes()).value() >= 8192) == upper)
                 .unwrap();
-            db.execute_query(&format!(r#"KV PUT "kv".{key} = '{payload}'"#))
-                .unwrap();
+            db.exec(&format!(r#"KV PUT "kv".{key} = '{payload}'"#));
         }
         db.checkpoint().unwrap();
         let tree = store.get_or_create_btree("kv").unwrap();
@@ -25980,23 +25951,17 @@ mod tests {
             time_bucket_ns: None,
         });
 
-        runtime
-            .execute_query("CREATE TABLE metrics (host TEXT, ts BIGINT, cpu DOUBLE, mem DOUBLE)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE metrics (host TEXT, ts BIGINT, cpu DOUBLE, mem DOUBLE)");
         for i in 0..120i64 {
             let host = format!("srv-{:02}", i % 12);
             let ts = 1_000 + (i / 12) * 100;
             let cpu = 10.0 + (i % 7) as f64 * 5.0;
             let mem = 50.0 + (i % 5) as f64 * 2.0;
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO metrics (host, ts, cpu, mem) VALUES ('{host}', {ts}, {cpu}, {mem})"
-                ))
-                .expect("insert");
+            runtime.exec(&format!(
+                "INSERT INTO metrics (host, ts, cpu, mem) VALUES ('{host}', {ts}, {cpu}, {mem})"
+            ));
         }
-        runtime
-            .execute_query("DELETE FROM metrics WHERE ts = 1300")
-            .expect("delete mvcc rows");
+        runtime.exec("DELETE FROM metrics WHERE ts = 1300");
         let sql_win = "SELECT COUNT(*) AS cnt, AVG(cpu) AS avg_cpu, MIN(cpu) AS min_cpu, MAX(cpu) AS max_cpu, SUM(mem) AS sum_mem FROM metrics WHERE ts >= 1200 AND ts < 1600";
         let QueryExpr::Table(tq_win) = parse_multi(sql_win).unwrap() else {
             panic!("expected TableQuery");
@@ -26241,10 +26206,8 @@ mod tests {
         let opts = crate::api::RedDBOptions::persistent(&path)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         let rt = RedDBRuntime::with_options(opts).expect("open mirror runtime");
-        rt.execute_query("CREATE TABLE m_a (id INT PRIMARY KEY, v TEXT)")
-            .expect("create m_a");
-        rt.execute_query("CREATE TABLE m_b (id INT PRIMARY KEY, v TEXT)")
-            .expect("create m_b");
+        rt.exec("CREATE TABLE m_a (id INT PRIMARY KEY, v TEXT)");
+        rt.exec("CREATE TABLE m_b (id INT PRIMARY KEY, v TEXT)");
 
         let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
             "n2",
@@ -26478,8 +26441,7 @@ mod tests {
         let opts = crate::api::RedDBOptions::persistent(dir.path().join("fast_cluster.rdb"))
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         let rt = RedDBRuntime::with_options(opts).expect("runtime");
-        rt.execute_query("CREATE TABLE fp_cluster (id BIGINT PRIMARY KEY, val TEXT NOT NULL)")
-            .expect("create table");
+        rt.exec("CREATE TABLE fp_cluster (id BIGINT PRIMARY KEY, val TEXT NOT NULL)");
         let insert_sql = "INSERT INTO fp_cluster (id, val) VALUES ($1, $2)";
         let (stmt, expr) = classify_cluster_query_with_expr(
             &rt,
@@ -26712,10 +26674,8 @@ mod tests {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         let rt = RedDBRuntime::with_options(opts).expect("open mirror runtime");
         if create_tables {
-            rt.execute_query("CREATE TABLE m_a (id INT PRIMARY KEY, v TEXT)")
-                .expect("create m_a");
-            rt.execute_query("CREATE TABLE m_b (id INT PRIMARY KEY, v TEXT)")
-                .expect("create m_b");
+            rt.exec("CREATE TABLE m_a (id INT PRIMARY KEY, v TEXT)");
+            rt.exec("CREATE TABLE m_b (id INT PRIMARY KEY, v TEXT)");
         }
         let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
             "n2",
@@ -27053,11 +27013,7 @@ mod tests {
                 )
                 .expect("oracle: retry + duplicate");
         }
-        let rows = rt
-            .execute_query("SELECT id, v FROM m_a ORDER BY id")
-            .expect("select m_a")
-            .result
-            .records;
+        let rows = rt.exec("SELECT id, v FROM m_a ORDER BY id").result.records;
         assert_eq!(rows.len(), 2, "duplicate frames must never double-apply");
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(1001)));
         assert_eq!(rows[1].get("id"), Some(&Value::Integer(1002)));
@@ -27115,11 +27071,7 @@ mod tests {
         drop(coord);
         drop(rt);
         let (rt2, coord2) = build_b32_mirror_fixture(&path, false);
-        let persisted_rows = rt2
-            .execute_query("SELECT id, v FROM m_a ORDER BY id")
-            .expect("select after reopen")
-            .result
-            .records;
+        let persisted_rows = rt2.exec("SELECT id, v FROM m_a ORDER BY id").result.records;
         assert_eq!(
             persisted_rows.len(),
             3,
@@ -27141,11 +27093,7 @@ mod tests {
         }]);
         assert!(retry_all[0].accepted);
         assert_eq!(retry_all[0].range_applied_lsn, 3);
-        let after_retry = rt2
-            .execute_query("SELECT id, v FROM m_a ORDER BY id")
-            .expect("select after idempotent retry")
-            .result
-            .records;
+        let after_retry = rt2.exec("SELECT id, v FROM m_a ORDER BY id").result.records;
         assert_eq!(
             after_retry.len(),
             3,
@@ -27395,7 +27343,7 @@ mod tests {
             );
             let listed = {
                 let _guard = LocalExecGuard::enter();
-                rt.execute_query("KV LIST counters").expect("kv list")
+                rt.exec("KV LIST counters")
             };
             assert_eq!(
                 listed.result.records.len(),
@@ -27845,10 +27793,8 @@ mod tests {
         let path = dir.path().join("b66-local-direct.rdb");
         let opts = crate::api::RedDBOptions::persistent(&path);
         let rt = RedDBRuntime::with_options(opts).expect("open runtime");
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query("CREATE TABLE b66_hot (id INT PRIMARY KEY, v INT)")
-            .expect("create table");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec("CREATE TABLE b66_hot (id INT PRIMARY KEY, v INT)");
 
         let handle = tokio::runtime::Runtime::new().expect("tokio rt");
         let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
@@ -27999,8 +27945,7 @@ mod tests {
         let path = dir.path().join("b66-fence.rdb");
         let opts = crate::api::RedDBOptions::persistent(&path);
         let rt = RedDBRuntime::with_options(opts).expect("open runtime");
-        rt.execute_query("CREATE TABLE b66_fence (id INT PRIMARY KEY, v INT)")
-            .expect("create table");
+        rt.exec("CREATE TABLE b66_fence (id INT PRIMARY KEY, v INT)");
 
         let handle = tokio::runtime::Runtime::new().expect("tokio rt");
         let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
@@ -28052,8 +27997,7 @@ mod tests {
         });
         {
             let _guard = LocalExecGuard::enter();
-            rt.execute_query("INSERT INTO b66_fence (id, v) VALUES (1, 101)")
-                .expect("seed row");
+            rt.exec("INSERT INTO b66_fence (id, v) VALUES (1, 101)");
         }
         let baseline = coord
             .intercept_query("SELECT v FROM b66_fence WHERE id = 1", &[], None, 0, true)
@@ -28159,9 +28103,7 @@ mod tests {
         let servers = cluster.servers;
         {
             let _guard = LocalExecGuard::enter();
-            runtimes[0]
-                .execute_query("INSERT INTO b66_fwd (id, v) VALUES (1, 42)")
-                .expect("seed owner");
+            runtimes[0].exec("INSERT INTO b66_fwd (id, v) VALUES (1, 42)");
         }
         let warm_coord = Arc::clone(&coords[1]);
         let warm = tokio::task::spawn_blocking(move || {
@@ -28558,8 +28500,7 @@ mod tests {
 
         let seed_table = |rt: &RedDBRuntime| {
             let _guard = LocalExecGuard::enter();
-            rt.execute_query("CREATE TABLE orders (id INT PRIMARY KEY, tenant_id INT, amount INT)")
-                .expect("create orders");
+            rt.exec("CREATE TABLE orders (id INT PRIMARY KEY, tenant_id INT, amount INT)");
             for &(id, tenant_id, amount) in &seed_rows {
                 let sql = match amount {
                     Some(v) => format!(
@@ -28569,7 +28510,7 @@ mod tests {
                         "INSERT INTO orders (id, tenant_id, amount) VALUES ({id}, {tenant_id}, NULL)"
                     ),
                 };
-                rt.execute_query(&sql).expect("seed row");
+                rt.exec(&sql);
             }
         };
         let standalone = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
@@ -29342,10 +29283,7 @@ mod tests {
         let mut node_rows: Vec<Vec<(i64, String)>> = Vec::new();
         for (i, rt) in runtimes.iter().enumerate() {
             let _g = LocalExecGuard::enter();
-            let res = rt
-                .execute_query("SELECT id, body FROM b63_items ORDER BY id")
-                .expect("local read on replica")
-                .result;
+            let res = rt.exec("SELECT id, body FROM b63_items ORDER BY id").result;
             assert_eq!(
                 res.records.len(),
                 expected_total,
@@ -29442,8 +29380,7 @@ mod tests {
         );
         let _g = LocalExecGuard::enter();
         let surv_count = runtimes[survivor_idx]
-            .execute_query("SELECT COUNT(*) AS c FROM b63_items WHERE id >= 10000")
-            .expect("survivor query")
+            .exec("SELECT COUNT(*) AS c FROM b63_items WHERE id >= 10000")
             .result
             .records[0]
             .get("c")
@@ -29694,14 +29631,10 @@ mod tests {
 
         let seed_tables = |rt: &RedDBRuntime| {
             let _guard = LocalExecGuard::enter();
-            rt.execute_query(
+            rt.exec(
                 "CREATE TABLE orders_by_tenant (id INT PRIMARY KEY, tenant_id INT, amount INT)",
-            )
-            .expect("create orders_by_tenant");
-            rt.execute_query(
-                "CREATE TABLE orders_by_id (id INT PRIMARY KEY, tenant_id INT, amount INT)",
-            )
-            .expect("create orders_by_id");
+            );
+            rt.exec("CREATE TABLE orders_by_id (id INT PRIMARY KEY, tenant_id INT, amount INT)");
 
             let insert_chunks = |table: &str, rows: &[(i64, Option<i64>, Option<i64>)]| {
                 for chunk in rows.chunks(50) {
@@ -29717,11 +29650,10 @@ mod tests {
                             format!("({id}, {ts}, {as_})")
                         })
                         .collect();
-                    rt.execute_query(&format!(
+                    rt.exec(&format!(
                         "INSERT INTO {table} (id, tenant_id, amount) VALUES {}",
                         vals.join(", ")
-                    ))
-                    .expect("bulk seed");
+                    ));
                 }
             };
             insert_chunks("orders_by_tenant", &by_tenant_rows);
@@ -29819,9 +29751,7 @@ mod tests {
             "SQL-standard ORDER BY total DESC must place NULL-sum group first"
         );
         let b70_nonnull_sql = "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt, AVG(amount) AS avg_amt, MIN(amount) AS min_amt, MAX(amount) AS max_amt FROM orders_by_tenant WHERE amount IS NOT NULL GROUP BY tenant_id ORDER BY total DESC, tenant_id ASC LIMIT 10 OFFSET 3";
-        let st_nonnull = standalone
-            .execute_query(b70_nonnull_sql)
-            .expect("standalone b70 non-null");
+        let st_nonnull = standalone.exec(b70_nonnull_sql);
         let c3_nonnull = run_coord(Arc::clone(&coords3[0]), b70_nonnull_sql, false)
             .await
             .unwrap()
@@ -29854,7 +29784,7 @@ mod tests {
         }
         let neg_sql = "SELECT tenant_id, SUM(amount) AS total FROM orders_by_id WHERE tenant_id >= 777 GROUP BY tenant_id ORDER BY total DESC LIMIT 1";
         let before_neg = agg_prune_totals(&coords3);
-        let st_neg = standalone.execute_query(neg_sql).expect("standalone neg");
+        let st_neg = standalone.exec(neg_sql);
         let c3_neg = run_coord(Arc::clone(&coords3[0]), neg_sql, false)
             .await
             .unwrap()
@@ -29942,7 +29872,7 @@ mod tests {
                 "B-70b pruned vs unpruned parity mismatch for `{b70b_sql}`"
             );
             if check_standalone {
-                let st_c = standalone.execute_query(b70b_sql).expect("standalone b70b");
+                let st_c = standalone.exec(b70b_sql);
                 assert_eq!(
                     extract_rows(&c3_c),
                     extract_rows(&st_c),
@@ -29976,7 +29906,7 @@ mod tests {
             "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt FROM orders_by_tenant WHERE tenant_id = 999 GROUP BY tenant_id ORDER BY total DESC LIMIT 5",
             "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt FROM orders_by_id WHERE tenant_id = 500 GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
         ] {
-            let st_e = standalone.execute_query(edge_sql).expect("standalone edge");
+            let st_e = standalone.exec(edge_sql);
             let c3_e = run_coord(Arc::clone(&coords3[0]), edge_sql, false)
                 .await
                 .unwrap()
@@ -30037,15 +29967,13 @@ mod tests {
         let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
         let seed_table = |rt: &RedDBRuntime| {
             let _guard = LocalExecGuard::enter();
-            rt.execute_query("CREATE TABLE orders (id INT PRIMARY KEY, tenant_id INT, amount INT)")
-                .expect("create orders");
-            rt.execute_query(
+            rt.exec("CREATE TABLE orders (id INT PRIMARY KEY, tenant_id INT, amount INT)");
+            rt.exec(
                 "INSERT INTO orders (id, tenant_id, amount) VALUES \
                  (1, 1, 10), (2, 1, 20), (3, 1, NULL), \
                  (4, 2, 30), (5, 2, 40), (6, 2, NULL), \
                  (7, 3, 50), (8, 3, 60), (9, 3, 70)",
-            )
-            .expect("seed orders");
+            );
         };
         let standalone = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
             dir.path().join("standalone.rdb"),
@@ -30745,8 +30673,7 @@ mod tests {
                     .iter()
                     .map(|rt| {
                         let _guard = LocalExecGuard::enter();
-                        rt.execute_query("SHOW INDEXES ON bench_docs")
-                            .expect("show indexes")
+                        rt.exec("SHOW INDEXES ON bench_docs")
                             .result
                             .records
                             .len()
@@ -30830,9 +30757,7 @@ mod tests {
         for (i, path) in db_paths.iter().enumerate() {
             let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
                 .expect("reopen b81a standalone");
-            let idx_res = rt
-                .execute_query("SHOW INDEXES ON bench_docs")
-                .expect("reopen show indexes");
+            let idx_res = rt.exec("SHOW INDEXES ON bench_docs");
             let names: Vec<String> = idx_res
                 .result
                 .records
@@ -30843,9 +30768,7 @@ mod tests {
                 names.iter().any(|n| n.contains("lookup_doc_persist")),
                 "node-{i} lost lookup_doc_persist across clean reopen: {names:?}"
             );
-            let sel = rt
-                .execute_query("SELECT doc_id, score FROM bench_docs WHERE doc_id = 202")
-                .expect("reopen indexed lookup");
+            let sel = rt.exec("SELECT doc_id, score FROM bench_docs WHERE doc_id = 202");
             assert_eq!(sel.result.records.len(), 1);
             assert_eq!(
                 sel.result.records[0].get("score").unwrap().display_string(),
@@ -30858,14 +30781,10 @@ mod tests {
     #[test]
     fn b81b_indexed_doc_scatter_uses_hash_index_without_exposing_body() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .unwrap();
-        rt.execute_query("CREATE COLLECTION bench_docs KIND document")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_doc_id ON bench_docs (doc_id) USING HASH")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_score ON bench_docs (score) USING BTREE")
-            .unwrap();
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec("CREATE COLLECTION bench_docs KIND document");
+        rt.exec("CREATE INDEX idx_doc_id ON bench_docs (doc_id) USING HASH");
+        rt.exec("CREATE INDEX idx_score ON bench_docs (score) USING BTREE");
 
         let mut owned_doc_id: Option<i64> = None;
         let mut mirrored_doc_id: Option<i64> = None;
@@ -30885,10 +30804,9 @@ mod tests {
                 owned_in_score_band += 1;
             }
             let region = if i % 2 == 0 { "us-east" } else { "eu-west" };
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 r#"INSERT INTO bench_docs DOCUMENT VALUES ({{"id":"{id}","doc_id":{i},"region":"{region}","score":{score}}})"#
-            ))
-            .unwrap();
+            ));
         }
         let owned_doc_id = owned_doc_id.expect("at least one owned doc");
         let mirrored_doc_id = mirrored_doc_id.expect("at least one mirrored doc");
@@ -30898,10 +30816,9 @@ mod tests {
             .find(|id| hash_shard_key_to_slot(format!("\"{id}\"").as_bytes()).value() < 8192)
             .expect("owned expired id");
         let expired_doc_id = 9999i64;
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             r#"INSERT INTO bench_docs DOCUMENT VALUES ({{"id":"{expired_id}","doc_id":{expired_doc_id},"region":"us-east","score":7777}}) WITH EXPIRES AT 1"#
-        ))
-        .unwrap();
+        ));
 
         let (coord, _lower, _upper) = two_mirrored_ranges(rt.clone());
         assert!(coord.runtime.set(rt).is_ok());
@@ -31245,35 +31162,27 @@ mod tests {
         for (i, path) in db_paths.iter().enumerate() {
             let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
                 .expect("reopen b81b standalone");
-            let d7 = rt
-                .execute_query("SELECT doc_id, region, score FROM dist_docs WHERE doc_id = 7")
-                .expect("reopen dist 7");
+            let d7 = rt.exec("SELECT doc_id, region, score FROM dist_docs WHERE doc_id = 7");
             assert_eq!(d7.result.records.len(), 1, "node-{i} dist_docs 7");
             assert_eq!(d7.result.columns, vec!["doc_id", "region", "score"]);
             assert_eq!(
                 d7.result.records[0].get("score").unwrap().display_string(),
                 "9999"
             );
-            let d15 = rt
-                .execute_query("SELECT doc_id, region, score FROM dist_docs WHERE doc_id = 15")
-                .expect("reopen dist 15");
+            let d15 = rt.exec("SELECT doc_id, region, score FROM dist_docs WHERE doc_id = 15");
             assert!(
                 d15.result.records.is_empty(),
                 "node-{i} dist_docs 15 deleted"
             );
 
-            let b12 = rt
-                .execute_query("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = 12")
-                .expect("reopen bench 12");
+            let b12 = rt.exec("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = 12");
             assert_eq!(b12.result.records.len(), 1, "node-{i} bench_docs 12");
             assert_eq!(b12.result.columns, vec!["doc_id", "region", "score"]);
             assert_eq!(
                 b12.result.records[0].get("score").unwrap().display_string(),
                 "8888"
             );
-            let b24 = rt
-                .execute_query("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = 24")
-                .expect("reopen bench 24");
+            let b24 = rt.exec("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = 24");
             assert!(
                 b24.result.records.is_empty(),
                 "node-{i} bench_docs 24 deleted"
@@ -31440,8 +31349,7 @@ mod tests {
             let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
                 .expect("reopen b85 standalone");
             let mut kv_pairs: Vec<String> = rt
-                .execute_query("KV LIST bench_kv")
-                .expect("reopen kv list")
+                .exec("KV LIST bench_kv")
                 .result
                 .records
                 .iter()
@@ -31457,8 +31365,7 @@ mod tests {
             assert_eq!(kv_pairs, expected_kv, "node-{i} KV diverged after reopen");
 
             let mut order_rows: Vec<String> = rt
-                .execute_query("SELECT id, score FROM orders")
-                .expect("reopen orders")
+                .exec("SELECT id, score FROM orders")
                 .result
                 .records
                 .iter()
@@ -31477,9 +31384,7 @@ mod tests {
                 "node-{i} orders diverged"
             );
 
-            let doc_rows = rt
-                .execute_query("SELECT doc_id, score FROM bench_docs")
-                .expect("reopen docs");
+            let doc_rows = rt.exec("SELECT doc_id, score FROM bench_docs");
             assert_eq!(doc_rows.result.records.len(), 1, "node-{i} bench_docs len");
             assert_eq!(
                 doc_rows.result.records[0]
@@ -31490,9 +31395,7 @@ mod tests {
             );
 
             for qname in ["events_fanout", "events_work"] {
-                let len_res = rt
-                    .execute_query(&format!("QUEUE LEN {qname}"))
-                    .expect("reopen queue len");
+                let len_res = rt.exec(&format!("QUEUE LEN {qname}"));
                 assert_eq!(
                     len_res.result.records[0]
                         .get("len")
@@ -31782,10 +31685,9 @@ mod tests {
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
         let read_payloads =
             |rt: &RedDBRuntime, qname: &str, grp: &str, consumer: &str| -> Vec<String> {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "QUEUE READ {qname} GROUP {grp} CONSUMER {consumer} COUNT 4"
                 ))
-                .expect("cold queue read")
                 .result
                 .records
                 .iter()
@@ -31875,13 +31777,10 @@ mod tests {
             dir.path().join("b75a_node.rdb"),
         ))
         .expect("open persistent runtime");
-        rt.execute_query("CREATE KV bench_kv").expect("create kv");
-        rt.execute_query("KV PUT bench_kv.keep_0 = 'v1'")
-            .expect("put keep_0");
-        rt.execute_query("KV PUT bench_kv.keep_4 = 'v2'")
-            .expect("put keep_4");
-        rt.execute_query("KV PUT bench_kv.keep_6 = 'v0'")
-            .expect("put keep_6");
+        rt.exec("CREATE KV bench_kv");
+        rt.exec("KV PUT bench_kv.keep_0 = 'v1'");
+        rt.exec("KV PUT bench_kv.keep_4 = 'v2'");
+        rt.exec("KV PUT bench_kv.keep_6 = 'v0'");
 
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
         let mut cfg = peer.config.clone();
@@ -31976,9 +31875,8 @@ mod tests {
     #[test]
     fn b75b_forward_query_rejects_unchecked_stale_future_missing_and_aba_cuts() {
         let rt = RedDBRuntime::in_memory().expect("in-memory rt");
-        rt.execute_query("CREATE KV bench_kv").expect("create kv");
-        rt.execute_query("KV PUT bench_kv.keep_0 = 'v1'")
-            .expect("put keep_0");
+        rt.exec("CREATE KV bench_kv");
+        rt.exec("KV PUT bench_kv.keep_0 = 'v1'");
 
         let (peer, _, _) = two_mirrored_ranges(rt.clone());
         let mut cfg = peer.config.clone();
@@ -32260,9 +32158,7 @@ mod tests {
             let reopened = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
                 .expect("reopen standalone");
             for (key, val, _, _) in cases {
-                let get_res = reopened
-                    .execute_query(&format!("GET CONFIG items {key}"))
-                    .expect("cold config get");
+                let get_res = reopened.exec(&format!("GET CONFIG items {key}"));
                 let live_val = get_res
                     .result
                     .records
@@ -32273,9 +32169,7 @@ mod tests {
                     live_val.is_none(),
                     "cold reopened node-{i} resurrected deleted config key `{key}` as {live_val:?}"
                 );
-                let hist = reopened
-                    .execute_query(&format!("HISTORY CONFIG items {key}"))
-                    .expect("cold config history");
+                let hist = reopened.exec(&format!("HISTORY CONFIG items {key}"));
                 assert_eq!(
                     hist.result.records.len(),
                     2,
@@ -32328,15 +32222,9 @@ mod tests {
                 .map(|i| dir.path().join(format!("b81c_p{paged}_n{i}.rdb")))
                 .collect();
             let standalone = RedDBRuntime::in_memory().expect("standalone");
-            standalone
-                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
-            standalone
-                .execute_query("CREATE COLLECTION docs KIND document")
-                .expect("standalone coll");
-            standalone
-                .execute_query("CREATE COLLECTION empty_docs KIND document")
-                .expect("standalone empty coll");
+            standalone.exec("SET CONFIG runtime.result_cache.enabled = false");
+            standalone.exec("CREATE COLLECTION docs KIND document");
+            standalone.exec("CREATE COLLECTION empty_docs KIND document");
 
             let cluster_rt = test_cluster_rt(6);
             cluster_rt.block_on(async {
@@ -32386,7 +32274,7 @@ mod tests {
                             )
                         };
                         exec((i as usize) % 3, &sql);
-                        st_bg.execute_query(&sql).expect("st insert");
+                        st_bg.exec(&sql);
                         total_docs += 1;
                     }
                     for j in 0..2i64 {
@@ -32395,7 +32283,7 @@ mod tests {
                             r#"INSERT INTO docs DOCUMENT VALUES ({{"id": {id}, "category": "big_int", "score": 9007199254740993, "tier": 9}})"#
                         );
                         exec((j as usize) % 3, &sql);
-                        st_bg.execute_query(&sql).expect("st big_int");
+                        st_bg.exec(&sql);
                         total_docs += 1;
                     }
                     for sql in [
@@ -32404,7 +32292,7 @@ mod tests {
                         r#"INSERT INTO docs DOCUMENT VALUES ({"id": "null_score_1", "category": "alpha", "score": null, "tier": 1})"#,
                     ] {
                         exec(0, sql);
-                        st_bg.execute_query(sql).expect("st null");
+                        st_bg.exec(sql);
                         total_docs += 1;
                     }
                     if paged {
@@ -32423,7 +32311,7 @@ mod tests {
                     ];
 
                     for sql in direct_queries {
-                        let st_res = st_bg.execute_query(sql).expect("standalone query");
+                        let st_res = st_bg.exec(sql);
                         for ingress in 0..3 {
                             let before = direct_legs();
                             let c_res = exec(ingress, sql);
@@ -32461,7 +32349,7 @@ mod tests {
                         Some(&Value::Integer(total_docs))
                     );
                     let fallback_sql = "SELECT category, COUNT(*) AS cnt, SUM(score) AS s FROM docs WHERE category = 'alpha' OR category = 'beta' GROUP BY category ORDER BY category ASC";
-                    let st_fb = st_bg.execute_query(fallback_sql).expect("st fallback");
+                    let st_fb = st_bg.exec(fallback_sql);
                     let before_fb = direct_legs();
                     let c_fb = exec(0, fallback_sql);
                     let after_fb = direct_legs();
@@ -32509,15 +32397,9 @@ mod tests {
                 .map(|i| dir.path().join(format!("b81c_anon_p{paged}_n{i}.rdb")))
                 .collect();
             let standalone = RedDBRuntime::in_memory().expect("standalone");
-            standalone
-                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
-            standalone
-                .execute_query("CREATE COLLECTION anon_docs KIND document")
-                .expect("standalone anon");
-            standalone
-                .execute_query("CREATE COLLECTION mvcc_docs KIND document")
-                .expect("standalone mvcc");
+            standalone.exec("SET CONFIG runtime.result_cache.enabled = false");
+            standalone.exec("CREATE COLLECTION anon_docs KIND document");
+            standalone.exec("CREATE COLLECTION mvcc_docs KIND document");
 
             let cluster_rt = test_cluster_rt(6);
             cluster_rt.block_on(async {
@@ -32557,7 +32439,7 @@ mod tests {
                             r#"INSERT INTO anon_docs DOCUMENT VALUES ({{"category": "{cat}", "score": {score}}})"#
                         );
                         exec((i as usize) % 3, &sql);
-                        st_bg.execute_query(&sql).expect("st anon");
+                        st_bg.exec(&sql);
                     }
                     if paged {
                         for rt in &rts_bg {
@@ -32597,7 +32479,7 @@ mod tests {
                         vec![0, 0, 60],
                         "paged={paged} anonymous docs must route to ONE single owner [0, 0, 60], never inventing RID"
                     );
-                    let st_anon = st_bg.execute_query(anon_sql).expect("st anon query");
+                    let st_anon = st_bg.exec(anon_sql);
                     for ingress in 0..3 {
                         let before = direct_legs();
                         let res = exec(ingress, anon_sql);
@@ -32611,7 +32493,7 @@ mod tests {
                             r#"INSERT INTO mvcc_docs DOCUMENT VALUES ({{"id": {i}, "doc_id": {i}, "category": "{cat}", "score": {score}}})"#
                         );
                         exec((i as usize) % 3, &sql);
-                        st_bg.execute_query(&sql).expect("st mvcc insert");
+                        st_bg.exec(&sql);
                     }
                     if paged {
                         for rt in &rts_bg {
@@ -32628,10 +32510,10 @@ mod tests {
                         ("DELETE FROM mvcc_docs WHERE doc_id = 18", 0usize),
                     ] {
                         exec(ingress, sql);
-                        st_bg.execute_query(sql).expect("st mvcc mut");
+                        st_bg.exec(sql);
                     }
                     let mvcc_sql = "SELECT category, COUNT(*) AS cnt, SUM(score) AS sum_s, MIN(score) AS lo, MAX(score) AS hi FROM mvcc_docs GROUP BY category ORDER BY category ASC";
-                    let st_mvcc = st_bg.execute_query(mvcc_sql).expect("st mvcc query");
+                    let st_mvcc = st_bg.exec(mvcc_sql);
                     for ingress in 0..3 {
                         let before = direct_legs();
                         let res = exec(ingress, mvcc_sql);
@@ -32761,20 +32643,17 @@ mod tests {
         assert_eq!(m0.queries_total, 0);
         assert_eq!(m0.legs_total, 0);
         assert_eq!(m0.false_negatives_total, 0);
-        rt.execute_query("SET CONFIG runtime.cluster_bloom_shadow.enabled = true")
-            .expect("enable via bool");
+        rt.exec("SET CONFIG runtime.cluster_bloom_shadow.enabled = true");
         assert_eq!(
             coord.cluster_bloom_shadow_mode(),
             ClusterBloomShadowMode::Shadow
         );
-        rt.execute_query("SET CONFIG runtime.cluster_bloom_shadow.enabled = 'off'")
-            .expect("disable via off");
+        rt.exec("SET CONFIG runtime.cluster_bloom_shadow.enabled = 'off'");
         assert_eq!(
             coord.cluster_bloom_shadow_mode(),
             ClusterBloomShadowMode::Off
         );
-        rt.execute_query("SET CONFIG runtime.cluster_bloom_shadow.enabled = 'shadow'")
-            .expect("enable via shadow");
+        rt.exec("SET CONFIG runtime.cluster_bloom_shadow.enabled = 'shadow'");
         assert_eq!(
             coord.cluster_bloom_shadow_mode(),
             ClusterBloomShadowMode::Shadow
@@ -32818,8 +32697,7 @@ mod tests {
             cluster.establish_collection("items", "id", Some(create_sql), 3, 3, true);
             for rt in &cluster.rts {
                 let _guard = LocalExecGuard::enter();
-                rt.execute_query("CREATE INDEX idx_items_tag ON items (tag) USING HASH")
-                    .expect("create index");
+                rt.exec("CREATE INDEX idx_items_tag ON items (tag) USING HASH");
             }
             let coll_id = CollectionId::new("items").unwrap();
 
@@ -33047,8 +32925,7 @@ mod tests {
                               addr: &str,
                               url: &str| {
                 let rt = open_rt_retry(db_path);
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable cache");
+                rt.exec("SET CONFIG runtime.result_cache.enabled = false");
                 let sup = SupervisorNode::new_data(
                     rt.clone(),
                     SupervisorConfig::from_failover_profile(
@@ -33108,8 +32985,8 @@ mod tests {
             let create_tbl_sql = "CREATE TABLE bench_tbl (id INT PRIMARY KEY, score INT)";
             for rt in rts.iter().flatten() {
                 let _guard = LocalExecGuard::enter();
-                rt.execute_query(create_doc_sql).expect("create doc");
-                rt.execute_query(create_tbl_sql).expect("create tbl");
+                rt.exec(create_doc_sql);
+                rt.exec(create_tbl_sql);
             }
             let build_6_ranges = |coll_name: &str| -> Vec<WireRangeOwnership> {
                 let coll_id = CollectionId::new(coll_name).unwrap();
@@ -33513,11 +33390,9 @@ mod tests {
         for (idx, path) in db_paths.iter().enumerate() {
             let standalone = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
                 .expect("standalone reopen");
-            let r_a = standalone
-                .execute_query(&format!(
-                    "SELECT score, tag FROM bench_docs WHERE doc_id = {upd_doc_a}"
-                ))
-                .expect("check upd_doc_a");
+            let r_a = standalone.exec(&format!(
+                "SELECT score, tag FROM bench_docs WHERE doc_id = {upd_doc_a}"
+            ));
             assert_eq!(
                 r_a.result.records.len(),
                 1,
@@ -33532,11 +33407,9 @@ mod tests {
                 Some(&Value::text("post_restart_a"))
             );
 
-            let r_b = standalone
-                .execute_query(&format!(
-                    "SELECT score, tag FROM bench_docs WHERE doc_id = {upd_doc_b}"
-                ))
-                .expect("check upd_doc_b");
+            let r_b = standalone.exec(&format!(
+                "SELECT score, tag FROM bench_docs WHERE doc_id = {upd_doc_b}"
+            ));
             assert_eq!(
                 r_b.result.records.len(),
                 1,
@@ -33551,38 +33424,30 @@ mod tests {
                 Some(&Value::text("post_restart_b"))
             );
 
-            let d_a = standalone
-                .execute_query(&format!(
-                    "SELECT doc_id FROM bench_docs WHERE doc_id = {del_doc_a}"
-                ))
-                .expect("check del_doc_a");
+            let d_a = standalone.exec(&format!(
+                "SELECT doc_id FROM bench_docs WHERE doc_id = {del_doc_a}"
+            ));
             assert!(
                 d_a.result.records.is_empty(),
                 "node {idx} resurrected deleted doc {del_doc_a}"
             );
-            let d_b = standalone
-                .execute_query(&format!(
-                    "SELECT doc_id FROM bench_docs WHERE doc_id = {del_doc_b}"
-                ))
-                .expect("check del_doc_b");
+            let d_b = standalone.exec(&format!(
+                "SELECT doc_id FROM bench_docs WHERE doc_id = {del_doc_b}"
+            ));
             assert!(
                 d_b.result.records.is_empty(),
                 "node {idx} resurrected deleted doc {del_doc_b}"
             );
 
-            let total_docs = standalone
-                .execute_query("SELECT COUNT(*) AS cnt FROM bench_docs")
-                .expect("count docs");
+            let total_docs = standalone.exec("SELECT COUNT(*) AS cnt FROM bench_docs");
             assert_eq!(
                 total_docs.result.records[0].get("cnt"),
                 Some(&Value::Integer(57)),
                 "node {idx} total doc count diverged (expected 60 - 3 deletes = 57)"
             );
-            let r_sec = standalone
-                .execute_query(&format!(
-                    "SELECT score, tag FROM bench_docs WHERE doc_id = {sec_upd_doc}"
-                ))
-                .expect("check sec_upd_doc");
+            let r_sec = standalone.exec(&format!(
+                "SELECT score, tag FROM bench_docs WHERE doc_id = {sec_upd_doc}"
+            ));
             assert_eq!(r_sec.result.records.len(), 1);
             assert_eq!(
                 r_sec.result.records[0]
@@ -33595,30 +33460,24 @@ mod tests {
                 r_sec.result.records[0].get("tag"),
                 Some(&Value::text("sec_post_restart"))
             );
-            let d_sec = standalone
-                .execute_query(&format!(
-                    "SELECT doc_id FROM bench_docs WHERE doc_id = {sec_del_doc}"
-                ))
-                .expect("check sec_del_doc");
+            let d_sec = standalone.exec(&format!(
+                "SELECT doc_id FROM bench_docs WHERE doc_id = {sec_del_doc}"
+            ));
             assert!(
                 d_sec.result.records.is_empty(),
                 "node {idx} resurrected secondary-key deleted doc {sec_del_doc}"
             );
 
-            let t_u = standalone
-                .execute_query(&format!(
-                    "SELECT score FROM bench_tbl WHERE id = {upd_tbl_id}"
-                ))
-                .expect("check upd_tbl");
+            let t_u = standalone.exec(&format!(
+                "SELECT score FROM bench_tbl WHERE id = {upd_tbl_id}"
+            ));
             assert_eq!(t_u.result.records.len(), 1);
             assert_eq!(
                 t_u.result.records[0].get("score"),
                 Some(&Value::Integer(8888)),
                 "node {idx} missed post-restart bench_tbl UPDATE"
             );
-            let t_d = standalone
-                .execute_query(&format!("SELECT id FROM bench_tbl WHERE id = {del_tbl_id}"))
-                .expect("check del_tbl");
+            let t_d = standalone.exec(&format!("SELECT id FROM bench_tbl WHERE id = {del_tbl_id}"));
             assert!(
                 t_d.result.records.is_empty(),
                 "node {idx} resurrected deleted bench_tbl row {del_tbl_id}"
@@ -33692,8 +33551,7 @@ mod tests {
                               addr: &str,
                               url: &str| {
                 let rt = open_rt_retry(db_path);
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable cache");
+                rt.exec("SET CONFIG runtime.result_cache.enabled = false");
                 let sup = SupervisorNode::new_data(
                     rt.clone(),
                     SupervisorConfig::from_failover_profile(
@@ -33752,7 +33610,7 @@ mod tests {
             let create_sql = "CREATE TABLE items (id INT PRIMARY KEY, val INT)";
             for rt in rts.iter().flatten() {
                 let _guard = LocalExecGuard::enter();
-                rt.execute_query(create_sql).expect("create items");
+                rt.exec(create_sql);
             }
             let coll_id = CollectionId::new("items").unwrap();
             let stride = PRODUCTION_HASH_SLOT_COUNT / 3;
@@ -33967,9 +33825,7 @@ mod tests {
         for (idx, path) in db_paths.iter().enumerate() {
             let standalone = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
                 .expect("standalone reopen");
-            let r = standalone
-                .execute_query(&format!("SELECT val FROM items WHERE id = {target_id}"))
-                .expect("select val");
+            let r = standalone.exec(&format!("SELECT val FROM items WHERE id = {target_id}"));
             assert_eq!(r.result.records.len(), 1);
             assert_eq!(
                 r.result.records[0].get("val"),
@@ -34046,8 +33902,7 @@ mod tests {
                               addr: &str,
                               url: &str| {
                 let rt = open_paged_rt_retry(db_path);
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable cache");
+                rt.exec("SET CONFIG runtime.result_cache.enabled = false");
                 let sup = SupervisorNode::new_data(
                     rt.clone(),
                     SupervisorConfig::from_failover_profile(
@@ -34107,8 +33962,8 @@ mod tests {
             let create_tbl_sql = "CREATE TABLE bench_tbl (id INT PRIMARY KEY, score INT)";
             for rt in rts.iter().flatten() {
                 let _guard = LocalExecGuard::enter();
-                rt.execute_query(create_doc_sql).expect("create doc");
-                rt.execute_query(create_tbl_sql).expect("create tbl");
+                rt.exec(create_doc_sql);
+                rt.exec(create_tbl_sql);
             }
             let build_6_ranges = |coll_name: &str| -> Vec<WireRangeOwnership> {
                 let coll_id = CollectionId::new(coll_name).unwrap();
@@ -34494,8 +34349,7 @@ mod tests {
                         panic!("reopen paged rt {}: {:?}", db_paths[i].display(), last_err)
                     })
                 };
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable cache");
+                rt.exec("SET CONFIG runtime.result_cache.enabled = false");
                 let sup = SupervisorNode::new_data(
                     rt.clone(),
                     SupervisorConfig::from_failover_profile(
@@ -35323,7 +35177,7 @@ mod tests {
             let create_sql = "CREATE TABLE b118b_items (id INT PRIMARY KEY, grp INT, amount INT)";
             for rt in &rts {
                 let _guard = LocalExecGuard::enter();
-                rt.execute_query(create_sql).expect("create table");
+                rt.exec(create_sql);
             }
             let coll_id = CollectionId::new("b118b_items").unwrap();
             let ranges: Vec<WireRangeOwnership> = (0..3)
@@ -35770,17 +35624,14 @@ mod tests {
             let create_sql = "CREATE TABLE b118b_secret_orders (id INT PRIMARY KEY, tenant_id TEXT, email TEXT MASKED WITH (FUNCTION = 'email()'), score INT)";
             for rt in &rts {
                 let _guard = LocalExecGuard::enter();
-                rt.execute_query(create_sql).expect("create protected table");
-                rt.execute_query(
+                rt.exec(create_sql);
+                rt.exec(
                     "CREATE POLICY tenant_only ON b118b_secret_orders FOR SELECT USING (tenant_id = CURRENT_TENANT())",
-                )
-                .expect("create rls select policy");
-                rt.execute_query(
+                );
+                rt.exec(
                     "CREATE POLICY allow_insert ON b118b_secret_orders FOR INSERT USING (true)",
-                )
-                .expect("create rls insert policy");
-                rt.execute_query("ALTER TABLE b118b_secret_orders ENABLE ROW LEVEL SECURITY")
-                    .expect("enable rls");
+                );
+                rt.exec("ALTER TABLE b118b_secret_orders ENABLE ROW LEVEL SECURITY");
             }
             let coll_id = CollectionId::new("b118b_secret_orders").unwrap();
             let ranges: Vec<WireRangeOwnership> = (0..3)
@@ -36110,7 +35961,7 @@ mod tests {
                     require_auth: true,
                     ..AuthConfig::default()
                 })));
-                unauth_rt.execute_query(create_sql).expect("create unauth table");
+                unauth_rt.exec(create_sql);
                 let unauth_sup = SupervisorNode::new_data(
                     unauth_rt.clone(),
                     SupervisorConfig::from_failover_profile(

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -209,26 +210,20 @@ fn http_patch_array_positional_path_rejected_with_clear_error() {
 #[test]
 fn sql_update_documents_set_creates_missing_top_level_body_field() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT issue552_sql_patch")
-        .expect("CREATE DOCUMENT");
-    rt.execute_query(
+    rt.exec("CREATE DOCUMENT issue552_sql_patch");
+    rt.exec(
         r#"INSERT INTO issue552_sql_patch DOCUMENT
            VALUES ({"event_type":"login","attempts":1})"#,
-    )
-    .expect("INSERT");
+    );
 
-    let updated = rt
-        .execute_query(
-            "UPDATE issue552_sql_patch SET status = 'reviewed' \
+    let updated = rt.exec(
+        "UPDATE issue552_sql_patch SET status = 'reviewed' \
              WHERE event_type = 'login' RETURNING event_type, attempts, status",
-        )
-        .expect("UPDATE SET should succeed");
+    );
     assert_eq!(updated.affected_rows, 1);
-    let selected = rt
-        .execute_query(
-            "SELECT event_type, attempts, status FROM issue552_sql_patch WHERE event_type = 'login'",
-        )
-        .expect("post-patch SELECT should succeed");
+    let selected = rt.exec(
+        "SELECT event_type, attempts, status FROM issue552_sql_patch WHERE event_type = 'login'",
+    );
     assert_eq!(selected.result.records.len(), 1);
     let record = &selected.result.records[0];
     let status_field = record

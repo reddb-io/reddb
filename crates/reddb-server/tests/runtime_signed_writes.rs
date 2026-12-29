@@ -1,12 +1,15 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use reddb_server::runtime::blockchain_kind::canonical_payload;
 use reddb_server::storage::signed_writes::{reverify_row, SIGNATURE_LEN, SIGNER_PUBKEY_LEN};
-use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime, RuntimeQueryResult};
+use reddb_server::{RedDBError, RedDBRuntime, RuntimeQueryResult};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -44,7 +47,7 @@ fn create_signed_collection(rt: &RedDBRuntime, name: &str, signers: &[&SigningKe
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("CREATE COLLECTION {name} KIND blockchain SIGNED_BY ({hex_list})");
-    rt.execute_query(&sql).expect("create signed collection");
+    rt.exec(&sql);
 }
 
 fn signed_insert_sql(
@@ -84,10 +87,9 @@ fn signed_collection_accepts_valid_signature() {
     let pk = pubkey_of(&sk);
     let payload = canonical_for(&[("name", "alice")]);
     let sig = sign_payload(&sk, &payload);
-    rt.execute_query(&signed_insert_sql("sc", "alice", &pk, &sig))
-        .expect("valid signed insert");
+    rt.exec(&signed_insert_sql("sc", "alice", &pk, &sig));
 
-    let res = rt.execute_query("SELECT * FROM sc").expect("select");
+    let res = rt.exec("SELECT * FROM sc");
     let row = record_with_name(&res, "alice");
     let stored_pk = match row.get("signer_pubkey") {
         Some(Value::Text(s)) => s.to_string(),
@@ -175,24 +177,19 @@ fn alter_collection_add_revoke_signer_round_trip_with_history() {
         err,
         RedDBError::InvalidOperation(ref m) if m.starts_with("SignedWriteError:UnknownSigner")
     ));
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "ALTER COLLECTION sc ADD SIGNER '{}'",
         hex_encode(&pk2)
-    ))
-    .expect("add signer");
-    rt.execute_query(&signed_insert_sql("sc", "from-sk2", &pk2, &sig2))
-        .expect("after ADD SIGNER, sk2 accepted");
-    rt.execute_query(&format!(
+    ));
+    rt.exec(&signed_insert_sql("sc", "from-sk2", &pk2, &sig2));
+    rt.exec(&format!(
         "ALTER COLLECTION sc REVOKE SIGNER '{}'",
         hex_encode(&pk2)
-    ))
-    .expect("revoke signer");
-    let res = rt
-        .execute_query(&format!(
-            "SELECT * FROM sc WHERE signer_pubkey = '{}'",
-            hex_encode(&pk2)
-        ))
-        .expect("query by pubkey");
+    ));
+    let res = rt.exec(&format!(
+        "SELECT * FROM sc WHERE signer_pubkey = '{}'",
+        hex_encode(&pk2)
+    ));
     assert_eq!(res.result.records.len(), 1, "past row remains readable");
     let stored_pk_hex = match res.result.records[0].get("signer_pubkey") {
         Some(Value::Text(s)) => s.to_string(),
@@ -224,13 +221,12 @@ fn alter_collection_add_revoke_signer_round_trip_with_history() {
     );
     let payload1 = canonical_for(&[("name", "from-sk1")]);
     let sig1 = sign_payload(&sk1, &payload1);
-    rt.execute_query(&signed_insert_sql(
+    rt.exec(&signed_insert_sql(
         "sc",
         "from-sk1",
         &pubkey_of(&sk1),
         &sig1,
-    ))
-    .expect("sk1 unaffected by sk2 revoke");
+    ));
 }
 
 #[test]
@@ -246,16 +242,12 @@ fn where_signer_pubkey_filter_returns_only_matching_rows() {
     let sig_a = sign_payload(&sk_a, &payload_a);
     let payload_b = canonical_for(&[("name", "from-b")]);
     let sig_b = sign_payload(&sk_b, &payload_b);
-    rt.execute_query(&signed_insert_sql("sc", "from-a", &pk_a, &sig_a))
-        .expect("insert a");
-    rt.execute_query(&signed_insert_sql("sc", "from-b", &pk_b, &sig_b))
-        .expect("insert b");
-    let res = rt
-        .execute_query(&format!(
-            "SELECT * FROM sc WHERE signer_pubkey = '{}'",
-            hex_encode(&pk_a)
-        ))
-        .expect("filter");
+    rt.exec(&signed_insert_sql("sc", "from-a", &pk_a, &sig_a));
+    rt.exec(&signed_insert_sql("sc", "from-b", &pk_b, &sig_b));
+    let res = rt.exec(&format!(
+        "SELECT * FROM sc WHERE signer_pubkey = '{}'",
+        hex_encode(&pk_a)
+    ));
     assert_eq!(res.result.records.len(), 1);
     assert_eq!(
         res.result.records[0].get("name"),
@@ -297,7 +289,7 @@ fn concurrent_inserts_from_two_distinct_signers_both_land() {
     h_a.join().expect("join a").expect("a accepted");
     h_b.join().expect("join b").expect("b accepted");
 
-    let res = rt.execute_query("SELECT * FROM sc").expect("select");
+    let res = rt.exec("SELECT * FROM sc");
     assert_eq!(res.result.records.len(), 3);
     let _ = record_with_name(&res, "alpha");
     let _ = record_with_name(&res, "bravo");
@@ -311,9 +303,8 @@ fn standalone_verifier_round_trips_canonical_payload() {
     let pk = pubkey_of(&sk);
     let payload = canonical_for(&[("name", "carol")]);
     let sig = sign_payload(&sk, &payload);
-    rt.execute_query(&signed_insert_sql("sc", "carol", &pk, &sig))
-        .expect("insert");
-    let res = rt.execute_query("SELECT * FROM sc").expect("select");
+    rt.exec(&signed_insert_sql("sc", "carol", &pk, &sig));
+    let res = rt.exec("SELECT * FROM sc");
     let row = record_with_name(&res, "carol");
     let stored_pk_hex = match row.get("signer_pubkey") {
         Some(Value::Text(s)) => s.to_string(),

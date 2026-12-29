@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 mod support;
 
@@ -207,25 +208,21 @@ fn primary_refresh_materialized_view_emits_refresh_cdc_event_impl() {
         RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary());
     let rt = RedDBRuntime::with_options(opts).expect("open primary");
 
-    rt.execute_query("CREATE TABLE orders_596 (id INT, total INT, status TEXT)")
-        .expect("CREATE TABLE");
-    rt.execute_query(
+    rt.exec("CREATE TABLE orders_596 (id INT, total INT, status TEXT)");
+    rt.exec(
         "INSERT INTO orders_596 (id, total, status) VALUES \
            (1, 100, 'paid'), \
            (2, 200, 'paid'), \
            (3, 300, 'pending')",
-    )
-    .expect("INSERT");
-    rt.execute_query(
+    );
+    rt.exec(
         "CREATE MATERIALIZED VIEW mv_596 AS \
          SELECT id, total FROM orders_596 WHERE status = 'paid'",
-    )
-    .expect("CREATE MATERIALIZED VIEW");
+    );
 
     let cdc_before = rt.cdc_current_lsn();
 
-    rt.execute_query("REFRESH MATERIALIZED VIEW mv_596")
-        .expect("REFRESH");
+    rt.exec("REFRESH MATERIALIZED VIEW mv_596");
     let events = rt.cdc_poll(cdc_before, 64);
     let refresh_events: Vec<_> = events
         .iter()

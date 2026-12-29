@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -101,14 +102,10 @@ async fn drive_grpc(port: u16) -> QueryResult {
 #[tokio::test]
 async fn cross_transport_select_envelope_matches() {
     let (_db, runtime) = support::persistent_runtime("cross-transport-envelope");
-    runtime
-        .execute_query(&format!("CREATE TABLE {TABLE} (id INTEGER, name TEXT)"))
-        .expect("create table");
-    runtime
-        .execute_query(&format!(
-            "INSERT INTO {TABLE} (id, name) VALUES (1, 'alice')"
-        ))
-        .expect("insert row");
+    runtime.exec(&format!("CREATE TABLE {TABLE} (id INTEGER, name TEXT)"));
+    runtime.exec(&format!(
+        "INSERT INTO {TABLE} (id, name) VALUES (1, 'alice')"
+    ));
     let http_runtime = runtime.clone();
     let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
     let http_addr = http_listener.local_addr().expect("http addr");

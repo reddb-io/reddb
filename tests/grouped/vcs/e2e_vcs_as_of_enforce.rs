@@ -1,14 +1,15 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb::application::{
     AsOfSpec, Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput,
     VcsUseCases,
 };
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
 }
 
 fn author() -> Author {
@@ -66,9 +67,7 @@ fn as_of_commit_resolves_to_commit_root_xid() {
 fn as_of_branch_sql_parses_and_executes() {
     let rt = rt();
     let _c1 = commit(&rt, 1, "c1");
-    let result = rt
-        .execute_query("SELECT * FROM red.vcs.commits AS OF BRANCH 'main'")
-        .expect("query executes");
+    let result = rt.exec("SELECT * FROM red.vcs.commits AS OF BRANCH 'main'");
     assert!(
         !result.result.records.is_empty(),
         "red.vcs.commits has rows"
@@ -80,7 +79,7 @@ fn as_of_commit_sql_parses_and_executes() {
     let rt = rt();
     let c1 = commit(&rt, 1, "c1");
     let sql = format!("SELECT * FROM red.vcs.commits AS OF COMMIT '{}'", c1);
-    let result = rt.execute_query(&sql).expect("query executes");
+    let result = rt.exec(&sql);
     assert!(!result.result.records.is_empty());
 }
 
@@ -102,24 +101,18 @@ fn as_of_unknown_commit_errors() {
 fn as_of_snapshot_does_not_error_on_valid_xid() {
     let rt = rt();
     let _c = commit(&rt, 1, "c1");
-    let _ = rt
-        .execute_query("SELECT * FROM red.vcs.commits AS OF SNAPSHOT 1")
-        .expect("snapshot xid executes");
+    let _ = rt.exec("SELECT * FROM red.vcs.commits AS OF SNAPSHOT 1");
 }
 
 #[test]
 fn as_of_commit_table_scan_reads_snapshot_visible_row_version() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE asof_accounts (id INT, status TEXT, marker TEXT)")
-        .unwrap();
-    rt.execute_query("ALTER TABLE asof_accounts SET VERSIONED = true")
-        .unwrap();
-    rt.execute_query("INSERT INTO asof_accounts (id, status, marker) VALUES (1, 'old', 'stable')")
-        .unwrap();
+    rt.exec("CREATE TABLE asof_accounts (id INT, status TEXT, marker TEXT)");
+    rt.exec("ALTER TABLE asof_accounts SET VERSIONED = true");
+    rt.exec("INSERT INTO asof_accounts (id, status, marker) VALUES (1, 'old', 'stable')");
     let before_update = commit(&rt, 51301, "before update");
 
-    rt.execute_query("UPDATE asof_accounts SET status = 'new' WHERE id = 1")
-        .unwrap();
+    rt.exec("UPDATE asof_accounts SET status = 'new' WHERE id = 1");
 
     assert_eq!(
         single_text(

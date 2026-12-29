@@ -6,7 +6,7 @@ use std::time::Duration;
 use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
 use reddb_server::wire::tls::generate_self_signed_cert;
 use reddb_server::wire::WireTlsConfig;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -35,7 +35,7 @@ async fn start_server(with_tls: bool) -> TlsServer {
         key_path,
     });
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let cfg = PgWireConfig {
         bind_addr: addr.to_string(),
         tls,

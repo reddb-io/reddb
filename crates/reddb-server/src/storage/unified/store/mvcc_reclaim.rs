@@ -744,22 +744,16 @@ mod tests {
     }
 
     fn fixture() -> RedDBRuntime {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime opens");
-        runtime
-            .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-            .expect("disable automatic ticks");
-        runtime
-            .execute_query("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)")
-            .expect("create table");
+        let runtime = RedDBRuntime::in_memory().expect("runtime opens");
+        runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+        runtime.exec("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)");
         runtime
     }
 
     #[test]
     fn maintenance_ticks_take_their_turn_on_a_busy_fence() {
         let runtime = fixture();
-        runtime
-            .execute_query("INSERT INTO reclaim_rows (id, n) VALUES (1, 0), (2, 0), (3, 0)")
-            .expect("seed rows");
+        runtime.exec("INSERT INTO reclaim_rows (id, n) VALUES (1, 0), (2, 0), (3, 0)");
         let store = runtime.db().store();
         let cursor = || {
             store
@@ -816,22 +810,14 @@ mod tests {
     #[test]
     fn collection_replacement_finishes_its_stale_cursor() {
         let runtime = fixture();
-        runtime
-            .execute_query("INSERT INTO reclaim_rows (id, n) VALUES (1, 0)")
-            .expect("seed row");
+        runtime.exec("INSERT INTO reclaim_rows (id, n) VALUES (1, 0)");
         let store = runtime.db().store();
         let mut cursor = store
             .mvcc_reclaim_cursor("reclaim_rows".to_string())
             .expect("open cursor");
-        runtime
-            .execute_query("DROP TABLE reclaim_rows")
-            .expect("drop source");
-        runtime
-            .execute_query("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)")
-            .expect("replace source");
-        runtime
-            .execute_query("INSERT INTO reclaim_rows (id, n) VALUES (2, 1)")
-            .expect("seed replacement");
+        runtime.exec("DROP TABLE reclaim_rows");
+        runtime.exec("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)");
+        runtime.exec("INSERT INTO reclaim_rows (id, n) VALUES (2, 1)");
         let reclaimed = store
             .reclaim_mvcc_tick(
                 &mut cursor,
@@ -848,8 +834,7 @@ mod tests {
         );
         assert_eq!(
             runtime
-                .execute_query("SELECT n FROM reclaim_rows WHERE id = 2")
-                .expect("replacement survives")
+                .exec("SELECT n FROM reclaim_rows WHERE id = 2")
                 .result
                 .records
                 .len(),
@@ -864,12 +849,8 @@ mod tests {
             .map(|id| format!("({id}, 0)"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!("INSERT INTO reclaim_rows (id, n) VALUES {values}"))
-            .expect("seed rows");
-        runtime
-            .execute_query("UPDATE reclaim_rows SET n = 1")
-            .expect("create history");
+        runtime.exec(&format!("INSERT INTO reclaim_rows (id, n) VALUES {values}"));
+        runtime.exec("UPDATE reclaim_rows SET n = 1");
         let store = runtime.db().store();
         let mut cursor = store
             .mvcc_reclaim_cursor("reclaim_rows".to_string())
@@ -895,8 +876,7 @@ mod tests {
         assert_eq!(total, 128);
         assert_eq!(
             runtime
-                .execute_query("SELECT COUNT(*) AS n FROM reclaim_rows WHERE n = 1")
-                .expect("live rows survive")
+                .exec("SELECT COUNT(*) AS n FROM reclaim_rows WHERE n = 1")
                 .result
                 .records[0]
                 .get("n")
@@ -910,14 +890,14 @@ mod tests {
     fn aborted_event_messages_are_reclaimed_in_bounded_ticks_without_touching_readers() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         let runtime = fixture();
-        runtime.execute_query("CREATE TABLE reclaim_event_source (id INT, payload TEXT) WITH EVENTS (DELETE) TO reclaim_events").expect("event source");
+        runtime.exec("CREATE TABLE reclaim_event_source (id INT, payload TEXT) WITH EVENTS (DELETE) TO reclaim_events");
         let payload = "x".repeat(8192);
-        runtime.execute_query(&format!("INSERT INTO reclaim_event_source (id, payload) VALUES (1, '{payload}'), (2, '{payload}'), (3, '{payload}')")).expect("source rows");
+        runtime.exec(&format!("INSERT INTO reclaim_event_source (id, payload) VALUES (1, '{payload}'), (2, '{payload}'), (3, '{payload}')"));
         runtime
             .enqueue_event_payload("reclaim_events", Value::text("committed"))
             .expect("committed message");
         set_current_connection_id(873);
-        runtime.execute_query("BEGIN").expect("pending producer");
+        runtime.exec("BEGIN");
         runtime
             .enqueue_event_payload("reclaim_events", Value::text("pending"))
             .expect("pending message");
@@ -960,13 +940,13 @@ mod tests {
                 .contains("injected deferred WAL append failure"));
             assert_eq!(queue.count(), 2, "a failed DELETE leaves no message");
             set_current_connection_id(874);
-            runtime.execute_query("BEGIN").expect("aborted producer");
+            runtime.exec("BEGIN");
             for _ in 0..3 {
                 runtime
                     .enqueue_event_payload("reclaim_events", Value::text(payload.as_str()))
                     .expect("aborted message");
             }
-            runtime.execute_query("ROLLBACK").expect("abort messages");
+            runtime.exec("ROLLBACK");
             clear_current_connection_id();
             assert_eq!(drain(), 3, "aborted messages retained at cycle {cycle}");
             assert_eq!(
@@ -986,19 +966,12 @@ mod tests {
                 queue.resident_bytes()
             );
             assert_eq!(
-                runtime
-                    .execute_query("QUEUE LEN reclaim_events")
-                    .expect("visible message count")
-                    .result
-                    .records[0]
-                    .get("len"),
+                runtime.exec("QUEUE LEN reclaim_events").result.records[0].get("len"),
                 Some(&Value::UnsignedInteger(1))
             );
         }
         set_current_connection_id(873);
-        runtime
-            .execute_query("ROLLBACK")
-            .expect("abort pending message");
+        runtime.exec("ROLLBACK");
         clear_current_connection_id();
         assert_eq!(
             drain(),
@@ -1008,19 +981,13 @@ mod tests {
         assert_eq!(queue.count(), 1);
         assert_eq!(
             runtime
-                .execute_query("DELETE FROM reclaim_event_source")
-                .expect("successful source retry")
+                .exec("DELETE FROM reclaim_event_source")
                 .affected_rows,
             3
         );
         assert_eq!(drain(), 0, "committed event messages are not garbage");
         assert_eq!(
-            runtime
-                .execute_query("QUEUE LEN reclaim_events")
-                .expect("committed event count")
-                .result
-                .records[0]
-                .get("len"),
+            runtime.exec("QUEUE LEN reclaim_events").result.records[0].get("len"),
             Some(&Value::UnsignedInteger(4))
         );
     }
@@ -1028,9 +995,7 @@ mod tests {
     #[test]
     fn queue_reclamation_preserves_old_readers_and_unfinished_deletions() {
         let runtime = fixture();
-        runtime
-            .execute_query("CREATE QUEUE retained_queue")
-            .expect("queue");
+        runtime.exec("CREATE QUEUE retained_queue");
         let store = runtime.db().store();
         let queue = store
             .get_collection("retained_queue")
@@ -1094,12 +1059,7 @@ mod tests {
             "rolled-back deletions must preserve their messages"
         );
         assert_eq!(
-            runtime
-                .execute_query("QUEUE LEN retained_queue")
-                .expect("retained messages")
-                .result
-                .records[0]
-                .get("len"),
+            runtime.exec("QUEUE LEN retained_queue").result.records[0].get("len"),
             Some(&Value::UnsignedInteger(3))
         );
     }
@@ -1112,12 +1072,8 @@ mod tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         let runtime = Arc::new(RedDBRuntime::with_options(options).expect("open paged runtime"));
-        runtime
-            .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-            .expect("disable background autovacuum");
-        runtime
-            .execute_query("CREATE TABLE b102_churn (id INT PRIMARY KEY, payload TEXT)")
-            .expect("create table");
+        runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+        runtime.exec("CREATE TABLE b102_churn (id INT PRIMARY KEY, payload TEXT)");
         let payload = "p".repeat(256);
         let mut next_id = 1i64;
         for _ in 0..10 {
@@ -1129,15 +1085,11 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO b102_churn (id, payload) VALUES {vals}"
-                ))
-                .expect("seed batch");
+            runtime.exec(&format!(
+                "INSERT INTO b102_churn (id, payload) VALUES {vals}"
+            ));
         }
-        runtime
-            .execute_query("UPDATE b102_churn SET payload = 'updated' WHERE id <= 300")
-            .expect("create dead versions");
+        runtime.exec("UPDATE b102_churn SET payload = 'updated' WHERE id <= 300");
         runtime.checkpoint().expect("publish paged backing");
 
         let store = runtime.db().store();
@@ -1158,10 +1110,9 @@ mod tests {
             started_w.wait();
             let mut id = 10_000i64;
             while !stop_w.load(Ordering::Acquire) {
-                rt_w.execute_query(&format!(
+                rt_w.exec(&format!(
                     "INSERT INTO b102_churn (id, payload) VALUES ({id}, 'live-{id}')"
-                ))
-                .expect("concurrent insert succeeds");
+                ));
                 done_w.fetch_add(1, Ordering::Relaxed);
                 id += 1;
                 std::thread::yield_now();
@@ -1217,9 +1168,7 @@ mod tests {
         );
 
         let expected_rows = 1_000 + inserted as i64;
-        let count = runtime
-            .execute_query("SELECT COUNT(*) AS c FROM b102_churn")
-            .expect("count after concurrent reclaim");
+        let count = runtime.exec("SELECT COUNT(*) AS c FROM b102_churn");
         assert_eq!(
             count.result.records[0].get("c"),
             Some(&Value::Integer(expected_rows))
@@ -1241,13 +1190,9 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
                     .join(",");
-                mem_rt
-                    .execute_query(&format!("INSERT INTO reclaim_rows (id, n) VALUES {vals}"))
-                    .expect("seed mem rows");
+                mem_rt.exec(&format!("INSERT INTO reclaim_rows (id, n) VALUES {vals}"));
             }
-            mem_rt
-                .execute_query("UPDATE reclaim_rows SET n = 1 WHERE id <= 250")
-                .expect("create 250 dead versions");
+            mem_rt.exec("UPDATE reclaim_rows SET n = 1 WHERE id <= 250");
             let mem_store = mem_rt.db().store();
             slice_test_hooks::reset();
             slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(8));
@@ -1296,12 +1241,8 @@ mod tests {
             .with_bounded_disk_residency(true);
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("open idle runtime");
-            runtime
-                .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-                .expect("disable background autovacuum");
-            runtime
-                .execute_query("CREATE TABLE b102_idle (id INT PRIMARY KEY, n INT)")
-                .expect("create table");
+            runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+            runtime.exec("CREATE TABLE b102_idle (id INT PRIMARY KEY, n INT)");
 
             let mut next_id = 1i64;
             for _ in 0..8 {
@@ -1313,13 +1254,9 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
                     .join(",");
-                runtime
-                    .execute_query(&format!("INSERT INTO b102_idle (id, n) VALUES {vals}"))
-                    .expect("seed idle rows");
+                runtime.exec(&format!("INSERT INTO b102_idle (id, n) VALUES {vals}"));
             }
-            runtime
-                .execute_query("UPDATE b102_idle SET n = 1 WHERE id <= 300")
-                .expect("create 300 dead versions");
+            runtime.exec("UPDATE b102_idle SET n = 1 WHERE id <= 300");
             runtime.checkpoint().expect("publish idle base");
 
             let store = runtime.db().store();
@@ -1365,13 +1302,9 @@ mod tests {
             runtime.graceful_shutdown(true).expect("shutdown idle");
         }
         let reopened = RedDBRuntime::with_options(options).expect("reopen idle");
-        let check = reopened
-            .execute_query("SELECT COUNT(*) AS c FROM b102_idle WHERE n = 1")
-            .expect("verify reopened updated rows");
+        let check = reopened.exec("SELECT COUNT(*) AS c FROM b102_idle WHERE n = 1");
         assert_eq!(check.result.records[0].get("c"), Some(&Value::Integer(300)));
-        let check_all = reopened
-            .execute_query("SELECT COUNT(*) AS c FROM b102_idle")
-            .expect("verify reopened total rows");
+        let check_all = reopened.exec("SELECT COUNT(*) AS c FROM b102_idle");
         assert_eq!(
             check_all.result.records[0].get("c"),
             Some(&Value::Integer(800))
@@ -1463,12 +1396,8 @@ mod tests {
             .map(|id| format!("({id}, 0)"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!("INSERT INTO reclaim_rows (id, n) VALUES {vals}"))
-            .expect("seed");
-        runtime
-            .execute_query("UPDATE reclaim_rows SET n = 1")
-            .expect("create dead versions");
+        runtime.exec(&format!("INSERT INTO reclaim_rows (id, n) VALUES {vals}"));
+        runtime.exec("UPDATE reclaim_rows SET n = 1");
         let store = runtime.db().store();
         let mut cursor = store
             .mvcc_reclaim_cursor("reclaim_rows".to_string())
