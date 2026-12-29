@@ -7,11 +7,14 @@
 //!   tier-separated eviction verification ([`CustodyTrustPolicy`]).
 //! - [`receiver`]: Atomic deduplicating, gap-tracking receiver state machine
 //!   ([`EdgeStreamStore`], [`InMemoryEdgeStore`], [`EdgeReceiver`]).
+//! - [`durable_store`]: Durable [`RedDBRuntime`]-backed stream store and
+//!   persisted Ed25519 cloud authority ([`RedDbEdgeStore`]).
 //! - [`uploader`]: Resumable bounded uploader ([`EdgeUploader`]), Step 9
 //!   redundant gateway cluster ([`RedundantGatewayCluster`]), and Step 9
 //!   non-authorizing mesh peer relay ([`MeshPeerRelay`]).
 
 pub mod custody;
+pub mod durable_store;
 pub mod receiver;
 pub mod uploader;
 
@@ -20,6 +23,9 @@ mod tests;
 
 pub use custody::{
     CustodyAuthority, CustodyTrustPolicy, EdgeCustodyError, ED25519_SIGNATURE_BYTES,
+};
+pub use durable_store::{
+    RedDbEdgeStore, EDGE_AUTHORITY_COLLECTION, EDGE_SAMPLES_COLLECTION, EDGE_STREAM_META_COLLECTION,
 };
 pub use receiver::{
     CommitBatchOutcome, EdgeReceiver, EdgeReceiverError, EdgeStreamStore, InMemoryEdgeStore,
