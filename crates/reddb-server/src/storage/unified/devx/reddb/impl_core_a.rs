@@ -1292,7 +1292,9 @@ impl RedDB {
     ) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         let qualification_started = std::time::Instant::now();
-        let _ = self.ec_consolidate_all();
+        if self.runtime.get().is_none() {
+            let _ = self.ec_consolidate_all();
+        }
         #[cfg(test)]
         flush_local_only_qualification_phase(&qualification_started, "ec-consolidation");
         if let Some(path) = &self.path {
@@ -1389,7 +1391,9 @@ impl RedDB {
         };
         let _publication = self.store.vault_publication_lock.lock();
         let snap_fence = self.store.begin_embedded_snapshot_fence();
-        let _ = self.ec_consolidate_all();
+        if self.runtime.get().is_none() {
+            let _ = self.ec_consolidate_all();
+        }
         let snapshot = self.embedded_snapshot_bytes()?;
         let _ = crate::storage::EmbeddedRdbArtifact::compact_snapshot(path, &snapshot)?;
         snap_fence.commit_snapshot();

@@ -1458,6 +1458,7 @@ struct RuntimeInner {
     row_reservations: row_reservation::RowReservations,
     planner_dirty_tables: parking_lot::RwLock<HashSet<String>>,
     ec_registry: Arc<crate::ec::config::EcRegistry>,
+    ec_pending_sizes: parking_lot::Mutex<HashMap<String, impl_ec::PendingSizes>>,
     config_registry: Arc<crate::auth::registry::ConfigRegistry>,
     ec_worker: crate::ec::worker::EcWorker,
     /// Optional AuthStore — injected by server boot when auth is

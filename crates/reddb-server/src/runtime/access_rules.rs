@@ -1009,7 +1009,8 @@ fn apply_setting(
     let change: crate::serde_json::Value =
         crate::json::from_slice(&opened).map_err(|_| invalid_record())?;
     let store = db.store();
-    for (key, value) in change.as_object().ok_or_else(invalid_record)? {
+    let settings = change.as_object().ok_or_else(invalid_record)?;
+    for (key, value) in settings {
         if is_server_setting(key) {
             continue;
         }
@@ -1017,11 +1018,18 @@ fn apply_setting(
         if key == durability_setting::SETTING {
             durability_setting::note_change(&store)?;
         }
-        // The other settings are read when they are used, or at the next start.
         if crate::auth::login_config::touches_settings(key) {
             if let Some(runtime) = runtime {
                 runtime.reload_login_settings();
             }
+        }
+    }
+    if settings.keys().any(|key| key.starts_with("ec.")) {
+        if let Some(replica) = runtime.filter(|rt| rt.is_replica()) {
+            replica
+                .inner
+                .ec_registry
+                .try_load_from_config_store(&store)?;
         }
     }
     Ok(())

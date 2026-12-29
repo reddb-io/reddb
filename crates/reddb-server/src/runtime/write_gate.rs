@@ -45,6 +45,17 @@ const RESERVED_GLOBAL_SYSTEM_RANGE_ID: u64 = 0;
 const RESERVED_GLOBAL_SYSTEM_RANGE_KEY: &[u8] = b"reserved-global-system-range";
 const DEFAULT_PRIMARY_REPLICA_OWNER: &str = "CN=primary-replica-primary,O=reddb";
 
+const ROLE_OPEN: u8 = 0;
+const ROLE_DEMOTING: u8 = 1;
+const ROLE_REPLICA: u8 = 2;
+
+fn role_gate(role: &ReplicationRole) -> u8 {
+    match role {
+        ReplicationRole::Standalone | ReplicationRole::Primary => ROLE_OPEN,
+        ReplicationRole::Replica { .. } => ROLE_REPLICA,
+    }
+}
+
 /// Categorises the write so the rejection error can name a sensible
 /// surface in operator-facing logs without leaking internal call sites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,10 +170,7 @@ pub struct WriteGate {
     /// the archive-lag auto-pause path (#519) never touches this — only
     /// the operator can clear an operator-set pin.
     read_only: AtomicBool,
-    /// Lock-free mirror of `matches!(role, ReplicationRole::Replica { .. })`
-    /// so hot-path `check_consent` / `is_read_only` stay a single atomic load
-    /// while supporting zero-restart hot promotions and demotions.
-    is_replica_role: AtomicBool,
+    role_gate: AtomicU8,
     role: parking_lot::RwLock<ReplicationRole>,
     lease: AtomicU8,
     lease_deadline: parking_lot::RwLock<Option<std::time::Instant>>,
@@ -211,10 +219,9 @@ impl WriteGate {
             }
             ReplicationRole::Standalone => None,
         };
-        let is_replica = matches!(options.replication.role, ReplicationRole::Replica { .. });
         Self {
             read_only: AtomicBool::new(options.read_only),
-            is_replica_role: AtomicBool::new(is_replica),
+            role_gate: AtomicU8::new(role_gate(&options.replication.role)),
             role: parking_lot::RwLock::new(options.replication.role.clone()),
             lease: AtomicU8::new(LeaseGateState::NotRequired as u8),
             lease_deadline: parking_lot::RwLock::new(None),
@@ -255,9 +262,15 @@ impl WriteGate {
     /// so forgetting to consult the gate becomes a structural
     /// property — not a discipline question.
     pub fn check_consent(&self, kind: WriteKind) -> RedDBResult<crate::application::WriteConsent> {
-        if self.is_replica_role.load(Ordering::Acquire) {
+        let role = self.role_gate.load(Ordering::Acquire);
+        if role != ROLE_OPEN {
+            let reason = if role == ROLE_DEMOTING {
+                "demoting to a replica"
+            } else {
+                "a replica"
+            };
             return Err(RedDBError::ReadOnly(format!(
-                "instance is a replica — {} rejected on public surface; run it on the primary",
+                "instance is {reason} — {} rejected on public surface; run it on the primary",
                 kind.label()
             )));
         }
@@ -316,7 +329,7 @@ impl WriteGate {
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::Acquire)
             || self.auto_paused.load(Ordering::Acquire)
-            || self.is_replica_role.load(Ordering::Acquire)
+            || self.role_gate.load(Ordering::Acquire) != ROLE_OPEN
             || matches!(self.lease_state(), LeaseGateState::NotHeld)
             || self
                 .ownership
@@ -345,16 +358,25 @@ impl WriteGate {
     }
 
     pub fn is_replica(&self) -> bool {
-        self.is_replica_role.load(Ordering::Acquire)
+        self.role_gate.load(Ordering::Acquire) == ROLE_REPLICA
+    }
+
+    pub(super) fn begin_demotion(&self) {
+        let _ = self.role_gate.compare_exchange(
+            ROLE_OPEN,
+            ROLE_DEMOTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// Atomically transition the process's live replication role during
     /// zero-restart hot promotion or demotion.
     pub fn set_role(&self, new_role: ReplicationRole) {
-        let is_replica = matches!(new_role, ReplicationRole::Replica { .. });
+        let gate = role_gate(&new_role);
         let mut guard = self.role.write();
         *guard = new_role;
-        self.is_replica_role.store(is_replica, Ordering::Release);
+        self.role_gate.store(gate, Ordering::Release);
     }
 
     /// Issue #826 — borrow the write-admission flow controller. Callers
@@ -928,10 +950,9 @@ mod tests {
     use super::*;
 
     fn gate(read_only: bool, role: ReplicationRole) -> WriteGate {
-        let is_replica = matches!(role, ReplicationRole::Replica { .. });
         WriteGate {
             read_only: AtomicBool::new(read_only),
-            is_replica_role: AtomicBool::new(is_replica),
+            role_gate: AtomicU8::new(role_gate(&role)),
             role: parking_lot::RwLock::new(role),
             lease: AtomicU8::new(LeaseGateState::NotRequired as u8),
             lease_deadline: parking_lot::RwLock::new(None),
@@ -1252,7 +1273,7 @@ mod tests {
     fn gate_with_flow(soft_target: u64, quorum: crate::replication::QuorumConfig) -> WriteGate {
         WriteGate {
             read_only: AtomicBool::new(false),
-            is_replica_role: AtomicBool::new(false),
+            role_gate: AtomicU8::new(ROLE_OPEN),
             role: parking_lot::RwLock::new(ReplicationRole::Primary),
             lease: AtomicU8::new(LeaseGateState::NotRequired as u8),
             lease_deadline: parking_lot::RwLock::new(None),

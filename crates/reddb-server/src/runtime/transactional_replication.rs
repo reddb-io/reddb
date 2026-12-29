@@ -158,6 +158,9 @@ impl DurableLogicalRecord {
 thread_local! {
     static COMMIT_RECEIPTS: std::cell::RefCell<Vec<(usize, Option<u64>, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(all(test, debug_assertions))]
+    pub(super) static TEST_REPLICATION_CRASH_AT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A synchronous statement owns its receipt even if another connection
@@ -2988,11 +2991,14 @@ pub(super) fn forget_outdated_rows(
 
 fn replication_crash_point(point: &str) {
     #[cfg(debug_assertions)]
-    if std::env::var("REDDB_TRANSACTION_REPLICATION_CRASH_AT")
+    let crash = std::env::var("REDDB_TRANSACTION_REPLICATION_CRASH_AT")
         .ok()
         .as_deref()
-        == Some(point)
-    {
+        == Some(point);
+    #[cfg(all(test, debug_assertions))]
+    let crash = crash || TEST_REPLICATION_CRASH_AT.with_borrow(|at| at.as_deref() == Some(point));
+    #[cfg(debug_assertions)]
+    if crash {
         // Stop as a kill does. `exit` runs the destructors of this thread, and
         // they take back a statement that is not finished.
         #[cfg(unix)]

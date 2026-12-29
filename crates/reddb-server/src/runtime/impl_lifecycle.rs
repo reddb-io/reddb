@@ -677,6 +677,7 @@ impl RedDBRuntime {
                 row_reservations: Default::default(),
                 planner_dirty_tables: parking_lot::RwLock::new(HashSet::new()),
                 ec_registry: Arc::new(crate::ec::config::EcRegistry::new()),
+                ec_pending_sizes: Default::default(),
                 config_registry: Arc::new(crate::auth::registry::ConfigRegistry::new()),
                 ec_worker: crate::ec::worker::EcWorker::new(),
                 auth_store: parking_lot::RwLock::new(None),
@@ -1659,19 +1660,12 @@ impl RedDBRuntime {
 
         // Load EC registry from red.config and start worker
         {
+            let cutover = runtime.inner.replication_state.swap_cutover_lock.write();
             runtime
                 .inner
                 .ec_registry
-                .load_from_config_store(runtime.inner.db.snapshot().store().as_ref());
-            if !runtime.inner.db.snapshot().options().read_only
-                && runtime.inner.db.snapshot().options().background_work
-                && !runtime.inner.ec_registry.async_configs().is_empty()
-            {
-                runtime.inner.ec_worker.start(
-                    Arc::clone(&runtime.inner.ec_registry),
-                    Arc::clone(&runtime.inner.db.snapshot().store()),
-                );
-            }
+                .try_load_from_config_store(runtime.inner.db.snapshot().store().as_ref())?;
+            runtime.start_ec_worker_if_needed(&cutover);
         }
 
         #[cfg(not(target_family = "wasm"))]

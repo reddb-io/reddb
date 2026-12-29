@@ -41,7 +41,7 @@ impl Drop for ReplicaLoopHandle {
 
 pub(super) struct RuntimeReplicationState {
     pub(super) role_transition_lock: parking_lot::Mutex<()>,
-    pub(super) swap_cutover_lock: parking_lot::Mutex<()>,
+    pub(super) swap_cutover_lock: parking_lot::RwLock<()>,
     pub(super) term_store: SharedTermStore,
     pub(super) term_fence: TermFence<SharedTermStore>,
     pub(super) last_vote_path: Option<PathBuf>,
@@ -79,7 +79,7 @@ impl RuntimeReplicationState {
         let term_fence = TermFence::new(term_store.clone());
         Ok(Self {
             role_transition_lock: parking_lot::Mutex::new(()),
-            swap_cutover_lock: parking_lot::Mutex::new(()),
+            swap_cutover_lock: parking_lot::RwLock::new(()),
             term_store,
             term_fence,
             last_vote_path,
@@ -273,10 +273,12 @@ impl RedDBRuntime {
         // write can race promotion or form a lock-order inversion.
         self.stop_replica_loop();
 
+        let cutover = self.inner.replication_state.swap_cutover_lock.write();
         let db = self.db();
         let store = db.store();
 
         self.validate_replica_relay_history(actor_id)?;
+        let settings = crate::ec::config::EcRegistry::read_settings(&store)?;
 
         // Persist the new term durably before publishing timeline or opening writes.
         let adopted_term = self.adopt_replication_term(new_term)?;
@@ -343,7 +345,9 @@ impl RedDBRuntime {
         self.inner
             .write_gate
             .assume_primary_replica_owner(&owner_subject, adopted_term)?;
+        self.inner.ec_registry.replace_settings(settings);
         self.inner.write_gate.set_role(ReplicationRole::Primary);
+        self.start_ec_worker_if_needed(&cutover);
 
         *self.inner.routing_primary_endpoints.write() = Default::default();
         primary.bump_topology_epoch();
@@ -389,7 +393,12 @@ impl RedDBRuntime {
         let new_role = ReplicationRole::Replica {
             primary_addr: primary_addr.clone(),
         };
-        self.inner.write_gate.set_role(new_role);
+        self.inner.write_gate.begin_demotion();
+        {
+            let _cutover = self.inner.replication_state.swap_cutover_lock.write();
+            self.inner.ec_worker.stop();
+            self.inner.write_gate.set_role(new_role);
+        }
         let new_owner_subject = owner_subject_for_actor(&primary_addr);
         let _ = self
             .inner
@@ -601,7 +610,7 @@ impl RedDBRuntime {
         &self,
         expected_checkpoint_lsn: u64,
     ) -> RedDBResult<OnlineRebootstrapOutcome> {
-        let _cutover_guard = self.inner.replication_state.swap_cutover_lock.lock();
+        let _cutover_guard = self.inner.replication_state.swap_cutover_lock.write();
         if !self.is_replica() {
             return Err(RedDBError::InvalidOperation(
                 "online rebootstrap swap is only allowed on a replica".into(),
@@ -646,6 +655,11 @@ impl RedDBRuntime {
             let _ = fresh.store().snapshot_manager.set(self.snapshot_manager());
             Ok(fresh)
         };
+        let open_replacement = || -> RedDBResult<_> {
+            let fresh = open_fresh(&reopen_options)?;
+            let settings = crate::ec::config::EcRegistry::read_settings(&fresh.store())?;
+            Ok((fresh, settings))
+        };
 
         // The old database has to be closed before the new one takes its path:
         // on Windows, because its locks on the `.rdb` and its unified WAL prevent
@@ -656,12 +670,12 @@ impl RedDBRuntime {
                 == crate::storage::DeployProfile::Embedded
                 && reopen_options.storage_profile.packaging
                     == crate::storage::StoragePackaging::SingleFile);
-        let fresh_db: Arc<RedDB> = {
+        let (fresh_db, settings) = {
             if !close_old_first {
                 reddb_file::promote_rebootstrap_pending_database(&data_path).map_err(|err| {
                     RedDBError::Internal(format!("promote rebootstrap pending database: {err}"))
                 })?;
-                let fresh = match open_fresh(&reopen_options) {
+                let (fresh, settings) = match open_replacement() {
                     Ok(fresh) => fresh,
                     Err(err) => {
                         // The old database is still open, but a restart needs
@@ -677,28 +691,16 @@ impl RedDBRuntime {
                     }
                 };
                 let _old = self.inner.db.install_rebootstrap_arc(Arc::clone(&fresh));
-                let new_store = fresh.store();
-                self.inner
-                    .result_blob_cache
-                    .rebind_internal_l2(Arc::clone(&new_store))
-                    .map_err(|err| {
-                        RedDBError::Internal(format!("rebind blob cache L2: {err:?}"))
-                    })?;
-                self.inner
-                    .runtime_ledger
-                    .rebind_store(Arc::clone(&new_store));
-                self.inner.query_audit.rebind_store(new_store);
-                fresh
+                (fresh, settings)
             } else {
                 // Detach runtime-owned store clones and run a deadlock-free
                 // exclusive cutover retry loop.
-                self.inner.ec_worker.stop();
                 self.inner.result_blob_cache.detach_internal_l2();
                 self.inner.runtime_ledger.detach_store();
                 self.inner.query_audit.detach_store();
 
                 let deadline = std::time::Instant::now() + ONLINE_REBOOTSTRAP_CUTOVER_TIMEOUT;
-                let mut swapped_fresh: Option<Arc<RedDB>> = None;
+                let mut swapped_fresh = None;
                 let mut reopened_old: Option<Arc<RedDB>> = None;
                 // Without the new copy, keep answering from the old database.
                 let reopen_old = || {
@@ -730,9 +732,9 @@ impl RedDBRuntime {
                                 reopened_old.clone(),
                             ));
                         }
-                        match open_fresh(&reopen_options) {
-                            Ok(fresh) => {
-                                swapped_fresh = Some(Arc::clone(&fresh));
+                        match open_replacement() {
+                            Ok((fresh, settings)) => {
+                                swapped_fresh = Some((Arc::clone(&fresh), settings));
                                 Ok(fresh)
                             }
                             Err(err) => {
@@ -786,22 +788,20 @@ impl RedDBRuntime {
                         }
                     }
                 }
-                let fresh = swapped_fresh.unwrap_or_else(|| self.db());
-                let new_store = fresh.store();
-                self.inner
-                    .result_blob_cache
-                    .rebind_internal_l2(Arc::clone(&new_store))
-                    .map_err(|err| {
-                        RedDBError::Internal(format!("rebind blob cache L2: {err:?}"))
-                    })?;
-                self.inner
-                    .runtime_ledger
-                    .rebind_store(Arc::clone(&new_store));
-                self.inner.query_audit.rebind_store(new_store);
-                fresh
+                swapped_fresh.expect("successful exclusive swap installed the replacement")
             }
         };
 
+        self.inner.ec_registry.replace_settings(settings);
+        let new_store = fresh_db.store();
+        self.inner
+            .result_blob_cache
+            .rebind_internal_l2(Arc::clone(&new_store))
+            .map_err(|err| RedDBError::Internal(format!("rebind blob cache L2: {err:?}")))?;
+        self.inner
+            .runtime_ledger
+            .rebind_store(Arc::clone(&new_store));
+        self.inner.query_audit.rebind_store(new_store);
         self.rehydrate_after_db_swap(&fresh_db)?;
         self.inner.db.finish_rebootstrap();
 
@@ -899,9 +899,6 @@ impl RedDBRuntime {
         }
         self.rehydrate_primary_key_indexes();
         self.rehydrate_materialized_view_descriptors()?;
-        self.inner
-            .ec_registry
-            .load_from_config_store(fresh_db.store().as_ref());
         fresh_db.store().reserve_user_id_floor();
         self.inner
             .ddl_epoch
@@ -1164,6 +1161,8 @@ mod tests {
     }
 
     fn online_swap(options: impl Fn(&std::path::Path) -> RedDBOptions) {
+        use crate::ec::config::{EcFieldConfig, EcMode, EcReducer};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let replica_path = dir.path().join("replica.rdb");
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&replica_path);
@@ -1171,6 +1170,14 @@ mod tests {
         // Seed v1 database on replica_path.
         {
             let seed_v1 = RedDBRuntime::with_options(options(&replica_path)).expect("seed v1");
+            for sql in [
+                r#"SET CONFIG ec.wallets.fields = '["balance", "retired"]'"#,
+                "SET CONFIG ec.wallets.balance.reducer = 'max'",
+                "SET CONFIG ec.wallets.balance.interval_secs = 3600",
+                "SET CONFIG ec.wallets.retired.mode = 'sync'",
+            ] {
+                seed_v1.execute_query(sql).expect(sql);
+            }
             create_items(&seed_v1, "globex");
             seed_v1
                 .execute_query("INSERT INTO items (id, tag) VALUES (1, 'v1-old')")
@@ -1186,9 +1193,26 @@ mod tests {
             }
         }
 
-        // Materialize v2 replacement database at pending_path.
-        {
+        let wallet = {
             let seed_v2 = RedDBRuntime::with_options(options(&pending_path)).expect("seed v2");
+            for sql in [
+                r#"SET CONFIG ec.wallets.fields = '["balance", "arrivals"]'"#,
+                "SET CONFIG ec.wallets.balance.mode = 'sync'",
+                "SET CONFIG ec.wallets.balance.reducer = 'min'",
+                "SET CONFIG ec.wallets.balance.interval_secs = 7200",
+                "SET CONFIG ec.wallets.arrivals.interval_secs = 1800",
+            ] {
+                seed_v2.execute_query(sql).expect(sql);
+            }
+            let wallet = seed_v2
+                .db()
+                .row("wallets", vec![("arrivals", Value::Float(10.0))])
+                .save()
+                .expect("wallet")
+                .raw();
+            seed_v2
+                .ec_add("wallets", "arrivals", wallet, 7.0, None)
+                .expect("pending arrival");
             create_items(&seed_v2, "acme");
             seed_v2
                 .execute_query("INSERT INTO items (id, tag) VALUES (42, 'v2-fresh')")
@@ -1201,7 +1225,8 @@ mod tests {
                 }),
             );
             seed_v2.checkpoint().expect("checkpoint v2");
-        }
+            wallet
+        };
         reddb_file::write_rebootstrap_ready_marker(
             &replica_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -1222,6 +1247,26 @@ mod tests {
                 .with_replica_loop_enabled(false),
         )
         .expect("boot live replica");
+
+        let registry = &runtime.inner.ec_registry;
+        let worker = &runtime.inner.ec_worker;
+        assert!(!worker.is_running());
+        let mut manual = EcFieldConfig::new("wallets", "manual");
+        manual.mode = EcMode::Sync;
+        runtime.ec_register_field(manual);
+        let check_previous = || {
+            let balance = registry
+                .get("wallets", "balance")
+                .expect("original balance");
+            assert_eq!(balance.mode, EcMode::Async);
+            assert_eq!(balance.reducer, EcReducer::Max);
+            assert_eq!(balance.consolidation_interval_secs, 3600);
+            assert!(registry.is_ec_field("wallets", "retired"));
+            assert!(registry.is_ec_field("wallets", "manual"));
+            assert!(!registry.is_ec_field("wallets", "arrivals"));
+            assert!(!worker.is_running());
+        };
+        check_previous();
 
         // Advance durable term to 5 BEFORE snapshot swap: snapshot must NEVER roll back term!
         assert_eq!(runtime.adopt_replication_term(5).expect("adopt term 5"), 5);
@@ -1245,6 +1290,7 @@ mod tests {
         runtime
             .complete_online_rebootstrap(25)
             .expect_err("a broken copy cannot be opened");
+        check_previous();
         let kept_rows = runtime
             .execute_query("SELECT id, tag FROM items WHERE id = 1")
             .expect("read after a failed switch");
@@ -1311,6 +1357,28 @@ mod tests {
         assert_eq!(outcome.snapshot_token.as_deref(), Some("tok-online-25"));
         assert!(!runtime.is_rebootstrapping());
         assert!(runtime.db_causal().is_ok());
+
+        let balance = registry.get("wallets", "balance").expect("new balance");
+        assert_eq!(balance.mode, EcMode::Sync);
+        assert_eq!(balance.reducer, EcReducer::Min);
+        assert_eq!(balance.consolidation_interval_secs, 7200);
+        assert!(!registry.is_ec_field("wallets", "retired"));
+        assert!(registry.is_ec_field("wallets", "manual"));
+        let deferred = registry.async_configs();
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].field, "arrivals");
+        assert_eq!(deferred[0].consolidation_interval_secs, 1800);
+        assert!(!worker.is_running());
+        assert!(matches!(
+            runtime.ec_consolidate("wallets", "arrivals", Some(wallet)),
+            Err(RedDBError::ReadOnly(_))
+        ));
+        let status = runtime.ec_status("wallets", "arrivals", wallet);
+        assert_eq!(status.consolidated, 10.0);
+        assert_eq!(
+            (status.pending_transactions, status.pending_value),
+            (1, 7.0)
+        );
 
         // Durable FileTermStore term must NOT have regressed!
         assert_eq!(runtime.current_replication_term(), 5);
