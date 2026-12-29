@@ -334,7 +334,14 @@ fn collect_non_expr_indices(expr: &QueryExpr, out: &mut Vec<usize>) {
                 out.push(*idx);
             }
         }
-        QueryExpr::SearchCommand(SearchCommand::Text { limit_param, .. }) => {
+        QueryExpr::SearchCommand(SearchCommand::Text {
+            query_param,
+            limit_param,
+            ..
+        }) => {
+            if let Some(idx) = query_param {
+                out.push(*idx);
+            }
             if let Some(idx) = limit_param {
                 out.push(*idx);
             }
@@ -891,9 +898,27 @@ fn bind_validated_parameters(
         collection,
         limit,
         fuzzy,
+        query_param,
         limit_param,
     }) = expr
     {
+        let bound_query = if let Some(idx) = query_param {
+            let value = params.get(*idx).ok_or(UserParamError::Arity {
+                expected: idx + 1,
+                got: params.len(),
+            })?;
+            match value {
+                Value::Text(s) => s.to_string(),
+                other => {
+                    return Err(UserParamError::TypeMismatch {
+                        slot: "SEARCH TEXT query parameter",
+                        got: value_variant_name(other),
+                    });
+                }
+            }
+        } else {
+            query.clone()
+        };
         let bound_limit = if let Some(idx) = limit_param {
             let value = params.get(*idx).ok_or(UserParamError::Arity {
                 expected: idx + 1,
@@ -920,10 +945,11 @@ fn bind_validated_parameters(
             *limit
         };
         return Ok(QueryExpr::SearchCommand(SearchCommand::Text {
-            query: query.clone(),
+            query: bound_query,
             collection: collection.clone(),
             limit: bound_limit,
             fuzzy: *fuzzy,
+            query_param: None,
             limit_param: None,
         }));
     }
@@ -2355,6 +2381,62 @@ mod tests {
             UserParamError::TypeMismatch {
                 slot: "SEARCH SPATIAL NEAREST K parameter",
                 got: "text"
+            }
+        ));
+    }
+
+    #[test]
+    fn bind_search_text_query_param() {
+        let q = parse("SEARCH TEXT $1 COLLECTION docs LIMIT 50");
+        let bound = bind(&q, &[Value::text("reddb")]).expect("bind SEARCH TEXT $1");
+        let QueryExpr::SearchCommand(SearchCommand::Text {
+            query,
+            collection,
+            limit,
+            query_param,
+            limit_param,
+            ..
+        }) = bound
+        else {
+            panic!("expected SearchCommand::Text");
+        };
+        assert_eq!(query, "reddb");
+        assert_eq!(collection.as_deref(), Some("docs"));
+        assert_eq!(limit, 50);
+        assert_eq!(query_param, None, "query_param must be cleared post-bind");
+        assert_eq!(limit_param, None);
+    }
+
+    #[test]
+    fn bind_search_text_query_and_limit_params() {
+        let q = parse("SEARCH TEXT $1 COLLECTION docs LIMIT $2");
+        let bound = bind(&q, &[Value::text("passport renewal"), Value::Integer(25)])
+            .expect("bind SEARCH TEXT $1 LIMIT $2");
+        let QueryExpr::SearchCommand(SearchCommand::Text {
+            query,
+            limit,
+            query_param,
+            limit_param,
+            ..
+        }) = bound
+        else {
+            panic!("expected SearchCommand::Text");
+        };
+        assert_eq!(query, "passport renewal");
+        assert_eq!(limit, 25);
+        assert_eq!(query_param, None);
+        assert_eq!(limit_param, None);
+    }
+
+    #[test]
+    fn bind_search_text_query_rejects_non_text() {
+        let q = parse("SEARCH TEXT $1 COLLECTION docs LIMIT 10");
+        let err = bind(&q, &[Value::Integer(42)]).expect_err("non-text query param must fail");
+        assert!(matches!(
+            err,
+            UserParamError::TypeMismatch {
+                slot: "SEARCH TEXT query parameter",
+                got: "integer"
             }
         ));
     }

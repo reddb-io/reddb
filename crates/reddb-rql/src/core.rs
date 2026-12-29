@@ -3063,12 +3063,16 @@ pub enum SearchCommand {
         /// clears this back to `None`.
         text_param: Option<usize>,
     },
-    /// SEARCH TEXT 'query' [COLLECTION col] [LIMIT n] [FUZZY]
+    /// SEARCH TEXT ('query' | $N) [COLLECTION|IN col] [LIMIT (n | $N)] [FUZZY]
     Text {
         query: String,
         collection: Option<String>,
         limit: usize,
         fuzzy: bool,
+        /// `$N` placeholder for the query text slot. The binder substitutes
+        /// the user-supplied `Value::Text` into `query` and clears this back
+        /// to `None`.
+        query_param: Option<usize>,
         /// `$N` placeholder for the `LIMIT` slot (issue #361). Same
         /// shape as `SearchCommand::Hybrid::limit_param`; the binder
         /// substitutes the user-supplied positive integer into `limit`
