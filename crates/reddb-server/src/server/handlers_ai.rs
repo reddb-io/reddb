@@ -454,6 +454,25 @@ impl RedDBServer {
             min_score: None,
         };
 
+        let steps = match payload.get("effort") {
+            None => None,
+            Some(level) => match level
+                .as_str()
+                .and_then(reddb_rql::ast::AskQuery::effort_steps)
+            {
+                Some(steps) => Some(steps),
+                None => {
+                    return json_error(400, "ASK effort must be low, medium, high, xhigh or xxhigh")
+                }
+            },
+        };
+        let budget_microusd = match payload.get("budget_usd") {
+            None => None,
+            Some(amount) => match amount.as_str().and_then(reddb_rql::ast::AskQuery::parse_budget_usd) {
+                Some(limit) => Some(limit),
+                None => return json_error(400, "ASK budget_usd must be a non-negative decimal string with up to six decimal places"),
+            },
+        };
         let credential = json_string_field(&payload, "credential");
         let thread = match payload.get("thread") {
             None => None,
@@ -468,7 +487,20 @@ impl RedDBServer {
                 "Threaded ASK does not support field or collection filters",
             );
         }
-        let use_planner = (thread.is_some() || self.runtime.ask_planner_enabled())
+        let controlled = steps.is_some() || budget_microusd.is_some();
+        if controlled && (context_input.field.is_some() || context_input.collections.is_some()) {
+            return json_error(
+                400,
+                "ASK controls do not support field or collection filters",
+            );
+        }
+        if steps.is_some() && !self.runtime.ask_planner_enabled() {
+            return json_error(400, "ASK effort requires the planner");
+        }
+        if thread.is_none() {
+            crate::runtime::ask_progress::stage("preparing");
+        }
+        let use_planner = (controlled || thread.is_some() || self.runtime.ask_planner_enabled())
             && context_input.field.is_none()
             && context_input.collections.is_none();
         let scope = self.runtime.ask_retrieval_scope();
@@ -524,8 +556,8 @@ impl RedDBServer {
                 stream: false,
                 cache: reddb_rql::ast::AskCacheClause::Default,
                 plan_only: false,
-                steps: None,
-                budget_microusd: None,
+                steps,
+                budget_microusd,
             };
             let result = match self.runtime.execute_ask_with_options(
                 "ASK via HTTP",
@@ -604,7 +636,9 @@ impl RedDBServer {
         );
         let full_prompt = format!("{system_prompt}\n\nQuestion: {question}");
 
-        let transport = crate::runtime::ai::transport::AiTransport::from_runtime(&self.runtime);
+        crate::runtime::ask_progress::stage("synthesizing");
+        let transport =
+            crate::runtime::ai::transport::AiTransport::from_runtime(&self.runtime).for_ask();
         let prompt_result = match provider {
             AiProvider::Anthropic => {
                 let request = crate::ai::AnthropicPromptRequest {

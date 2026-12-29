@@ -503,6 +503,13 @@ impl RedDBServer {
     pub(crate) fn route(&self, request: HttpRequest) -> HttpResponse {
         let method_label = http_request_metrics::method_label(&request.method);
         let route_label = self.http_metric_route_label(&request.method, &request.path);
+        let response = self.route_with_connection(request);
+        self.http_request_metrics()
+            .record(method_label, route_label, response.status);
+        response
+    }
+
+    pub(super) fn route_with_connection(&self, request: HttpRequest) -> HttpResponse {
         let connection = RequestConnection::enter(&self.runtime);
         let mut response = self.dispatch_route(request);
         if response.status < 400 {
@@ -512,8 +519,6 @@ impl RedDBServer {
             }
         }
         drop(connection);
-        self.http_request_metrics()
-            .record(method_label, route_label, response.status);
         response
     }
 

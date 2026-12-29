@@ -1009,6 +1009,21 @@ pub struct AskQuery {
 }
 
 impl AskQuery {
+    pub fn parse_budget_usd(raw: &str) -> Option<u64> {
+        let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+        if !whole.bytes().all(|b| b.is_ascii_digit())
+            || fraction.len() > 6
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let dollars = whole.parse::<u64>().ok()?.checked_mul(1_000_000)?;
+        let digits = fraction
+            .bytes()
+            .fold(0_u64, |n, b| n * 10 + u64::from(b - b'0'));
+        dollars.checked_add(digits * 10_u64.pow(6 - fraction.len() as u32))
+    }
+
     /// Shared by the EFFORT clause and the server's ai.ask.effort default.
     pub fn effort_steps(level: &str) -> Option<usize> {
         [

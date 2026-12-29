@@ -16,11 +16,14 @@ const AI_USER: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: STANDARD_MIDDLEWARE,
 };
 
-const ASK_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Post,
-    "/v1/ai/ask",
-    "canonical v1 AI path",
-)];
+const ASK_ALIASES: &[RouteAlias] = &[
+    RouteAlias::canonical(
+        RouteMethod::Post,
+        "/ai/ask/stream",
+        "ASK progress and per-turn controls",
+    ),
+    RouteAlias::canonical(RouteMethod::Post, "/v1/ai/ask", "canonical v1 AI path"),
+];
 const EMBEDDINGS_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
     RouteMethod::Post,
     "/v1/ai/embeddings",
