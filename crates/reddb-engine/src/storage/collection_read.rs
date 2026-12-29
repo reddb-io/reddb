@@ -28,6 +28,43 @@ impl EncodedRecord {
         self.decode_with_sealed_cache(version, limit_bytes, None)
     }
 
+    /// Decode only `needed_columns` for SQL `TableRow` records, skipping
+    /// unneeded columns (including Zstd-compressed Text/Blob values) without
+    /// decompressing or allocating them. Falls back cleanly to full
+    /// `decode_with_budget` for empty `needed_columns`, non-table entities,
+    /// `RDOC` documents, sealed blocks, or ambiguous layouts.
+    pub fn decode_projected_with_budget(
+        &self,
+        version: u32,
+        limit_bytes: usize,
+        needed_columns: &[&str],
+        table_schema: Option<Arc<Vec<String>>>,
+    ) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
+        if needed_columns.is_empty() {
+            return self.decode_with_budget(version, limit_bytes);
+        }
+        let mut plan =
+            super::entity_codec::TableRowProjectionPlan::new(needed_columns, table_schema);
+        self.decode_projected_with_plan(version, limit_bytes, &mut plan, None)
+    }
+
+    pub(super) fn decode_projected_with_plan(
+        &self,
+        version: u32,
+        limit_bytes: usize,
+        plan: &mut super::entity_codec::TableRowProjectionPlan,
+        cache: Option<&mut SealedBlockCache>,
+    ) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
+        if plan.is_empty() {
+            return self.decode_with_sealed_cache(version, limit_bytes, cache);
+        }
+        let payload = BorrowedRecordPayload::Framed(&self.bytes);
+        match decode_borrowed_payload_projected(&payload, version, limit_bytes, plan)? {
+            Some(record) => self.validate_identity(record),
+            None => self.decode_with_sealed_cache(version, limit_bytes, cache),
+        }
+    }
+
     pub(super) fn decode_with_sealed_cache(
         &self,
         version: u32,
@@ -59,16 +96,97 @@ impl EncodedRecord {
         &self,
         record: (UnifiedEntity, Option<Metadata>),
     ) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
-        if record.0.id != self.id {
-            return Err(StoreError::StorageIntegrity(StorageIntegrityError::new(
-                "collection-record",
-                self.id.raw().to_string(),
-                None,
-                "entity identity differs from its physical key",
-            )));
-        }
-        Ok(record)
+        validate_record_identity(self.id, record)
     }
+}
+
+fn validate_record_identity(
+    expected_id: EntityId,
+    record: (UnifiedEntity, Option<Metadata>),
+) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
+    if record.0.id != expected_id {
+        return Err(StoreError::StorageIntegrity(StorageIntegrityError::new(
+            "collection-record",
+            expected_id.raw().to_string(),
+            None,
+            "entity identity differs from its physical key",
+        )));
+    }
+    Ok(record)
+}
+
+fn is_sealed_record_frame(frame: &reddb_file::NativeEntityRecordFrame<'_>) -> bool {
+    frame.entity.len() == 1
+        && frame
+            .reference_names
+            .starts_with(reddb_file::btree_value_layout::SEALED_SERIES_MAGIC)
+}
+
+fn decode_borrowed_payload_projected(
+    payload: &BorrowedRecordPayload<'_>,
+    version: u32,
+    limit_bytes: usize,
+    plan: &mut super::entity_codec::TableRowProjectionPlan,
+) -> Result<Option<(UnifiedEntity, Option<Metadata>)>, StoreError> {
+    let mut budget = reddb_file::native_value::DecodeBudget::new(limit_bytes);
+    budget
+        .charge(payload.encoded_len())
+        .map_err(super::metadata_codec::decode_error)?;
+
+    let (entity_bytes, metadata_bytes, names) = match payload {
+        BorrowedRecordPayload::Framed(data) => {
+            let frame = reddb_file::decode_native_entity_record_frame(data)
+                .map_err(super::metadata_codec::decode_error)?;
+            if let Some(frame) = frame {
+                if is_sealed_record_frame(&frame) {
+                    return Ok(None);
+                }
+                (frame.entity, frame.metadata, frame.reference_names)
+            } else {
+                (*data, &[][..], &[][..])
+            }
+        }
+        BorrowedRecordPayload::SharedVocab {
+            names_with_len,
+            body,
+        } => {
+            let frame =
+                reddb_file::decode_native_entity_record_body_with_vocab(names_with_len, body)
+                    .map_err(super::metadata_codec::decode_error)?;
+            if is_sealed_record_frame(&frame) {
+                return Ok(None);
+            }
+            (frame.entity, frame.metadata, frame.reference_names)
+        }
+    };
+
+    // Under a tight read budget on a metadata-bearing record, defer to the full
+    // decoder so exact metadata budget admission runs unchanged.
+    if !metadata_bytes.is_empty() && limit_bytes != usize::MAX {
+        return Ok(None);
+    }
+
+    budget
+        .elements::<UnifiedEntity>(1)
+        .map_err(super::metadata_codec::decode_error)?;
+    let mut pos = 0usize;
+    let mut reader =
+        reddb_file::native_value::NativeReader::with_budget(entity_bytes, &mut pos, &mut budget)
+            .with_reference_names(names);
+    let outcome = super::entity_codec::decode_projected_table_entity(&mut reader, version, plan)
+        .map_err(super::metadata_codec::decode_error)?;
+    let super::entity_codec::ProjectedEntityOutcome::Decoded(entity) = outcome else {
+        return Ok(None);
+    };
+    let metadata = if metadata_bytes.is_empty() {
+        None
+    } else {
+        Some(
+            super::metadata_codec::deserialize_metadata(metadata_bytes)
+                .map_err(StoreError::Serialization)?,
+        )
+    };
+    Ok(Some((entity, metadata)))
 }
 
 /// Borrowed encoded record payload yielded by [`CollectionCursor::visit_next_record_payload`].
@@ -111,6 +229,28 @@ impl BorrowedRecordPayload<'_> {
                 body,
             } => 4 + names_with_len.len() + body.len(),
         }
+    }
+
+    /// Decode only columns in `plan` straight from a leaf-borrowed record
+    /// payload (skipping unneeded Zstd columns and avoiding per-row `Vec<u8>`
+    /// copies on `SharedVocab` leaves), falling back cleanly to full decoding.
+    pub(super) fn decode_projected_with_plan(
+        &self,
+        id: EntityId,
+        version: u32,
+        limit_bytes: usize,
+        plan: &mut super::entity_codec::TableRowProjectionPlan,
+        cache: Option<&mut SealedBlockCache>,
+    ) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
+        if !plan.is_empty() {
+            if let Some(record) =
+                decode_borrowed_payload_projected(self, version, limit_bytes, plan)?
+            {
+                return validate_record_identity(id, record);
+            }
+        }
+        let owned = self.to_owned_record(id);
+        owned.decode_with_sealed_cache(version, limit_bytes, cache)
     }
 }
 

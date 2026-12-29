@@ -1109,6 +1109,9 @@ fn needs_every_row(query: &TableQuery) -> bool {
     query.limit.is_none() || !query.order_by.is_empty()
 }
 
+#[path = "projected_decode.rs"]
+mod projected_decode;
+
 // Feed either source through the same MVCC resolution, masking, residual
 // filter and projection. A finite window must stop at the same accepted row.
 fn visit_index_candidates(
@@ -1129,12 +1132,7 @@ fn visit_index_candidates(
             }
         }
     } else {
-        // Neighbours in the index are often in the same page.
-        if ids.is_sorted() {
-            manager.try_for_each_sorted_id(ids, usize::MAX, visit)?;
-        } else {
-            manager.try_for_each_id(ids, usize::MAX, visit)?;
-        }
+        projected_decode::visit_index_candidates(manager, ids, visit)?;
     }
     Ok(())
 }
@@ -1884,6 +1882,7 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let own = crate::runtime::single_table_fields::own_fields(db, query)?;
     let query = own.as_ref();
+    let _projected_decode = projected_decode::enter_query_scope(db, query);
     let queryable = canonical_table_indexes(db, query, index_store);
     let (Some(store), Some(mut snapshot)) = (
         queryable,
@@ -2060,6 +2059,7 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let own = crate::runtime::single_table_fields::own_fields(db, query)?;
     let query = own.as_ref();
+    let _projected_decode = projected_decode::enter_query_scope(db, query);
     let index_store = canonical_table_indexes(db, query, index_store);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let Some(mut snapshot) = snapshot else {
@@ -4243,7 +4243,8 @@ fn execute_runtime_canonical_table_query_inner(
                                 return Ok(*stats);
                             }
                         }
-                        manager.try_scan_for_each_zoned_with_stats(
+                        projected_decode::try_scan_for_each_zoned_with_stats(
+                            &manager,
                             snapshot.as_ref(),
                             &zone_preds,
                             time_filter,
@@ -4773,6 +4774,7 @@ pub(crate) fn execute_runtime_canonical_table_node(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     context: &RuntimeTableExecutionContext<'_>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
+    let _projected_decode = projected_decode::enter_query_scope(db, context.query);
     execute_table_node_with_input(db, node, context, None)
 }
 
@@ -5045,7 +5047,13 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 {
                     return Ok(());
                 }
-                manager.try_scan_for_each_in_time_range(snapshot.as_ref(), usize::MAX, time_filter, visit)
+                projected_decode::try_scan_for_each_in_time_range(
+                    &manager,
+                    snapshot.as_ref(),
+                    usize::MAX,
+                    time_filter,
+                    visit,
+                )
             },
             |entity| {
                     if records.len() >= limit {

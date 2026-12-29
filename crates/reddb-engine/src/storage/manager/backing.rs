@@ -7,7 +7,7 @@ use crate::storage::collection_read::{
 };
 use crate::storage::entity_codec::{
     BorrowedDocumentEnvelope, BorrowedDocumentOutcome, DocLeafVocabCache, GroupAggProjectionSpec,
-    LeafVocabCache, ProjectedGroupRow, ProjectedRowOutcome,
+    LeafVocabCache, ProjectedGroupRow, ProjectedRowOutcome, TableRowProjectionPlan,
 };
 use crate::storage::error::StoreError;
 use crate::storage::metadata_codec::{
@@ -1405,6 +1405,56 @@ impl SegmentManager {
         Ok(Some(entity))
     }
 
+    fn try_get_projected_with_base(
+        &self,
+        id: EntityId,
+        limit_bytes: usize,
+        plan: &mut TableRowProjectionPlan,
+        sealed_cache: Option<&mut SealedBlockCache>,
+        read_base: impl FnOnce(&BackingRead, usize) -> Result<Option<EncodedRecord>, StoreError>,
+    ) -> Result<Option<UnifiedEntity>, StoreError> {
+        let backing = self.backing.read();
+        let limit_bytes = backing
+            .as_ref()
+            .map_or(limit_bytes, |base| limit_bytes.min(base.read_bytes_max));
+        if let Some(result) = self.get_with(id, |entity| {
+            let required_bytes = if limit_bytes == usize::MAX {
+                0
+            } else {
+                crate::storage::memory_size::entity_bytes(entity)
+            };
+            if required_bytes > limit_bytes {
+                Err(StoreError::ReadLimitExceeded {
+                    required_bytes,
+                    limit_bytes,
+                })
+            } else {
+                Ok(entity.clone())
+            }
+        }) {
+            let mut entity = result?;
+            self.restore_owned_row_schemas(std::iter::once(&mut entity));
+            return Ok(Some(entity));
+        }
+        let Some(backing) = backing.as_ref() else {
+            return Ok(None);
+        };
+        if !backing.removed.is_empty() && backing.removed.contains(&id) {
+            return Ok(None);
+        }
+        let Some(record) = read_base(backing, limit_bytes)? else {
+            return Ok(None);
+        };
+        let (mut entity, _) = record.decode_projected_with_plan(
+            backing.format_version,
+            limit_bytes.min(backing.read_bytes_max),
+            plan,
+            sealed_cache,
+        )?;
+        self.restore_owned_row_schemas(std::iter::once(&mut entity));
+        Ok(Some(entity))
+    }
+
     /// Fallible keyed projection. Resident mode keeps the segment key indexes.
     /// Prepared bases seek physical candidates through their paired key index;
     /// unindexed legacy sources retain a one-row streaming fallback. Hosts must
@@ -1531,6 +1581,111 @@ impl SegmentManager {
         callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         self.try_for_each_entity_with_time(limit_bytes, None, callback)
+    }
+
+    /// Visit the merged physical view in ascending `EntityId` order while
+    /// decoding only `needed_columns` for paged SQL `TableRow` records.
+    /// Uses leaf-borrowed cursor payloads to avoid per-row record copies and
+    /// skips unneeded columns (including Zstd payloads) without decompression.
+    pub fn try_for_each_entity_projected(
+        &self,
+        limit_bytes: usize,
+        needed_columns: &[&str],
+        mut callback: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        if needed_columns.is_empty() {
+            return self.try_for_each_entity(limit_bytes, callback);
+        }
+        let backing_guard = self.backing.read();
+        let Some(backing) = backing_guard.as_ref() else {
+            self.for_each_entity(callback);
+            return Ok(());
+        };
+        let limit_bytes = limit_bytes.min(backing.read_bytes_max);
+        let format_version = backing.format_version;
+        let mut plan = TableRowProjectionPlan::new(needed_columns, self.column_schema());
+        let mut sealed_cache = SealedBlockCache::default();
+
+        let mut identities = Vec::new();
+        self.for_each_entity(|entity| {
+            identities.push(entity.id);
+            true
+        });
+        identities.sort_unstable();
+        identities.dedup();
+        let mut identities = identities.into_iter().peekable();
+        let mut cursor = backing.source.cursor()?;
+
+        loop {
+            let base = cursor.peek_id()?;
+            let resident = identities.peek().copied();
+            if let Some(id) = resident.filter(|id| base.is_none_or(|base| *id <= base)) {
+                if base == Some(id) {
+                    cursor.skip_record()?;
+                }
+                identities.next();
+                let result = self.get_with(id, |entity| {
+                    let required_bytes = if limit_bytes == usize::MAX {
+                        0
+                    } else {
+                        crate::storage::memory_size::entity_bytes(entity)
+                    };
+                    if required_bytes > limit_bytes {
+                        return Err(StoreError::ReadLimitExceeded {
+                            required_bytes,
+                            limit_bytes,
+                        });
+                    }
+                    Ok(callback(entity))
+                });
+                if result.transpose()? == Some(false) {
+                    return Ok(());
+                }
+                continue;
+            }
+            let Some(id) = base else {
+                return Ok(());
+            };
+            if backing.removed.contains(&id) {
+                cursor.skip_record()?;
+                continue;
+            }
+            let mut decoded_entity: Option<UnifiedEntity> = None;
+            let mut decode_cb =
+                |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| -> Result<(), StoreError> {
+                    let (mut entity, _) = payload.decode_projected_with_plan(
+                        rec_id,
+                        format_version,
+                        limit_bytes,
+                        &mut plan,
+                        Some(&mut sealed_cache),
+                    )?;
+                    self.restore_owned_row_schemas(std::iter::once(&mut entity));
+                    decoded_entity = Some(entity);
+                    Ok(())
+                };
+            let visited = cursor.visit_next_record_payload(limit_bytes, &mut decode_cb)?;
+            assert!(visited, "invariant: peeked physical row exists");
+            let entity =
+                decoded_entity.expect("invariant: visited base record produced decoded entity");
+            if !callback(&entity) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Snapshot-filtered counterpart of [`Self::try_for_each_entity_projected`],
+    /// matching [`Self::try_scan_for_each`] visibility semantics.
+    pub fn try_scan_for_each_projected(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        limit_bytes: usize,
+        needed_columns: &[&str],
+        mut callback: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_entity_projected(limit_bytes, needed_columns, |entity| {
+            !Self::scan_entity_visible(snapshot, entity) || callback(entity)
+        })
     }
 
     fn try_for_each_entity_with_time(
@@ -3029,6 +3184,83 @@ impl SegmentManager {
         Ok(())
     }
 
+    /// Like [`Self::try_for_each_id`], decoding only `needed_columns` for paged
+    /// SQL `TableRow` records while skipping unneeded columns (including Zstd
+    /// payloads) without decompression. Falls back cleanly to full decoding for
+    /// empty `needed_columns`, resident-only collections, or non-table rows.
+    pub fn try_for_each_id_projected(
+        &self,
+        ids: &[EntityId],
+        read_bytes_max: usize,
+        needed_columns: &[&str],
+        mut visit: impl FnMut(usize, &UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        if needed_columns.is_empty() || !self.has_backing() {
+            return self.try_for_each_id(ids, read_bytes_max, visit);
+        }
+        let mut plan = TableRowProjectionPlan::new(needed_columns, self.column_schema());
+        let mut sealed_cache = SealedBlockCache::default();
+        for (position, &id) in ids.iter().enumerate() {
+            let entity = self.try_get_projected_with_base(
+                id,
+                read_bytes_max,
+                &mut plan,
+                Some(&mut sealed_cache),
+                |base, limit| base.source.get_record(id, limit),
+            )?;
+            if let Some(entity) = entity {
+                if !visit(position, &entity) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::try_for_each_sorted_id`], sharing leaf probes across
+    /// ascending IDs while decoding only `needed_columns` for paged SQL
+    /// `TableRow` records and skipping unneeded columns without decompression.
+    pub fn try_for_each_sorted_id_projected(
+        &self,
+        ids: &[EntityId],
+        read_bytes_max: usize,
+        needed_columns: &[&str],
+        mut visit: impl FnMut(usize, &UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        if needed_columns.is_empty() || ids.len() < 2 {
+            return self.try_for_each_id_projected(ids, read_bytes_max, needed_columns, visit);
+        }
+        let Some(source) = self.backing_source() else {
+            return self.try_for_each_id(ids, read_bytes_max, visit);
+        };
+        let Some(mut probe) = source.sorted_record_probe() else {
+            return self.try_for_each_id_projected(ids, read_bytes_max, needed_columns, visit);
+        };
+        let mut plan = TableRowProjectionPlan::new(needed_columns, self.column_schema());
+        let mut sealed_cache = SealedBlockCache::default();
+        for (position, &id) in ids.iter().enumerate() {
+            let entity = self.try_get_projected_with_base(
+                id,
+                read_bytes_max,
+                &mut plan,
+                Some(&mut sealed_cache),
+                |base, limit| {
+                    if Arc::ptr_eq(&source, &base.source) {
+                        probe(id, limit)
+                    } else {
+                        base.source.get_record(id, limit)
+                    }
+                },
+            )?;
+            if let Some(entity) = entity {
+                if !visit(position, &entity) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Inserts must not overwrite a physical identity in the published base.
     pub(super) fn reject_backing_duplicate(&self, id: EntityId) -> Result<(), SegmentError> {
         let backing = self.backing.read();
@@ -3454,5 +3686,205 @@ impl SegmentManager {
             return Err(error);
         }
         Ok(Some((Arc::clone(&backing.source), Arc::new(overlay))))
+    }
+}
+
+#[cfg(test)]
+mod projected_scan_tests {
+    use super::*;
+    use crate::storage::btree::BTree;
+    use crate::storage::collection_read::PagedCollection;
+    use crate::storage::entity::{EntityData, RowData};
+    use crate::storage::page::{Page, PageType};
+    use crate::storage::page_store::PageStore;
+    use crate::storage::pager::PagerError;
+    use reddb_file::native_store::STORE_VERSION_CURRENT;
+    use reddb_types::Value;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct TestPages {
+        next: AtomicU32,
+        pages: Mutex<HashMap<u32, Page>>,
+    }
+
+    impl PageStore for TestPages {
+        fn read_page(&self, id: u32) -> Result<Page, PagerError> {
+            Ok(self
+                .pages
+                .lock()
+                .expect("invariant: test page store lock")
+                .get(&id)
+                .expect("invariant: allocated test page exists")
+                .clone())
+        }
+
+        fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
+            self.pages
+                .lock()
+                .expect("invariant: test page store lock")
+                .insert(id, page);
+            Ok(())
+        }
+
+        fn allocate_page(&self, kind: PageType) -> Result<Page, PagerError> {
+            let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+            let page = Page::new(kind, id);
+            self.write_page(id, page.clone())?;
+            Ok(page)
+        }
+
+        fn free_page(&self, id: u32) -> Result<(), PagerError> {
+            self.pages
+                .lock()
+                .expect("invariant: test page store lock")
+                .remove(&id);
+            Ok(())
+        }
+
+        fn page_count(&self) -> Result<u32, PagerError> {
+            Ok(self.next.load(Ordering::Relaxed) + 1)
+        }
+    }
+
+    fn build_row(id: u64, schema: &Arc<Vec<String>>, payload_repeat: usize) -> UnifiedEntity {
+        let mut row = RowData::new(vec![
+            Value::text(format!("msg-{id:05}")),
+            Value::text(format!("thread-{}", id % 4)),
+            Value::Integer(i64::try_from(id).expect("invariant: test id fits i64")),
+            Value::text("{\"k\":\"v\",\"data\":\"0123456789abcdef\"}".repeat(payload_repeat)),
+        ]);
+        row.schema = Some(Arc::clone(schema));
+        let mut entity = UnifiedEntity::from_decoded_with_bloom(
+            EntityId::new(id),
+            EntityKind::TableRow {
+                table: Arc::from("messages"),
+                row_id: id,
+            },
+            EntityData::Row(row),
+            1000 + id,
+            2000 + id,
+            id,
+            0,
+        );
+        entity.set_xmin(10);
+        if id % 13 == 0 {
+            entity.set_xmax(50);
+        }
+        entity
+    }
+
+    #[test]
+    fn projected_id_and_entity_scans_match_full_decode_with_overlay_and_tombstones() {
+        let schema = Arc::new(vec![
+            "message_id".to_string(),
+            "thread_id".to_string(),
+            "seq".to_string(),
+            "payload_json".to_string(),
+        ]);
+        let tree = Arc::new(BTree::new(Arc::new(TestPages::default())));
+        for id in 1u64..=64 {
+            let entity = build_row(id, &schema, 250); // ~8 KiB compressible Zstd payload
+            let encoded = serialize_paged_entity_record(&entity, None, STORE_VERSION_CURRENT);
+            tree.insert(&id.to_be_bytes(), &encoded)
+                .expect("invariant: insert base row");
+        }
+
+        let manager = SegmentManager::new("messages");
+        manager.set_column_schema_if_empty((*schema).clone());
+        manager.install_paged_backing(
+            PagedCollection::new(Arc::clone(&tree)),
+            tree.root_page_id(),
+            STORE_VERSION_CURRENT,
+            1024 * 1024,
+            64,
+        );
+
+        // Mutate resident overlay: update one base row, delete one base row, insert one new row.
+        let mut updated = build_row(10, &schema, 10);
+        if let EntityData::Row(ref mut row) = updated.data {
+            row.columns[0] = Value::text("msg-00010-updated");
+        }
+        manager.update(updated).expect("invariant: overlay update");
+        assert!(manager
+            .delete(EntityId::new(20))
+            .expect("invariant: overlay delete"));
+        let inserted = build_row(65, &schema, 250);
+        manager.insert(inserted).expect("invariant: overlay insert");
+
+        let extract = |entity: &UnifiedEntity| {
+            let row = entity.data.as_row().expect("invariant: table row");
+            (
+                entity.id,
+                entity.logical_id(),
+                entity.xmin,
+                entity.xmax,
+                entity.created_at,
+                entity.updated_at,
+                entity.sequence_id,
+                row.get_field("message_id").cloned(),
+                row.get_field("thread_id").cloned(),
+            )
+        };
+
+        let needed = ["message_id", "thread_id"];
+
+        // 1. Sorted candidate IDs.
+        let sorted_ids: Vec<EntityId> = (1u64..=65).map(EntityId::new).collect();
+        let mut full_sorted = Vec::new();
+        manager
+            .try_for_each_sorted_id(&sorted_ids, usize::MAX, |pos, e| {
+                full_sorted.push((pos, extract(e)));
+                true
+            })
+            .expect("invariant: full sorted scan");
+        let mut proj_sorted = Vec::new();
+        manager
+            .try_for_each_sorted_id_projected(&sorted_ids, usize::MAX, &needed, |pos, e| {
+                proj_sorted.push((pos, extract(e)));
+                true
+            })
+            .expect("invariant: projected sorted scan");
+        assert_eq!(proj_sorted, full_sorted);
+
+        // 2. Unsorted candidate IDs.
+        let unsorted_ids: Vec<EntityId> = [65, 10, 20, 3, 44, 1, 13, 26]
+            .into_iter()
+            .map(EntityId::new)
+            .collect();
+        let mut full_unsorted = Vec::new();
+        manager
+            .try_for_each_id(&unsorted_ids, usize::MAX, |pos, e| {
+                full_unsorted.push((pos, extract(e)));
+                true
+            })
+            .expect("invariant: full unsorted scan");
+        let mut proj_unsorted = Vec::new();
+        manager
+            .try_for_each_id_projected(&unsorted_ids, usize::MAX, &needed, |pos, e| {
+                proj_unsorted.push((pos, extract(e)));
+                true
+            })
+            .expect("invariant: projected unsorted scan");
+        assert_eq!(proj_unsorted, full_unsorted);
+
+        // 3. Full-table sequential scan.
+        let mut full_all = Vec::new();
+        manager
+            .try_for_each_entity(usize::MAX, |e| {
+                full_all.push(extract(e));
+                true
+            })
+            .expect("invariant: full entity scan");
+        let mut proj_all = Vec::new();
+        manager
+            .try_for_each_entity_projected(usize::MAX, &needed, |e| {
+                proj_all.push(extract(e));
+                true
+            })
+            .expect("invariant: projected entity scan");
+        assert_eq!(proj_all, full_all);
+        assert_eq!(proj_all.len(), 64); // 64 base - 1 deleted + 1 inserted
     }
 }
