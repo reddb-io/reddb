@@ -212,11 +212,6 @@ pub fn locate_red_binary() -> Result<PathBuf, String> {
     ))
 }
 
-/// Convenience wrapper over [`locate_red_binary`] for tests that require `red` to exist.
-pub fn red_binary_path() -> PathBuf {
-    locate_red_binary().expect("invariant: red binary must be built or provided via RED_BIN")
-}
-
 fn require_binary_file(path: PathBuf, env_var: &str) -> Result<PathBuf, String> {
     if path.is_file() {
         Ok(path)
