@@ -1374,6 +1374,8 @@ mod client_facing_message_tests {
             .with_ansi(false)
             .with_writer(move || sink.clone())
             .finish();
+        let _keep_multiple_dispatches =
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::subscriber::with_default(subscriber, run);
         let bytes = log.0.lock().expect("log").clone();
         String::from_utf8(bytes).expect("text")
