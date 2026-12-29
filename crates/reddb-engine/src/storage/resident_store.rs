@@ -14,7 +14,9 @@ use super::entity::{CrossRef, EntityId, EntityKind, RefType, UnifiedEntity};
 use super::entity_cache::EntityCache;
 use super::error::StoreError;
 use super::manager::ManagerConfig;
+use super::manager::SavedRow;
 use super::manager::SegmentManager;
+use super::metadata::Metadata;
 use super::metadata::MetadataFilter;
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -580,6 +582,12 @@ impl ResidentStore {
     }
 
     pub fn unindex_cross_refs(&self, id: EntityId) -> Result<(), StoreError> {
+        // Both lists have every reference: a row that is in neither has none.
+        if !self.cross_refs.read().contains_key(&id) && !self.reverse_refs.read().contains_key(&id)
+        {
+            self.mark_paged_registry_dirty();
+            return Ok(());
+        }
         // Remove forward refs
         self.cross_refs.write().remove(&id);
 
@@ -678,6 +686,43 @@ impl ResidentStore {
     }
 }
 
+/// A row of the log, ready to be applied to its collection.
+pub struct LoggedRow {
+    entity: UnifiedEntity,
+    metadata: Option<Metadata>,
+    saved: SavedRow,
+    /// The base in which `saved` was looked up.
+    revision: u64,
+}
+
+impl LoggedRow {
+    /// Decode a row and look up what the saved state has of it. Rows of the
+    /// same collection can be read at the same time, and in any order.
+    pub fn read(
+        manager: &SegmentManager,
+        record: &[u8],
+        format_version: u32,
+    ) -> Result<Self, StoreError> {
+        let (mut entity, metadata) =
+            super::metadata_codec::deserialize_entity_record(record, format_version)
+                .map_err(StoreError::Serialization)?;
+        // Before the lookup: a base that is replaced meanwhile has another one.
+        let revision = manager.backing_revision();
+        let saved = manager.saved_row(entity.id)?;
+        manager.prepare_logged_row(&mut entity);
+        Ok(Self {
+            entity,
+            metadata,
+            saved,
+            revision,
+        })
+    }
+
+    pub fn refers_to_others(&self) -> bool {
+        !self.entity.cross_refs().is_empty()
+    }
+}
+
 impl ResidentStore {
     pub fn apply_replayed_upsert(
         &self,
@@ -687,23 +732,34 @@ impl ResidentStore {
         manager_config: &ManagerConfig,
     ) -> Result<EntityId, StoreError> {
         self.create_collection_in_memory(collection, manager_config)?;
-        let (mut entity, metadata) =
-            super::metadata_codec::deserialize_entity_record(record, format_version)
-                .map_err(StoreError::Serialization)?;
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
+        let row = LoggedRow::read(&manager, record, format_version)?;
+        self.apply_logged_row(collection, &manager, row)
+    }
 
+    /// Rows of a collection are applied in the order of the log.
+    pub fn apply_logged_row(
+        &self,
+        collection: &str,
+        manager: &SegmentManager,
+        row: LoggedRow,
+    ) -> Result<EntityId, StoreError> {
+        let LoggedRow {
+            entity,
+            metadata,
+            saved,
+            revision,
+        } = row;
         let entity_id = entity.id;
         self.register_entity_id(entity_id);
         if let EntityKind::TableRow { row_id, .. } = &entity.kind {
             manager.register_row_id(*row_id);
         }
 
-        // Resolve backing I/O before mutating indexes or deciding insert vs update.
-        let existing = manager.try_get(entity_id, usize::MAX)?.is_some();
         self.context_index.remove_entity(entity_id);
-        let _ = self.unindex_cross_refs(entity_id);
+        self.unindex_cross_refs(entity_id)?;
         self.remove_from_graph_label_index(collection, entity_id);
 
         // Index while `entity` is still owned locally so we move it directly into
@@ -714,19 +770,16 @@ impl ResidentStore {
         }
         self.index_cross_refs(&entity, collection)?;
 
-        if existing {
-            manager.restore_snapshot_row_layout(&mut entity);
-            manager
-                .update_with_metadata(entity, metadata.as_ref())
-                .map_err(StoreError::from)?;
-        } else {
-            manager.restore_snapshot_entity(entity)?;
-            if let Some(metadata) = metadata {
-                manager.set_metadata(entity_id, metadata)?;
-            }
-        }
-
+        manager.restore_logged_row(entity, metadata, saved, revision)?;
         Ok(entity_id)
+    }
+
+    /// Whether changes of one collection leave the state of the others alone.
+    /// Otherwise the order of the log counts between collections too.
+    pub fn collections_are_independent(&self) -> bool {
+        !self.context_index.is_used()
+            && self.cross_refs.read().is_empty()
+            && self.reverse_refs.read().is_empty()
     }
 }
 

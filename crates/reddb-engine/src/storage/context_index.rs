@@ -122,6 +122,11 @@ impl ContextIndex {
         self.has_enabled.store(!set.is_empty(), Ordering::Release);
     }
 
+    /// Whether a change of any collection can change this index.
+    pub fn is_used(&self) -> bool {
+        self.has_enabled.load(Ordering::Acquire) || self.has_indexed.load(Ordering::Acquire)
+    }
+
     /// Whether writes to this collection should land in the index.
     #[inline]
     pub fn is_collection_enabled(&self, collection: &str) -> bool {

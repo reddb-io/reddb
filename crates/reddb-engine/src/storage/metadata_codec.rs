@@ -293,6 +293,23 @@ pub(super) fn deserialize_entity_frame_with_context(
     Ok((entity, metadata))
 }
 
+/// The metadata of a record, without its row. `None` for a row inside a block
+/// that has to be unpacked first.
+#[cfg(feature = "full")]
+pub(super) fn metadata_of_record(data: &[u8]) -> Result<Option<Option<Metadata>>, String> {
+    let Some(frame) = reddb_file::decode_native_entity_record_frame(data).map_err(invalid)? else {
+        return Ok(Some(None));
+    };
+    if sealed_series::is_sealed(&frame) {
+        return Ok(None);
+    }
+    if frame.metadata.is_empty() {
+        return Ok(Some(None));
+    }
+    let metadata = deserialize_metadata(frame.metadata)?;
+    Ok(Some((!metadata.is_empty()).then_some(metadata)))
+}
+
 pub fn serialize_metadata(metadata: Option<&Metadata>) -> Vec<u8> {
     let Some(metadata) = metadata else {
         return Vec::new();
