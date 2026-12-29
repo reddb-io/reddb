@@ -39,6 +39,7 @@ pub mod crypto;
 pub mod document_body;
 pub mod document_migration;
 pub mod ec;
+pub mod edge_sync;
 pub mod engine;
 pub(crate) mod entity_render;
 pub mod geo;
