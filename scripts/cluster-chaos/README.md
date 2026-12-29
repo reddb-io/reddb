@@ -6,6 +6,44 @@ transition with a changing commit watermark. They check election, admission and
 drain decisions in process. They do not add or remove live Kubernetes pods.
 These tests also run under `make test-chaos-all`.
 
+## Regional owner loss on loopback
+
+Run the first [ADR 0089 qualification](../../.red/adr/0089/qualification.md)
+with Python 3.10+ in a virtual environment. Use a new output directory on
+each run. The client needs permission to inspect its own child processes'
+TCP connections to isolate one member while keeping the other two connected.
+
+```sh
+python -m pip install -r scripts/cluster-chaos/owner-requirements.txt
+cargo build --locked --bin red
+python -B scripts/cluster-chaos/test_owner_journal.py
+python -B scripts/cluster-chaos/owner_loss.py target/debug/red /tmp/reddb-owner-001
+```
+
+Pass the actual binary path if using `CARGO_TARGET_DIR` or Windows.
+The runner starts three unauthenticated servers on loopback with three
+voters, three copies per range and quorum writes. It runs the cases in
+sequence. Use `--case old`, `--case blank` or `--case partition` to isolate one.
+
+- **Old and blank disks.** Drop a committed reply, retry the same insert
+  and check that the retry changes no rows. Hold one mirror behind, kill
+  the owner after a successful write and check the surviving log positions.
+  The stale mirror must refuse the read while isolated. Reconnect the two
+  survivors, verify promotion and write to both the promoted range and a
+  control range. Rejoin the original owner with its disk or a new directory.
+- **Partition.** Pause peer traffic until the owner applies a write locally.
+  Cut its gRPC links while HTTP stays reachable. Require an uncertain
+  response, a higher ownership epoch, rejection of a later write on the
+  isolated owner and a successful write on the majority.
+
+Each case leaves a `client.jsonl` journal, server logs and data directories.
+Compare point reads and scans with the journal after promotion, recovery and
+a full restart, then open each disk separately to check its local contents.
+Every acknowledged effect must appear exactly once with its original value.
+Rejected writes must be absent and all copies must agree on uncertain writes.
+A missed fault fails the run. Process kills on one host do not simulate
+power loss or a regional outage.
+
 ## Live process failures on K3s
 
 Run this opt-in gate on an isolated Linux Docker host with cgroup v2, Python 3.10+,

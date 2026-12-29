@@ -326,6 +326,20 @@ jobs:
         run: cargo build --locked --bin red
       - name: Verify native cluster reads and reopen all three replicas
         run: python3 scripts/test-cluster-native.py --binary target/debug/red
+      - name: Verify acknowledged writes across owner loss and rejoin
+        run: |
+          python3 -m venv "$RUNNER_TEMP/owner-env"
+          python="$RUNNER_TEMP/owner-env/bin/python"
+          "$python" -m pip install -r scripts/cluster-chaos/owner-requirements.txt
+          "$python" -B scripts/cluster-chaos/test_owner_journal.py
+          "$python" -B scripts/cluster-chaos/owner_loss.py target/debug/red "$RUNNER_TEMP/owner-loss"
+      - name: Retain owner-loss client journals on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: owner-loss-journals
+          path: ${{ runner.temp }}/owner-loss/*/client.jsonl
+          if-no-files-found: ignore
       - name: Open folders of old releases with every kind of collection
         run: python3 scripts/test-old-folder.py target/debug/red "$RUNNER_TEMP/old-folders"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
