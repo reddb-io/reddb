@@ -3318,7 +3318,8 @@ impl SegmentManager {
                 }
                 let needs_schema = matches!(
                     &entity.data,
-                    EntityData::Row(row) if row.named.is_none() && row.schema.is_none()
+                    crate::storage::entity::EntityData::Row(row)
+                        if row.named.is_none() && row.schema.is_none()
                 );
                 if needs_schema {
                     Ok(ResidentFetch::NeedsSchema(entity.clone()))
