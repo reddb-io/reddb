@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.63.1
+
+### Patch Changes
+
+- [#4423](https://github.com/reddb-io/reddb/pull/4423) [`9fb363c`](https://github.com/reddb-io/reddb/commit/9fb363c0bbff0c1692cabe08ae96ed54ae51f0c0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Allow admitted HTTP ASK turns to outlive the handler deadline. Clients can stream progress and tool names, set planner effort and a USD budget per turn, and stop waiting without starting further provider requests after cancellation is detected.
+
+- [#4423](https://github.com/reddb-io/reddb/pull/4423) [`23b9037`](https://github.com/reddb-io/reddb/commit/23b903724a84e8fcc99485ad1fa2f27c107a40d8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up the first time-window query after reopening a hypertable. RedDB reuses time bounds learned during recovery and avoids decoding entire rows when rebuilding the bounds from disk.
+
 ## 1.63.0
 
 ### Minor Changes
